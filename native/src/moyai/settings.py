@@ -5,12 +5,14 @@ from __future__ import annotations
 import base64
 import hashlib
 import os
+import re
 import secrets
 import tempfile
 from functools import cached_property
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
+from uuid import UUID
 
 from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -93,7 +95,20 @@ class Settings(BaseSettings):
         default="vm",
         validation_alias=AliasChoices("MOYAI_MODAL_RUNTIME", "MODAL_FUNCTION_RUNTIME"),
     )
-    sandbox_provider: Literal["modal", "lambda"] = Field(default="modal", validation_alias="SANDBOX_PROVIDER")
+    sandbox_provider: Literal["modal", "lambda", "azure"] = Field(
+        default="modal", validation_alias="SANDBOX_PROVIDER",
+    )
+    azure_subscription_id: str = Field(default="", validation_alias="AZURE_SUBSCRIPTION_ID")
+    azure_resource_group: str = Field(default="", validation_alias="AZURE_RESOURCE_GROUP")
+    azure_location: str = Field(default="", validation_alias="AZURE_LOCATION")
+    azure_sandbox_group: str = Field(default="", validation_alias="AZURE_SANDBOX_GROUP")
+    azure_sandbox_endpoint: str = Field(default="", validation_alias="AZURE_SANDBOX_ENDPOINT")
+    azure_sandbox_disk: str = Field(default="ubuntu", validation_alias="AZURE_SANDBOX_DISK")
+    azure_sandbox_disk_id: str = Field(default="", validation_alias="AZURE_SANDBOX_DISK_ID")
+    azure_sandbox_cpu: str = Field(default="2000m", validation_alias="AZURE_SANDBOX_CPU")
+    azure_sandbox_memory: str = Field(default="4096Mi", validation_alias="AZURE_SANDBOX_MEMORY")
+    azure_sandbox_vnet_connection: str = Field(default="", validation_alias="AZURE_SANDBOX_VNET_CONNECTION")
+    azure_client_id: str = Field(default="", validation_alias="AZURE_CLIENT_ID")
     lambda_region: str = Field(default="us-east-1", validation_alias="LAMBDA_REGION")
     lambda_profile: str = Field(default="", validation_alias="LAMBDA_PROFILE")
     lambda_image: str = Field(default="", validation_alias="LAMBDA_IMAGE")
@@ -235,7 +250,46 @@ class Settings(BaseSettings):
             raise ValueError("Invalid local master key.")
         return value
 
+    def validate_azure_workspace(self) -> None:
+        if not all((
+            self.azure_subscription_id, self.azure_resource_group,
+            self.azure_location, self.azure_sandbox_group,
+        )):
+            raise ValueError(
+                "Azure requires AZURE_SUBSCRIPTION_ID, AZURE_RESOURCE_GROUP, AZURE_LOCATION and AZURE_SANDBOX_GROUP."
+            )
+        try:
+            _ = UUID(self.azure_subscription_id)
+        except ValueError:
+            raise ValueError("AZURE_SUBSCRIPTION_ID must be a valid UUID.") from None
+        if self.azure_client_id:
+            try:
+                _ = UUID(self.azure_client_id)
+            except ValueError:
+                raise ValueError("AZURE_CLIENT_ID must be a valid UUID.") from None
+        if not re.fullmatch(r"[a-z0-9]{2,40}", self.azure_location):
+            raise ValueError("AZURE_LOCATION must be a lowercase Azure region identifier.")
+        if not re.fullmatch(r"[A-Za-z0-9._()-]{1,90}", self.azure_resource_group):
+            raise ValueError("AZURE_RESOURCE_GROUP contains invalid characters.")
+        if not re.fullmatch(r"[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?", self.azure_sandbox_group):
+            raise ValueError("AZURE_SANDBOX_GROUP must be a lowercase Azure SandboxGroup name.")
+        if self.azure_sandbox_endpoint:
+            parsed = urlsplit(self.azure_sandbox_endpoint)
+            if (
+                parsed.scheme != "https" or not parsed.hostname
+                or parsed.username is not None or parsed.password is not None
+                or parsed.path not in {"", "/"} or parsed.query or parsed.fragment
+                or "\\" in self.azure_sandbox_endpoint
+                or any(ord(char) <= 32 or ord(char) == 127 for char in self.azure_sandbox_endpoint)
+            ):
+                raise ValueError("AZURE_SANDBOX_ENDPOINT must be an HTTPS origin without a path or credentials.")
+            _ = parsed.port
+        if not self.azure_sandbox_disk_id and not self.azure_sandbox_disk:
+            raise ValueError("Configure AZURE_SANDBOX_DISK or AZURE_SANDBOX_DISK_ID for Azure workspaces.")
+
     def validate_worker(self, *, brokered: bool = False) -> None:
+        if self.sandbox_provider == "azure":
+            self.validate_azure_workspace()
         if self.sandbox_provider == "lambda" and not all((
             self.lambda_region, self.lambda_image, self.lambda_image_version, self.lambda_checkpoint_bucket,
         )):

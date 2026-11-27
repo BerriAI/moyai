@@ -98,6 +98,14 @@ async def publish_wait(runtime: Runtime, turn_id: str, code: str) -> None:
 async def capture_available(runtime: Runtime, reference: dict[str, str]) -> bool:
     if reference["provider"] == "modal":
         return await live_sandbox(reference)
+    if reference["provider"] == "azure":
+        from pydantic_ai.workspaces import WorkspaceUnavailableError
+
+        from .azure_control import AzureControl
+        try:
+            return await (await AzureControl(runtime.settings).get(reference["id"])).alive()
+        except WorkspaceUnavailableError:
+            return False
     if reference["provider"] == "lambda":
         from pydantic_ai.workspaces import WorkspaceUnavailableError
 
@@ -558,6 +566,20 @@ async def resume(
                     if await sandbox.poll.aio() is not None:
                         raise preparation_blocked("workspace_checkpoint_missing")
                     workspace = {"provider": "modal", "id": sandbox.object_id}
+        elif workspace["provider"] == "azure":
+            from pydantic_ai.workspaces import WorkspaceUnavailableError
+
+            from .azure_control import AzureControl
+            control = AzureControl(runtime.settings)
+            try:
+                alive = await (await control.get(workspace["id"])).alive()
+            except WorkspaceUnavailableError:
+                alive = False
+            if not alive:
+                restored = await control.create(
+                    "maintenance-restore:" + point.identity.split(":")[-1], checkpoint=point.image_id,
+                )
+                workspace = {"provider": "azure", "id": restored.id}
         elif workspace["provider"] == "lambda":
             from pydantic_ai.workspaces import WorkspaceUnavailableError
 

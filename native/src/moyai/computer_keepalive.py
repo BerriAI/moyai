@@ -63,7 +63,9 @@ async def _keep_computer_alive(runtime: Runtime, scope: RunScope, span: Span) ->
                 # On-demand acquisition may happen later in this same turn.
                 span.set_attribute("moyai.keepalive.result", "no_computer")
                 return Keepalive(True, delay)
-            if session.workspace_scope != scope.workspace_key or reference.get("provider") not in {"modal", "lambda"}:
+            if session.workspace_scope != scope.workspace_key or reference.get("provider") not in {
+                "modal", "lambda", "azure",
+            }:
                 span.set_attribute("moyai.keepalive.result", "scope_changed")
                 return Keepalive(False)
             span.set_attribute("pydantic_ai.workspace.id", reference["id"])
@@ -74,6 +76,17 @@ async def _keep_computer_alive(runtime: Runtime, scope: RunScope, span: Span) ->
 
     try:
         async with asyncio.timeout(15):
+            if reference["provider"] == "azure":
+                from .azure_control import AzureControl
+
+                vm = await AzureControl(runtime.settings).get(reference["id"])
+                if not await vm.alive():
+                    span.set_attribute("moyai.keepalive.result", "computer_unavailable")
+                    return Keepalive(False)
+                await vm.running()
+                await vm.mkdir("/workspace")
+                span.set_attribute("moyai.keepalive.result", "refreshed")
+                return Keepalive(True, delay)
             if reference["provider"] == "lambda":
                 from .lambda_control import LambdaControl
 

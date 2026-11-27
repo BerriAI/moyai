@@ -146,6 +146,9 @@ async def agent_request(
     try:
         await database.authorize_scope(scope)
         reference = workspace.ref
+        if reference is not None and reference.provider == "azure":
+            from .computer import AZURE_DESKTOP_UNAVAILABLE
+            raise BrowserNotDispatched(AZURE_DESKTOP_UNAVAILABLE)
         if reference is None or reference.provider not in (
             {"modal", "lambda"} if surface == "desktop" else {"modal"}
         ):

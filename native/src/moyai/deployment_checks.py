@@ -55,6 +55,17 @@ def settings(values: Mapping[str, str]) -> Settings:
         artifact_secret_access_key=SecretStr(values.get("OBJECT_STORAGE_SECRET_ACCESS_KEY", "")),
         artifact_session_token=SecretStr(values.get("OBJECT_STORAGE_SESSION_TOKEN", "")),
         sandbox_provider=values.get("SANDBOX_PROVIDER", "modal"),
+        azure_subscription_id=values.get("AZURE_SUBSCRIPTION_ID", ""),
+        azure_resource_group=values.get("AZURE_RESOURCE_GROUP", ""),
+        azure_location=values.get("AZURE_LOCATION", ""),
+        azure_sandbox_group=values.get("AZURE_SANDBOX_GROUP", ""),
+        azure_sandbox_endpoint=values.get("AZURE_SANDBOX_ENDPOINT", ""),
+        azure_sandbox_disk=values.get("AZURE_SANDBOX_DISK", "ubuntu"),
+        azure_sandbox_disk_id=values.get("AZURE_SANDBOX_DISK_ID", ""),
+        azure_sandbox_cpu=values.get("AZURE_SANDBOX_CPU", "2000m"),
+        azure_sandbox_memory=values.get("AZURE_SANDBOX_MEMORY", "4096Mi"),
+        azure_sandbox_vnet_connection=values.get("AZURE_SANDBOX_VNET_CONNECTION", ""),
+        azure_client_id=values.get("AZURE_CLIENT_ID", ""),
         modal_runtime=values.get("MOYAI_MODAL_RUNTIME", "vm"),
         lambda_region=values.get("LAMBDA_REGION", "us-east-1"),
         lambda_profile=values.get("LAMBDA_PROFILE", ""),
@@ -128,7 +139,12 @@ async def check(values: Mapping[str, str], *, providers: bool = True) -> dict[st
                     ):
                         raise InstallationError("The selected model is not available to the supplied key.")
                 report[component] = "model_listed"
-                if configured.sandbox_provider == "lambda":
+                if configured.sandbox_provider == "azure":
+                    from .azure_control import AzureControl
+                    component = "azure"
+                    await AzureControl(configured).check_connectivity()
+                    report[component] = "sandbox_group_and_disk_verified"
+                elif configured.sandbox_provider == "lambda":
                     from .lambda_control import LambdaControl
                     component = "lambda"
                     control = LambdaControl(configured)

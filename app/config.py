@@ -278,7 +278,18 @@ class Settings(BaseSettings):
     agent_harness: str = 'deepagents-temporal'
     # Exact saved model IDs; other gateway/provider combinations must opt in.
     native_web_search_models: list[str] = Field(default_factory=lambda: [ASTRA])
-    sandbox_provider: Literal['modal', 'substrate', 'lambda'] = 'modal'
+    sandbox_provider: Literal['modal', 'substrate', 'lambda', 'azure'] = 'modal'
+    azure_subscription_id: str = ''
+    azure_resource_group: str = ''
+    azure_location: str = ''
+    azure_sandbox_group: str = ''
+    azure_sandbox_endpoint: str = ''
+    azure_sandbox_disk: str = 'ubuntu'
+    azure_sandbox_disk_id: str = ''
+    azure_sandbox_cpu: str = '2000m'
+    azure_sandbox_memory: str = '4096Mi'
+    azure_sandbox_vnet_connection: str = ''
+    azure_client_id: str = ''
     lambda_region: str = 'us-east-1'
     lambda_image: str = ''
     lambda_image_version: str = ''
@@ -638,14 +649,24 @@ class Settings(BaseSettings):
         return value
 
     def missing_sandbox(self, provider=None) -> list[str]:
-        if (provider or self.sandbox_provider) == 'lambda':
+        selected = provider or self.sandbox_provider
+        if selected == 'azure':
+            required = {
+                'AZURE_SUBSCRIPTION_ID': self.azure_subscription_id,
+                'AZURE_RESOURCE_GROUP': self.azure_resource_group,
+                'AZURE_LOCATION': self.azure_location,
+                'AZURE_SANDBOX_GROUP': self.azure_sandbox_group,
+                'AZURE_SANDBOX_DISK': self.azure_sandbox_disk_id or self.azure_sandbox_disk,
+            }
+            return [key for key, value in required.items() if not value]
+        if selected == 'lambda':
             required = {'LAMBDA_REGION': self.lambda_region, 'LAMBDA_IMAGE': self.lambda_image,
                         'LAMBDA_IMAGE_VERSION': self.lambda_image_version,
                         'LAMBDA_CHECKPOINT_BUCKET': self.lambda_checkpoint_bucket,
                         'LAMBDA_CHECKPOINT_PREFIX': self.lambda_checkpoint_prefix}
             return [key for key, value in required.items() if not value]
         required = ({'MODAL_TOKEN_ID': self.modal_token_id, 'MODAL_TOKEN_SECRET': self.modal_token_secret}
-                    if (provider or self.sandbox_provider) == 'modal' else {
+                    if selected == 'modal' else {
                         'SUBSTRATE_API_URL': self.substrate_api_url, 'SUBSTRATE_ROUTER_URL': self.substrate_router_url,
                         'SUBSTRATE_API_TOKEN': self.substrate_api_token or self.substrate_token_file,
                         'SUBSTRATE_SIGNING_KEY': self.substrate_signing_key,

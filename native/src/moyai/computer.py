@@ -36,6 +36,9 @@ REMOTE_GUEST = f"/opt/moyai/desktop-{DESKTOP_VERSION}.py"
 REMOTE_BROWSER = f"/opt/moyai/browser-{DESKTOP_VERSION}.py"
 REMOTE_DRIVER = f"/opt/moyai/browser-driver-{DESKTOP_VERSION}.py"
 REMOTE_OCU = f"/opt/moyai/ocu-{DESKTOP_VERSION}.py"
+AZURE_DESKTOP_UNAVAILABLE = (
+    "Azure sandbox workspaces do not yet provide a live desktop or shared browser in Phase 1."
+)
 LEASE_SECONDS = 180
 logger = logging.getLogger(__name__)
 
@@ -150,6 +153,8 @@ async def lease(runtime: Runtime, session_id: str, user: User, action: str, clie
             raise HTTPException(409, "This computer is preserved for maintenance. Wait for execution to resume.")
         current = await db.get(ComputerLease, session_id)
         reference = TypeAdapter(WorkspaceRef).validate_json(session.workspace)
+        if reference.provider == "azure":
+            raise HTTPException(409, AZURE_DESKTOP_UNAVAILABLE)
         desktop = await db.get(ComputerDesktop, session_id)
         if desktop is None:
             desktop = ComputerDesktop(
@@ -250,6 +255,8 @@ async def request(runtime: Runtime, session: Session, body: dict) -> dict:
     if not session.workspace:
         raise HTTPException(409, "Send Moyai a task to start this conversation's computer.")
     reference = TypeAdapter(WorkspaceRef).validate_json(session.workspace)
+    if reference.provider == "azure":
+        raise HTTPException(409, AZURE_DESKTOP_UNAVAILABLE)
     if reference.provider == "lambda":
         from .lambda_workspace import LambdaBackend
         workspace = Workspace(LambdaBackend(runtime.settings, ref=reference))

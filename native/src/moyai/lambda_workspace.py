@@ -52,12 +52,20 @@ class LambdaSandbox(AbstractCapability[RunScope]):
 class WorkspaceProviders(AbstractCapability[RunScope]):
     """The configured default applies only to new workspaces; refs keep their provider."""
     def __init__(self, settings: Settings, modal: AbstractCapability[RunScope]):
+        from .azure_workspace import AzureSandbox
+
         self.settings, self.modal = settings, modal
         self.lambda_sandbox = LambdaSandbox(settings)
+        self.azure_sandbox = AzureSandbox(settings)
 
     def get_workspace(self, ctx: RunContext[RunScope], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
         provider = ref.provider if ref else self.settings.sandbox_provider
-        selected = self.lambda_sandbox if provider == "lambda" else self.modal
+        if provider == "lambda":
+            selected = self.lambda_sandbox
+        elif provider == "azure":
+            selected = self.azure_sandbox
+        else:
+            selected = self.modal
         return selected.get_workspace(ctx, ref=ref)
 
 
