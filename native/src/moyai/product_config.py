@@ -156,6 +156,8 @@ class ProductConfig:
                 model_catalog=",".join(dict.fromkeys(
                     source.resolve_model(value) for value in source.allowed_models()
                 )),
+                artifact_provider=source.object_storage_provider,
+                azure_storage_account_url=source.azure_storage_account_url,
                 artifact_bucket=source.object_storage_bucket,
                 artifact_endpoint=source.object_storage_endpoint,
                 artifact_region=source.object_storage_region,

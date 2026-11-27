@@ -26,10 +26,16 @@ class ObjectStorage:
     def __init__(self, settings=None):
         self.settings = settings
         self.enabled = bool(settings and settings.object_storage_bucket)
-        destination = '\n'.join((settings.object_storage_endpoint, settings.object_storage_bucket,
+        self.provider = getattr(settings, 'object_storage_provider', 's3') if settings else 's3'
+        endpoint = (
+            (getattr(settings, 'azure_storage_account_url', '') or settings.object_storage_endpoint)
+            if self.provider == 'azure' and settings else (settings.object_storage_endpoint if settings else '')
+        )
+        destination = '\n'.join((endpoint, settings.object_storage_bucket,
                                  settings.object_storage_prefix)) if self.enabled else ''
         self.identity = hashlib.sha256(destination.encode()).hexdigest()[:32]
         self._client = None
+        self._credential = None
         self._lock = threading.Lock()
 
     def client(self):
@@ -38,32 +44,72 @@ class ObjectStorage:
         with self._lock:
             if self._client is None:
                 settings = self.settings
-                self._client = boto3.session.Session().client(
-                    's3', endpoint_url=settings.object_storage_endpoint or None,
-                    region_name=settings.object_storage_region,
-                    aws_access_key_id=settings.object_storage_access_key_id or None,
-                    aws_secret_access_key=settings.object_storage_secret_access_key or None,
-                    aws_session_token=settings.object_storage_session_token or None,
-                    config=Config(connect_timeout=3, read_timeout=10,
-                                  retries={'mode': 'standard', 'total_max_attempts': 3},
-                                  s3={'addressing_style': 'path'}))
+                if self.provider == 'azure':
+                    from azure.core.pipeline.policies import RetryPolicy
+                    from azure.identity import DefaultAzureCredential
+                    from azure.storage.blob import ContainerClient
+
+                    account_url = (settings.azure_storage_account_url or settings.object_storage_endpoint).rstrip('/')
+                    if settings.object_storage_secret_access_key:
+                        credential = settings.object_storage_secret_access_key
+                    else:
+                        kwargs = {}
+                        if getattr(settings, 'azure_client_id', ''):
+                            kwargs['managed_identity_client_id'] = settings.azure_client_id
+                        credential = DefaultAzureCredential(**kwargs)
+                        self._credential = credential
+                    self._client = ContainerClient(
+                        account_url=account_url,
+                        container_name=settings.object_storage_bucket,
+                        credential=credential,
+                        connection_timeout=3,
+                        read_timeout=10,
+                        retry_policy=RetryPolicy(retry_total=2),
+                    )
+                else:
+                    self._client = boto3.session.Session().client(
+                        's3', endpoint_url=settings.object_storage_endpoint or None,
+                        region_name=settings.object_storage_region,
+                        aws_access_key_id=settings.object_storage_access_key_id or None,
+                        aws_secret_access_key=settings.object_storage_secret_access_key or None,
+                        aws_session_token=settings.object_storage_session_token or None,
+                        config=Config(connect_timeout=3, read_timeout=10,
+                                      retries={'mode': 'standard', 'total_max_attempts': 3},
+                                      s3={'addressing_style': 'path'}))
             return self._client
 
     def key(self, checksum: str) -> str:
         return self.settings.object_storage_prefix + '/blobs/' + checksum
 
+    def _ref_prefix(self) -> str:
+        return 'azblob' if self.provider == 'azure' else 's3'
+
     def put(self, raw: bytes) -> str:
         checksum = hashlib.sha256(raw).hexdigest()
         try:
-            # The key derives from the full bytes: retries can only write the
-            # same content. MD5 validates transport on S3 and compatible stores.
-            self.client().put_object(
-                Bucket=self.settings.object_storage_bucket, Key=self.key(checksum), Body=raw,
-                ContentType='application/octet-stream',
-                ContentMD5=base64.b64encode(hashlib.md5(raw, usedforsecurity=False).digest()).decode())
+            if self.provider == 'azure':
+                from azure.core.exceptions import ResourceExistsError
+
+                try:
+                    self.client().upload_blob(
+                        name=self.key(checksum),
+                        data=raw,
+                        overwrite=False,
+                        content_type='application/octet-stream',
+                        validate_content=True,
+                    )
+                except ResourceExistsError:
+                    pass
+            else:
+                # The key derives from the full bytes: retries can only write the
+                # same content. MD5 validates transport on S3 and compatible stores.
+                self.client().put_object(
+                    Bucket=self.settings.object_storage_bucket, Key=self.key(checksum), Body=raw,
+                    ContentType='application/octet-stream',
+                    ContentMD5=base64.b64encode(hashlib.md5(raw, usedforsecurity=False).digest()).decode())
         except Exception:
             raise HTTPException(503, 'Private file storage is unavailable. Retry the operation.') from None
-        return f's3:{self.identity}:{checksum}'
+        return f'{self._ref_prefix()}:{self.identity}:{checksum}'
 
     def put_file(self, path: Path) -> str:
         """Upload a stable operator-owned file without a database-sized buffer."""
@@ -76,14 +122,29 @@ class ObjectStorage:
                     sha.update(chunk)
                     md5.update(chunk)
                 stream.seek(0)
-                self.client().put_object(
-                    Bucket=self.settings.object_storage_bucket, Key=self.key(sha.hexdigest()), Body=stream,
-                    ContentLength=before.st_size, ContentType='application/octet-stream',
-                    ContentMD5=base64.b64encode(md5.digest()).decode())
+                if self.provider == 'azure':
+                    from azure.core.exceptions import ResourceExistsError
+
+                    try:
+                        self.client().upload_blob(
+                            name=self.key(sha.hexdigest()),
+                            data=stream,
+                            length=before.st_size,
+                            overwrite=False,
+                            content_type='application/octet-stream',
+                            validate_content=True,
+                        )
+                    except ResourceExistsError:
+                        pass
+                else:
+                    self.client().put_object(
+                        Bucket=self.settings.object_storage_bucket, Key=self.key(sha.hexdigest()), Body=stream,
+                        ContentLength=before.st_size, ContentType='application/octet-stream',
+                        ContentMD5=base64.b64encode(md5.digest()).decode())
                 after = os.fstat(stream.fileno())
                 if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
                     raise ValueError('File changed during upload')
-            return f's3:{self.identity}:{sha.hexdigest()}'
+            return f'{self._ref_prefix()}:{self.identity}:{sha.hexdigest()}'
         except Exception:
             raise HTTPException(503, 'Private file storage is unavailable. Retry the operation.') from None
 
@@ -97,11 +158,31 @@ class ObjectStorage:
         self._consume(reference, expected_size, collect=False, expected_size=expected_size, destination=stream)
 
     def _consume(self, reference: str, limit: int, *, collect: bool, expected_size: int | None = None, destination=None) -> bytes:
-        match = re.fullmatch(r's3:([0-9a-f]{32}):([0-9a-f]{64})', reference)
-        if not self.enabled or not match or match[1] != self.identity:
+        match = re.fullmatch(r'(s3|azblob):([0-9a-f]{32}):([0-9a-f]{64})', reference)
+        if not self.enabled or not match or match[1] != self._ref_prefix() or match[2] != self.identity:
             raise HTTPException(503, 'This file requires its original private storage configuration.')
+        checksum = match[3]
         try:
-            result = self.client().get_object(Bucket=self.settings.object_storage_bucket, Key=self.key(match[2]))
+            if self.provider == 'azure':
+                downloader = self.client().download_blob(self.key(checksum))
+                content_length = downloader.size
+                if content_length > limit or (expected_size is not None and content_length != expected_size):
+                    raise ValueError('Stored object exceeds its bound')
+                sha, size, chunks = hashlib.sha256(), 0, []
+                for chunk in downloader.chunks():
+                    size += len(chunk)
+                    if size > limit:
+                        raise ValueError('Stored object exceeds its bound')
+                    sha.update(chunk)
+                    if collect:
+                        chunks.append(chunk)
+                    if destination is not None:
+                        destination.write(chunk)
+                if size != content_length or sha.hexdigest() != checksum:
+                    raise ValueError('Stored object failed integrity verification')
+                return b''.join(chunks)
+
+            result = self.client().get_object(Bucket=self.settings.object_storage_bucket, Key=self.key(checksum))
             stream = result['Body']
             try:
                 if result['ContentLength'] > limit or (expected_size is not None and result['ContentLength'] != expected_size):
@@ -118,7 +199,7 @@ class ObjectStorage:
                         destination.write(chunk)
             finally:
                 stream.close()
-            if size != result['ContentLength'] or sha.hexdigest() != match[2]:
+            if size != result['ContentLength'] or sha.hexdigest() != checksum:
                 raise ValueError('Stored object failed integrity verification')
             return b''.join(chunks)
         except Exception:
@@ -128,6 +209,8 @@ class ObjectStorage:
     def close(self) -> None:
         if self._client is not None:
             self._client.close()
+        if self._credential is not None and hasattr(self._credential, 'close'):
+            self._credential.close()
 
 
 class TemporaryDownload(FileResponse):

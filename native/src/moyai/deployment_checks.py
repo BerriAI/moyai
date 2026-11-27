@@ -47,6 +47,8 @@ def settings(values: Mapping[str, str]) -> Settings:
         temporal_queue=values["MOYAI_NATIVE_TASK_QUEUE"],
         temporal_tls=values.get("TEMPORAL_TLS", "true").lower() == "true",
         temporal_api_key=SecretStr(values.get("TEMPORAL_API_KEY", "")),
+        artifact_provider=values.get("MOYAI_ARTIFACT_PROVIDER", values.get("OBJECT_STORAGE_PROVIDER", "s3")),
+        azure_storage_account_url=values.get("AZURE_STORAGE_ACCOUNT_URL", ""),
         artifact_bucket=values["OBJECT_STORAGE_BUCKET"],
         artifact_endpoint=values.get("OBJECT_STORAGE_ENDPOINT", ""),
         artifact_region=values.get("OBJECT_STORAGE_REGION", "us-east-1"),

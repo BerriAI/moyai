@@ -318,7 +318,9 @@ async def preserve(
         if state is None:
             raise preparation_blocked("workspace_checkpoint_invalid")
         reference = json.loads(session.workspace or "null")
-        if reference != graph.workspace or (reference and reference.get("provider") not in {"modal", "lambda"}):
+        if reference != graph.workspace or (
+            reference and reference.get("provider") not in {"modal", "lambda", "azure"}
+        ):
             raise preparation_blocked("workspace_checkpoint_invalid")
         if reference and session.workspace_scope != scope.workspace_key:
             raise PermissionError("The workspace authority changed.")

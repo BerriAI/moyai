@@ -51,7 +51,7 @@ SNAPSHOT_WARNING = (
 )
 # Stay within the existing Temporal activity deadlines, leaving time to settle
 # the saved answer. The workflow's existing keepalive covers this entire window.
-CHECKPOINT_BUDGET = {"modal": 165, "lambda": 1000}
+CHECKPOINT_BUDGET = {"modal": 165, "lambda": 1000, "azure": 660}
 
 
 def transient_checkpoint_error(error: Exception) -> bool:
@@ -91,6 +91,12 @@ class ProviderSnapshots:
         self.database = database
 
     async def capture(self, reference: WorkspaceRef, *, require_live: bool) -> str:
+        if reference.provider == "azure":
+            from .azure_control import AzureControl
+            vm = await AzureControl(self.database.settings).get(reference.id)
+            await vm.running()
+            identity, _ = await vm.checkpoint()
+            return identity
         if reference.provider == "lambda":
             from .lambda_control import LambdaControl
             vm = await LambdaControl(self.database.settings).get(reference.id)
@@ -110,7 +116,7 @@ class AnswerSettlement:
             await self.settle(turn_id)
             return
         ref = TypeAdapter(WorkspaceRef).validate_python(reference)
-        if ref.provider not in {"modal", "lambda"}:
+        if ref.provider not in {"modal", "lambda", "azure"}:
             # Local workspaces are used only by deterministic supplementary tests.
             await self.settle(turn_id)
             return
@@ -159,7 +165,9 @@ class AnswerSettlement:
         if deferred and scope.background_delegation:
             result_identity["background_agents"] = scope.background_agents
         fingerprint = hashlib.sha256(json.dumps(result_identity, sort_keys=True).encode()).hexdigest()
-        checkpointing = checkpoint_workspace and bool(workspace and workspace.get("provider") in {"modal", "lambda"})
+        checkpointing = checkpoint_workspace and bool(
+            workspace and workspace.get("provider") in {"modal", "lambda", "azure"}
+        )
         async with self.database.sessions.begin() as db:
             turn = await db.get(Turn, scope.turn_id)
             session = await db.get(Session, scope.session_id)
@@ -298,7 +306,10 @@ class AnswerSettlement:
                 session.snapshot = saved.model_dump_json()
             await db.execute(delete(ComputerOperation).where(ComputerOperation.session_id == session.id))
             lease_seconds = (
-                database.settings.lambda_checkpoint_timeout + 120 if reference["provider"] == "lambda" else 240
+                database.settings.lambda_checkpoint_timeout + 120
+                if reference["provider"] == "lambda"
+                else 720 if reference["provider"] == "azure"
+                else 240
             )
             db.add(ComputerOperation(session_id=session.id, identity=identity, expires_at=int(time.time()) + lease_seconds))
             expected, revision = session.snapshot, session.revision

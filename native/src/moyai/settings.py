@@ -138,6 +138,13 @@ class Settings(BaseSettings):
     slack_signing_secret: SecretStr = Field(default=SecretStr(""), validation_alias="SLACK_SIGNING_SECRET")
     slack_bot_token: SecretStr = Field(default=SecretStr(""), validation_alias="SLACK_BOT_TOKEN")
     slack_team_id: str = Field(default="", validation_alias="SLACK_TEAM_ID")
+    artifact_provider: Literal["s3", "azure"] = Field(
+        default="s3",
+        validation_alias=AliasChoices("MOYAI_ARTIFACT_PROVIDER", "OBJECT_STORAGE_PROVIDER"),
+    )
+    azure_storage_account_url: str = Field(
+        default="", validation_alias="AZURE_STORAGE_ACCOUNT_URL",
+    )
     artifact_bucket: str = Field(default="", validation_alias="MOYAI_ARTIFACT_BUCKET")
     artifact_endpoint: str = Field(default="", validation_alias="MOYAI_ARTIFACT_ENDPOINT")
     artifact_region: str = Field(default="us-east-1", validation_alias="MOYAI_ARTIFACT_REGION")
@@ -188,6 +195,26 @@ class Settings(BaseSettings):
                 or parsed.hostname.endswith((".svc", ".svc.cluster.local"))
             ):
                 raise ValueError("Trace endpoints require HTTPS outside loopback or cluster service addresses.")
+        return self
+
+    @model_validator(mode="after")
+    def azure_storage_configuration(self) -> Settings:
+        if self.artifact_provider == "azure" and self.artifact_bucket:
+            endpoint = self.azure_storage_account_url or self.artifact_endpoint
+            if not endpoint:
+                raise ValueError(
+                    "Azure object storage requires AZURE_STORAGE_ACCOUNT_URL or MOYAI_ARTIFACT_ENDPOINT."
+                )
+            parsed = urlsplit(endpoint)
+            local = parsed.hostname in {"127.0.0.1", "localhost", "::1"}
+            if (
+                not parsed.hostname or parsed.username is not None or parsed.password is not None
+                or parsed.query or parsed.fragment or "\\" in endpoint
+                or any(ord(char) <= 32 or ord(char) == 127 for char in endpoint)
+                or (parsed.scheme != "https" and not (local and parsed.scheme == "http"))
+            ):
+                raise ValueError("Azure storage account URL must be an HTTPS origin without credentials.")
+            _ = parsed.port
         return self
 
     @model_validator(mode="after")

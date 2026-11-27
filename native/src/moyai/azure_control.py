@@ -71,6 +71,22 @@ def parse_azure_identity(settings: Settings, identity: str) -> str:
     return sandbox_id
 
 
+def parse_azure_snapshot(settings: Settings, checkpoint: str) -> str:
+    parts = checkpoint.split(":")
+    if len(parts) != 5:
+        raise ValueError("Invalid Azure snapshot identity")
+    kind, tag, location, group, snapshot_id = parts
+    if (
+        kind != "azure"
+        or tag != "snapshot"
+        or location != settings.azure_location
+        or group != settings.azure_sandbox_group
+        or not snapshot_id
+    ):
+        raise ValueError("Checkpoint belongs to another Azure sandbox group")
+    return snapshot_id
+
+
 class AzureControl:
     def __init__(self, settings: Settings):
         self.settings = settings
@@ -150,6 +166,19 @@ class AzureControl:
         sandbox = await self.get_sandbox(sandbox_id)
         return AzureVM(self, sandbox)
 
+    async def verify_snapshot(self, snapshot_id: str) -> None:
+        credential = self._credential()
+        client = self._group_client(credential)
+        try:
+            snap = await client.get_snapshot(snapshot_id)
+            if not snap.id or (snap.status and snap.status not in {"Succeeded", "Ready", "Available"}):
+                raise ValueError(f"Azure sandbox snapshot is not ready: {snap.status}")
+        except HttpResponseError as error:
+            raise self._translate_error("get_snapshot", error) from None
+        finally:
+            await client.close()
+            await credential.close()
+
     async def create(
         self,
         name: str,
@@ -159,7 +188,13 @@ class AzureControl:
     ) -> AzureVM:
         """Launch label lookup resolves lost create replies across Temporal workers."""
         started = time.perf_counter()
-        launch_key = hashlib.sha256(name.encode()).hexdigest()[:32]
+        snapshot_id: str | None = None
+        if checkpoint:
+            snapshot_id = parse_azure_snapshot(self.settings, checkpoint)
+            await self.verify_snapshot(snapshot_id)
+        launch_key = hashlib.sha256(
+            f"{name}:{snapshot_id or ''}".encode() if snapshot_id else name.encode()
+        ).hexdigest()[:32]
         existing = [
             sb for sb in await self.list_by_launch_key(launch_key)
             if sb.id and sb.state not in TERMINAL_STATES
@@ -178,8 +213,8 @@ class AzureControl:
             "auto_suspend_mode": "Memory",
             "labels": {LAUNCH_LABEL: launch_key},
         }
-        if checkpoint:
-            kwargs["snapshot_id"] = checkpoint
+        if snapshot_id:
+            kwargs["snapshot_id"] = snapshot_id
             kwargs["disk"] = None
         elif self.settings.azure_sandbox_disk_id:
             kwargs["disk_id"] = self.settings.azure_sandbox_disk_id
@@ -348,7 +383,7 @@ class AzureVM:
         }
 
     async def checkpoint(self) -> tuple[str, dict[str, Any]]:
-        """Capture a native ACA Sandbox snapshot (hook ready for Phase 2 settlement)."""
+        """Capture and verify a native ACA Sandbox snapshot."""
         async with self.lock:
             started = time.perf_counter()
             name = "moyai-" + uuid4().hex[:16]
@@ -361,8 +396,16 @@ class AzureVM:
                 return await poller.result()
 
             snap = await self._with_sandbox_client("begin_create_snapshot", _snap)
+            if not snap.id:
+                raise RuntimeError("Azure sandbox snapshot returned an empty identifier")
+            await self.control.verify_snapshot(snap.id)
             elapsed = time.perf_counter() - started
-            return snap.id, {"total_seconds": elapsed}
+            canonical = (
+                f"azure:snapshot:{self.control.settings.azure_location}:"
+                f"{self.control.settings.azure_sandbox_group}:{snap.id}"
+            )
+            logger.info("Azure ACA snapshot completed: %s", json.dumps({"total_seconds": elapsed}))
+            return canonical, {"total_seconds": elapsed}
 
 
 async def _await_poller(poller_coro: Any) -> Any:
