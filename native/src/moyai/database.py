@@ -324,7 +324,7 @@ class Database:
         if session is None or session.deleted:
             raise HTTPException(404, "Conversation not found.")
         await self.responsibilities.read_authority(db, actor, session)
-        bot = await self.bot_execution.require_session(db, actor, session_id)
+        bot = await self.bot_execution.require_session(db, actor, session_id) if session.surface == "bot" else None
         if bot is None and session.surface == "bot":
             raise HTTPException(404, "Conversation not found.")
         if bot is None and session.visibility == "private" and session.owner_id != actor.id:
