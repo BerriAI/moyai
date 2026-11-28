@@ -10,8 +10,8 @@ after(async () => { await browser?.close(); await fixture?.close(); });
 async function open(t, options = {}) {
   fixture.reset();
   const state = {
-    status: 200, sessionStatus: 200, postStatus: 202, inputs: [], unexpected: [], turns: [], messages: [], opens: 0,
-    role: options.role ?? "coordinator", canSend: !options.role || options.role === "coordinator",
+    status: 200, sessionStatus: 200, postStatus: 202, inputs: [], inputPaths: [], unexpected: [], turns: [], messages: [], opens: 0,
+    role: options.role ?? "coordinator", canSend: options.readOnly !== true,
     bot: { id: "release-bot", owner_id: "creator", name: "Release helper", description: "Keep the release on track.",
       avatar: "moyai", state: "active", revision: 1, shared: true, can_archive: false,
       permissions: { can_use: true, can_configure: false, can_share: false },
@@ -41,6 +41,7 @@ async function open(t, options = {}) {
         return json(state.session);
       }
       if (path.endsWith("/messages")) {
+        state.inputPaths.push(path);
         state.inputs.push(request.postDataJSON());
         if (state.postStatus !== 202) return json({ detail: "Admission temporarily unavailable." }, state.postStatus);
         const body = state.inputs.at(-1);
@@ -133,8 +134,18 @@ test("Pause disables new work without dropping the draft; use revocation clears 
   assert.equal(state.inputs.length, 0);
 });
 
-test("Managed child chat offers history and coordinator navigation without the ordinary sender path", async t => {
+test("Managed child replies use their own bot session endpoint and retain human attribution", async t => {
   const { page, state, input } = await open(t, { role: "child", direct: true });
+  await input.fill("Explain your result.");
+  await input.press("Enter");
+  await page.locator(".message.user").filter({ hasText: "Explain your result." }).waitFor();
+  assert.deepEqual(state.inputPaths, ["/api/bots/release-bot/sessions/bot-chat/messages"]);
+  assert.deepEqual(Object.keys(state.inputs[0]).sort(), ["attachments", "prompt", "request_key"]);
+  assert.deepEqual(state.unexpected, []);
+});
+
+test("An older bot generation is readable but cannot receive a new follow-up", async t => {
+  const { page, state, input } = await open(t, { role: "child", readOnly: true, direct: true });
   await page.getByRole("link", { name: "Open bot chat", exact: true }).waitFor();
   assert.equal(await input.getAttribute("contenteditable"), "false");
   assert.equal(await page.getByRole("button", { name: "Send message", exact: true }).isEnabled(), false);

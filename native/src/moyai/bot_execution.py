@@ -51,11 +51,12 @@ class BotExecution:
 
     async def submit(
         self, actor: User, bot_id: str, body: NewMessage, *, received_at: str | None = None,
+        session_id: str | None = None,
     ) -> Turn:
         """Publish the input receipt, native turn and authority in one transaction."""
         body.validate_event(actor.id)
         async with self.database._admission_session(None) as db:
-            admitted = await self.admit(db, actor, bot_id, body)
+            admitted = await self.admit(db, actor, bot_id, body, session_id=session_id)
             if isinstance(admitted, Turn):
                 return admitted
             return await self.database.admission.submit(
@@ -111,7 +112,7 @@ class BotExecution:
             role="coordinator" if link.role == "coordinator" else "child",
             can_send=bool(
                 bot.state == "active" and state is not None and link.audience == "web"
-                and link.role == "coordinator" and state.session_id == session_id
+                and (link.role == "child" or state.session_id == session_id)
                 and state.generation == link.generation
             ),
         )
@@ -166,7 +167,8 @@ class BotExecution:
         return session
 
     async def admit(
-        self, db: AsyncSession, actor: User, bot_id: str, body: NewMessage,
+        self, db: AsyncSession, actor: User, bot_id: str, body: NewMessage, *,
+        session_id: str | None = None,
     ) -> AdmittedBotInput | Turn:
         """Called inside the existing turn admission transaction, never after it."""
         if body.connections or body.model is not None or body.source != {"kind": "web"}:
@@ -193,12 +195,30 @@ class BotExecution:
             turn = await db.get(Turn, existing.turn_id)
             if turn is None or turn.actor_id != actor.id:
                 raise PermissionError("The original bot input receipt is unavailable.")
+            original = await db.get(BotSession, turn.session_id)
+            if (
+                original is None or original.bot_id != bot.id
+                or (turn.session_id != session_id if session_id else original.role != "coordinator")
+            ):
+                raise HTTPException(409, "This bot request identity belongs to another conversation.")
             return turn
         if bot.state != "active":
             raise HTTPException(409, "Resume this bot before sending a message.")
         session = await self.coordinator(db, actor, bot)
         state = await db.get(BotRuntimeState, bot.id)
         assert state is not None
+        if session_id is not None and session_id != session.id:
+            session = await self.database.allowed_session(db, session_id, actor)
+            link = await db.get(BotSession, session.id, populate_existing=True)
+            if link is None or link.bot_id != bot.id or link.role != "child":
+                raise HTTPException(404, "Bot conversation not found.")
+            if (
+                link.generation != state.generation or link.audience != "web"
+                or session.surface != "bot" or session.visibility != "private"
+                or session.owner_id != state.payer_id or session.archived
+            ):
+                raise HTTPException(409, "This bot conversation no longer accepts web messages.")
+            await self.require_child(db, link)
         resources = await self.database.bot_resources.capture(db, bot.id)
         resolved = await self.database.bot_resources.resolve(db, bot.id, resources)
         receipt = BotInputReceipt(
@@ -218,6 +238,20 @@ class BotExecution:
             "instructions": self.database.security.unseal(bot.instructions).decode(),
         }, ensure_ascii=False)
         return AdmittedBotInput(session.id, authority, instructions, [item.grant for item in resolved])
+
+    async def require_child(self, db: AsyncSession, link: BotSession) -> None:
+        """Human follow-ups keep existing child ownership, without generated authority."""
+        from .delegation_models import DelegatedSession
+        delegated = await db.get(DelegatedSession, link.session_id, populate_existing=True)
+        parent = await db.get(BotSession, link.parent_session_id) if link.parent_session_id else None
+        initial = await db.get(BotTurnAuthority, delegated.initial_turn_id) if delegated else None
+        if (
+            delegated is None or parent is None or initial is None or link.role != "child"
+            or parent.bot_id != link.bot_id or initial.bot_id != link.bot_id
+            or parent.audience != link.audience or parent.generation != link.generation
+            or delegated.parent_session_id != link.parent_session_id
+        ):
+            raise PermissionError("This bot child has no original delegation.")
 
     async def bind(self, db: AsyncSession, turn: Turn, admitted: AdmittedBotInput) -> None:
         receipt = await db.get(BotInputReceipt, admitted.authority.input_id)
@@ -292,8 +326,12 @@ class BotExecution:
         ):
             raise PermissionError("The bot's original input and session authority do not match.")
         if receipt.source == "web":
-            if receipt.parent_turn_id is not None or link.role != "coordinator":
-                raise PermissionError("A web input needs the bot's coordinator.")
+            if receipt.parent_turn_id is not None or link.audience != "web":
+                raise PermissionError("A web input requires its own bot admission.")
+            if link.role == "child":
+                await self.require_child(db, link)
+            elif link.role != "coordinator":
+                raise PermissionError("This bot conversation does not accept web input.")
         else:
             parent = await db.get(Turn, receipt.parent_turn_id) if receipt.parent_turn_id else None
             parent_binding = await db.get(BotTurnAuthority, parent.id) if parent else None

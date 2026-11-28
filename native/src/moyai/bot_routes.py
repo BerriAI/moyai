@@ -38,6 +38,14 @@ def routes(runtime, actor) -> APIRouter:
             user, bot_id, body, received_at=request.state.moyai_received_at,
         )))
 
+    @router.post("/api/bots/{bot_id}/sessions/{session_id}/messages", status_code=202, operation_id="createBotSessionMessage")
+    async def session_message(
+        bot_id: str, session_id: str, body: NewMessage, request: Request, user: User = Depends(actor),
+    ) -> TurnView:
+        return TurnView.model_validate(turn_view(await runtime.database.bot_execution.submit(
+            user, bot_id, body, session_id=session_id, received_at=request.state.moyai_received_at,
+        )))
+
     @router.get("/api/bot-connections/given", operation_id="listGivenBotConnections")
     async def given_connections(user: User = Depends(actor)) -> list[BotConnectionAccess]:
         return await resources.given(user)

@@ -16,9 +16,27 @@ from moyai.bot_resource_models import BotConnectionGrant
 from moyai.bot_resources import BotConnectionAuthority
 from moyai.models import Connection
 from moyai.product_connections import ProductConnections
+from moyai.product_routes import ProductReadService, Reader
 
 admitted_product = authority.admitted_product
 pytestmark = pytest.mark.skipif(not os.getenv("MOYAI_TEST_POSTGRES"), reason="Disposable PostgreSQL required.")
+
+
+async def test_canonical_bot_detail_has_bot_controls_and_stays_out_of_personal_history(admitted_product):
+    product = admitted_product
+    bot = await product.database.bots.create(
+        product.actor, BotCreate(request_key="history", name="Release helper"),
+    )
+    session = await product.database.bot_execution.open(product.actor, bot.bot.id)
+    service = ProductReadService(SimpleNamespace(database=product.database, product_identity=product.adapter))
+    reader = Reader(product.actor, product.principal)
+    detail = (await service.detail(reader, session.id, "native"))["session"]
+    assert detail["id"] == session.id and detail["can_manage"] is False
+    assert detail["capabilities"]["rename"] is False
+    assert (await service.listing(reader, source="native"))["sessions"] == []
+    await authority.demote(product)
+    with pytest.raises(HTTPException):
+        await service.detail(reader, session.id, "native")
 
 
 async def test_bots_preserve_canonical_ids_and_reject_stale_identity(admitted_product):

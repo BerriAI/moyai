@@ -15,7 +15,7 @@ import "@/theme.css"
 import "./style.css"
 import "./product-shell.css"
 import { csrfToken, setCsrf } from "./api"
-import { createBotMessage, getMe, listPullRequestStatuses, startGoogleSignIn, startOktaSignIn, type Me, type PullRequestStatus } from "./generated/api"
+import { createBotMessage, createBotSessionMessage, getMe, listPullRequestStatuses, startGoogleSignIn, startOktaSignIn, type Me, type PullRequestStatus } from "./generated/api"
 import { cancelQueuedTurn, createSession, createSessionAnswer, createSessionMessage, getAuthConfig, getSession, listConnections, listSessions, loginWithPassword, logout, retrySlackDelivery, steerQueuedTurn, stopSession, updateQueuedTurn, type AuthConfig, type ConnectionView, type PendingRequests as Pending } from "./generated/api"
 import { listHistorySessions, searchHistory } from "./generated/api"
 import { downloadDebugTrace } from "./debug-trace"
@@ -651,7 +651,9 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
     if (lastRequest.current?.payload !== serialized) lastRequest.current = { payload: serialized, key: crypto.randomUUID() }
     try {
       const { data: turn } = bot
-        ? await createBotMessage({ path: { bot_id: bot.id }, body: { ...body, request_key: lastRequest.current.key } })
+        ? botConversation?.role === "child"
+          ? await createBotSessionMessage({ path: { bot_id: bot.id, session_id: id }, body: { ...body, request_key: lastRequest.current.key } })
+          : await createBotMessage({ path: { bot_id: bot.id }, body: { ...body, request_key: lastRequest.current.key } })
         : await createSessionMessage({ path: { session_id: id }, body: { ...body, request_key: lastRequest.current.key } })
       if (!current()) return
       conversation.acceptMessage(turn, prompt, attachments, body.reply_to)
@@ -817,8 +819,9 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
           {isBot && <p className="composer-hint" role="status">{sendBlocked
             ? bot?.state === "paused" ? "This bot is paused. Resume it in Bot settings to send a message."
               : bot?.state === "archived" ? "This bot is archived. Its conversation remains available to people with access."
-              : "This managed session is read only. Send follow-ups in the bot’s main chat."
-            : "Uses this bot’s granted accounts and memory. New messages wait for its current task."}
+              : "This session no longer accepts messages. Open the bot’s current chat to follow up."
+            : botConversation?.role === "child" ? "Replies continue this managed session using the bot’s granted accounts and memory."
+              : "Uses this bot’s granted accounts and memory. New messages wait for its current task."}
             {sendBlocked && bot && <a href={`#bots/${bot.id}/chat`}>Open bot chat</a>}
           </p>}
           {session.surface === "slack" && <p className="composer-hint slack-conversation-hint"><img src={slackLogo} width={14} height={14} alt="Slack" /> Messages and replies appear in the linked Slack conversation.</p>}

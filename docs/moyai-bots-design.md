@@ -47,7 +47,7 @@ check with the configured development model saved memory, recalled it under a
 separate sign-in, kept another bot isolated, and attributed inference to the
 creator. The Bots inventory opens the existing Conversation interface with
 bot-specific submission and settings navigation. Direct session links retain
-bot context, shared users can open managed child history, and paused/archive
+bot context, shared users can open and reply to managed child conversations, and paused/archive
 states disable new input without discarding drafts. Personal model, account,
 skill and goal controls are not exposed in the bot composer. Standalone
 personal-secret, skill-management and automation tools are excluded until they
@@ -57,8 +57,12 @@ Slack setup remain required work.
 The current web policy lets bot users stop its work; approval responses retain
 the original sender. Membership or lifecycle changes invalidate captured work.
 These are Moyai policies where Devin's documentation does not settle the detail.
-Bot input is queued while work is running; live steering and direct child
-follow-ups need bot-specific admission before being exposed. Recycle, bot-owned
+Bot input is queued while work is running. Human child follow-ups use a dedicated
+bot admission route, preserve their sender and the original delegation report,
+and cannot cross bot, audience, or runtime generations. Unified history detail
+reads recheck bot use permission, while ordinary listings and search omit bot
+sessions and ordinary rename/move/pin controls are unavailable. Live steering
+still needs bot-specific controls. Recycle, bot-owned
 automations/secrets, usage limits, and Slack audience admission remain unfinished.
 
 Archiving is separate from configuration: the current controls reserve it for
@@ -310,6 +314,10 @@ Slack documents `apps.manifest.create` with configuration-token requirements.
 The managed permissions method has eligibility restrictions, only applies
 before installation, and exposes coarser permissions than Moyai's bot ACL.
 It therefore cannot replace application-side sender authorization. [E4–E6]
+Slack explicitly reserves `managed_apps:install` for partners; ordinary developers
+cannot request that scope. The supported fallback must retain each bot's actual
+app identity and individual OAuth installation, rather than imply automatic
+managed-app authorization is available. [E7]
 
 Route verified events by enterprise/workspace/app installation identity.
 Do not select a bot from user-controlled display text. Tokens, signing secrets,
@@ -412,6 +420,7 @@ candidate acceptance scenarios.
 * [E4 — Slack app manifests](https://docs.slack.dev/reference/methods/apps.manifest.create/)
 * [E5 — Managed app permissions](https://docs.slack.dev/reference/methods/apps.managed.permissions.set/)
 * [E6 — Bolt for Python OAuth](https://docs.slack.dev/tools/bolt-python/concepts/authenticating-oauth/)
+* [E7 — Managed app installation scope](https://docs.slack.dev/reference/scopes/managed_apps.install/)
 
 Code evidence: `docs/architecture.md`, `docs/personal-dot.md`,
 `native/src/moyai/{contracts,product_identity,turn_admission,database,agent,delegation,delegation_authority,product_connections,product_connector_execution,product_memory_store,stores,product_slack,tracing}.py`,

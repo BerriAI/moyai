@@ -199,10 +199,16 @@ class ProductReadService:
         child = select(delegation.session_id).where(delegation.session_id == session.id).exists()
         return or_(ownership if private else false(), and_(child, or_(ownership, linked)))
 
-    def visible(self, reader: Reader, *, deleted: bool = False):
+    def visible(self, reader: Reader, *, deleted: bool = False, include_bots: bool = False):
         from .responsibilities import ordinary_session
         access = or_(self.private_candidate(reader), Session.visibility == "shared")
+        # Bot history lives in Bots. An explicit detail read may be a shared
+        # bot user's deep link; native_recheck still verifies its live use ACL.
+        if include_bots and not deleted:
+            access = or_(access, Session.surface == "bot")
         clauses = [Session.deleted.is_(deleted), access, ordinary_session()]
+        if not include_bots:
+            clauses.append(Session.surface != "bot")
         if not deleted:
             root = aliased(Session)
             membership = select(SwarmMember.session_id).where(SwarmMember.session_id == Session.id)
@@ -302,13 +308,17 @@ class ProductReadService:
             "read_only": False, "pinned": bool(view["pinned"]), "folder": view["folder"] or "",
             "unread": bool(marked or new_messages), "workspace": None, "save_warning": None,
             "capabilities": {
-                "read": not view["deleted"], "continue": not view["deleted"],
-                "rename": not view["deleted"], "move": not view["deleted"], "pin": not view["deleted"],
+                "read": not view["deleted"], "continue": not view["deleted"] and view["surface"] != "bot",
+                "rename": not view["deleted"] and view["surface"] != "bot",
+                "move": not view["deleted"] and view["surface"] != "bot",
+                "pin": not view["deleted"] and view["surface"] != "bot",
             },
         })
         return sourced(view, "native")
 
-    async def native_recheck(self, reader: Reader, ids: list[str], *, deleted: bool = False) -> set[str]:
+    async def native_recheck(
+        self, reader: Reader, ids: list[str], *, deleted: bool = False, include_bots: bool = False,
+    ) -> set[str]:
         await self.current(reader)
         await self.runtime.database.prefetch_session_audiences(reader.user, ids, deleted=deleted)
         mapped: dict[str, str] = {}
@@ -322,7 +332,7 @@ class ProductReadService:
                 DelegatedSession, DelegatedSession.session_id == Session.id,
             ).outerjoin(
                 member, member.session_id == Session.id,
-            ).where(self.visible(reader, deleted=deleted), Session.id.in_(ids)))).mappings().all()
+            ).where(self.visible(reader, deleted=deleted, include_bots=include_bots), Session.id.in_(ids)))).mappings().all()
             valid = {row["id"] for row in rows}
             for row in rows:
                 # Ordinary web sessions have no inherited/provider audience.
@@ -678,13 +688,13 @@ class ProductReadService:
             async with self.runtime.database.sessions() as db:
                 await prepare_history_query(db)
                 row = (await db.execute(self.native_query(reader).where(
-                    self.visible(reader), Session.id == run_id,
+                    self.visible(reader, include_bots=True), Session.id == run_id,
                 ))).mappings().first()
-            if row is None or run_id not in await self.native_recheck(reader, [run_id]):
+            if row is None or run_id not in await self.native_recheck(reader, [run_id], include_bots=True):
                 raise HTTPException(404, "Conversation not found.")
             result = {"session": self.native_view(row)}
             async with self.runtime.database.sessions() as db:
-                result["session"]["can_manage"] = await self.runtime.database.same_person(db, reader.user, row["owner_id"])
+                result["session"]["can_manage"] = row["surface"] != "bot" and await self.runtime.database.same_person(db, reader.user, row["owner_id"])
                 result["session"]["capabilities"]["rename"] = result["session"]["can_manage"]
         await self.current(reader)
         return result

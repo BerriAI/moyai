@@ -13479,6 +13479,40 @@ export type CreateBotMessageResponses = {
 
 export type CreateBotMessageResponse = CreateBotMessageResponses[keyof CreateBotMessageResponses];
 
+export type CreateBotSessionMessageData = {
+    body: NewMessage;
+    path: {
+        /**
+         * Bot Id
+         */
+        bot_id: string;
+        /**
+         * Session Id
+         */
+        session_id: string;
+    };
+    query?: never;
+    url: '/api/bots/{bot_id}/sessions/{session_id}/messages';
+};
+
+export type CreateBotSessionMessageErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type CreateBotSessionMessageError = CreateBotSessionMessageErrors[keyof CreateBotSessionMessageErrors];
+
+export type CreateBotSessionMessageResponses = {
+    /**
+     * Successful Response
+     */
+    202: TurnView;
+};
+
+export type CreateBotSessionMessageResponse = CreateBotSessionMessageResponses[keyof CreateBotSessionMessageResponses];
+
 export type GetBotSettingsData = {
     body?: never;
     path: {
