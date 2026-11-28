@@ -2646,6 +2646,262 @@ export type BillingUserTotals = {
 };
 
 /**
+ * BotControl
+ */
+export type BotControl = {
+    /**
+     * Action
+     */
+    action: 'pause' | 'resume' | 'archive' | 'unarchive';
+    /**
+     * Revision
+     */
+    revision: number;
+};
+
+/**
+ * BotCreate
+ */
+export type BotCreate = {
+    /**
+     * Avatar
+     */
+    avatar?: 'moyai' | 'spark' | 'code' | 'compass';
+    /**
+     * Description
+     */
+    description?: string;
+    /**
+     * Instructions
+     */
+    instructions?: string;
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * Request Key
+     */
+    request_key: string;
+};
+
+/**
+ * BotEdit
+ */
+export type BotEdit = {
+    /**
+     * Avatar
+     */
+    avatar: 'moyai' | 'spark' | 'code' | 'compass';
+    /**
+     * Description
+     */
+    description: string;
+    /**
+     * Instructions
+     */
+    instructions: string;
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * Revision
+     */
+    revision: number;
+};
+
+/**
+ * BotList
+ */
+export type BotList = {
+    /**
+     * Items
+     */
+    items: Array<BotSummary>;
+};
+
+/**
+ * BotMember
+ */
+export type BotMember = {
+    /**
+     * Creator
+     */
+    creator: boolean;
+    /**
+     * Name
+     */
+    name: string;
+    permissions: BotPermissionsOutput;
+    /**
+     * User Id
+     */
+    user_id: string;
+    /**
+     * Username
+     */
+    username: string;
+};
+
+/**
+ * BotMemberEdit
+ */
+export type BotMemberEdit = {
+    /**
+     * Acknowledge History
+     */
+    acknowledge_history?: boolean;
+    permissions: BotPermissionsInput;
+    /**
+     * Revision
+     */
+    revision: number;
+    /**
+     * Username
+     */
+    username: string;
+};
+
+/**
+ * BotMemberRemove
+ */
+export type BotMemberRemove = {
+    /**
+     * Revision
+     */
+    revision: number;
+    /**
+     * User Id
+     */
+    user_id: string;
+};
+
+/**
+ * BotPermissions
+ */
+export type BotPermissionsInput = {
+    /**
+     * Can Configure
+     */
+    can_configure?: boolean;
+    /**
+     * Can Share
+     */
+    can_share?: boolean;
+    /**
+     * Can Use
+     */
+    can_use?: boolean;
+};
+
+/**
+ * BotPermissions
+ */
+export type BotPermissionsOutput = {
+    /**
+     * Can Configure
+     */
+    can_configure: boolean;
+    /**
+     * Can Share
+     */
+    can_share: boolean;
+    /**
+     * Can Use
+     */
+    can_use: boolean;
+};
+
+/**
+ * BotSettings
+ */
+export type BotSettings = {
+    bot: BotSummary;
+    /**
+     * Creator Name
+     */
+    creator_name: string;
+    /**
+     * Instructions
+     */
+    instructions: string;
+};
+
+/**
+ * BotSharing
+ */
+export type BotSharing = {
+    /**
+     * Bot Id
+     */
+    bot_id: string;
+    /**
+     * Exposure
+     */
+    exposure: Array<string>;
+    /**
+     * Members
+     */
+    members: Array<BotMember>;
+    /**
+     * Revision
+     */
+    revision: number;
+};
+
+/**
+ * BotSummary
+ */
+export type BotSummary = {
+    /**
+     * Avatar
+     */
+    avatar: 'moyai' | 'spark' | 'code' | 'compass';
+    /**
+     * Can Archive
+     */
+    can_archive: boolean;
+    /**
+     * Created At
+     */
+    created_at: string;
+    /**
+     * Description
+     */
+    description: string;
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * Owner Id
+     */
+    owner_id: string;
+    permissions: BotPermissionsOutput;
+    /**
+     * Revision
+     */
+    revision: number;
+    /**
+     * Shared
+     */
+    shared: boolean;
+    /**
+     * State
+     */
+    state: 'active' | 'paused' | 'archived';
+    /**
+     * Updated At
+     */
+    updated_at: string;
+};
+
+/**
  * BrowserActionResult
  */
 export type BrowserActionResult = {
@@ -12712,6 +12968,271 @@ export type StartOktaSignInResponses = {
 };
 
 export type StartOktaSignInResponse = StartOktaSignInResponses[keyof StartOktaSignInResponses];
+
+export type ListBotsData = {
+    body?: never;
+    path?: never;
+    query?: {
+        /**
+         * Archived
+         */
+        archived?: boolean;
+    };
+    url: '/api/bots';
+};
+
+export type ListBotsErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ListBotsError = ListBotsErrors[keyof ListBotsErrors];
+
+export type ListBotsResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotList;
+};
+
+export type ListBotsResponse = ListBotsResponses[keyof ListBotsResponses];
+
+export type CreateBotData = {
+    body: BotCreate;
+    path?: never;
+    query?: never;
+    url: '/api/bots';
+};
+
+export type CreateBotErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type CreateBotError = CreateBotErrors[keyof CreateBotErrors];
+
+export type CreateBotResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotSettings;
+};
+
+export type CreateBotResponse = CreateBotResponses[keyof CreateBotResponses];
+
+export type GetBotData = {
+    body?: never;
+    path: {
+        /**
+         * Bot Id
+         */
+        bot_id: string;
+    };
+    query?: never;
+    url: '/api/bots/{bot_id}';
+};
+
+export type GetBotErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type GetBotError = GetBotErrors[keyof GetBotErrors];
+
+export type GetBotResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotSummary;
+};
+
+export type GetBotResponse = GetBotResponses[keyof GetBotResponses];
+
+export type ControlBotData = {
+    body: BotControl;
+    path: {
+        /**
+         * Bot Id
+         */
+        bot_id: string;
+    };
+    query?: never;
+    url: '/api/bots/{bot_id}/control';
+};
+
+export type ControlBotErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ControlBotError = ControlBotErrors[keyof ControlBotErrors];
+
+export type ControlBotResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotSummary;
+};
+
+export type ControlBotResponse = ControlBotResponses[keyof ControlBotResponses];
+
+export type SetBotMemberData = {
+    body: BotMemberEdit;
+    path: {
+        /**
+         * Bot Id
+         */
+        bot_id: string;
+    };
+    query?: never;
+    url: '/api/bots/{bot_id}/members';
+};
+
+export type SetBotMemberErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type SetBotMemberError = SetBotMemberErrors[keyof SetBotMemberErrors];
+
+export type SetBotMemberResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotSharing;
+};
+
+export type SetBotMemberResponse = SetBotMemberResponses[keyof SetBotMemberResponses];
+
+export type RemoveBotMemberData = {
+    body: BotMemberRemove;
+    path: {
+        /**
+         * Bot Id
+         */
+        bot_id: string;
+    };
+    query?: never;
+    url: '/api/bots/{bot_id}/members/remove';
+};
+
+export type RemoveBotMemberErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type RemoveBotMemberError = RemoveBotMemberErrors[keyof RemoveBotMemberErrors];
+
+export type RemoveBotMemberResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotSharing;
+};
+
+export type RemoveBotMemberResponse = RemoveBotMemberResponses[keyof RemoveBotMemberResponses];
+
+export type GetBotSettingsData = {
+    body?: never;
+    path: {
+        /**
+         * Bot Id
+         */
+        bot_id: string;
+    };
+    query?: never;
+    url: '/api/bots/{bot_id}/settings';
+};
+
+export type GetBotSettingsErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type GetBotSettingsError = GetBotSettingsErrors[keyof GetBotSettingsErrors];
+
+export type GetBotSettingsResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotSettings;
+};
+
+export type GetBotSettingsResponse = GetBotSettingsResponses[keyof GetBotSettingsResponses];
+
+export type UpdateBotSettingsData = {
+    body: BotEdit;
+    path: {
+        /**
+         * Bot Id
+         */
+        bot_id: string;
+    };
+    query?: never;
+    url: '/api/bots/{bot_id}/settings';
+};
+
+export type UpdateBotSettingsErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type UpdateBotSettingsError = UpdateBotSettingsErrors[keyof UpdateBotSettingsErrors];
+
+export type UpdateBotSettingsResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotSettings;
+};
+
+export type UpdateBotSettingsResponse = UpdateBotSettingsResponses[keyof UpdateBotSettingsResponses];
+
+export type GetBotSharingData = {
+    body?: never;
+    path: {
+        /**
+         * Bot Id
+         */
+        bot_id: string;
+    };
+    query?: never;
+    url: '/api/bots/{bot_id}/sharing';
+};
+
+export type GetBotSharingErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type GetBotSharingError = GetBotSharingErrors[keyof GetBotSharingErrors];
+
+export type GetBotSharingResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotSharing;
+};
+
+export type GetBotSharingResponse = GetBotSharingResponses[keyof GetBotSharingResponses];
 
 export type ListConnectionsData = {
     body?: never;

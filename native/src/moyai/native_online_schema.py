@@ -52,6 +52,7 @@ DOT_SLACK_VERSION = "2026-11-24-dot-slack-v32"
 SLACK_APPS_VERSION = "2026-11-25-slack-apps-v33"
 OAUTH_AUTHORIZATION_VERSION = "2026-11-25-oauth-authorization-v34"
 DOT_CANONICAL_ITEM_VERSION = "2026-11-26-dot-canonical-items-v35"
+BOT_VERSION = "2026-11-28-bots-v36"
 LEDGER = "moyai_native_online_migrations"
 ADDED = frozenset({"moyai_goals", "moyai_goal_turns", "moyai_goal_receipts"})
 PARENTS = ("moyai_sessions", "moyai_turns", "moyai_users")
@@ -421,6 +422,47 @@ def _dot_canonical_item_tables(metadata: MetaData, schema: str) -> None:
     )
 
 
+def _bot_tables(metadata: MetaData, schema: str) -> None:
+    # Frozen v36 inventory. Execution/admission records belong to a later step.
+    Table(
+        "moyai_bots", metadata,
+        Column("id", String(36), primary_key=True),
+        Column("owner_id", String(512), ForeignKey(f"{schema}.moyai_users.id"), nullable=False, index=True),
+        Column("request_key", String(100), nullable=False),
+        Column("request_fingerprint", String(64), nullable=False),
+        Column("name", String(100), nullable=False),
+        Column("description", String(1000), nullable=False),
+        Column("avatar", String(20), nullable=False),
+        Column("instructions", Text, nullable=False),
+        Column("state", String(20), nullable=False),
+        Column("revision", Integer, nullable=False),
+        Column("authority_revision", Integer, nullable=False),
+        Column("created_at", String(40), nullable=False),
+        Column("updated_at", String(40), nullable=False, index=True),
+        UniqueConstraint("owner_id", "request_key", name="bot_creation_identity"), schema=schema,
+    )
+    Table(
+        "moyai_bot_memberships", metadata,
+        Column("bot_id", String(36), ForeignKey(f"{schema}.moyai_bots.id"), primary_key=True),
+        Column("user_id", String(512), ForeignKey(f"{schema}.moyai_users.id"), primary_key=True),
+        Column("can_use", Boolean, nullable=False),
+        Column("can_configure", Boolean, nullable=False),
+        Column("can_share", Boolean, nullable=False),
+        Column("granted_by", String(512), ForeignKey(f"{schema}.moyai_users.id"), nullable=False),
+        Column("created_at", String(40), nullable=False),
+        Column("updated_at", String(40), nullable=False), schema=schema,
+    )
+    Table(
+        "moyai_bot_changes", metadata,
+        Column("bot_id", String(36), ForeignKey(f"{schema}.moyai_bots.id"), primary_key=True),
+        Column("revision", Integer, primary_key=True, autoincrement=False),
+        Column("actor_id", String(512), ForeignKey(f"{schema}.moyai_users.id"), nullable=False),
+        Column("action", String(30), nullable=False),
+        Column("detail", Text, nullable=False),
+        Column("created_at", String(40), nullable=False), schema=schema,
+    )
+
+
 EXPANSIONS = (
     Expansion(FROM_VERSION, TO_VERSION, ADDED, (), _goal_tables),
     Expansion(TO_VERSION, AUTOMATION_CHAT_VERSION, frozenset({"moyai_product_automation_turns"}), (),
@@ -452,6 +494,8 @@ EXPANSIONS = (
               (("moyai_oauth_credentials", "authorization_revision"),), _oauth_authorization_columns),
     Expansion(OAUTH_AUTHORIZATION_VERSION, DOT_CANONICAL_ITEM_VERSION,
               frozenset({"moyai_dot_canonical_items"}), (), _dot_canonical_item_tables),
+    Expansion(DOT_CANONICAL_ITEM_VERSION, BOT_VERSION,
+              frozenset({"moyai_bots", "moyai_bot_memberships", "moyai_bot_changes"}), (), _bot_tables),
 )
 
 

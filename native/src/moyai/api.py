@@ -360,6 +360,8 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
     app.include_router(responsibility_routes(runtime, actor))
     from .dot_routes import routes as dot_routes
     app.include_router(dot_routes(runtime, actor))
+    from .bot_routes import routes as bot_routes
+    app.include_router(bot_routes(runtime, actor))
     app.include_router(workspace_routes(runtime, actor))
     app.include_router(file_preview_routes(runtime, actor))
     app.include_router(pull_request_routes(runtime, actor))

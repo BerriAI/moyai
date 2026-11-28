@@ -63,6 +63,7 @@ import type { DotView } from "./generated/api"
 
 const ComputerPanel = React.lazy(() => import("./workspace/computer").then(module => ({ default: module.ComputerPanel })))
 const SettingsPage = React.lazy(() => import("./settings/settings").then(module => ({ default: module.SettingsPage })))
+const BotsPage = React.lazy(() => import("./bots/bots").then(module => ({ default: module.BotsPage })))
 const ProductHistory = React.lazy(() => import("./history/product-history").then(module => ({ default: module.ProductHistory })))
 const ProductHistoryPrefix = React.lazy(() => import("./history/product-history").then(module => ({ default: module.ProductHistoryPrefix })))
 
@@ -131,7 +132,8 @@ function App() {
   continuedNow.current = continued
   const [nativeRoute, setNativeRoute] = useState<{ key: string; ready?: boolean; error?: string; view?: View } | null>(null)
   const lastConversation = useRef("")
-  const settingsOpen = selected === "settings" || selected.startsWith("settings/")
+  const botsOpen = selected === "bots" || selected.startsWith("bots/")
+  const settingsOpen = selected === "settings" || selected.startsWith("settings/") || selected.startsWith("bots/")
   const historical = selected.startsWith("run=")
   const scopeKey = `${me?.user.id}:${me?.user.role}:${me?.user.individual}:${me?.csrf}`
   const personalDot = usePersonalDot(me, scopeKey, selected, setError)
@@ -144,12 +146,12 @@ function App() {
   const originalId = historical ? decodeRoute(selected.slice(4)) : ""
   const acceptedStart = (initialConversation?.scope === scopeKey && initialConversation.value.session.id === selected)
     || currentSession?.id === selected
-  const nativeSelected = !selected || settingsOpen ? "" : historical
+  const nativeSelected = !selected || settingsOpen || botsOpen ? "" : historical
     ? continued?.scope === routeScope && continued.original === originalId ? continued.id : ""
     : me?.product_mode !== "existing" || acceptedStart || (nativeRoute?.key === routeKey && nativeRoute.ready) ? selected : ""
   const routeError = nativeRoute?.key === routeKey ? nativeRoute.error : undefined
   useEffect(() => {
-    if (!me || me.product_mode !== "existing" || !selected || settingsOpen || historical) return
+    if (!me || me.product_mode !== "existing" || !selected || settingsOpen || botsOpen || historical) return
     const controller = new AbortController(), key = routeKey
     // A native UUID can itself be an alias. Only the authenticated read adapter
     // may supply that mapping; ordinary session reads still enforce native ACLs.
@@ -247,6 +249,7 @@ function App() {
       <div className="sidebar-brand-row"><MoyaiBrand /><Button variant="ghost" size="icon-sm" className="rail-palette-trigger" aria-label="Search sessions & commands" title="Search sessions & commands (⌘K)" aria-haspopup="dialog" aria-controls={COMMAND_PALETTE_ID} onClick={() => setPaletteOpen(true)}><Search size={15} /></Button><SidebarToggle collapsed={sidebarHidden} onToggle={toggleSidebar} /></div>
       <Button variant="secondary" className="new-chat" onClick={newSession}><Plus />New session<span className="key-hint">⌘⇧O</span></Button>
       <nav className="rail-destinations" aria-label="Workspace tools">
+        {me.user.individual !== false && <Button variant="ghost" className="rail-button" aria-current={botsOpen ? "page" : undefined} onClick={() => { location.hash = "bots"; setMobileNav(false) }}><Users />Bots</Button>}
         <Button variant="ghost" className="rail-button" onClick={() => navigateSettings("skills")}><FileText />Skills</Button>
         <Button variant="ghost" className="rail-button" onClick={() => navigateSettings("automations")}><Clock />Automations</Button>
         {me.user.individual !== false && <Button variant="ghost" className="rail-button" aria-current={personalDot.dot?.session_id === nativeSelected ? "page" : undefined} disabled={personalDot.opening} onClick={() => void personalDot.open()}><MessageSquare />{personalDot.opening ? "Opening Dot…" : "Your Dot"}</Button>}
@@ -271,7 +274,9 @@ function App() {
     <main className="main">
       {!settingsOpen && <Button className="mobile-menu" variant="outline" size="icon" aria-label="Toggle conversations" onClick={() => setMobileNav(!mobileNav)}>{mobileNav ? <X /> : <Menu />}</Button>}
       {(error || refreshError) && <div className="error global-error" role="alert">{error || refreshError}<Button variant="ghost" onClick={() => error ? setError("") : dismissRefreshError()}>Dismiss</Button></div>}
-      {settingsOpen
+      {botsOpen
+        ? <React.Suspense fallback={<div className="center muted">Opening bots…</div>}><BotsPage key={scopeKey} route={selected} userId={me.user.id} /></React.Suspense>
+        : settingsOpen
         ? <React.Suspense fallback={<div className="center muted">Opening settings…</div>}><SettingsPage onStartPrivateChat={() => { newSession(); setStartPrivate(true) }} user={me.user} productMode={me.product_mode} page={selected.split("/")[1] || "overview"} onNavigate={page => { location.hash = `settings/${page}` }} onBack={() => { location.hash = lastConversation.current }} sidebarCollapsed={sidebarHidden} onToggleSidebar={toggleSidebar} onPreferences={preferences => setMe(current => current?.user.id === me.user.id && current.csrf === me.csrf ? { ...current, preferences } : current)} /></React.Suspense>
         : historical && !nativeSelected
         ? <React.Suspense fallback={<div className="center muted">Opening saved history…</div>}><ProductHistory key={`${routeScope}:${selected}`} sessionId={originalId} scopeKey={routeScope} onOpenSession={openHistorySession} onStartNewNative={newSession} /></React.Suspense>

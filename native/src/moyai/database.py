@@ -137,6 +137,8 @@ class Database:
         self.responsibilities = Responsibilities(self)
         from .dot import Dots
         self.dots = Dots(self)
+        from .bots import Bots
+        self.bots = Bots(self)
         self.admission = TurnAdmission(self)
         if settings.sqlalchemy_url.startswith("sqlite"):
             @event.listens_for(self.engine.sync_engine, "connect")
