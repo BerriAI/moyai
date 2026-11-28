@@ -128,7 +128,7 @@ export function DotFollowing({ onDraft, hasDraft }: { onDraft: (text: string) =>
             : <p className="muted">{item.source}</p>}
           <div className="dot-following-actions">
             <Button variant="outline" size="sm" disabled={hasDraft} onClick={() => {
-              onDraft(`Help me work on the finding “${item.title}” (${item.source}). Check its current details and help me with the next step.`)
+              onDraft(`Help me work on the finding “${item.title}” (${item.source}). Finding reference: ${item.id}. Check its current details and help me with the next step.`)
               setOpen(false)
             }}>Work on this</Button>
             {item.state !== "open" && <Button variant="outline" size="sm" disabled={busy} onClick={() => void change(item, "open")}>Reopen</Button>}

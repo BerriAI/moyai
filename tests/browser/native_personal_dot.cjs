@@ -142,6 +142,7 @@ test('Work on a finding prepares a reviewable draft without sending or replacing
  await page.getByRole('button',{name:'Work on this',exact:true}).click();
  const input=page.getByRole('textbox',{name:'Message Moyai',exact:true});
  assert.match(await input.innerText(),/Launch review awaits a reply.*https:\/\/example.test\/review/);
+ assert.match(await input.innerText(),/Finding reference: item-one/,'Same titles in different accounts must remain distinguishable');
  assert.equal(submitted,0,'The handoff must not submit a message automatically');
  await page.getByRole('button',{name:'Following',exact:true}).click();
  assert.equal(await page.getByRole('button',{name:'Work on this',exact:true}).isEnabled(),false);

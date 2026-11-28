@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from typing import TYPE_CHECKING, Annotated
+from typing import TYPE_CHECKING, Annotated, Any, cast
 
 from fastapi import HTTPException
 from pydantic import Field
@@ -159,6 +159,10 @@ class DotTools(AbstractCapability[RunScope]):
         actor = await db.get(User, scope.actor_id)
         if actor is None:
             raise PermissionError("The Dot owner is unavailable.")
+        # The ORM identity map is weak: the object validated by authorize_scope
+        # need not be this loaded instance. Preserve the admitted product grant,
+        # never replace it with fresh authority inferred from the user's ID.
+        cast(Any, actor).product_grant = scope.product_grant
         return actor
 
     @durable_operation("available")

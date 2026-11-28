@@ -14,7 +14,7 @@ from test_personal_dot import observer
 
 from moyai.contracts import NewMessage, NewSession
 from moyai.dot_contracts import DotItemEdit
-from moyai.dot_models import DotDiscoveryTurn, DotItem
+from moyai.dot_models import DotDiscoveryTurn, DotItem, DotSlackConversation
 from moyai.dot_status import read
 from moyai.dot_tools import DotTools
 from moyai.models import Connection, Effect, Turn
@@ -106,6 +106,20 @@ async def test_controls_are_unavailable_in_an_ordinary_private_chat(runtime, act
     assert not await controls.available(ctx.deps, ctx.run_id)
     with pytest.raises(PermissionError):
         await controls.tools.tools["dot_list_items"].function(ctx)
+
+
+async def test_owners_linked_private_slack_conversation_can_use_following_controls(runtime, actor):
+    destination, _, _, item = await finding(runtime, actor)
+    session = await runtime.database.create_session(actor, NewSession(visibility="private"))
+    async with runtime.database.sessions.begin() as db:
+        db.add(DotSlackConversation(session_id=session.id, dot_session_id=destination))
+    ctx = await human(runtime, actor, session.id)
+    controls = DotTools(runtime.database)
+    assert await controls.available(ctx.deps, ctx.run_id)
+    changed = await controls.tools.tools["dot_update_item"].function(
+        ctx, item.id, DotItemEdit(revision=item.revision, state="dismissed"),
+    )
+    assert changed.state == "dismissed"
 
 
 async def test_account_revocation_hides_item_and_prevents_receipt_replay(runtime, actor):
