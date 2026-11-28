@@ -5,6 +5,7 @@ import { Input } from "@/components/ui/input"
 import { editDotItem, getPersonalDot, listDotItems, openPersonalDot, type DotItemEdit, type DotItemsView, type DotItemView, type DotView, type Me } from "../generated/api"
 import "./personal-dot.css"
 import { DotNotifications } from "./dot-notifications"
+import { DotActivity } from "./dot-activity"
 
 export function usePersonalDot(me: Me | null, scope: string, route: string, onError: (message: string) => void) {
   const [state, setState] = useState<{ scope: string; value: DotView } | null>(null)
@@ -57,7 +58,7 @@ export function DotWelcome({ dot, onDraft, hasDraft }: { dot: DotView; onDraft: 
   </div>
 }
 
-export function DotFollowing() {
+export function DotFollowing({ onDraft, hasDraft }: { onDraft: (text: string) => void; hasDraft: boolean }) {
   const [open, setOpen] = useState(false)
   const [data, setData] = useState<DotItemsView | null>(null)
   const [error, setError] = useState("")
@@ -126,6 +127,10 @@ export function DotFollowing() {
             ? <a href={item.source} target="_blank" rel="noreferrer">View source</a>
             : <p className="muted">{item.source}</p>}
           <div className="dot-following-actions">
+            <Button variant="outline" size="sm" disabled={hasDraft} onClick={() => {
+              onDraft(`Help me work on the finding “${item.title}” (${item.source}). Check its current details and help me with the next step.`)
+              setOpen(false)
+            }}>Work on this</Button>
             {item.state !== "open" && <Button variant="outline" size="sm" disabled={busy} onClick={() => void change(item, "open")}>Reopen</Button>}
             {item.state !== "resolved" && <Button variant="outline" size="sm" disabled={busy} onClick={() => void change(item, "resolved")}>Resolved</Button>}
             {item.state !== "dismissed" && <Button variant="ghost" size="sm" disabled={busy} onClick={() => void change(item, "dismissed")}>Dismiss</Button>}
@@ -135,6 +140,7 @@ export function DotFollowing() {
         {data.limited && <p className="muted">Showing the 100 most recently checked items.</p>}
       </div>}
       <a href="#settings/automations">Manage attention schedule</a>
+      <p className="muted">“Work on this” prepares a message for you to review and send. Your current draft is preserved.</p>
     </DialogContent>
-  </Dialog><DotNotifications /></div>
+  </Dialog><DotActivity /><DotNotifications /></div>
 }
