@@ -60,6 +60,10 @@
 .bot-permission-option strong { font-weight: 500; }
 .bot-permission-option span { color: var(--ui-muted); font-size: 12px; }
 .bot-sharing-ack { border-top: 1px solid var(--ui-border); padding-top: 20px; }
+.bot-sharing-tabs { display: flex; gap: 24px; flex-wrap: wrap; border-bottom: 1px solid var(--ui-border); margin-bottom: 28px; }
+.bot-sharing-tabs a { color: var(--ui-foreground); text-decoration: none; padding: 10px 0; border-bottom: 2px solid transparent; }
+.bot-sharing-tabs a[aria-current] { border-bottom-color: var(--ui-primary); font-weight: 500; }
+.bot-sharing-tabs a:focus-visible { outline: 2px solid var(--ui-primary); outline-offset: 3px; }
 @media (max-width: 850px) {
   .bot-settings .ns-rail { display: flex; flex-direction: row; flex-wrap: wrap; align-items: center; }
   .bot-settings .bot-rail-name { padding: 8px; flex: 1; }

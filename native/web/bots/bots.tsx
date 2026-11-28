@@ -7,7 +7,9 @@ import { Input } from "@/components/ui/input"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Textarea } from "@/components/ui/textarea"
 import {
+  addBotConnection, listBotConnections, listConnections, revokeBotConnection,
   controlBot, createBot, getBot, getBotSettings, getBotSharing, listBots, removeBotMember, setBotMember, updateBotSettings,
+  type BotConnectionAccess, type BotConnections, type ConnectionView,
   type BotControl, type BotCreate, type BotEdit, type BotList, type BotMember, type BotPermissionsOutput,
   type BotSettings, type BotSharing, type BotSummary,
 } from "../generated/api"
@@ -147,7 +149,8 @@ function CreateBotForm({ onClose }: { onClose: () => void }) {
 function BotPage({ botId, page, userId }: { botId: string; page: string; userId: string }) {
   const read = useBotRead(botId, async signal => (await getBot({ path: { bot_id: botId }, signal })).data)
   const heading = useRef<HTMLHeadingElement>(null)
-  const title = page === "sharing" ? "Sharing" : "General"
+  const sharingPage = page === "sharing" || page === "access"
+  const title = sharingPage ? "Sharing" : "General"
   useEffect(() => { document.title = `${title} · ${read.data?.name || "Bot"} · Moyai`; heading.current?.focus() }, [botId, page, Boolean(read.data)])
   const bot = read.data
   return <section className="native-settings bot-settings">
@@ -155,20 +158,99 @@ function BotPage({ botId, page, userId }: { botId: string; page: string; userId:
       <Button variant="ghost" className="ns-back" onClick={() => { location.hash = "bots" }}><ArrowLeft />All bots</Button>
       {bot && <><div className="bot-rail-name"><BotAvatar avatar={bot.avatar} /><strong>{bot.name}</strong></div>
         <nav className="ns-navigation open" aria-label="Bot settings">
-          <a href={`#bots/${botId}/general`} aria-current={page !== "sharing" ? "page" : undefined}><Settings2 size={17} />General</a>
-          {bot.permissions.can_share && <div className="ns-nav-group"><h2>Access</h2><a href={`#bots/${botId}/sharing`} aria-current={page === "sharing" ? "page" : undefined}><Users size={17} />Sharing</a></div>}
+          <a href={`#bots/${botId}/general`} aria-current={!sharingPage ? "page" : undefined}><Settings2 size={17} />General</a>
+          <div className="ns-nav-group"><h2>Access</h2><a href={`#bots/${botId}/${bot.permissions.can_share ? "sharing" : "access"}`} aria-current={sharingPage ? "page" : undefined}><Users size={17} />Sharing</a></div>
         </nav></>}
     </aside>
     <div className="ns-main"><div className="ns-content">
       <header className="bots-heading"><h1 ref={heading} tabIndex={-1}>{title}</h1><Button variant="ghost" size="icon" aria-label="Close bot settings" onClick={() => { location.hash = "bots" }}><X /></Button></header>
       {bot && <ReadNotice error={read.error} retry={read.refresh} />}
-      {!bot ? <ReadState error={read.error} retry={read.refresh} /> : page === "sharing"
-        ? bot.permissions.can_share
-          ? <BotSharingPage key={`${botId}:sharing`} bot={bot} userId={userId} onChanged={read.refresh} onAccessLost={read.clear} />
-          : <p role="alert">You do not have permission to manage this bot’s sharing.</p>
+      {!bot ? <ReadState error={read.error} retry={read.refresh} /> : sharingPage
+        ? <><nav className="bot-sharing-tabs" aria-label="Sharing settings">
+            {bot.permissions.can_share && <a href={`#bots/${botId}/sharing`} aria-current={page === "sharing" ? "page" : undefined}>Who can use</a>}
+            <a href={`#bots/${botId}/access`} aria-current={page === "access" ? "page" : undefined}>What it can access</a>
+          </nav>
+          {page === "access" ? <BotConnectionsPage key={`${botId}:access`} bot={bot} onChanged={read.refresh} onAccessLost={read.clear} />
+            : bot.permissions.can_share
+              ? <BotSharingPage key={`${botId}:sharing`} bot={bot} userId={userId} onChanged={read.refresh} onAccessLost={read.clear} />
+              : <p role="alert">You do not have permission to manage this bot’s sharing.</p>}</>
         : <BotGeneral key={`${botId}:general`} bot={bot} onChanged={read.refresh} onAccessLost={read.clear} />}
     </div></div>
   </section>
+}
+
+function BotConnectionsPage({ bot, onChanged, onAccessLost }: { bot: BotSummary; onChanged: () => void; onAccessLost: () => void }) {
+  const read = useBotRead(`${bot.id}:connections`, async signal => (await listBotConnections({ path: { bot_id: bot.id }, signal })).data)
+  const [adding, setAdding] = useState(false), [removing, setRemoving] = useState<BotConnectionAccess | null>(null)
+  const write = useBotWrite(onAccessLost)
+  const refresh = () => { read.refresh(); onChanged() }
+  if (!read.data) return <ReadState error={read.error} retry={read.refresh} />
+  const access = read.data, canAdd = access.can_add && bot.permissions.can_configure
+  const current = access.items.filter(item => item.status !== "revoked")
+  const removable = removing && access.items.find(item => item.id === removing.id && item.can_revoke)
+  return <div>
+    <ReadNotice error={read.error} retry={read.refresh} />
+    <div className="bot-section-heading"><div><h2>What it can access</h2><p>Connections granted to this bot, and who provided them.</p></div>
+      {canAdd && <Button onClick={() => setAdding(true)}><Plus />Add connection</Button>}</div>
+    {current.length ? <div className="bot-member-list">{current.map(item => <div className="bot-member-row" key={item.id}>
+      <div><strong>{item.name}</strong><p>Given by {item.giver_name} · {item.kind}</p>
+        <p>{item.read_only ? "Read only" : "Read and write"} · {item.require_approval ? "Writes require approval" : "Connection approval policy"}
+          {item.allowed_tools && ` · ${item.allowed_tools.length} permitted tools`}</p>
+        {item.status === "unavailable" && <p role="status">Access changed. Remove this grant and review the connection before adding it again.</p>}</div>
+      <span className="bot-state">{item.status === "available" ? "Access granted" : "Needs attention"}</span>
+      {item.can_revoke && <Button variant="outline" size="sm" onClick={() => setRemoving(item)}>Remove</Button>}
+    </div>)}</div> : <div className="bot-empty"><LockKeyhole /><h3>No connections granted</h3><p>Add an account you can access. The bot keeps that grant when someone else messages it.</p></div>}
+    <p className="bot-hint">A grant ends if its giver loses access or the connection changes. People with sharing permission and the original giver can remove it.</p>
+    <Dialog open={adding && canAdd} onOpenChange={setAdding}><DialogContent className="native-settings-dialog">
+      <DialogHeader><DialogTitle>Add connection</DialogTitle><DialogDescription>Choose one of your connected accounts and review the access you are giving this bot.</DialogDescription></DialogHeader>
+      {adding && canAdd && <BotConnectionForm access={access} onSaved={() => { setAdding(false); refresh() }} onClose={() => setAdding(false)} onAccessLost={onAccessLost} />}
+    </DialogContent></Dialog>
+    <Dialog open={Boolean(removable)} onOpenChange={open => { if (!open) setRemoving(null) }}><DialogContent className="native-settings-dialog">
+      <DialogHeader><DialogTitle>Remove connection access?</DialogTitle><DialogDescription>The bot will lose access to {removing?.name}. Adding it again requires a new grant.</DialogDescription></DialogHeader>
+      {write.error && <p role="alert">{write.error}</p>}
+      <div className="ns-dialog-actions"><Button variant="outline" onClick={() => setRemoving(null)}>Cancel</Button><Button disabled={write.busy} onClick={() => {
+        if (removing) void write.run(() => revokeBotConnection({ path: { bot_id: bot.id, grant_id: removing.id }, body: { revision: removing.revision } }), () => { setRemoving(null); refresh() })
+      }}>Remove access</Button></div>
+    </DialogContent></Dialog>
+  </div>
+}
+
+function BotConnectionForm({ access, onSaved, onClose, onAccessLost }: {
+  access: BotConnections; onSaved: () => void; onClose: () => void; onAccessLost: () => void
+}) {
+  const read = useBotRead(`${access.bot_id}:available-connections`, async signal => (await listConnections({ signal })).data)
+  const [selected, setSelected] = useState<ConnectionView | null>(null)
+  const [readOnly, setReadOnly] = useState(true), [approval, setApproval] = useState(true), [ack, setAck] = useState(false)
+  const [revision] = useState(access.revision)
+  const write = useBotWrite(onAccessLost), id = useId()
+  const choices = read.data?.filter(item => item.enabled && !access.items.some(grant => grant.connection_id === item.id && grant.status !== "revoked"))
+  const stale = revision !== access.revision || Boolean(selected && read.data && !choices?.some(item => item.id === selected.id && item.revision === selected.revision))
+  return <form onSubmit={event => {
+    event.preventDefault()
+    if (selected) void write.run(() => addBotConnection({ path: { bot_id: access.bot_id }, body: {
+      revision, connection_id: selected.id, connection_revision: selected.revision,
+      read_only: readOnly, require_approval: approval, acknowledge_access: ack,
+    } }), onSaved)
+  }}>
+    <div className="ns-fields">
+      <ReadNotice error={read.error} retry={read.refresh} />
+      {!read.data ? <ReadState error={read.error} retry={read.refresh} /> : choices?.length
+        ? <div className="ns-field"><label id={`${id}-account`}>Connected account</label><Select value={selected?.id || ""} onValueChange={value => {
+          setSelected(choices.find(item => item.id === value) || null); setReadOnly(true); setApproval(true); setAck(false)
+        }}><SelectTrigger aria-labelledby={`${id}-account`}><SelectValue placeholder="Choose an account" /></SelectTrigger>
+          <SelectContent>{choices.map(item => <SelectItem key={item.id} value={item.id}>{item.name} · {item.kind}</SelectItem>)}</SelectContent></Select></div>
+        : <p>No additional accounts are available. Connect an account in your personal Connections settings first.</p>}
+      {selected && read.data && <>
+        <div className="bot-permission-option"><Checkbox id={`${id}-read`} checked={readOnly} disabled={selected.read_only} onCheckedChange={value => setReadOnly(value === true)} /><label htmlFor={`${id}-read`}><strong>Read only</strong><span>The bot can read this account without making changes.</span></label></div>
+        <div className="bot-permission-option"><Checkbox id={`${id}-approval`} checked={approval} disabled={selected.policy.require_approval !== false} onCheckedChange={value => setApproval(value === true)} /><label htmlFor={`${id}-approval`}><strong>Require approval for writes</strong><span>Existing connection restrictions still apply.</span></label></div>
+        <div className="bot-permission-option bot-sharing-ack"><Checkbox id={`${id}-ack`} checked={ack} onCheckedChange={value => setAck(value === true)} /><label htmlFor={`${id}-ack`}>I understand that people using this bot can ask it to use this connection with the permissions above.</label></div>
+      </>}
+      {stale && <p role="alert">Access changed while you were editing. Close this dialog and review the latest connections.</p>}
+      {write.error && <p role="alert">{write.error}</p>}
+    </div>
+    <div className="ns-dialog-actions"><Button type="button" variant="outline" onClick={onClose}>Cancel</Button>
+      <Button disabled={write.busy || stale || !selected || !ack || !read.data}>{write.busy ? "Adding…" : "Grant access"}</Button></div>
+  </form>
 }
 
 function BotGeneral({ bot, onChanged, onAccessLost }: { bot: BotSummary; onChanged: () => void; onAccessLost: () => void }) {

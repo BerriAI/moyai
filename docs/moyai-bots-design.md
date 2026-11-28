@@ -25,9 +25,18 @@ revocation. Supplementary tests cover canonical identity, UI draft preservation,
 stale edits, and responsive layout. These checks do not establish bot chat,
 resource-grant execution, managed child sessions, Slack, or full feature parity.
 
+Connection grants now refer to exact native or canonical accounts and preserve
+the giver's admitted identity and source authority. They store restrictions and
+references, not copied credentials. Configure permission adds a grant; sharing
+permission or the original giver removes it. Givers retain a revocation endpoint
+after losing bot membership. Sharing → What it can access displays provenance,
+effective limits, and unavailable access. Account changes require a new grant;
+regranting does not restore previously captured execution references.
+
 No bot is represented by an impersonated human account. Administration does not
-create executable sessions. The next implementation must add explicit bot
-execution authority before connecting the chat UI or any transport.
+create executable sessions. The connection resolver is prepared for admission,
+but bot execution authority must still be persisted and enforced throughout
+the runtime before connecting chat or any transport.
 
 Archiving is separate from configuration: the current controls reserve it for
 the creator. Organization-wide management without conversation access remains

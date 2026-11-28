@@ -11,6 +11,7 @@ async function open(t, route = "bots/bot-one/general", width = 1440) {
   fixture.reset();
   const state = {
     status: 200, writes: [], instructions: "Ask before publishing.",
+    grants: [],
     bot: {
       id: "bot-one", owner_id: "viewer", name: "Release helper", description: "Follow releases.", avatar: "moyai",
       state: "active", revision: 1, shared: false, can_archive: true,
@@ -27,6 +28,22 @@ async function open(t, route = "bots/bot-one/general", width = 1440) {
     const url = new URL(request.request().url()), method = request.request().method();
     const json = (data, status = state.status) => request.fulfill({ status, json: data });
     if (state.status !== 200) return json({ detail: state.status === 403 ? "Access removed." : "Temporarily unavailable." });
+    if (url.pathname.endsWith("/connections")) {
+      if (method === "POST") {
+        const edit = request.request().postDataJSON();
+        state.writes.push(edit);
+        state.bot.revision += 1;
+        const grant = {
+          id: "grant-one", bot_id: state.bot.id, connection_id: edit.connection_id, name: "Release repository", kind: "github",
+          giver_id: "viewer", giver_name: "Alex Example", read_only: edit.read_only, require_approval: edit.require_approval,
+          allowed_tools: null, revision: 1, status: "available", can_revoke: true,
+          created_at: state.bot.created_at, updated_at: state.bot.updated_at,
+        };
+        state.grants.push(grant);
+        return json(grant);
+      }
+      return json({ bot_id: state.bot.id, revision: state.bot.revision, can_add: state.bot.permissions.can_configure, items: state.grants });
+    }
     if (method !== "GET") {
       state.writes.push(request.request().postDataJSON());
       const edit = state.writes.at(-1);
@@ -40,7 +57,7 @@ async function open(t, route = "bots/bot-one/general", width = 1440) {
     return json(state.bot);
   });
   await page.goto(fixture.base + "/#" + route);
-  await page.getByRole("heading", { name: route === "bots" ? "Bots" : "General", exact: true }).waitFor();
+  await page.getByRole("heading", { name: route === "bots" ? "Bots" : /\/(?:access|sharing)$/.test(route) ? "Sharing" : "General", exact: true }).waitFor();
   return { page, state };
 }
 
@@ -68,10 +85,66 @@ test("Permission loss clears instructions and sharing controls immediately after
   state.bot.permissions = { can_use: true, can_configure: false, can_share: false };
   await refresh(page);
   await page.getByRole("textbox", { name: "Instructions", exact: true }).waitFor({ state: "hidden" });
-  assert.equal(await page.getByRole("link", { name: "Sharing", exact: true }).count(), 0);
+  // Sharing still exposes resource metadata; permission loss hides management.
+  assert.equal(await page.getByRole("button", { name: "Manage sharing", exact: false }).count(), 0);
   await page.goto(fixture.base + "/#bots/bot-one/sharing");
   await page.getByRole("alert").filter({ hasText: "do not have permission" }).waitFor();
   assert.equal(await page.getByRole("button", { name: "Add person" }).count(), 0);
+});
+
+async function addConnectionDialog(page) {
+  await page.route(/\/api\/connections(?:\?|$)/, route => route.fulfill({ json: [{
+    id: "connection-one", name: "Release repository", kind: "github", owner_id: "viewer",
+    shared: false, enabled: true, read_only: false, revision: 1,
+    policy: { require_approval: false, allowed_tools: null, oauth: false }, source: null, attention: null,
+  }] }));
+  await page.getByRole("button", { name: "Add connection", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Add connection", exact: true });
+  await dialog.getByRole("combobox", { name: "Connected account" }).click();
+  await page.getByRole("option", { name: "Release repository · github" }).click();
+  return dialog;
+}
+
+test("Bot connection grants require acknowledgement and preserve selected limits", async t => {
+  const { page, state } = await open(t, "bots/bot-one/access");
+  const dialog = await addConnectionDialog(page);
+  assert.equal(await dialog.getByRole("button", { name: "Grant access" }).isEnabled(), false);
+  await dialog.getByRole("checkbox", { name: "Read only", exact: false }).uncheck();
+  await dialog.getByRole("checkbox", { name: "I understand", exact: false }).check();
+  await dialog.getByRole("button", { name: "Grant access" }).click();
+  await dialog.waitFor({ state: "hidden" });
+  await page.getByText("Given by Alex Example · github").waitFor();
+  assert.equal(state.writes.length, 1);
+  assert.equal(state.writes[0].read_only, false);
+  assert.equal(state.writes[0].require_approval, true);
+  assert.equal(state.writes[0].connection_id, "connection-one");
+});
+
+test("Open connection grants close on configure loss and stale drafts cannot save", async t => {
+  const { page, state } = await open(t, "bots/bot-one/access");
+  const dialog = await addConnectionDialog(page);
+  await dialog.getByRole("checkbox", { name: "I understand", exact: false }).check();
+  state.bot.revision += 1;
+  await refresh(page);
+  await dialog.getByRole("alert").filter({ hasText: "Access changed" }).waitFor();
+  assert.equal(await dialog.getByRole("button", { name: "Grant access" }).isEnabled(), false);
+  state.bot.permissions = { can_use: true, can_configure: false, can_share: false };
+  await refresh(page);
+  await dialog.waitFor({ state: "hidden" });
+  assert.equal(await page.getByRole("button", { name: "Add connection", exact: true }).count(), 0);
+  assert.equal(state.writes.length, 0);
+});
+
+for (const width of [1440, 768, 320]) test(`Bot access controls and account dialog fit at ${width}px`, async t => {
+  const { page } = await open(t, "bots/bot-one/access", width);
+  await page.getByRole("heading", { name: "What it can access", exact: true }).waitFor();
+  const dialog = await addConnectionDialog(page);
+  assert.equal(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth), true);
+  const rect = await dialog.boundingBox();
+  assert.ok(rect.x >= 0 && rect.x + rect.width <= width);
+  await page.keyboard.press("Escape");
+  await dialog.waitFor({ state: "hidden" });
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
 });
 
 test("External changes retain the draft and block stale saves until the user loads the new revision", async t => {

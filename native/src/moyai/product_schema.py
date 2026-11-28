@@ -80,7 +80,8 @@ SLACK_APPS_SCHEMA_VERSION = "2026-11-25-slack-apps-v33"
 OAUTH_AUTHORIZATION_SCHEMA_VERSION = "2026-11-25-oauth-authorization-v34"
 DOT_CANONICAL_ITEM_SCHEMA_VERSION = "2026-11-26-dot-canonical-items-v35"
 BOT_SCHEMA_VERSION = "2026-11-28-bots-v36"
-PRODUCT_SCHEMA_VERSION = BOT_SCHEMA_VERSION
+BOT_RESOURCE_SCHEMA_VERSION = "2026-11-28-bot-resources-v37"
+PRODUCT_SCHEMA_VERSION = BOT_RESOURCE_SCHEMA_VERSION
 RECEIPTS = "moyai_app_schema_versions"
 GRANT_TABLE = "moyai_product_turn_authority"
 GRANT_TRIGGER = "moyai_product_grant_immutable"
@@ -181,6 +182,7 @@ MIGRATIONS = (
     (OAUTH_AUTHORIZATION_SCHEMA_VERSION, frozenset()),
     (DOT_CANONICAL_ITEM_SCHEMA_VERSION, frozenset({"moyai_dot_canonical_items"})),
     (BOT_SCHEMA_VERSION, frozenset({"moyai_bots", "moyai_bot_memberships", "moyai_bot_changes"})),
+    (BOT_RESOURCE_SCHEMA_VERSION, frozenset({"moyai_bot_connection_grants"})),
 )
 
 # Existing tables can gain reviewed plain nullable columns without changing
@@ -281,6 +283,7 @@ def application_metadata(schema: str, *, version: str = PRODUCT_SCHEMA_VERSION) 
         "responsibility_models",
         "dot_models",
         "bot_models",
+        "bot_resource_models",
     ):
         import_module(f"{__package__}.{module}")
     included = frozenset().union(*(item[1] for item in MIGRATIONS[:versions.index(version) + 1]))

@@ -2646,6 +2646,152 @@ export type BillingUserTotals = {
 };
 
 /**
+ * BotConnectionAccess
+ */
+export type BotConnectionAccess = {
+    /**
+     * Allowed Tools
+     */
+    allowed_tools: Array<string> | null;
+    /**
+     * Bot Id
+     */
+    bot_id: string;
+    /**
+     * Can Revoke
+     */
+    can_revoke: boolean;
+    /**
+     * Connection Id
+     */
+    connection_id: string;
+    /**
+     * Created At
+     */
+    created_at: string;
+    /**
+     * Giver Id
+     */
+    giver_id: string;
+    /**
+     * Giver Name
+     */
+    giver_name: string;
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Kind
+     */
+    kind: string;
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * Read Only
+     */
+    read_only: boolean;
+    /**
+     * Require Approval
+     */
+    require_approval: boolean;
+    /**
+     * Revision
+     */
+    revision: number;
+    /**
+     * Status
+     */
+    status: 'available' | 'unavailable' | 'revoked';
+    /**
+     * Updated At
+     */
+    updated_at: string;
+};
+
+/**
+ * BotConnectionAdd
+ */
+export type BotConnectionAdd = {
+    /**
+     * Acknowledge Access
+     */
+    acknowledge_access?: boolean;
+    /**
+     * Allowed Tools
+     */
+    allowed_tools?: Array<string> | null;
+    /**
+     * Connection Id
+     */
+    connection_id: string;
+    /**
+     * Connection Revision
+     */
+    connection_revision: number;
+    /**
+     * Read Only
+     */
+    read_only?: boolean;
+    /**
+     * Require Approval
+     */
+    require_approval?: boolean;
+    /**
+     * Revision
+     */
+    revision: number;
+};
+
+/**
+ * BotConnectionRemoved
+ */
+export type BotConnectionRemoved = {
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Revision
+     */
+    revision: number;
+};
+
+/**
+ * BotConnectionRevoke
+ */
+export type BotConnectionRevoke = {
+    /**
+     * Revision
+     */
+    revision: number;
+};
+
+/**
+ * BotConnections
+ */
+export type BotConnections = {
+    /**
+     * Bot Id
+     */
+    bot_id: string;
+    /**
+     * Can Add
+     */
+    can_add: boolean;
+    /**
+     * Items
+     */
+    items: Array<BotConnectionAccess>;
+    /**
+     * Revision
+     */
+    revision: number;
+};
+
+/**
  * BotControl
  */
 export type BotControl = {
@@ -12969,6 +13115,24 @@ export type StartOktaSignInResponses = {
 
 export type StartOktaSignInResponse = StartOktaSignInResponses[keyof StartOktaSignInResponses];
 
+export type ListGivenBotConnectionsData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/bot-connections/given';
+};
+
+export type ListGivenBotConnectionsResponses = {
+    /**
+     * Response Listgivenbotconnections
+     *
+     * Successful Response
+     */
+    200: Array<BotConnectionAccess>;
+};
+
+export type ListGivenBotConnectionsResponse = ListGivenBotConnectionsResponses[keyof ListGivenBotConnectionsResponses];
+
 export type ListBotsData = {
     body?: never;
     path?: never;
@@ -13053,6 +13217,100 @@ export type GetBotResponses = {
 };
 
 export type GetBotResponse = GetBotResponses[keyof GetBotResponses];
+
+export type ListBotConnectionsData = {
+    body?: never;
+    path: {
+        /**
+         * Bot Id
+         */
+        bot_id: string;
+    };
+    query?: never;
+    url: '/api/bots/{bot_id}/connections';
+};
+
+export type ListBotConnectionsErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ListBotConnectionsError = ListBotConnectionsErrors[keyof ListBotConnectionsErrors];
+
+export type ListBotConnectionsResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotConnections;
+};
+
+export type ListBotConnectionsResponse = ListBotConnectionsResponses[keyof ListBotConnectionsResponses];
+
+export type AddBotConnectionData = {
+    body: BotConnectionAdd;
+    path: {
+        /**
+         * Bot Id
+         */
+        bot_id: string;
+    };
+    query?: never;
+    url: '/api/bots/{bot_id}/connections';
+};
+
+export type AddBotConnectionErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type AddBotConnectionError = AddBotConnectionErrors[keyof AddBotConnectionErrors];
+
+export type AddBotConnectionResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotConnectionAccess;
+};
+
+export type AddBotConnectionResponse = AddBotConnectionResponses[keyof AddBotConnectionResponses];
+
+export type RevokeBotConnectionData = {
+    body: BotConnectionRevoke;
+    path: {
+        /**
+         * Bot Id
+         */
+        bot_id: string;
+        /**
+         * Grant Id
+         */
+        grant_id: string;
+    };
+    query?: never;
+    url: '/api/bots/{bot_id}/connections/{grant_id}/revoke';
+};
+
+export type RevokeBotConnectionErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type RevokeBotConnectionError = RevokeBotConnectionErrors[keyof RevokeBotConnectionErrors];
+
+export type RevokeBotConnectionResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotConnectionRemoved;
+};
+
+export type RevokeBotConnectionResponse = RevokeBotConnectionResponses[keyof RevokeBotConnectionResponses];
 
 export type ControlBotData = {
     body: BotControl;

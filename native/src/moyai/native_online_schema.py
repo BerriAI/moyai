@@ -53,6 +53,7 @@ SLACK_APPS_VERSION = "2026-11-25-slack-apps-v33"
 OAUTH_AUTHORIZATION_VERSION = "2026-11-25-oauth-authorization-v34"
 DOT_CANONICAL_ITEM_VERSION = "2026-11-26-dot-canonical-items-v35"
 BOT_VERSION = "2026-11-28-bots-v36"
+BOT_RESOURCE_VERSION = "2026-11-28-bot-resources-v37"
 LEDGER = "moyai_native_online_migrations"
 ADDED = frozenset({"moyai_goals", "moyai_goal_turns", "moyai_goal_receipts"})
 PARENTS = ("moyai_sessions", "moyai_turns", "moyai_users")
@@ -463,6 +464,30 @@ def _bot_tables(metadata: MetaData, schema: str) -> None:
     )
 
 
+def _bot_resource_tables(metadata: MetaData, schema: str) -> None:
+    Table(
+        "moyai_bot_connection_grants", metadata,
+        Column("id", String(36), primary_key=True),
+        Column("bot_id", String(36), ForeignKey(f"{schema}.moyai_bots.id"), nullable=False, index=True),
+        Column("connection_id", String(36), nullable=False),
+        Column("connection_revision", Integer, nullable=False),
+        Column("source_fingerprint", String(64), nullable=False),
+        Column("giver_id", String(512), ForeignKey(f"{schema}.moyai_users.id"), nullable=False, index=True),
+        Column("giver_auth_version", Integer, nullable=False),
+        Column("giver_product_version", String(64), nullable=True),
+        Column("name", String(150), nullable=False),
+        Column("kind", String(40), nullable=False),
+        Column("read_only", Boolean, nullable=False),
+        Column("require_approval", Boolean, nullable=False),
+        Column("allowed_tools", Text, nullable=True),
+        Column("revision", Integer, nullable=False),
+        Column("revoked", Boolean, nullable=False),
+        Column("created_at", String(40), nullable=False),
+        Column("updated_at", String(40), nullable=False),
+        UniqueConstraint("bot_id", "connection_id", name="bot_connection_identity"), schema=schema,
+    )
+
+
 EXPANSIONS = (
     Expansion(FROM_VERSION, TO_VERSION, ADDED, (), _goal_tables),
     Expansion(TO_VERSION, AUTOMATION_CHAT_VERSION, frozenset({"moyai_product_automation_turns"}), (),
@@ -496,6 +521,8 @@ EXPANSIONS = (
               frozenset({"moyai_dot_canonical_items"}), (), _dot_canonical_item_tables),
     Expansion(DOT_CANONICAL_ITEM_VERSION, BOT_VERSION,
               frozenset({"moyai_bots", "moyai_bot_memberships", "moyai_bot_changes"}), (), _bot_tables),
+    Expansion(BOT_VERSION, BOT_RESOURCE_VERSION,
+              frozenset({"moyai_bot_connection_grants"}), (), _bot_resource_tables),
 )
 
 

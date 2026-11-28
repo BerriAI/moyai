@@ -3,6 +3,11 @@
 from fastapi import APIRouter, Depends
 
 from .bot_contracts import (
+    BotConnectionAccess,
+    BotConnectionAdd,
+    BotConnectionRemoved,
+    BotConnectionRevoke,
+    BotConnections,
     BotControl,
     BotCreate,
     BotEdit,
@@ -19,6 +24,11 @@ from .models import User
 def routes(runtime, actor) -> APIRouter:
     router = APIRouter()
     bots = runtime.database.bots
+    resources = runtime.database.bot_resources
+
+    @router.get("/api/bot-connections/given", operation_id="listGivenBotConnections")
+    async def given_connections(user: User = Depends(actor)) -> list[BotConnectionAccess]:
+        return await resources.given(user)
 
     @router.get("/api/bots", operation_id="listBots")
     async def listing(archived: bool = False, user: User = Depends(actor)) -> BotList:
@@ -55,5 +65,21 @@ def routes(runtime, actor) -> APIRouter:
     @router.post("/api/bots/{bot_id}/members/remove", operation_id="removeBotMember")
     async def remove_member(bot_id: str, body: BotMemberRemove, user: User = Depends(actor)) -> BotSharing:
         return await bots.remove_member(user, bot_id, body)
+
+    @router.get("/api/bots/{bot_id}/connections", operation_id="listBotConnections")
+    async def connections(bot_id: str, user: User = Depends(actor)) -> BotConnections:
+        return await resources.list(user, bot_id)
+
+    @router.post("/api/bots/{bot_id}/connections", operation_id="addBotConnection")
+    async def add_connection(
+        bot_id: str, body: BotConnectionAdd, user: User = Depends(actor),
+    ) -> BotConnectionAccess:
+        return await resources.add(user, bot_id, body)
+
+    @router.post("/api/bots/{bot_id}/connections/{grant_id}/revoke", operation_id="revokeBotConnection")
+    async def revoke_connection(
+        bot_id: str, grant_id: str, body: BotConnectionRevoke, user: User = Depends(actor),
+    ) -> BotConnectionRemoved:
+        return await resources.revoke(user, bot_id, grant_id, body)
 
     return router

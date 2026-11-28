@@ -100,3 +100,56 @@ class BotMemberEdit(BotInput):
 class BotMemberRemove(BotInput):
     revision: int = Field(ge=1)
     user_id: str = Field(min_length=1, max_length=512)
+
+
+class BotConnectionAdd(BotInput):
+    revision: int = Field(ge=1)
+    connection_id: str = Field(min_length=1, max_length=36)
+    connection_revision: int = Field(ge=1)
+    read_only: bool = True
+    require_approval: bool = True
+    allowed_tools: list[str] | None = Field(default=None, max_length=200)
+    acknowledge_access: bool = False
+
+    @model_validator(mode="after")
+    def valid_tools(self):
+        if self.allowed_tools is not None and (
+            not self.allowed_tools or any(not name.strip() or len(name) > 200 for name in self.allowed_tools)
+            or len(set(self.allowed_tools)) != len(self.allowed_tools)
+        ):
+            raise ValueError("Choose distinct, nonempty tool names, or leave the existing tool policy unchanged.")
+        return self
+
+
+class BotConnectionRevoke(BotInput):
+    revision: int = Field(ge=1)
+
+
+class BotConnectionAccess(BotOutput):
+    id: str
+    bot_id: str
+    connection_id: str
+    name: str
+    kind: str
+    giver_id: str
+    giver_name: str
+    read_only: bool
+    require_approval: bool
+    allowed_tools: list[str] | None
+    revision: int
+    status: Literal["available", "unavailable", "revoked"]
+    can_revoke: bool
+    created_at: str
+    updated_at: str
+
+
+class BotConnections(BotOutput):
+    bot_id: str
+    revision: int
+    can_add: bool
+    items: list[BotConnectionAccess]
+
+
+class BotConnectionRemoved(BotOutput):
+    id: str
+    revision: int
