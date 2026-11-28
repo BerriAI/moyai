@@ -518,7 +518,9 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
     } })
     else if (workspaceRequest.url) dispatchPanel({ type: "open", tab: { id: `pr:${workspaceRequest.url.toLowerCase()}`, kind: "pull-request", title: reviewLabels(workspaceRequest.url).name, url: workspaceRequest.url } })
   }, [workspaceRequest, sideMode])
-  useEffect(() => { if (visible) heading.current?.focus() }, [Boolean(view), visible])
+  useLayoutEffect(() => {
+    if (visible && !workspaceElement.current?.contains(document.activeElement)) heading.current?.focus()
+  }, [Boolean(view), visible])
   const displayedTitle = botConversation?.role === "coordinator" ? bot?.name : view ? sessionUpdates.apply(view.session).title : undefined
   useEffect(() => {
     if (!sideMode) document.title = `${displayedTitle ?? "Conversation"} · Moyai`

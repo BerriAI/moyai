@@ -90,7 +90,7 @@ function InlineComposer({ value, onChange, onSend, onGoalSelect, suggestions = t
   const [state, setState] = useState<{ scope: string; rows: ComposerSkill[]; loading: boolean; error: string }>({ scope: "", rows: [], loading: false, error: "" })
   const wantsPicker = suggestions && focused && query !== null && !disabled
 
-  useEffect(() => editor.registerUpdateListener(({ editorState, tags }) => {
+  useLayoutEffect(() => editor.registerUpdateListener(({ editorState, tags }) => {
     editorState.read(() => {
       const next = $getRoot().getTextContent()
       setEmpty(!next)
@@ -222,7 +222,12 @@ function InlineComposer({ value, onChange, onSend, onGoalSelect, suggestions = t
               aria-controls={open ? id : undefined} aria-expanded={open} aria-autocomplete="list"
               aria-describedby={open ? `${id}-help` : undefined}
               aria-activedescendant={open && matches.length ? `${id}-${selectedIndex}` : undefined}
-              onFocus={() => setFocused(true)} onBlur={() => setFocused(false)}
+              onFocus={() => {
+                // Initialize an empty editor's selection before a fast first
+                // input. Preserve the browser's caret when returning to text.
+                if (editor.getEditorState().read(() => $getSelection() === null && !$getRoot().getTextContent())) editor.focus()
+                setFocused(true)
+              }} onBlur={() => setFocused(false)}
               onPasteCapture={event => { onPaste?.(event); if (event.defaultPrevented) event.stopPropagation() }} />
           } />
           {empty && <span className="skill-editor-placeholder" aria-hidden="true">{placeholder}</span>}

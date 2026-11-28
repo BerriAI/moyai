@@ -1910,6 +1910,32 @@ for(const width of [1440,768,320])test(`unreadable API successes recover without
   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
 });
 
+test('first input after an empty composer mounts retains its draft and focus',async t=>{
+  reset({httpErrors:{'GET:/api/connections':{status:503}}});
+  const page=await pageFor(t,'#'+sessionId,320,async page=>{
+    // Exercise input before the browser's deferred selectionchange event.
+    // No editor internals or model response is substituted.
+    await page.addInitScript(()=>{
+      const observer=new MutationObserver(()=>{
+        const input=document.querySelector('.skill-editor[contenteditable="true"]');
+        if(!input)return;
+        observer.disconnect();input.focus();document.execCommand('insertText',false,'Keep this draft.');
+      });
+      observer.observe(document,{subtree:true,childList:true});
+    });
+  });
+  const input=page.getByRole('textbox',{name:'Message Moyai'});
+  await page.getByRole('button',{name:'Send message',exact:true}).waitFor();
+  await page.waitForFunction(()=>document.querySelector('.skill-editor')?.textContent==='Keep this draft.');
+  assert.equal(await input.innerText(),'Keep this draft.');
+  assert.equal(await input.evaluate(node=>document.activeElement===node),true);
+  assert.equal(await page.getByRole('button',{name:'Send message',exact:true}).isEnabled(),true);
+  delete state.httpErrors['GET:/api/connections'];
+  await page.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')));
+  await page.locator('.global-error').waitFor({state:'hidden'});
+  assert.equal(await input.innerText(),'Keep this draft.');
+});
+
 for(const width of [1440,768,320])test(`transient global and conversation errors recover independently at ${width}px`,async t=>{
   const conversation=`GET:/api/sessions/${sessionId}`,catalog='GET:/api/connections';
   reset({httpErrors:{[catalog]:{status:503}}});
@@ -1917,6 +1943,7 @@ for(const width of [1440,768,320])test(`transient global and conversation errors
   const globalError=page.locator('.global-error'),localError=page.locator('.composer-wrap [role="alert"]');
   await globalError.getByText(/temporarily unavailable \(HTTP 503\)/).waitFor();
   await page.getByRole('textbox',{name:'Message Moyai'}).fill('Keep this draft.');
+  assert.equal(await page.getByRole('textbox',{name:'Message Moyai'}).innerText(),'Keep this draft.');
   await waitFor(()=>clients.size>0,'SSE connected');
   state.httpErrors[conversation]={status:500};
   emit({},undefined,'refresh');
