@@ -12,7 +12,6 @@ from typing import TYPE_CHECKING
 
 from fastapi import HTTPException
 from slack_sdk.signature import SignatureVerifier
-from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 
 from .bot_models import Bot
@@ -66,14 +65,16 @@ class BotSlackEvents:
         identity = self.database.security.object_id(json.dumps([saved.id, saved.generation, event_id]).encode())
         try:
             async with self.database.sessions.begin() as db:
-                bot = await db.scalar(select(Bot).where(Bot.id == bot_id).with_for_update())
+                bot = await db.get(Bot, bot_id)
                 if bot is None or bot.state != "active":
                     return BotSlackHookResponse()
-                # Keep the same Bot -> installation lock order as settings.
-                await db.execute(update(Bot).where(Bot.id == bot_id).values(revision=Bot.revision))
-                app = await self.database.bot_slack._app(db, bot_id, lock=True)
+                # Intake records provenance, not execution authority. Do not
+                # wait for configuration/refresh row locks before acknowledging
+                # Slack. Admission must recheck this exact installation epoch.
+                app = await db.get(BotSlackApp, bot_id)
                 if (
-                    app.id != saved.id or app.generation != saved.generation or app.revision != saved.revision
+                    app is None or app.id != saved.id
+                    or app.generation != saved.generation or app.revision != saved.revision
                     or app.installation is None
                 ):
                     raise HTTPException(409, "The Slack installation changed before the event was saved.")
