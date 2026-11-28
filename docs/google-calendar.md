@@ -95,8 +95,8 @@ Google does not return deleted recurrence masters in that list. A cancelled
 instance can lack title/timing/revision data, and a deleted event can expose only
 its ID. These records remain sparse. A windowed list is **not a deletion feed**:
 absence, permission changes, a 404 or a 410 must not resolve a tracked commitment
-as deleted. This adapter deliberately does not accept sync tokens or implement
-incremental synchronization.
+as deleted. These model-visible windowed tools do not accept sync tokens; the
+separate host-only sync foundation below provides incremental enumeration.
 
 ## Pagination, bounded content and evidence
 
@@ -131,6 +131,95 @@ description, location and date/time strings for exact quotation. It is a text
 view, not a provider revision or an instruction. Conference passwords, arbitrary
 extended properties and unrelated raw fields are excluded.
 
+## Host incremental-read foundation
+
+`app/google_calendar_sync.py` exports
+`read_calendar_changes(access_token, state=None, *, max_pages=3)` and the typed
+`CalendarSyncState`, `CalendarSyncResult`, and `CalendarSyncCoverage` models.
+It is a read foundation for host integration, not a registered model tool or an
+active Dot scheduler. It reuses the existing official SDK, token-only transport,
+record normalization and sanitized `ConnectorError` conventions. It requires no
+new scopes and performs only `Events.list` GETs.
+
+Start with `CalendarSyncState()` for the primary calendar or
+`CalendarSyncState(calendar_id=selected_id, page_size=100)` for one explicitly
+selected calendar. Every result and persisted state names that calendar.
+Coverage is always `scope="single_calendar"` and `account_complete=false`.
+Connecting a Google account in the current UI does not select or enumerate all
+its calendars. A future host-selected list needs a separate cursor per calendar,
+a bound on total calendars/pages, and explicit account-level partial coverage.
+
+The versioned state fixes the query to `singleEvents=false`, `showDeleted=true`,
+`showHiddenInvitations=true`, a fixed page size and fixed selected fields.
+Recurrence masters and exceptions remain records; recurring events are not
+expanded into an unbounded instance stream. Incremental queries and their pages
+use the same parameters and original `syncToken`. The sync path never supplies
+`timeMin`, `timeMax`, `updatedMin`, `orderBy`, search or extended-property filters.
+Changing the calendar, page size or versioned query requires fresh state and a
+full reconciliation.
+
+Each call requests at most `max_pages` logical pages (1–5), with at most 100
+records per page. SDK retries remain bounded as described above; no additional
+scheduler, retry loop or token refresher is introduced. The page budget includes
+a failed 410 request and any subsequent reconciliation pages. Empty pages with a
+continuation are followed. Oversized/malformed pages, repeated page tokens within
+a batch, and responses lacking exactly one of `nextPageToken`/`nextSyncToken`
+fail closed without returning an advanced cursor.
+
+| Outcome | Host meaning |
+| --- | --- |
+| `partial` | More enumeration remains. Persist the batch and continuation together; never treat it as unchanged or complete. |
+| `reconciled` | A full scan reached its final page, even if empty. The staged snapshot can replace the old calendar snapshot. |
+| `changed` | A complete incremental cycle returned at least one record across any of its batches, including cancellations. |
+| `unchanged` | A complete incremental cycle returned zero records across all its batches. This is only a statement about provider event mutations on the selected calendar. |
+
+`state.sync_token` stays at the previously committed token during incremental
+pagination, and is absent throughout full pagination. It advances only after a
+valid final page supplies `nextSyncToken`. `state.page_token`, `changes_seen` and
+`records_truncated` allow bounded calls to resume without forgetting earlier
+pages. `coverage.enumeration_complete` describes this sync cycle; `complete`
+also requires no truncated record fields during the cycle. It never establishes
+account-wide completeness or repairs truncated content from an older cycle.
+Cancellation tombstones stay sparse, including those with only an ID and status.
+Recurring-instance cancellations retain `recurringEventId` and
+`originalStartTime`; retain those exceptions while their recurrence master exists.
+Never fabricate an event revision from a collection revision.
+
+An incremental HTTP 410 invalidates the sync token and all pending delta pages.
+The result switches to `mode="full"`, `reconciliation="cursor_expired"` and
+`reset_required=true`. Records accumulated before that 410 in the current call
+are discarded. Full reconciliation begins within the remaining page budget or
+returns fresh full-sync state for the next host invocation. An empty replacement
+calendar reports `reconciled`, never `unchanged`. A 410 during full enumeration
+is an error, not another recovery loop. Access loss or a replacement snapshot
+does not prove that a tracked commitment was completed or an event was deleted.
+
+The parent integration must:
+
+- Key state and event storage by authorized account identity/generation and
+  calendar ID. Fence every read and commit against disconnect, opt-out and account
+  replacement; reset state when the binding or query changes. Access tokens are
+  supplied per call and never stored in sync state.
+- Atomically persist records and the returned state. For full reads, clear the
+  calendar's staging snapshot when `reset_required=true`, apply each batch there,
+  and publish the replacement only on `reconciled`. Previously staged incremental
+  pages must not survive a reset. Immediately mark the previous snapshot stale
+  for attention and unchanged decisions while reconciliation is pending.
+  Failed calls return no state and commit nothing.
+  Treat cursor JSON as private state; tokens are omitted from model `repr` only.
+- Apply incremental records idempotently by calendar/event identity, retaining
+  recurring cancellation exceptions. Advance the token in the same transaction.
+  Full snapshots with truncated fields still require explicit partial-content
+  handling; a sync token does not promise that every record field was fetched.
+- Combine the selected-calendar mutation result with account coverage and the
+  existing due-work checks before using a cheap unchanged gate. An unchanged
+  event can approach its start time, reminder or deadline. Maintain time-based
+  followups and use the existing bounded window tools when expanded upcoming
+  instances are needed.
+
+Runtime persistence, the account cursor/unchanged gate and time-based followups
+are integration work outside this module.
+
 ## Verification
 
 Run `uv run --frozen pytest -q tests/test_google_calendar_tools.py` after the shared
@@ -141,6 +230,12 @@ failures. Retry tests cover transient recovery, exhausted budgets, immediate
 termination on authentication failures and preservation of the window/cursor.
 Per-instance SDK sleep/random replacements verify backoff without waiting.
 The tests do not touch live accounts.
+
+Run `uv run --frozen pytest -q native/tests/test_google_calendar_sync.py` for the
+host foundation. Its real-SDK/offline-transport tests exercise initial and
+incremental pagination, persisted continuations, legal stable query parameters,
+final-token commit boundaries, sparse cancellations, explicit partial coverage,
+410 reconciliation within the budget, malformed responses and safe failures.
 
 These adapter tests supplement the required actual BerriAI/moyai baseline/final
 application E2E with a real configured model/provider. OAuth consent, host refresh,
@@ -153,5 +248,6 @@ require live provider verification in addition to these fixture checks. See
 - [CalendarList.list](https://developers.google.com/workspace/calendar/api/v3/reference/calendarList/list)
 - [Events.list](https://developers.google.com/workspace/calendar/api/v3/reference/events/list)
 - [Events.get](https://developers.google.com/workspace/calendar/api/v3/reference/events/get)
+- [Incremental synchronization](https://developers.google.com/workspace/calendar/api/guides/sync)
 - [Event resource and cancellation semantics](https://developers.google.com/workspace/calendar/api/v3/reference/events)
 - [Google Python client thread safety](https://googleapis.github.io/google-api-python-client/docs/thread_safety.html)
