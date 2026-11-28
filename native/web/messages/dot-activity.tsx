@@ -54,7 +54,7 @@ export function DotActivity() {
               </li>)}
             </ul>}
             {check.deferred_account_count > 0 && <p>{check.deferred_account_count} enrolled accounts deferred to another check.</p>}
-            {check.unavailable_account_count > 0 && <p className="muted">{check.unavailable_account_count} previous accounts are no longer available.</p>}
+            {check.unavailable_account_count > 0 && <p className="muted">Historical account details are unavailable for {check.unavailable_account_count} selected accounts.</p>}
           </article>)}
         </div>
         {data.checks.length > 0 && <p className="muted">Showing up to 10 recent checks. Slack notifications shows external delivery status.</p>}

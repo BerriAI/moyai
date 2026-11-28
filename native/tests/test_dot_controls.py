@@ -135,6 +135,88 @@ async def test_account_revocation_hides_item_and_prevents_receipt_replay(runtime
     assert not (await runtime.database.dots.discovery.list(actor)).items
 
 
+@pytest.mark.parametrize("tool_name", ["dot_list_items", "dot_get_item", "dot_attention_status"])
+async def test_stop_during_a_read_prevents_releasing_private_results(runtime, actor, monkeypatch, tool_name):
+    import moyai.dot_tools as module
+
+    destination, _, _, item = await finding(runtime, actor)
+    ctx = await human(runtime, actor, destination)
+    discovery = runtime.database.dots.discovery
+    if tool_name == "dot_attention_status":
+        target, method = module, "read_activity"
+    else:
+        target, method = discovery, "list" if tool_name == "dot_list_items" else "owned_item"
+    original = getattr(target, method)
+
+    async def stop_after_read(*args, **kwargs):
+        result = await original(*args, **kwargs)
+        await runtime.database.stop(actor, destination)
+        return result
+
+    monkeypatch.setattr(target, method, stop_after_read)
+    tool = DotTools(runtime.database).tools.tools[tool_name].function
+    with pytest.raises(PermissionError, match="stopped or superseded"):
+        await tool(ctx, item.id) if tool_name == "dot_get_item" else await tool(ctx)
+
+
+@pytest.mark.parametrize("tool_name", ["dot_list_items", "dot_get_item", "dot_attention_status"])
+@pytest.mark.parametrize("change", ["revoke", "replace", "revise"])
+@pytest.mark.parametrize("timing", ["source_read", "release"])
+async def test_account_change_during_read_prevents_releasing_private_results(
+    runtime, actor, monkeypatch, tool_name, change, timing,
+):
+    import moyai.dot_tools as module
+
+    destination, connection, _, item = await finding(runtime, actor)
+    ctx = await human(runtime, actor, destination)
+    # Saved findings may use proactive accounts absent from the chat's grants.
+    assert ctx.deps.grants == []
+    controls = DotTools(runtime.database)
+    discovery = runtime.database.dots.discovery
+    if tool_name == "dot_attention_status":
+        target, method = module, "read_activity"
+    else:
+        target, method = discovery, "list" if tool_name == "dot_list_items" else "owned_item"
+    original_read = getattr(target, method)
+    original_caller = controls.caller
+    reads = calls = changes = 0
+
+    async def change_account():
+        nonlocal changes
+        changes += 1
+        async with runtime.database.sessions.begin() as db:
+            values = (
+                {"enabled": False} if change == "revoke" else
+                # A replacement must also be rejected without a revision bump.
+                {"credential": runtime.security.seal("replacement-test-account")} if change == "replace" else
+                {"revision": Connection.revision + 1}
+            )
+            await db.execute(update(Connection).where(Connection.id == connection.id).values(**values))
+
+    async def read_once(*args, **kwargs):
+        nonlocal reads
+        reads += 1
+        result = await original_read(*args, **kwargs)
+        if timing == "source_read":
+            await change_account()
+        return result
+
+    async def caller(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 2 and timing == "release":
+            # The source transaction has closed before release authorization.
+            await change_account()
+        return await original_caller(*args, **kwargs)
+
+    monkeypatch.setattr(target, method, read_once)
+    monkeypatch.setattr(controls, "caller", caller)
+    tool = controls.tools.tools[tool_name].function
+    with pytest.raises(ToolFailed):
+        await tool(ctx, item.id) if tool_name == "dot_get_item" else await tool(ctx)
+    assert reads == changes == 1
+
+
 async def test_partial_check_reports_a_successful_read_without_claiming_complete_coverage(runtime, actor):
     _, connection, _, _ = await finding(runtime, actor, coverage="partial")
     status = await read(runtime.database, actor, None)

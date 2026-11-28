@@ -16,6 +16,7 @@ from temporalio import workflow
 
 from .contracts import RunScope
 from .dot_contracts import DotItemEdit, DotItemsView, DotItemView
+from .dot_discovery import account_key
 from .dot_status import DotActivityView
 from .dot_status import read as read_activity
 from .input_identity import input_identity
@@ -46,6 +47,32 @@ class DotTools(AbstractCapability[RunScope]):
                 input_id=(ctx.metadata or {}).get("moyai_input_id") or input_identity(ctx),
             )
 
+        async def accounts(db: AsyncSession, actor: User) -> dict[str, tuple[str, int]]:
+            # Saved findings can use accounts absent from the chat's grants.
+            # Capture identity before reading, so a replacement cannot authorize
+            # data already read from the previous account.
+            return {
+                grant.id: (account_key(grant), grant.revision)
+                for grant in await database.dots.discovery.visible_grants(db, actor)
+            }
+
+        async def release(
+            ctx: RunContext[RunScope], captured: dict[str, tuple[str, int]], returned: set[str],
+        ) -> None:
+            async with database.sessions.begin() as db:
+                actor = await caller(ctx, db)
+                # Reuse publication's owner-then-account lock order. Validate
+                # each returned account once, regardless of the number of items.
+                await database.dots.discovery.owner_session(db, actor, lock=True)
+                if returned:
+                    grants = await database.dots.grants(db, actor.id, sorted(returned), lock=True)
+                    current = {grant.id: (account_key(grant), grant.revision) for grant in grants}
+                    if current != {identity: captured.get(identity) for identity in returned}:
+                        raise ToolFailed("Account access changed. Read the saved results again.")
+                # Lock acquisition can wait behind Stop or an authority change.
+                db.expire_all()
+                await caller(ctx, db)
+
         @tools.tool(metadata=READ)
         async def dot_attention_status(ctx: RunContext[RunScope]) -> DotActivityView:
             """Read saved schedules, recent checks, coverage and publication outcomes.
@@ -57,7 +84,12 @@ class DotTools(AbstractCapability[RunScope]):
             try:
                 async with database.sessions.begin() as db:
                     actor = await caller(ctx, db)
-                    return await read_activity(database, actor, automations, db=db)
+                    captured = await accounts(db, actor)
+                    result = await read_activity(database, actor, automations, db=db)
+                await release(ctx, captured, {
+                    account.connection_id for check in result.checks for account in check.accounts
+                })
+                return result
             except HTTPException as error:
                 raise ToolFailed(str(error.detail)) from None
 
@@ -71,7 +103,10 @@ class DotTools(AbstractCapability[RunScope]):
             try:
                 async with database.sessions.begin() as db:
                     actor = await caller(ctx, db)
-                    return await database.dots.discovery.list(actor, db=db)
+                    captured = await accounts(db, actor)
+                    result = await database.dots.discovery.list(actor, db=db)
+                await release(ctx, captured, {item.connection_id for item in result.items})
+                return result
             except HTTPException as error:
                 raise ToolFailed(str(error.detail)) from None
 
@@ -86,8 +121,11 @@ class DotTools(AbstractCapability[RunScope]):
             try:
                 async with database.sessions.begin() as db:
                     actor = await caller(ctx, db)
+                    captured = await accounts(db, actor)
                     item = await database.dots.discovery.owned_item(db, actor, item_id)
-                    return database.dots.discovery.view(item)
+                    result = database.dots.discovery.view(item)
+                await release(ctx, captured, {result.connection_id})
+                return result
             except HTTPException as error:
                 raise ToolFailed(str(error.detail)) from None
 

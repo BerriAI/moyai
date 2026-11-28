@@ -120,7 +120,7 @@ async def read(
                 continue
             binding = await db.get(ProductAutomationBinding, record.id)
             state = (
-                "retired" if binding is not None and binding.state == "retired" else
+                "retired" if binding is not None and binding.state == "deleted" else
                 "paused" if binding is None or binding.state != "active" else
                 "active" if binding.sync_state == "ready" else "pending"
             )
@@ -145,14 +145,16 @@ async def read(
         accounts = []
         for identity in selected:
             grant = grants.get(identity)
-            if grant is None or (snapshot is not None and snapshot.accounts.get(identity) != account_key(grant)):
+            # A connection ID alone cannot identify the account used by an older
+            # check. Without a captured identity, count it as unavailable.
+            if snapshot is None or grant is None or snapshot.accounts.get(identity) != account_key(grant):
                 continue
             connection = connections.get(identity)
             accounts.append(DotCheckAccount(
                 connection_id=identity, name=connection.name if connection is not None else grant.kind.title(),
                 provider=grant.kind,
                 read_status=(
-                    "unknown" if snapshot is None or snapshot.checked_accounts is None else
+                    "unknown" if snapshot.checked_accounts is None else
                     "checked" if identity in snapshot.checked_accounts else "selected"
                 ),
             ))
