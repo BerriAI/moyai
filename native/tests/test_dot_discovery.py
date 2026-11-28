@@ -292,6 +292,90 @@ async def test_restricted_github_schema_exposes_only_dispatchable_methods(runtim
     assert tools.tools["issue_read"].function_schema.json_schema == original
 
 
+@pytest.mark.parametrize("spent", [
+    {"input_tokens": 24_000}, {"output_tokens": 6_000},
+    {"requests": 8}, {"tool_calls": 10},
+])
+async def test_research_soft_budget_removes_tools_but_keeps_structured_output(runtime, actor, spent):
+    from pydantic_ai import Agent, NativeOutput
+    from pydantic_ai.models.function import FunctionModel
+    from pydantic_ai.toolsets import FunctionToolset
+    from pydantic_ai.usage import RunUsage, UsageLimits
+
+    _, _, _, prepared = await observer(runtime, actor, discovery=True)
+    tools = FunctionToolset()
+
+    @tools.tool_plain
+    def read_item() -> str:
+        pytest.fail("Research must stop before spending the output reserve.")
+
+    def response(messages, info):
+        assert not info.function_tools
+        assert "observations" in info.model_request_parameters.output_object.json_schema["properties"]
+        return ModelResponse(parts=[TextPart('{"coverage":"partial","observations":[]}')])
+
+    result = await Agent(
+        FunctionModel(response), output_type=NativeOutput(DotResearch),
+        capabilities=[DiscoveryBounds()], toolsets=[tools],
+    ).run("Finish the bounded scan", deps=prepared.scope, usage=RunUsage(**spent),
+          usage_limits=UsageLimits(request_limit=16, input_tokens_limit=60_000, output_tokens_limit=12_000))
+    assert result.output.coverage == "partial"
+
+
+async def test_research_soft_budget_does_not_relax_hard_token_limit(runtime, actor):
+    from pydantic_ai import Agent, NativeOutput
+    from pydantic_ai.exceptions import UsageLimitExceeded
+    from pydantic_ai.models.function import FunctionModel
+    from pydantic_ai.usage import RequestUsage, UsageLimits
+
+    _, _, _, prepared = await observer(runtime, actor, discovery=True)
+
+    def response(messages, info):
+        return ModelResponse(
+            parts=[TextPart('{"coverage":"partial","observations":[]}')],
+            usage=RequestUsage(input_tokens=60_001),
+        )
+
+    with pytest.raises(UsageLimitExceeded, match="input_tokens_limit"):
+        await Agent(
+            FunctionModel(response), output_type=NativeOutput(DotResearch),
+            capabilities=[DiscoveryBounds()],
+        ).run("Oversized model response", deps=prepared.scope,
+              usage_limits=UsageLimits(input_tokens_limit=60_000))
+
+
+async def test_research_soft_budget_preserves_judgment_memory_tools(runtime, actor):
+    from dataclasses import replace
+
+    from pydantic_ai import Agent, NativeOutput
+    from pydantic_ai.models.function import FunctionModel
+    from pydantic_ai.toolsets import FunctionToolset
+    from pydantic_ai.usage import RunUsage
+
+    _, _, _, prepared = await observer(runtime, actor, discovery=True)
+    tools = FunctionToolset()
+    reads = []
+
+    @tools.tool_plain
+    def recall_memory() -> str:
+        reads.append(True)
+        return "The owner already replied."
+
+    def response(messages, info):
+        assert [tool.name for tool in info.function_tools] == ["recall_memory"]
+        if not reads:
+            return ModelResponse(parts=[ToolCallPart("recall_memory", {}, "recall")])
+        return ModelResponse(parts=[TextPart('{"items":[],"notify_observation":null,"message":""}')])
+
+    result = await Agent(
+        FunctionModel(response), output_type=NativeOutput(DotJudgment),
+        capabilities=[DiscoveryBounds()], toolsets=[tools],
+    ).run("Judge the collected evidence", deps=replace(prepared.scope, attention_judgment=True),
+          usage=RunUsage(input_tokens=24_000))
+    assert reads == [True]
+    assert result.output.notify_observation is None
+
+
 @pytest.mark.parametrize("payload", [
     {"items": [{"id": 1}], "total_count": 190},
     {"items": [], "incomplete_results": True},
@@ -608,7 +692,7 @@ async def test_two_phase_workflow_uses_real_temporal_and_distinct_runs(runtime, 
         schema = info.model_request_parameters.output_object.json_schema
         research_phase = "observations" in schema["properties"]
         phases.append("research" if research_phase else "judgment")
-        if research_phase and sequential_reads:
+        if research_phase and sequential_reads and info.function_tools:
             name = f"mcp_{connection.id[:8]}_read_item"
             if name not in {tool.name for tool in info.function_tools}:
                 return ModelResponse(parts=[ToolCallPart("search_tools", {"queries": ["read_item"]}, "discover")])
@@ -638,9 +722,9 @@ async def test_two_phase_workflow_uses_real_temporal_and_distinct_runs(runtime, 
                 data_converter=encrypted_converter(runtime.security, runtime.objects),
                 interceptors=[ActivityCapacity()],
             ).replay_workflow(await handle.fetch_history())
-    assert phases == ["research"] * (sequential_reads + (2 if sequential_reads else 1)) + ["judgment"]
+    assert phases == ["research"] * (9 if sequential_reads else 1) + ["judgment"]
     async with runtime.database.sessions() as db:
-        assert (await db.get(DotAttentionTurn, prepared.scope.turn_id)).outcome == ("quiet" if sequential_reads else "blocked")
+        assert (await db.get(DotAttentionTurn, prepared.scope.turn_id)).outcome == ("partial" if sequential_reads else "blocked")
         assert (await db.get(Session, destination)).conversation is None
         turn = await db.get(Turn, prepared.scope.turn_id)
         assert json.loads(turn.usage)["requests"] == len(phases)
