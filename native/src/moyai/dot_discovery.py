@@ -63,6 +63,8 @@ class DiscoverySnapshot(BaseModel):
     priorities: str
     accounts: dict[str, str]
     verified_closed: list[int]
+    # Older snapshots did not distinguish selected accounts from successful reads.
+    checked_accounts: list[str] | None = None
 
 
 class Discovery:
@@ -224,6 +226,7 @@ class Discovery:
                     if research.coverage == "complete"
                     and verified_closed(observation.evidence[0], conversation, scope.grants)
                 ],
+                checked_accounts=sorted(checked),
             )
             payload = snapshot.model_dump_json()
             occurrence.snapshot = self.database.security.seal(payload)
@@ -299,44 +302,59 @@ class Discovery:
         await self.database.dots.own_session(db, actor.id, dot.session_id)
         return dot.session_id
 
-    async def list(self, actor: User) -> DotItemsView:
+    async def visible_grants(self, db: AsyncSession, actor: User) -> list[Grant]:
         from .connection_attention import slack_consent
 
-        async with self.database.sessions.begin() as db:
-            await self.owner_session(db, actor)
-            accounts = list(await db.scalars(select(Connection.id).where(
-                Connection.owner_id == actor.id, Connection.shared.is_(False),
-                Connection.enabled.is_(True),
-            )))
-            personal_slack = slack_consent(await db.get(User, actor.id))
-            if personal_slack is not None:
-                accounts.append(personal_slack)
-            visible = []
-            for account in accounts:
-                try:
-                    grants = await self.database.dots.grants(db, actor.id, [account])
-                except (HTTPException, PermissionError):
-                    continue
-                visible.extend(account_key(grant) for grant in grants)
-            items = await self.items(db, actor.id, visible, limit=ITEM_LIMIT + 1)
-            return DotItemsView(items=[self.view(item) for item in items[:ITEM_LIMIT]], limited=len(items) > ITEM_LIMIT)
+        accounts = list(await db.scalars(select(Connection.id).where(
+            Connection.owner_id == actor.id, Connection.shared.is_(False),
+            Connection.enabled.is_(True),
+        )))
+        personal_slack = slack_consent(await db.get(User, actor.id))
+        if personal_slack is not None:
+            accounts.append(personal_slack)
+        visible = []
+        for account in accounts:
+            try:
+                visible.extend(await self.database.dots.grants(db, actor.id, [account]))
+            except (HTTPException, PermissionError):
+                continue
+        return visible
 
-    async def edit(self, actor: User, identity: str, body: DotItemEdit) -> DotItemView:
-        async with self.database.sessions.begin() as db:
-            await self.owner_session(db, actor, lock=True)
-            item = await self.item(db, identity)
-            if item is None or item.owner_id != actor.id:
-                raise HTTPException(404, "Follow-up not found.")
-            grants = await self.database.dots.grants(db, actor.id, [item.connection_id], lock=True)
-            if item.account_key != account_key(grants[0]):
-                raise HTTPException(404, "This account was replaced. The earlier follow-up is unavailable.")
-            if item.revision != body.revision:
-                raise HTTPException(409, "This follow-up changed. Refresh it before editing.")
-            until = body.snoozed_until.astimezone(UTC).isoformat() if body.snoozed_until else None
-            if until is not None and until <= datetime.now(UTC).isoformat():
-                raise HTTPException(422, "Choose a future snooze time.")
-            item.state, item.snoozed_until = body.state, until
-            item.owner_controlled = body.state != "open"
-            item.owner_revision += 1
-            item.revision += 1
-            return self.view(item)
+    async def list(self, actor: User, *, db: AsyncSession | None = None) -> DotItemsView:
+        if db is None:
+            async with self.database.sessions.begin() as transaction:
+                return await self.list(actor, db=transaction)
+        await self.owner_session(db, actor)
+        grants = await self.visible_grants(db, actor)
+        items = await self.items(db, actor.id, [account_key(grant) for grant in grants], limit=ITEM_LIMIT + 1)
+        return DotItemsView(items=[self.view(item) for item in items[:ITEM_LIMIT]], limited=len(items) > ITEM_LIMIT)
+
+    async def owned_item(
+        self, db: AsyncSession, actor: User, identity: str, *, lock: bool = False,
+    ) -> DotItem | DotCanonicalItem:
+        await self.owner_session(db, actor, lock=lock)
+        item = await self.item(db, identity)
+        if item is None or item.owner_id != actor.id:
+            raise HTTPException(404, "Follow-up not found.")
+        grants = await self.database.dots.grants(db, actor.id, [item.connection_id], lock=lock)
+        if item.account_key != account_key(grants[0]):
+            raise HTTPException(404, "This account was replaced. The earlier follow-up is unavailable.")
+        return item
+
+    async def edit(
+        self, actor: User, identity: str, body: DotItemEdit, *, db: AsyncSession | None = None,
+    ) -> DotItemView:
+        if db is None:
+            async with self.database.sessions.begin() as transaction:
+                return await self.edit(actor, identity, body, db=transaction)
+        item = await self.owned_item(db, actor, identity, lock=True)
+        if item.revision != body.revision:
+            raise HTTPException(409, "This follow-up changed. Refresh it before editing.")
+        until = body.snoozed_until.astimezone(UTC).isoformat() if body.snoozed_until else None
+        if until is not None and until <= datetime.now(UTC).isoformat():
+            raise HTTPException(422, "Choose a future snooze time.")
+        item.state, item.snoozed_until = body.state, until
+        item.owner_controlled = body.state != "open"
+        item.owner_revision += 1
+        item.revision += 1
+        return self.view(item)

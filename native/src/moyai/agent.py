@@ -7,7 +7,7 @@ from dataclasses import replace
 from datetime import timedelta
 from functools import cached_property
 from pathlib import Path
-from typing import Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any
 
 import anyio
 import modal
@@ -74,6 +74,9 @@ from .swarm_tools import SwarmCapability
 from .tools import WORKSPACE_TOOLS
 from .tools.desktop import desktop_capability
 from .tools.tool_caller import ToolCaller
+
+if TYPE_CHECKING:
+    from .automations.product_automations import ProductAutomationService
 
 PACKAGE_ROOT = Path(__file__).resolve().parent / "resources"
 if not PACKAGE_ROOT.is_dir():
@@ -359,8 +362,10 @@ def make_agent(
     product_capabilities: Sequence[AbstractCapability[RunScope]] = (),
     memory: AbstractCapability[RunScope] | None = None,
     instrumentation: InstrumentationSettings | None = None,
+    dot_automations: ProductAutomationService | None = None,
 ) -> tuple[Agent[RunScope, str | DeferredToolRequests], TemporalDurability[RunScope]]:
     from .dot_agent import DotInstructions
+    from .dot_tools import DotTools
 
     models = models or inference_models(settings)
     if workspace is None:
@@ -407,6 +412,7 @@ def make_agent(
             authority,
             private_instructions.PrivateInstructions(database),
             DotInstructions(database),
+            DotTools(database, dot_automations),
             InteractiveDelegation(database),
             SwarmCapability(database.swarms),
             GoalCapability(database.goals),

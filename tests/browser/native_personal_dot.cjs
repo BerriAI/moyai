@@ -108,3 +108,52 @@ test('Slack setup failure refreshes state before another write',async t=>{
  await page.getByRole('button',{name:'Enable Slack notifications',exact:true}).waitFor();
  assert.equal(writes,1);
 });
+for(const width of [1440,768,320])test(`Dot activity explains coverage and preserves drafts at ${width}px`,async t=>{
+ const {page}=await scenario(t,width);
+ const activity={scheduling_available:true,schedules:[],checks:[{
+  turn_id:'check-one',created_at:'2026-11-28T20:00:00Z',finished_at:'2026-11-28T20:01:00Z',
+  status:'completed',coverage:'partial',notified:false,
+  explanation:'Some sources or results remain unchecked. No notification was published.',
+  accounts:[{connection_id:'account-one',name:'Project inbox',provider:'gmail',read_status:'checked'},
+   {connection_id:'account-two',name:'Calendar',provider:'google_calendar',read_status:'selected'}],
+  unavailable_account_count:0,deferred_account_count:3,
+ }]};
+ await page.route('**/api/dot/activity',route=>route.fulfill({json:activity}));
+ await page.getByRole('button',{name:'Help me prepare for my upcoming meetings.',exact:true}).click();
+ await page.getByRole('button',{name:'Activity',exact:true}).click();
+ const dialog=page.getByRole('dialog');
+ await dialog.getByText(activity.checks[0].explanation,{exact:true}).waitFor();
+ await dialog.getByText('Selected, read not confirmed',{exact:true}).waitFor();
+ await dialog.getByText('3 enrolled accounts deferred to another check.',{exact:true}).waitFor();
+ assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+ await page.keyboard.press('Escape');
+ assert.equal(await page.getByRole('textbox',{name:'Message Moyai',exact:true}).innerText(),'Help me prepare for my upcoming meetings.');
+});
+test('Work on a finding prepares a reviewable draft without sending or replacing one',async t=>{
+ const {page}=await scenario(t);let submitted=0;
+ page.on('request',request=>{
+  if(request.method()==='POST'&&new URL(request.url()).pathname==='/api/sessions/dot-chat/messages')submitted++;
+ });
+ const item={id:'item-one',revision:1,connection_id:'account-one',title:'Launch review awaits a reply',
+  summary:'The customer asked for a launch review.',source:'https://example.test/review',
+  state:'open',snoozed_until:null,last_seen_at:'2026-11-24T10:00:00Z'};
+ await page.route('**/api/dot/items',route=>route.fulfill({json:{items:[item],limited:false}}));
+ await page.getByRole('button',{name:'Following',exact:true}).click();
+ await page.getByRole('button',{name:'Work on this',exact:true}).click();
+ const input=page.getByRole('textbox',{name:'Message Moyai',exact:true});
+ assert.match(await input.innerText(),/Launch review awaits a reply.*https:\/\/example.test\/review/);
+ assert.match(await input.innerText(),/Finding reference: item-one/,'Same titles in different accounts must remain distinguishable');
+ assert.equal(submitted,0,'The handoff must not submit a message automatically');
+ await page.getByRole('button',{name:'Following',exact:true}).click();
+ assert.equal(await page.getByRole('button',{name:'Work on this',exact:true}).isEnabled(),false);
+});
+test('Dot activity failure is visible and can be retried',async t=>{
+ const {page}=await scenario(t);let failed=true;
+ await page.route('**/api/dot/activity',route=>route.fulfill(failed
+  ? {status:503,json:{detail:'Attention history is temporarily unavailable.'}}
+  : {json:{scheduling_available:true,schedules:[],checks:[]}}));
+ await page.getByRole('button',{name:'Activity',exact:true}).click();
+ await page.getByRole('alert').filter({hasText:'Attention history is temporarily unavailable.'}).waitFor();
+ failed=false;await page.getByRole('button',{name:'Retry',exact:true}).click();
+ await page.getByText('No account checks have run yet.',{exact:true}).waitFor();
+});

@@ -98,6 +98,33 @@ selected accounts it requires an explicit subset rather than defaulting to all.
 Edits may retain existing accounts without selecting them again, but adding an
 account requires that account's current turn grant.
 
+## Following controls and account activity
+
+In a direct private Dot conversation, `dot_list_items` and `dot_get_item` read
+currently authorized tracked items. `dot_update_item` applies an owner-requested
+resolve, dismiss, reopen, or snooze through the same revision-checked service as
+**Following**. A stale edit cannot overwrite a newer choice. The local mutation
+and its encrypted tool receipt commit together, so activity redelivery cannot
+apply an edit twice. Revoked or replaced accounts remain unavailable on replay.
+Generated, scheduled, goal, swarm, and delegated executions cannot use these
+controls. A snooze suppresses notices until its timestamp; it does not schedule
+an exact-time reminder.
+
+**Work on this** fills the chat composer for the owner to review and send,
+preserving any existing draft. After that request, ordinary execution and
+delegation tools retain their normal permissions. A finding never grants action
+authority and the button does not launch a worker or modify a provider account.
+
+**Activity**, also available through `dot_attention_status`, shows saved account
+attention schedules and up to ten recent checks. It distinguishes selected
+accounts from verified connector reads, complete/partial/blocked coverage,
+deferred accounts, and publication outcomes. Older snapshots without account-read
+metadata say that those details were not recorded. Disconnected or replaced
+accounts do not expose their earlier names or findings. This is a view of saved
+state, not another poller; **Refresh** reloads it without running a check.
+Publication in Your Dot does not establish external Slack delivery, whose status
+remains in **Slack notifications**.
+
 ## Verification
 
 `test_connection_attention.py` covers provider opt-in and revocation, unchanged
