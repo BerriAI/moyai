@@ -252,6 +252,14 @@ class ProductInferenceService:
                     raise InferenceAdmissionError("The inference turn is no longer available.")
                 grant = await self.database._check_product_turn_binding(db, turn, scope.product_grant)
                 principal = await self.database._identity().authorize_admission(db, grant)
+                bot = await self.database.bot_execution.authorize(db, turn, scope=scope, lock=True)
+                payer_grant = bot[0].payer_product_grant if bot is not None else grant
+                payer = (
+                    await self.database._identity().authorize_admission(db, payer_grant)
+                    if bot is not None else principal
+                )
+                if payer_grant is None or payer.id != scope.payer_id:
+                    raise InferenceAdmissionError("The original inference payer is unavailable.")
                 # Source deletion/archival and responsibility controls serialize
                 # before this worker's session fence and inference receipt.
                 await self.database.responsibilities.authorize(db, turn, scope=scope, publication=True)
@@ -268,7 +276,7 @@ class ProductInferenceService:
                     or session.active_turn != turn.id or turn.status != "running"
                     or turn.actor_id != scope.actor_id or turn.session_id != scope.session_id
                     or not actor.enabled
-                    or (session.visibility == "private" and session.owner_id != actor.id)
+                    or (bot is None and session.visibility == "private" and session.owner_id != actor.id)
                 ):
                     raise InferenceAdmissionError("Inference authority changed before dispatch.")
                 grants = await self.database.scope_grants(db, scope, session)
@@ -293,18 +301,18 @@ class ProductInferenceService:
                 capture.values["provider_scope"] = gateway
                 db.add(ProductInferenceRequest(
                     id=request_id, request_key=capture.values["request_key"], logical_key=logical_key,
-                    session_id=scope.session_id, turn_id=scope.turn_id, actor_id=scope.actor_id,
-                    authority_version=scope.product_grant.authority_version,
+                    session_id=scope.session_id, turn_id=scope.turn_id, actor_id=scope.payer_id,
+                    authority_version=payer_grant.authority_version,
                     model=capture.values["model"], gateway_scope=gateway, key_hash=key_hash,
                     status="dispatching", created_at=capture.values["created_at"],
                     next_attempt_at=(datetime.now(UTC) + timedelta(seconds=60)).isoformat(),
                     owner_pid=owner_pid, owner_started=owner_started,
                 ))
                 db.add(InferenceUsage(**capture.values))
-            # Derive identity from the same canonical authority that admitted
-            # this turn, never from SDK headers, prompt text or the session owner.
+            # Bot payer authority is sealed at admission; Turn and Message keep
+            # the actual sender. Ordinary work retains requester-based billing.
             attribute_request(
-                request, actor_id=scope.actor_id, email=principal.email,
+                request, actor_id=scope.payer_id, email=payer.email,
                 organization=self.settings.moyai_customer_org_alias,
             )
             request.headers["x-litellm-call-id"] = request_id

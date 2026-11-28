@@ -191,7 +191,6 @@ class DelegationService:
         self, scope: RunScope, call_id: str, task: str, *, input_id: str | None = None,
         messages: list[ModelMessage] | None = None,
     ) -> dict[str, Any]:
-        from .database import grant_fingerprint
         from .workspace import AGENT_NAMES
 
         database = self.database
@@ -234,6 +233,7 @@ class DelegationService:
                 return previous
             if locked is None:
                 raise PermissionError("The original requester authority changed.")
+            await database.bot_execution.authorize(db, parent_turn, scope=scope, lock=True)
             parent = await database.execution_session(db, scope.session_id, actor)
             locked = await db.scalar(update(Session).where(
                 Session.id == parent.id, Session.active_turn == scope.turn_id,
@@ -268,20 +268,26 @@ class DelegationService:
             # This is a bounded child of the already-authorized parent, not a
             # new private human conversation. Slack requesters retain the same
             # saved authority and audience checks through DelegatedAuthority.
-            child = Session(id=new_id(), owner_id=actor.id, title=name,
-                            visibility="private", model=scope.model)
+            child = Session(
+                id=new_id(), owner_id=scope.payer_id if scope.bot is not None else actor.id, title=name,
+                visibility="private", model=scope.model, surface="bot" if scope.bot is not None else "web",
+            )
             db.add(child)
             await db.flush()
             uploads = list(await db.scalars(select(TurnImage.upload_id).where(
                 TurnImage.turn_id == scope.turn_id,
             ).order_by(TurnImage.position)))
             attachments = await database.swarms.copy_uploads(db, actor, uploads, child.id)
+            request_key = "delegation:" + hashlib.sha256(f"{scope.turn_id}:{call_id}".encode()).hexdigest()
+            bot_input = await database.bot_execution.continuation(
+                db, parent_turn, child, source="delegation", request_key=request_key, fingerprint=fingerprint,
+            )
             turn = await database.admission.submit(actor, child.id, NewMessage(
                 prompt="Delegated assignment within the original human request (not new human authorization):\n\n" + task,
-                request_key="delegation:" + hashlib.sha256(f"{scope.turn_id}:{call_id}".encode()).hexdigest(),
+                request_key=request_key,
                 model=scope.model, connections=[item.id for item in scope.grants],
                 attachments=attachments,
-            ), db=db, delegated_authority=authority)
+            ), db=db, delegated_authority=authority, bot_input=bot_input)
             if messages:
                 # Freeze the current model-visible history at admission. The SDK
                 # closes pending calls without dispatching them in the child.
@@ -296,12 +302,15 @@ class DelegationService:
                     "below, within the original human authorization. You have a separate computer; "
                     "parent file paths describe evidence, not files already present on your computer."
                 )]))
-                child_scope = replace(scope, session_id=child.id, turn_id=turn.id)
+                child_scope = replace(
+                    scope, session_id=child.id, turn_id=turn.id,
+                    bot=bot_input.authority if bot_input is not None else None,
+                )
                 child.conversation = database.security.seal(ConversationTypeAdapter.dump_json(
                     Conversation(messages=history, conversation_id=child_scope.conversation_id),
                 ))
                 child.last_actor_id, child.last_model = actor.id, scope.model
-                child.last_grants = grant_fingerprint(scope.grants)
+                child.last_grants = child_scope.grants_key
             # Copy the exact admitted selection, not the parent's later selection
             # or mutable workspace. Existing preparation validates its build and
             # repository authority before allocating the child's own computer.

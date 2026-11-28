@@ -54,6 +54,7 @@ OAUTH_AUTHORIZATION_VERSION = "2026-11-25-oauth-authorization-v34"
 DOT_CANONICAL_ITEM_VERSION = "2026-11-26-dot-canonical-items-v35"
 BOT_VERSION = "2026-11-28-bots-v36"
 BOT_RESOURCE_VERSION = "2026-11-28-bot-resources-v37"
+BOT_EXECUTION_VERSION = "2026-11-28-bot-execution-v38"
 LEDGER = "moyai_native_online_migrations"
 ADDED = frozenset({"moyai_goals", "moyai_goal_turns", "moyai_goal_receipts"})
 PARENTS = ("moyai_sessions", "moyai_turns", "moyai_users")
@@ -488,6 +489,52 @@ def _bot_resource_tables(metadata: MetaData, schema: str) -> None:
     )
 
 
+def _bot_execution_tables(metadata: MetaData, schema: str) -> None:
+    Table(
+        "moyai_bot_runtime", metadata,
+        Column("bot_id", String(36), ForeignKey(f"{schema}.moyai_bots.id"), primary_key=True),
+        Column("session_id", String(36), ForeignKey(f"{schema}.moyai_sessions.id"), nullable=True, unique=True),
+        Column("payer_id", String(512), ForeignKey(f"{schema}.moyai_users.id"), nullable=False),
+        Column("payer_auth_version", Integer, nullable=False),
+        Column("payer_product_version", String(64), nullable=True),
+        Column("model", String(200), nullable=False),
+        Column("generation", Integer, nullable=False),
+        Column("created_at", String(40), nullable=False), schema=schema,
+    )
+    Table(
+        "moyai_bot_sessions", metadata,
+        Column("session_id", String(36), ForeignKey(f"{schema}.moyai_sessions.id"), primary_key=True),
+        Column("bot_id", String(36), ForeignKey(f"{schema}.moyai_bots.id"), nullable=False, index=True),
+        Column("role", String(20), nullable=False),
+        Column("audience", String(200), nullable=False),
+        Column("generation", Integer, nullable=False),
+        Column("parent_session_id", String(36), ForeignKey(f"{schema}.moyai_sessions.id"), nullable=True),
+        Column("created_at", String(40), nullable=False), schema=schema,
+    )
+    Table(
+        "moyai_bot_inputs", metadata,
+        Column("id", String(36), primary_key=True),
+        Column("bot_id", String(36), ForeignKey(f"{schema}.moyai_bots.id"), nullable=False, index=True),
+        Column("sender_id", String(512), ForeignKey(f"{schema}.moyai_users.id"), nullable=False),
+        Column("source", String(20), nullable=False),
+        Column("parent_turn_id", String(36), ForeignKey(f"{schema}.moyai_turns.id"), nullable=True),
+        Column("request_key", String(200), nullable=False),
+        Column("fingerprint", String(64), nullable=False),
+        Column("turn_id", String(36), ForeignKey(f"{schema}.moyai_turns.id"), nullable=True, unique=True),
+        Column("created_at", String(40), nullable=False),
+        UniqueConstraint("bot_id", "sender_id", "source", "request_key", name="bot_input_identity"), schema=schema,
+    )
+    Table(
+        "moyai_bot_turn_authority", metadata,
+        Column("turn_id", String(36), ForeignKey(f"{schema}.moyai_turns.id"), primary_key=True),
+        Column("bot_id", String(36), ForeignKey(f"{schema}.moyai_bots.id"), nullable=False, index=True),
+        Column("input_id", String(36), ForeignKey(f"{schema}.moyai_bot_inputs.id"), nullable=False),
+        Column("authority", Text, nullable=False),
+        Column("instructions", Text, nullable=False),
+        Column("created_at", String(40), nullable=False), schema=schema,
+    )
+
+
 EXPANSIONS = (
     Expansion(FROM_VERSION, TO_VERSION, ADDED, (), _goal_tables),
     Expansion(TO_VERSION, AUTOMATION_CHAT_VERSION, frozenset({"moyai_product_automation_turns"}), (),
@@ -523,6 +570,9 @@ EXPANSIONS = (
               frozenset({"moyai_bots", "moyai_bot_memberships", "moyai_bot_changes"}), (), _bot_tables),
     Expansion(BOT_VERSION, BOT_RESOURCE_VERSION,
               frozenset({"moyai_bot_connection_grants"}), (), _bot_resource_tables),
+    Expansion(BOT_RESOURCE_VERSION, BOT_EXECUTION_VERSION, frozenset({
+        "moyai_bot_runtime", "moyai_bot_sessions", "moyai_bot_inputs", "moyai_bot_turn_authority",
+    }), (), _bot_execution_tables),
 )
 
 

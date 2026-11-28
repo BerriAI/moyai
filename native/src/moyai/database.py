@@ -141,6 +141,8 @@ class Database:
         self.bots = Bots(self)
         from .bot_resources import BotResources
         self.bot_resources = BotResources(self)
+        from .bot_execution import BotExecution
+        self.bot_execution = BotExecution(self)
         self.admission = TurnAdmission(self)
         if settings.sqlalchemy_url.startswith("sqlite"):
             @event.listens_for(self.engine.sync_engine, "connect")
@@ -322,7 +324,10 @@ class Database:
         if session is None or session.deleted:
             raise HTTPException(404, "Conversation not found.")
         await self.responsibilities.read_authority(db, actor, session)
-        if session.visibility == "private" and session.owner_id != actor.id:
+        bot = await self.bot_execution.require_session(db, actor, session_id)
+        if bot is None and session.surface == "bot":
+            raise HTTPException(404, "Conversation not found.")
+        if bot is None and session.visibility == "private" and session.owner_id != actor.id:
             link = await db.get(DelegatedSession, session.id)
             if link is None or not await self.same_person(db, actor, session.owner_id):
                 raise HTTPException(404, "Conversation not found.")
@@ -387,6 +392,7 @@ class Database:
         async with self.sessions() as db:
             query = select(Session).where(
                 Session.deleted.is_(deleted),
+                Session.surface != "bot",
                 ordinary_session(),
                 or_(Session.owner_id == actor.id, Session.visibility == "shared"),
             ).order_by(Session.updated_at.desc()).limit(100)
@@ -606,6 +612,12 @@ class Database:
         return grants
 
     async def execution_context(self, db: AsyncSession, session: Session, *, turn_id: str | None = None) -> ExecutionContext:
+        from .bot_execution_models import BotSession
+        if session.surface == "bot":
+            bot = await db.get(BotSession, session.id, populate_existing=True)
+            if bot is None or session.visibility != "private":
+                raise PermissionError("Bot execution requires persistent ownership.")
+            return ExecutionContext("bot", "bot")
         automated = await db.get(ProductAutomationTurn, turn_id) if turn_id else None
         if automated is not None:
             turn = await db.get(Turn, turn_id)
@@ -667,6 +679,12 @@ class Database:
 
     async def scope_grants(self, db: AsyncSession, scope: RunScope, session: Session) -> list[Grant]:
         """Resolve under persisted execution policy, never private-child presentation."""
+        turn = await db.get(Turn, scope.turn_id)
+        if turn is None or turn.session_id != session.id:
+            raise PermissionError("The execution's original turn is unavailable.")
+        bot = await self.bot_execution.authorize(db, turn, scope=scope)
+        if bot is not None:
+            return bot[1]
         context = await self.execution_context(db, session, turn_id=scope.turn_id)
         if (
             context.surface == "slack" and any(grant.policy.get("oauth") for grant in scope.grants)
@@ -749,6 +767,7 @@ class Database:
             turn = await db.get(Turn, turn_id)
             if turn is None or turn.actor_id != actor.id:
                 raise HTTPException(404, "Message not found.")
+            await self.bot_execution.ordinary(db, turn.session_id)
             await self.responsibilities.editable_input(db, turn)
             await self._check_product_turn(db, turn, actor_grant)
             await db.execute(update(Session).where(
@@ -913,7 +932,8 @@ class Database:
             return None  # Durable native Stop dispatch reconciles every member.
         async with self._admission_session(None) as db:
             session = await self.allowed_session(db, session_id, actor)
-            if not await self.same_person(db, actor, session.owner_id) and actor.role != "admin":
+            bot = await self.bot_execution.require_session(db, actor, session_id)
+            if bot is None and not await self.same_person(db, actor, session.owner_id) and actor.role != "admin":
                 raise HTTPException(403, "Only the conversation owner or an administrator can stop it.")
             workflow_id = None
             if session.active_turn:
@@ -938,6 +958,7 @@ class Database:
         """Hide a session and fence work atomically; the existing Stop dispatcher cancels execution."""
         await self.prefetch_session_audiences(actor, [session_id])
         async with self._admission_session(None) as db:
+            await self.bot_execution.ordinary(db, session_id)
             await self.responsibilities.ordinary_chat(db, session_id)
             member = await self.swarms.member(db, session_id)
             # Keep the mission-before-session lock order and commit the deletion
@@ -976,6 +997,7 @@ class Database:
     async def restore_session(self, actor: User, session_id: str) -> None:
         await self.prefetch_session_audiences(actor, [session_id], deleted=True)
         async with self.sessions.begin() as db:
+            await self.bot_execution.ordinary(db, session_id)
             await self.responsibilities.ordinary_chat(db, session_id)
             owned = await db.get(Session, session_id)
             if owned is None or not await self.same_person(db, actor, owned.owner_id):
@@ -1159,6 +1181,9 @@ class Database:
                 (g.id, g.revision) for g in original.scope.grants
             ]:
                 raise HTTPException(403, "Access changed while waiting. This approval cannot restore it.")
+            bot_input = await self.bot_execution.continuation(
+                db, previous, session, source="approval", request_key=request_key, fingerprint=fingerprint,
+            )
             turn_id = new_id()
             turn = Turn(
                 id=turn_id, session_id=session.id, actor_id=actor.id,
@@ -1182,6 +1207,8 @@ class Database:
                 source="http" if received_at else "admission", surface=session.surface,
             )
             self._bind_product_grant(db, turn, product_grant)
+            if bot_input is not None:
+                await self.bot_execution.bind(db, turn, bot_input)
             if self.product_authority_enabled:
                 from .product_slack_models import SlackWebTurn
                 source = await db.get(SlackWebTurn, previous.id)

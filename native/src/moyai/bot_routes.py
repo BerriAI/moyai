@@ -1,7 +1,8 @@
 """Authenticated bot controls. Runtime authority stays in the bot service."""
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 
+from .api_views import SessionSummary, TurnView, session_view, turn_view
 from .bot_contracts import (
     BotConnectionAccess,
     BotConnectionAdd,
@@ -18,6 +19,7 @@ from .bot_contracts import (
     BotSharing,
     BotSummary,
 )
+from .contracts import NewMessage
 from .models import User
 
 
@@ -25,6 +27,16 @@ def routes(runtime, actor) -> APIRouter:
     router = APIRouter()
     bots = runtime.database.bots
     resources = runtime.database.bot_resources
+
+    @router.post("/api/bots/{bot_id}/conversation", operation_id="openBotConversation")
+    async def conversation(bot_id: str, user: User = Depends(actor)) -> SessionSummary:
+        return SessionSummary.model_validate(session_view(await runtime.database.bot_execution.open(user, bot_id)))
+
+    @router.post("/api/bots/{bot_id}/messages", status_code=202, operation_id="createBotMessage")
+    async def message(bot_id: str, body: NewMessage, request: Request, user: User = Depends(actor)) -> TurnView:
+        return TurnView.model_validate(turn_view(await runtime.database.bot_execution.submit(
+            user, bot_id, body, received_at=request.state.moyai_received_at,
+        )))
 
     @router.get("/api/bot-connections/given", operation_id="listGivenBotConnections")
     async def given_connections(user: User = Depends(actor)) -> list[BotConnectionAccess]:

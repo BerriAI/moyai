@@ -13342,6 +13342,36 @@ export type ControlBotResponses = {
 
 export type ControlBotResponse = ControlBotResponses[keyof ControlBotResponses];
 
+export type OpenBotConversationData = {
+    body?: never;
+    path: {
+        /**
+         * Bot Id
+         */
+        bot_id: string;
+    };
+    query?: never;
+    url: '/api/bots/{bot_id}/conversation';
+};
+
+export type OpenBotConversationErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type OpenBotConversationError = OpenBotConversationErrors[keyof OpenBotConversationErrors];
+
+export type OpenBotConversationResponses = {
+    /**
+     * Successful Response
+     */
+    200: SessionSummary;
+};
+
+export type OpenBotConversationResponse = OpenBotConversationResponses[keyof OpenBotConversationResponses];
+
 export type SetBotMemberData = {
     body: BotMemberEdit;
     path: {
@@ -13401,6 +13431,36 @@ export type RemoveBotMemberResponses = {
 };
 
 export type RemoveBotMemberResponse = RemoveBotMemberResponses[keyof RemoveBotMemberResponses];
+
+export type CreateBotMessageData = {
+    body: NewMessage;
+    path: {
+        /**
+         * Bot Id
+         */
+        bot_id: string;
+    };
+    query?: never;
+    url: '/api/bots/{bot_id}/messages';
+};
+
+export type CreateBotMessageErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type CreateBotMessageError = CreateBotMessageErrors[keyof CreateBotMessageErrors];
+
+export type CreateBotMessageResponses = {
+    /**
+     * Successful Response
+     */
+    202: TurnView;
+};
+
+export type CreateBotMessageResponse = CreateBotMessageResponses[keyof CreateBotMessageResponses];
 
 export type GetBotSettingsData = {
     body?: never;

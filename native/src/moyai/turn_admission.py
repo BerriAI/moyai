@@ -21,6 +21,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .automations.product_automation_models import ProductAutomationTurn
+from .bot_execution import AdmittedBotInput
 from .contracts import ExecutionContext, NewMessage, PreparedTurn, RunScope
 from .delegation_authority import DelegatedAuthority, saved_authority
 from .delegation_models import DelegatedSession, DelegatedTurn
@@ -43,6 +44,7 @@ class TurnAdmission:
         delegated_authority: DelegatedAuthority | None = None,
         received_at: str | None = None,
         dot_accounts: bool = False,
+        bot_input: AdmittedBotInput | None = None,
     ) -> Turn:
         admitted_at = now()
         body.validate_event(actor.id)
@@ -61,8 +63,12 @@ class TurnAdmission:
                 delegated_authority=delegated_authority,
                 received_at=received_at, admitted_at=admitted_at,
                 dot_accounts=dot_accounts,
+                bot_input=bot_input,
             )
-        if swarm_generated or automation_generated or responsibility_generated or delegated_authority is not None:
+        if (
+            swarm_generated or automation_generated or responsibility_generated
+            or delegated_authority is not None or bot_input is not None
+        ):
             raise ValueError("Generated input requires its admission transaction.")
         try:
             return await self._submit(
@@ -92,10 +98,22 @@ class TurnAdmission:
         responsibility_generated: bool = False,
         delegated_authority: DelegatedAuthority | None = None,
         dot_accounts: bool = False,
+        bot_input: AdmittedBotInput | None = None,
     ) -> Turn:
         if db is None and not swarm_generated and not automation_generated and delegated_authority is None:
             await self.database.prefetch_session_audiences(actor, [session_id])
         async with self.database._admission_session(db) as transaction:
+            if bot_input is None:
+                await self.database.bot_execution.ordinary(transaction, session_id)
+            elif (
+                bot_input.session_id != session_id or swarm_generated or automation_generated
+                or responsibility_generated or dot_accounts
+                or (delegated_authority is not None and (
+                    delegated_authority.context != ExecutionContext("bot", "bot")
+                    or delegated_authority.grants != bot_input.grants
+                ))
+            ):
+                raise PermissionError("Bot input requires its own admission provenance.")
             if await self.database.dots.worker_session(transaction, session_id):
                 raise HTTPException(409, "This is an immutable attention check. Reply in Your Dot.")
             if not responsibility_generated and await self.database.responsibilities.worker_session(transaction, session_id):
@@ -154,7 +172,7 @@ class TurnAdmission:
                 ]))
             if responsibility_generated and selections:
                 raise PermissionError("Responsibility reviews cannot select connected accounts.")
-            grants = await self.database.resolve_grants(
+            grants = bot_input.grants if bot_input is not None else await self.database.resolve_grants(
                 transaction, actor.id, selections, shared_session=context.visibility == "shared",
                 surface=context.surface,
             )
@@ -162,7 +180,8 @@ class TurnAdmission:
                 raise PermissionError("Connection access changed before delegation.")
             selected_ids = [grant.id for grant in grants]
             proposed = RunScope(
-                session.id, "", actor.id, model, grants, session.visibility, session.surface
+                session.id, "", actor.id, model, grants, session.visibility, session.surface,
+                bot=bot_input.authority if bot_input is not None else None,
             )
             if session.workspace and session.workspace_scope != proposed.workspace_key:
                 raise HTTPException(
@@ -178,7 +197,7 @@ class TurnAdmission:
                 from .questions import can_reply_with_text, pending_questions, text_results
                 pending = pending_questions(self.database, active)
                 eligible = (
-                    not swarm_generated and not automation_generated and active.actor_id == actor.id
+                    bot_input is None and not swarm_generated and not automation_generated and active.actor_id == actor.id
                     and active.model == model and not body.attachments
                     and set(json.loads(active.connections)) == set(selected_ids)
                     and can_reply_with_text(pending)
@@ -199,7 +218,7 @@ class TurnAdmission:
                 model=model, mode=body.mode, connections=json.dumps(selected_ids),
                 workflow_id=f"moyai-turn-{turn_id}",
             )
-            if body.mode == "asap" and session.active_turn and not automation_generated:
+            if body.mode == "asap" and session.active_turn and not automation_generated and bot_input is None:
                 active = await transaction.get(Turn, session.active_turn)
                 same_authority = True
                 if active and self.database.product_authority_enabled:
@@ -231,6 +250,8 @@ class TurnAdmission:
                 source="http" if received_at else "admission", surface=session.surface,
             )
             self.database._bind_product_grant(transaction, turn, product_grant)
+            if bot_input is not None:
+                await self.database.bot_execution.bind(transaction, turn, bot_input)
             raw = getattr(actor, "slack_web_grant", None)
             if raw is not None:
                 from .product_slack_models import SlackWebTurn
@@ -241,7 +262,7 @@ class TurnAdmission:
                     turn_id=turn.id, requester_id=raw.user_id, authority_version=raw.authority_version,
                 ))
             await self.database.swarms.bind(transaction, mission, turn, generated=swarm_generated)
-            if not automation_generated and not responsibility_generated:
+            if not automation_generated and not responsibility_generated and bot_input is None:
                 await self.database.goals.bind(transaction, turn)
             for position, image_id in enumerate(body.attachments):
                 # Reserve the upload's destination atomically before publishing
@@ -273,8 +294,6 @@ class TurnAdmission:
 
 
     async def prepare(self, turn_id: str, *, picked_up_at: str | None = None) -> PreparedTurn:
-        from .database import grant_fingerprint
-
         picked_up_at = picked_up_at or now()
         async with self.database.sessions.begin() as db:
             turn = await db.get(Turn, turn_id)
@@ -313,7 +332,8 @@ class TurnAdmission:
             if session.active_turn != turn.id or turn.status not in ("starting", "running"):
                 raise PermissionError("This turn is no longer authorized to execute.")
             context = await self.database.execution_context(db, session, turn_id=turn.id)
-            grants = await self.database.resolve_grants(
+            bot = await self.database.bot_execution.authorize(db, turn)
+            grants = bot[1] if bot is not None else await self.database.resolve_grants(
                 db, actor.id, json.loads(turn.connections), shared_session=context.visibility == "shared",
                 surface=context.surface,
             )
@@ -325,7 +345,8 @@ class TurnAdmission:
                 swarm_name=member.name if member else None,
                 delegation_depth=delegation.depth if delegation else 0,
                 delegation_generated=generated_delegation is not None,
-                execution_context=context if delegation or context.surface == "automation" else None,
+                execution_context=context if bot or delegation or context.surface == "automation" else None,
+                bot=bot[0] if bot is not None else None,
             )
             goal = await self.database.goals.authorize(db, turn)
             if goal is not None:
@@ -359,6 +380,7 @@ class TurnAdmission:
                 )
             if turn.preparation:
                 prepared = TypeAdapter(PreparedTurn).validate_json(self.database.security.unseal(turn.preparation))
+                await self.database.bot_execution.authorize(db, turn, scope=prepared.scope)
                 if self.database.product_authority_enabled and prepared.scope.product_grant != product_grant:
                     raise PermissionError("The prepared task's original product authority changed.")
                 if [(g.id, g.revision) for g in prepared.scope.grants] != [
@@ -402,8 +424,8 @@ class TurnAdmission:
             conversation = None
             scope.dot_notification_cursor = await self.database.dots.cursor(db, session.id)
             if (
-                session.last_actor_id == actor.id and session.last_model == turn.model
-                and session.last_grants == grant_fingerprint(grants)
+                (bot is not None or session.last_actor_id == actor.id) and session.last_model == turn.model
+                and session.last_grants == scope.grants_key
                 and session.conversation
             ):
                 conversation = self.database.security.unseal(session.conversation).decode()
@@ -411,7 +433,7 @@ class TurnAdmission:
                     conversation = await self.database.dots.carry_notifications(
                         db, session.id, conversation, await self.database.dots.checkpoint_cursor(db, session.id),
                     )
-            elif session.conversation:
+            elif session.conversation and bot is None:
                 from .message_sources import public_messages
 
                 public = list(await db.scalars(select(Message).where(

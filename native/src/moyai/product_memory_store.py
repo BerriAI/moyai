@@ -36,6 +36,7 @@ from pydantic_ai_harness.memory._toolset import injection_listing_limit
 from sqlalchemy import and_, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from .bot_memory import BOT_MEMORY_GUIDANCE, BotMemoryStore
 from .contracts import RunScope
 from .message_sources import memory_text, memory_texts, valid_memory_sources
 from .models import Message, Session, Turn, User, now
@@ -670,11 +671,19 @@ class ProductMemoryStore:
 class ProductMemory(Memory[RunScope]):
     """Keep Harness's operation identity/result while batching canonical reads."""
 
+    async def for_run(self, ctx: RunContext[RunScope]) -> Memory[RunScope]:
+        resolved = await super().for_run(ctx)
+        if ctx.deps.bot is not None:
+            resolved.guidance = BOT_MEMORY_GUIDANCE
+        return resolved
+
     @durable_operation("load_snapshot")
     async def _load_snapshot(
         self, ctx: RunContext[RunScope],
     ) -> tuple[MemoryFile | None, list[str], bool, str | None]:
         store, scope = self.resolve_scope(ctx)
+        if isinstance(store, BotMemoryStore):
+            return await super()._load_snapshot(ctx)
         if not isinstance(store, ProductMemoryStore) or scope + "/" != store.prefix:
             raise TypeError("Canonical memory requires its exact authorized store scope.")
         try:
@@ -709,7 +718,11 @@ def memory_capability(
 ) -> Memory[RunScope]:
     """Pure construction; all source I/O happens in native durable memory operations."""
     service.recall_available = service.auto_save_available = True
-    def resolve(ctx: RunContext[RunScope]) -> ProductMemoryStore:
+    def resolve(ctx: RunContext[RunScope]) -> MemoryStore:
+        if ctx.deps.bot is not None:
+            if native_store is None:
+                raise ValueError("Bot memory requires the configured Harness store.")
+            return BotMemoryStore(service.database, native_store, ctx.deps)
         return ProductMemoryStore(service, ctx.deps, ctx.run_id, repository_scope, native_store, ctx)
     return (ReadOnlyProductMemory if read_only else ProductMemory)(
         store_resolver=resolve,

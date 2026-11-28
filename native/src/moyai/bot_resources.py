@@ -14,6 +14,7 @@ from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from .bot_authority import BotConnectionAuthority
 from .bot_contracts import (
     BotConnectionAccess,
     BotConnectionAdd,
@@ -30,14 +31,6 @@ from .product_identity import ProductGrant
 
 if TYPE_CHECKING:
     from .database import Database
-
-
-@dataclass(frozen=True)
-class BotConnectionAuthority:
-    """Captured reference for admission; re-resolve it on every activity."""
-
-    id: str
-    revision: int
 
 
 @dataclass(frozen=True)
@@ -109,6 +102,24 @@ class BotResources:
                 raise PermissionError("Bot connection access was revoked or replaced.")
             source = await self._source(db, row)
             result.append(ResolvedBotConnection(reference, row.giver_id, self._narrow(row, source)))
+        return result
+
+    async def capture(self, db: AsyncSession, bot_id: str) -> list[BotConnectionAuthority]:
+        """Capture currently usable grants for new work; old receipts stay strict."""
+        rows = await db.scalars(select(BotConnectionGrant).where(
+            BotConnectionGrant.bot_id == bot_id, BotConnectionGrant.revoked.is_(False),
+        ).order_by(BotConnectionGrant.id))
+        result = []
+        for row in rows:
+            try:
+                await self._source(db, row)
+            except PermissionError:
+                continue
+            except HTTPException as error:
+                if error.status_code not in {401, 403, 404}:
+                    raise
+                continue
+            result.append(BotConnectionAuthority(row.id, row.revision))
         return result
 
     async def _view(self, db: AsyncSession, row: BotConnectionGrant, *, can_share: bool, actor_id: str) -> BotConnectionAccess:

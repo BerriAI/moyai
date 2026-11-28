@@ -118,7 +118,7 @@ class SettingsSkills(AbstractCapability[RunScope]):
             return []
         async with self.database.sessions() as db:
             visible = SettingSkill.scope_key == "shared"
-            if scope.authority.visibility == "private":
+            if scope.bot is None and scope.authority.visibility == "private":
                 visible = or_(visible, SettingSkill.scope_key == scope.actor_id)
             rows = await db.scalars(select(SettingSkill).where(
                 visible, SettingSkill.enabled.is_(True),

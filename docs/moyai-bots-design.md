@@ -1,7 +1,8 @@
 # Moyai Bots
 
-Status: architecture target with bot administration implemented on the working
-branch, November 28, 2026. Execution and transport integration remain in progress.
+Status: architecture target with bot administration and the web execution API
+implemented on the working branch, November 28, 2026. Chat UI and transport
+integration remain in progress.
 Baseline inspected: `BerriAI/moyai` main at
 `3c40addcef8bdb3a7a4e1ce3d6a8c381c8fb22aa`.
 
@@ -33,10 +34,28 @@ after losing bot membership. Sharing → What it can access displays provenance,
 effective limits, and unavailable access. Account changes require a new grant;
 regranting does not restore previously captured execution references.
 
-No bot is represented by an impersonated human account. Administration does not
-create executable sessions. The connection resolver is prepared for admission,
-but bot execution authority must still be persisted and enforced throughout
-the runtime before connecting chat or any transport.
+No bot is represented by an impersonated human account. Creation records the
+creator's billing authority without creating a session. Opening chat creates a
+bot-owned coordinator; attributed inputs, approval resumes, and delegated children
+use existing TurnAdmission and Temporal workflows with sealed bot authority.
+The sender, resource giver, and payer remain distinct. Exact connection grants
+are revalidated during execution and publication. Bot memory uses the existing
+Harness store, partitioned by bot, audience, and resource generations.
+
+The web API can now open a conversation and submit a bot message. A live local
+check with the configured development model saved memory, recalled it under a
+separate sign-in, kept another bot isolated, and attributed inference to the
+creator. This is a runtime preview, not a finished bot chat UI. Standalone
+personal-secret, skill-management and automation tools are excluded until they
+have explicit bot-owned admission. The independent bot controls and four-step
+Slack setup remain required work.
+
+The current web policy lets bot users stop its work; approval responses retain
+the original sender. Membership or lifecycle changes invalidate captured work.
+These are Moyai policies where Devin's documentation does not settle the detail.
+Bot input is queued while work is running; live steering and direct child
+follow-ups need bot-specific admission before being exposed. Recycle, bot-owned
+automations/secrets, usage limits, and Slack audience admission remain unfinished.
 
 Archiving is separate from configuration: the current controls reserve it for
 the creator. Organization-wide management without conversation access remains
@@ -193,13 +212,15 @@ not each reimplement permissions or construct executable RunScope values.
 Storage stays an implementation detail. Add another abstraction only where
 two concrete implementations genuinely differ.
 
-### Keep three identities explicit
+### Keep four identities explicit
 
 1. **Sender:** the person, Slack identity, automation, or bot that requested work.
 2. **Executing bot:** the persistent identity whose permitted resources and
    budget govern the run.
 3. **Resource grantor:** the account that supplied a particular sign-in, secret,
    repository, environment, session, or bot grant.
+4. **Payer:** the creator's admitted billing identity, independent of the sender
+   and resource grantor.
 
 Current `RunScope.actor_id` and `ProductGrant.user_id` assume requester-based
 authority. A shared bot cannot safely be implemented by replacing the sender

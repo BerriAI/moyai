@@ -44,7 +44,7 @@ UNTRUSTED = (
 
 def direct(scope: RunScope, run_id: str | None) -> bool:
     return (
-        run_id == scope.root_run_id and scope.product_grant is not None
+        scope.bot is None and run_id == scope.root_run_id and scope.product_grant is not None
         and scope.visibility == "private" and scope.surface == "web"
         and scope.authority.visibility == "private" and scope.authority.surface == "web"
         and scope.execution_context is None and not scope.delegation_generated

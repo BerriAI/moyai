@@ -100,7 +100,7 @@ class SessionReads:
             owners = {owner: await runtime.database.same_person(db, user, owner)
                       for owner in {row.owner_id, *(turn.actor_id for turn in turns)}}
             result: dict[str, Any] = {
-                "session": {**session_view(row), "can_manage": owners[row.owner_id]}, "turns": [
+                "session": {**session_view(row), "can_manage": owners[row.owner_id] and row.surface != "bot"}, "turns": [
                     {**turn_view(turn), "guidance_at": guidance.get(turn.id),
                      "is_self": owners[turn.actor_id]} for turn in turns
                 ],
@@ -173,7 +173,7 @@ class SessionReads:
                 conversation = ConversationTypeAdapter.validate_json(runtime.security.unseal(row.conversation))
                 result["pending"] = TypeAdapter(Any).dump_python(conversation.deferred_tool_requests, mode="json")
                 from .questions import can_reply_with_text
-                result["can_reply_with_text"] = can_reply_with_text(conversation.deferred_tool_requests)
+                result["can_reply_with_text"] = row.surface != "bot" and can_reply_with_text(conversation.deferred_tool_requests)
                 async with runtime.database.sessions() as db:
                     deadline = await db.scalar(select(Event).where(
                         Event.identity == f"optional-question:{active_turn.id}",

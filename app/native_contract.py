@@ -12,7 +12,7 @@ CORE_IDENTITY = "pydantic-v1"
 # Attention-specific read-tool consent extends persisted ConnectionPolicy.
 # Retire protocol-15 readers before writing it; they reject unknown policy keys.
 # All roles must also understand attention's attenuation of write-capable grants.
-NATIVE_PROTOCOL_REVISION = 16
+NATIVE_PROTOCOL_REVISION = 17
 FRAMEWORK_VERSIONS = {
     "pydantic-ai": "2.55.0",
     "pydantic-ai-harness": "0.55.0",

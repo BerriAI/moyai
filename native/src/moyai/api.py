@@ -669,6 +669,8 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
     @app.patch("/api/sessions/{session_id}", operation_id="updateSession")
     async def edit_session(session_id: str, body: SessionEdit, user: User = Depends(actor)) -> SessionUpdateResult:
         async with runtime.database.sessions.begin() as db:
+            if body.title is not None or body.archived is not None:
+                await runtime.database.bot_execution.ordinary(db, session_id)
             if body.archived is True:
                 # Keep the same source/user/session lock order as goal admission.
                 # Archive and goal suspension commit together before dispatch can claim work.
@@ -741,6 +743,8 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
     ) -> GoalStartedResult | TurnView | GoalCommandResult:
         from .goals import is_goal_command
         from .skill_invocations import has_invocations
+        async with runtime.database.sessions() as db:
+            await runtime.database.bot_execution.ordinary(db, session_id)
         if is_goal_command(body.prompt):
             result = await runtime.database.goals.command(user, session_id, body)
             async with runtime.database.sessions() as db:
@@ -771,6 +775,7 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
             turn = await db.get(Turn, turn_id)
             if turn is None or not await runtime.database.same_person(db, user, turn.actor_id):
                 raise HTTPException(404, "Message not found.")
+            await runtime.database.bot_execution.ordinary(db, turn.session_id)
             session = await runtime.database.allowed_session(db, turn.session_id, user)
             await runtime.database.swarms.editable_input(db, turn)
             await runtime.database.responsibilities.editable_input(db, turn)

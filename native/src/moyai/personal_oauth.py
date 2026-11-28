@@ -154,7 +154,10 @@ async def credentials(database: Database, scope: RunScope, grant: Grant) -> dict
         raise PermissionError("The deployment's app connections are unavailable.")
     provider = TypeAdapter(OAuthProvider).validate_python(grant.kind)
     async with database.sessions.begin() as db:
-        owner = await connection_owner(database, db, scope.actor_id, provider, scope.authority.surface)
+        owner = (
+            await database.bot_execution.connection_giver(db, scope, grant) if scope.bot is not None
+            else await connection_owner(database, db, scope.actor_id, provider, scope.authority.surface)
+        )
         if owner is None:
             raise PermissionError("Link your work account and connect GitHub in Settings > Connections.")
         # Serialize refreshes across processes before reading a rotating token.

@@ -46,6 +46,8 @@ from temporalio.common import RetryPolicy
 
 from . import private_instructions
 from .artifacts import artifact_capability
+from .bot_instructions import BotInstructions
+from .bot_memory import BotMemoryStore
 from .browser import browser_capability
 from .browser_login import BrowserLogin
 from .bundled_skills import bundled_skill_catalog
@@ -406,6 +408,7 @@ def make_agent(
             workspace,
             authority,
             private_instructions.PrivateInstructions(database),
+            BotInstructions(database),
             DotInstructions(database),
             InteractiveDelegation(database),
             SwarmCapability(database.swarms),
@@ -442,7 +445,9 @@ def make_agent(
             ),
             settings_capability(database),
             memory or Memory(
-                store=stores.memory, namespace=lambda ctx: ctx.deps.memory_namespace, injection_errors="raise",
+                store_resolver=lambda ctx: BotMemoryStore(database, stores.memory, ctx.deps)
+                if ctx.deps.bot is not None else stores.memory,
+                namespace=lambda ctx: ctx.deps.memory_namespace, injection_errors="raise",
             ),
             StepPersistence(store=stores.steps, capture_frontier=True),
             DurableConversationSearch(SnapshotHistorySource(stores.steps), scope="conversation"),

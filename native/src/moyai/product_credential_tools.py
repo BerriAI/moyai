@@ -210,7 +210,7 @@ class CredentialTools(Toolset[RunScope]):
             """
             return await run_command(service, ctx, request)
 
-        super().__init__(tools, id=TOOLSET_ID)
+        super().__init__(tools.filtered(lambda ctx, _tool: ctx.deps.bot is None), id=TOOLSET_ID)
 
     @durable_operation("request")
     async def create_request(

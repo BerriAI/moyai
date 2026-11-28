@@ -76,6 +76,8 @@ class ProductCredentialExecution:
     async def authorize(
         self, db: AsyncSession, scope: RunScope, run_id: str | None = None, *, direct: bool = False,
     ) -> ProductPrincipal:
+        if scope.bot is not None:
+            raise HTTPException(403, "Bots require their own explicit secret grants.")
         principal = await self.identity.authorize_admission(db, scope.product_grant)
         actor, turn = await db.get(User, scope.actor_id), await db.get(Turn, scope.turn_id)
         if actor is None or not actor.enabled or turn is None:

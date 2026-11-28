@@ -85,6 +85,7 @@ async def locked_scope(
     ).values(auth_version=User.auth_version).returning(User.id))
     if actor_id is None:
         raise PermissionError("The workspace requester no longer has access.")
+    bot = await database.bot_execution.authorize(db, turn, scope=scope, lock=True)
     locked = await db.scalar(update(Session).where(
         Session.id == scope.session_id, Session.active_turn == scope.turn_id,
         Session.status.in_(statuses), Session.deleted.is_(False),
@@ -97,7 +98,7 @@ async def locked_scope(
     if (
         turn.status != session.status or session.visibility != scope.visibility
         or session.surface != scope.surface
-        or (session.visibility == "private" and session.owner_id != scope.actor_id)
+        or (bot is None and session.visibility == "private" and session.owner_id != scope.actor_id)
     ):
         raise PermissionError("The workspace authority changed.")
     current = await database.scope_grants(db, scope, session)

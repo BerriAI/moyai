@@ -342,7 +342,7 @@ def toolset(service: ProductAutomationService) -> FunctionToolset[RunScope]:
 
 class AutomationTools(Toolset[RunScope]):
     def __init__(self, service: ProductAutomationService):
-        super().__init__(toolset(service), id=TOOLSET_ID)
+        super().__init__(toolset(service).filtered(lambda ctx, _tool: ctx.deps.bot is None), id=TOOLSET_ID)
         self.service = service
 
     async def on_tool_execute_error(self, ctx, *, call, tool_def, args, error):

@@ -16,6 +16,7 @@ from moyai.bot_contracts import (
     BotMemberRemove,
     BotPermissions,
 )
+from moyai.bot_execution_models import BotRuntimeState
 from moyai.bot_models import Bot, BotChange, BotMembership
 from moyai.bot_resource_models import BotConnectionGrant
 from moyai.bot_resources import BotConnectionAuthority
@@ -180,6 +181,28 @@ async def test_revocation_regrant_and_pause_never_revive_old_receipts(runtime, a
         await resolved(runtime, other.id, renewed)
 
 
+async def test_new_input_captures_remaining_valid_accounts_but_does_not_hide_outages(runtime, actor, monkeypatch):
+    bot = (await create(runtime, actor)).bot
+    first, second = await connection(runtime, actor), await connection(runtime, actor)
+    valid = await runtime.database.bot_resources.add(actor, bot.id, access(first))
+    unavailable = await runtime.database.bot_resources.add(actor, bot.id, access(second, revision=2))
+    async with runtime.database.sessions.begin() as db:
+        await db.execute(update(Connection).where(Connection.id == second.id).values(enabled=False))
+    async with runtime.database.sessions.begin() as db:
+        assert await runtime.database.bot_resources.capture(db, bot.id) == [BotConnectionAuthority(valid.id, valid.revision)]
+    with pytest.raises(HTTPException):
+        await resolved(runtime, bot.id, unavailable)
+
+    async def outage(_db, _row):
+        raise HTTPException(503, "Account authority is unavailable.")
+
+    monkeypatch.setattr(runtime.database.bot_resources, "_source", outage)
+    async with runtime.database.sessions.begin() as db:
+        with pytest.raises(HTTPException) as failure:
+            await runtime.database.bot_resources.capture(db, bot.id)
+        assert failure.value.status_code == 503
+
+
 async def test_stale_grant_writes_cannot_replace_current_resources(runtime, actor):
     bot = (await create(runtime, actor)).bot
     source = await connection(runtime, actor)
@@ -222,7 +245,10 @@ async def test_canonical_grants_reject_provider_aliases_and_track_upstream_revoc
     async with service.database.sessions.begin() as db:
         connection = await db.connection()
         await connection.run_sync(lambda sync: Bot.metadata.create_all(
-            sync, tables=[Bot.__table__, BotMembership.__table__, BotChange.__table__, BotConnectionGrant.__table__],
+            sync, tables=[
+                Bot.__table__, BotMembership.__table__, BotChange.__table__,
+                BotConnectionGrant.__table__, BotRuntimeState.__table__,
+            ],
         ))
         owner = await db.get(User, "google:owner")
     bot = (await create(runtime, owner)).bot

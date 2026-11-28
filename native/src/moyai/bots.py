@@ -138,6 +138,7 @@ class Bots:
             )
             db.add(bot)
             await db.flush()
+            await self.database.bot_execution.initialize(db, actor, bot)
             self._change(db, actor, bot, "create", body.model_dump_json(exclude={"request_key"}))
             return await self._settings(db, actor, bot)
 

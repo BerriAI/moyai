@@ -1,0 +1,349 @@
+"""Bot admission provenance over the existing native sessions and turn runtime.
+
+Sender, bot, resource giver, and payer remain distinct. Saved references can
+attenuate existing connection authority; they cannot manufacture user authority.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, Literal
+
+from fastapi import HTTPException
+from pydantic import TypeAdapter
+from sqlalchemy import select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from .bot_authority import BotExecutionAuthority
+from .bot_execution_models import BotInputReceipt, BotRuntimeState, BotSession, BotTurnAuthority
+from .bot_models import Bot
+from .bot_resource_models import BotConnectionGrant
+from .contracts import ExecutionContext, Grant, NewMessage, RunScope
+from .models import Session, Turn, User, new_id
+from .product_identity import ProductGrant
+
+if TYPE_CHECKING:
+    from .database import Database
+
+
+AUTHORITY = TypeAdapter(BotExecutionAuthority)
+
+
+@dataclass(frozen=True)
+class AdmittedBotInput:
+    session_id: str
+    authority: BotExecutionAuthority
+    instructions: str
+    grants: list[Grant]
+
+
+class BotExecution:
+    def __init__(self, database: Database):
+        self.database = database
+
+    async def open(self, actor: User, bot_id: str) -> Session:
+        async with self.database.sessions.begin() as db:
+            bot = await self.database.bots.require(db, actor, bot_id, "use", lock=True)
+            return await self.coordinator(db, actor, bot, for_execution=False)
+
+    async def submit(
+        self, actor: User, bot_id: str, body: NewMessage, *, received_at: str | None = None,
+    ) -> Turn:
+        """Publish the input receipt, native turn and authority in one transaction."""
+        body.validate_event(actor.id)
+        async with self.database._admission_session(None) as db:
+            admitted = await self.admit(db, actor, bot_id, body)
+            if isinstance(admitted, Turn):
+                return admitted
+            return await self.database.admission.submit(
+                actor, admitted.session_id, body, db=db, bot_input=admitted, received_at=received_at,
+            )
+
+    async def initialize(self, db: AsyncSession, actor: User, bot: Bot) -> BotRuntimeState:
+        state = await db.get(BotRuntimeState, bot.id, populate_existing=True)
+        if state is not None:
+            return state
+        if actor.id != bot.owner_id:
+            raise HTTPException(409, "The creator needs to open this bot's chat before others can start work.")
+        product = await self.database._actor_product_grant(db, actor)
+        state = BotRuntimeState(
+            bot_id=bot.id, payer_id=actor.id, payer_auth_version=actor.auth_version,
+            payer_product_version=product.authority_version if product else None,
+            model=self.database.settings.default_model,
+        )
+        db.add(state)
+        await db.flush()
+        return state
+
+    async def payer(self, db: AsyncSession, state: BotRuntimeState) -> ProductGrant | None:
+        user = await db.get(User, state.payer_id, populate_existing=True)
+        if user is None or not user.enabled or user.auth_version != state.payer_auth_version:
+            raise PermissionError("The bot payer's access changed.")
+        if self.database.product_authority_enabled:
+            if state.payer_product_version is None:
+                raise PermissionError("The bot has no admitted billing authority.")
+            grant = ProductGrant(state.payer_id, state.payer_product_version)
+            principal = await self.database._identity().authorize_admission(db, grant)
+            if not principal.individual:
+                raise PermissionError("The bot payer is no longer an eligible individual.")
+            return grant
+        if state.payer_product_version is not None:
+            raise PermissionError("The bot's original billing authority is unavailable.")
+        return None
+
+    async def require_session(self, db: AsyncSession, actor: User, session_id: str) -> BotSession | None:
+        link = await db.get(BotSession, session_id, populate_existing=True)
+        if link is not None:
+            await self.database.bots.require(db, actor, link.bot_id, "use")
+        return link
+
+    async def ordinary(self, db: AsyncSession, session_id: str) -> None:
+        if await db.get(BotSession, session_id) is not None:
+            raise HTTPException(409, "Use the bot's chat and controls for this conversation.")
+
+    async def connection_giver(self, db: AsyncSession, scope: RunScope, grant: Grant) -> str:
+        """Resolve account identity from a verified grant, never from the sender."""
+        if scope.bot is None or grant not in scope.grants:
+            raise PermissionError("This account was not granted to the bot.")
+        await self.database.authorize_scope(scope, db=db)
+        rows = await db.scalars(select(BotConnectionGrant).where(
+            BotConnectionGrant.id.in_([item.id for item in scope.bot.resources]),
+            BotConnectionGrant.bot_id == scope.bot.bot_id, BotConnectionGrant.connection_id == grant.id,
+        ))
+        matches = list(rows)
+        if len(matches) != 1:
+            raise PermissionError("The bot's account giver is unavailable.")
+        return matches[0].giver_id
+
+    async def coordinator(
+        self, db: AsyncSession, actor: User, bot: Bot, *, for_execution: bool = True,
+    ) -> Session:
+        state = await self.initialize(db, actor, bot)
+        if for_execution or state.session_id is None:
+            await self.payer(db, state)
+        if state.session_id is None:
+            if bot.state != "active":
+                raise HTTPException(409, "Resume this bot before starting its conversation.")
+            session = Session(
+                id=new_id(), owner_id=bot.owner_id, title=bot.name,
+                visibility="private", surface="bot", model=state.model,
+            )
+            db.add(session)
+            await db.flush()
+            db.add(BotSession(
+                session_id=session.id, bot_id=bot.id, role="coordinator", generation=state.generation,
+            ))
+            state.session_id = session.id
+            await db.flush()
+        else:
+            session = await db.get(Session, state.session_id, populate_existing=True)
+            link = await db.get(BotSession, state.session_id, populate_existing=True)
+            if (
+                session is None or link is None or link.bot_id != bot.id or link.role != "coordinator"
+                or link.generation != state.generation or session.owner_id != bot.owner_id
+                or session.visibility != "private" or session.surface != "bot" or session.deleted or session.archived
+            ):
+                raise PermissionError("The bot's coordinator ownership changed.")
+        return session
+
+    async def admit(
+        self, db: AsyncSession, actor: User, bot_id: str, body: NewMessage,
+    ) -> AdmittedBotInput | Turn:
+        """Called inside the existing turn admission transaction, never after it."""
+        if body.connections or body.model is not None or body.source != {"kind": "web"}:
+            raise HTTPException(422, "Bot accounts, models, and message provenance are assigned by the server.")
+        if body.reply_to is not None:
+            raise HTTPException(409, "Answer the bot's pending question through its question controls.")
+        await self.database.bots._actor(db, actor)
+        authorized = await db.scalar(update(User).where(
+            User.id == actor.id, User.enabled.is_(True), User.auth_version == actor.auth_version,
+        ).values(auth_version=User.auth_version).returning(User.id))
+        if authorized is None:
+            raise HTTPException(401, "Your access changed. Sign in again.")
+        bot = await self.database.bots.require(db, actor, bot_id, "use", lock=True)
+        # Serialize different senders on SQLite as well as PostgreSQL.
+        await db.execute(update(Bot).where(Bot.id == bot.id).values(revision=Bot.revision))
+        fingerprint = self.database.security.object_id(body.model_dump_json().encode())
+        existing = await db.scalar(select(BotInputReceipt).where(
+            BotInputReceipt.bot_id == bot.id, BotInputReceipt.sender_id == actor.id,
+            BotInputReceipt.source == "web", BotInputReceipt.request_key == body.request_key,
+        ))
+        if existing is not None:
+            if existing.fingerprint != fingerprint or existing.turn_id is None:
+                raise HTTPException(409, "This bot request identity already belongs to another input.")
+            turn = await db.get(Turn, existing.turn_id)
+            if turn is None or turn.actor_id != actor.id:
+                raise PermissionError("The original bot input receipt is unavailable.")
+            return turn
+        if bot.state != "active":
+            raise HTTPException(409, "Resume this bot before sending a message.")
+        session = await self.coordinator(db, actor, bot)
+        state = await db.get(BotRuntimeState, bot.id)
+        assert state is not None
+        resources = await self.database.bot_resources.capture(db, bot.id)
+        resolved = await self.database.bot_resources.resolve(db, bot.id, resources)
+        receipt = BotInputReceipt(
+            id=new_id(), bot_id=bot.id, sender_id=actor.id, source="web",
+            request_key=body.request_key, fingerprint=fingerprint,
+        )
+        db.add(receipt)
+        await db.flush()
+        authority = BotExecutionAuthority(
+            bot_id=bot.id, input_id=receipt.id, settings_revision=bot.revision,
+            authority_revision=bot.authority_revision, sender_auth_version=actor.auth_version,
+            payer_id=state.payer_id, payer_auth_version=state.payer_auth_version,
+            payer_product_grant=await self.payer(db, state), resources=resources,
+        )
+        instructions = json.dumps({
+            "name": bot.name, "purpose": bot.description,
+            "instructions": self.database.security.unseal(bot.instructions).decode(),
+        }, ensure_ascii=False)
+        return AdmittedBotInput(session.id, authority, instructions, [item.grant for item in resolved])
+
+    async def bind(self, db: AsyncSession, turn: Turn, admitted: AdmittedBotInput) -> None:
+        receipt = await db.get(BotInputReceipt, admitted.authority.input_id)
+        link = await db.get(BotSession, turn.session_id)
+        if (
+            receipt is None or receipt.turn_id is not None or receipt.sender_id != turn.actor_id
+            or receipt.bot_id != admitted.authority.bot_id or admitted.session_id != turn.session_id
+            or link is None or link.bot_id != receipt.bot_id
+            or json.loads(turn.connections) != [grant.id for grant in admitted.grants]
+        ):
+            raise PermissionError("Bot turn authority does not match its admitted input.")
+        receipt.turn_id = turn.id
+        db.add(BotTurnAuthority(
+            turn_id=turn.id, bot_id=receipt.bot_id, input_id=receipt.id,
+            authority=self.database.security.seal(AUTHORITY.dump_json(admitted.authority)),
+            instructions=self.database.security.seal(admitted.instructions),
+        ))
+
+    async def continuation(
+        self, db: AsyncSession, previous: Turn, session: Session, *, source: Literal["approval", "delegation"],
+        request_key: str, fingerprint: str,
+    ) -> AdmittedBotInput | None:
+        """Copy bounded authority with explicit parent provenance in the caller's transaction."""
+        original = await self.authorize(db, previous, lock=True)
+        if original is None:
+            return None
+        authority, grants = original
+        binding = await db.get(BotTurnAuthority, previous.id)
+        parent = await db.get(BotSession, previous.session_id)
+        assert binding is not None and parent is not None
+        if source == "delegation":
+            if session.id == previous.session_id or session.owner_id != authority.payer_id or session.surface != "bot":
+                raise PermissionError("A bot child needs its own bot-owned conversation.")
+            db.add(BotSession(
+                session_id=session.id, bot_id=authority.bot_id, role="child", audience=authority.audience,
+                generation=parent.generation, parent_session_id=previous.session_id,
+            ))
+        elif session.id != previous.session_id:
+            raise PermissionError("An approval cannot change the bot's conversation.")
+        receipt = BotInputReceipt(
+            id=new_id(), bot_id=authority.bot_id, sender_id=previous.actor_id, source=source,
+            parent_turn_id=previous.id,
+            request_key=hashlib.sha256(f"{previous.id}:{request_key}".encode()).hexdigest(),
+            fingerprint=fingerprint,
+        )
+        db.add(receipt)
+        await db.flush()
+        return AdmittedBotInput(
+            session.id, replace(authority, input_id=receipt.id),
+            self.database.security.unseal(binding.instructions).decode(), grants,
+        )
+
+    async def saved(self, db: AsyncSession, turn: Turn) -> BotExecutionAuthority | None:
+        link = await db.get(BotSession, turn.session_id, populate_existing=True)
+        binding = await db.get(BotTurnAuthority, turn.id, populate_existing=True)
+        session = await db.get(Session, turn.session_id, populate_existing=True)
+        if link is None:
+            if binding is not None or (session is not None and session.surface == "bot"):
+                raise PermissionError("Bot authority requires persistent session ownership.")
+            return None
+        if binding is None:
+            raise PermissionError("This bot turn has no admitted authority.")
+        authority = AUTHORITY.validate_json(self.database.security.unseal(binding.authority))
+        receipt = await db.get(BotInputReceipt, binding.input_id, populate_existing=True)
+        if (
+            receipt is None or receipt.bot_id != link.bot_id or receipt.sender_id != turn.actor_id
+            or receipt.turn_id != turn.id
+            or binding.bot_id != link.bot_id or authority.bot_id != link.bot_id
+            or authority.input_id != receipt.id or authority.audience != link.audience
+            or session is None or session.owner_id != authority.payer_id or session.surface != "bot"
+            or session.visibility != "private" or session.deleted or session.archived
+        ):
+            raise PermissionError("The bot's original input and session authority do not match.")
+        if receipt.source == "web":
+            if receipt.parent_turn_id is not None or link.role != "coordinator":
+                raise PermissionError("A web input needs the bot's coordinator.")
+        else:
+            parent = await db.get(Turn, receipt.parent_turn_id) if receipt.parent_turn_id else None
+            parent_binding = await db.get(BotTurnAuthority, parent.id) if parent else None
+            if parent is None or parent_binding is None or parent.actor_id != turn.actor_id:
+                raise PermissionError("A bot continuation requires its original parent.")
+            parent_authority = AUTHORITY.validate_json(self.database.security.unseal(parent_binding.authority))
+            if (
+                replace(parent_authority, input_id=authority.input_id) != authority
+                or self.database.security.unseal(parent_binding.instructions)
+                != self.database.security.unseal(binding.instructions)
+            ):
+                raise PermissionError("A bot continuation cannot expand its parent's authority.")
+            if receipt.source == "approval":
+                if parent.session_id != turn.session_id or parent.status != "resumed" or not turn.deferred_results:
+                    raise PermissionError("The bot approval has no resumed parent.")
+            elif receipt.source == "delegation":
+                from .delegation_models import DelegatedSession
+                delegated = await db.get(DelegatedSession, turn.session_id)
+                if (
+                    link.role != "child" or link.parent_session_id != parent.session_id
+                    or delegated is None or delegated.parent_turn_id != parent.id or delegated.initial_turn_id != turn.id
+                ):
+                    raise PermissionError("The bot child has no admitted delegation.")
+            else:
+                raise PermissionError("This bot input source is not supported.")
+        return authority
+
+    async def authorize(
+        self, db: AsyncSession, turn: Turn, *, scope: RunScope | None = None, lock: bool = False,
+    ) -> tuple[BotExecutionAuthority, list[Grant]] | None:
+        saved = await self.saved(db, turn)
+        if saved is None:
+            if scope is not None and scope.bot is not None:
+                raise PermissionError("An ordinary turn cannot acquire bot authority.")
+            return None
+        if scope is not None and (
+            scope.bot != saved or scope.session_id != turn.session_id or scope.turn_id != turn.id
+            or scope.actor_id != turn.actor_id or scope.model != turn.model
+            or scope.authority != ExecutionContext("bot", "bot")
+            or scope.visibility != "private" or scope.surface != "bot"
+        ):
+            raise PermissionError("The bot's admitted authority cannot be replaced.")
+        if self.database.product_authority_enabled:
+            sender_grant = await self.database._saved_product_grant(db, turn)
+            await self.database._check_product_turn(db, turn, scope.product_grant if scope else sender_grant)
+        query = select(Bot).where(Bot.id == saved.bot_id).execution_options(populate_existing=True)
+        bot = await db.scalar(query.with_for_update() if lock else query)
+        sender = await db.get(User, turn.actor_id, populate_existing=True)
+        state = await db.get(BotRuntimeState, saved.bot_id, populate_existing=True)
+        ownership = await db.get(BotSession, turn.session_id, populate_existing=True)
+        if (
+            bot is None or bot.state != "active" or bot.authority_revision != saved.authority_revision
+            or sender is None or not sender.enabled or sender.auth_version != saved.sender_auth_version
+            or state is None or state.payer_id != saved.payer_id or state.payer_auth_version != saved.payer_auth_version
+            or bot.owner_id != state.payer_id
+            or ownership is None or ownership.generation != state.generation
+            or (ownership.role == "coordinator" and state.session_id != turn.session_id)
+        ):
+            raise PermissionError("The bot's access or lifecycle changed.")
+        permissions = await self.database.bots.permissions(db, bot, sender)
+        if not permissions.can_use:
+            raise PermissionError("The original sender can no longer use this bot.")
+        if await self.payer(db, state) != saved.payer_product_grant:
+            raise PermissionError("The bot's original billing authority changed.")
+        grants = [item.grant for item in await self.database.bot_resources.resolve(db, bot.id, saved.resources)]
+        if json.loads(turn.connections) != [grant.id for grant in grants]:
+            raise PermissionError("The bot's admitted accounts cannot be replaced.")
+        if scope is not None and grants != scope.grants:
+            raise PermissionError("The bot's admitted resource permissions changed.")
+        return saved, grants

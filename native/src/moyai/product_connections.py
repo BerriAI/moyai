@@ -302,6 +302,9 @@ class ProductConnections:
         return await db.run_sync(snapshot)
 
     async def require_scope(self, scope: RunScope) -> None:
+        if scope.bot is not None:
+            self._check_grants(scope, await self.database.authorize_scope(scope))
+            return
         current = await self.resolve_grants(
             scope.actor_id, [g.id for g in scope.grants],
             shared_session=scope.authority.visibility == "shared", surface=scope.authority.surface,
