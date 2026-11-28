@@ -7470,6 +7470,150 @@
         "title": "CredentialSecretMetadata",
         "type": "object"
       },
+      "DotActivityView": {
+        "properties": {
+          "checks": {
+            "items": {
+              "$ref": "#/components/schemas/DotCheckView"
+            },
+            "title": "Checks",
+            "type": "array"
+          },
+          "schedules": {
+            "items": {
+              "$ref": "#/components/schemas/DotScheduleView"
+            },
+            "title": "Schedules",
+            "type": "array"
+          },
+          "scheduling_available": {
+            "title": "Scheduling Available",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "scheduling_available",
+          "schedules",
+          "checks"
+        ],
+        "title": "DotActivityView",
+        "type": "object"
+      },
+      "DotCheckAccount": {
+        "properties": {
+          "connection_id": {
+            "title": "Connection Id",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "provider": {
+            "title": "Provider",
+            "type": "string"
+          },
+          "read_status": {
+            "enum": [
+              "checked",
+              "selected",
+              "unknown"
+            ],
+            "title": "Read Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection_id",
+          "name",
+          "provider",
+          "read_status"
+        ],
+        "title": "DotCheckAccount",
+        "type": "object"
+      },
+      "DotCheckView": {
+        "properties": {
+          "accounts": {
+            "items": {
+              "$ref": "#/components/schemas/DotCheckAccount"
+            },
+            "title": "Accounts",
+            "type": "array"
+          },
+          "coverage": {
+            "enum": [
+              "complete",
+              "partial",
+              "blocked",
+              "unknown"
+            ],
+            "title": "Coverage",
+            "type": "string"
+          },
+          "created_at": {
+            "title": "Created At",
+            "type": "string"
+          },
+          "deferred_account_count": {
+            "title": "Deferred Account Count",
+            "type": "integer"
+          },
+          "explanation": {
+            "title": "Explanation",
+            "type": "string"
+          },
+          "finished_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Finished At"
+          },
+          "notified": {
+            "title": "Notified",
+            "type": "boolean"
+          },
+          "status": {
+            "enum": [
+              "queued",
+              "running",
+              "completed",
+              "failed",
+              "cancelled",
+              "unknown"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "turn_id": {
+            "title": "Turn Id",
+            "type": "string"
+          },
+          "unavailable_account_count": {
+            "title": "Unavailable Account Count",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "turn_id",
+          "created_at",
+          "finished_at",
+          "status",
+          "coverage",
+          "notified",
+          "explanation",
+          "accounts",
+          "unavailable_account_count",
+          "deferred_account_count"
+        ],
+        "title": "DotCheckView",
+        "type": "object"
+      },
       "DotItemEdit": {
         "additionalProperties": false,
         "properties": {
@@ -7666,6 +7810,48 @@
           "last_delivery"
         ],
         "title": "DotNotificationSettings",
+        "type": "object"
+      },
+      "DotScheduleView": {
+        "properties": {
+          "account_count": {
+            "title": "Account Count",
+            "type": "integer"
+          },
+          "automation_id": {
+            "title": "Automation Id",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "state": {
+            "enum": [
+              "active",
+              "pending",
+              "paused",
+              "retired"
+            ],
+            "title": "State",
+            "type": "string"
+          },
+          "timings": {
+            "items": {
+              "$ref": "#/components/schemas/Timing-Output"
+            },
+            "title": "Timings",
+            "type": "array"
+          }
+        },
+        "required": [
+          "automation_id",
+          "name",
+          "state",
+          "timings",
+          "account_count"
+        ],
+        "title": "DotScheduleView",
         "type": "object"
       },
       "DotView": {
@@ -24660,6 +24846,24 @@
           }
         },
         "summary": "Open Dot"
+      }
+    },
+    "/api/dot/activity": {
+      "get": {
+        "operationId": "getDotActivity",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DotActivityView"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Activity"
       }
     },
     "/api/dot/items": {

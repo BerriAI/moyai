@@ -757,7 +757,8 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
       <div className="chat-layout"><div className="chat-content">
         {!space && <SpaceBackdrop variant="chat" />}
         {fileDrop.dragging && <FileDropOverlay />}
-        {dot && <DotFollowing key={`${authorityKey}:${connectionVersion}:${id}`} />}
+        {dot && <DotFollowing key={`${authorityKey}:${connectionVersion}:${id}`}
+          hasDraft={Boolean(draft.trim())} onDraft={text => { setDraft(text); setComposerFocus(value => value + 1) }} />}
         {sideMode && view.goal && <Dialog open={goalEditorOpen} onOpenChange={setGoalEditorOpen}><DialogContent className="goal-side-dialog">
           <DialogHeader><DialogTitle>Edit goal</DialogTitle><DialogDescription>Review the objective and its budget.</DialogDescription></DialogHeader>
           <GoalEditor goal={view.goal} canControl={view.goal.owner_id === me.user.id} busy={busy} onSubmit={applyGoal} />

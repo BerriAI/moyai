@@ -2,6 +2,8 @@ from fastapi import APIRouter, Depends
 
 from .dot_contracts import DotItemEdit, DotItemsView, DotItemView, DotView
 from .dot_notifications import DotNotificationEdit, DotNotifications, DotNotificationSettings
+from .dot_status import DotActivityView
+from .dot_status import read as read_activity
 from .models import User
 
 
@@ -34,6 +36,10 @@ def routes(runtime, actor) -> APIRouter:
     @router.get("/api/dot/items", operation_id="listDotItems")
     async def items(user: User = Depends(actor)) -> DotItemsView:
         return await runtime.database.dots.discovery.list(user)
+
+    @router.get("/api/dot/activity", operation_id="getDotActivity")
+    async def activity(user: User = Depends(actor)) -> DotActivityView:
+        return await read_activity(runtime.database, user, runtime.product_automations)
 
     @router.patch("/api/dot/items/{identity}", operation_id="editDotItem")
     async def edit(identity: str, body: DotItemEdit, user: User = Depends(actor)) -> DotItemView:
