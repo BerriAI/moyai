@@ -23,6 +23,8 @@ from temporalio.runtime import Runtime as TemporalRuntime
 from temporalio.runtime import TelemetryConfig
 from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Replayer, StartActivityInput, Worker, WorkflowInboundInterceptor
+from test_dot_sync import google as google  # noqa: PLC0414 - shared pytest fixture
+from test_dot_sync import later, seeded
 
 from moyai.activities import ACTIVITIES
 from moyai.agent import HarnessActivityContext, make_agent
@@ -30,12 +32,14 @@ from moyai.contracts import NewMessage, NewSession, RunScope
 from moyai.execution import ExecutionAuthority
 from moyai.preferences.settings_runtime import SETTINGS_ACTIVITIES, SETTINGS_WORKFLOWS
 from moyai.product_drain import drain_checkpoint
-from moyai.runtime import configure
+from moyai.runtime import Runtime, configure
 from moyai.storage import encrypted_converter
 from moyai.worker import make_worker
 from moyai.worker_capacity import (
     CHAT_CONTROL_OPERATIONS,
     CHAT_CONTROL_ROUTING_VERSION,
+    DOT_CONTROL_OPERATIONS,
+    DOT_CONTROL_ROUTING_VERSION,
     ROUTING_VERSION,
     ActivityCapacity,
     CapacityOutbound,
@@ -53,16 +57,22 @@ class CapacityScenario:
 
     async def respond(self, messages, info):
         self.model_calls += 1
+        # Dot instructions prepend a user part; the SDK may merge it into the
+        # same request as the actual prompt.
         prompt = next(
-            str(part.content) for message in messages for part in message.parts
+            str(part.content) for message in reversed(messages) for part in reversed(message.parts)
             if isinstance(part, UserPromptPart)
         )
         returned = any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts)
+        dot_reads = [
+            ToolCallPart("dot_list_items", {}, tool_call_id="saved-items"),
+        ] if any(tool.name == "dot_list_items" for tool in info.function_tools) else []
         if prompt == "slow" and not returned:
             if self.computer is not None:
                 return ModelResponse(parts=[
                     TextPart("Running the slow command."),
                     ToolCallPart("read_plan", {}, tool_call_id="slow-plan"),
+                    *dot_reads,
                     ToolCallPart("shell", {
                         "command": "touch capacity-started; while [ ! -f capacity-release ]; do sleep .05; done",
                         "timeout": 25,
@@ -73,6 +83,7 @@ class CapacityScenario:
             return ModelResponse(parts=[
                 TextPart("Checking the plan."),
                 ToolCallPart("read_plan", {}, tool_call_id="one-plan"),
+                *dot_reads,
             ])
         return ModelResponse(parts=[TextPart("Completed.")])
 
@@ -102,7 +113,7 @@ class CapacityScenario:
         if self.computer is not None:
             (self.computer / "capacity-release").touch()
 
-    def install(self, runtime, *, default_capabilities=False):
+    def install(self, runtime: Runtime, *, default_capabilities=False):
         model = FunctionModel(self.respond, stream_function=self.stream)
         runtime.models = {"test": model}
         if default_capabilities:
@@ -126,10 +137,13 @@ class CapacityScenario:
         )
 
 
-async def queued(runtime, actor, prompt):
-    session = await runtime.database.create_session(actor, NewSession())
+async def queued(runtime, actor, prompt, *, dot=False):
+    session_id = (
+        await runtime.database.dots.open(actor) if dot else
+        (await runtime.database.create_session(actor, NewSession(visibility="shared"))).id
+    )
     turn = await runtime.admission.submit(
-        actor, session.id, NewMessage(prompt=prompt, request_key=prompt),
+        actor, session_id, NewMessage(prompt=prompt, request_key=prompt),
     )
     assert (await runtime.database.claim_next()).id == turn.id
     return turn
@@ -157,7 +171,8 @@ async def test_blocked_tool_cannot_consume_model_or_control_capacity_and_new_his
     scenario.install(runtime, default_capabilities=default_capabilities)
     runtime.settings.temporal_worker_activities = 1
     runtime.settings.temporal_workflow_cache_size = 0
-    slow, fast = await queued(runtime, actor, "slow"), await queued(runtime, actor, "fast")
+    slow = await queued(runtime, actor, "slow")
+    fast = await queued(runtime, actor, "fast", dot=default_capabilities)
     converter = encrypted_converter(runtime.security, runtime.objects)
     async with await WorkflowEnvironment.start_local(
         plugins=[PydanticAIPlugin()], data_converter=converter,
@@ -166,8 +181,8 @@ async def test_blocked_tool_cannot_consume_model_or_control_capacity_and_new_his
         pools = make_worker(runtime)
         assert len(pools.workers) == 4
         for worker in pools.workers:
-            assert worker.config()["max_concurrent_activities"] == 1
-            assert worker.config()["max_cached_workflows"] == 0
+            assert worker.config().get("max_concurrent_activities") == 1
+            assert worker.config().get("max_cached_workflows") == 0
         async with pools:
             slow_handle = await runtime.client.start_workflow(
                 TurnWorkflow.run, slow.id, id=slow.workflow_id, task_queue=runtime.settings.temporal_queue,
@@ -205,8 +220,11 @@ async def test_blocked_tool_cannot_consume_model_or_control_capacity_and_new_his
                         "agent__moyai__capability__moyai_dot_instructions__load",
                         "agent__moyai__capability__moyai_commentary__save",
                         "agent__moyai__toolset__planning__call_tool",
+                        "agent__moyai__capability__moyai_dot_controls__available",
+                        "agent__moyai__toolset__moyai_dot_controls__call_tool",
                     ):
                         assert scheduled[name] == runtime.settings.temporal_queue + "-control"
+                    assert routed_marker(fast_history, DOT_CONTROL_ROUTING_VERSION)
             finally:
                 scenario.release()
             assert (await asyncio.wait_for(slow_handle.result(), 15))["status"] == "completed"
@@ -217,6 +235,7 @@ async def test_blocked_tool_cannot_consume_model_or_control_capacity_and_new_his
         assert routed_marker(history)
         if default_capabilities:
             assert routed_marker(history, CHAT_CONTROL_ROUTING_VERSION)
+            assert routed_marker(history, DOT_CONTROL_ROUTING_VERSION)
         calls = scenario.model_calls
         await Replayer(
             workflows=[TurnWorkflow], plugins=[PydanticAIPlugin()], data_converter=converter,
@@ -224,6 +243,67 @@ async def test_blocked_tool_cannot_consume_model_or_control_capacity_and_new_his
         ).replay_workflow(history)
         assert scenario.model_calls == calls
         assert not pools.is_running
+
+
+async def test_blocked_gmail_probe_uses_tool_capacity_without_blocking_chat_and_replays(runtime, actor, google):
+    scenario = CapacityScenario()
+    scenario.install(runtime, default_capabilities=True)
+    runtime.settings.temporal_worker_activities = 1
+    runtime.settings.temporal_workflow_cache_size = 0
+    # This independent shared chat cannot change the owner's private-context
+    # fingerprint when either its prompt or its eventual answer is persisted.
+    fast = await queued(runtime, actor, "fast")
+    setup = await seeded(runtime, actor, google)
+    prepared = await later(runtime, actor, setup)
+    started, release = asyncio.Event(), asyncio.Event()
+    probe, recent = google
+
+    async def blocked_probe(*args, **kwargs):
+        started.set()
+        await release.wait()
+        return probe.return_value
+
+    probe.side_effect = blocked_probe
+    converter = encrypted_converter(runtime.security, runtime.objects)
+    async with await WorkflowEnvironment.start_local(
+        plugins=[PydanticAIPlugin()], data_converter=converter,
+    ) as environment:
+        runtime.client = environment.client
+        async with make_worker(runtime):
+            sync_handle = await runtime.client.start_workflow(
+                TurnWorkflow.run, prepared.scope.turn_id, id=f"sync-{prepared.scope.turn_id}",
+                task_queue=runtime.settings.temporal_queue,
+            )
+            try:
+                await asyncio.wait_for(started.wait(), 15)
+                pending = await sync_handle.fetch_history()
+                queues = [
+                    event.activity_task_scheduled_event_attributes.task_queue.name
+                    for event in pending.events if event.HasField("activity_task_scheduled_event_attributes")
+                    and event.activity_task_scheduled_event_attributes.activity_type.name == "moyai_dot_sync_input_v1"
+                ]
+                assert queues == [runtime.settings.temporal_queue + "-tools"]
+                fast_handle = await runtime.client.start_workflow(
+                    TurnWorkflow.run, fast.id, id=fast.workflow_id, task_queue=runtime.settings.temporal_queue,
+                )
+                assert (await asyncio.wait_for(fast_handle.result(), 10))["status"] == "completed"
+                assert not release.is_set()
+                calls = scenario.model_calls
+                assert calls > 0
+                await Replayer(
+                    workflows=[TurnWorkflow], plugins=[PydanticAIPlugin()], data_converter=converter,
+                    interceptors=[ActivityCapacity()],
+                ).replay_workflow(pending)
+                assert scenario.model_calls == calls and probe.await_count == 2
+            finally:
+                release.set()
+            assert (await asyncio.wait_for(sync_handle.result(), 15))["status"] == "completed"
+            history = await sync_handle.fetch_history()
+        await Replayer(
+            workflows=[TurnWorkflow], plugins=[PydanticAIPlugin()], data_converter=converter,
+            interceptors=[ActivityCapacity()],
+        ).replay_workflow(history)
+        assert scenario.model_calls == calls and probe.await_count == 2 and recent.await_count == 1
 
 
 def test_workspace_receipt_and_no_computer_settlement_use_control_capacity():
@@ -242,7 +322,7 @@ class PriorSplitOutbound(CapacityOutbound):
     def start_activity(self, input: StartActivityInput) -> workflow.ActivityHandle[object]:
         if input.activity.endswith(self.operations):
             # Record the selected operations on their prior tool queue.
-            # Explicit queues bypass both versions of the routing decision.
+            # Explicit queues bypass all versions of the routing decision.
             input = replace(input, task_queue=workflow.info().task_queue + "-tools")
         return super().start_activity(input)
 
@@ -257,18 +337,19 @@ class PriorSplitCapacity(ActivityCapacity):
         return PriorSplitInbound
 
 
-@pytest.mark.parametrize("operations,has_control_marker", [
-    (CHAT_CONTROL_OPERATIONS, False),
-    (("__capability__moyai_dot_instructions__load",), True),
+@pytest.mark.parametrize("operations,has_control_marker,has_dot_marker", [
+    (CHAT_CONTROL_OPERATIONS, False, True),
+    (("__capability__moyai_dot_instructions__load",), True, True),
+    (DOT_CONTROL_OPERATIONS, True, False),
 ])
 async def test_existing_split_chat_control_history_replays_before_and_after_completion(
-    runtime, actor, monkeypatch, operations, has_control_marker,
+    runtime, actor, monkeypatch, operations, has_control_marker, has_dot_marker,
 ):
     monkeypatch.setattr(PriorSplitOutbound, "operations", operations)
     scenario = CapacityScenario()
     scenario.install(runtime, default_capabilities=True)
     runtime.settings.temporal_workflow_cache_size = 0
-    turn = await queued(runtime, actor, "slow")
+    turn = await queued(runtime, actor, "slow", dot=True)
     converter = encrypted_converter(runtime.security, runtime.objects)
     async with await WorkflowEnvironment.start_local(
         plugins=[PydanticAIPlugin()], data_converter=converter,
@@ -307,6 +388,7 @@ async def test_existing_split_chat_control_history_replays_before_and_after_comp
             }
             assert routed_marker(history)
             assert routed_marker(history, CHAT_CONTROL_ROUTING_VERSION) is has_control_marker
+            assert routed_marker(history, DOT_CONTROL_ROUTING_VERSION) is has_dot_marker
         calls = scenario.model_calls
         await Replayer(
             workflows=[TurnWorkflow], plugins=[PydanticAIPlugin()], data_converter=converter,
@@ -367,7 +449,10 @@ async def test_split_workers_register_one_owner_before_polling_and_all_become_re
     async with await WorkflowEnvironment.start_local(plugins=[PydanticAIPlugin()]) as environment:
         runtime.client = environment.client
         pools = make_worker(runtime)
-        allowances = [worker.config()["graceful_shutdown_timeout"].total_seconds() for worker in pools.workers]
+        allowances = [
+            worker.config().get("graceful_shutdown_timeout", timedelta()).total_seconds()
+            for worker in pools.workers
+        ]
         assert allowances == [shutdown_seconds] * len(pools.workers)
         assert all(value > 0 for value in allowances) if shutdown_seconds else not any(allowances)
 

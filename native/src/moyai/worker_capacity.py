@@ -31,6 +31,11 @@ CHAT_CONTROL_OPERATIONS = (
     "__capability__moyai_commentary__save",
     "__toolset__planning__call_tool",
 )
+DOT_CONTROL_ROUTING_VERSION = "moyai-dot-control-capacity-v1"
+DOT_CONTROL_OPERATIONS = (
+    "__capability__moyai_dot_controls__available",
+    "__toolset__moyai_dot_controls__call_tool",
+)
 WORKER_SHUTDOWN_VERSION = "moyai-worker-shared-drain-v1"
 DELEGATION_RETRY_VERSION = "moyai-delegation-receipt-retries-v1"
 ActivityPool = Literal["model", "tools", "control"]
@@ -53,7 +58,9 @@ async def finish_cleanup[Result](operation: Awaitable[Result]) -> Result:
 
 
 def activity_pool(name: str, args: Sequence[object] = ()) -> ActivityPool:
-    if name == "moyai_active_workspace_boundary_v1":
+    if name in {"moyai_active_workspace_boundary_v1", "moyai_dot_sync_input_v1"}:
+        # Dot sync includes provider I/O. Its workflow patch introduces the
+        # activity, so there is no prior queue to retain for old histories.
         return "tools"
     if name.startswith("agent__"):
         if name.endswith((
@@ -63,7 +70,7 @@ def activity_pool(name: str, args: Sequence[object] = ()) -> ActivityPool:
             return "model"
         if name.endswith((
             "__event_stream_handler", "__get_tools", "__get_instructions", "__validate_args",
-            *CHAT_CONTROL_OPERATIONS,
+            *CHAT_CONTROL_OPERATIONS, *DOT_CONTROL_OPERATIONS,
         )) or any(
             marker in name for marker in (
                 "__capability__step_persistence__", "__capability__moyai_effects__",
@@ -107,6 +114,13 @@ class CapacityOutbound(WorkflowOutboundInterceptor):
             ):
                 # Existing split histories used tool capacity for these local
                 # database operations. Preserve their recorded queue on replay.
+                pool = "tools"
+            if (
+                input.activity.endswith(DOT_CONTROL_OPERATIONS)
+                and not workflow.patched(DOT_CONTROL_ROUTING_VERSION)
+            ):
+                # Dot availability and saved-item controls are local database
+                # work, but pre-patch split histories scheduled them as tools.
                 pool = "tools"
             input = replace(input, task_queue=f"{queue}-{pool}")
         if (
