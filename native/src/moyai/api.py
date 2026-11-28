@@ -362,6 +362,8 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
     app.include_router(dot_routes(runtime, actor))
     from .bot_routes import routes as bot_routes
     app.include_router(bot_routes(runtime, actor))
+    from .bot_slack_routes import routes as bot_slack_routes
+    app.include_router(bot_slack_routes(runtime, actor))
     app.include_router(workspace_routes(runtime, actor))
     app.include_router(file_preview_routes(runtime, actor))
     app.include_router(pull_request_routes(runtime, actor))
@@ -420,6 +422,7 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
 
     @app.middleware("http")
     async def security_headers(request: Request, call_next):
+        from .bot_slack_routes import public_landing as bot_slack_landing
         from .personal_oauth import landing, personal_callback, public_oauth_landing
 
         if not hasattr(request.state, "moyai_received_at"):
@@ -433,6 +436,7 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
             request.url.path not in {"/health", "/healthz"}
             and not request.url.path.startswith(("/hooks/", "/broker/native/"))
             and not public_oauth_landing(request)
+            and not bot_slack_landing(request)
         ):
             from .product_access import access_session
             try:

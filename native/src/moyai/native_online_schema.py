@@ -55,6 +55,7 @@ DOT_CANONICAL_ITEM_VERSION = "2026-11-26-dot-canonical-items-v35"
 BOT_VERSION = "2026-11-28-bots-v36"
 BOT_RESOURCE_VERSION = "2026-11-28-bot-resources-v37"
 BOT_EXECUTION_VERSION = "2026-11-28-bot-execution-v38"
+BOT_SLACK_VERSION = "2026-11-28-bot-slack-v39"
 LEDGER = "moyai_native_online_migrations"
 ADDED = frozenset({"moyai_goals", "moyai_goal_turns", "moyai_goal_receipts"})
 PARENTS = ("moyai_sessions", "moyai_turns", "moyai_users")
@@ -535,6 +536,35 @@ def _bot_execution_tables(metadata: MetaData, schema: str) -> None:
     )
 
 
+def _bot_slack_tables(metadata: MetaData, schema: str) -> None:
+    Table(
+        "moyai_bot_slack_apps", metadata,
+        Column("bot_id", String(36), ForeignKey(f"{schema}.moyai_bots.id"), primary_key=True),
+        Column("id", String(36), nullable=False, unique=True),
+        Column("app_id", String(100), nullable=False, unique=True),
+        Column("client_id", String(200), nullable=False),
+        Column("credentials", Text, nullable=False),
+        Column("installation", Text, nullable=True),
+        Column("team_id", String(100), nullable=True),
+        Column("bot_user_id", String(100), nullable=True),
+        Column("revision", Integer, nullable=False),
+        Column("generation", Integer, nullable=False),
+        Column("channels", Text, nullable=False),
+        Column("updated_at", String(40), nullable=False), schema=schema,
+    )
+    Table(
+        "moyai_bot_slack_authorizations", metadata,
+        Column("state_hash", String(64), primary_key=True),
+        Column("bot_id", String(36), ForeignKey(f"{schema}.moyai_bot_slack_apps.bot_id"), nullable=False, index=True),
+        Column("owner_id", String(512), ForeignKey(f"{schema}.moyai_users.id"), nullable=False),
+        Column("auth_version", Integer, nullable=False),
+        Column("product_version", String(64), nullable=True),
+        Column("session_hash", String(64), nullable=False),
+        Column("app_revision", Integer, nullable=False),
+        Column("expires_at", Integer, nullable=False), schema=schema,
+    )
+
+
 EXPANSIONS = (
     Expansion(FROM_VERSION, TO_VERSION, ADDED, (), _goal_tables),
     Expansion(TO_VERSION, AUTOMATION_CHAT_VERSION, frozenset({"moyai_product_automation_turns"}), (),
@@ -573,6 +603,9 @@ EXPANSIONS = (
     Expansion(BOT_RESOURCE_VERSION, BOT_EXECUTION_VERSION, frozenset({
         "moyai_bot_runtime", "moyai_bot_sessions", "moyai_bot_inputs", "moyai_bot_turn_authority",
     }), (), _bot_execution_tables),
+    Expansion(BOT_EXECUTION_VERSION, BOT_SLACK_VERSION, frozenset({
+        "moyai_bot_slack_apps", "moyai_bot_slack_authorizations",
+    }), (), _bot_slack_tables),
 )
 
 

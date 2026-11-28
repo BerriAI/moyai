@@ -3012,6 +3012,196 @@ export type BotSharing = {
 };
 
 /**
+ * BotSlackAction
+ */
+export type BotSlackAction = {
+    /**
+     * Revision
+     */
+    revision: number;
+};
+
+/**
+ * BotSlackChannel
+ */
+export type BotSlackChannel = {
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Joined
+     */
+    joined: boolean;
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * Private
+     */
+    private: boolean;
+    /**
+     * Selected
+     */
+    selected: boolean;
+};
+
+/**
+ * BotSlackChannelSelection
+ */
+export type BotSlackChannelSelection = {
+    /**
+     * Channel Ids
+     */
+    channel_ids: Array<string>;
+    /**
+     * Revision
+     */
+    revision: number;
+};
+
+/**
+ * BotSlackChannels
+ */
+export type BotSlackChannels = {
+    /**
+     * Items
+     */
+    items: Array<BotSlackChannel>;
+    /**
+     * Next Cursor
+     */
+    next_cursor: string | null;
+};
+
+/**
+ * BotSlackConfigure
+ */
+export type BotSlackConfigure = {
+    /**
+     * App Id
+     */
+    app_id: string;
+    /**
+     * Client Id
+     */
+    client_id: string;
+    /**
+     * Revision
+     */
+    revision: number;
+};
+
+/**
+ * BotSlackHookResponse
+ */
+export type BotSlackHookResponse = {
+    /**
+     * Accepted
+     */
+    accepted: boolean;
+    /**
+     * Challenge
+     */
+    challenge: string | null;
+};
+
+/**
+ * BotSlackOAuthStart
+ */
+export type BotSlackOAuthStart = {
+    /**
+     * Url
+     */
+    url: string;
+};
+
+/**
+ * BotSlackSetup
+ */
+export type BotSlackSetup = {
+    /**
+     * Create Url
+     */
+    create_url: string;
+    /**
+     * Events Url
+     */
+    events_url: string;
+    /**
+     * Manifest
+     */
+    manifest: string;
+    /**
+     * Redirect Url
+     */
+    redirect_url: string;
+};
+
+/**
+ * BotSlackView
+ */
+export type BotSlackView = {
+    /**
+     * App Id
+     */
+    app_id: string | null;
+    /**
+     * Bot Id
+     */
+    bot_id: string;
+    /**
+     * Bot User Id
+     */
+    bot_user_id: string | null;
+    /**
+     * Can Authorize
+     */
+    can_authorize: boolean;
+    /**
+     * Can Configure
+     */
+    can_configure: boolean;
+    /**
+     * Configured
+     */
+    configured: boolean;
+    /**
+     * Connected
+     */
+    connected: boolean;
+    /**
+     * Provisioning
+     */
+    provisioning: 'manifest_oauth';
+    /**
+     * Revision
+     */
+    revision: number;
+    /**
+     * Selected Channels
+     */
+    selected_channels: Array<string>;
+    /**
+     * Sender Policy
+     */
+    sender_policy: 'people_with_access';
+    /**
+     * Setup Available
+     */
+    setup_available: boolean;
+    /**
+     * Team Id
+     */
+    team_id: string | null;
+    /**
+     * Team Name
+     */
+    team_name: string | null;
+};
+
+/**
  * BotSummary
  */
 export type BotSummary = {
@@ -12532,6 +12722,32 @@ export type WorkspaceSubagent = {
 };
 
 /**
+ * BotSlackConfigure
+ */
+export type BotSlackConfigureWritable = {
+    /**
+     * App Id
+     */
+    app_id: string;
+    /**
+     * Client Id
+     */
+    client_id: string;
+    /**
+     * Client Secret
+     */
+    client_secret: string;
+    /**
+     * Revision
+     */
+    revision: number;
+    /**
+     * Signing Secret
+     */
+    signing_secret: string;
+};
+
+/**
  * ConnectionInput
  */
 export type ConnectionInputWritable = {
@@ -13602,6 +13818,221 @@ export type GetBotSharingResponses = {
 };
 
 export type GetBotSharingResponse = GetBotSharingResponses[keyof GetBotSharingResponses];
+
+export type GetBotSlackData = {
+    body?: never;
+    path: {
+        /**
+         * Bot Id
+         */
+        bot_id: string;
+    };
+    query?: never;
+    url: '/api/bots/{bot_id}/slack';
+};
+
+export type GetBotSlackErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type GetBotSlackError = GetBotSlackErrors[keyof GetBotSlackErrors];
+
+export type GetBotSlackResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotSlackView;
+};
+
+export type GetBotSlackResponse = GetBotSlackResponses[keyof GetBotSlackResponses];
+
+export type ConfigureBotSlackData = {
+    body: BotSlackConfigureWritable;
+    path: {
+        /**
+         * Bot Id
+         */
+        bot_id: string;
+    };
+    query?: never;
+    url: '/api/bots/{bot_id}/slack/app';
+};
+
+export type ConfigureBotSlackErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ConfigureBotSlackError = ConfigureBotSlackErrors[keyof ConfigureBotSlackErrors];
+
+export type ConfigureBotSlackResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotSlackView;
+};
+
+export type ConfigureBotSlackResponse = ConfigureBotSlackResponses[keyof ConfigureBotSlackResponses];
+
+export type ListBotSlackChannelsData = {
+    body?: never;
+    path: {
+        /**
+         * Bot Id
+         */
+        bot_id: string;
+    };
+    query?: {
+        /**
+         * Cursor
+         */
+        cursor?: string;
+    };
+    url: '/api/bots/{bot_id}/slack/channels';
+};
+
+export type ListBotSlackChannelsErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ListBotSlackChannelsError = ListBotSlackChannelsErrors[keyof ListBotSlackChannelsErrors];
+
+export type ListBotSlackChannelsResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotSlackChannels;
+};
+
+export type ListBotSlackChannelsResponse = ListBotSlackChannelsResponses[keyof ListBotSlackChannelsResponses];
+
+export type SelectBotSlackChannelsData = {
+    body: BotSlackChannelSelection;
+    path: {
+        /**
+         * Bot Id
+         */
+        bot_id: string;
+    };
+    query?: never;
+    url: '/api/bots/{bot_id}/slack/channels';
+};
+
+export type SelectBotSlackChannelsErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type SelectBotSlackChannelsError = SelectBotSlackChannelsErrors[keyof SelectBotSlackChannelsErrors];
+
+export type SelectBotSlackChannelsResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotSlackView;
+};
+
+export type SelectBotSlackChannelsResponse = SelectBotSlackChannelsResponses[keyof SelectBotSlackChannelsResponses];
+
+export type DisconnectBotSlackData = {
+    body: BotSlackAction;
+    path: {
+        /**
+         * Bot Id
+         */
+        bot_id: string;
+    };
+    query?: never;
+    url: '/api/bots/{bot_id}/slack/disconnect';
+};
+
+export type DisconnectBotSlackErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type DisconnectBotSlackError = DisconnectBotSlackErrors[keyof DisconnectBotSlackErrors];
+
+export type DisconnectBotSlackResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotSlackView;
+};
+
+export type DisconnectBotSlackResponse = DisconnectBotSlackResponses[keyof DisconnectBotSlackResponses];
+
+export type AuthorizeBotSlackData = {
+    body: BotSlackAction;
+    path: {
+        /**
+         * Bot Id
+         */
+        bot_id: string;
+    };
+    query?: never;
+    url: '/api/bots/{bot_id}/slack/oauth';
+};
+
+export type AuthorizeBotSlackErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type AuthorizeBotSlackError = AuthorizeBotSlackErrors[keyof AuthorizeBotSlackErrors];
+
+export type AuthorizeBotSlackResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotSlackOAuthStart;
+};
+
+export type AuthorizeBotSlackResponse = AuthorizeBotSlackResponses[keyof AuthorizeBotSlackResponses];
+
+export type GetBotSlackSetupData = {
+    body?: never;
+    path: {
+        /**
+         * Bot Id
+         */
+        bot_id: string;
+    };
+    query?: never;
+    url: '/api/bots/{bot_id}/slack/setup';
+};
+
+export type GetBotSlackSetupErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type GetBotSlackSetupError = GetBotSlackSetupErrors[keyof GetBotSlackSetupErrors];
+
+export type GetBotSlackSetupResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotSlackSetup;
+};
+
+export type GetBotSlackSetupResponse = GetBotSlackSetupResponses[keyof GetBotSlackSetupResponses];
 
 export type ListConnectionsData = {
     body?: never;
@@ -19024,6 +19455,36 @@ export type WebhookHooksAutomationsIdentityProviderPostResponses = {
      */
     202: unknown;
 };
+
+export type ReceiveBotSlackEventData = {
+    body?: never;
+    path: {
+        /**
+         * Bot Id
+         */
+        bot_id: string;
+    };
+    query?: never;
+    url: '/hooks/bots/{bot_id}/slack';
+};
+
+export type ReceiveBotSlackEventErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ReceiveBotSlackEventError = ReceiveBotSlackEventErrors[keyof ReceiveBotSlackEventErrors];
+
+export type ReceiveBotSlackEventResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotSlackHookResponse;
+};
+
+export type ReceiveBotSlackEventResponse = ReceiveBotSlackEventResponses[keyof ReceiveBotSlackEventResponses];
 
 export type EventHooksSlackPostData = {
     body?: never;

@@ -143,6 +143,8 @@ class Database:
         self.bot_resources = BotResources(self)
         from .bot_execution import BotExecution
         self.bot_execution = BotExecution(self)
+        from .bot_slack_installations import BotSlackInstallations
+        self.bot_slack = BotSlackInstallations(self)
         self.admission = TurnAdmission(self)
         if settings.sqlalchemy_url.startswith("sqlite"):
             @event.listens_for(self.engine.sync_engine, "connect")

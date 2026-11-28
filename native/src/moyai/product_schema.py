@@ -82,7 +82,8 @@ DOT_CANONICAL_ITEM_SCHEMA_VERSION = "2026-11-26-dot-canonical-items-v35"
 BOT_SCHEMA_VERSION = "2026-11-28-bots-v36"
 BOT_RESOURCE_SCHEMA_VERSION = "2026-11-28-bot-resources-v37"
 BOT_EXECUTION_SCHEMA_VERSION = "2026-11-28-bot-execution-v38"
-PRODUCT_SCHEMA_VERSION = BOT_EXECUTION_SCHEMA_VERSION
+BOT_SLACK_SCHEMA_VERSION = "2026-11-28-bot-slack-v39"
+PRODUCT_SCHEMA_VERSION = BOT_SLACK_SCHEMA_VERSION
 RECEIPTS = "moyai_app_schema_versions"
 GRANT_TABLE = "moyai_product_turn_authority"
 GRANT_TRIGGER = "moyai_product_grant_immutable"
@@ -187,6 +188,7 @@ MIGRATIONS = (
     (BOT_EXECUTION_SCHEMA_VERSION, frozenset({
         "moyai_bot_runtime", "moyai_bot_sessions", "moyai_bot_inputs", "moyai_bot_turn_authority",
     })),
+    (BOT_SLACK_SCHEMA_VERSION, frozenset({"moyai_bot_slack_apps", "moyai_bot_slack_authorizations"})),
 )
 
 # Existing tables can gain reviewed plain nullable columns without changing
@@ -289,6 +291,7 @@ def application_metadata(schema: str, *, version: str = PRODUCT_SCHEMA_VERSION) 
         "bot_models",
         "bot_resource_models",
         "bot_execution_models",
+        "bot_slack_models",
     ):
         import_module(f"{__package__}.{module}")
     included = frozenset().union(*(item[1] for item in MIGRATIONS[:versions.index(version) + 1]))
