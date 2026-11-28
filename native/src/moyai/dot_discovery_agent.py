@@ -100,7 +100,7 @@ class DiscoveryBounds(AbstractCapability[RunScope]):
         # These are soft research budgets, not replacements for UsageLimits.
         # Reserve the remaining requests/tokens for structured output and its
         # validation retry. SDK usage is restored with the durable conversation.
-        return bool(ctx.deps.discovery and (
+        return bool(ctx.deps.discovery and not ctx.deps.attention_judgment and (
             ctx.usage.input_tokens >= 24_000 or ctx.usage.output_tokens >= 6_000
             or ctx.usage.requests >= 8 or ctx.usage.tool_calls >= 10
         ))

@@ -344,6 +344,38 @@ async def test_research_soft_budget_does_not_relax_hard_token_limit(runtime, act
               usage_limits=UsageLimits(input_tokens_limit=60_000))
 
 
+async def test_research_soft_budget_preserves_judgment_memory_tools(runtime, actor):
+    from dataclasses import replace
+
+    from pydantic_ai import Agent, NativeOutput
+    from pydantic_ai.models.function import FunctionModel
+    from pydantic_ai.toolsets import FunctionToolset
+    from pydantic_ai.usage import RunUsage
+
+    _, _, _, prepared = await observer(runtime, actor, discovery=True)
+    tools = FunctionToolset()
+    reads = []
+
+    @tools.tool_plain
+    def recall_memory() -> str:
+        reads.append(True)
+        return "The owner already replied."
+
+    def response(messages, info):
+        assert [tool.name for tool in info.function_tools] == ["recall_memory"]
+        if not reads:
+            return ModelResponse(parts=[ToolCallPart("recall_memory", {}, "recall")])
+        return ModelResponse(parts=[TextPart('{"items":[],"notify_observation":null,"message":""}')])
+
+    result = await Agent(
+        FunctionModel(response), output_type=NativeOutput(DotJudgment),
+        capabilities=[DiscoveryBounds()], toolsets=[tools],
+    ).run("Judge the collected evidence", deps=replace(prepared.scope, attention_judgment=True),
+          usage=RunUsage(input_tokens=24_000))
+    assert reads == [True]
+    assert result.output.notify_observation is None
+
+
 @pytest.mark.parametrize("payload", [
     {"items": [{"id": 1}], "total_count": 190},
     {"items": [], "incomplete_results": True},
