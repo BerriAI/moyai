@@ -1,8 +1,8 @@
 # Moyai Bots
 
-Status: architecture target with bot administration and the web execution API
-implemented on the working branch, November 28, 2026. Chat UI and transport
-integration remain in progress.
+Status: architecture target with bot administration, the web execution API, and
+bot chat implemented on the working branch, November 28, 2026. Transport and
+remaining parity work are in progress.
 Baseline inspected: `BerriAI/moyai` main at
 `3c40addcef8bdb3a7a4e1ce3d6a8c381c8fb22aa`.
 
@@ -45,7 +45,11 @@ Harness store, partitioned by bot, audience, and resource generations.
 The web API can now open a conversation and submit a bot message. A live local
 check with the configured development model saved memory, recalled it under a
 separate sign-in, kept another bot isolated, and attributed inference to the
-creator. This is a runtime preview, not a finished bot chat UI. Standalone
+creator. The Bots inventory opens the existing Conversation interface with
+bot-specific submission and settings navigation. Direct session links retain
+bot context, shared users can open managed child history, and paused/archive
+states disable new input without discarding drafts. Personal model, account,
+skill and goal controls are not exposed in the bot composer. Standalone
 personal-secret, skill-management and automation tools are excluded until they
 have explicit bot-owned admission. The independent bot controls and four-step
 Slack setup remain required work.

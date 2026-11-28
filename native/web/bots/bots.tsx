@@ -1,5 +1,5 @@
-import { useEffect, useId, useRef, useState } from "react"
-import { Archive, ArrowLeft, ChevronRight, Code2, Compass, LockKeyhole, Plus, Search, Settings2, Sparkles, Users, X } from "lucide-react"
+import { useEffect, useId, useRef, useState, type ReactNode } from "react"
+import { Archive, ArrowLeft, ChevronRight, Code2, Compass, LockKeyhole, MessageSquare, Plus, Search, Settings2, Sparkles, Users, X } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
@@ -8,7 +8,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Textarea } from "@/components/ui/textarea"
 import {
   addBotConnection, listBotConnections, listConnections, revokeBotConnection,
-  controlBot, createBot, getBot, getBotSettings, getBotSharing, listBots, removeBotMember, setBotMember, updateBotSettings,
+  controlBot, createBot, getBot, getBotSettings, getBotSharing, listBots, openBotConversation, removeBotMember, setBotMember, updateBotSettings,
   type BotConnectionAccess, type BotConnections, type ConnectionView,
   type BotControl, type BotCreate, type BotEdit, type BotList, type BotMember, type BotPermissionsOutput,
   type BotSettings, type BotSharing, type BotSummary,
@@ -19,7 +19,7 @@ import "../settings/settings.css"
 import "./bots.css"
 
 const message = (error: unknown) => error instanceof Error ? error.message : "The request could not be completed."
-const openBot = (id: string, page = "general") => { location.hash = `bots/${id}/${page}` }
+const openBot = (id: string, page = "chat") => { location.hash = `bots/${id}/${page}` }
 const avatarLabels = { moyai: "Moyai", spark: "Spark", code: "Code", compass: "Compass" } satisfies Record<BotSummary["avatar"], string>
 
 function BotAvatar({ avatar }: { avatar: BotSummary["avatar"] }) {
@@ -85,10 +85,10 @@ function ReadNotice({ error, retry }: { error?: string; retry: () => void }) {
   return error ? <p className="bot-read-notice" role="alert">{error} <Button variant="outline" size="sm" onClick={retry}>Retry</Button></p> : null
 }
 
-export function BotsPage({ route, userId }: { route: string; userId: string }) {
-  const [, botId, page = "general"] = route.split("/")
+export function BotsPage({ route, userId, renderConversation }: { route: string; userId: string; renderConversation: (id: string) => ReactNode }) {
+  const [, botId, page = "chat"] = route.split("/")
   return botId
-    ? <BotPage key={botId} botId={botId} page={page} userId={userId} />
+    ? <BotPage key={botId} botId={botId} page={page} userId={userId} renderConversation={renderConversation} />
     : <BotInventory userId={userId} />
 }
 
@@ -111,7 +111,7 @@ function BotInventory({ userId }: { userId: string }) {
     </div>
     {read.data && <ReadNotice error={read.error} retry={read.refresh} />}
     {!read.data ? <ReadState error={read.error} retry={read.refresh} /> : visible?.length
-      ? <div className="bots-grid">{visible.map(bot => <button className="bot-card" key={bot.id} onClick={() => openBot(bot.id)}>
+      ? <div className="bots-grid">{visible.map(bot => <button className="bot-card" key={bot.id} onClick={() => openBot(bot.id, bot.permissions.can_use ? "chat" : "general")}>
         <div className="bot-card-top"><BotAvatar avatar={bot.avatar} /><span className="bot-state">{bot.state}</span></div>
         <h2>{bot.name}</h2><p>{bot.description || "No description yet."}</p>
         <div className="bot-card-footer">{bot.shared ? <Users size={14} /> : <LockKeyhole size={14} />}<span>{bot.shared ? "Shared" : "Private"}</span><ChevronRight size={16} /></div>
@@ -146,24 +146,51 @@ function CreateBotForm({ onClose }: { onClose: () => void }) {
   </form>
 }
 
-function BotPage({ botId, page, userId }: { botId: string; page: string; userId: string }) {
+function BotChat({ bot, renderConversation }: { bot: BotSummary; renderConversation: (id: string) => ReactNode }) {
+  const [sessionId, setSessionId] = useState<string>(), [error, setError] = useState<string>(), [retry, setRetry] = useState(0)
+  useEffect(() => {
+    const controller = new AbortController()
+    setError(undefined)
+    void openBotConversation({ path: { bot_id: bot.id }, signal: controller.signal }).then(({ data }) => {
+      if (!controller.signal.aborted) setSessionId(data.id)
+    }, reason => { if (!controller.signal.aborted) setError(message(reason)) })
+    return () => controller.abort()
+  }, [bot.id, retry])
+  if (sessionId) return renderConversation(sessionId)
+  return <div className="bot-empty" role={error ? "alert" : "status"}>
+    <p>{error || "Opening bot conversation…"}</p>
+    {error && <Button variant="outline" onClick={() => setRetry(value => value + 1)}>Try again</Button>}
+    <Button variant="ghost" onClick={() => openBot(bot.id, "general")}>Bot settings</Button>
+    <Button variant="ghost" onClick={() => { location.hash = "bots" }}>All bots</Button>
+  </div>
+}
+
+function BotPage({ botId, page, userId, renderConversation }: { botId: string; page: string; userId: string; renderConversation: (id: string) => ReactNode }) {
   const read = useBotRead(botId, async signal => (await getBot({ path: { bot_id: botId }, signal })).data)
   const heading = useRef<HTMLHeadingElement>(null)
   const sharingPage = page === "sharing" || page === "access"
   const title = sharingPage ? "Sharing" : "General"
-  useEffect(() => { document.title = `${title} · ${read.data?.name || "Bot"} · Moyai`; heading.current?.focus() }, [botId, page, Boolean(read.data)])
+  useEffect(() => {
+    if (page !== "chat") { document.title = `${title} · ${read.data?.name || "Bot"} · Moyai`; heading.current?.focus() }
+  }, [botId, page, Boolean(read.data)])
   const bot = read.data
+  if (page === "chat") return !bot
+    ? <ReadState error={read.error} retry={read.refresh} />
+    : bot.permissions.can_use
+      ? <BotChat bot={bot} renderConversation={renderConversation} />
+      : <div className="bot-empty" role="alert"><p>You do not have permission to use this bot.</p><Button variant="outline" onClick={() => openBot(botId, "general")}>Bot settings</Button></div>
   return <section className="native-settings bot-settings">
     <aside className="ns-rail">
       <Button variant="ghost" className="ns-back" onClick={() => { location.hash = "bots" }}><ArrowLeft />All bots</Button>
       {bot && <><div className="bot-rail-name"><BotAvatar avatar={bot.avatar} /><strong>{bot.name}</strong></div>
         <nav className="ns-navigation open" aria-label="Bot settings">
+          {bot.permissions.can_use && <a href={`#bots/${botId}/chat`}><MessageSquare size={17} />Chat</a>}
           <a href={`#bots/${botId}/general`} aria-current={!sharingPage ? "page" : undefined}><Settings2 size={17} />General</a>
           <div className="ns-nav-group"><h2>Access</h2><a href={`#bots/${botId}/${bot.permissions.can_share ? "sharing" : "access"}`} aria-current={sharingPage ? "page" : undefined}><Users size={17} />Sharing</a></div>
         </nav></>}
     </aside>
     <div className="ns-main"><div className="ns-content">
-      <header className="bots-heading"><h1 ref={heading} tabIndex={-1}>{title}</h1><Button variant="ghost" size="icon" aria-label="Close bot settings" onClick={() => { location.hash = "bots" }}><X /></Button></header>
+      <header className="bots-heading"><h1 ref={heading} tabIndex={-1}>{title}</h1><Button variant="ghost" size="icon" aria-label="Close bot settings" onClick={() => { location.hash = bot?.permissions.can_use ? `bots/${botId}/chat` : "bots" }}><X /></Button></header>
       {bot && <ReadNotice error={read.error} retry={read.refresh} />}
       {!bot ? <ReadState error={read.error} retry={read.refresh} /> : sharingPage
         ? <><nav className="bot-sharing-tabs" aria-label="Sharing settings">

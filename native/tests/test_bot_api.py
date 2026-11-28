@@ -4,7 +4,7 @@ import pytest
 from test_application_boundaries import sign_in
 from test_bots import create, person
 
-from moyai.bot_contracts import BotMemberEdit, BotPermissions
+from moyai.bot_contracts import BotControl, BotMemberEdit, BotPermissions
 
 
 async def test_bot_conversation_and_input_use_existing_session_read_and_runtime_routes(runtime, actor):
@@ -23,6 +23,8 @@ async def test_bot_conversation_and_input_use_existing_session_read_and_runtime_
         assert (await client.post(f"/api/bots/{bot['id']}/messages", json=input_body)).json()["id"] == turn["id"]
         view = (await client.get(f"/api/sessions/{session['id']}")).json()
         assert view["session"]["can_manage"] is False
+        assert view["bot"]["bot"]["id"] == bot["id"]
+        assert view["bot"]["role"] == "coordinator" and view["bot"]["can_send"] is True
         assert (await client.patch(f"/api/sessions/{session['id']}", json={"title": "Bypass"})).status_code == 409
         assert (await client.post(f"/api/sessions/{session['id']}/messages", json={
             "prompt": "Bypass", "request_key": "ordinary",
@@ -30,6 +32,9 @@ async def test_bot_conversation_and_input_use_existing_session_read_and_runtime_
         assert (await client.post(f"/api/bots/{bot['id']}/messages", json={
             **input_body, "connections": ["ambient"], "request_key": "ambient",
         })).status_code == 422
+        await runtime.database.bots.control(actor, bot["id"], BotControl(revision=1, action="pause"))
+        paused = (await client.get(f"/api/sessions/{session['id']}")).json()["bot"]
+        assert paused["bot"]["state"] == "paused" and paused["can_send"] is False
 
 
 @pytest.mark.parametrize("permission", ["configure", "share"])

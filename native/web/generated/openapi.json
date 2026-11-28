@@ -5244,6 +5244,33 @@
         "title": "BotControl",
         "type": "object"
       },
+      "BotConversation": {
+        "additionalProperties": false,
+        "properties": {
+          "bot": {
+            "$ref": "#/components/schemas/BotSummary"
+          },
+          "can_send": {
+            "title": "Can Send",
+            "type": "boolean"
+          },
+          "role": {
+            "enum": [
+              "coordinator",
+              "child"
+            ],
+            "title": "Role",
+            "type": "string"
+          }
+        },
+        "required": [
+          "bot",
+          "role",
+          "can_send"
+        ],
+        "title": "BotConversation",
+        "type": "object"
+      },
       "BotCreate": {
         "additionalProperties": false,
         "properties": {
@@ -17629,6 +17656,16 @@
             ],
             "title": "Activity"
           },
+          "bot": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BotConversation"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "can_answer": {
             "anyOf": [
               {
@@ -17765,6 +17802,7 @@
         },
         "required": [
           "goal",
+          "bot",
           "session",
           "turns",
           "has_unsettled_effects",

@@ -13,6 +13,7 @@ from pydantic_ai.messages import ToolCallPart
 from pydantic_ai_harness.ask_user import AskUserRequest
 
 from .attention_policy import ConnectionAttentionView
+from .bot_contracts import BotConversation
 from .gateway_config import GatewayConfig, GatewayDiscovery
 from .mcp_remote import RemoteMCPConfig
 from .preferences.general_preferences import GeneralPreferences
@@ -365,6 +366,7 @@ class LiveEvent(RootModel[Annotated[
 
 class SessionDetail(ApiView):
     goal: GoalView | None = None
+    bot: BotConversation | None = None
     session: SessionDetailSession
     turns: list[SessionTurn]
     has_unsettled_effects: bool

@@ -2806,6 +2806,21 @@ export type BotControl = {
 };
 
 /**
+ * BotConversation
+ */
+export type BotConversation = {
+    bot: BotSummary;
+    /**
+     * Can Send
+     */
+    can_send: boolean;
+    /**
+     * Role
+     */
+    role: 'coordinator' | 'child';
+};
+
+/**
  * BotCreate
  */
 export type BotCreate = {
@@ -9875,6 +9890,7 @@ export type SessionDetail = {
      * Activity
      */
     activity: Array<ToolCallActivity | ToolResultActivity> | null;
+    bot: BotConversation | null;
     /**
      * Can Answer
      */
@@ -12808,6 +12824,7 @@ export type SessionDetailWritable = {
      * Activity
      */
     activity: Array<ToolCallActivity | ToolResultActivity> | null;
+    bot: BotConversation | null;
     /**
      * Can Answer
      */

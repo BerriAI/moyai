@@ -63,6 +63,12 @@ class BotList(BotOutput):
     items: list[BotSummary]
 
 
+class BotConversation(BotOutput):
+    bot: BotSummary
+    role: Literal["coordinator", "child"]
+    can_send: bool
+
+
 class BotSettings(BotOutput):
     bot: BotSummary
     instructions: str

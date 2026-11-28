@@ -17,6 +17,7 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .bot_authority import BotExecutionAuthority
+from .bot_contracts import BotConversation
 from .bot_execution_models import BotInputReceipt, BotRuntimeState, BotSession, BotTurnAuthority
 from .bot_models import Bot
 from .bot_resource_models import BotConnectionGrant
@@ -98,6 +99,22 @@ class BotExecution:
         if link is not None:
             await self.database.bots.require(db, actor, link.bot_id, "use")
         return link
+
+    async def conversation(self, db: AsyncSession, actor: User, session_id: str) -> BotConversation:
+        link = await self.require_session(db, actor, session_id)
+        if link is None or link.role not in ("coordinator", "child"):
+            raise HTTPException(404, "Bot conversation not found.")
+        bot = await self.database.bots.require(db, actor, link.bot_id, "use")
+        state = await db.get(BotRuntimeState, bot.id, populate_existing=True)
+        return BotConversation(
+            bot=await self.database.bots._summary(db, actor, bot),
+            role="coordinator" if link.role == "coordinator" else "child",
+            can_send=bool(
+                bot.state == "active" and state is not None and link.audience == "web"
+                and link.role == "coordinator" and state.session_id == session_id
+                and state.generation == link.generation
+            ),
+        )
 
     async def ordinary(self, db: AsyncSession, session_id: str) -> None:
         if await db.get(BotSession, session_id) is not None:

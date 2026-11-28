@@ -105,6 +105,8 @@ class SessionReads:
                      "is_self": owners[turn.actor_id]} for turn in turns
                 ],
             }
+            if row.surface == "bot":
+                result["bot"] = await runtime.database.bot_execution.conversation(db, user, session_id)
             if include_messages:
                 from .models import MessageSource
                 version = (await db.execute(select(

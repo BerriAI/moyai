@@ -15,7 +15,7 @@ import "@/theme.css"
 import "./style.css"
 import "./product-shell.css"
 import { csrfToken, setCsrf } from "./api"
-import { getMe, listPullRequestStatuses, startGoogleSignIn, startOktaSignIn, type Me, type PullRequestStatus } from "./generated/api"
+import { createBotMessage, getMe, listPullRequestStatuses, startGoogleSignIn, startOktaSignIn, type Me, type PullRequestStatus } from "./generated/api"
 import { cancelQueuedTurn, createSession, createSessionAnswer, createSessionMessage, getAuthConfig, getSession, listConnections, listSessions, loginWithPassword, logout, retrySlackDelivery, steerQueuedTurn, stopSession, updateQueuedTurn, type AuthConfig, type ConnectionView, type PendingRequests as Pending } from "./generated/api"
 import { listHistorySessions, searchHistory } from "./generated/api"
 import { downloadDebugTrace } from "./debug-trace"
@@ -133,7 +133,8 @@ function App() {
   const [nativeRoute, setNativeRoute] = useState<{ key: string; ready?: boolean; error?: string; view?: View } | null>(null)
   const lastConversation = useRef("")
   const botsOpen = selected === "bots" || selected.startsWith("bots/")
-  const settingsOpen = selected === "settings" || selected.startsWith("settings/") || selected.startsWith("bots/")
+  const settingsOpen = selected === "settings" || selected.startsWith("settings/")
+    || botsOpen && Boolean(selected.split("/")[2]) && selected.split("/")[2] !== "chat"
   const historical = selected.startsWith("run=")
   const scopeKey = `${me?.user.id}:${me?.user.role}:${me?.user.individual}:${me?.csrf}`
   const personalDot = usePersonalDot(me, scopeKey, selected, setError)
@@ -220,7 +221,8 @@ function App() {
     window.addEventListener("keydown", shortcut)
     return () => { window.removeEventListener("moyai:access-changed", accessChanged); window.removeEventListener("moyai:signed-out", signedOut); window.removeEventListener("hashchange", navigate); window.removeEventListener("keydown", shortcut) }
   }, [])
-  const prSessionIds = [...new Set([...sessions.filter(row => !row.deleted && !sessionIsReadOnly(row)).map(row => row.id), ...(nativeSelected ? [nativeSelected] : [])])].sort().join(",")
+  const prSessionIds = [...new Set([...sessions.filter(row => !row.deleted && !sessionIsReadOnly(row)).map(row => row.id), ...(nativeSelected ? [nativeSelected] : []),
+    ...(botsOpen && currentSession ? [currentSession.id] : [])])].sort().join(",")
   const connectionVersion = JSON.stringify(connections.map(item => [item.id, item.enabled, item.shared, item.revision]))
   useEffect(() => {
     setPrStates({})
@@ -275,7 +277,10 @@ function App() {
       {!settingsOpen && <Button className="mobile-menu" variant="outline" size="icon" aria-label="Toggle conversations" onClick={() => setMobileNav(!mobileNav)}>{mobileNav ? <X /> : <Menu />}</Button>}
       {(error || refreshError) && <div className="error global-error" role="alert">{error || refreshError}<Button variant="ghost" onClick={() => error ? setError("") : dismissRefreshError()}>Dismiss</Button></div>}
       {botsOpen
-        ? <React.Suspense fallback={<div className="center muted">Opening bots…</div>}><BotsPage key={scopeKey} route={selected} userId={me.user.id} /></React.Suspense>
+        ? <React.Suspense fallback={<div className="center muted">Opening bots…</div>}><BotsPage key={routeScope} route={selected} userId={me.user.id}
+          renderConversation={id => <Conversation key={`${routeScope}:${id}`} id={id} me={me} connections={connections} connectionVersion={connectionVersion}
+            refreshList={refresh} workspaceRequest={workspaceRequest?.sessionId === id ? workspaceRequest : null}
+            pullRequests={prStates[id] ?? []} onPRUpdated={() => setPrRefresh(value => value + 1)} authorityKey={routeScope} onSession={setCurrentSession} />} /></React.Suspense>
         : settingsOpen
         ? <React.Suspense fallback={<div className="center muted">Opening settings…</div>}><SettingsPage onStartPrivateChat={() => { newSession(); setStartPrivate(true) }} user={me.user} productMode={me.product_mode} page={selected.split("/")[1] || "overview"} onNavigate={page => { location.hash = `settings/${page}` }} onBack={() => { location.hash = lastConversation.current }} sidebarCollapsed={sidebarHidden} onToggleSidebar={toggleSidebar} onPreferences={preferences => setMe(current => current?.user.id === me.user.id && current.csrf === me.csrf ? { ...current, preferences } : current)} /></React.Suspense>
         : historical && !nativeSelected
@@ -308,7 +313,7 @@ function AppCommandPalette({ current, historicalId, productMode, ...props }: {
   onNewSession: () => void; onToggleSidebar: () => void; onOpenSettings: (page: string) => void; onError: (error: string) => void
 }) {
   const actions = useSessionActions()
-  const session: PaletteCurrentSession | undefined = current ? {
+  const session: PaletteCurrentSession | undefined = current && current.surface !== "bot" ? {
     ...actions.optimisticSession(current), source: "native", capabilities: { read: true, rename: current.can_manage ?? current.owner_id === actions.userId, pin: true, move: true },
   } : historicalId ? { id: historicalId, title: "Saved session", source: "legacy", read_only: true } : undefined
   return <CommandPalette {...props} scopeLabel="Your accessible sessions" currentSession={session} busy={actions.busy} search={searchSessions}
@@ -397,6 +402,10 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
   })
   const { view, messages, historyState, plan, activity, liveText, reconnecting, panelLoading, panelError, loadError,
     refresh: load, refreshAfterAction: reloadAfterAction } = conversation
+  const isBot = view?.session.surface === "bot"
+  const botConversation = view?.bot
+  const bot = botConversation?.bot
+  const sendBlocked = Boolean(isBot && !botConversation?.can_send)
   const [traceBusy, setTraceBusy] = useState(false)
   const [traceError, setTraceError] = useState("")
   const [draft, setDraft] = useState("")
@@ -438,7 +447,7 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
   titleCallback.current = onTitle
   const [editing, setEditing] = useState<Message | null>(null)
   const [sendingNow, setSendingNow] = useState<Set<string>>(() => new Set())
-  const fileDrop = useFileDrop(pictures.add, setError, busy || Boolean(editing) || !visible)
+  const fileDrop = useFileDrop(pictures.add, setError, busy || sendBlocked || Boolean(editing) || !visible)
   const [editText, setEditText] = useState("")
   const composerInput = useRef<HTMLDivElement>(null)
   const heading = useRef<HTMLHeadingElement>(null)
@@ -480,25 +489,25 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
   const preferredAccounts = me.preferences?.connection_ids ?? selectedAccounts
   const skipAccounts = skippedAccountScope === accountScope
   const sendAccounts = skipAccounts ? [] : preferredAccounts.filter(id => effectiveConnections.some(row => row.id === id))
-  const accountBlocked = !skipAccounts && (Boolean(accountNotice) || preferredAccounts.length > 0 && (accountCatalog.scope !== accountScope || accountCatalog.loading || Boolean(accountCatalog.error)))
+  const accountBlocked = !isBot && !skipAccounts && (Boolean(accountNotice) || preferredAccounts.length > 0 && (accountCatalog.scope !== accountScope || accountCatalog.loading || Boolean(accountCatalog.error)))
   useEffect(() => {
-    if (!view || !visible) return
+    if (!view || !visible || isBot) return
     const controller = new AbortController(), scope = accountScope
     setAccountCatalog({ scope, rows: [], loading: true, error: "" })
     void listConnections({ query: { session_id: id }, signal: controller.signal }).then(({ data: rows }) => {
       if (!controller.signal.aborted) setAccountCatalog({ scope, rows, loading: false, error: "" })
     }, reason => { if (!controller.signal.aborted) setAccountCatalog({ scope, rows: [], loading: false, error: String(reason) }) })
     return () => controller.abort()
-  }, [accountScope, visible])
+  }, [accountScope, visible, isBot])
   useEffect(() => {
-    if (me.preferences?.connection_ids != null || accountCatalog.scope !== accountScope || accountCatalog.loading || accountCatalog.error) return
+    if (isBot || me.preferences?.connection_ids != null || accountCatalog.scope !== accountScope || accountCatalog.loading || accountCatalog.error) return
     const available = new Set(accountCatalog.rows.filter(row => row.enabled).map(row => row.id))
     const retained = selectedAccounts.filter(account => available.has(account))
     if (retained.length !== selectedAccounts.length) {
       setSelectedAccounts(retained)
       setAccountNotice("Some connections are no longer available for this chat.")
     }
-  }, [accountScope, accountCatalog, selectedAccounts, me.preferences?.connection_ids])
+  }, [accountScope, accountCatalog, selectedAccounts, me.preferences?.connection_ids, isBot])
   useEffect(() => {
     if (!workspaceRequest || sideMode) return
     setWorkspaceOpen(false)
@@ -510,7 +519,7 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
     else if (workspaceRequest.url) dispatchPanel({ type: "open", tab: { id: `pr:${workspaceRequest.url.toLowerCase()}`, kind: "pull-request", title: reviewLabels(workspaceRequest.url).name, url: workspaceRequest.url } })
   }, [workspaceRequest, sideMode])
   useEffect(() => { if (visible) heading.current?.focus() }, [Boolean(view), visible])
-  const displayedTitle = view ? sessionUpdates.apply(view.session).title : undefined
+  const displayedTitle = botConversation?.role === "coordinator" ? bot?.name : view ? sessionUpdates.apply(view.session).title : undefined
   useEffect(() => {
     if (!sideMode) document.title = `${displayedTitle ?? "Conversation"} · Moyai`
     else if (displayedTitle) titleCallback.current?.(displayedTitle)
@@ -561,6 +570,7 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
   }, [liveText, followWork])
 
   async function applyGoal(command: string, onSaved?: (goal: Goal) => void): Promise<void> {
+    if (isBot) throw new Error("Bot goals are not available in this conversation.")
     if (goalSending.current || submitting.current || busy) throw new Error("Wait for the current submission to finish, then retry.")
     const startingGoal = goalCommandAction(command) === "set"
     if (startingGoal && (pictures.uploading || pictures.hasErrors)) {
@@ -593,20 +603,20 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
   }
 
   async function send(promptOverride?: string) {
-    if (submitting.current || goalSending.current) return
+    if (submitting.current || goalSending.current || sendBlocked) return
     const input = promptOverride ?? (editing ? editText : draft)
     const prompt = !editing && goalMode && input.trim() ? `/goal --budget none ${input}` : input
     const auth = csrfToken(), current = conversation.checkpoint()
-    if (!editing && prompt.trim() === "/goal") {
+    if (!isBot && !editing && prompt.trim() === "/goal") {
       setGoalMode(true); setDraft(""); setComposerFocus(value => value + 1); return
     }
-    if (!editing && prompt.trim() === "/goal edit") {
+    if (!isBot && !editing && prompt.trim() === "/goal edit") {
       if (view?.goal) { openGoal(); setDraft("") }
       else setError("There is no goal to edit. Select /goal to start one.")
       return
     }
     if (!editing && goalMode && !input.trim()) return
-    if (!editing && goalCommandAction(prompt)) {
+    if (!isBot && !editing && goalCommandAction(prompt)) {
       try { await applyGoal(prompt); if (current()) setDraft("") }
       catch (reason) { if (current()) setError(String(reason)) }
       return
@@ -630,15 +640,19 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
     setBusy(true); setSending(true); setError("")
     const attachments = pictures.readyFiles
     const body = {
-      prompt, model: answeringQuestion ? active?.model ?? model : model, mode,
-      connections: answeringQuestion ? active?.connections ?? sendAccounts : sendAccounts,
-      attachments: attachments.map(file => file.id),
-      ...(answeringQuestion ? { reply_to: active?.id } : {}),
+      prompt, attachments: attachments.map(file => file.id),
+      ...(!isBot ? {
+        model: answeringQuestion ? active?.model ?? model : model, mode,
+        connections: answeringQuestion ? active?.connections ?? sendAccounts : sendAccounts,
+        ...(answeringQuestion ? { reply_to: active?.id } : {}),
+      } : {}),
     }
     const serialized = JSON.stringify([id, auth, body])
     if (lastRequest.current?.payload !== serialized) lastRequest.current = { payload: serialized, key: crypto.randomUUID() }
     try {
-      const { data: turn } = await createSessionMessage({ path: { session_id: id }, body: { ...body, request_key: lastRequest.current.key } })
+      const { data: turn } = bot
+        ? await createBotMessage({ path: { bot_id: bot.id }, body: { ...body, request_key: lastRequest.current.key } })
+        : await createSessionMessage({ path: { session_id: id }, body: { ...body, request_key: lastRequest.current.key } })
       if (!current()) return
       conversation.acceptMessage(turn, prompt, attachments, body.reply_to)
       if (body.reply_to) setAnsweredRequest(body.reply_to)
@@ -718,7 +732,7 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
               live={liveText.turnId === segment.turn.id ? liveText : undefined}
               onContentChange={followWork}
               selectedAction={selectedTab?.kind === "action" ? selectedTab.action : undefined}
-              canOpenChildChat={segment.turn.is_self ?? segment.turn.actor_id === me.user.id}
+              canOpenChildChat={isBot || (segment.turn.is_self ?? segment.turn.actor_id === me.user.id)}
               onAction={(tool, agent) => openAction({ sessionId: id, turnId: segment.turn.id, toolId: tool.id, agentId: agent?.id, name: toolLabel(tool.name) })}
               onSubagent={agent => openTab(agent.session_id ? {
                 id: `side-chat:${agent.session_id}`, kind: "side-chat", title: agent.name, sessionId: agent.session_id,
@@ -757,6 +771,7 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
           onClickCapture={event => previewFileLink(event, id, sideMode ? onOpenFile : openOutput)}>
           {historyState.complete && !messages.length && (dot
             ? <DotWelcome dot={dot} hasDraft={Boolean(draft.trim())} onDraft={text => { setDraft(text); setComposerFocus(value => value + 1) }} />
+            : bot ? <div className="empty-chat"><h2>Talk to {bot.name}</h2><p className="muted">{bot.description || "Give this bot a task or ask a question."}</p><p className="muted">This conversation and the bot’s memory are available to everyone with permission to use it.</p></div>
             : <div className="empty-chat"><h2>Start with a task or a question.</h2><p className="muted">Your work and saved outputs stay with this conversation.</p></div>)}
           {visibleMessages.map(message => {
             const turn = view.turns.find(item => item.id === message.turn_id)
@@ -764,7 +779,7 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
             return <React.Fragment key={message.id}>{unanchored.get(message.id)?.map(renderProgress)}<article className={`message ${message.role}${message === liveMessage ? " live-message" : ""}`}
               data-turn-id={message.turn_id}>
               <div className="message-author">{message.source === "slack" && <img src={slackLogo} width={14} height={14} alt="Slack" />}
-                {message.source === "delegation" ? "Parent agent" : message.role === "assistant" ? "Moyai" : (message.is_self ?? message.author_id === me.user.id) ? (message.author_name ? `${message.author_name} · You` : "You") : message.author_name || "Unknown sender"}
+                {message.source === "delegation" ? "Parent agent" : message.role === "assistant" ? bot?.name ?? "Moyai" : (message.is_self ?? message.author_id === me.user.id) ? (message.author_name ? `${message.author_name} · You` : "You") : message.author_name || "Unknown sender"}
                 {message.source_timestamp && <time className="message-source-time" dateTime={new Date(Number(message.source_timestamp) * 1000).toISOString()} title={new Date(Number(message.source_timestamp) * 1000).toLocaleString()}>{new Date(Number(message.source_timestamp) * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</time>}
                 {message.source_url && <a className="message-source-link" href={message.source_url} target="_blank" rel="noreferrer" aria-label="Open message in Slack" title="Open message in Slack"><ExternalLink size={12} /></a>}
                 {message.role === "user" && turn && waitsBehindActive(turn, active, sendingNow.has(turn.id)) && <span className="status">Queued</span>}
@@ -799,6 +814,13 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
         </div>
         <form className="composer-wrap" onSubmit={e => { e.preventDefault(); void send() }}>
           {sending && <p className="composer-hint" role="status">Sending…</p>}
+          {isBot && <p className="composer-hint" role="status">{sendBlocked
+            ? bot?.state === "paused" ? "This bot is paused. Resume it in Bot settings to send a message."
+              : bot?.state === "archived" ? "This bot is archived. Its conversation remains available to people with access."
+              : "This managed session is read only. Send follow-ups in the bot’s main chat."
+            : "Uses this bot’s granted accounts and memory. New messages wait for its current task."}
+            {sendBlocked && bot && <a href={`#bots/${bot.id}/chat`}>Open bot chat</a>}
+          </p>}
           {session.surface === "slack" && <p className="composer-hint slack-conversation-hint"><img src={slackLogo} width={14} height={14} alt="Slack" /> Messages and replies appear in the linked Slack conversation.</p>}
           {[
             { key: "action", message: error, clear: () => setError("") },
@@ -813,15 +835,15 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
           {session.status === "waiting" && view.can_answer && !answeringQuestion && !requestAnswered && <p className="notice">Resolve the requests above to continue. New messages will be queued.</p>}
           {queued.length > 0 && <div className="queued-messages" aria-label="Queued messages">{queued.map(message => <div className="queued-message" key={message.id}>
             <span><small>Queued after the current task</small><span>{message.content ? message.source === "slack" ? <SlackMessage content={message.content} mentions={message.slack_mentions} /> : <SkillMessage content={message.content} /> : "File message"}</span></span>
-            <Button type="button" size="sm" variant="ghost" disabled={busy || Boolean(editing)} onClick={() => void sendNow(message.turn_id)}>Send now</Button>
+            {!isBot && <><Button type="button" size="sm" variant="ghost" disabled={busy || Boolean(editing)} onClick={() => void sendNow(message.turn_id)}>Send now</Button>
             <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={() => { setEditing(message); setEditText(message.content); requestAnimationFrame(() => composerInput.current?.focus()) }}>Edit</Button>
             <Button type="button" size="icon-sm" variant="ghost" aria-label="Cancel queued message" disabled={busy} onClick={() => void runConversationAction(
               () => cancelQueuedTurn({ path: { turn_id: message.turn_id } }),
               () => { if (editing?.id === message.id) setEditing(null) },
-            )}><X size={14} /></Button>
+            )}><X size={14} /></Button></>}
           </div>)}</div>}
           {editing && <div className="editing-message" role="status"><span>Editing queued message · attachments are kept</span><Button type="button" size="sm" variant="ghost" disabled={busy} onClick={() => setEditing(null)}>Cancel edit</Button></div>}
-          {view.goal && <GoalPanel goal={view.goal} canControl={view.goal.owner_id === me.user.id} busy={busy}
+          {!isBot && view.goal && <GoalPanel goal={view.goal} canControl={view.goal.owner_id === me.user.id} busy={busy}
             onCommand={command => {
               const current = conversation.checkpoint()
               void applyGoal(command).catch(reason => { if (current()) setError(String(reason)) })
@@ -829,19 +851,19 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
           <div className="composer">
             <div className="composer-entry">
               <AttachmentPreviews files={editing ? editing.attachments ?? [] : pictures.files} remove={editing || busy ? undefined : pictures.remove} retry={editing || busy ? undefined : pictures.retry} draft />
-              <SkillComposer ref={composerInput} focusRequest={composerFocus} onGoalSelect={editing ? undefined : () => { setGoalMode(true); setDraft("") }} value={editing ? editText : draft} onChange={editing ? setEditText : setDraft} onSend={prompt => void send(prompt)} shared={session.visibility !== "private"} sessionId={id} disabled={busy} placeholder={goalMode && !editing ? view.goal ? "Describe a goal to replace the current one…" : "Describe a goal to keep pursuing…" : answeringQuestion ? "Type your answer to the pending question…" : "Ask Moyai to help with your work…"} onPaste={editing ? undefined : pictures.paste} />
+              <SkillComposer ref={composerInput} focusRequest={composerFocus} suggestions={!isBot} onGoalSelect={editing || isBot ? undefined : () => { setGoalMode(true); setDraft("") }} value={editing ? editText : draft} onChange={editing ? setEditText : setDraft} onSend={prompt => void send(prompt)} shared={session.visibility !== "private"} sessionId={id} disabled={busy || sendBlocked} placeholder={goalMode && !editing ? view.goal ? "Describe a goal to replace the current one…" : "Describe a goal to keep pursuing…" : answeringQuestion ? "Type your answer to the pending question…" : bot ? `Message ${bot.name}…` : "Ask Moyai to help with your work…"} onPaste={editing || sendBlocked ? undefined : pictures.paste} />
               <div className="send-actions">
-                <Button type="submit" size={editing ? "sm" : "icon"} aria-label={editing ? "Save queued message" : answeringQuestion ? "Answer question" : "Send message"} disabled={(editing ? !editText.trim() : !draft.trim() && (goalMode || !pictures.files.length)) || busy || (!editing && (pictures.uploading || pictures.hasErrors || accountBlocked))}>{editing ? <><Check className="composer-save-icon" /><span className="composer-optional-label">Save message</span></> : <Send size={16} />}</Button>
+                <Button type="submit" size={editing ? "sm" : "icon"} aria-label={editing ? "Save queued message" : answeringQuestion ? "Answer question" : "Send message"} disabled={(editing ? !editText.trim() : !draft.trim() && (goalMode || !pictures.files.length)) || busy || sendBlocked || (!editing && (pictures.uploading || pictures.hasErrors || accountBlocked))}>{editing ? <><Check className="composer-save-icon" /><span className="composer-optional-label">Save message</span></> : <Send size={16} />}</Button>
               </div>
             </div>
             <div className="composer-actions">
-              <AttachButton add={pictures.add} disabled={Boolean(editing) || busy} compact />
+              <AttachButton add={pictures.add} disabled={Boolean(editing) || busy || sendBlocked} compact />
               {!editing && goalMode && <GoalChip disabled={busy} replacing={Boolean(view.goal)} onRemove={() => { setGoalMode(false); setComposerFocus(value => value + 1) }} />}
               {(session.active_turn || view.goal?.status === "active") && <Button type="button" variant="outline" aria-label="Stop task" onClick={() => void runConversationAction(() => stopSession({ path: { session_id: id } }))}><Square size={13} /><span className="composer-optional-label">Stop</span></Button>}
-              <Choice value={model} onChange={setModel} label="Model" options={me.models.map(item => ({ value: item, label: item }))} />
+              {!isBot && <Choice value={model} onChange={setModel} label="Model" options={me.models.map(item => ({ value: item, label: item }))} />}
             </div>
           </div>
-          {accountNotice && !skipAccounts && <p className="notice" role="status">{accountNotice}<Button type="button" variant="ghost" size="sm" onClick={() => setAccountNotice("")}>Continue</Button><a href="#settings/general">Preferences</a></p>}
+          {!isBot && accountNotice && !skipAccounts && <p className="notice" role="status">{accountNotice}<Button type="button" variant="ghost" size="sm" onClick={() => setAccountNotice("")}>Continue</Button><a href="#settings/general">Preferences</a></p>}
           {session.surface === "slack" && view.slack_delivery && <div className="composer-hint" role="status">
             {view.slack_delivery.rejected > 0 ? <><span>{view.slack_delivery.rejected_files > 0 && <>Slack could not upload {view.slack_delivery.rejected_files} file(s). {view.slack_delivery.file_error_codes.length > 0 && <>Reason: {view.slack_delivery.file_error_codes.join(", ")}. </>}</>}{view.slack_delivery.rejected > view.slack_delivery.rejected_files && <>Slack could not deliver {view.slack_delivery.rejected - view.slack_delivery.rejected_files} message(s). </>}{view.slack_delivery.file_error_codes.includes("missing_scope") && <>Check file upload permissions for the Slack connection in Settings. </>}</span>{session.can_manage && <Button variant="ghost" size="sm" onClick={async () => { try { await retrySlackDelivery({ path: { session_id: id } }); await load() } catch (reason) { setError(String(reason)) } }}>Retry delivery</Button>}</>
               : view.slack_delivery.sending > 0 ? "Confirming Slack delivery. Your message will not be sent twice."
@@ -878,20 +900,22 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
     <WorkspaceOverlay open={workspaceOpen} onOpenChange={changeWorkspaceOpen} panelVisible={panelState.visible} panelExpanded={panelState.visible && panelState.expanded}>
     <div ref={workspaceElement} className={`workspace ${panelState.visible ? "with-panel" : "panel-closed"} ${panelState.visible && panelState.expanded ? "panel-expanded" : ""}`}>
       <header className={`topbar${traceError ? " has-trace-error" : ""}`}>
-        <div className="session-heading"><h1 ref={heading} tabIndex={-1} title={session.title} aria-label={session.title}>
-          <SessionTitle session={session} />
+        <div className="session-heading"><h1 ref={heading} tabIndex={-1} title={displayedTitle} aria-label={displayedTitle}>
+          {isBot ? displayedTitle : <SessionTitle session={session} />}
         </h1>
           <span className={`status ${displayStatus}`}>{displayStatus === "waiting" ? "Needs input" : displayStatus}</span>
-          <span className="privacy-icon" title={session.surface === "slack" ? "Replies are delivered to Slack" : session.visibility === "private" ? "Private conversation" : "Shared conversation"} aria-label={session.surface === "slack" ? "Slack conversation" : `${session.visibility} conversation`}>{session.visibility === "private" ? <LockKeyhole size={13} /> : <Users size={13} />}</span>
+          {bot ? <span className="privacy-icon" title="Only people with permission to use this bot can read its chat." aria-label={bot.shared ? "Shared bot" : "Private bot"}>{bot.shared ? <Users size={13} /> : <LockKeyhole size={13} />}</span>
+            : <span className="privacy-icon" title={session.surface === "slack" ? "Replies are delivered to Slack" : session.visibility === "private" ? "Private conversation" : "Shared conversation"} aria-label={session.surface === "slack" ? "Slack conversation" : `${session.visibility} conversation`}>{session.visibility === "private" ? <LockKeyhole size={13} /> : <Users size={13} />}</span>}
         </div>
         <div className="header-controls">
+          {bot && <Button asChild variant="ghost" size="icon-sm"><a href={`#bots/${bot.id}/general`} aria-label="Bot settings" title="Bot settings"><Settings size={16} /></a></Button>}
           <Button type="button" variant="ghost" size="icon-sm" className="header-debug-trace" disabled={traceBusy} aria-busy={traceBusy} title={traceBusy ? "Preparing debug trace…" : "Download this session's debug trace (ATIF JSON)"} aria-label="Debug trace" onClick={exportTrace}><Bug size={14} /></Button>
           {session.parent_session_id && <Button asChild variant="ghost" size="sm"><a href={`#${session.parent_session_id}`}>Parent chat</a></Button>}
           <Button variant={panelState.visible ? "secondary" : "ghost"} size="icon-sm" aria-label={panelState.visible ? "Hide side panel" : "Open side panel"} title={panelState.visible ? "Hide panel" : "Open panel"} onClick={() => dispatchPanel({ type: panelState.visible ? "hide" : "show" })}><PanelRight size={16} /></Button>
           <WorkspaceOverlayTrigger asChild><WorkspaceMenuKey open={workspaceOpen} sessionFailed={session.status === "failed"}
             aria-label={workspaceOpen ? "Close workspace" : "Open workspace"} /></WorkspaceOverlayTrigger>
           <Button className="header-new-session" type="button" variant="ghost" size="icon-sm" aria-label="New session" title="New session" onClick={sessionActions.newSession}><SquarePen size={16} /></Button>
-          <SessionMenu session={session} header />
+          {!isBot && <SessionMenu session={session} header />}
         </div>
         {traceError && <p className="error header-debug-trace-error" role="alert">{traceError}</p>}
       </header>
