@@ -1,5 +1,6 @@
 """Read-tool attenuation for attention; the original account grant stays intact."""
 
+from app.connectors import TOOLS
 from pydantic import BaseModel, ConfigDict, Field
 
 from .connection_attention_models import AttentionReason, ConnectionAttentionView
@@ -50,8 +51,8 @@ def declared_reads(kind: str, policy: ConnectionPolicy) -> frozenset[str] | None
         # "me" and as_bot reads require organization authority, never personal consent.
         return frozenset({"search", "channel", "thread"})
     if policy.oauth and kind in PERSONAL_OAUTH_KINDS:
-        from app.connectors import TOOLS
-
+        # This module is passed through from the worker. Load schemas at module
+        # import, before workflow hooks/validators can trigger SDK initialization.
         return frozenset(
             name.removeprefix(kind + "_") for name, spec in TOOLS.items() if spec[0] == kind and not spec[1]
         )

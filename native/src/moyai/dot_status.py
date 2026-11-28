@@ -33,7 +33,7 @@ class DotCheckAccount(BaseModel):
     connection_id: str
     name: str
     provider: str
-    read_status: Literal["checked", "selected", "unknown"]
+    read_status: Literal["checked", "unchanged", "selected", "unknown"]
 
 
 class DotCheckView(BaseModel):
@@ -87,6 +87,11 @@ def explanation(turn: Turn, record: DotAttentionTurn, notified: bool) -> str:
             "Published an update; some sources or results remain unchecked." if notified else
             "Some sources or results remain unchecked. No notification was published."
         )
+    if record.outcome == "unchanged":
+        return (
+            "Gmail reported no changes since a completed scan of the latest 10 messages. "
+            "No model ran and no notification was sent. Older mail is outside this scan."
+        )
     if notified:
         return "Published an update in Your Dot. External delivery has its own status."
     if record.outcome == "duplicate":
@@ -138,6 +143,8 @@ async def read(
     ).order_by(Turn.created_at.desc(), Turn.id.desc()).limit(10))
     checks = []
     for turn, attention, discovery_turn, notification in rows:
+        from .dot_sync import unpack
+        sync = unpack(database, discovery_turn) if discovery_turn is not None else None
         snapshot = DiscoverySnapshot.model_validate_json(
             database.security.unseal(discovery_turn.snapshot),
         ) if discovery_turn is not None and discovery_turn.snapshot is not None else None
@@ -147,14 +154,20 @@ async def read(
             grant = grants.get(identity)
             # A connection ID alone cannot identify the account used by an older
             # check. Without a captured identity, count it as unavailable.
-            if snapshot is None or grant is None or snapshot.accounts.get(identity) != account_key(grant):
+            synced = sync.accounts.get(identity) if sync is not None else None
+            captured_identity = (
+                snapshot.accounts.get(identity) if snapshot is not None else
+                synced.identity if synced is not None else None
+            )
+            if grant is None or captured_identity != account_key(grant):
                 continue
             connection = connections.get(identity)
             accounts.append(DotCheckAccount(
                 connection_id=identity, name=connection.name if connection is not None else grant.kind.title(),
                 provider=grant.kind,
                 read_status=(
-                    "unknown" if snapshot.checked_accounts is None else
+                    "unchanged" if synced is not None and synced.state == "unchanged" else
+                    "unknown" if snapshot is None or snapshot.checked_accounts is None else
                     "checked" if identity in snapshot.checked_accounts else "selected"
                 ),
             ))

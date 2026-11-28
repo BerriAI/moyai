@@ -79,7 +79,8 @@ DOT_SLACK_SCHEMA_VERSION = "2026-11-24-dot-slack-v32"
 SLACK_APPS_SCHEMA_VERSION = "2026-11-25-slack-apps-v33"
 OAUTH_AUTHORIZATION_SCHEMA_VERSION = "2026-11-25-oauth-authorization-v34"
 DOT_CANONICAL_ITEM_SCHEMA_VERSION = "2026-11-26-dot-canonical-items-v35"
-PRODUCT_SCHEMA_VERSION = DOT_CANONICAL_ITEM_SCHEMA_VERSION
+DOT_SYNC_PROBE_SCHEMA_VERSION = "2026-11-28-dot-sync-probe-v36"
+PRODUCT_SCHEMA_VERSION = DOT_SYNC_PROBE_SCHEMA_VERSION
 RECEIPTS = "moyai_app_schema_versions"
 GRANT_TABLE = "moyai_product_turn_authority"
 GRANT_TRIGGER = "moyai_product_grant_immutable"
@@ -179,6 +180,7 @@ MIGRATIONS = (
     (SLACK_APPS_SCHEMA_VERSION, frozenset()),
     (OAUTH_AUTHORIZATION_SCHEMA_VERSION, frozenset()),
     (DOT_CANONICAL_ITEM_SCHEMA_VERSION, frozenset({"moyai_dot_canonical_items"})),
+    (DOT_SYNC_PROBE_SCHEMA_VERSION, frozenset()),
 )
 
 # Existing tables can gain reviewed plain nullable columns without changing
@@ -186,6 +188,7 @@ MIGRATIONS = (
 # migration version, alongside a frozen online expansion. No entries are
 # needed for columns introduced with their table.
 COLUMN_MIGRATIONS: dict[str, frozenset[tuple[str, str]]] = {
+    DOT_SYNC_PROBE_SCHEMA_VERSION: frozenset({("moyai_dot_discovery_turns", "sync_probe")}),
     OAUTH_AUTHORIZATION_SCHEMA_VERSION: frozenset({("moyai_oauth_credentials", "authorization_revision")}),
     PRIVATE_AUTOMATION_SCHEMA_VERSION: frozenset({("moyai_product_automation_turns", "visibility")}),
     SLACK_APPS_SCHEMA_VERSION: frozenset({

@@ -50,7 +50,7 @@ export function DotActivity() {
             {check.accounts.length > 0 && <ul className="dot-check-accounts">
               {check.accounts.map(account => <li key={account.connection_id}>
                 <span>{account.name}</span>
-                <span className="muted">{account.read_status === "checked" ? "Read" : account.read_status === "selected" ? "Selected, read not confirmed" : "Read details not recorded"}</span>
+                <span className="muted">{account.read_status === "checked" ? "Read" : account.read_status === "unchanged" ? "No mailbox changes" : account.read_status === "selected" ? "Selected, read not confirmed" : "Read details not recorded"}</span>
               </li>)}
             </ul>}
             {check.deferred_account_count > 0 && <p>{check.deferred_account_count} enrolled accounts deferred to another check.</p>}

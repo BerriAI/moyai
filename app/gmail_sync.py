@@ -1,4 +1,4 @@
-"""Host-only Gmail change probe; cursor persistence and reconciliation belong to the caller."""
+"""Host-only Gmail history and recent-message reads; persistence belongs to the caller."""
 from __future__ import annotations
 
 import asyncio
@@ -14,6 +14,8 @@ from .connector_errors import ConnectorError
 MAX_PAGES = 10
 MAX_PAGE_SIZE = 500
 HISTORY_FIELDS = "history(id),historyId,nextPageToken"
+RecentScope = Literal["gmail_recent_10_v1"]
+RECENT_SCOPE: RecentScope = "gmail_recent_10_v1"
 
 
 class History(Protocol):
@@ -79,6 +81,85 @@ class ProbeResult(TypedDict):
     # Capture BEFORE a full scan; replay history from here once that scan completes.
     scan_start_history_id: str | None
     coverage: Coverage
+
+
+class RecentResult(TypedDict):
+    """Input coverage of the selected recent messages, never the whole mailbox."""
+
+    messages: list[gmail.MessageRecord]
+    unread_messages: list[gmail.Unread]
+    complete: bool
+    older_messages_available: bool
+    scope: RecentScope
+
+
+def _read_recent(access_token: str, service_factory: gmail.ServiceFactory) -> RecentResult:
+    service = service_factory(access_token)
+    try:
+        data = gmail._execute(service.users().messages().list(
+            userId="me", q="", maxResults=10, pageToken=None, includeSpamTrash=False,
+            fields="messages(id,threadId),nextPageToken,resultSizeEstimate",
+        ))
+        references = data.get("messages", [])
+        cursor = data.get("nextPageToken", "")
+        estimate = data.get("resultSizeEstimate")
+        if (
+            not gmail._is_list(references) or len(references) > 10
+            or not isinstance(cursor, str) or len(cursor) > 4096
+            or (cursor and not cursor.strip())
+            or (estimate is not None and (type(estimate) is not int or estimate < 0))
+        ):
+            raise gmail._invalid_response()
+        identities = set[str]()
+        for raw_reference in references:
+            reference = gmail._object(raw_reference)
+            identity = gmail._identity(reference.get("id"))
+            gmail._identity(reference.get("threadId"))
+            if identity in identities:
+                raise gmail._invalid_response()
+            identities.add(identity)
+        messages, unread = gmail._messages(service, references, max_chars=2000)
+        return {
+            "messages": messages, "unread_messages": unread,
+            "complete": not unread and len(messages) == len(references) and all(
+                message["content_complete"] and not message["snippet_truncated"]
+                and all(len(value) <= 2000 for value in message.values() if isinstance(value, str))
+                for message in messages
+            ),
+            # Never follow a continuation: older messages are outside this
+            # fixed scope, regardless of the estimated mailbox size.
+            "older_messages_available": bool(cursor), "scope": RECENT_SCOPE,
+        }
+    finally:
+        service.close()
+
+
+async def read_recent(
+    access_token: str, *, service_factory: gmail.ServiceFactory = gmail._service,
+) -> RecentResult:
+    """Read at most ten newest non-spam/non-trash messages, with 2,000-char bodies.
+
+    Complete means every selected message was fetched without content omissions
+    or scalar evidence exceeding discovery's 2,000-character cap. A continuation
+    only reports older mail outside this purpose; it does not make the selected
+    input incomplete. This is neither a whole-mailbox scan nor an atomic snapshot.
+
+    Capture a history checkpoint with probe BEFORE this scan. The caller owns
+    authorization, downstream processing and cursor promotion; this helper never
+    obtains credentials, reads a post-scan checkpoint or persists state.
+    """
+    try:
+        token = gmail._TOKEN.validate_python(access_token)
+    except ValidationError:
+        raise ConnectorError(
+            "Connect Gmail before reading mail.", code="authentication_required", dispatched=False,
+        ) from None
+    try:
+        return await asyncio.to_thread(_read_recent, token, service_factory)
+    except ConnectorError:
+        raise
+    except Exception:  # noqa: BLE001 — sanitize the credential-bearing SDK boundary.
+        raise ConnectorError("Gmail could not complete the recent-message read.", code="provider_error") from None
 
 
 def _service(access_token: str) -> Service:

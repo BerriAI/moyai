@@ -1,6 +1,8 @@
 """Real Google SDK over fixture transport; these are not actual-app E2E tests."""
+import base64
 import json
 import threading
+from typing import cast
 from urllib.parse import parse_qs, urlsplit
 
 import httplib2
@@ -8,8 +10,24 @@ import pytest
 from app import gmail_sync as sync
 from app import gmail_tools as gmail
 from app.connector_errors import ConnectorError
-from googleapiclient.discovery import build
+from googleapiclient.discovery import Resource, build
 from googleapiclient.http import HttpRequest
+
+
+def part(text):
+    data = text.encode()
+    return {
+        "mimeType": "text/plain",
+        "body": {"size": len(data), "data": base64.urlsafe_b64encode(data).decode().rstrip("=")},
+    }
+
+
+def message(identity="abc123", *, thread="def456", payload=None):
+    return {
+        "id": identity, "threadId": thread, "historyId": "110",
+        "labelIds": ["INBOX"], "snippet": "Synthetic meeting follow-up.",
+        "payload": payload if payload is not None else part("The meeting is Thursday at 10am."),
+    }
 
 
 class Transport:
@@ -23,7 +41,7 @@ class Transport:
         parsed = urlsplit(uri)
         self.requests.append({
             "method": method, "host": parsed.hostname, "path": parsed.path,
-            "query": parse_qs(parsed.query), "body": body, "thread": threading.get_ident(),
+            "query": parse_qs(parsed.query, keep_blank_values=True), "body": body, "thread": threading.get_ident(),
         })
         assert self.responses, "Unexpected provider request"
         response = self.responses.pop(0)
@@ -60,11 +78,189 @@ def provider():
         async def probe(self, **kwargs):
             return await sync.probe("synthetic-token", service_factory=self.service, **kwargs)
 
+        async def read_recent(self):
+            return await sync.read_recent("synthetic-token", service_factory=self.service)
+
     return Provider()
 
 
 def complete_cursor(history_id="100"):
     return sync.GmailCursor(history_id=history_id, coverage_complete=True)
+
+
+async def test_recent_scope_reads_only_ten_full_messages_even_with_more_mail(provider):
+    messages = [message(f"message-{index}") for index in range(10)]
+    references = [{"id": item["id"], "threadId": item["threadId"]} for item in messages]
+    transport = provider({
+        "messages": references, "nextPageToken": "older-page", "resultSizeEstimate": 10000,
+    }, *messages)
+    result = await provider.read_recent()
+    assert result["scope"] == "gmail_recent_10_v1"
+    assert result["complete"] and result["older_messages_available"]
+    assert result["unread_messages"] == []
+    assert [item["id"] for item in result["messages"]] == [item["id"] for item in messages]
+    assert all(
+        item["content_state"] == "bounded_body" and item["content_complete"] and item["body"] is not None
+        for item in result["messages"]
+    )
+    assert len(transport.requests) == 11
+    assert transport.requests[0]["query"] == {
+        "q": [""], "maxResults": ["10"], "includeSpamTrash": ["false"],
+        "fields": ["messages(id,threadId),nextPageToken,resultSizeEstimate"], "alt": ["json"],
+    }
+    assert all(request["query"]["format"] == ["full"] for request in transport.requests[1:])
+    assert all("metadataHeaders" not in request["query"] for request in transport.requests)
+    assert all("pageToken" not in request["query"] for request in transport.requests)
+    assert all(request["method"] == "GET" and request["body"] is None for request in transport.requests)
+    assert all(request["host"] == "gmail.googleapis.com" for request in transport.requests)
+    assert all(request["path"].startswith("/gmail/v1/users/me/messages") for request in transport.requests)
+    assert all(request["thread"] != threading.get_ident() for request in transport.requests)
+    assert transport.closed
+
+
+@pytest.mark.parametrize("page", [{}, {"resultSizeEstimate": 0}])
+async def test_empty_recent_scope_is_complete_with_no_message_reads(provider, page):
+    transport = provider(page)
+    assert await provider.read_recent() == {
+        "messages": [], "unread_messages": [], "complete": True,
+        "older_messages_available": False, "scope": "gmail_recent_10_v1",
+    }
+    assert len(transport.requests) == 1 and transport.closed
+
+
+async def test_recent_short_page_uses_continuation_only_as_older_mail_signal(provider):
+    transport = provider(
+        {"messages": [{"id": "abc123", "threadId": "def456"}], "nextPageToken": "same"},
+        message(),
+        # Even a provider cycling this token cannot cause another list request.
+        {"messages": [{"id": "abc123", "threadId": "def456"}], "nextPageToken": "same"},
+    )
+    result = await provider.read_recent()
+    assert result["complete"] and result["older_messages_available"]
+    assert len(result["messages"]) == 1 and len(transport.requests) == 2
+    assert len(transport.responses) == 1 and transport.closed
+
+
+async def test_deleted_selected_message_is_unread_and_cannot_complete_recent_scope(provider):
+    transport = provider(
+        {"messages": [{"id": identity, "threadId": "def456"} for identity in ("gone", "kept")],
+         "nextPageToken": "older-page"},
+        (404, {"error": {"message": "synthetic-token private content"}}),
+        message("kept"),
+    )
+    result = await provider.read_recent()
+    assert not result["complete"] and result["older_messages_available"]
+    assert result["unread_messages"] == [{"id": "gone", "threadId": "def456", "code": "not_found"}]
+    assert [item["id"] for item in result["messages"]] == ["kept"]
+    assert "private content" not in json.dumps(result)
+    assert len(transport.requests) == 3 and transport.closed
+
+
+@pytest.mark.parametrize("length", [2000, 2001])
+async def test_recent_body_limit_matches_discovery_input_cap(provider, length):
+    transport = provider(
+        {"messages": [{"id": "abc123", "threadId": "def456"}]},
+        message(payload=part("a" * length)),
+    )
+    result = await provider.read_recent()
+    record = result["messages"][0]
+    assert record["text"] == record["body"]["text"] == "a" * 2000
+    assert result["complete"] is (length == 2000)
+    assert record["content_complete"] is result["complete"]
+    assert record["body"]["truncated"] is (length > 2000)
+    assert len(transport.requests) == 2 and transport.closed
+
+
+@pytest.mark.parametrize("payload", [
+    {"mimeType": "text/plain", "body": {"size": 5}},
+    {"mimeType": "text/plain", "body": {"data": "%%%", "size": 3}},
+    {"mimeType": "text/plain", "body": {"attachmentId": "not-downloaded", "size": 30}},
+    {"mimeType": "multipart/mixed", "parts": [
+        part("Readable body"), {**part("Attachment content"), "filename": "notes.txt"},
+    ]},
+])
+async def test_recent_partial_body_or_attachment_never_completes_input(provider, payload):
+    transport = provider(
+        {"messages": [{"id": "abc123", "threadId": "def456"}]}, message(payload=payload),
+    )
+    result = await provider.read_recent()
+    assert not result["complete"] and not result["messages"][0]["content_complete"]
+    assert result["unread_messages"] == []
+    assert len(transport.requests) == 2 and transport.closed
+
+
+@pytest.mark.parametrize("field", ["snippet", "Subject", "From"])
+@pytest.mark.parametrize("length", [2000, 2001])
+async def test_recent_scalar_omissions_cannot_authorize_complete_input(provider, field, length):
+    record = message()
+    if field == "snippet":
+        record["snippet"] = "a" * length
+    else:
+        record["payload"]["headers"] = [{"name": field, "value": "a" * length}]
+    provider({"messages": [{"id": "abc123", "threadId": "def456"}]}, record)
+    result = await provider.read_recent()
+    assert result["complete"] is (length == 2000)
+    if field == "snippet":
+        # The shared parser permits a longer snippet; discovery truncates it.
+        assert result["messages"][0]["content_complete"]
+
+
+@pytest.mark.parametrize("page", [
+    {"messages": None}, {"messages": {}}, {"messages": [None]},
+    {"messages": [{"id": "abc123"}]}, {"messages": [{"threadId": "def456"}]},
+    {"messages": [{"id": "../private", "threadId": "def456"}]},
+    {"messages": [{"id": "abc123", "threadId": "def456"}] * 2},
+    {"messages": [{"id": str(index), "threadId": "def456"} for index in range(11)]},
+    {"nextPageToken": None}, {"nextPageToken": 1}, {"nextPageToken": " "},
+    {"nextPageToken": "a" * 4097},
+    {"resultSizeEstimate": -1}, {"resultSizeEstimate": True}, {"resultSizeEstimate": "private"},
+])
+async def test_malformed_recent_page_cannot_silently_drop_selected_messages(provider, page):
+    transport = provider(page)
+    with pytest.raises(ConnectorError) as caught:
+        await provider.read_recent()
+    assert caught.value.code == "invalid_response"
+    assert "private" not in str(caught.value)
+    assert len(transport.requests) == 1 and transport.closed
+
+
+@pytest.mark.parametrize("record", [message("other-message"), message(thread="other-thread"), {}])
+async def test_mismatched_or_dropped_message_body_cannot_complete_recent_scope(provider, record):
+    transport = provider({"messages": [{"id": "abc123", "threadId": "def456"}]}, record)
+    with pytest.raises(ConnectorError) as caught:
+        await provider.read_recent()
+    assert caught.value.code == "invalid_response" and transport.closed
+
+
+async def test_recent_read_leaves_checkpoint_capture_to_preceding_probe(provider):
+    transport = provider({"historyId": "100"})
+    checkpoint = await provider.probe()
+    assert checkpoint["scan_start_history_id"] == "100" and transport.closed
+    transport = provider({"messages": [{"id": "abc123", "threadId": "def456"}]}, message())
+    assert (await provider.read_recent())["complete"]
+    assert len(transport.requests) == 2
+    # A concurrent change must remain visible from the original pre-scan cursor.
+    transport = provider({"historyId": "120", "history": [{"id": "110"}]})
+    result = await provider.probe(cursor=complete_cursor(checkpoint["scan_start_history_id"]))
+    assert result["status"] == "changed"
+    assert transport.requests[0]["query"]["startHistoryId"] == ["100"]
+
+
+@pytest.mark.parametrize("stage", ["list", "message"])
+async def test_recent_read_uses_sdk_retries_and_sanitizes_failed_reads(provider, stage):
+    pages = [{"messages": [{"id": "abc123", "threadId": "def456"}]}] if stage == "message" else []
+    transport = provider(
+        *pages, *[(503, {"error": {"message": "synthetic-token private content"}})] * (gmail.READ_RETRIES + 1),
+    )
+    with pytest.raises(ConnectorError) as caught:
+        await provider.read_recent()
+    error = caught.value
+    assert error.code == "provider_error" and error.retryable and error.status_code == 503
+    assert error.__suppress_context__ and error.__cause__ is None
+    assert "synthetic-token" not in json.dumps(error.receipt())
+    assert "private content" not in json.dumps(error.receipt())
+    assert len(transport.requests) == len(pages) + gmail.READ_RETRIES + 1
+    assert len(transport.sleeps) == gmail.READ_RETRIES and transport.closed
 
 
 async def test_first_probe_captures_only_profile_checkpoint_before_full_scan(provider):
@@ -281,13 +477,14 @@ async def test_invalid_inputs_are_rejected_before_constructing_the_service(provi
     assert caught.value.__suppress_context__ and "private" not in str(caught.value)
 
 
+@pytest.mark.parametrize("operation", [sync.probe, sync.read_recent])
 @pytest.mark.parametrize("token", ["", None, 123])
-async def test_missing_token_is_rejected_before_io(token):
+async def test_missing_token_is_rejected_before_io(token, operation):
     def unexpected_service(_):
         pytest.fail("Missing credentials must not construct a service")
 
     with pytest.raises(ConnectorError) as caught:
-        await sync.probe(token, service_factory=unexpected_service)
+        await operation(token, service_factory=unexpected_service)
     assert caught.value.code == "authentication_required" and caught.value.dispatched is False
 
 
@@ -353,8 +550,9 @@ async def test_transport_failure_is_sanitized_after_sdk_retries(provider):
     assert len(transport.requests) == gmail.READ_RETRIES + 1 and transport.closed
 
 
+@pytest.mark.parametrize("operation", [sync.probe, sync.read_recent])
 @pytest.mark.parametrize("failure_location", ["build", "close"])
-async def test_unexpected_sdk_failures_never_leak_credentials(failure_location, provider):
+async def test_unexpected_sdk_failures_never_leak_credentials(failure_location, provider, operation):
     transport = provider({"historyId": "100"})
 
     def service(token):
@@ -369,7 +567,7 @@ async def test_unexpected_sdk_failures_never_leak_credentials(failure_location, 
         return result
 
     with pytest.raises(ConnectorError) as caught:
-        await sync.probe("synthetic-token", service_factory=service)
+        await operation("synthetic-token", service_factory=service)
     assert caught.value.code == "provider_error"
     assert caught.value.__suppress_context__
     assert "synthetic-token" not in str(caught.value) and "private content" not in str(caught.value)
@@ -377,7 +575,8 @@ async def test_unexpected_sdk_failures_never_leak_credentials(failure_location, 
 
 
 def test_default_service_reuses_readonly_transport_without_refresh_or_redirects():
-    first, second = sync._service("synthetic-one"), sync._service("synthetic-two")
+    first = cast(Resource, sync._service("synthetic-one"))
+    second = cast(Resource, sync._service("synthetic-two"))
     try:
         assert first._http is not second._http
         assert first._http.credentials.scopes == [gmail.SCOPE]

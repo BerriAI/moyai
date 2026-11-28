@@ -173,6 +173,43 @@ limit. The SDK fixture tests in `native/tests/test_gmail_sync.py` cover cursor
 safety and failure modes; actual-app baseline/final evidence belongs to runtime
 integration.
 
+## Dot's recent-message checkpoint
+
+`read_recent()` supplies a fixed host-owned input: the latest ten messages,
+excluding spam and trash, with bounded full bodies. It uses the same official
+SDK and read-only credential path as the interactive tools. It never downloads
+attachments. Older messages are explicitly outside this scope; a complete input
+is not a claim that the whole mailbox has been reviewed.
+
+The native discovery workflow captures a history watermark **before** reading
+that input. It encrypts both the input and candidate watermark on the existing
+discovery occurrence. The candidate becomes reusable only when the provider
+input is complete, the research phase reports completed processing without
+failed or limited additional reads, and the normal answer transaction accepts
+the result. Failed judgment, Stop, revoked access, incomplete bodies, and stale
+reads cannot advance the effective checkpoint.
+
+Later occurrences use unfiltered Gmail history to check for changes. An expired
+cursor or incomplete history interval causes a fresh pre-scan watermark and
+bounded read. An unchanged account can avoid another message fetch. A cohort
+containing only unchanged eligible Gmail accounts can finish with zero model
+requests through the existing acceptance and settlement path. Calendar and
+other selected providers continue ordinary research in mixed cohorts.
+
+Reuse is tied to the owner, account identity, grant revision, automation
+generation, model and private-chat context. Open or snoozed Following items
+bypass it. Reuse expires after three hours without successful new processing;
+unchanged checks do not extend that deadline. This periodic reconsideration is
+still needed because time and priorities can make unchanged mail relevant.
+It does not provide an exact-time follow-up guarantee.
+
+This is scheduled polling with a provider change gate, not Gmail push delivery.
+The existing account cohort rotation and hourly enrollment cadence are unchanged.
+Schema v36 adds the nullable encrypted occurrence field; old records establish
+no baseline. The Temporal workflow uses a patch marker for existing histories.
+Use the installation's supported versioned/drained rollout when introducing
+the new activity.
+
 ## Typed boundaries
 
 `call` accepts `Mapping[str, object]` arguments and validates them into

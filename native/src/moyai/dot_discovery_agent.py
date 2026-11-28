@@ -286,7 +286,11 @@ def make_discovery_agents(database: Database, models, *, memory=None, instrument
         conversation = ConversationTypeAdapter.dump_json(Conversation(messages=ctx.messages)).decode()
         try:
             for observation in output.observations:
-                validate_evidence(observation.evidence, conversation, ctx.deps.grants)
+                validate_evidence(observation.evidence, conversation, ctx.deps.grants, host_records=[
+                    (identity, record)
+                    for identity, records in ctx.deps.discovery_records.items()
+                    for record in records
+                ])
         except ValueError:
             raise ModelRetry("Use an exact identity, version and quote from the same structured record in this check. Omit unsupported observations.") from None
         if DiscoveryBounds.research_exhausted(ctx) and output.coverage == "complete":
