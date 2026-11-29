@@ -31,6 +31,11 @@ CHAT_CONTROL_OPERATIONS = (
     "__capability__moyai_commentary__save",
     "__toolset__planning__call_tool",
 )
+PREPARATION_CONTROL_ROUTING_VERSION = "moyai-preparation-control-capacity-v1"
+PREPARATION_CONTROL_OPERATIONS = (
+    "__capability__moyai_dot_controls__available",
+    "__capability__moyai_bot_instructions__load",
+)
 WORKER_SHUTDOWN_VERSION = "moyai-worker-shared-drain-v1"
 DELEGATION_RETRY_VERSION = "moyai-delegation-receipt-retries-v1"
 ActivityPool = Literal["model", "tools", "control"]
@@ -63,7 +68,7 @@ def activity_pool(name: str, args: Sequence[object] = ()) -> ActivityPool:
             return "model"
         if name.endswith((
             "__event_stream_handler", "__get_tools", "__get_instructions", "__validate_args",
-            *CHAT_CONTROL_OPERATIONS,
+            *CHAT_CONTROL_OPERATIONS, *PREPARATION_CONTROL_OPERATIONS,
         )) or any(
             marker in name for marker in (
                 "__capability__step_persistence__", "__capability__moyai_effects__",
@@ -107,6 +112,14 @@ class CapacityOutbound(WorkflowOutboundInterceptor):
             ):
                 # Existing split histories used tool capacity for these local
                 # database operations. Preserve their recorded queue on replay.
+                pool = "tools"
+            if (
+                input.activity.endswith(PREPARATION_CONTROL_OPERATIONS)
+                and not workflow.patched(PREPARATION_CONTROL_ROUTING_VERSION)
+            ):
+                # These local admission/configuration reads must remain
+                # available while a model-selected tool occupies tool capacity.
+                # Histories recorded before this split keep their tool queue.
                 pool = "tools"
             input = replace(input, task_queue=f"{queue}-{pool}")
         if (

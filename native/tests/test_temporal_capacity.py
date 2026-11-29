@@ -26,6 +26,7 @@ from temporalio.worker import Replayer, StartActivityInput, Worker, WorkflowInbo
 
 from moyai.activities import ACTIVITIES
 from moyai.agent import HarnessActivityContext, make_agent
+from moyai.bot_contracts import BotCreate
 from moyai.contracts import NewMessage, NewSession, RunScope
 from moyai.execution import ExecutionAuthority
 from moyai.preferences.settings_runtime import SETTINGS_ACTIVITIES, SETTINGS_WORKFLOWS
@@ -36,6 +37,8 @@ from moyai.worker import make_worker
 from moyai.worker_capacity import (
     CHAT_CONTROL_OPERATIONS,
     CHAT_CONTROL_ROUTING_VERSION,
+    PREPARATION_CONTROL_OPERATIONS,
+    PREPARATION_CONTROL_ROUTING_VERSION,
     ROUTING_VERSION,
     ActivityCapacity,
     CapacityOutbound,
@@ -55,7 +58,8 @@ class CapacityScenario:
         self.model_calls += 1
         prompt = next(
             str(part.content) for message in messages for part in message.parts
-            if isinstance(part, UserPromptPart)
+            if isinstance(part, UserPromptPart) and isinstance(part.content, str)
+            and part.content in {"slow", "fast"}
         )
         returned = any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts)
         if prompt == "slow" and not returned:
@@ -149,7 +153,7 @@ def routed_marker(history, version=ROUTING_VERSION):
     )
 
 
-@pytest.mark.parametrize("default_capabilities", [False, True])
+@pytest.mark.parametrize("default_capabilities", [False, True, "bot"])
 async def test_blocked_tool_cannot_consume_model_or_control_capacity_and_new_history_replays(
     runtime, actor, default_capabilities,
 ):
@@ -157,7 +161,17 @@ async def test_blocked_tool_cannot_consume_model_or_control_capacity_and_new_his
     scenario.install(runtime, default_capabilities=default_capabilities)
     runtime.settings.temporal_worker_activities = 1
     runtime.settings.temporal_workflow_cache_size = 0
-    slow, fast = await queued(runtime, actor, "slow"), await queued(runtime, actor, "fast")
+    slow = await queued(runtime, actor, "slow")
+    if default_capabilities == "bot":
+        created = await runtime.database.bots.create(actor, BotCreate(
+            name="Capacity bot", instructions="Answer the user's request.", request_key="capacity-bot",
+        ))
+        fast = await runtime.database.bot_execution.submit(
+            actor, created.bot.id, NewMessage(prompt="fast", request_key="fast"),
+        )
+        assert (await runtime.database.claim_next()).id == fast.id
+    else:
+        fast = await queued(runtime, actor, "fast")
     converter = encrypted_converter(runtime.security, runtime.objects)
     async with await WorkflowEnvironment.start_local(
         plugins=[PydanticAIPlugin()], data_converter=converter,
@@ -189,8 +203,8 @@ async def test_blocked_tool_cannot_consume_model_or_control_capacity_and_new_his
                     raise AssertionError(f"Fast turn blocked after scheduling: {scheduled}") from error
                 assert result["status"] == "completed"
                 assert not scenario.release_tool.is_set()
+                fast_history = await fast_handle.fetch_history()
                 if default_capabilities:
-                    fast_history = await fast_handle.fetch_history()
                     scheduled = {
                         event.activity_task_scheduled_event_attributes.activity_type.name:
                         event.activity_task_scheduled_event_attributes.task_queue.name
@@ -203,10 +217,14 @@ async def test_blocked_tool_cannot_consume_model_or_control_capacity_and_new_his
                         "agent__moyai__capability__memory__load_snapshot",
                         "agent__moyai__capability__moyai_private_instructions__load",
                         "agent__moyai__capability__moyai_dot_instructions__load",
+                        "agent__moyai__capability__moyai_dot_controls__available",
                         "agent__moyai__capability__moyai_commentary__save",
                         "agent__moyai__toolset__planning__call_tool",
                     ):
                         assert scheduled[name] == runtime.settings.temporal_queue + "-control"
+                    if default_capabilities == "bot":
+                        assert scheduled["agent__moyai__capability__moyai_bot_instructions__load"] == runtime.settings.temporal_queue + "-control"
+                    assert routed_marker(fast_history, PREPARATION_CONTROL_ROUTING_VERSION)
             finally:
                 scenario.release()
             assert (await asyncio.wait_for(slow_handle.result(), 15))["status"] == "completed"
@@ -218,10 +236,11 @@ async def test_blocked_tool_cannot_consume_model_or_control_capacity_and_new_his
         if default_capabilities:
             assert routed_marker(history, CHAT_CONTROL_ROUTING_VERSION)
         calls = scenario.model_calls
-        await Replayer(
-            workflows=[TurnWorkflow], plugins=[PydanticAIPlugin()], data_converter=converter,
-            interceptors=[ActivityCapacity()],
-        ).replay_workflow(history)
+        for captured in (history, fast_history):
+            await Replayer(
+                workflows=[TurnWorkflow], plugins=[PydanticAIPlugin()], data_converter=converter,
+                interceptors=[ActivityCapacity()],
+            ).replay_workflow(captured)
         assert scenario.model_calls == calls
         assert not pools.is_running
 
@@ -229,6 +248,8 @@ async def test_blocked_tool_cannot_consume_model_or_control_capacity_and_new_his
 def test_workspace_receipt_and_no_computer_settlement_use_control_capacity():
     assert activity_pool("agent__moyai__capability__moyai_private_instructions__load") == "control"
     assert activity_pool("agent__moyai__capability__moyai_commentary__save") == "control"
+    for operation in PREPARATION_CONTROL_OPERATIONS:
+        assert activity_pool("agent__moyai" + operation) == "control"
     assert activity_pool("agent__moyai__toolset__planning__call_tool") == "control"
     assert activity_pool("agent__moyai__capability__moyai_authority__save_workspace") == "control"
     assert activity_pool("moyai_save_computer_v1", ["turn", None]) == "control"
@@ -260,6 +281,7 @@ class PriorSplitCapacity(ActivityCapacity):
 @pytest.mark.parametrize("operations,has_control_marker", [
     (CHAT_CONTROL_OPERATIONS, False),
     (("__capability__moyai_dot_instructions__load",), True),
+    (("__capability__moyai_dot_controls__available",), True),
 ])
 async def test_existing_split_chat_control_history_replays_before_and_after_completion(
     runtime, actor, monkeypatch, operations, has_control_marker,
@@ -307,6 +329,9 @@ async def test_existing_split_chat_control_history_replays_before_and_after_comp
             }
             assert routed_marker(history)
             assert routed_marker(history, CHAT_CONTROL_ROUTING_VERSION) is has_control_marker
+            assert routed_marker(history, PREPARATION_CONTROL_ROUTING_VERSION) is (
+                operations != ("__capability__moyai_dot_controls__available",)
+            )
         calls = scenario.model_calls
         await Replayer(
             workflows=[TurnWorkflow], plugins=[PydanticAIPlugin()], data_converter=converter,
