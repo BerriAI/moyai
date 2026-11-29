@@ -6,7 +6,7 @@ deployment workflows, gates and runbooks live in a private repository.
 ## Native runtime
 
 The native workflow runs lint, type checking and package builds in one job and
-the full pytest collection in eight isolated test jobs. Each test job has its own
+the full pytest collection in twelve isolated test jobs. Each test job has its own
 PostgreSQL service. `pytest-split` assigns every collected test to one group;
 `least_duration` balances estimated work using the checked-in
 `native/.test_durations` file. New tests receive the mean recorded duration, so
@@ -25,11 +25,11 @@ uv sync --frozen
 uv run pytest -q --tb=short
 ```
 
-Reproduce one CI shard by choosing a group from 1 through 8:
+Reproduce one CI shard by choosing a group from 1 through 12:
 
 ```sh
 uv run pytest -x -q --tb=short --durations=20 \
-  --splits 8 --group 1 --splitting-algorithm least_duration \
+  --splits 12 --group 1 --splitting-algorithm least_duration \
   --durations-path .test_durations
 ```
 
@@ -38,7 +38,7 @@ include database qualification, as CI does. Add `--collect-only` to inspect the
 assignment without running tests. The workflow retains per-shard JUnit artifacts
 and prints the slowest tests to help evaluate balance from actual runner timings.
 
-To refresh the timing file, download all eight `native-tests-*` artifacts from one
+To refresh the timing file, download all twelve `native-tests-*` artifacts from one
 successful **Native Pydantic runtime** run. From the repository root, run:
 
 ```sh
