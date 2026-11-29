@@ -13,76 +13,18 @@ import {
   type BotControl, type BotCreate, type BotEdit, type BotList, type BotMember, type BotPermissionsOutput,
   type BotSettings, type BotSharing, type BotSummary,
 } from "../generated/api"
-import { ApiError, csrfToken } from "../api"
-import { pollVisible } from "../polling"
+import { message, useBotRead, useBotWrite, ReadState, ReadNotice } from "./bot-state"
+import { BotSlackCallbackNotice, BotSlackPage } from "./bot-slack"
+import slackLogo from "../assets/slack-logo.svg"
 import "../settings/settings.css"
 import "./bots.css"
 
-const message = (error: unknown) => error instanceof Error ? error.message : "The request could not be completed."
 const openBot = (id: string, page = "chat") => { location.hash = `bots/${id}/${page}` }
 const avatarLabels = { moyai: "Moyai", spark: "Spark", code: "Code", compass: "Compass" } satisfies Record<BotSummary["avatar"], string>
 
 function BotAvatar({ avatar }: { avatar: BotSummary["avatar"] }) {
   const Icon = { moyai: Compass, spark: Sparkles, code: Code2, compass: Compass }[avatar]
   return <span className="bot-avatar" aria-hidden="true">{avatar === "moyai" ? "🗿" : <Icon />}</span>
-}
-
-/** Cancel on navigation; confirmed permission loss clears protected content. */
-function useBotRead<T>(key: string, read: (signal: AbortSignal) => Promise<T>) {
-  const loader = useRef(read)
-  loader.current = read
-  const [version, setVersion] = useState(0)
-  const [state, setState] = useState<{ key: string; data?: T; error?: string }>({ key })
-  useEffect(() => pollVisible(async signal => {
-    const data = await loader.current(signal)
-    if (!signal.aborted) setState({ key, data })
-  }, () => 15000, error => setState(previous => ({
-    key,
-    data: error instanceof ApiError && [401, 403, 404].includes(error.status)
-      ? undefined : previous.key === key ? previous.data : undefined,
-    error: message(error),
-  }))), [key, version])
-  return {
-    data: state.key === key ? state.data : undefined,
-    error: state.key === key ? state.error : undefined,
-    refresh: () => setVersion(value => value + 1),
-    clear: () => setState({ key, error: "Your access changed. Refresh to check your permissions." }),
-  }
-}
-
-function useBotWrite(onAccessLost?: () => void) {
-  const [busy, setBusy] = useState(false), [error, setError] = useState("")
-  const live = useRef(true), pending = useRef(false)
-  useEffect(() => { live.current = true; return () => { live.current = false } }, [])
-  async function run<T>(write: () => Promise<T>, done: (value: T) => void) {
-    if (pending.current) return
-    const auth = csrfToken()
-    pending.current = true; setBusy(true); setError("")
-    try {
-      const result = await write()
-      if (live.current && csrfToken() === auth) done(result)
-    } catch (reason) {
-      if (live.current && csrfToken() === auth) {
-        setError(message(reason))
-        if (reason instanceof ApiError && [401, 403, 404].includes(reason.status)) onAccessLost?.()
-      }
-    } finally {
-      pending.current = false
-      if (live.current && csrfToken() === auth) setBusy(false)
-    }
-  }
-  return { busy, error, run }
-}
-
-function ReadState({ error, retry }: { error?: string; retry: () => void }) {
-  return <div className="bot-empty" role={error ? "alert" : "status"}>
-    <p>{error || "Loading bots…"}</p>
-    {error && <Button variant="outline" onClick={retry}>Try again</Button>}
-  </div>
-}
-
-function ReadNotice({ error, retry }: { error?: string; retry: () => void }) {
-  return error ? <p className="bot-read-notice" role="alert">{error} <Button variant="outline" size="sm" onClick={retry}>Retry</Button></p> : null
 }
 
 export function BotsPage({ route, userId, renderConversation }: { route: string; userId: string; renderConversation: (id: string) => ReactNode }) {
@@ -103,6 +45,7 @@ function BotInventory({ userId }: { userId: string }) {
   return <section className="bots-inventory">
     <header className="bots-heading"><div><h1 ref={heading} tabIndex={-1}>Bots</h1><p>Give each bot a purpose, instructions, and its own access.</p></div>
       <Button onClick={() => setCreating(true)}><Plus />Create bot</Button></header>
+    <BotSlackCallbackNotice />
     <div className="bots-toolbar">
       <label className="bots-search"><Search aria-hidden="true" /><Input type="search" aria-label="Search bots" placeholder="Search bots" value={query} onChange={event => setQuery(event.target.value)} /></label>
       <Select value={filter} onValueChange={setFilter}><SelectTrigger aria-label="Filter bots"><SelectValue /></SelectTrigger>
@@ -169,7 +112,7 @@ function BotPage({ botId, page, userId, renderConversation }: { botId: string; p
   const read = useBotRead(botId, async signal => (await getBot({ path: { bot_id: botId }, signal })).data)
   const heading = useRef<HTMLHeadingElement>(null)
   const sharingPage = page === "sharing" || page === "access"
-  const title = sharingPage ? "Sharing" : "General"
+  const title = page === "slack" ? "Slack" : sharingPage ? "Sharing" : "General"
   useEffect(() => {
     if (page !== "chat") { document.title = `${title} · ${read.data?.name || "Bot"} · Moyai`; heading.current?.focus() }
   }, [botId, page, Boolean(read.data)])
@@ -185,14 +128,19 @@ function BotPage({ botId, page, userId, renderConversation }: { botId: string; p
       {bot && <><div className="bot-rail-name"><BotAvatar avatar={bot.avatar} /><strong>{bot.name}</strong></div>
         <nav className="ns-navigation open" aria-label="Bot settings">
           {bot.permissions.can_use && <a href={`#bots/${botId}/chat`}><MessageSquare size={17} />Chat</a>}
-          <a href={`#bots/${botId}/general`} aria-current={!sharingPage ? "page" : undefined}><Settings2 size={17} />General</a>
-          <div className="ns-nav-group"><h2>Access</h2><a href={`#bots/${botId}/${bot.permissions.can_share ? "sharing" : "access"}`} aria-current={sharingPage ? "page" : undefined}><Users size={17} />Sharing</a></div>
+          <a href={`#bots/${botId}/general`} aria-current={!sharingPage && page !== "slack" ? "page" : undefined}><Settings2 size={17} />General</a>
+          <div className="ns-nav-group"><h2>Access</h2><a href={`#bots/${botId}/${bot.permissions.can_share ? "sharing" : "access"}`} aria-current={sharingPage ? "page" : undefined}><Users size={17} />Sharing</a>
+            {bot.permissions.can_configure && <a href={`#bots/${botId}/slack`} aria-current={page === "slack" ? "page" : undefined}><img src={slackLogo} alt="" width={17} height={17} />Slack</a>}</div>
         </nav></>}
     </aside>
     <div className="ns-main"><div className="ns-content">
       <header className="bots-heading"><h1 ref={heading} tabIndex={-1}>{title}</h1><Button variant="ghost" size="icon" aria-label="Close bot settings" onClick={() => { location.hash = bot?.permissions.can_use ? `bots/${botId}/chat` : "bots" }}><X /></Button></header>
       {bot && <ReadNotice error={read.error} retry={read.refresh} />}
-      {!bot ? <ReadState error={read.error} retry={read.refresh} /> : sharingPage
+      {!bot ? <ReadState error={read.error} retry={read.refresh} /> : page === "slack"
+        ? bot.permissions.can_configure
+          ? <BotSlackPage key={`${botId}:slack`} bot={bot} onChanged={read.refresh} onAccessLost={read.clear} />
+          : <p role="alert">You do not have permission to configure this bot’s Slack app.</p>
+        : sharingPage
         ? <><nav className="bot-sharing-tabs" aria-label="Sharing settings">
             {bot.permissions.can_share && <a href={`#bots/${botId}/sharing`} aria-current={page === "sharing" ? "page" : undefined}>Who can use</a>}
             <a href={`#bots/${botId}/access`} aria-current={page === "access" ? "page" : undefined}>What it can access</a>

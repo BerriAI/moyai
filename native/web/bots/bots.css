@@ -67,8 +67,8 @@
 @media (max-width: 850px) {
   .bot-settings .ns-rail { display: flex; flex-direction: row; flex-wrap: wrap; align-items: center; }
   .bot-settings .bot-rail-name { padding: 8px; flex: 1; }
-  .bot-settings .ns-navigation.open { display: flex; flex-basis: 100%; gap: 8px; padding: 0; }
-  .bot-settings .ns-nav-group { margin: 0; }
+  .bot-settings .ns-navigation.open { display: flex; flex-wrap: wrap; flex-basis: 100%; gap: 8px; padding: 0; }
+  .bot-settings .ns-nav-group { display: flex; flex-wrap: wrap; margin: 0; }
   .bot-settings .ns-nav-group h2 { display: none; }
 }
 @media (max-width: 600px) {

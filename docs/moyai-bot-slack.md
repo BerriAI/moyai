@@ -7,10 +7,14 @@ The local branch has encrypted app configuration, browser-bound OAuth consent,
 SDK installation/token rotation, channel-selection APIs, signed webhook
 verification and durable intake. The API contracts are generated. Twenty-two
 supplementary SDK/webhook/API tests pass, but no real Slack workspace has been
-connected. PostgreSQL migration verification is still in progress.
+connected. The required PostgreSQL migration suites passed: 103 tests, one skip.
+The settings page uses the shared Radix/shadcn controls and generated client for
+app credentials, OAuth, channel selection, event instructions and disconnection.
+Browser checks cover failure recovery, secret clearing, stale revisions, permission
+loss, pagination, focus and 1440/768/320px layouts in both themes.
 
-Message admission, audience-aware execution, delivery, lifecycle integration
-and the settings UI remain required. Bot inbox entries use `bot_pending` so
+Message admission, audience-aware execution, delivery and lifecycle integration
+remain required. Bot inbox entries use `bot_pending` so
 the existing deployment-wide Slack dispatcher cannot execute them. This is
 not an available Slack bot experience or a feature-parity claim yet.
 

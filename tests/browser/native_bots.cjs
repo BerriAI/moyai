@@ -2,16 +2,25 @@
 const assert = require("node:assert/strict");
 const { before, after, test } = require("node:test");
 const { chromium } = require("playwright");
+const fs = require("node:fs/promises"), path = require("node:path");
 const { settingsFixture } = require("../fixtures/settings.cjs");
 let fixture, browser;
 before(async () => { fixture = await settingsFixture(); browser = await chromium.launch({ headless: true }); });
 after(async () => { await browser?.close(); await fixture?.close(); });
 
-async function open(t, route = "bots/bot-one/general", width = 1440) {
+async function open(t, route = "bots/bot-one/general", width = 1440, theme = "dark") {
   fixture.reset();
   const state = {
     status: 200, writes: [], instructions: "Ask before publishing.",
     grants: [],
+    slack: { configured: false, connected: false, app_id: null, team_id: null, team_name: null, bot_user_id: null,
+      selected_channels: [], setup_available: true, sender_policy: "people_with_access", provisioning: "manifest_oauth" },
+    channelPages: { "": { items: [
+      { id: "CPUBLIC01", name: "releases", private: false, joined: false, selected: false },
+      { id: "GPRIVATE1", name: "private-review", private: true, joined: false, selected: false },
+    ], next_cursor: "page-two" }, "page-two": { items: [
+      { id: "CSECOND01", name: "engineering", private: false, joined: true, selected: false },
+    ], next_cursor: null } },
     bot: {
       id: "bot-one", owner_id: "viewer", name: "Release helper", description: "Follow releases.", avatar: "moyai",
       state: "active", revision: 1, shared: false, can_archive: true,
@@ -21,6 +30,7 @@ async function open(t, route = "bots/bot-one/general", width = 1440) {
   };
   const page = await browser.newPage({ viewport: { width, height: 1000 }, reducedMotion: "reduce" });
   t.after(() => page.close());
+  await page.addInitScript(value => localStorage.setItem("moyai-appearance", value), theme);
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));
   t.after(() => assert.deepEqual(errors, []));
@@ -28,6 +38,28 @@ async function open(t, route = "bots/bot-one/general", width = 1440) {
     const url = new URL(request.request().url()), method = request.request().method();
     const json = (data, status = state.status) => request.fulfill({ status, json: data });
     if (state.status !== 200) return json({ detail: state.status === 403 ? "Access removed." : "Temporarily unavailable." });
+    if (url.pathname.includes("/slack")) {
+      const view = () => ({ ...state.slack, bot_id: state.bot.id, revision: state.bot.revision,
+        can_authorize: state.bot.owner_id === "viewer", can_configure: state.bot.permissions.can_configure });
+      if (url.pathname.endsWith("/setup")) return json({ manifest: "{}", create_url: "https://api.slack.com/apps?new_app=1", redirect_url: "https://moyai.example.test/oauth/bots/slack/callback", events_url: "https://moyai.example.test/hooks/bots/bot-one/slack" });
+      if (url.pathname.endsWith("/channels") && method === "GET") {
+        if (state.channelError) return json({ detail: "Slack channels could not be loaded. Try again." }, 502);
+        if (state.channelGate) await state.channelGate;
+        return json(state.channelPages[url.searchParams.get("cursor") || ""]);
+      }
+      if (method !== "GET") {
+        const edit = request.request().postDataJSON();
+        state.writes.push(edit);
+        if (state.slackWriteError) return json({ detail: "Slack could not complete this request." }, 502);
+        if (edit.revision !== state.bot.revision) return json({ detail: "This bot changed. Refresh it before saving." }, 409);
+        if (url.pathname.endsWith("/oauth")) return json({ url: "https://slack.com/oauth/v2/authorize?client_id=123.456&state=example" });
+        if (url.pathname.endsWith("/app")) state.slack = { ...state.slack, configured: true, app_id: edit.app_id };
+        if (url.pathname.endsWith("/channels")) state.slack.selected_channels = edit.channel_ids;
+        if (url.pathname.endsWith("/disconnect")) state.slack = { ...state.slack, connected: false, selected_channels: [], team_id: null, team_name: null, bot_user_id: null };
+        state.bot.revision += 1;
+      }
+      return json(view());
+    }
     if (url.pathname.endsWith("/connections")) {
       if (method === "POST") {
         const edit = request.request().postDataJSON();
@@ -57,7 +89,7 @@ async function open(t, route = "bots/bot-one/general", width = 1440) {
     return json(state.bot);
   });
   await page.goto(fixture.base + "/#" + route);
-  await page.getByRole("heading", { name: route === "bots" ? "Bots" : /\/(?:access|sharing)$/.test(route) ? "Sharing" : "General", exact: true }).waitFor();
+  await page.getByRole("heading", { name: route === "bots" ? "Bots" : route.endsWith("/slack") ? "Slack" : /\/(?:access|sharing)$/.test(route) ? "Sharing" : "General", exact: true }).waitFor();
   return { page, state };
 }
 
@@ -187,4 +219,149 @@ for (const width of [1440, 768, 320]) test(`Bots search and filter remain separa
   await page.getByRole("button", { name: "Clear filters" }).click();
   await page.getByRole("heading", { name: "Release helper" }).waitFor();
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+});
+
+async function installedSlack(page, state) {
+  Object.assign(state.slack, {
+    configured: true, connected: true, app_id: "ATEST0001", team_id: "TEXAMPLE1",
+    team_name: "Example workspace", bot_user_id: "UBOT00001",
+  });
+  await refresh(page);
+  await page.getByText("Installed in Example workspace", { exact: true }).waitFor();
+}
+
+test("Expired Slack callbacks remain visible when returning to the Bots inventory", async t => {
+  const { page } = await open(t, "bots");
+  await page.goto(fixture.base + "/?bot_slack=expired#bots");
+  await page.getByRole("status").filter({ hasText: "authorization expired" }).waitFor();
+  assert.equal(new URL(page.url()).searchParams.has("bot_slack"), false);
+});
+
+test("Slack setup uses generated mutations, clears secrets on close, and preserves drafts after failure", async t => {
+  const { page, state } = await open(t, "bots/bot-one/slack");
+  await page.getByRole("button", { name: "Set up app", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Set up Slack app" });
+  await dialog.getByRole("textbox", { name: "App ID", exact: true }).fill("ATEST0001");
+  await dialog.getByRole("textbox", { name: "Client ID", exact: true }).fill("123.456");
+  await dialog.getByLabel("Client secret", { exact: true }).fill("synthetic-client-secret");
+  await dialog.getByLabel("Signing secret", { exact: true }).fill("synthetic-signing-secret");
+  assert.equal(await dialog.getByLabel("Client secret", { exact: true }).getAttribute("type"), "password");
+  assert.equal(await dialog.getByRole("link", { name: "Create app in Slack" }).getAttribute("href"), "https://api.slack.com/apps?new_app=1");
+  state.slackWriteError = true;
+  await dialog.getByRole("button", { name: "Save app credentials" }).click();
+  await dialog.getByRole("alert").filter({ hasText: "could not complete" }).waitFor();
+  assert.equal(await dialog.getByLabel("Client secret", { exact: true }).inputValue(), "synthetic-client-secret");
+  state.slackWriteError = false;
+  await dialog.getByRole("button", { name: "Save app credentials" }).click();
+  await dialog.waitFor({ state: "hidden" });
+  await page.getByText("App ATEST0001", { exact: true }).waitFor();
+  assert.deepEqual(state.writes.at(-1), {
+    revision: 1, app_id: "ATEST0001", client_id: "123.456", client_secret: "synthetic-client-secret", signing_secret: "synthetic-signing-secret",
+  });
+  await page.getByRole("button", { name: "Edit app", exact: true }).click();
+  assert.equal(await dialog.getByLabel("Client secret", { exact: true }).inputValue(), "");
+  assert.equal(await dialog.getByLabel("Signing secret", { exact: true }).inputValue(), "");
+});
+
+test("Slack channels keep selections across pages and failed saves without selecting unjoined private channels", async t => {
+  const { page, state } = await open(t, "bots/bot-one/slack");
+  await installedSlack(page, state);
+  await page.getByRole("button", { name: "Select channels", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Select Slack channels" });
+  await dialog.getByRole("checkbox", { name: /releases/ }).check();
+  assert.equal(await dialog.getByRole("checkbox", { name: /private-review/ }).isEnabled(), false);
+  await dialog.getByRole("button", { name: "Next page" }).click();
+  await dialog.getByRole("checkbox", { name: /engineering/ }).check();
+  await dialog.getByRole("button", { name: "Previous page" }).click();
+  assert.equal(await dialog.getByRole("checkbox", { name: /releases/ }).isChecked(), true);
+  state.slackWriteError = true;
+  await dialog.getByRole("button", { name: "Save channels" }).click();
+  await dialog.getByRole("alert").filter({ hasText: "could not complete" }).waitFor();
+  assert.equal(await dialog.getByRole("checkbox", { name: /releases/ }).isChecked(), true);
+  state.slackWriteError = false;
+  await dialog.getByRole("button", { name: "Save channels" }).click();
+  await dialog.waitFor({ state: "hidden" });
+  assert.deepEqual(state.slack.selected_channels, ["CPUBLIC01", "CSECOND01"]);
+  await page.getByText("2 selected. Private channels require an invitation.", { exact: true }).waitFor();
+});
+
+test("Slack channel errors are retryable and stale selections cannot overwrite newer settings", async t => {
+  const { page, state } = await open(t, "bots/bot-one/slack");
+  await installedSlack(page, state);
+  state.channelError = true;
+  await page.getByRole("button", { name: "Select channels", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Select Slack channels" });
+  await dialog.getByRole("button", { name: "Try again" }).waitFor();
+  assert.equal(await dialog.getByRole("button", { name: "Save channels" }).isEnabled(), false);
+  state.channelError = false;
+  await dialog.getByRole("button", { name: "Try again" }).click();
+  await dialog.getByRole("checkbox", { name: /releases/ }).check();
+  state.bot.revision += 1;
+  await refresh(page);
+  await dialog.getByRole("alert").filter({ hasText: "changed while" }).waitFor();
+  assert.equal(await dialog.getByRole("button", { name: "Save channels" }).isEnabled(), false);
+  assert.equal(await dialog.getByRole("checkbox", { name: /releases/ }).isChecked(), true);
+  assert.equal(state.writes.length, 0);
+});
+
+test("Slack creator and configure permissions fence open secrets and channel dialogs", async t => {
+  const { page, state } = await open(t, "bots/bot-one/slack");
+  await page.getByRole("button", { name: "Set up app", exact: true }).click();
+  const app = page.getByRole("dialog", { name: "Set up Slack app" });
+  await app.getByLabel("Client secret", { exact: true }).fill("synthetic-secret");
+  state.bot.owner_id = "other";
+  await refresh(page);
+  await app.waitFor({ state: "hidden" });
+  assert.equal(await page.getByRole("button", { name: "Set up app", exact: true }).count(), 0);
+  await installedSlack(page, state);
+  await page.getByRole("button", { name: "Select channels", exact: true }).click();
+  const channels = page.getByRole("dialog", { name: "Select Slack channels" });
+  await channels.getByRole("checkbox", { name: /releases/ }).waitFor();
+  state.bot.permissions.can_configure = false;
+  await refresh(page);
+  await channels.waitFor({ state: "hidden" });
+  await page.getByRole("alert").filter({ hasText: "do not have permission" }).waitFor();
+  assert.equal(state.writes.length, 0);
+});
+
+test("Slack disconnect explains local removal and requires the explicit action", async t => {
+  const { page, state } = await open(t, "bots/bot-one/slack");
+  await installedSlack(page, state);
+  await page.getByRole("button", { name: "Disconnect", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Disconnect Slack?" });
+  await dialog.getByText(/app stays installed in Slack/).waitFor();
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  assert.equal(state.writes.length, 0);
+  await page.getByRole("button", { name: "Disconnect", exact: true }).click();
+  await dialog.getByRole("button", { name: "Disconnect Slack", exact: true }).click();
+  await dialog.waitFor({ state: "hidden" });
+  await page.getByRole("button", { name: "Add to Slack", exact: true }).waitFor();
+  assert.equal(state.slack.connected, false);
+  assert.deepEqual(state.writes, [{ revision: 1 }]);
+});
+
+for (const theme of ["dark", "light"]) for (const width of [1440, 768, 320]) test(`Slack setup and channel dialogs fit at ${width}px in ${theme}`, async t => {
+  const { page, state } = await open(t, "bots/bot-one/slack", width, theme);
+  await installedSlack(page, state);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  assert.equal(await page.getByRole("navigation", { name: "Bot settings", exact: true }).evaluate(el => el.scrollWidth <= el.clientWidth), true);
+  if (process.env.MOYAI_UI_CAPTURE_DIR) {
+    await fs.mkdir(process.env.MOYAI_UI_CAPTURE_DIR, { recursive: true });
+    await page.screenshot({ path: path.join(process.env.MOYAI_UI_CAPTURE_DIR, `bot-slack-${width}-${theme}.png`), fullPage: true });
+  }
+  await page.getByRole("button", { name: "Select channels", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Select Slack channels" });
+  await dialog.getByRole("checkbox", { name: /releases/ }).waitFor();
+  assert.equal(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth), true);
+  const rect = await dialog.boundingBox();
+  assert.ok(rect.x >= 0 && rect.x + rect.width <= width);
+  await page.keyboard.press("Escape");
+  await dialog.waitFor({ state: "hidden" });
+  const trigger = page.getByRole("button", { name: "Select channels", exact: true });
+  // Radix restores focus after the exit animation and focus-scope cleanup.
+  await page.waitForFunction(el => el === document.activeElement, await trigger.elementHandle());
+  await page.getByRole("button", { name: "View event setup" }).click();
+  const events = page.getByRole("dialog", { name: "Enable Slack events" });
+  await events.getByRole("textbox", { name: "Request URL", exact: true }).waitFor();
+  assert.equal(await events.evaluate(el => el.scrollWidth <= el.clientWidth), true);
 });
