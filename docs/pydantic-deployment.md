@@ -76,6 +76,17 @@ the new key and existing manually selected read-only attention grants remain
 readable. Once new consent has been saved, returning to protocol 15 requires
 restoring compatible data as well as code.
 
+The Dot owner controls add SDK tool activities and the
+`moyai_dot_controls.available` durable operation. The workflow patch preserves
+old histories, but does not teach an old worker these activity registrations.
+Compatible overlap therefore requires distinct immutable Worker Deployment
+Versions, pinned workflows, and the same deployment/build on every activity
+queue. Preserve the existing settled checkpoint handoff when promoting or
+rolling back a build. Unversioned workers or workers sharing a reused build ID
+must use a drained replacement, or a separately reviewed registration-first
+rollout, before new code can schedule these activities. These additions do not
+change protocol 16 or waive the protocol-15/16 maintenance boundary above.
+
 Native execution protocol 2 records split activity queues, bundled skill startup,
 and on-demand workspace acquisition. It retains the `pydantic-v1` core identity
 but changes every native role fingerprint. The v14 application migration

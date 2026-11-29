@@ -226,6 +226,7 @@ class Runtime:
                 self.settings, self.database, self.stores, self.objects, models=self.models, workspace=workspace,
                 skills_directory=skills_directory, product_capabilities=product_capabilities, memory=memory,
                 instrumentation=self.tracing.instrumentation if self.tracing else None,
+                dot_automations=self.product_automations,
             )
             from .responsibility_agent import make_responsibility_agent
             self.responsibility_agent = make_responsibility_agent(

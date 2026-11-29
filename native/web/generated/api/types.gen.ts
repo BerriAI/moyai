@@ -4311,6 +4311,92 @@ export type CredentialSecretMetadata = {
 };
 
 /**
+ * DotActivityView
+ */
+export type DotActivityView = {
+    /**
+     * Checks
+     */
+    checks: Array<DotCheckView>;
+    /**
+     * Schedules
+     */
+    schedules: Array<DotScheduleView>;
+    /**
+     * Scheduling Available
+     */
+    scheduling_available: boolean;
+};
+
+/**
+ * DotCheckAccount
+ */
+export type DotCheckAccount = {
+    /**
+     * Connection Id
+     */
+    connection_id: string;
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * Provider
+     */
+    provider: string;
+    /**
+     * Read Status
+     */
+    read_status: 'checked' | 'selected' | 'unknown';
+};
+
+/**
+ * DotCheckView
+ */
+export type DotCheckView = {
+    /**
+     * Accounts
+     */
+    accounts: Array<DotCheckAccount>;
+    /**
+     * Coverage
+     */
+    coverage: 'complete' | 'partial' | 'blocked' | 'unknown';
+    /**
+     * Created At
+     */
+    created_at: string;
+    /**
+     * Deferred Account Count
+     */
+    deferred_account_count: number;
+    /**
+     * Explanation
+     */
+    explanation: string;
+    /**
+     * Finished At
+     */
+    finished_at: string | null;
+    /**
+     * Notified
+     */
+    notified: boolean;
+    /**
+     * Status
+     */
+    status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled' | 'unknown';
+    /**
+     * Turn Id
+     */
+    turn_id: string;
+    /**
+     * Unavailable Account Count
+     */
+    unavailable_account_count: number;
+};
+
+/**
  * DotItemEdit
  */
 export type DotItemEdit = {
@@ -4422,6 +4508,32 @@ export type DotNotificationSettings = {
      * Status
      */
     status: 'off' | 'on' | 'unavailable' | 'needs_attention';
+};
+
+/**
+ * DotScheduleView
+ */
+export type DotScheduleView = {
+    /**
+     * Account Count
+     */
+    account_count: number;
+    /**
+     * Automation Id
+     */
+    automation_id: string;
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * State
+     */
+    state: 'active' | 'pending' | 'paused' | 'retired';
+    /**
+     * Timings
+     */
+    timings: Array<TimingOutput>;
 };
 
 /**
@@ -14973,6 +15085,22 @@ export type OpenPersonalDotResponses = {
 };
 
 export type OpenPersonalDotResponse = OpenPersonalDotResponses[keyof OpenPersonalDotResponses];
+
+export type GetDotActivityData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/dot/activity';
+};
+
+export type GetDotActivityResponses = {
+    /**
+     * Successful Response
+     */
+    200: DotActivityView;
+};
+
+export type GetDotActivityResponse = GetDotActivityResponses[keyof GetDotActivityResponses];
 
 export type ListDotItemsData = {
     body?: never;

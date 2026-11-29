@@ -518,7 +518,9 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
     } })
     else if (workspaceRequest.url) dispatchPanel({ type: "open", tab: { id: `pr:${workspaceRequest.url.toLowerCase()}`, kind: "pull-request", title: reviewLabels(workspaceRequest.url).name, url: workspaceRequest.url } })
   }, [workspaceRequest, sideMode])
-  useEffect(() => { if (visible) heading.current?.focus() }, [Boolean(view), visible])
+  useLayoutEffect(() => {
+    if (visible && !workspaceElement.current?.contains(document.activeElement)) heading.current?.focus()
+  }, [Boolean(view), visible])
   const displayedTitle = botConversation?.role === "coordinator" ? bot?.name : view ? sessionUpdates.apply(view.session).title : undefined
   useEffect(() => {
     if (!sideMode) document.title = `${displayedTitle ?? "Conversation"} · Moyai`
@@ -755,7 +757,8 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
       <div className="chat-layout"><div className="chat-content">
         {!space && <SpaceBackdrop variant="chat" />}
         {fileDrop.dragging && <FileDropOverlay />}
-        {dot && <DotFollowing key={`${authorityKey}:${connectionVersion}:${id}`} />}
+        {dot && <DotFollowing key={`${authorityKey}:${connectionVersion}:${id}`}
+          hasDraft={Boolean(draft.trim())} onDraft={text => { setDraft(text); setComposerFocus(value => value + 1) }} />}
         {sideMode && view.goal && <Dialog open={goalEditorOpen} onOpenChange={setGoalEditorOpen}><DialogContent className="goal-side-dialog">
           <DialogHeader><DialogTitle>Edit goal</DialogTitle><DialogDescription>Review the objective and its budget.</DialogDescription></DialogHeader>
           <GoalEditor goal={view.goal} canControl={view.goal.owner_id === me.user.id} busy={busy} onSubmit={applyGoal} />
