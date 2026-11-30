@@ -2,6 +2,7 @@ import { useEffect, useRef } from "react"
 import { ArrowLeft, ChevronRight, FileText } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { CreateBotDialog, type BotCreationDefaults } from "./bot-create"
+import { BotTemplateChat } from "./bot-template-chat"
 
 const templates = [
   {
@@ -50,7 +51,8 @@ export function BotTemplates({ templateId }: { templateId?: string }) {
     </div><Button variant="outline" asChild><a href={templateId ? "#bots/templates" : "#bots"}><ArrowLeft />{templateId ? "All templates" : "All bots"}</a></Button></header>
     {template ? <>
       <div className="bot-section-heading"><div><h2>Instructions</h2><p>Provided by Moyai. Read the full instructions before creating your bot.</p></div>
-        <CreateBotDialog initial={template}><Button>Use template</Button></CreateBotDialog></div>
+        <div className="bot-actions"><BotTemplateChat template={template} />
+          <CreateBotDialog initial={template}><Button>Use template</Button></CreateBotDialog></div></div>
       <div className="bot-template-prompt" role="region" tabIndex={0} aria-label={`${template.name} instructions`}>{template.instructions}</div>
       <p className="bot-hint">Your bot gets its own copy. Later template changes will not update it. Accounts, secrets, memory, chats and automations are not copied.</p>
     </> : templateId ? <div className="bot-empty"><p>This template is not available. Choose one from the library.</p></div>
