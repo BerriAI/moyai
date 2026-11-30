@@ -25,6 +25,7 @@ type Query = { key: string; start: number; end: number; text: string }
 type Props = {
   value: string; onChange: (value: string) => void; onSend: (value: string) => void
   onGoalSelect?: () => void
+  suggestions?: boolean
   onPaste?: React.ClipboardEventHandler<HTMLElement>
   placeholder: string; shared?: boolean; disabled?: boolean; sessionId?: string; focusRequest?: number
 }
@@ -72,7 +73,7 @@ export const SkillComposer = React.forwardRef<HTMLDivElement, Props>(function Sk
   }}><InlineComposer {...props} inputRef={ref} /><HistoryPlugin /></LexicalComposer>
 })
 
-function InlineComposer({ value, onChange, onSend, onGoalSelect, onPaste, placeholder, shared = false, disabled = false, sessionId, focusRequest = 0, inputRef }: Props & { inputRef: React.ForwardedRef<HTMLDivElement> }) {
+function InlineComposer({ value, onChange, onSend, onGoalSelect, suggestions = true, onPaste, placeholder, shared = false, disabled = false, sessionId, focusRequest = 0, inputRef }: Props & { inputRef: React.ForwardedRef<HTMLDivElement> }) {
   const [editor] = useLexicalComposerContext()
   const input = useRef<HTMLDivElement | null>(null), latest = useRef({ onChange, onSend })
   const bindInput = useCallback((node: HTMLDivElement | null) => {
@@ -87,9 +88,9 @@ function InlineComposer({ value, onChange, onSend, onGoalSelect, onPaste, placeh
   const [empty, setEmpty] = useState(!value)
   const emitted = useRef(value), loadedCatalog = useRef(""), appliedFocus = useRef(focusRequest)
   const [state, setState] = useState<{ scope: string; rows: ComposerSkill[]; loading: boolean; error: string }>({ scope: "", rows: [], loading: false, error: "" })
-  const wantsPicker = focused && query !== null && !disabled
+  const wantsPicker = suggestions && focused && query !== null && !disabled
 
-  useEffect(() => editor.registerUpdateListener(({ editorState, tags }) => {
+  useLayoutEffect(() => editor.registerUpdateListener(({ editorState, tags }) => {
     editorState.read(() => {
       const next = $getRoot().getTextContent()
       setEmpty(!next)
@@ -221,7 +222,12 @@ function InlineComposer({ value, onChange, onSend, onGoalSelect, onPaste, placeh
               aria-controls={open ? id : undefined} aria-expanded={open} aria-autocomplete="list"
               aria-describedby={open ? `${id}-help` : undefined}
               aria-activedescendant={open && matches.length ? `${id}-${selectedIndex}` : undefined}
-              onFocus={() => setFocused(true)} onBlur={() => setFocused(false)}
+              onFocus={() => {
+                // Initialize an empty editor's selection before a fast first
+                // input. Preserve the browser's caret when returning to text.
+                if (editor.getEditorState().read(() => $getSelection() === null && !$getRoot().getTextContent())) editor.focus()
+                setFocused(true)
+              }} onBlur={() => setFocused(false)}
               onPasteCapture={event => { onPaste?.(event); if (event.defaultPrevented) event.stopPropagation() }} />
           } />
           {empty && <span className="skill-editor-placeholder" aria-hidden="true">{placeholder}</span>}

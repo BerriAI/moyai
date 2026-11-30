@@ -20,7 +20,7 @@ class LearnedSkills(ContextSource):
 
     async def render(self, scope: RunScope) -> str:
         service = self.service
-        if not service.settings.skill_learning_enabled or scope.product_grant is None or scope.surface != "web":
+        if scope.bot is not None or not service.settings.skill_learning_enabled or scope.product_grant is None or scope.surface != "web":
             return ""
         await service.database.authorize_scope(scope)
         principal = await service.identity.require_current(scope.product_grant)

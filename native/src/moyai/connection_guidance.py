@@ -69,7 +69,7 @@ class ConnectionGuide:
                 Session.id == scope.session_id,
             ).with_for_update(read=True).execution_options(populate_existing=True))
             direct = bool(
-                run_id == scope.root_run_id
+                scope.bot is None and run_id == scope.root_run_id
                 and not scope.delegation_generated and scope.delegation_depth == 0
                 and scope.swarm_id is None and scope.goal_generation is None
                 and scope.visibility == scope.authority.visibility == "private"

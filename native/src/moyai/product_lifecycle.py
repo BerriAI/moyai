@@ -107,9 +107,12 @@ class ProductRoleLifecycle:
         from .worker import dispatcher, reconcile_workflows
         tasks: list[asyncio.Task[Any]] = []
         slack = self.runtime.product_slack
+        bot_slack = getattr(self.runtime, "bot_slack", None)
         try:
             if slack is not None:
                 slack.start()
+            if bot_slack is not None:
+                bot_slack.start()
             tasks = [
                 asyncio.create_task(
                     dispatcher(self.runtime, stop=self.quiescence.background_stop), name="native-dispatch",
@@ -121,12 +124,18 @@ class ProductRoleLifecycle:
             ]
             yield
         finally:
+            if bot_slack is not None:
+                bot_slack.stop_admitting()
             if not self.quiescence.requested:
                 for task in tasks:
                     task.cancel()
             results = await asyncio.gather(*tasks, return_exceptions=True)
-            if slack is not None:
-                await slack.close()
+            try:
+                if bot_slack is not None:
+                    await bot_slack.close()
+            finally:
+                if slack is not None:
+                    await slack.close()
             if self.quiescence.requested:
                 for result in results:
                     if isinstance(result, BaseException):

@@ -68,7 +68,7 @@ class PrivateInstructions(AbstractCapability[RunScope]):
     @durable_operation("load")
     async def load(self, scope: RunScope) -> str:
         if (
-            scope.visibility != "private" or scope.surface != "web"
+            scope.bot is not None or scope.visibility != "private" or scope.surface != "web"
             or scope.authority.visibility != "private" or scope.authority.surface != "web"
             or scope.delegation_depth or scope.delegation_generated or scope.swarm_id
             or scope.execution_context is not None or scope.goal_generation is not None

@@ -134,6 +134,10 @@ class Definition(BaseModel):
         default=None, pattern=r'^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$',
         description='Continue an owned chat with matching visibility on every run, retaining its history and computer. Omit for a new chat each run.',
     )
+    bot_id: str | None = Field(
+        default=None, pattern=r'^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$',
+        description='Message this bot’s current web coordinator. Bot access controls apply; its current accounts, instructions and models supply execution authority. Fixed after creation.',
+    )
     triggers: list[Trigger] = Field(min_length=1)
     max_runs_per_hour: int | None = Field(default=50, ge=1)
     queue_events: bool = False
@@ -175,6 +179,14 @@ class Definition(BaseModel):
 
     @model_validator(mode='after')
     def distinct_triggers(self):
+        if self.bot_id is not None and (
+            self.kind != 'task' or self.visibility != 'private'
+            or self.session_id or self.connection_ids or self.plugins or self.model
+            or self.repo_url or self.github_repository_id or self.gitlab_project_id
+            or self.environment_id != 'none' or self.mode != 'modal'
+            or self.self_management.allowed() or any(trigger.event for trigger in self.triggers)
+        ):
+            raise ValueError('Bot automations require private calendar triggers and use the bot’s current settings; do not select personal accounts, a chat, project, model or self-management.')
         if self.attention_sources and (
             self.attention_mode != 'discovery'
             or not {source.connection_id for source in self.attention_sources}.issubset(set(self.connection_ids))

@@ -241,7 +241,7 @@ def definition_payload(definition: Definition) -> dict[str, Any]:
         payload.pop("attention_mode")
     if not payload["attention_sources"]:
         payload.pop("attention_sources")
-    for field in ("session_id", "gitlab_project_id"):
+    for field in ("session_id", "gitlab_project_id", "bot_id"):
         if payload[field] is None:
             payload.pop(field)
     if payload["visibility"] == "shared":
@@ -300,6 +300,8 @@ class ProductAutomationService:
         self.connections, self.workspace = connections, workspace
         self.credentials = credentials
         self.events: Any = None
+        from .bot_automations import BotAutomations
+        self.bots = BotAutomations(database)
         from .product_automation_access import ProductAutomationAccess
         self.access = ProductAutomationAccess(self)
         from .product_automation_sync import ProductAutomationSync
@@ -331,6 +333,25 @@ class ProductAutomationService:
             "SELECT pg_advisory_xact_lock(726941, CAST(to_regnamespace(:schema) AS oid)::int)"
         ), {"schema": self.schema})
 
+    async def retire_bot(self, db: AsyncSession, bot_id: str) -> None:
+        """Called under the canonical writer and bot lock by irreversible deletion."""
+        rows = (await db.execute(text(
+            f"SELECT * FROM {self._table('automations')} "
+            "WHERE definition::jsonb->>'bot_id'=:bot ORDER BY id FOR UPDATE"
+        ), {"bot": bot_id})).mappings().all()
+        for row in rows:
+            definition = _definition(dict(row))
+            definition.name, definition.prompt = "Deleted bot automation", "Deleted bot."
+            revision = await self._store_definition(db, row["id"], row["owner_id"], definition, row["revision"])
+            binding = await db.get(Binding, row["id"])
+            if binding is not None:
+                binding.generation += 1
+                binding.source_revision = revision
+                binding.definition_digest = definition_digest(definition)
+                binding.state, binding.sync_state = "deleted", "pending"
+                binding.last_error, binding.updated_at = "", now()
+        # The normal durable sync dispatcher removes the tracked Temporal schedules.
+
     async def _row(self, db: AsyncSession, identity: str) -> dict[str, Any]:
         if not re.fullmatch(AUTOMATION_ID, identity):
             raise HTTPException(404, "Automation not found.")
@@ -353,18 +374,30 @@ class ProductAutomationService:
             if other.attention_mode == "discovery" and (binding is None or binding.state != "deleted"):
                 raise HTTPException(409, "Your Dot already has a discovery check. Edit or resume that check.")
 
-    @staticmethod
-    def _owner(row: dict[str, Any], principal: Any, *, pausing: bool = False) -> None:
-        if _definition(row).visibility == "private" and row["owner_id"] != principal.id:
+    async def _owner(
+        self, db: AsyncSession, row: dict[str, Any], principal: Any, *, pausing: bool = False,
+    ) -> None:
+        definition = _definition(row)
+        if definition.bot_id:
+            bot = await self.bots.require(db, principal, definition.bot_id, "configure", lock=True)
+            if bot.owner_id != row["owner_id"]:
+                raise HTTPException(409, "The bot's original ownership changed.")
+            return
+        if definition.visibility == "private" and row["owner_id"] != principal.id:
             raise HTTPException(404, "Automation not found.")
         if row["owner_id"] != principal.id and not (pausing and principal.role == "admin"):
             raise HTTPException(403, "Only the owner may manage this automation. Administrators may pause it.")
 
-    @staticmethod
-    def _readable(
-        row: dict[str, Any], principal: Any, *, visibility: str | None = None,
+    async def _readable(
+        self, db: AsyncSession, row: dict[str, Any], principal: Any, *, visibility: str | None = None,
+        bot_permission: Literal["use", "configure"] = "configure",
     ) -> Definition:
         definition = _definition(row)
+        if definition.bot_id:
+            bot = await self.bots.require(db, principal, definition.bot_id, bot_permission)
+            if bot.owner_id != row["owner_id"] or visibility is not None:
+                raise HTTPException(404, "Automation not found.")
+            return definition
         if (
             definition.visibility == "private" and row["owner_id"] != principal.id
             or visibility is not None and definition.visibility != visibility
@@ -374,6 +407,12 @@ class ProductAutomationService:
 
     @staticmethod
     def _tool_target(scope: RunScope, definition: Definition) -> None:
+        if scope.bot is not None:
+            if definition.bot_id != scope.bot.bot_id or definition.visibility != "private":
+                raise HTTPException(403, "Manage only this bot's own schedules.")
+            return
+        if definition.bot_id:
+            raise HTTPException(403, "Manage this automation from the bot's Automations settings.")
         if definition.visibility != scope.authority.visibility:
             raise HTTPException(403, "Manage this automation from a chat with matching visibility.")
 
@@ -398,7 +437,13 @@ class ProductAutomationService:
     async def blockers(
         self, db: AsyncSession, row: dict[str, Any], definition: Definition, *, principal: Any = None,
     ) -> list[str]:
-        result = []
+        result = await self._calendar_blockers(db, row, definition)
+        if definition.bot_id:
+            try:
+                await self.bots.available(db, definition.bot_id, row["owner_id"])
+            except (HTTPException, PermissionError):
+                result.append("bot_requires_active_state_and_original_billing_authority")
+            return result
         project_grants = []
         if definition.kind == "attention":
             if not definition.session_id:
@@ -470,6 +515,10 @@ class ProductAutomationService:
                 result.append("model_not_enabled_in_native_core")
         except ValueError:
             result.append("model_not_enabled")
+        return result
+
+    async def _calendar_blockers(self, db: AsyncSession, row: dict[str, Any], definition: Definition) -> list[str]:
+        result = []
         if await self._old_active(db, row["id"]):
             result.append("legacy_occurrences_must_finish")
         for trigger in definition.triggers:
@@ -488,9 +537,11 @@ class ProductAutomationService:
             raise HTTPException(422, "Choose Your Dot as the attention delivery destination.")
         if previous is not None and definition.visibility != previous.visibility:
             raise HTTPException(409, "Automation visibility is fixed. Create a separate automation for another audience.")
+        if previous is not None and definition.bot_id != previous.bot_id:
+            raise HTTPException(409, "Automation ownership is fixed. Create a separate automation for another bot.")
         try:
             result = definition.model_copy(update={
-                "model": self.settings.resolve_model(definition.model or None),
+                "model": "" if definition.bot_id else self.settings.resolve_model(definition.model or None),
                 "plugins": sorted(set(definition.plugins)),
                 "connection_ids": sorted(set(definition.connection_ids)),
             })
@@ -550,7 +601,10 @@ class ProductAutomationService:
         if capture:
             connections = []
             grants = []
-            if definition.kind == "attention":
+            if definition.bot_id:
+                await self.bots.available(db, definition.bot_id, binding.owner_id)
+                workspace = {"format": "moyai-bot-automation-v1", "bot_id": definition.bot_id}
+            elif definition.kind == "attention":
                 from ..database import grant_fingerprint
                 grants = await self.database.dots.grants(db, binding.owner_id, definition.connection_ids)
                 from ..dot_sources import repositories
@@ -581,7 +635,7 @@ class ProductAutomationService:
                 }) if self.workspace else {}
             if not self._repository_identity_known(workspace):
                 raise HTTPException(409, "Verify the repository's permanent identity before enabling this automation.")
-            if self.workspace is not None and definition.kind != "attention":
+            if self.workspace is not None and definition.kind != "attention" and definition.bot_id is None:
                 self.workspace.authorize_project_grants(workspace, grants)
             if any(trigger.event for trigger in definition.triggers):
                 workspace = {
@@ -617,6 +671,11 @@ class ProductAutomationService:
         ):
             raise HTTPException(409, "The saved execution authority is inconsistent.")
         event_authority = {}
+        if definition.bot_id:
+            if connections or workspace != {"format": "moyai-bot-automation-v1", "bot_id": definition.bot_id}:
+                raise HTTPException(409, "The bot schedule's execution authority is inconsistent.")
+            await self.bots.available(db, definition.bot_id, binding.owner_id)
+            return connections, workspace
         if definition.kind == "attention":
             from ..database import grant_fingerprint
             if not definition.session_id:
@@ -705,16 +764,19 @@ class ProductAutomationService:
 
     async def preview(
         self, grant: ProductGrant, identity: str, *, shared_library: bool = False,
-        visibility: str | None = None,
+        visibility: str | None = None, bot_id: str | None = None,
     ) -> dict[str, Any]:
         principal = await self.identity.require_current(grant)
         async with self.database.sessions() as db:
             row = await self._row(db, identity)
-            definition = self._readable(row, principal, visibility=visibility)
-            owner = row["owner_id"] == principal.id
+            if bot_id is not None and _definition(row).bot_id != bot_id:
+                raise HTTPException(404, "Automation not found.")
+            definition = await self._readable(db, row, principal, visibility=visibility)
+            owner = definition.bot_id is not None or row["owner_id"] == principal.id
             if not shared_library:
-                self._owner(row, principal)
+                await self._owner(db, row, principal)
             binding = await db.get(Binding, identity)
+            has_context = binding is not None and await db.get(ExecutionContext, (identity, binding.generation)) is not None
             blockers = await self.blockers(db, row, definition, principal=principal) if owner else ["owner_action_required"]
             result = {
                 "id": identity, "owner_id": row["owner_id"], "revision": row["revision"],
@@ -724,6 +786,8 @@ class ProductAutomationService:
                 "target_core": CORE_IDENTITY, "overlap": "ALLOW_ALL", "catchup_seconds": 900,
                 "execution_visibility": definition.visibility,
                 "sharing_notice": (
+                    "Bot configuration access manages this schedule. Bot use access reads its conversation and run history."
+                    if definition.bot_id else
                     "Only you can view this automation and its private chats."
                     if definition.visibility == "private" else
                     "This automation and its scheduled chats are shared with your workspace."
@@ -739,10 +803,10 @@ class ProductAutomationService:
                         not row["paused"] or (binding is not None and binding.state == "active")
                     ),
                     "retire": owner and binding is not None and binding.state != "deleted",
-                    "run": owner and binding is not None and binding.state != "deleted"
+                    "run": owner and has_context and binding is not None and binding.state != "deleted"
                     and binding.sync_state == "ready" and binding.source_revision == row["revision"],
-                    "webhook": owner and definition.visibility == "shared",
-                    "test_event": owner and definition.visibility == "shared",
+                    "webhook": owner and definition.bot_id is None and definition.visibility == "shared",
+                    "test_event": owner and definition.bot_id is None and definition.visibility == "shared",
                 },
             }
         await self.identity.require_current(grant)
@@ -750,18 +814,22 @@ class ProductAutomationService:
 
     async def listing(
         self, grant: ProductGrant, *, limit: int = 50, offset: int = 0, shared_library: bool = False,
-        visibility: str | None = None,
+        visibility: str | None = None, bot_id: str | None = None,
     ) -> dict[str, Any]:
         if not 1 <= limit <= 50 or offset < 0:
             raise HTTPException(422, "Choose a bounded page.")
         principal = await self.identity.require_current(grant)
         async with self.database.sessions() as db:
+            if bot_id is not None:
+                await self.bots.require(db, principal, bot_id, "configure")
             rows = (await db.execute(text(
                 f"SELECT * FROM {self._table('automations')} "
-                "WHERE (owner_id=:owner OR (:shared AND COALESCE(definition::jsonb->>'visibility','shared')='shared')) "
+                "WHERE ((CAST(:bot AS text) IS NOT NULL AND definition::jsonb->>'bot_id'=:bot) OR "
+                "(CAST(:bot AS text) IS NULL AND definition::jsonb->>'bot_id' IS NULL AND "
+                "(owner_id=:owner OR (:shared AND COALESCE(definition::jsonb->>'visibility','shared')='shared')))) "
                 "AND (CAST(:visibility AS text) IS NULL OR COALESCE(definition::jsonb->>'visibility','shared')=:visibility) "
                 "ORDER BY updated_at DESC,id LIMIT :limit OFFSET :offset"
-            ), {"owner": principal.id, "shared": shared_library, "visibility": visibility,
+            ), {"owner": principal.id, "shared": shared_library, "visibility": visibility, "bot": bot_id,
                 "limit": limit + 1, "offset": offset})).mappings().all()
             values = []
             for row in rows[:limit]:
@@ -877,7 +945,10 @@ class ProductAutomationService:
                 return await self.authorize_tool(scope, run_id, db=transaction)
         await self.authorize_scope_in(db, scope)
         principal = await self.management_principal(db, scope)
-        await self._tool_source(db, scope, lock=True)
+        if scope.bot is not None:
+            await self.bots.tool_source(db, scope, principal)
+        else:
+            await self._tool_source(db, scope, lock=True)
         return principal
 
     async def management_principal(self, db: AsyncSession, scope: RunScope) -> Any:
@@ -962,7 +1033,7 @@ class ProductAutomationService:
             return None, set()
         principal = await self.identity.require_current(grant)
         if scope is not None:
-            await self.check_tool_caller(scope, scope.turn_id, grant)
+            await self.check_tool_caller(scope, scope.root_run_id, grant)
         async with self.database.sessions() as db:
             previous = await db.get(Operation, (principal.id, operation_scope, body.request_key))
             if previous is not None:
@@ -974,7 +1045,7 @@ class ProductAutomationService:
             old = None
             if identity is not None:
                 row = await self._row(db, identity)
-                self._owner(row, principal)
+                await self._owner(db, row, principal)
                 if row["revision"] != body.revision:
                     raise HTTPException(409, "The automation changed. Read its current revision.")
                 old = _definition(row)
@@ -1070,7 +1141,7 @@ class ProductAutomationService:
             raise HTTPException(403, "Select the exact verified repository connection before saving.")
         await self.identity.require_current(grant)
         if scope is not None:
-            await self.check_tool_caller(scope, scope.turn_id, grant)
+            await self.check_tool_caller(scope, scope.root_run_id, grant)
         return Definition.model_validate(definition.model_dump()), required
 
     async def _store_definition(
@@ -1244,7 +1315,7 @@ class ProductAutomationService:
             await self._writer(db)
             principal = await self.identity.authorize_admission(db, grant)
             if scope is not None:
-                caller = await self.authorize_tool(scope, scope.turn_id, db=db)
+                caller = await self.authorize_tool(scope, scope.root_run_id, db=db)
                 if caller.grant != grant:
                     raise HTTPException(403, "The automation caller changed.")
             await self.identity.project_native_user(db, principal)
@@ -1253,7 +1324,7 @@ class ProductAutomationService:
                 if prior.fingerprint != fingerprint:
                     raise HTTPException(409, "This request key belongs to a different action.")
                 row = await self._row(db, prior.automation_id)
-                self._owner(row, principal, pausing=action == "pause" and scope is None)
+                await self._owner(db, row, principal, pausing=action == "pause" and scope is None)
                 if scope is not None:
                     self._tool_target(scope, _definition(row))
                 if row["revision"] != prior.source_revision:
@@ -1280,13 +1351,20 @@ class ProductAutomationService:
                         self._attention_edit(scope, definition)
                     if definition.visibility == "private" and not principal.individual:
                         raise HTTPException(403, "Private automations require an individual account.")
-                    await self._store_definition(db, identity, principal.id, definition, None)
+                    owner_id = principal.id
+                    if definition.bot_id:
+                        bot = await self.bots.require(db, principal, definition.bot_id, "configure", lock=True)
+                        owner_id = bot.owner_id
+                        # Older executors must never interpret a bot definition
+                        # as a personal schedule, including before activation.
+                        definition.harness = CORE_IDENTITY
+                    await self._store_definition(db, identity, owner_id, definition, None)
                     row = await self._row(db, identity)
                 else:
                     if identity is None:
                         raise HTTPException(422, "Select an automation.")
                     row = await self._row(db, identity)
-                    self._owner(row, principal, pausing=action == "pause" and scope is None)
+                    await self._owner(db, row, principal, pausing=action == "pause" and scope is None)
                     if row["revision"] != body.revision:
                         raise HTTPException(409, "The automation changed. Read its current revision.")
                     definition = identified or _definition(row)
@@ -1294,6 +1372,13 @@ class ProductAutomationService:
                         self._tool_target(scope, _definition(row))
                 assert identity is not None
                 binding = await db.get(Binding, identity)
+                if action == "create" and definition.bot_id:
+                    original = await self.bots.payer(db, definition.bot_id, row["owner_id"])
+                    binding = Binding(
+                        id=identity, owner_id=row["owner_id"], authority_version=original.authority_version,
+                        source_revision=row["revision"], generation=0, definition_digest=definition_digest(definition),
+                    )
+                    db.add(binding)
                 previous_harness = _definition(row).harness
                 if action == "update":
                     if not isinstance(body, Save):
@@ -1318,14 +1403,18 @@ class ProductAutomationService:
                     # Projection uses this authenticated interaction, never a
                     # scheduler occurrence, to establish the canonical native ID.
                     await self.identity.project_native_user(db, principal)
+                    execution_grant = (
+                        await self.bots.payer(db, definition.bot_id, row["owner_id"])
+                        if definition.bot_id else grant
+                    )
                     if binding is None:
                         binding = Binding(
-                            id=identity, owner_id=principal.id, authority_version=grant.authority_version,
+                            id=identity, owner_id=row["owner_id"], authority_version=execution_grant.authority_version,
                             source_revision=row["revision"] + 1, generation=0,
                             definition_digest=definition_digest(definition),
                         )
                         db.add(binding)
-                    binding.authority_version = grant.authority_version
+                    binding.authority_version = execution_grant.authority_version
                 if action in {"create", "update"} and definition.session_id:
                     await self.database.automation_session(
                         db, principal.id, definition.session_id, visibility=definition.visibility,
@@ -1410,6 +1499,35 @@ class ProductAutomationService:
         ))
         return {"status": status, "session_id": session_id, "turn_id": turn_id}
 
+    async def _admit_work(
+        self, db: AsyncSession, binding: Binding, definition: Definition,
+        original: ProductGrant, key: str, connections: list[str], workspace: dict,
+    ) -> tuple[Session, Turn]:
+        request_key = "automation-" + hashlib.sha256(key.encode()).hexdigest()
+        if definition.bot_id:
+            return await self.bots.admit(db, definition, original, request_key)
+        session, turn = await self.database.admit_automation(
+            db, grant=original, title=f"Automation · {definition.name}",
+            prompt=definition.prompt, model=self.settings.resolve_model(definition.model or None),
+            request_key=request_key, connections=connections,
+            session_id=None if definition.kind == "attention" else definition.session_id,
+            visibility=definition.visibility,
+        )
+        if definition.kind == "attention":
+            assert definition.session_id is not None
+            await self.database.dots.bind_attention(
+                db, turn, automation_id=binding.id, generation=binding.generation,
+                destination=definition.session_id, grants_key=workspace["grants_key"],
+                discovery=definition.attention_mode == "discovery",
+                sources=[
+                    source.model_dump() for source in definition.attention_sources
+                    if source.connection_id in connections
+                ],
+            )
+        elif self.workspace is not None:
+            await self.workspace.bind_automation_turn(db, session, turn, workspace)
+        return session, turn
+
     async def admit(
         self, identity: str, generation: int, revision: int, trigger_id: str,
         occurrence: str, scheduled_at: str,
@@ -1456,6 +1574,14 @@ class ProductAutomationService:
                 raise RuntimeError("Schedule synchronization is pending.")
             if await self._old_active(db, identity):
                 return await receipt(db, row, binding, trigger_id, occurrence, "blocked", "A legacy occurrence is still active.")
+            if definition.bot_id:
+                try:
+                    await self.bots.available(db, definition.bot_id, binding.owner_id, scheduled_at=scheduled)
+                except (HTTPException, PermissionError):
+                    return await receipt(
+                        db, row, binding, trigger_id, occurrence, "skipped",
+                        "The bot is unavailable, or this occurrence predates its latest resume.",
+                    )
             if definition.attention_mode == "discovery" and await self.database.dots.discovery.active(db, definition.session_id):
                 return await receipt(db, row, binding, trigger_id, occurrence, "skipped", "The previous discovery check is still running.")
             try:
@@ -1481,26 +1607,15 @@ class ProductAutomationService:
                 if count >= definition.max_runs_per_hour:
                     return await receipt(db, row, binding, trigger_id, key, "skipped", "Hourly invocation limit reached.")
             connections, workspace = await self._attention_batch(db, binding, definition, connections, workspace)
-            session, turn = await self.database.admit_automation(
-                db, grant=original, title=f"Automation · {definition.name}",
-                prompt=definition.prompt, model=self.settings.resolve_model(definition.model or None),
-                request_key="automation-" + hashlib.sha256(key.encode()).hexdigest(),
-                connections=connections, session_id=None if definition.kind == "attention" else definition.session_id,
-                visibility=definition.visibility,
-            )
-            if definition.kind == "attention":
-                assert definition.session_id is not None
-                await self.database.dots.bind_attention(
-                    db, turn, automation_id=identity, generation=binding.generation,
-                    destination=definition.session_id, grants_key=workspace["grants_key"],
-                    discovery=definition.attention_mode == "discovery",
-                    sources=[
-                        source.model_dump() for source in definition.attention_sources
-                        if source.connection_id in connections
-                    ],
+            try:
+                async with db.begin_nested():
+                    session, turn = await self._admit_work(db, binding, definition, original, key, connections, workspace)
+            except (HTTPException, PermissionError):
+                if not definition.bot_id:
+                    raise
+                return await receipt(
+                    db, row, binding, trigger_id, key, "blocked", "The bot's current execution grants require attention.",
                 )
-            elif self.workspace is not None:
-                await self.workspace.bind_automation_turn(db, session, turn, workspace)
             return await receipt(
                 db, row, binding, trigger_id, key, "admitted", "Admitted to the native execution core.",
                 session_id=session.id, turn_id=turn.id,
@@ -1513,7 +1628,10 @@ class ProductAutomationService:
             await self._writer(db)
             principal = await self.identity.authorize_admission(db, grant)
             row = await self._row(db, identity)
-            self._owner(row, principal)
+            await self._owner(db, row, principal)
+            definition = _definition(row)
+            if definition.bot_id:
+                await self.bots.require(db, principal, definition.bot_id, "use", lock=True)
             previous = await db.get(Occurrence, key)
             if previous:
                 return {
@@ -1521,10 +1639,9 @@ class ProductAutomationService:
                     "session_id": await self.database.dots.delivery_session(db, previous.session_id, previous.turn_id),
                 }
             binding = await db.get(Binding, identity)
-            definition = _definition(row)
             if (
                 binding is None or binding.state == "deleted" or row["revision"] != body.revision
-                or binding.source_revision != body.revision or binding.owner_id != principal.id
+                or binding.source_revision != body.revision or binding.owner_id != row["owner_id"]
                 or binding.definition_digest != definition_digest(definition)
                 or not row["paused"] or definition.harness != CORE_IDENTITY
                 or binding.sync_state != "ready" or binding.synced_generation != binding.generation
@@ -1543,26 +1660,7 @@ class ProductAutomationService:
                 raise HTTPException(429, "The automation reached its hourly invocation limit.")
             connections, workspace = await self._execution_context(db, binding, principal, definition)
             connections, workspace = await self._attention_batch(db, binding, definition, connections, workspace)
-            session, turn = await self.database.admit_automation(
-                db, grant=original, title=f"Automation · {definition.name}", prompt=definition.prompt,
-                model=self.settings.resolve_model(definition.model or None),
-                request_key="automation-" + hashlib.sha256(key.encode()).hexdigest(), connections=connections,
-                session_id=None if definition.kind == "attention" else definition.session_id,
-                visibility=definition.visibility,
-            )
-            if definition.kind == "attention":
-                assert definition.session_id is not None
-                await self.database.dots.bind_attention(
-                    db, turn, automation_id=identity, generation=binding.generation,
-                    destination=definition.session_id, grants_key=workspace["grants_key"],
-                    discovery=definition.attention_mode == "discovery",
-                    sources=[
-                        source.model_dump() for source in definition.attention_sources
-                        if source.connection_id in connections
-                    ],
-                )
-            elif self.workspace is not None:
-                await self.workspace.bind_automation_turn(db, session, turn, workspace)
+            session, turn = await self._admit_work(db, binding, definition, original, key, connections, workspace)
             result = await self._receipt(
                 db, row, binding, "manual", key, "admitted", "Admitted by the owner's explicit Run now request.",
                 session_id=session.id, turn_id=turn.id,
@@ -1592,9 +1690,9 @@ class ProductAutomationService:
                 raise HTTPException(422, "Use a cursor returned for this automation.") from None
         async with self.database.sessions() as db:
             row = await self._row(db, identity)
-            definition = self._readable(row, principal, visibility=visibility)
-            if not shared_library:
-                self._owner(row, principal)
+            definition = await self._readable(db, row, principal, visibility=visibility, bot_permission="use")
+            if not shared_library and definition.bot_id is None:
+                await self._owner(db, row, principal)
             rows = (await db.execute(text(
                 f"SELECT a.occurrence,a.run_id,a.revision,a.outcome,a.detail,a.created_at,r.status AS legacy_status "
                 f"FROM {self._table('automation_runs')} a LEFT JOIN {self._table('runs')} r ON r.id=a.run_id "
@@ -1617,7 +1715,7 @@ class ProductAutomationService:
                 ) if link else row["run_id"]
                 session = await db.get(Session, destination) if link and destination else None
                 if session and (session.deleted or (
-                    session.visibility == "private"
+                    definition.bot_id is None and session.visibility == "private"
                     and (session.owner_id != principal.id or definition.visibility != "private" or visibility == "shared")
                 )):
                     continue
@@ -1741,10 +1839,11 @@ def routes(service: ProductAutomationService | None) -> APIRouter:
     @router.get("", operation_id="listProductAutomations")
     async def listing(
         request: Request, limit: int = Query(50, ge=1, le=50), offset: int = Query(0, ge=0),
+        bot_id: str | None = Query(default=None, pattern=r"^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$"),
     ) -> ProductAutomationInventory:
         actor = await principal(request)
         return ProductAutomationInventory.model_validate(
-            await service.listing(actor.grant, limit=limit, offset=offset, shared_library=True),
+            await service.listing(actor.grant, limit=limit, offset=offset, shared_library=True, bot_id=bot_id),
         )
 
     @router.get("/{identity}/preview", operation_id="getProductAutomationPreview")

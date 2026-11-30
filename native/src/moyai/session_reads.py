@@ -18,6 +18,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import load_only
 
 from .api_views import (
+    PendingRequests,
     SavedActivity,
     SessionDetail,
     TurnFailureDetails,
@@ -100,11 +101,13 @@ class SessionReads:
             owners = {owner: await runtime.database.same_person(db, user, owner)
                       for owner in {row.owner_id, *(turn.actor_id for turn in turns)}}
             result: dict[str, Any] = {
-                "session": {**session_view(row), "can_manage": owners[row.owner_id]}, "turns": [
+                "session": {**session_view(row), "can_manage": owners[row.owner_id] and row.surface != "bot"}, "turns": [
                     {**turn_view(turn), "guidance_at": guidance.get(turn.id),
                      "is_self": owners[turn.actor_id]} for turn in turns
                 ],
             }
+            if row.surface == "bot":
+                result["bot"] = await runtime.database.bot_execution.conversation(db, user, session_id)
             if include_messages:
                 from .models import MessageSource
                 version = (await db.execute(select(
@@ -172,8 +175,14 @@ class SessionReads:
             if result["can_answer"]:
                 conversation = ConversationTypeAdapter.validate_json(runtime.security.unseal(row.conversation))
                 result["pending"] = TypeAdapter(Any).dump_python(conversation.deferred_tool_requests, mode="json")
+                if row.surface == "bot" and runtime.product_automations is not None:
+                    from .automations.automation_approvals import present_bot_approvals
+                    result["pending"] = await present_bot_approvals(
+                        runtime.product_automations, request.state.product_principal.grant,
+                        result["bot"].bot.id, PendingRequests.model_validate(result["pending"]),
+                    )
                 from .questions import can_reply_with_text
-                result["can_reply_with_text"] = can_reply_with_text(conversation.deferred_tool_requests)
+                result["can_reply_with_text"] = row.surface != "bot" and can_reply_with_text(conversation.deferred_tool_requests)
                 async with runtime.database.sessions() as db:
                     deadline = await db.scalar(select(Event).where(
                         Event.identity == f"optional-question:{active_turn.id}",

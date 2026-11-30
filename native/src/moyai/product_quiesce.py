@@ -95,6 +95,9 @@ class ProductQuiescence:
         slack = getattr(self.life.runtime, "product_slack", None)
         if self.life.role == "coordinator" and slack is not None:
             slack.stop_admitting()
+        bot_slack = getattr(self.life.runtime, "bot_slack", None)
+        if self.life.role == "coordinator" and bot_slack is not None:
+            bot_slack.stop_admitting()
         self.task = asyncio.create_task(self._drain(), name="native-role-quiescence")
 
     async def _drain(self) -> None:

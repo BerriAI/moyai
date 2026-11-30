@@ -10,6 +10,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, PrivateAttr, model_validator
 
+from .bot_authority import BotExecutionAuthority, bot_grants_key, bot_memory_namespace
 from .inbound_events import InboundEvent
 from .product_identity import ProductGrant
 
@@ -76,6 +77,7 @@ class RunScope:
     # Notifications present when an ordinary Dot turn was prepared. Settlement
     # records this cursor; later deliveries enter the next prepared input.
     dot_notification_cursor: int | None = None
+    bot: BotExecutionAuthority | None = None
 
     @property
     def root_run_id(self) -> str:
@@ -88,13 +90,23 @@ class RunScope:
         return self.execution_context or ExecutionContext(self.visibility, self.surface)
 
     @property
+    def payer_id(self) -> str:
+        return self.bot.payer_id if self.bot is not None else self.actor_id
+
+    @property
     def grants_key(self) -> str:
+        if self.bot is not None:
+            return bot_grants_key(self.grants, self.bot.resources)
         return hashlib.sha256(json.dumps(
             sorted((grant.id, grant.revision) for grant in self.grants)
         ).encode()).hexdigest()
 
     @property
     def conversation_id(self) -> str:
+        if self.bot is not None:
+            return hashlib.sha256(json.dumps([
+                "bot", self.bot.bot_id, self.bot.audience, self.session_id, self.model, self.grants_key,
+            ]).encode()).hexdigest()
         # Native history search must have the same privacy boundary as native
         # history reuse. A shared product session is not a shared working context.
         return hashlib.sha256(json.dumps([
@@ -103,6 +115,8 @@ class RunScope:
 
     @property
     def memory_namespace(self) -> str:
+        if self.bot is not None:
+            return bot_memory_namespace(self.bot.bot_id, self.bot.audience, self.grants_key)
         # Harness memory paths require bounded ASCII segments. Preserve existing
         # native UUID namespaces; canonical product IDs can contain ":"/Unicode.
         actor_segment = self.actor_id if re.fullmatch(
@@ -114,6 +128,10 @@ class RunScope:
 
     @property
     def workspace_key(self) -> str:
+        if self.bot is not None:
+            return hashlib.sha256(json.dumps([
+                "bot", self.bot.bot_id, self.bot.audience, self.grants_key,
+            ]).encode()).hexdigest()
         grants_key = self.grants_key
         shared_slack = self.visibility == "shared" and self.authority.surface == "slack"
         private_google = (

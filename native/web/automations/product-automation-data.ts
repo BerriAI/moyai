@@ -95,6 +95,7 @@ export function automationSamplePayload(value: string): Record<string, unknown> 
   return parsed as Record<string, unknown>
 }
 const blockerMessages: Record<string, string> = {
+  bot_requires_active_state_and_original_billing_authority: "Resume the bot and check its creator’s access before enabling this schedule.",
   scheduled_chat_unavailable: "Choose an active chat you own with the automation’s visibility, or start a new chat each run.",
   execution_mode_not_supported: "This execution mode is not supported by the new runtime.",
   too_many_triggers: "The new runtime supports at most 16 triggers.",

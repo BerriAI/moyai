@@ -80,7 +80,16 @@ SLACK_APPS_SCHEMA_VERSION = "2026-11-25-slack-apps-v33"
 OAUTH_AUTHORIZATION_SCHEMA_VERSION = "2026-11-25-oauth-authorization-v34"
 DOT_CANONICAL_ITEM_SCHEMA_VERSION = "2026-11-26-dot-canonical-items-v35"
 DOT_SYNC_PROBE_SCHEMA_VERSION = "2026-11-28-dot-sync-probe-v36"
-PRODUCT_SCHEMA_VERSION = DOT_SYNC_PROBE_SCHEMA_VERSION
+BOT_SCHEMA_VERSION = "2026-11-28-bots-v37"
+BOT_RESOURCE_SCHEMA_VERSION = "2026-11-28-bot-resources-v38"
+BOT_EXECUTION_SCHEMA_VERSION = "2026-11-28-bot-execution-v39"
+BOT_SLACK_SCHEMA_VERSION = "2026-11-28-bot-slack-v40"
+BOT_SLACK_EXECUTION_SCHEMA_VERSION = "2026-11-28-bot-slack-execution-v41"
+BOT_SLACK_RUNTIME_SCHEMA_VERSION = "2026-11-30-bot-slack-runtime-v42"
+BOT_MODELS_SCHEMA_VERSION = "2026-11-30-bot-models-v43"
+BOT_USAGE_SCHEMA_VERSION = "2026-11-30-bot-usage-v44"
+BOT_INBOX_SCHEMA_VERSION = "2026-11-30-bot-inbox-v45"
+PRODUCT_SCHEMA_VERSION = BOT_INBOX_SCHEMA_VERSION
 RECEIPTS = "moyai_app_schema_versions"
 GRANT_TABLE = "moyai_product_turn_authority"
 GRANT_TRIGGER = "moyai_product_grant_immutable"
@@ -181,6 +190,19 @@ MIGRATIONS = (
     (OAUTH_AUTHORIZATION_SCHEMA_VERSION, frozenset()),
     (DOT_CANONICAL_ITEM_SCHEMA_VERSION, frozenset({"moyai_dot_canonical_items"})),
     (DOT_SYNC_PROBE_SCHEMA_VERSION, frozenset()),
+    (BOT_SCHEMA_VERSION, frozenset({"moyai_bots", "moyai_bot_memberships", "moyai_bot_changes"})),
+    (BOT_RESOURCE_SCHEMA_VERSION, frozenset({"moyai_bot_connection_grants"})),
+    (BOT_EXECUTION_SCHEMA_VERSION, frozenset({
+        "moyai_bot_runtime", "moyai_bot_sessions", "moyai_bot_inputs", "moyai_bot_turn_authority",
+    })),
+    (BOT_SLACK_SCHEMA_VERSION, frozenset({"moyai_bot_slack_apps", "moyai_bot_slack_authorizations"})),
+    (BOT_SLACK_EXECUTION_SCHEMA_VERSION, frozenset({"moyai_bot_slack_threads"})),
+    (BOT_SLACK_RUNTIME_SCHEMA_VERSION, frozenset({
+        "moyai_bot_slack_inbox_schedule", "moyai_bot_slack_turn_sources",
+    })),
+    (BOT_MODELS_SCHEMA_VERSION, frozenset({"moyai_bot_model_defaults"})),
+    (BOT_USAGE_SCHEMA_VERSION, frozenset({"moyai_bot_model_budgets"})),
+    (BOT_INBOX_SCHEMA_VERSION, frozenset({"moyai_bot_inbox_notices", "moyai_bot_inbox_preferences"})),
 )
 
 # Existing tables can gain reviewed plain nullable columns without changing
@@ -189,6 +211,7 @@ MIGRATIONS = (
 # needed for columns introduced with their table.
 COLUMN_MIGRATIONS: dict[str, frozenset[tuple[str, str]]] = {
     DOT_SYNC_PROBE_SCHEMA_VERSION: frozenset({("moyai_dot_discovery_turns", "sync_probe")}),
+    BOT_SLACK_EXECUTION_SCHEMA_VERSION: frozenset({("moyai_bot_connection_grants", "slack_allowed")}),
     OAUTH_AUTHORIZATION_SCHEMA_VERSION: frozenset({("moyai_oauth_credentials", "authorization_revision")}),
     PRIVATE_AUTOMATION_SCHEMA_VERSION: frozenset({("moyai_product_automation_turns", "visibility")}),
     SLACK_APPS_SCHEMA_VERSION: frozenset({
@@ -281,6 +304,11 @@ def application_metadata(schema: str, *, version: str = PRODUCT_SCHEMA_VERSION) 
         "goal_models",
         "responsibility_models",
         "dot_models",
+        "bot_models",
+        "bot_usage",
+        "bot_resource_models",
+        "bot_execution_models",
+        "bot_slack_models",
     ):
         import_module(f"{__package__}.{module}")
     included = frozenset().union(*(item[1] for item in MIGRATIONS[:versions.index(version) + 1]))
