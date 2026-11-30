@@ -2,7 +2,7 @@ import { appPath } from "./api"
 import { SlackMessage } from "./messages/slack-content"
 import React, { useCallback, useEffect, useId, useLayoutEffect, useReducer, useRef, useState } from "react"
 import { createRoot } from "react-dom/client"
-import { Send, Bug, Download, FileText, Check, Clock, ExternalLink, Link2, ListTodo, LockKeyhole, LogOut, Menu, MessageCircleQuestion, MessageSquare, PanelRight, Plus, Search, Settings, Square, SquarePen, Users, X } from "lucide-react"
+import { Send, Bug, Download, FileText, Check, Clock, ExternalLink, Inbox, Link2, ListTodo, LockKeyhole, LogOut, Menu, MessageCircleQuestion, MessageSquare, PanelRight, Plus, Search, Settings, Square, SquarePen, Users, X } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
@@ -914,7 +914,8 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
         </div>
         <div className="header-controls">
           {bot && <Button asChild variant="ghost" size="icon-sm"><a href={`#bots/${bot.id}/work`} aria-label="Bot work" title="Bot work"><ListTodo size={16} /></a></Button>}
-          {bot && <Button asChild variant="ghost" size="icon-sm"><a href={`#bots/${bot.id}/general`} aria-label="Bot settings" title="Bot settings"><Settings size={16} /></a></Button>}
+          {bot && <><Button asChild variant="ghost" size="icon-sm"><a href={`#bots/${bot.id}/inbox`} aria-label="Needs you" title="Needs you"><Inbox size={16} /></a></Button>
+            <Button asChild variant="ghost" size="icon-sm"><a href={`#bots/${bot.id}/general`} aria-label="Bot settings" title="Bot settings"><Settings size={16} /></a></Button></>}
           <Button type="button" variant="ghost" size="icon-sm" className="header-debug-trace" disabled={traceBusy} aria-busy={traceBusy} title={traceBusy ? "Preparing debug trace…" : "Download this session's debug trace (ATIF JSON)"} aria-label="Debug trace" onClick={exportTrace}><Bug size={14} /></Button>
           {session.parent_session_id && <Button asChild variant="ghost" size="sm"><a href={`#${session.parent_session_id}`}>Parent chat</a></Button>}
           <Button variant={panelState.visible ? "secondary" : "ghost"} size="icon-sm" aria-label={panelState.visible ? "Hide side panel" : "Open side panel"} title={panelState.visible ? "Hide panel" : "Open panel"} onClick={() => dispatchPanel({ type: panelState.visible ? "hide" : "show" })}><PanelRight size={16} /></Button>

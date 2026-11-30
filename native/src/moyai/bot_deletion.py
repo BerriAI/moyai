@@ -19,7 +19,7 @@ from sqlalchemy import delete, select, text, update
 
 from .bot_contracts import BotDelete, BotDeletion
 from .bot_execution_models import BotModelDefaults, BotRuntimeState, BotSession, BotTurnAuthority
-from .bot_models import Bot, BotChange, BotMembership, BotModelBudget
+from .bot_models import Bot, BotChange, BotInboxNotice, BotInboxPreference, BotMembership, BotModelBudget
 from .bot_resource_models import BotConnectionGrant
 from .bot_slack_models import BotSlackApp, BotSlackAuthorization
 from .models import ComputerLease, ComputerOperation, Delivery, Message, Session, Turn, User, now
@@ -149,6 +149,8 @@ class BotDeletionService:
             ).values(instructions=self.database.security.seal("")))
             await db.execute(delete(BotModelDefaults).where(BotModelDefaults.bot_id == bot_id))
             await db.execute(delete(BotModelBudget).where(BotModelBudget.bot_id == bot_id))
+            await db.execute(delete(BotInboxNotice).where(BotInboxNotice.bot_id == bot_id))
+            await db.execute(delete(BotInboxPreference).where(BotInboxPreference.bot_id == bot_id))
             state = await db.get(BotRuntimeState, bot_id)
             if state is not None:
                 state.session_id = None
