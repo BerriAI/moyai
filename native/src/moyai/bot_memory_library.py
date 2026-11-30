@@ -68,14 +68,14 @@ class BotMemoryLibrary:
             raise HTTPException(422, "Choose a relative memory file path.")
 
     async def _recheck(self, actor: User, bot_id: str, prefix: str) -> bool:
-        async with self.database.sessions() as db:
+        async with self.database.sessions.begin() as db:
             _, current, can_delete = await self._scope(db, actor, bot_id)
         self._check_scope(current, self._identity(prefix))
         return can_delete
 
     async def listing(self, actor: User, bot_id: str, path_prefix: str = "") -> BotMemoryFiles:
         self._relative(path_prefix, partial=True)
-        async with self.database.sessions() as db:
+        async with self.database.sessions.begin() as db:
             _, prefix, _ = await self._scope(db, actor, bot_id)
         try:
             paths = await self.stores.memory.list_paths(prefix + path_prefix, limit=FILE_LIMIT + 1)
@@ -89,7 +89,7 @@ class BotMemoryLibrary:
 
     async def read(self, actor: User, bot_id: str, path: str, scope_id: str) -> BotMemoryFile:
         self._relative(path)
-        async with self.database.sessions() as db:
+        async with self.database.sessions.begin() as db:
             _, prefix, _ = await self._scope(db, actor, bot_id)
         self._check_scope(prefix, scope_id)
         try:

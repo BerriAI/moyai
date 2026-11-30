@@ -19,8 +19,8 @@ from moyai import product_schema as product
 expansion = expansion_fixture
 product_database = product_database_fixture
 
-FUTURE_FIRST = "2026-11-24-test-online-v44"
-FUTURE_SECOND = "2026-11-24-test-online-v45"
+FUTURE_FIRST = "2026-11-24-test-online-v46"
+FUTURE_SECOND = "2026-11-24-test-online-v47"
 NOTES = "moyai_online_test_notes"
 PG = pytest.mark.skipif(not os.getenv("MOYAI_TEST_POSTGRES"), reason="Disposable PostgreSQL required.")
 

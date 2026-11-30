@@ -9,9 +9,8 @@ import hashlib
 import re
 
 CORE_IDENTITY = "pydantic-v1"
-# Bot schedule tools preserve bot ownership and SDK-approved resume provenance.
-# Older roles must not process their approved mutations as personal schedules.
-NATIVE_PROTOCOL_REVISION = 21
+# Bot inbox adds a replay-gated SDK tool and its durable notice receipts.
+NATIVE_PROTOCOL_REVISION = 25
 FRAMEWORK_VERSIONS = {
     "pydantic-ai": "2.55.0",
     "pydantic-ai-harness": "0.55.0",
