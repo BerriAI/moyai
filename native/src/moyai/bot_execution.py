@@ -283,6 +283,11 @@ class BotExecution:
             authority=self.database.security.seal(AUTHORITY.dump_json(admitted.authority)),
             instructions=self.database.security.seal(admitted.instructions),
         ))
+        if admitted.authority.slack is not None:
+            from .bot_slack_models import BotSlackTurnSource
+            db.add(BotSlackTurnSource(
+                turn_id=turn.id, inbox_id=admitted.authority.slack.inbox_id,
+            ))
 
     async def continuation(
         self, db: AsyncSession, previous: Turn, session: Session, *, source: Literal["approval", "delegation"],

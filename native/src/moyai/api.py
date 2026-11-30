@@ -200,20 +200,31 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
             run_dispatcher and runtime.product_config is not None
             and runtime.product_config.local_rehearsal and runtime.product_config.role == "standalone"
         ) else None
+        local_bot_slack = runtime.bot_slack if run_dispatcher and (
+            runtime.product is None or local_slack is not None
+        ) else None
         try:
             if local_slack is not None:
                 local_slack.start()
+            if local_bot_slack is not None:
+                local_bot_slack.start()
             yield
         finally:
-            if local_slack is not None:
-                await local_slack.close()
-            for task in tasks:
-                task.cancel()
-            if tasks:
-                await asyncio.gather(*tasks, return_exceptions=True)
-            runtime.work_progress.clear()
-            if owned:
-                await runtime.close()
+            try:
+                try:
+                    if local_bot_slack is not None:
+                        await local_bot_slack.close()
+                finally:
+                    if local_slack is not None:
+                        await local_slack.close()
+            finally:
+                for task in tasks:
+                    task.cancel()
+                if tasks:
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                runtime.work_progress.clear()
+                if owned:
+                    await runtime.close()
 
     app = FastAPI(title="Moyai", lifespan=lifespan)
     app.state.runtime = runtime

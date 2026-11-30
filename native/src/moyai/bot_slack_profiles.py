@@ -109,7 +109,10 @@ class BotSlackProfiles:
                 error.response.status_code >= 500 or error.response.status_code == 429
                 or error.response.get("error") == "ratelimited"
             ):
-                raise HTTPException(503, "Slack profile verification is temporarily unavailable.") from None
+                raise HTTPException(
+                    503, "Slack profile verification is temporarily unavailable.",
+                    headers={"Retry-After": str(error.response.headers.get("Retry-After", "30"))},
+                ) from None
             if error.response.get("error") != "user_not_found":
                 raise HTTPException(409, "This bot's Slack profile authorization needs attention.") from None
             result = error.response

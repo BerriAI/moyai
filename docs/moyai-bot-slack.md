@@ -5,13 +5,14 @@ layer in PR #771.
 
 The local branch has encrypted app configuration, browser-bound OAuth consent,
 SDK installation/token rotation, channel-selection APIs, signed webhook
-verification, attributed admission, source-bound controls and a durable reply adapter. The API contracts
-are generated. No real Slack workspace has been connected. Version 41 adds
-installation-owned threads and explicit Slack consent on account grants; execution
-protocol 18 retains signed Slack source authority. The previous PostgreSQL
-migration run passed 104 tests with one skip. Main now owns v36, so the bot
-expansions follow it at v37–v41; the complete suites are being rerun. Released
-historical expansion definitions remain unchanged.
+verification, attributed admission, source-bound controls and a durable reply
+adapter. The API contracts are generated. No real Slack workspace has been
+connected. Version 41 adds installation-owned threads and explicit Slack consent
+on account grants; execution protocol 18 retains signed Slack source authority.
+Version 42 adds input retry schedules and a queryable turn-source index for
+profile refresh and fair reply staging. Main owns v36, so the bot expansions
+follow it at v37–v42. The complete PostgreSQL migration suites are running.
+Released historical expansion definitions remain unchanged.
 The settings page uses the shared Radix/shadcn controls and generated client for
 app credentials, OAuth, channel selection, event instructions and disconnection.
 Browser checks cover failure recovery, secret clearing, stale revisions, permission
@@ -53,12 +54,23 @@ authority. Stopping the root suppresses unsent child questions and prevents
 child resume. Invalid command notices use the existing delivery ledger and only
 an already-authorized task in the same thread; they create no model turn.
 
-**The message/reply pump is not enabled yet.** Scheduling input retries and
-profile refresh, and coordinator lifecycle integration remain required.
+The dispatcher is now wired into the existing coordinator ownership lifetime
+and the standalone/local-rehearsal lifespan in this local branch. Its input,
+profile and delivery loops retain retry schedules across restarts and drain
+in-flight sends before returning ownership. Profile maintenance follows the
+original admitted source through child work and deferred resumes. A temporary
+profile outage delays publication without discarding the answer. Rate-limit
+responses retain Slack's retry timing through the existing coordinator policy.
+The source index is rebuilt from sealed authority for pre-v42 turns; it does
+not itself grant authority.
+
 Unsupported commands fail explicitly rather than becoming ordinary model tasks.
 Bot inbox entries use `bot_pending`;
 ordinary Slack pumps also exclude bot-marked deliveries. This remains local work
 in progress, not an available Slack bot experience or a feature-parity claim.
+There is no separate Slack PR or live installation proof yet. The authorized
+vault was checked: no dedicated Slack app credentials were found in the relevant
+Slack/Moyai searches. A real, authorized test installation is still required.
 
 ## Supported installation
 

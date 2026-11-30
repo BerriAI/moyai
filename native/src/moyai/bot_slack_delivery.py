@@ -11,12 +11,13 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Literal
 
 from agentchat.channels.slack.rendering import message_request
 from agentchat.models import RichReply
 from aiohttp import ClientError
+from app.coordinator_handoff import HookInbox
 from app.slack_format import STAMP, split_reply
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict
@@ -28,8 +29,9 @@ from .background_stop import finish
 from .bot_authority import BotExecutionAuthority
 from .bot_execution_models import BotSession
 from .bot_models import Bot
-from .bot_slack_models import BotSlackApp
-from .models import Delivery, DeliverySchedule, Event, Session, Turn, new_id
+from .bot_slack_models import BotSlackApp, BotSlackTurnSource
+from .bot_slack_profiles import BotSlackProfiles
+from .models import Delivery, DeliverySchedule, Event, Session, Turn, new_id, now
 from .slack import confirmed_delivery
 from .slack_messages import pr_cards, thread_message
 from .slack_progress import claim_delivery
@@ -100,13 +102,21 @@ class BotSlackDelivery:
         self.runtime = runtime
         self.database = runtime.database
 
-    async def stage(self) -> None:
+    async def refresh_source(self, turn_id: str) -> None:
+        async with self.database.sessions() as db:
+            source = await db.get(BotSlackTurnSource, turn_id)
+            if source is None:
+                raise PermissionError("The bot turn has no retained Slack maintenance source.")
+        await BotSlackProfiles(self.database).refresh(source.inbox_id)
+
+    async def stage(self, *, stop: asyncio.Event | None = None) -> None:
         from .bot_slack_controls import waiting_text
 
         async with self.database.sessions() as db:
             ids = list((await db.execute(select(Turn.id, Turn.session_id, BotSession.bot_id).join(
                 BotSession, BotSession.session_id == Turn.session_id,
-            ).where(
+            ).join(BotSlackTurnSource, BotSlackTurnSource.turn_id == Turn.id).where(
+                BotSlackTurnSource.stage_next_attempt <= now(),
                 or_(
                     BotSession.role == "slack",
                     and_(BotSession.role == "child", BotSession.audience != "web", Turn.status == "waiting"),
@@ -115,8 +125,31 @@ class BotSlackDelivery:
                 ~select(Event.id).where(
                     Event.identity == (PREFIX + Turn.id + ":" + Turn.status + ":staged"),
                 ).exists(),
-            ).order_by(Turn.created_at, Turn.id).limit(100))).all())
+            ).order_by(BotSlackTurnSource.stage_checked_at, Turn.created_at, Turn.id).limit(100))).all())
         for identity, session_id, bot_id in ids:
+            if stop is not None and stop.is_set():
+                break
+            async with self.database.sessions.begin() as db:
+                checked = datetime.now(UTC)
+                await db.execute(update(BotSlackTurnSource).where(
+                    BotSlackTurnSource.turn_id == identity,
+                ).values(
+                    stage_checked_at=checked.isoformat(), stage_next_attempt=(checked + timedelta(seconds=30)).isoformat(),
+                ))
+            try:
+                await self.refresh_source(identity)
+            except (PermissionError, HTTPException) as error:
+                if isinstance(error, HTTPException) and error.status_code >= 500:
+                    async with self.database.sessions.begin() as db:
+                        await db.execute(update(BotSlackTurnSource).where(
+                            BotSlackTurnSource.turn_id == identity,
+                        ).values(stage_next_attempt=(
+                            datetime.now(UTC) + timedelta(seconds=HookInbox.retry_delay(error))
+                        ).isoformat()))
+                    continue  # An unavailable observation is not a revocation.
+                # Recheck persisted source authority below before suppression.
+            except (ClientError, TimeoutError, OSError):
+                continue
             async with self.database.sessions.begin() as db:
                 # Match admission/controls: canonical gate, bot, session, turn.
                 if self.database.product_authority_enabled:
@@ -159,7 +192,7 @@ class BotSlackDelivery:
                     )
                 except (PermissionError, HTTPException) as error:
                     if isinstance(error, HTTPException) and error.status_code >= 500:
-                        raise
+                        continue
                     status = "suppressed"
                 db.add(Event(
                     session_id=turn.session_id, turn_id=turn.id, kind="bot_slack_delivery", identity=marker,
@@ -223,6 +256,8 @@ class BotSlackDelivery:
         return destination
 
     async def credentials(self, delivery: Delivery, *, reconcile: bool = False) -> tuple[BotSlackApp, str]:
+        await self.refresh_source(delivery.turn_id)
+
         async def rotate():
             async with self.database.sessions.begin() as db:
                 destination = await self.authorized(db, delivery, lock=True, reconcile=reconcile)

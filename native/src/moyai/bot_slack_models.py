@@ -51,3 +51,22 @@ class BotSlackThread(Base):
     thread_ts: Mapped[str] = mapped_column(String(50))
     session_id: Mapped[str] = mapped_column(ForeignKey("moyai_sessions.id"), unique=True)
     created_at: Mapped[str] = mapped_column(String(40), default=now)
+
+
+class BotSlackInboxSchedule(Base):
+    """Fair input/profile retries, independent of an input's authority receipt."""
+
+    __tablename__ = "moyai_bot_slack_inbox_schedule"
+    inbox_id: Mapped[str] = mapped_column(ForeignKey("moyai_slack_inbox.id"), primary_key=True)
+    checked_at: Mapped[str] = mapped_column(String(40), default="")
+    next_attempt: Mapped[str] = mapped_column(String(40), default="", index=True)
+
+
+class BotSlackTurnSource(Base):
+    """Queryable source for maintenance; sealed authority remains authoritative."""
+
+    __tablename__ = "moyai_bot_slack_turn_sources"
+    turn_id: Mapped[str] = mapped_column(ForeignKey("moyai_turns.id"), primary_key=True)
+    inbox_id: Mapped[str] = mapped_column(ForeignKey("moyai_slack_inbox.id"), index=True)
+    stage_checked_at: Mapped[str] = mapped_column(String(40), default="")
+    stage_next_attempt: Mapped[str] = mapped_column(String(40), default="", index=True)

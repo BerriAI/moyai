@@ -58,6 +58,7 @@ BOT_RESOURCE_VERSION = "2026-11-28-bot-resources-v38"
 BOT_EXECUTION_VERSION = "2026-11-28-bot-execution-v39"
 BOT_SLACK_VERSION = "2026-11-28-bot-slack-v40"
 BOT_SLACK_EXECUTION_VERSION = "2026-11-28-bot-slack-execution-v41"
+BOT_SLACK_RUNTIME_VERSION = "2026-11-30-bot-slack-runtime-v42"
 LEDGER = "moyai_native_online_migrations"
 ADDED = frozenset({"moyai_goals", "moyai_goal_turns", "moyai_goal_receipts"})
 PARENTS = ("moyai_sessions", "moyai_turns", "moyai_users")
@@ -594,6 +595,22 @@ def _bot_slack_execution_tables(metadata: MetaData, schema: str) -> None:
     )
 
 
+def _bot_slack_runtime_tables(metadata: MetaData, schema: str) -> None:
+    Table(
+        "moyai_bot_slack_inbox_schedule", metadata,
+        Column("inbox_id", String(64), ForeignKey(f"{schema}.moyai_slack_inbox.id"), primary_key=True),
+        Column("checked_at", String(40), nullable=False),
+        Column("next_attempt", String(40), nullable=False, index=True), schema=schema,
+    )
+    Table(
+        "moyai_bot_slack_turn_sources", metadata,
+        Column("turn_id", String(36), ForeignKey(f"{schema}.moyai_turns.id"), primary_key=True),
+        Column("inbox_id", String(64), ForeignKey(f"{schema}.moyai_slack_inbox.id"), nullable=False, index=True),
+        Column("stage_checked_at", String(40), nullable=False),
+        Column("stage_next_attempt", String(40), nullable=False, index=True), schema=schema,
+    )
+
+
 EXPANSIONS = (
     Expansion(FROM_VERSION, TO_VERSION, ADDED, (), _goal_tables),
     Expansion(TO_VERSION, AUTOMATION_CHAT_VERSION, frozenset({"moyai_product_automation_turns"}), (),
@@ -639,6 +656,9 @@ EXPANSIONS = (
     }), (), _bot_slack_tables),
     Expansion(BOT_SLACK_VERSION, BOT_SLACK_EXECUTION_VERSION, frozenset({"moyai_bot_slack_threads"}),
               (("moyai_bot_connection_grants", "slack_allowed"),), _bot_slack_execution_tables),
+    Expansion(BOT_SLACK_EXECUTION_VERSION, BOT_SLACK_RUNTIME_VERSION, frozenset({
+        "moyai_bot_slack_inbox_schedule", "moyai_bot_slack_turn_sources",
+    }), (), _bot_slack_runtime_tables),
 )
 
 

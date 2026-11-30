@@ -3,6 +3,7 @@
 import html
 from urllib.parse import urlencode
 
+from app.coordinator_handoff import MAX_EVENT_BYTES, bounded_body
 from app.public_url import app_path, cookie_name
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import HTMLResponse, RedirectResponse
@@ -35,7 +36,7 @@ def routes(runtime, actor) -> APIRouter:
 
     @router.post("/hooks/bots/{bot_id}/slack", operation_id="receiveBotSlackEvent")
     async def receive(bot_id: str, request: Request) -> BotSlackHookResponse:
-        return await events.receive(bot_id, await request.body(), request.headers)
+        return await events.receive(bot_id, await bounded_body(request, MAX_EVENT_BYTES), request.headers)
 
     def session(request: Request) -> str:
         name = "workspace_session" if runtime.product_identity is not None else "moyai_session"

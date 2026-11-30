@@ -301,7 +301,10 @@ class BotSlackInstallations:
         except (SlackApiError, SlackTokenRotationError) as error:
             response = error.api_error.response if isinstance(error, SlackTokenRotationError) else error.response
             if response.status_code >= 500 or response.status_code == 429 or response.get("error") == "ratelimited":
-                raise HTTPException(503, "Slack authorization is temporarily unavailable. Try again.") from None
+                raise HTTPException(
+                    503, "Slack authorization is temporarily unavailable. Try again.",
+                    headers={"Retry-After": str(response.headers.get("Retry-After", "30"))},
+                ) from None
             raise HTTPException(409, "Slack authorization needs attention. Reinstall this bot's app.") from None
         except (ClientError, TimeoutError, OSError):
             raise HTTPException(503, "Slack authorization is temporarily unavailable. Try again.") from None

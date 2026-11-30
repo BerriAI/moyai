@@ -26,7 +26,7 @@ from moyai.bot_slack_models import BotSlackApp
 async def slack_sdk(runtime, monkeypatch):
     runtime.settings.public_url = "https://moyai.example.test"
     state = SimpleNamespace(
-        calls=[], oauth_overrides={}, auth_overrides={}, error=None,
+        calls=[], oauth_overrides={}, auth_overrides={}, error=None, error_headers={},
         rotation_entered=asyncio.Event(), rotation_release=asyncio.Event(), hold_rotation=False,
         messages=[], post_mode="confirmed", post_entered=asyncio.Event(), post_release=asyncio.Event(),
         profile_overrides={}, profile_entered=asyncio.Event(), profile_release=asyncio.Event(), hold_profile=False,
@@ -43,7 +43,7 @@ async def slack_sdk(runtime, monkeypatch):
         body = {**request.query, **body}
         state.calls.append((method, body))
         if state.error:
-            return web.json_response({"ok": False, "error": state.error})
+            return web.json_response({"ok": False, "error": state.error}, headers=state.error_headers)
         if method == "oauth.v2.access":
             if body.get("grant_type") == "refresh_token":
                 assert body["refresh_token"] == "synthetic-refresh"

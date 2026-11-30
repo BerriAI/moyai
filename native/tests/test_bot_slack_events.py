@@ -5,11 +5,13 @@ import hmac
 import json
 import time
 
+import httpx
 import pytest
 from fastapi import HTTPException
 from sqlalchemy import func, select
 from test_bot_slack_installations import configure, installed, slack_sdk
 
+from moyai.api import create_app
 from moyai.bot_slack_contracts import BotSlackAction
 from moyai.bot_slack_events import BotSlackEvents
 from moyai.models import SlackInbox
@@ -73,3 +75,20 @@ async def test_retried_hook_is_durable_once_and_excluded_from_the_ordinary_pump(
     with pytest.raises(HTTPException) as refused:
         await ingress.receive(bot.bot_id, *signed(event(event_id="EvTEST02")))
     assert refused.value.status_code == 403
+
+
+async def test_hook_body_is_bounded_while_streaming_before_parsing_or_installation_lookup(runtime):
+    consumed = []
+
+    async def chunks():
+        for index in range(3):
+            consumed.append(index)
+            yield b"x" * (160 * 1024)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=create_app(runtime, run_dispatcher=False)), base_url="http://testserver",
+    ) as client:
+        response = await client.post("/hooks/bots/missing/slack", content=chunks())
+    assert response.status_code == 413
+    assert consumed == [0, 1]
+    async with runtime.database.sessions() as db:
+        assert not list(await db.scalars(select(SlackInbox)))
