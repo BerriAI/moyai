@@ -41,8 +41,8 @@ class BotSlackResume:
     receipt_id: int
 
 
-def approval_command(prompt: str) -> SlackCommand | None:
-    match = re.fullmatch(r"/?(approve|reject)(?:\s+([\s\S]*))?", prompt.strip(), re.IGNORECASE)
+def additional_command(prompt: str) -> SlackCommand | None:
+    match = re.fullmatch(r"/?(approve|reject|stop|status)(?:\s+([\s\S]*))?", prompt.strip(), re.IGNORECASE)
     return SlackCommand(match[1].lower(), (match[2] or "").strip()) if match else None
 
 
@@ -140,6 +140,8 @@ class BotSlackControls:
         assert command is not None
         if command.name not in {"stop", "status", "answer", "approve", "reject"}:
             raise HTTPException(409, "This Slack bot supports status, stop, answer, approve and reject.")
+        if command.name in {"stop", "status"} and command.argument:
+            raise HTTPException(422, "Use stop or status without arguments to control this thread's root task.")
         if thread is None:
             raise HTTPException(409, "Reply in an existing bot task's Slack thread to control it.")
         body = message_body(message, actor.id, app.id, app.generation)
@@ -198,7 +200,7 @@ class BotSlackControls:
                 text += "\n\n" + waiting_text(self.database, turn)
         elif command.name == "stop":
             await self.database._stop_in(db, session)
-            text = "Stop requested for this thread. Active work is stopping."
+            text = "Stop requested for the main task in this thread."
         else:
             if turn.status != "waiting" or session.active_turn != turn.id:
                 raise HTTPException(409, "This exact task is no longer waiting for that reply.")

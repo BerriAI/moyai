@@ -298,3 +298,15 @@ async def test_rejected_command_notice_is_suppressed_after_source_access_changes
         await db.execute(update(User).where(User.id == actor.id).values(auth_version=User.auth_version + 1))
     await deliveries(runtime)
     assert not slack_sdk.messages
+
+
+@pytest.mark.parametrize("command", ["stop", "status"])
+async def test_unsupported_targeted_control_never_silently_controls_root(runtime, bot_slack, command):
+    root, _, child = await waiting_child(runtime, bot_slack)
+    with pytest.raises(HTTPException) as rejected:
+        await send(runtime, bot_slack, control(f"{command} {child.id}"))
+    assert rejected.value.status_code == 422
+    async with runtime.database.sessions() as db:
+        assert (await db.get(Turn, root.id)).status == "running"
+        assert (await db.get(Turn, child.id)).status == "waiting"
+        assert len(list(await db.scalars(select(Turn)))) == 2

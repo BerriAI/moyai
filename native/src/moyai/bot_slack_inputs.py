@@ -127,8 +127,8 @@ class BotSlackInputs:
             return host, None
         message = SlackMessage.parse(saved.envelope, event, host)
         if message is not None and message.command is None:
-            from .bot_slack_controls import approval_command
-            message = replace(message, command=approval_command(message.prompt))
+            from .bot_slack_controls import additional_command
+            message = replace(message, command=additional_command(message.prompt))
         return host, message
 
     @staticmethod

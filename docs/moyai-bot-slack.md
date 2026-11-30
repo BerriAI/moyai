@@ -53,6 +53,9 @@ thread. Targeted replies resume only that child under the original requester's
 authority. Stopping the root suppresses unsent child questions and prevents
 child resume. Invalid command notices use the existing delivery ledger and only
 an already-authorized task in the same thread; they create no model turn.
+`stop` and `status` currently address the thread's root task only. Extra arguments
+are rejected; `stop <child ID>` must never silently stop a different task.
+Stopping active child execution from Slack remains a separate missing control.
 
 The dispatcher is now wired into the existing coordinator ownership lifetime
 and the standalone/local-rehearsal lifespan in this local branch. Its input,
