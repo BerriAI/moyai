@@ -39,17 +39,39 @@ async def bot_schedule(ctx, *, activate=True):
     return bot.bot, migrated, binding
 
 
+async def test_bot_deletion_retires_schedules_and_prevents_occurrence_admission(automations):
+    from types import SimpleNamespace
+
+    from moyai.bot_contracts import BotDelete
+    from moyai.bot_deletion import BotDeletionService
+
+    ctx = automations
+    bot, saved, binding = await bot_schedule(ctx)
+    runtime = SimpleNamespace(database=ctx.product.database, product_automations=ctx.service, product_secrets=None)
+    current = await ctx.product.database.bots.read(ctx.product.actor, bot.id)
+    await BotDeletionService(runtime).request(ctx.product.actor, bot.id, BotDelete(
+        revision=current.revision, request_key="delete-with-schedule", confirm_name=current.name,
+    ))
+    outcome = await automation.occurrence(ctx, saved, binding)
+    assert outcome["status"] != "admitted"
+    assert (await ctx.service.reconcile(saved["id"]))["status"] == "ready"
+    async with ctx.product.database.sessions() as db:
+        retired = await db.get(automation.Binding, saved["id"])
+        assert retired.state == "deleted" and json.loads(retired.schedule_ids) == []
+
+
 async def member(ctx, bot, *, use=False, configure=False):
     user_id = "google:" + uuid4().hex
+    email = user_id.removeprefix("google:") + "@example.test"
     async with ctx.product.source.begin() as db:
         await db.execute(text(
             "INSERT INTO moyai.users VALUES (:id,'google',:email,'Member',NULL,'c','u')"
-        ), {"id": user_id, "email": user_id.removeprefix("google:") + "@example.test"})
+        ), {"id": user_id, "email": email})
     principal = await ctx.product.adapter.current(user_id)
     async with ctx.product.database.sessions.begin() as db:
         actor = await ctx.product.adapter.project_native_user(db, principal)
     await ctx.product.database.bots.set_member(ctx.product.actor, bot.id, BotMemberEdit(
-        revision=bot.revision, username=actor.username,
+        revision=bot.revision, username=email,
         permissions=BotPermissions(can_use=use, can_configure=configure),
         acknowledge_history=True,
     ))

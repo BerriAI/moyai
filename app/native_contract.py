@@ -9,8 +9,8 @@ import hashlib
 import re
 
 CORE_IDENTITY = "pydantic-v1"
-# Bot-owned credential handles require the same authority checks in all roles.
-NATIVE_PROTOCOL_REVISION = 23
+# Bot inbox adds a replay-gated SDK tool and its durable notice receipts.
+NATIVE_PROTOCOL_REVISION = 25
 FRAMEWORK_VERSIONS = {
     "pydantic-ai": "2.55.0",
     "pydantic-ai-harness": "0.55.0",

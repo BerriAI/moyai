@@ -333,6 +333,25 @@ class ProductAutomationService:
             "SELECT pg_advisory_xact_lock(726941, CAST(to_regnamespace(:schema) AS oid)::int)"
         ), {"schema": self.schema})
 
+    async def retire_bot(self, db: AsyncSession, bot_id: str) -> None:
+        """Called under the canonical writer and bot lock by irreversible deletion."""
+        rows = (await db.execute(text(
+            f"SELECT * FROM {self._table('automations')} "
+            "WHERE definition::jsonb->>'bot_id'=:bot ORDER BY id FOR UPDATE"
+        ), {"bot": bot_id})).mappings().all()
+        for row in rows:
+            definition = _definition(dict(row))
+            definition.name, definition.prompt = "Deleted bot automation", "Deleted bot."
+            revision = await self._store_definition(db, row["id"], row["owner_id"], definition, row["revision"])
+            binding = await db.get(Binding, row["id"])
+            if binding is not None:
+                binding.generation += 1
+                binding.source_revision = revision
+                binding.definition_digest = definition_digest(definition)
+                binding.state, binding.sync_state = "deleted", "pending"
+                binding.last_error, binding.updated_at = "", now()
+        # The normal durable sync dispatcher removes the tracked Temporal schedules.
+
     async def _row(self, db: AsyncSession, identity: str) -> dict[str, Any]:
         if not re.fullmatch(AUTOMATION_ID, identity):
             raise HTTPException(404, "Automation not found.")
