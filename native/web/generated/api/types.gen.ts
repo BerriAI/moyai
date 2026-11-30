@@ -3159,9 +3159,13 @@ export type BotMemberEdit = {
      */
     revision: number;
     /**
+     * User Id
+     */
+    user_id?: string | null;
+    /**
      * Username
      */
-    username: string;
+    username?: string | null;
 };
 
 /**
@@ -3529,6 +3533,10 @@ export type BotSharing = {
      * Exposure
      */
     exposure: Array<string>;
+    /**
+     * Member Lookup
+     */
+    member_lookup: 'email' | 'username';
     /**
      * Members
      */

@@ -62,15 +62,16 @@ async def test_bot_deletion_retires_schedules_and_prevents_occurrence_admission(
 
 async def member(ctx, bot, *, use=False, configure=False):
     user_id = "google:" + uuid4().hex
+    email = user_id.removeprefix("google:") + "@example.test"
     async with ctx.product.source.begin() as db:
         await db.execute(text(
             "INSERT INTO moyai.users VALUES (:id,'google',:email,'Member',NULL,'c','u')"
-        ), {"id": user_id, "email": user_id.removeprefix("google:") + "@example.test"})
+        ), {"id": user_id, "email": email})
     principal = await ctx.product.adapter.current(user_id)
     async with ctx.product.database.sessions.begin() as db:
         actor = await ctx.product.adapter.project_native_user(db, principal)
     await ctx.product.database.bots.set_member(ctx.product.actor, bot.id, BotMemberEdit(
-        revision=bot.revision, username=actor.username,
+        revision=bot.revision, username=email,
         permissions=BotPermissions(can_use=use, can_configure=configure),
         acknowledge_history=True,
     ))

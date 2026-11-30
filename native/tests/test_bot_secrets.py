@@ -170,7 +170,7 @@ async def test_only_configurers_manage_secrets_and_never_read_values(credentials
     assert denied.value.status_code == 403
     current = await f.product.database.bots.read(f.product.actor, state.bot.id)
     await f.product.database.bots.set_member(f.product.actor, state.bot.id, BotMemberEdit(
-        revision=current.revision, username=state.member.username, permissions=BotPermissions(can_configure=True),
+        revision=current.revision, user_id=state.member.id, permissions=BotPermissions(can_configure=True),
         acknowledge_history=True,
     ))
     view = await state.library.listing(state.member, state.bot.id)

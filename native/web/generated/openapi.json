@@ -5847,16 +5847,35 @@
             "title": "Revision",
             "type": "integer"
           },
+          "user_id": {
+            "anyOf": [
+              {
+                "maxLength": 512,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "User Id"
+          },
           "username": {
-            "maxLength": 200,
-            "minLength": 1,
-            "title": "Username",
-            "type": "string"
+            "anyOf": [
+              {
+                "maxLength": 254,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Username"
           }
         },
         "required": [
           "revision",
-          "username",
           "permissions"
         ],
         "title": "BotMemberEdit",
@@ -6442,6 +6461,15 @@
             "title": "Exposure",
             "type": "array"
           },
+          "member_lookup": {
+            "default": "username",
+            "enum": [
+              "email",
+              "username"
+            ],
+            "title": "Member Lookup",
+            "type": "string"
+          },
           "members": {
             "items": {
               "$ref": "#/components/schemas/BotMember"
@@ -6458,7 +6486,8 @@
           "bot_id",
           "revision",
           "members",
-          "exposure"
+          "exposure",
+          "member_lookup"
         ],
         "title": "BotSharing",
         "type": "object"

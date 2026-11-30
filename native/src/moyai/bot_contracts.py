@@ -186,16 +186,20 @@ class BotSharing(BotOutput):
     revision: int
     members: list[BotMember]
     exposure: list[str]
+    member_lookup: Literal["email", "username"] = "username"
 
 
 class BotMemberEdit(BotInput):
     revision: int = Field(ge=1)
-    username: str = Field(min_length=1, max_length=200)
+    username: str | None = Field(default=None, min_length=1, max_length=254)
+    user_id: str | None = Field(default=None, min_length=1, max_length=512)
     permissions: BotPermissions
     acknowledge_history: bool = False
 
     @model_validator(mode="after")
     def some_permission(self):
+        if (self.username is None) == (self.user_id is None):
+            raise ValueError("Provide a sign-in name to add someone, or a user ID to edit existing access.")
         if not any(self.permissions.model_dump().values()):
             raise ValueError("Choose a permission, or remove this person's access.")
         return self
