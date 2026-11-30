@@ -17,7 +17,7 @@ with workflow.unsafe.imports_passed_through():
     from app.automation_sources import IDENTIFIER, example, normalize
     from app.automation_webhook_auth import MAX_BODY, verify_webhook
     from fastapi import APIRouter, HTTPException, Request
-    from pydantic import BaseModel, ConfigDict, Field, SecretStr
+    from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
     from sqlalchemy import func, or_, select, text
     from temporalio.client import WorkflowExecutionStatus
     from temporalio.exceptions import WorkflowAlreadyStartedError
@@ -26,6 +26,7 @@ with workflow.unsafe.imports_passed_through():
     from ..models import Message, Session, Turn, now
     from ..product_config import CORE_IDENTITY
     from ..product_identity import ProductGrant
+    from . import product_automation_attention_events as attention_events
     from .product_automation_context_models import ProductAutomationEventCursor as Cursor
     from .product_automation_context_models import ProductAutomationExecutionContext as ExecutionContext
     from .product_automation_models import ProductAutomationBinding as Binding
@@ -251,7 +252,10 @@ class ProductAutomationEvents:
             raise HTTPException(409, "The event authority snapshot is inconsistent.")
         await self.validate_authority(db, binding, definition, context["events"])
 
-    async def _eligible(self, db: AsyncSession, row: dict, binding: Binding | None, definition: Definition) -> bool:
+    async def _eligible(
+        self, db: AsyncSession, row: dict, binding: Binding | None, definition: Definition,
+        *, hint: attention_events.AttentionHint | None = None,
+    ) -> bool:
         from .product_automations import definition_digest
         if not binding or (
             binding.state != "active" or binding.sync_state not in {"ready", "pending"}
@@ -261,8 +265,13 @@ class ProductAutomationEvents:
         ):
             return False
         try:
-            await self.service.identity.authorize_admission(db, ProductGrant(binding.owner_id, binding.authority_version))
-            await self._saved_authority(db, binding, definition)
+            principal = await self.service.identity.authorize_admission(
+                db, ProductGrant(binding.owner_id, binding.authority_version),
+            )
+            if hint is not None:
+                await attention_events.authorized_account(self.service, db, binding, definition, hint, principal)
+            else:
+                await self._saved_authority(db, binding, definition)
         except (HTTPException, ValueError):
             return False
         return True
@@ -428,8 +437,19 @@ class ProductAutomationEvents:
         await self.service.identity.require_current(grant)
         return {"matches": context is not None, "context": context, "started": False}
 
+    async def accept_attention_hint(
+        self, db: AsyncSession, automation_id: str, connection_id: str,
+        connection_revision: int, account_key: str,
+    ) -> str:
+        """Internal only: caller verifies the callback and already holds _writer."""
+        return await attention_events.accept(
+            self, db, automation_id, connection_id, connection_revision, account_key,
+        )
+
     async def accept_in(self, db: AsyncSession, row: dict, delivery: str, context: dict | None) -> str:
         from .product_automations import _definition
+        if context is not None and context.get("provider") == attention_events.PROVIDER:
+            raise ValueError("Account change hints require their internal admission interface.")
         service = self.service
         key = "event:" + row["id"] + ":" + hashlib.sha256(delivery.encode()).hexdigest()
         table = service._table("automation_events")
@@ -698,6 +718,15 @@ class ProductAutomationEvents:
             binding = await db.get(Binding, row["id"])
             definition, context = _definition(row), json.loads(event["context"])
             trigger_id = next(iter(context.get("matched_trigger_ids", [])), "")
+            hint = None
+            invalid_hint = False
+            if context.get("provider") == attention_events.PROVIDER:
+                trigger_id = attention_events.PROVIDER
+                try:
+                    hint = attention_events.AttentionHint.model_validate(context)
+                    invalid_hint = not occurrence.startswith(attention_events.PREFIX)
+                except ValidationError:
+                    invalid_hint = True
 
             async def settled(status: str, detail: str, session=None, turn=None) -> dict:
                 if binding:
@@ -714,12 +743,14 @@ class ProductAutomationEvents:
                 ), {"key": occurrence, "status": status, "detail": detail})
                 return result
 
+            if invalid_hint:
+                return await settled("skipped", "Invalid internal account change hint.")
             if context.get("provider") == "session" and not await self._human_session(db, context.get("native_session_id", "")):
                 return await settled("ignored", "Source session is no longer eligible for shared export.")
             if (
                 row["revision"] != event["revision"] or not binding
                 or context.get("native_generation") != binding.generation
-                or not await self._eligible(db, row, binding, definition)
+                or not await self._eligible(db, row, binding, definition, hint=hint)
             ):
                 return await settled("skipped", "Paused, changed or original authority revoked before admission.")
             if datetime.fromisoformat(event["expires_at"]) < datetime.now(UTC):
@@ -728,6 +759,13 @@ class ProductAutomationEvents:
                 return {"status": "waiting"}
             if await service._old_active(db, row["id"]):
                 return {"status": "waiting"}
+            if hint is not None:
+                selected = await attention_events.admit(
+                    service, db, binding, definition, hint, occurrence, event["received_at"],
+                )
+                if selected is None:
+                    return {"status": "waiting"}
+                return await settled("admitted", "Admitted a private account change check.", *selected)
             if definition.queue_events and await db.scalar(select(Turn.id).outerjoin(
                 ProductAutomationTurn, ProductAutomationTurn.turn_id == Turn.id,
             ).join(Occurrence, Occurrence.turn_id == func.coalesce(ProductAutomationTurn.origin_turn_id, Turn.id)).where(
