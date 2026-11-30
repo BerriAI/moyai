@@ -102,6 +102,16 @@ async function open(t, route = "bots/bot-one/general", width = 1440, theme = "da
     const url = new URL(request.request().url()), method = request.request().method();
     const json = (data, status = state.status) => request.fulfill({ status, json: data });
     if (state.status !== 200) return json({ detail: state.status === 403 ? "Access removed." : "Temporarily unavailable." });
+    if (url.pathname === "/api/bots" && method === "POST") {
+      const body = request.request().postDataJSON();
+      state.writes.push(body);
+      if (state.createGate) await state.createGate;
+      if (state.createError) return json({ detail: "Creation unavailable. Try again." }, state.createError);
+      state.instructions = body.instructions;
+      state.bot = { ...state.bot, name: body.name, description: body.description, avatar: body.avatar };
+      return json({ bot: state.bot, instructions: state.instructions, creator_name: "Alex Example" });
+    }
+    if (url.pathname.endsWith("/conversation")) return json({ detail: "Conversation unavailable in this fixture." }, 503);
     if (url.pathname.includes("/secrets")) {
       if (!state.bot.permissions.can_configure) return json({ detail: "Configure access required." }, 403);
       if (method === "GET") return json({ bot_id: state.bot.id, revision: state.bot.revision, available: state.secretsAvailable, items: state.secrets });
@@ -247,13 +257,105 @@ async function open(t, route = "bots/bot-one/general", width = 1440, theme = "da
     return json(state.bot);
   });
   await page.goto(fixture.base + "/#" + route);
-  await page.getByRole("heading", { name: route.split("?")[0] === "bots/work" ? "Bot work" : route === "bots" ? "Bots" : route.endsWith("/secrets") ? "Secrets" : route.endsWith("/usage") ? "Usage & limits" : route.endsWith("/automations") ? "Automations" : route.endsWith("/work") ? "Work" : route.endsWith("/history") ? "Chat history" : route.endsWith("/memory") ? "Memory" : route.endsWith("/models") ? "Agent models" : route.endsWith("/slack") ? "Slack" : /\/(?:access|sharing)$/.test(route) ? "Sharing" : "General", exact: true }).waitFor();
+  const templateTitles = { "qa-engineer": "QA Engineer", "migration-engineer": "Migration Engineer", "data-analyst": "Data Analyst" };
+  const title = route.startsWith("bots/templates") ? (route === "bots/templates" ? "Bot templates" : templateTitles[route.split("/")[2]] || "Template not found")
+    : route.split("?")[0] === "bots/work" ? "Bot work" : route === "bots" ? "Bots" : route.endsWith("/secrets") ? "Secrets" : route.endsWith("/usage") ? "Usage & limits" : route.endsWith("/automations") ? "Automations" : route.endsWith("/work") ? "Work" : route.endsWith("/history") ? "Chat history" : route.endsWith("/memory") ? "Memory" : route.endsWith("/models") ? "Agent models" : route.endsWith("/slack") ? "Slack" : /\/(?:access|sharing)$/.test(route) ? "Sharing" : "General";
+  await page.getByRole("heading", { name: title, exact: true }).waitFor();
   return { page, state };
 }
 
 async function refresh(page) {
   await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
 }
+
+test("bot templates preview full instructions, cancel without creating and retry the same edited copy", async t => {
+  const { page, state } = await open(t, "bots");
+  await page.getByRole("link", { name: "Templates", exact: true }).click();
+  await page.getByRole("link", { name: /QA Engineer/ }).click();
+  const original = await page.getByRole("region", { name: "QA Engineer instructions" }).innerText();
+  assert.ok(original.includes("Do not assume a pull-request trigger is installed."));
+  await page.getByRole("button", { name: "Use template", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Create a bot" });
+  assert.equal(await dialog.getByLabel("Instructions", { exact: true }).inputValue(), original);
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  await dialog.waitFor({ state: "hidden" });
+  assert.equal(state.writes.length, 0);
+  await page.getByRole("button", { name: "Use template", exact: true }).click();
+  await dialog.getByLabel("Name", { exact: true }).fill("Release QA");
+  await dialog.getByLabel("Instructions", { exact: true }).fill(original + "\nOnly test the release branch.");
+  state.createError = 503;
+  await dialog.getByRole("button", { name: "Create bot", exact: true }).click();
+  await dialog.getByRole("alert").waitFor();
+  assert.equal(await dialog.getByLabel("Name", { exact: true }).inputValue(), "Release QA");
+  assert.equal(state.writes.length, 1);
+  const submitted = state.writes[0];
+  assert.deepEqual(Object.keys(submitted).sort(), ["avatar", "description", "instructions", "name", "request_key"]);
+  state.createError = null;
+  await dialog.getByRole("button", { name: "Create bot", exact: true }).click();
+  await page.waitForURL(/#bots\/bot-one\/chat$/);
+  assert.equal(state.writes.length, 2);
+  assert.deepEqual(state.writes[1], submitted);
+  assert.equal(state.bot.shared, false);
+  assert.equal(state.grants.length, 0);
+  assert.equal(state.secrets.length, 0);
+});
+
+test("bot templates do not leak a canceled draft into blank creation and reject unknown links", async t => {
+  const { page, state } = await open(t, "bots/templates/data-analyst");
+  await page.getByRole("button", { name: "Use template", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Create a bot" });
+  await dialog.getByLabel("Name", { exact: true }).fill("Unsaved analyst");
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  await page.getByRole("link", { name: "All templates", exact: true }).click();
+  await page.getByRole("link", { name: "All bots", exact: true }).click();
+  await page.getByRole("button", { name: "Create bot", exact: true }).click();
+  assert.equal(await dialog.getByLabel("Name", { exact: true }).inputValue(), "");
+  assert.equal(await dialog.getByLabel("Instructions", { exact: true }).inputValue(), "");
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  await page.goto(fixture.base + "/#bots/templates/not-a-template");
+  await page.getByRole("heading", { name: "Template not found" }).waitFor();
+  assert.equal(await page.getByRole("button", { name: "Use template" }).count(), 0);
+  assert.equal(state.writes.length, 0);
+});
+
+test("bot template creation cannot redirect a page that has been left", async t => {
+  const { page, state } = await open(t, "bots/templates/migration-engineer");
+  let release;
+  state.createGate = new Promise(resolve => { release = resolve; });
+  await page.getByRole("button", { name: "Use template", exact: true }).click();
+  const posted = page.waitForRequest(request => request.method() === "POST" && new URL(request.url()).pathname === "/api/bots");
+  await page.getByRole("button", { name: "Create bot", exact: true }).click();
+  await posted;
+  await page.getByRole("dialog", { name: "Create a bot" }).getByRole("button", { name: "Cancel", exact: true }).click();
+  await page.getByRole("link", { name: "All templates", exact: true }).click();
+  await page.getByRole("heading", { name: "Bot templates", exact: true }).waitFor();
+  const finished = page.waitForResponse(response => response.request().method() === "POST" && new URL(response.url()).pathname === "/api/bots");
+  release();
+  await (await finished).finished();
+  await page.getByRole("link", { name: /Data Analyst/ }).waitFor();
+  assert.ok(page.url().endsWith("#bots/templates"));
+  assert.equal(state.writes.length, 1);
+});
+
+for (const theme of ["dark", "light"]) for (const width of [1440, 768, 320]) test(`bot templates fit at ${width}px in ${theme}`, async t => {
+  const { page } = await open(t, "bots/templates", width, theme);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  await page.getByRole("link", { name: /Migration Engineer/ }).click();
+  await page.getByRole("region", { name: "Migration Engineer instructions" }).focus();
+  await page.keyboard.press("Tab");
+  await page.getByRole("button", { name: "Use template", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Create a bot" });
+  await dialog.getByLabel("Name", { exact: true }).fill("A-very-long-bot-name-".repeat(5).slice(0, 100));
+  const bounds = await dialog.boundingBox();
+  assert.ok(bounds.x >= 0 && bounds.x + bounds.width <= width + 1);
+  assert.equal(await dialog.evaluate(element => element.scrollWidth <= element.clientWidth), true);
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  await dialog.waitFor({ state: "hidden" });
+  if (process.env.MOYAI_UI_CAPTURE_DIR) {
+    await fs.mkdir(process.env.MOYAI_UI_CAPTURE_DIR, { recursive: true });
+    await page.screenshot({ path: path.join(process.env.MOYAI_UI_CAPTURE_DIR, `bot-templates-${width}-${theme}.png`), fullPage: true });
+  }
+});
 
 test("cross-bot work preserves filters in the route and opens exact sessions", async t => {
   const { page, state } = await open(t, "bots");

@@ -8,9 +8,9 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Textarea } from "@/components/ui/textarea"
 import {
   addBotConnection, listBotConnections, listConnections, revokeBotConnection,
-  controlBot, createBot, getBot, getBotSettings, getBotSharing, listBots, openBotConversation, removeBotMember, setBotMember, updateBotSettings,
+  controlBot, getBot, getBotSettings, getBotSharing, listBots, openBotConversation, removeBotMember, setBotMember, updateBotSettings,
   type BotConnectionAccess, type BotConnections, type ConnectionView,
-  type BotControl, type BotCreate, type BotEdit, type BotList, type BotMember, type BotPermissionsOutput,
+  type BotControl, type BotEdit, type BotList, type BotMember, type BotPermissionsOutput,
   type BotSettings, type BotSharing, type BotSummary,
 } from "../generated/api"
 import { message, useBotRead, useBotWrite, ReadState, ReadNotice } from "./bot-state"
@@ -24,6 +24,8 @@ import { BotAutomationsPage } from "./bot-automations"
 import { BotWorkPage } from "./bot-work"
 import { BotWorkOverview } from "./bot-work-overview"
 import { BotDeleteButton } from "./bot-delete"
+import { CreateBotDialog } from "./bot-create"
+import { BotTemplates } from "./bot-templates"
 import slackLogo from "../assets/slack-logo.svg"
 import "../settings/settings.css"
 import "./bots.css"
@@ -38,6 +40,7 @@ function BotAvatar({ avatar }: { avatar: BotSummary["avatar"] }) {
 
 export function BotsPage({ route, userId, renderConversation }: { route: string; userId: string; renderConversation: (id: string) => ReactNode }) {
   if (route.split("?")[0] === "bots/work") return <BotWorkOverview route={route} />
+  if (route.split("/")[1] === "templates") return <BotTemplates key={route} templateId={route.split("/")[2]} />
   const [, botId, page = "chat"] = route.split("/")
   return botId
     ? <BotPage key={botId} botId={botId} page={page} userId={userId} renderConversation={renderConversation} />
@@ -54,7 +57,8 @@ function BotInventory({ userId }: { userId: string }) {
     && (filter !== "shared" || bot.shared) && `${bot.name} ${bot.description}`.toLowerCase().includes(query.toLowerCase()))
   return <section className="bots-inventory">
     <header className="bots-heading"><div><h1 ref={heading} tabIndex={-1}>Bots</h1><p>Give each bot a purpose, instructions, and its own access.</p></div>
-      <div className="bot-actions"><Button variant="outline" asChild><a href="#bots/work"><ListTodo />All bot work</a></Button>
+      <div className="bot-actions"><Button variant="outline" asChild><a href="#bots/templates"><FileText />Templates</a></Button>
+        <Button variant="outline" asChild><a href="#bots/work"><ListTodo />All bot work</a></Button>
         <Button onClick={() => setCreating(true)}><Plus />Create bot</Button></div></header>
     <BotSlackCallbackNotice />
     <div className="bots-toolbar">
@@ -75,29 +79,6 @@ function BotInventory({ userId }: { userId: string }) {
         {(query || filter !== "all") && <Button variant="outline" onClick={() => { setQuery(""); setFilter("all") }}>Clear filters</Button>}</div>}
     <CreateBotDialog open={creating} onClose={() => setCreating(false)} />
   </section>
-}
-
-function CreateBotDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
-  return <Dialog open={open} onOpenChange={value => { if (!value) onClose() }}>
-    <DialogContent className="native-settings-dialog">
-      <DialogHeader><DialogTitle>Create a bot</DialogTitle><DialogDescription>Your bot starts private. Give it a clear purpose and share it later.</DialogDescription></DialogHeader>
-      {open && <CreateBotForm onClose={onClose} />}
-    </DialogContent>
-  </Dialog>
-}
-
-function CreateBotForm({ onClose }: { onClose: () => void }) {
-  const [draft, setDraft] = useState<BotCreate>(() => ({ request_key: crypto.randomUUID(), name: "", description: "", instructions: "", avatar: "moyai" }))
-  const write = useBotWrite(), id = useId()
-  return <form onSubmit={event => { event.preventDefault(); void write.run(() => createBot({ body: draft }), ({ data }) => { onClose(); openBot(data.bot.id) }) }}>
-    <div className="ns-fields">
-      <div className="ns-field"><label htmlFor={`${id}-name`}>Name</label><Input id={`${id}-name`} autoFocus required maxLength={100} placeholder="Release helper" value={draft.name} onChange={e => setDraft({ ...draft, name: e.target.value })} /></div>
-      <div className="ns-field"><label htmlFor={`${id}-purpose`}>Purpose</label><Input id={`${id}-purpose`} maxLength={1000} placeholder="Keep our releases on track" value={draft.description} onChange={e => setDraft({ ...draft, description: e.target.value })} /></div>
-      <div className="ns-field"><label htmlFor={`${id}-instructions`}>Instructions</label><Textarea id={`${id}-instructions`} maxLength={32000} placeholder="What should this bot do, and when should it ask you?" value={draft.instructions} onChange={e => setDraft({ ...draft, instructions: e.target.value })} /></div>
-    </div>
-    {write.error && <p role="alert">{write.error}</p>}
-    <div className="ns-dialog-actions"><Button type="button" variant="outline" onClick={onClose}>Cancel</Button><Button disabled={write.busy || !draft.name.trim()}>{write.busy ? "Creating…" : "Create bot"}</Button></div>
-  </form>
 }
 
 function BotChat({ bot, renderConversation }: { bot: BotSummary; renderConversation: (id: string) => ReactNode }) {
