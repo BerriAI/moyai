@@ -54,6 +54,7 @@ class BotSummary(BotOutput):
     revision: int
     permissions: BotPermissions
     can_archive: bool
+    can_manage_usage: bool = False
     shared: bool
     created_at: str
     updated_at: str

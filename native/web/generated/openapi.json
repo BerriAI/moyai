@@ -5045,6 +5045,34 @@
         "title": "BillingUserTotals",
         "type": "object"
       },
+      "BotBudgetEdit": {
+        "additionalProperties": false,
+        "properties": {
+          "limit_usd": {
+            "anyOf": [
+              {
+                "pattern": "^(0|[1-9][0-9]{0,8})(\\.[0-9]{1,6})?$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Limit Usd"
+          },
+          "revision": {
+            "minimum": 1.0,
+            "title": "Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "revision",
+          "limit_usd"
+        ],
+        "title": "BotBudgetEdit",
+        "type": "object"
+      },
       "BotChatHistory": {
         "additionalProperties": false,
         "properties": {
@@ -6240,6 +6268,11 @@
             "title": "Can Archive",
             "type": "boolean"
           },
+          "can_manage_usage": {
+            "default": false,
+            "title": "Can Manage Usage",
+            "type": "boolean"
+          },
           "created_at": {
             "title": "Created At",
             "type": "string"
@@ -6295,11 +6328,131 @@
           "revision",
           "permissions",
           "can_archive",
+          "can_manage_usage",
           "shared",
           "created_at",
           "updated_at"
         ],
         "title": "BotSummary",
+        "type": "object"
+      },
+      "BotUsage": {
+        "additionalProperties": false,
+        "properties": {
+          "bot_id": {
+            "title": "Bot Id",
+            "type": "string"
+          },
+          "currency": {
+            "const": "USD",
+            "default": "USD",
+            "title": "Currency",
+            "type": "string"
+          },
+          "daily": {
+            "items": {
+              "$ref": "#/components/schemas/BotUsageDay"
+            },
+            "title": "Daily",
+            "type": "array"
+          },
+          "in_flight_requests": {
+            "title": "In Flight Requests",
+            "type": "integer"
+          },
+          "limit_supported": {
+            "title": "Limit Supported",
+            "type": "boolean"
+          },
+          "limit_usd": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Limit Usd"
+          },
+          "models": {
+            "items": {
+              "$ref": "#/components/schemas/BillingModelTotals"
+            },
+            "title": "Models",
+            "type": "array"
+          },
+          "resets_at": {
+            "title": "Resets At",
+            "type": "string"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          },
+          "start_at": {
+            "title": "Start At",
+            "type": "string"
+          },
+          "state": {
+            "enum": [
+              "unlimited",
+              "available",
+              "reached",
+              "awaiting_prices"
+            ],
+            "title": "State",
+            "type": "string"
+          },
+          "timezone": {
+            "const": "UTC",
+            "default": "UTC",
+            "title": "Timezone",
+            "type": "string"
+          },
+          "total": {
+            "$ref": "#/components/schemas/BillingTotals"
+          },
+          "unsettled_requests": {
+            "title": "Unsettled Requests",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "bot_id",
+          "revision",
+          "start_at",
+          "resets_at",
+          "timezone",
+          "currency",
+          "limit_usd",
+          "limit_supported",
+          "state",
+          "total",
+          "in_flight_requests",
+          "unsettled_requests",
+          "daily",
+          "models"
+        ],
+        "title": "BotUsage",
+        "type": "object"
+      },
+      "BotUsageDay": {
+        "additionalProperties": false,
+        "properties": {
+          "date": {
+            "title": "Date",
+            "type": "string"
+          },
+          "total": {
+            "$ref": "#/components/schemas/BillingTotals"
+          }
+        },
+        "required": [
+          "date",
+          "total"
+        ],
+        "title": "BotUsageDay",
         "type": "object"
       },
       "BotWorkItem": {
@@ -24854,6 +25007,94 @@
           }
         },
         "summary": "Setup"
+      }
+    },
+    "/api/bots/{bot_id}/usage": {
+      "get": {
+        "operationId": "getBotUsage",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "bot_id",
+            "required": true,
+            "schema": {
+              "title": "Bot Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotUsage"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Bot Usage"
+      }
+    },
+    "/api/bots/{bot_id}/usage/limit": {
+      "put": {
+        "operationId": "setBotUsageLimit",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "bot_id",
+            "required": true,
+            "schema": {
+              "title": "Bot Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BotBudgetEdit"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotUsage"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Set Usage Limit"
       }
     },
     "/api/bots/{bot_id}/work": {

@@ -2680,6 +2680,20 @@ export type BillingUserTotals = {
 };
 
 /**
+ * BotBudgetEdit
+ */
+export type BotBudgetEdit = {
+    /**
+     * Limit Usd
+     */
+    limit_usd: string | null;
+    /**
+     * Revision
+     */
+    revision: number;
+};
+
+/**
  * BotChatHistory
  */
 export type BotChatHistory = {
@@ -3420,6 +3434,10 @@ export type BotSummary = {
      */
     can_archive: boolean;
     /**
+     * Can Manage Usage
+     */
+    can_manage_usage: boolean;
+    /**
      * Created At
      */
     created_at: string;
@@ -3456,6 +3474,76 @@ export type BotSummary = {
      * Updated At
      */
     updated_at: string;
+};
+
+/**
+ * BotUsage
+ */
+export type BotUsage = {
+    /**
+     * Bot Id
+     */
+    bot_id: string;
+    /**
+     * Currency
+     */
+    currency: 'USD';
+    /**
+     * Daily
+     */
+    daily: Array<BotUsageDay>;
+    /**
+     * In Flight Requests
+     */
+    in_flight_requests: number;
+    /**
+     * Limit Supported
+     */
+    limit_supported: boolean;
+    /**
+     * Limit Usd
+     */
+    limit_usd: string | null;
+    /**
+     * Models
+     */
+    models: Array<BillingModelTotals>;
+    /**
+     * Resets At
+     */
+    resets_at: string;
+    /**
+     * Revision
+     */
+    revision: number;
+    /**
+     * Start At
+     */
+    start_at: string;
+    /**
+     * State
+     */
+    state: 'unlimited' | 'available' | 'reached' | 'awaiting_prices';
+    /**
+     * Timezone
+     */
+    timezone: 'UTC';
+    total: BillingTotals;
+    /**
+     * Unsettled Requests
+     */
+    unsettled_requests: number;
+};
+
+/**
+ * BotUsageDay
+ */
+export type BotUsageDay = {
+    /**
+     * Date
+     */
+    date: string;
+    total: BillingTotals;
 };
 
 /**
@@ -14605,6 +14693,66 @@ export type GetBotSlackSetupResponses = {
 };
 
 export type GetBotSlackSetupResponse = GetBotSlackSetupResponses[keyof GetBotSlackSetupResponses];
+
+export type GetBotUsageData = {
+    body?: never;
+    path: {
+        /**
+         * Bot Id
+         */
+        bot_id: string;
+    };
+    query?: never;
+    url: '/api/bots/{bot_id}/usage';
+};
+
+export type GetBotUsageErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type GetBotUsageError = GetBotUsageErrors[keyof GetBotUsageErrors];
+
+export type GetBotUsageResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotUsage;
+};
+
+export type GetBotUsageResponse = GetBotUsageResponses[keyof GetBotUsageResponses];
+
+export type SetBotUsageLimitData = {
+    body: BotBudgetEdit;
+    path: {
+        /**
+         * Bot Id
+         */
+        bot_id: string;
+    };
+    query?: never;
+    url: '/api/bots/{bot_id}/usage/limit';
+};
+
+export type SetBotUsageLimitErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type SetBotUsageLimitError = SetBotUsageLimitErrors[keyof SetBotUsageLimitErrors];
+
+export type SetBotUsageLimitResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotUsage;
+};
+
+export type SetBotUsageLimitResponse = SetBotUsageLimitResponses[keyof SetBotUsageLimitResponses];
 
 export type ListBotWorkData = {
     body?: never;

@@ -280,6 +280,12 @@ class BotExecution:
         source: Literal["web", "slack", "automation"], fingerprint: str, slack: BotSlackSource | None = None,
     ) -> AdmittedBotInput:
         """Capture bot configuration and grants after the adapter admits its source."""
+        from .bot_usage import BotBudgetReached, BotUsageService
+
+        try:
+            await BotUsageService(self.database).check(db, bot.id)
+        except BotBudgetReached as error:
+            raise HTTPException(409, str(error)) from None
         state = await db.get(BotRuntimeState, bot.id)
         link = await db.get(BotSession, session.id)
         if state is None or link is None or link.bot_id != bot.id or link.generation != state.generation:

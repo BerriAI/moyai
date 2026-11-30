@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from "react"
-import { Archive, ArrowLeft, ChevronRight, Code2, Compass, Cpu, FileText, History, CalendarClock, ListTodo, LockKeyhole, MessageSquare, Plus, Search, Settings2, Sparkles, Users, X } from "lucide-react"
+import { Archive, ArrowLeft, ChevronRight, Code2, Compass, Cpu, Gauge, FileText, History, CalendarClock, ListTodo, LockKeyhole, MessageSquare, Plus, Search, Settings2, Sparkles, Users, X } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
@@ -16,6 +16,7 @@ import {
 import { message, useBotRead, useBotWrite, ReadState, ReadNotice } from "./bot-state"
 import { BotSlackCallbackNotice, BotSlackPage } from "./bot-slack"
 import { BotModelsPage } from "./bot-models"
+import { BotUsagePage } from "./bot-usage"
 import { BotMemoryPage } from "./bot-memory"
 import { BotHistoryPage } from "./bot-history"
 import { BotAutomationsPage } from "./bot-automations"
@@ -117,7 +118,7 @@ function BotPage({ botId, page, userId, renderConversation }: { botId: string; p
   const read = useBotRead(botId, async signal => (await getBot({ path: { bot_id: botId }, signal })).data)
   const heading = useRef<HTMLHeadingElement>(null)
   const sharingPage = page === "sharing" || page === "access"
-  const title = page === "automations" ? "Automations" : page === "work" ? "Work" : page === "history" ? "Chat history" : page === "memory" ? "Memory" : page === "models" ? "Agent models" : page === "slack" ? "Slack" : sharingPage ? "Sharing" : "General"
+  const title = page === "usage" ? "Usage & limits" : page === "automations" ? "Automations" : page === "work" ? "Work" : page === "history" ? "Chat history" : page === "memory" ? "Memory" : page === "models" ? "Agent models" : page === "slack" ? "Slack" : sharingPage ? "Sharing" : "General"
   useEffect(() => {
     if (page !== "chat") { document.title = `${title} · ${read.data?.name || "Bot"} · Moyai`; heading.current?.focus() }
   }, [botId, page, Boolean(read.data)])
@@ -134,8 +135,9 @@ function BotPage({ botId, page, userId, renderConversation }: { botId: string; p
         <nav className="ns-navigation open" aria-label="Bot settings">
           {bot.permissions.can_use && <a href={`#bots/${botId}/chat`}><MessageSquare size={17} />Chat</a>}
           {bot.permissions.can_use && <a href={`#bots/${botId}/work`} aria-current={page === "work" ? "page" : undefined}><ListTodo size={17} />Work</a>}
-          <a href={`#bots/${botId}/general`} aria-current={!sharingPage && !["slack", "models", "memory", "history", "work", "automations"].includes(page) ? "page" : undefined}><Settings2 size={17} />General</a>
+          <a href={`#bots/${botId}/general`} aria-current={!sharingPage && !["slack", "models", "memory", "history", "work", "automations", "usage"].includes(page) ? "page" : undefined}><Settings2 size={17} />General</a>
           {bot.permissions.can_configure && <a href={`#bots/${botId}/automations`} aria-current={page === "automations" ? "page" : undefined}><CalendarClock size={17} />Automations</a>}
+          {bot.can_manage_usage && <a href={`#bots/${botId}/usage`} aria-current={page === "usage" ? "page" : undefined}><Gauge size={17} />Usage &amp; limits</a>}
           {bot.permissions.can_configure && <a href={`#bots/${botId}/models`} aria-current={page === "models" ? "page" : undefined}><Cpu size={17} />Agent models</a>}
           {bot.permissions.can_use && <a href={`#bots/${botId}/memory`} aria-current={page === "memory" ? "page" : undefined}><FileText size={17} />Memory</a>}
           {bot.permissions.can_use && <a href={`#bots/${botId}/history`} aria-current={page === "history" ? "page" : undefined}><History size={17} />Chat history</a>}
@@ -146,7 +148,11 @@ function BotPage({ botId, page, userId, renderConversation }: { botId: string; p
     <div className="ns-main"><div className="ns-content">
       <header className="bots-heading"><h1 ref={heading} tabIndex={-1}>{title}</h1><Button variant="ghost" size="icon" aria-label="Close bot settings" onClick={() => { location.hash = bot?.permissions.can_use ? `bots/${botId}/chat` : "bots" }}><X /></Button></header>
       {bot && <ReadNotice error={read.error} retry={read.refresh} />}
-      {!bot ? <ReadState error={read.error} retry={read.refresh} /> : page === "automations"
+      {!bot ? <ReadState error={read.error} retry={read.refresh} /> : page === "usage"
+        ? bot.can_manage_usage
+          ? <BotUsagePage key={`${botId}:usage`} bot={bot} onChanged={read.refresh} onAccessLost={read.clear} />
+          : <p role="alert">Only this bot’s creator and administrators can view usage or manage limits.</p>
+        : page === "automations"
         ? bot.permissions.can_configure
           ? <BotAutomationsPage key={`${botId}:automations`} bot={bot} />
           : <p role="alert">You do not have permission to configure this bot’s automations.</p>

@@ -9,9 +9,9 @@ import hashlib
 import re
 
 CORE_IDENTITY = "pydantic-v1"
-# Bot schedule tools preserve bot ownership and SDK-approved resume provenance.
-# Older roles must not process their approved mutations as personal schedules.
-NATIVE_PROTOCOL_REVISION = 21
+# Bot-wide model budgets must be enforced at every inference admission.
+# Older brokers must not silently ignore the current financial policy.
+NATIVE_PROTOCOL_REVISION = 22
 FRAMEWORK_VERSIONS = {
     "pydantic-ai": "2.55.0",
     "pydantic-ai-harness": "0.55.0",

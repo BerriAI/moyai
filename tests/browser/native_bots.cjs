@@ -12,6 +12,9 @@ async function open(t, route = "bots/bot-one/general", width = 1440, theme = "da
   fixture.reset();
   const state = {
     automations: [], automationWrites: [], automationStatus: 200,
+    usage: { limit_usd: "5", state: "available", limit_supported: true, start_at: "2026-11-01T00:00:00Z", resets_at: "2026-12-01T00:00:00Z",
+      timezone: "UTC", currency: "USD", total: { requests: 12, priced_requests: 11, cost_usd_exact: "1.250000001", pricing_status: "partial" },
+      in_flight_requests: 1, unsettled_requests: 0, daily: [], models: [], },
     status: 200, writes: [], instructions: "Ask before publishing.",
     models: { coordinator_model: "test", child_model: null, available_models: ["test", "coordinator", "child"] },
     work: { items: [
@@ -38,7 +41,7 @@ async function open(t, route = "bots/bot-one/general", width = 1440, theme = "da
     ], next_cursor: null } },
     bot: {
       id: "bot-one", owner_id: "viewer", name: "Release helper", description: "Follow releases.", avatar: "moyai",
-      state: "active", revision: 1, shared: false, can_archive: true,
+      state: "active", revision: 1, shared: false, can_archive: true, can_manage_usage: true,
       permissions: { can_use: true, can_configure: true, can_share: true },
       created_at: "2026-11-28T20:00:00Z", updated_at: "2026-11-28T20:00:00Z",
     },
@@ -81,6 +84,17 @@ async function open(t, route = "bots/bot-one/general", width = 1440, theme = "da
     const url = new URL(request.request().url()), method = request.request().method();
     const json = (data, status = state.status) => request.fulfill({ status, json: data });
     if (state.status !== 200) return json({ detail: state.status === 403 ? "Access removed." : "Temporarily unavailable." });
+    if (url.pathname.includes("/usage")) {
+      if (state.usageError) return json({ detail: "Financial access unavailable." }, state.usageError);
+      if (method === "PUT") {
+        const edit = request.request().postDataJSON(); state.writes.push(edit);
+        if (edit.revision !== state.bot.revision) return json({ detail: "This bot changed. Refresh it before saving." }, 409);
+        state.bot.revision += 1; state.usage.limit_usd = edit.limit_usd;
+      }
+      const value = structuredClone({ ...state.usage, bot_id: state.bot.id, revision: state.bot.revision });
+      if (state.usageGate) await state.usageGate;
+      return json(value);
+    }
     if (url.pathname.endsWith("/work")) {
       if (state.workError) return json({ detail: "Work could not be loaded." }, state.workError);
       const view = url.searchParams.get("view");
@@ -189,7 +203,7 @@ async function open(t, route = "bots/bot-one/general", width = 1440, theme = "da
     return json(state.bot);
   });
   await page.goto(fixture.base + "/#" + route);
-  await page.getByRole("heading", { name: route === "bots" ? "Bots" : route.endsWith("/automations") ? "Automations" : route.endsWith("/work") ? "Work" : route.endsWith("/history") ? "Chat history" : route.endsWith("/memory") ? "Memory" : route.endsWith("/models") ? "Agent models" : route.endsWith("/slack") ? "Slack" : /\/(?:access|sharing)$/.test(route) ? "Sharing" : "General", exact: true }).waitFor();
+  await page.getByRole("heading", { name: route === "bots" ? "Bots" : route.endsWith("/usage") ? "Usage & limits" : route.endsWith("/automations") ? "Automations" : route.endsWith("/work") ? "Work" : route.endsWith("/history") ? "Chat history" : route.endsWith("/memory") ? "Memory" : route.endsWith("/models") ? "Agent models" : route.endsWith("/slack") ? "Slack" : /\/(?:access|sharing)$/.test(route) ? "Sharing" : "General", exact: true }).waitFor();
   return { page, state };
 }
 
@@ -859,3 +873,74 @@ for (const theme of ["dark", "light"]) for (const width of [1440, 768, 320]) tes
   await page.getByRole("button", { name: "Clear search" }).click();
   await page.getByRole("button", { name: "Manage Release check" }).waitFor();
 });
+
+test("Bot usage preserves an exact limit draft, fences stale writes, and clears financial access", async t => {
+  const { page, state } = await open(t, "bots/bot-one/usage");
+  const field = page.getByRole("textbox", { name: "Limit in USD", exact: true });
+  await field.fill("0.123456");
+  state.bot.revision += 1;
+  await refresh(page);
+  await page.getByRole("button", { name: "Load latest limit" }).waitFor();
+  assert.equal(await field.inputValue(), "0.123456");
+  assert.equal(await page.getByRole("button", { name: "Save limit" }).isEnabled(), false);
+  await page.getByRole("button", { name: "Load latest limit" }).click();
+  await field.fill("0");
+  await field.press("Enter");
+  await page.getByText("Saved", { exact: true }).waitFor();
+  assert.deepEqual(state.writes, [{ revision: 2, limit_usd: "0" }]);
+  state.usageError = 404;
+  await refresh(page);
+  await page.getByText("Financial access unavailable.").waitFor();
+  assert.equal(await field.count(), 0);
+  assert.equal(await page.getByText("$1.25", { exact: true }).count(), 0);
+});
+
+test("Bot usage rejects invalid amounts, shows unknown prices, and cannot restore a departed page", async t => {
+  const { page, state } = await open(t, "bots/bot-one/usage");
+  const field = page.getByRole("textbox", { name: "Limit in USD", exact: true });
+  await field.fill("1e9");
+  assert.equal(await page.getByRole("button", { name: "Save limit" }).isEnabled(), false);
+  await field.fill("");
+  await page.getByRole("button", { name: "Save limit" }).click();
+  await page.getByText("Saved", { exact: true }).waitFor();
+  assert.equal(state.writes[0].limit_usd, null);
+  state.usage.total.cost_usd_exact = null;
+  state.usage.total.pricing_status = "unpriced";
+  state.usage.state = "awaiting_prices";
+  state.usage.unsettled_requests = 2;
+  await page.getByRole("button", { name: "Refresh usage" }).click();
+  await page.getByText("Not priced", { exact: true }).waitFor();
+  await page.getByText("Waiting for prices", { exact: true }).waitFor();
+  let release;
+  state.usageGate = new Promise(resolve => { release = resolve; });
+  await page.getByRole("button", { name: "Refresh usage" }).click();
+  await page.getByRole("link", { name: "General", exact: true }).click();
+  release();
+  await page.getByRole("heading", { name: "General", exact: true }).waitFor();
+  assert.equal(await field.count(), 0);
+});
+
+test("Shared configuration alone cannot render the bot financial page", async t => {
+  const { page, state } = await open(t);
+  state.bot.can_manage_usage = false;
+  state.bot.owner_id = "another-person";
+  await refresh(page);
+  await page.waitForFunction(() => !document.querySelector('a[href$="/usage"]'));
+  await page.goto(fixture.base + "/#bots/bot-one/usage");
+  await page.getByText("Only this bot’s creator and administrators can view usage or manage limits.").waitFor();
+  assert.equal(await page.getByRole("textbox", { name: "Limit in USD" }).count(), 0);
+});
+
+for (const theme of ["dark", "light"]) for (const width of [1440, 768, 320]) {
+  test(`Bot usage is readable and keyboard accessible at ${width}px in ${theme}`, async t => {
+    const { page } = await open(t, "bots/bot-one/usage", width, theme);
+    const field = page.getByRole("textbox", { name: "Limit in USD", exact: true });
+    await field.waitFor();
+    await field.focus();
+    await field.press("Tab");
+    assert.equal(await page.getByRole("button", { name: "Save limit" }).evaluate(el => el === document.activeElement), true);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    await page.getByText("$1.25", { exact: true }).waitFor();
+    assert.equal(await field.evaluate(el => parseFloat(getComputedStyle(el).fontSize) >= (innerWidth < 768 ? 16 : 13)), true);
+  });
+}

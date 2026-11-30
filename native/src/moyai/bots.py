@@ -80,6 +80,7 @@ class Bots:
             id=bot.id, owner_id=bot.owner_id, name=bot.name, description=bot.description, avatar=bot.avatar,
             state=bot.state, revision=bot.revision, permissions=await self.permissions(db, bot, actor),
             can_archive=bot.owner_id == actor.id,
+            can_manage_usage=bot.owner_id == actor.id or actor.role == "admin",
             shared=shared, created_at=bot.created_at, updated_at=bot.updated_at,
         )
 

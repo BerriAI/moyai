@@ -1,8 +1,11 @@
 """Authenticated bot controls. Runtime authority stays in the bot service."""
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from sqlalchemy.exc import SQLAlchemyError
 
 from .api_views import SessionSummary, TurnView, session_view, turn_view
+from .billing.product_billing import BillingReadError
+from .billing.product_billing_routes import accounting_failure
 from .bot_contracts import (
     BotChatHistory,
     BotConnectionAccess,
@@ -29,6 +32,7 @@ from .bot_contracts import (
     BotWorkList,
 )
 from .bot_memory_library import BotMemoryLibrary
+from .bot_usage import BotBudgetEdit, BotUsage, BotUsageService
 from .bot_work import list_work
 from .contracts import NewMessage
 from .models import User
@@ -39,6 +43,29 @@ def routes(runtime, actor) -> APIRouter:
     bots = runtime.database.bots
     resources = runtime.database.bot_resources
     memory = BotMemoryLibrary(runtime.database, runtime.stores)
+    usage = BotUsageService(runtime.database)
+
+    @router.get("/api/bots/{bot_id}/usage", operation_id="getBotUsage")
+    async def bot_usage(bot_id: str, response: Response, user: User = Depends(actor)) -> BotUsage:
+        response.headers["Cache-Control"] = "no-store"
+        try:
+            return await usage.report(user, bot_id)
+        except BillingReadError:
+            raise HTTPException(503, "Bot accounting evidence is unavailable or needs reconciliation.") from None
+        except (SQLAlchemyError, TimeoutError) as error:
+            raise accounting_failure(error) from None
+
+    @router.put("/api/bots/{bot_id}/usage/limit", operation_id="setBotUsageLimit")
+    async def set_usage_limit(
+        bot_id: str, body: BotBudgetEdit, response: Response, user: User = Depends(actor),
+    ) -> BotUsage:
+        response.headers["Cache-Control"] = "no-store"
+        try:
+            return await usage.edit(user, bot_id, body)
+        except BillingReadError:
+            raise HTTPException(503, "Bot accounting evidence is unavailable or needs reconciliation.") from None
+        except (SQLAlchemyError, TimeoutError) as error:
+            raise accounting_failure(error) from None
 
     @router.post("/api/bots/{bot_id}/conversation", operation_id="openBotConversation")
     async def conversation(bot_id: str, user: User = Depends(actor)) -> SessionSummary:

@@ -87,7 +87,8 @@ BOT_SLACK_SCHEMA_VERSION = "2026-11-28-bot-slack-v40"
 BOT_SLACK_EXECUTION_SCHEMA_VERSION = "2026-11-28-bot-slack-execution-v41"
 BOT_SLACK_RUNTIME_SCHEMA_VERSION = "2026-11-30-bot-slack-runtime-v42"
 BOT_MODELS_SCHEMA_VERSION = "2026-11-30-bot-models-v43"
-PRODUCT_SCHEMA_VERSION = BOT_MODELS_SCHEMA_VERSION
+BOT_USAGE_SCHEMA_VERSION = "2026-11-30-bot-usage-v44"
+PRODUCT_SCHEMA_VERSION = BOT_USAGE_SCHEMA_VERSION
 RECEIPTS = "moyai_app_schema_versions"
 GRANT_TABLE = "moyai_product_turn_authority"
 GRANT_TRIGGER = "moyai_product_grant_immutable"
@@ -199,6 +200,7 @@ MIGRATIONS = (
         "moyai_bot_slack_inbox_schedule", "moyai_bot_slack_turn_sources",
     })),
     (BOT_MODELS_SCHEMA_VERSION, frozenset({"moyai_bot_model_defaults"})),
+    (BOT_USAGE_SCHEMA_VERSION, frozenset({"moyai_bot_model_budgets"})),
 )
 
 # Existing tables can gain reviewed plain nullable columns without changing
@@ -301,6 +303,7 @@ def application_metadata(schema: str, *, version: str = PRODUCT_SCHEMA_VERSION) 
         "responsibility_models",
         "dot_models",
         "bot_models",
+        "bot_usage",
         "bot_resource_models",
         "bot_execution_models",
         "bot_slack_models",
