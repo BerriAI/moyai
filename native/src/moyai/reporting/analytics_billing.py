@@ -13,7 +13,7 @@ from fastapi import HTTPException
 from sqlalchemy.exc import SQLAlchemyError
 
 from ..billing.product_billing import BillingReadError, SourceRef
-from ..billing.product_billing_routes import ProductBillingService, _totals, accounting_failure
+from ..billing.product_billing_routes import ProductBillingService, accounting_failure, billing_totals
 from .analytics_identity import ReportIdentities
 
 
@@ -107,7 +107,7 @@ def apply(
             cumulative_cost_usd=chart_amount(financial["cumulative_spend"]),
             cumulative_pricing_status=financial["cumulative_pricing_status"],
         )
-    empty = metrics(_totals([]))
+    empty = metrics(billing_totals([]))
     # Activity was grouped by these same canonical identities before counting
     # sessions and PRs. Never combine completed aggregates by overwriting rows
     # or summing distinct-session counts after the fact.

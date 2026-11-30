@@ -14,6 +14,10 @@ The existing progress renderer consumes `workspace.tsx`'s avatar and workspace
 reference types. Credential requests reuse `settings/settings.css` without
 loading Settings JavaScript. These specific dependencies are documented and
 checked in `tests/test_native_feature_imports.cjs`.
+Bot schedule approval cards reuse the pure calendar formatter from
+`automations/automation-helpers.js`; they do not load the automation editor.
+Their summaries come from the generated backend contract, and the existing SDK
+approval identity and decision controls remain unchanged.
 
 `tests/messages` exercises composer feedback and skill mention interfaces.
 Rendering, focus, uploads, permissions and streaming remain covered by the

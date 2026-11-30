@@ -318,7 +318,9 @@ async def reconcile_workflows(runtime: Runtime, *, stop: asyncio.Event | None = 
     execution authority. It only settles stale application status records.
     """
     from .background_stop import pause
+    from .bot_deletion import BotDeletionService
 
+    deletion = BotDeletionService(runtime)
     while stop is None or not stop.is_set():
         try:
             client = await runtime.connect()
@@ -339,6 +341,7 @@ async def reconcile_workflows(runtime: Runtime, *, stop: asyncio.Event | None = 
                         "Inspect the saved activity before repeating an action.",
                         only_unsettled=True,
                     )
+            await deletion.reconcile()
         except asyncio.CancelledError:
             raise
         except Exception:

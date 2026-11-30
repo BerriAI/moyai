@@ -217,7 +217,7 @@ class BotExecution:
 
     async def admit(
         self, db: AsyncSession, actor: User, bot_id: str, body: NewMessage, *,
-        session_id: str | None = None,
+        session_id: str | None = None, automation_generated: bool = False,
     ) -> AdmittedBotInput | Turn:
         """Called inside the existing turn admission transaction, never after it."""
         if body.connections or body.model is not None or body.source != {"kind": "web"}:
@@ -234,9 +234,12 @@ class BotExecution:
         # Serialize different senders on SQLite as well as PostgreSQL.
         await db.execute(update(Bot).where(Bot.id == bot.id).values(revision=Bot.revision))
         fingerprint = self.database.security.object_id(body.model_dump_json().encode())
+        source = "automation" if automation_generated else "web"
+        if automation_generated and (session_id is not None or body.attachments):
+            raise HTTPException(422, "Bot schedules target the current coordinator without attachments.")
         existing = await db.scalar(select(BotInputReceipt).where(
             BotInputReceipt.bot_id == bot.id, BotInputReceipt.sender_id == actor.id,
-            BotInputReceipt.source == "web", BotInputReceipt.request_key == body.request_key,
+            BotInputReceipt.source == source, BotInputReceipt.request_key == body.request_key,
         ))
         if existing is not None:
             if existing.fingerprint != fingerprint or existing.turn_id is None:
@@ -270,18 +273,24 @@ class BotExecution:
             ):
                 raise HTTPException(409, "This bot conversation no longer accepts web messages.")
             await self.require_child(db, link)
-        return await self.capture(db, actor, bot, session, body, source="web", fingerprint=fingerprint)
+        return await self.capture(db, actor, bot, session, body, source=source, fingerprint=fingerprint)
 
     async def capture(
         self, db: AsyncSession, actor: User, bot: Bot, session: Session, body: NewMessage, *,
-        source: Literal["web", "slack"], fingerprint: str, slack: BotSlackSource | None = None,
+        source: Literal["web", "slack", "automation"], fingerprint: str, slack: BotSlackSource | None = None,
     ) -> AdmittedBotInput:
         """Capture bot configuration and grants after the adapter admits its source."""
+        from .bot_usage import BotBudgetReached, BotUsageService
+
+        try:
+            await BotUsageService(self.database).check(db, bot.id)
+        except BotBudgetReached as error:
+            raise HTTPException(409, str(error)) from None
         state = await db.get(BotRuntimeState, bot.id)
         link = await db.get(BotSession, session.id)
         if state is None or link is None or link.bot_id != bot.id or link.generation != state.generation:
             raise PermissionError("Bot conversation ownership changed before input capture.")
-        if (source == "web") != (slack is None) or (source == "web") != (link.audience == "web"):
+        if (source != "slack") != (slack is None) or (source != "slack") != (link.audience == "web"):
             raise PermissionError("The bot input source does not match its conversation.")
         resources = await self.database.bot_resources.capture(db, bot.id, audience=link.audience)
         resolved = await self.database.bot_resources.resolve(db, bot.id, resources, audience=link.audience)
@@ -407,6 +416,23 @@ class BotExecution:
                 await self.require_child(db, link)
             elif link.role != "coordinator":
                 raise PermissionError("This bot conversation does not accept web input.")
+        elif receipt.source == "automation":
+            from .automations.product_automation_models import (
+                ProductAutomationOccurrence,
+                ProductAutomationTurn,
+            )
+            generated = await db.get(ProductAutomationTurn, turn.id)
+            occurrence = await db.scalar(select(ProductAutomationOccurrence).where(
+                ProductAutomationOccurrence.turn_id == turn.id,
+                ProductAutomationOccurrence.session_id == turn.session_id,
+                ProductAutomationOccurrence.owner_id == turn.actor_id,
+            ))
+            if (
+                receipt.parent_turn_id is not None or link.role != "coordinator"
+                or link.audience != "web" or authority.slack is not None
+                or generated is None or generated.origin_turn_id != turn.id or occurrence is None
+            ):
+                raise PermissionError("A scheduled bot input requires its committed occurrence receipt.")
         elif receipt.source == "slack":
             await self.database.bot_slack_inputs.saved(db, turn, link, authority, receipt)
         else:
