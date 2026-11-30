@@ -301,12 +301,144 @@ async def test_rejected_command_notice_is_suppressed_after_source_access_changes
 
 
 @pytest.mark.parametrize("command", ["stop", "status"])
-async def test_unsupported_targeted_control_never_silently_controls_root(runtime, bot_slack, command):
+async def test_targeted_control_changes_only_the_named_child(runtime, bot_slack, slack_sdk, command):
+    root, _, child = await waiting_child(runtime, bot_slack)
+    key = await intake(runtime.database, bot_slack.bot_id, control(f"{command} {child.id}"))
+    assert await asyncio.gather(*(runtime.database.bot_slack_inputs.admit(key) for _ in range(3))) == [None] * 3
+    async with runtime.database.sessions() as db:
+        assert (await db.get(Turn, root.id)).status == "running"
+        assert (await db.get(Turn, child.id)).status == ("stopped" if command == "stop" else "waiting")
+        assert len(list(await db.scalars(select(Turn)))) == 2
+        assert len(list(await db.scalars(select(Event).where(Event.kind == "bot_slack_control")))) == 1
+    if command == "stop":
+        assert child.id in {item.id for item in await runtime.database.pending_stops()}
+        assert root.id not in {item.id for item in await runtime.database.pending_stops()}
+    await deliveries(runtime)
+    replies = [item for item in slack_sdk.messages if (
+        f"Stop requested for task {child.id}" in item["text"] if command == "stop"
+        else f"Task {child.id}: waiting." in item["text"]
+    )]
+    assert len(replies) == 1 and replies[0]["thread_ts"] == "1795900000.000001"
+
+
+@pytest.mark.parametrize("command", ["stop", "status"])
+async def test_malformed_targeted_control_never_controls_root(runtime, bot_slack, command):
     root, _, child = await waiting_child(runtime, bot_slack)
     with pytest.raises(HTTPException) as rejected:
-        await send(runtime, bot_slack, control(f"{command} {child.id}"))
+        await send(runtime, bot_slack, control(f"{command} {child.id} extra"))
     assert rejected.value.status_code == 422
     async with runtime.database.sessions() as db:
         assert (await db.get(Turn, root.id)).status == "running"
         assert (await db.get(Turn, child.id)).status == "waiting"
         assert len(list(await db.scalars(select(Turn)))) == 2
+
+
+@pytest.mark.parametrize("command", ["stop", "status"])
+async def test_targeted_child_control_requires_its_original_requester(runtime, actor, bot_slack, command):
+    member = await person(runtime)
+    async with runtime.database.sessions.begin() as db:
+        await db.execute(update(User).where(User.id == member.id).values(slack_user_id="UMEMBER1"))
+    await share(runtime, actor, await runtime.database.bots.read(actor, bot_slack.bot_id), member)
+    _, _, child = await waiting_child(runtime, bot_slack)
+    with pytest.raises(HTTPException) as denied:
+        await send(runtime, bot_slack, control(f"{command} {child.id}", user="UMEMBER1"))
+    assert denied.value.status_code == 403
+    async with runtime.database.sessions() as db:
+        assert (await db.get(Turn, child.id)).status == "waiting"
+        assert not list(await db.scalars(select(Event).where(Event.kind == "bot_slack_control")))
+
+
+@pytest.mark.parametrize("command", ["stop", "status"])
+async def test_targeted_child_control_cannot_cross_threads(runtime, bot_slack, command):
+    _, _, child = await waiting_child(runtime, bot_slack)
+    await send(runtime, bot_slack, message(stamp="1795900001.000001", event_id="EvOTHER"))
+    with pytest.raises(PermissionError):
+        await send(runtime, bot_slack, message(
+            kind="message", root="1795900001.000001", text=f"{command} {child.id}",
+            stamp="1795900002.000001", event_id="EvWRONGTHREAD",
+        ))
+    async with runtime.database.sessions() as db:
+        assert (await db.get(Turn, child.id)).status == "waiting"
+        assert not list(await db.scalars(select(Event).where(Event.kind == "bot_slack_control")))
+
+
+async def test_old_child_stop_cannot_cancel_a_resumed_task(runtime, bot_slack):
+    _, _, child = await waiting_child(runtime, bot_slack)
+    resumed = await send(runtime, bot_slack, control(f"answer {child.id} v2"))
+    assert (await runtime.database.claim_next()).id == resumed.id
+    await runtime.admission.prepare(resumed.id)
+    with pytest.raises(HTTPException) as stale:
+        await send(runtime, bot_slack, control(f"stop {child.id}", 2))
+    assert stale.value.status_code == 409
+    async with runtime.database.sessions() as db:
+        assert (await db.get(Turn, resumed.id)).status == "running"
+        assert (await db.get(Session, child.session_id)).active_turn == resumed.id
+
+
+@pytest.mark.parametrize("targeted", [True, False])
+async def test_stop_cannot_cancel_a_newer_queued_request(runtime, actor, bot_slack, targeted):
+    member = await person(runtime)
+    async with runtime.database.sessions.begin() as db:
+        await db.execute(update(User).where(User.id == member.id).values(slack_user_id="UMEMBER1"))
+    await share(runtime, actor, await runtime.database.bots.read(actor, bot_slack.bot_id), member)
+    root, _ = await waiting(runtime, bot_slack)
+    queued = await send(runtime, bot_slack, control("A separate request.", user="UMEMBER1"))
+    with pytest.raises(HTTPException) as rejected:
+        await send(runtime, bot_slack, control(f"stop {root.id}" if targeted else "stop", 2))
+    assert rejected.value.status_code == 409
+    async with runtime.database.sessions() as db:
+        assert (await db.get(Turn, root.id)).status == "waiting"
+        assert (await db.get(Turn, queued.id)).status == "queued"
+    assert not await runtime.database.pending_stops()
+
+
+@pytest.mark.parametrize("status_before_stop", [True, False])
+async def test_child_status_and_stop_still_publish_after_root_stops(
+    runtime, bot_slack, slack_sdk, status_before_stop,
+):
+    root, _, child = await waiting_child(runtime, bot_slack)
+    service = BotSlackDelivery(runtime)
+    await service.stage()
+    status = control(f"status {child.id}")
+    if status_before_stop:
+        await send(runtime, bot_slack, status)
+    await send(runtime, bot_slack, control("stop", 2))
+    if not status_before_stop:
+        await send(runtime, bot_slack, status)
+    await send(runtime, bot_slack, control(f"stop {child.id}", 3))
+    await deliveries(runtime)
+    texts = [item["text"] for item in slack_sdk.messages]
+    assert any(f"Task {child.id}: waiting." in text for text in texts)
+    assert any(f"Stop requested for task {child.id}" in text for text in texts)
+    assert all("Which version?" not in text and f"answer {child.id}" not in text for text in texts)
+    async with runtime.database.sessions() as db:
+        assert (await db.get(Turn, child.id)).status == (await db.get(Turn, root.id)).status == "stopped"
+        assert len(list(await db.scalars(select(Turn)))) == 2
+
+
+async def test_uncertain_child_stop_ack_reconciles_after_parent_stop(runtime, bot_slack, slack_sdk):
+    _, _, child = await waiting_child(runtime, bot_slack)
+    await send(runtime, bot_slack, control(f"stop {child.id}"))
+    service = BotSlackDelivery(runtime)
+    row, = await service.pending()
+    slack_sdk.post_mode = "lost"
+    await service.deliver(row)
+    await send(runtime, bot_slack, control("stop", 2))
+    async with runtime.database.sessions() as db:
+        saved = await db.get(Delivery, row.id)
+        assert saved.status == "sending"
+    await service.reconcile(saved)
+    async with runtime.database.sessions() as db:
+        assert (await db.get(Delivery, row.id)).status == "sent"
+    assert len(slack_sdk.messages) == 1
+
+
+async def test_stopping_one_child_preserves_its_sibling(runtime, bot_slack):
+    root, parent, child = await waiting_child(runtime, bot_slack)
+    await DelegationService(runtime.database).start(parent.scope, "sibling", "Review the release.")
+    sibling = await runtime.database.claim_next()
+    await runtime.admission.prepare(sibling.id)
+    await send(runtime, bot_slack, control(f"stop {child.id}"))
+    async with runtime.database.sessions() as db:
+        assert (await db.get(Turn, child.id)).status == "stopped"
+        assert (await db.get(Turn, sibling.id)).status == (await db.get(Turn, root.id)).status == "running"

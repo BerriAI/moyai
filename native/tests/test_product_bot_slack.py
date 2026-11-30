@@ -19,6 +19,7 @@ from test_delegated_sessions import finish
 
 from moyai.bot_slack_delivery import BotSlackDelivery
 from moyai.bot_slack_models import BotSlackThread
+from moyai.delegation import DelegationService
 from moyai.models import Delivery, ProductTurnAuthority, Turn, User
 
 admitted_product = authority.admitted_product
@@ -226,3 +227,41 @@ async def test_slack_approval_retains_original_canonical_and_source_authority(li
     assert current.scope.product_grant == prepared.scope.product_grant
     assert current.scope.bot.payer_product_grant == prepared.scope.bot.payer_product_grant
     await database.authorize_scope(current.scope)
+
+
+@pytest.mark.parametrize("change", ["unchanged", "canonical_role", "source_profile"])
+@pytest.mark.parametrize("child_task", [True, False])
+async def test_stop_receipt_serializes_retries_and_rechecks_publication(linked_bot, slack_sdk, change, child_task):
+    ctx = linked_bot
+    database = ctx.product.database
+    root = await admit(ctx)
+    assert (await database.claim_next()).id == root.id
+    parent = await database.admission.prepare(root.id)
+    target = root
+    if child_task:
+        await DelegationService(database).start(parent.scope, "child", "Review the release.")
+        target = await database.claim_next()
+        await database.admission.prepare(target.id)
+    key = await intake(database, ctx.bot.bot_id, message(
+        kind="message", channel="DIRECT01", root="1795900000.000001",
+        text=f"stop {target.id}", event_id="EvSTOP", stamp="1795900001.000001",
+    ))
+    results = await asyncio.wait_for(asyncio.gather(*(
+        database.bot_slack_inputs.admit(key) for _ in range(3)
+    )), timeout=15)
+    assert results == [None] * 3
+    service = BotSlackDelivery(ctx.ctx)
+    row, = await service.pending()
+    if change == "canonical_role":
+        await authority.demote(ctx.product)
+    elif change == "source_profile":
+        # Delivery refreshes this previously unchecked profile. Report the
+        # provider revocation too, rather than a healthy observation restoring
+        # a manually changed cache field.
+        slack_sdk.profile_overrides = {"deleted": True}
+    await service.deliver(row)
+    async with database.sessions() as db:
+        assert (await db.get(Turn, root.id)).status == ("running" if child_task else "stopped")
+        assert (await db.get(Turn, target.id)).status == "stopped"
+        assert (await db.get(Delivery, row.id)).status == ("sent" if change == "unchanged" else "suppressed")
+    assert len(slack_sdk.messages) == (1 if change == "unchanged" else 0)

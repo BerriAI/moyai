@@ -214,6 +214,7 @@ class BotSlackDelivery:
             raise PermissionError("The bot turn is not ready for publication.")
         if reconcile and (delivery.status != "sending" or not delivery.claimed_at):
             raise PermissionError("Only an uncertain send can be reconciled.")
+        stopped_root_control = False
         if destination.kind == "result":
             if not reconcile and (turn.status not in {"completed", "failed", "stopped"} or (
                 turn.status == "completed" and not turn.result_accepted
@@ -234,7 +235,11 @@ class BotSlackDelivery:
             ):
                 raise PermissionError("The bot control reply has no accepted command receipt.")
             value = json.loads(self.database.security.unseal(receipt.content))
-            await BotSlackControls(self.database).authorize(db, actor, value["inbox_id"], turn.id)
+            _, _, _, message = await BotSlackControls(self.database).authorize(db, actor, value["inbox_id"], turn.id)
+            stopped_root_control = (
+                destination.kind == "control" and message.command is not None
+                and message.command.name in {"status", "stop"} and message.command.argument == turn.id
+            )
         authorized = await self.database.bot_execution.authorize(db, turn, lock=lock)
         if authorized is None or destination != BotSlackDestination.for_authority(
             authorized[0], destination.part, kind=destination.kind, control_id=destination.control_id,
@@ -249,7 +254,8 @@ class BotSlackDelivery:
             if (
                 destination.kind == "result" or child is None or child.role != "child"
                 or child.audience != authorized[0].audience
-                or root is None or root.deleted or root.archived or (root.status == "stopped" and not reconcile)
+                or root is None or root.deleted or root.archived
+                or (root.status == "stopped" and not (reconcile or stopped_root_control))
             ):
                 raise PermissionError("Only source-thread results and inherited child decisions can be published.")
             await self.database.bot_execution.require_child(db, child)

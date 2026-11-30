@@ -71,8 +71,9 @@ def waiting_text(database: Database, turn: Turn) -> str:
     if any(call.tool_name != "ask_user_question" for call in pending.calls):
         lines += [
             ("\nThis task also needs a secure input that this Slack bot cannot collect yet. "
-             "Do not paste credentials into Slack. Reply `stop` to end the task."),
+             "Do not paste credentials into Slack."),
         ]
+    lines.append(f"\nUse `status {turn.id}` to check this task or `stop {turn.id}` to stop it.")
     return "\n".join(lines)
 
 
@@ -98,6 +99,10 @@ class BotSlackControls:
         sender = await inputs.identities.resolve(db, message.origin["team_id"], message.origin["user_id"])
         if sender.user_id != actor.id:
             raise PermissionError("A control cannot replace its Slack sender.")
+        # Publication starts from a persisted User, not a browser admission.
+        # Project only the signed input's freshly verified individual; saved
+        # turn authority below still rejects any changed grant or relationship.
+        actor = await inputs.identities.actor(db, sender)
         turn = await db.get(Turn, turn_id, populate_existing=True)
         if turn is None or turn.actor_id != actor.id:
             raise HTTPException(403, "Only the person who started this task can control it.")
@@ -121,10 +126,13 @@ class BotSlackControls:
             root = await db.get(Session, thread.session_id, populate_existing=True)
             child = await db.get(BotSession, turn.session_id)
             if (
-                root is None or root.deleted or root.archived or root.status == "stopped"
+                root is None or root.deleted or root.archived
                 or child is None or child.role != "child" or child.audience != authority.audience
             ):
                 raise PermissionError("Slack controls require the original conversation or its managed child.")
+            task_control = message.command.name in {"stop", "status"} and message.command.argument == turn.id
+            if root.status == "stopped" and not task_control:
+                raise PermissionError("The main task was stopped. Its child can only report status or stop.")
             await self.database.bot_execution.require_child(db, child)
         session = await self.database.execution_session(db, turn.session_id, actor)
         return session, turn, authority, message
@@ -140,8 +148,8 @@ class BotSlackControls:
         assert command is not None
         if command.name not in {"stop", "status", "answer", "approve", "reject"}:
             raise HTTPException(409, "This Slack bot supports status, stop, answer, approve and reject.")
-        if command.name in {"stop", "status"} and command.argument:
-            raise HTTPException(422, "Use stop or status without arguments to control this thread's root task.")
+        if command.name in {"stop", "status"} and len(command.argument.split()) > 1:
+            raise HTTPException(422, "Use stop or status with at most one exact task ID.")
         if thread is None:
             raise HTTPException(409, "Reply in an existing bot task's Slack thread to control it.")
         body = message_body(message, actor.id, app.id, app.generation)
@@ -165,6 +173,8 @@ class BotSlackControls:
             target, _, argument = command.argument.partition(" ")
             if not target or not argument.strip():
                 raise HTTPException(422, f"Reply {command.name} followed by the task ID and answer or approval ID.")
+        elif command.argument:
+            target = command.argument
         else:
             target = session.active_turn or await db.scalar(select(Turn.id).where(
                 Turn.session_id == session.id,
@@ -175,8 +185,6 @@ class BotSlackControls:
         if checked_session.id != session.id:
             # authorize() verified an inherited child of this exact source.
             # Root before child matches the delegation/admission lock order.
-            if command.name not in {"answer", "approve", "reject"}:
-                raise PermissionError("Only a targeted deferred reply can control a child here.")
             await db.execute(update(Session).where(
                 Session.id == checked_session.id,
             ).values(revision=Session.revision + 1))
@@ -195,12 +203,22 @@ class BotSlackControls:
         await db.flush()
         resumed = None
         if command.name == "status":
+            # Status is safe even after the root stops. Pending decisions have
+            # their own delivery, whose publication fence is checked separately.
             text = f"Task {turn.id}: {turn.status}."
-            if turn.status == "waiting":
-                text += "\n\n" + waiting_text(self.database, turn)
         elif command.name == "stop":
+            if session.active_turn != turn.id:
+                raise HTTPException(409, "This exact task is no longer active. Check its current status.")
+            # Native Stop stops the whole session, including queued inputs.
+            # Never let an old target cancel a newer request or another sender.
+            other = await db.scalar(select(Turn.id).where(
+                Turn.session_id == session.id, Turn.id != turn.id,
+                Turn.status.in_(["queued", "starting", "running", "waiting", "steering", "signal_sent", "accepted"]),
+            ).limit(1))
+            if other is not None:
+                raise HTTPException(409, "This conversation has another pending task. Stop cannot target only this task.")
             await self.database._stop_in(db, session)
-            text = "Stop requested for the main task in this thread."
+            text = f"Stop requested for task {turn.id}."
         else:
             if turn.status != "waiting" or session.active_turn != turn.id:
                 raise HTTPException(409, "This exact task is no longer waiting for that reply.")
@@ -282,7 +300,8 @@ class BotSlackControls:
             previous = await db.scalar(select(Event).where(Event.identity == identity))
             if previous is None:
                 text = (
-                    "I couldn't apply that command. Use `status` or `stop`, or reply to the current request with "
+                    "I couldn't apply that command. Use `status` or `stop` for the main task, "
+                    "`status <task ID>` or `stop <task ID>` for an exact task, or reply to the current request with "
                     "`answer <task ID> <answer>`, `approve <task ID> <approval ID>`, "
                     "or `reject <task ID> <approval ID>`. "
                     "The task and approval IDs must match the request in this thread."

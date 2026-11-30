@@ -11,7 +11,8 @@ connected. Version 41 adds installation-owned threads and explicit Slack consent
 on account grants; execution protocol 18 retains signed Slack source authority.
 Version 42 adds input retry schedules and a queryable turn-source index for
 profile refresh and fair reply staging. Main owns v36, so the bot expansions
-follow it at v37–v42. The complete PostgreSQL migration suites are running.
+follow it at v37–v42. The complete PostgreSQL migration suites passed
+110 checks with one skip.
 Released historical expansion definitions remain unchanged.
 The settings page uses the shared Radix/shadcn controls and generated client for
 app credentials, OAuth, channel selection, event instructions and disconnection.
@@ -53,9 +54,20 @@ thread. Targeted replies resume only that child under the original requester's
 authority. Stopping the root suppresses unsent child questions and prevents
 child resume. Invalid command notices use the existing delivery ledger and only
 an already-authorized task in the same thread; they create no model turn.
-`stop` and `status` currently address the thread's root task only. Extra arguments
-are rejected; `stop <child ID>` must never silently stop a different task.
-Stopping active child execution from Slack remains a separate missing control.
+`stop` and `status` address the thread's root task. An exact task ID targets a
+managed child or an earlier task for status. Targeted Stop requires the named
+task to remain active, and neither form can cancel a session with another
+pending request: the native Stop operation would also cancel that queued work.
+An old ID cannot stop a resumed task, sibling or newer sender's request.
+Child status and Stop acknowledgements remain publishable after the root stops,
+with the same source, requester and revocation checks. Status reports only the
+task state; stopped-root child questions and deferred replies remain fenced.
+Receipts deduplicate concurrent retries and uncertain acknowledgements reconcile
+without sending again. These targeted controls are a deliberate Moyai behavior;
+Devin's equivalent per-bot behavior has not been observed.
+Publication projects the signed sender through the canonical identity adapter
+before checking session access, so a valid command acknowledgement retains fresh
+product authorization without borrowing a browser sign-in.
 
 The dispatcher is now wired into the existing coordinator ownership lifetime
 and the standalone/local-rehearsal lifespan in this local branch. Its input,
