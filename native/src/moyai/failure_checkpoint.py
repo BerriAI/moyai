@@ -70,7 +70,7 @@ async def preserve_failed_workspace(runtime: Runtime, turn_id: str) -> None:
             session.last_grants = scope.grants_key
             session.revision += 1
             session.save_warning = WARNING
-            if not reference or reference.get("provider") not in {"modal", "lambda"}:
+            if not reference or reference.get("provider") not in {"modal", "lambda", "azure"}:
                 return
             if session.workspace_scope != scope.workspace_key:
                 raise PermissionError("The workspace authority changed.")
@@ -81,7 +81,10 @@ async def preserve_failed_workspace(runtime: Runtime, turn_id: str) -> None:
                 product_context=context, restoration_manifest=manifest,
             )
             await db.execute(delete(ComputerOperation).where(ComputerOperation.session_id == session.id))
-            lease_seconds = database.settings.lambda_checkpoint_timeout + 120 if reference["provider"] == "lambda" else 240
+            lease_seconds = (
+                database.settings.lambda_checkpoint_timeout + 120
+                if reference["provider"] in {"lambda", "azure"} else 240
+            )
             db.add(ComputerOperation(session_id=session.id, identity=identity, expires_at=int(time.time()) + lease_seconds))
             expected, revision = session.snapshot, session.revision
         image = await database.answers.snapshots.capture(TypeAdapter(WorkspaceRef).validate_python(reference), require_live=True)

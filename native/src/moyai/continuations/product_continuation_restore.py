@@ -180,6 +180,20 @@ class ModalRecoveryTransport:
 
     async def native(self, scope: RunScope, context: dict[str, Any], reference: dict | None) -> Any:
         provider = reference.get("provider") if reference else self.runtime.settings.sandbox_provider
+        if provider == "azure":
+            from ..azure_control import AzureControl
+            from ..azure_workspace import AzureProductComputer
+            if context.get("environment_snapshot_id"):
+                raise ValueError("This prepared environment is a Modal image; select Modal or a plain repository.")
+            control = AzureControl(self.runtime.settings)
+            vm = (
+                await control.get(reference["id"]) if reference else
+                await control.create("product-" + scope.session_id + "-" + scope.workspace_key[:12])
+            )
+            await vm.running()
+            computer = AzureProductComputer(self.runtime.settings, vm.id)
+            await computer.filesystem.write_bytes.aio(GUEST.read_bytes(), "/opt/moyai/product_restore.py")
+            return computer
         if provider == "lambda":
             from ..lambda_control import LambdaControl
             from ..lambda_workspace import LambdaProductComputer

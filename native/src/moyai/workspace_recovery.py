@@ -243,7 +243,7 @@ async def prepare_workspace(runtime: Runtime, prepared: PreparedTurn) -> Prepare
                 # immutable event/object remain; a new task gets no old actions.
                 session.snapshot = None
         return prepared
-    if reference.get("provider") not in {"modal", "lambda"}:
+    if reference.get("provider") not in {"modal", "lambda", "azure"}:
         return prepared
     async with computer_timing(runtime.database, prepared.scope, "reuse", preparation=True) as timing:
         return await _prepare_workspace(runtime, prepared, reference, timing)
@@ -272,7 +272,15 @@ async def _prepare_workspace(
             raise preparation_blocked(code)
         preparation, revision = turn.preparation, session.revision
     async with asyncio.timeout(30):
-        if reference["provider"] == "lambda":
+        if reference["provider"] == "azure":
+            from pydantic_ai.workspaces import WorkspaceUnavailableError
+
+            from .azure_control import AzureControl
+            try:
+                alive = await (await AzureControl(runtime.settings).get(reference["id"])).alive()
+            except WorkspaceUnavailableError:
+                alive = False
+        elif reference["provider"] == "lambda":
             from pydantic_ai.workspaces import WorkspaceUnavailableError
 
             from .lambda_control import LambdaControl
@@ -293,7 +301,14 @@ async def _prepare_workspace(
                 raise RuntimeError("Preparation changed before restore; retry the authorized preparation.")
             saved = await validate_checkpoint(database, db, session, scope, reference)
             expected = session.snapshot
-        if reference["provider"] == "lambda":
+        if reference["provider"] == "azure":
+            from .azure_control import AzureControl
+            name = "native-restore:" + hashlib.sha256(
+                f"{scope.workspace_key}:{scope.turn_id}:{saved.image_id}:{reference['id']}".encode()
+            ).hexdigest()
+            restored = await AzureControl(runtime.settings).create(name, checkpoint=saved.image_id)
+            replacement = {"provider": "azure", "id": restored.id}
+        elif reference["provider"] == "lambda":
             from .lambda_control import LambdaControl
             name = "native-restore:" + hashlib.sha256(
                 f"{scope.workspace_key}:{scope.turn_id}:{saved.image_id}:{reference['id']}".encode()

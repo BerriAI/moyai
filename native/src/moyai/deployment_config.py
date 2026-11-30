@@ -156,8 +156,11 @@ def configuration(environment: Mapping[str, str], state: dict | None, *, role: s
     elif provider == "lambda":
         for field in ("LAMBDA_REGION", "LAMBDA_IMAGE", "LAMBDA_IMAGE_VERSION", "LAMBDA_CHECKPOINT_BUCKET"):
             _required(values, field)
+    elif provider == "azure":
+        for field in ("AZURE_SUBSCRIPTION_ID", "AZURE_RESOURCE_GROUP", "AZURE_LOCATION", "AZURE_SANDBOX_GROUP"):
+            _required(values, field)
     else:
-        raise InstallationError("SANDBOX_PROVIDER must be modal or lambda.")
+        raise InstallationError("SANDBOX_PROVIDER must be modal, lambda, or azure.")
     modal_runtime = values.get("MOYAI_MODAL_RUNTIME", values.get("MODAL_FUNCTION_RUNTIME", "vm"))
     if modal_runtime not in {"gvisor", "vm"}:
         raise InstallationError("MOYAI_MODAL_RUNTIME must be gvisor or vm.")

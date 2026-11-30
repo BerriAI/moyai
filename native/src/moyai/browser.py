@@ -147,7 +147,7 @@ async def agent_request(
         await database.authorize_scope(scope)
         reference = workspace.ref
         if reference is None or reference.provider not in (
-            {"modal", "lambda"} if surface == "desktop" else {"modal"}
+            {"modal", "lambda", "azure"} if surface == "desktop" else {"modal", "azure"}
         ):
             raise BrowserNotDispatched("The shared browser requires this conversation's live Modal workspace.")
         await database.save_workspace_reference(scope, TypeAdapter(WorkspaceRef).dump_python(reference, mode="json"))

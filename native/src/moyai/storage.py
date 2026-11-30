@@ -30,32 +30,104 @@ class ObjectStore:
         self.security = security
         self.directory = settings.data_dir / "objects"
         self.client = None
+        self.azure_endpoint: str | None = None
         if settings.artifact_bucket:
-            self.client = boto3.client(
-                "s3", region_name=settings.artifact_region,
-                endpoint_url=settings.artifact_endpoint or None,
-                aws_access_key_id=settings.artifact_access_key_id.get_secret_value() or None,
-                aws_secret_access_key=settings.artifact_secret_access_key.get_secret_value() or None,
-                aws_session_token=settings.artifact_session_token.get_secret_value() or None,
-                # Payload codecs run while Temporal is handling a workflow
-                # task. Let its durable retry policy recover storage outages,
-                # rather than holding that task through SDK transport retries.
-                config=Config(
-                    connect_timeout=3, read_timeout=5,
-                    retries={"mode": "standard", "total_max_attempts": 1},
-                    s3={"addressing_style": "path"},
-                ),
-            )
+            if settings.artifact_provider == "azure":
+                self.azure_endpoint = (
+                    settings.azure_storage_account_url or settings.artifact_endpoint
+                ).rstrip("/")
+            else:
+                self.client = boto3.client(
+                    "s3", region_name=settings.artifact_region,
+                    endpoint_url=settings.artifact_endpoint or None,
+                    aws_access_key_id=settings.artifact_access_key_id.get_secret_value() or None,
+                    aws_secret_access_key=settings.artifact_secret_access_key.get_secret_value() or None,
+                    aws_session_token=settings.artifact_session_token.get_secret_value() or None,
+                    # Payload codecs run while Temporal is handling a workflow
+                    # task. Let its durable retry policy recover storage outages,
+                    # rather than holding that task through SDK transport retries.
+                    config=Config(
+                        connect_timeout=3, read_timeout=5,
+                        retries={"mode": "standard", "total_max_attempts": 1},
+                        s3={"addressing_style": "path"},
+                    ),
+                )
+
+    def _azure_credential(self):
+        secret = self.settings.artifact_secret_access_key.get_secret_value()
+        if secret:
+            return secret
+        from azure.identity.aio import DefaultAzureCredential
+
+        kwargs = {}
+        if self.settings.azure_client_id:
+            kwargs["managed_identity_client_id"] = self.settings.azure_client_id
+        return DefaultAzureCredential(**kwargs)
+
+    async def _azure_put(self, blob_name: str, encoded: bytes) -> None:
+        from azure.core.exceptions import ResourceExistsError
+        from azure.core.pipeline.policies import RetryPolicy
+        from azure.storage.blob.aio import ContainerClient
+
+        assert self.azure_endpoint is not None
+        credential = self._azure_credential()
+        container = ContainerClient(
+            account_url=self.azure_endpoint,
+            container_name=self.settings.artifact_bucket,
+            credential=credential,
+            connection_timeout=3,
+            read_timeout=5,
+            retry_policy=RetryPolicy(retry_total=0),
+        )
+        try:
+            try:
+                await container.upload_blob(
+                    name=blob_name,
+                    data=encoded,
+                    overwrite=False,
+                    content_type="application/octet-stream",
+                )
+            except ResourceExistsError:
+                pass
+        finally:
+            await container.close()
+            if hasattr(credential, "close"):
+                await credential.close()  # type: ignore[misc]
+
+    async def _azure_get(self, blob_name: str) -> bytes:
+        from azure.core.pipeline.policies import RetryPolicy
+        from azure.storage.blob.aio import ContainerClient
+
+        assert self.azure_endpoint is not None
+        credential = self._azure_credential()
+        container = ContainerClient(
+            account_url=self.azure_endpoint,
+            container_name=self.settings.artifact_bucket,
+            credential=credential,
+            connection_timeout=3,
+            read_timeout=5,
+            retry_policy=RetryPolicy(retry_total=0),
+        )
+        try:
+            downloader = await container.download_blob(blob_name)
+            return await downloader.readall()
+        finally:
+            await container.close()
+            if hasattr(credential, "close"):
+                await credential.close()  # type: ignore[misc]
 
     async def put(self, data: bytes) -> str:
         encoded = self.security.seal(data).encode()
         digest = self.security.object_id(data)
-        if self.client:
+        blob_key = f"{self.settings.artifact_prefix}/{digest[:2]}/{digest}"
+        if self.azure_endpoint:
+            await self._azure_put(blob_key, encoded)
+        elif self.client:
             try:
                 await asyncio.to_thread(
                     self.client.put_object,
                     Bucket=self.settings.artifact_bucket,
-                    Key=f"{self.settings.artifact_prefix}/{digest[:2]}/{digest}",
+                    Key=blob_key,
                     Body=encoded,
                     ContentType="application/octet-stream",
                     IfNoneMatch="*",
@@ -87,11 +159,14 @@ class ObjectStore:
     async def get(self, digest: str) -> bytes:
         if len(digest) != 64 or any(character not in "0123456789abcdef" for character in digest):
             raise ValueError("Invalid object reference.")
-        if self.client:
+        blob_key = f"{self.settings.artifact_prefix}/{digest[:2]}/{digest}"
+        if self.azure_endpoint:
+            encoded = await self._azure_get(blob_key)
+        elif self.client:
             response = await asyncio.to_thread(
                 self.client.get_object,
                 Bucket=self.settings.artifact_bucket,
-                Key=f"{self.settings.artifact_prefix}/{digest[:2]}/{digest}",
+                Key=blob_key,
             )
             try:
                 encoded = await asyncio.to_thread(response["Body"].read)

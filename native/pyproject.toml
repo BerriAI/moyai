@@ -40,6 +40,9 @@ dependencies = [
     "httplib2>=0.32,<1",
     "beautifulsoup4>=4.14,<5",
     "html5lib>=1.1,<2",
+    "azure-containerapps-sandbox==0.1.0b4",
+    "azure-identity>=1.20,<2",
+    "azure-storage-blob>=12.24,<13",
 ]
 
 [project.optional-dependencies]

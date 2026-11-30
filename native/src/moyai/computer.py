@@ -250,7 +250,10 @@ async def request(runtime: Runtime, session: Session, body: dict) -> dict:
     if not session.workspace:
         raise HTTPException(409, "Send Moyai a task to start this conversation's computer.")
     reference = TypeAdapter(WorkspaceRef).validate_json(session.workspace)
-    if reference.provider == "lambda":
+    if reference.provider == "azure":
+        from .azure_workspace import AzureBackend
+        workspace = Workspace(AzureBackend(runtime.settings, ref=reference))
+    elif reference.provider == "lambda":
         from .lambda_workspace import LambdaBackend
         workspace = Workspace(LambdaBackend(runtime.settings, ref=reference))
     elif reference.provider == "modal":

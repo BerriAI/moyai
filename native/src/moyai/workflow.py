@@ -700,7 +700,11 @@ class TurnWorkflow(PydanticAIWorkflow):
                     await workflow.execute_activity(
                         "moyai_save_computer_v1", args=[turn_id, reference],
                         start_to_close_timeout=timedelta(
-                            minutes=17 if reference and reference.get("provider") == "lambda" else 3,
+                            minutes=(
+                                17 if reference and reference.get("provider") == "lambda"
+                                else 12 if reference and reference.get("provider") == "azure"
+                                else 3
+                            ),
                         ),
                         retry_policy=RetryPolicy(maximum_attempts=1),
                     )
@@ -795,7 +799,11 @@ class TurnWorkflow(PydanticAIWorkflow):
                     await workflow.execute_activity(
                         "moyai_preserve_failed_workspace_v1", turn_id,
                         start_to_close_timeout=timedelta(
-                            minutes=17 if prepared.workspace and prepared.workspace.get("provider") == "lambda" else 3,
+                            minutes=(
+                                17 if prepared.workspace and prepared.workspace.get("provider") == "lambda"
+                                else 12 if prepared.workspace and prepared.workspace.get("provider") == "azure"
+                                else 3
+                            ),
                         ),
                         retry_policy=RetryPolicy(maximum_attempts=1),
                     )
