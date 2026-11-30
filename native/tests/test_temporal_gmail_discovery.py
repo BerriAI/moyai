@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from types import SimpleNamespace
+from typing import cast
 from uuid import uuid4
 
 from pydantic_ai import ConversationTypeAdapter
@@ -51,8 +52,9 @@ async def test_gmail_tool_search_grounding_and_replay_stay_inside_temporal_bound
     replaying = False
     record = {"id": "abc123", "revision": "100", "text": "The review is due tomorrow."}
 
-    async def no_prefetch(database, scope):
+    async def no_prefetch(database, scope, *, include_calendar=False):
         assert not replaying and activity.in_activity() and not workflow.in_workflow()
+        assert include_calendar
         await database.authorize_scope(scope)
         return SyncInput()
 
@@ -76,7 +78,7 @@ async def test_gmail_tool_search_grounding_and_replay_stay_inside_temporal_bound
         constructions.append(activity.info().activity_type)
         # Keep the actual canonical Gmail schemas, consent filters, deferred
         # discovery and tool invocation closure; replace only provider execution.
-        return ProductConnections._canonical_tools(service, scope, grant)
+        return ProductConnections._canonical_tools(cast(ProductConnections, service), scope, grant)
 
     service.toolset = toolset
     runtime.product_connections = service
