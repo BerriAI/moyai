@@ -12,7 +12,7 @@ from pydantic import MISSING, BaseModel, ConfigDict, Field, JsonValue, RootModel
 from pydantic_ai.messages import ToolCallPart
 from pydantic_ai_harness.ask_user import AskUserRequest
 
-from .attention_policy import ConnectionAttentionView
+from .connection_attention_models import ConnectionAttentionView
 from .gateway_config import GatewayConfig, GatewayDiscovery
 from .mcp_remote import RemoteMCPConfig
 from .preferences.general_preferences import GeneralPreferences
