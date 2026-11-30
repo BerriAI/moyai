@@ -60,7 +60,7 @@ export function BotWorkOverview({ route }: { route: string }) {
       <ReadNotice error={read.error} retry={read.refresh} />
       {read.data.items.length ? <ul className="bot-work-list" aria-label="Work across bots">{read.data.items.map(item =>
         <li key={item.session_id}><a className="bot-member-row bot-history-row" href={`#${item.session_id}`}>
-          <div><strong>{item.bot_name} · {item.title}</strong>
+          <div><strong>{item.bot_name}{item.title !== item.bot_name && <> · {item.title}</>}</strong>
             <p>{item.role === "coordinator" ? "Bot chat" : "Managed session"} · Updated <time dateTime={item.updated_at}>{new Date(item.updated_at).toLocaleString()}</time></p>
           </div><span className="bot-work-status" data-status={item.status}>{workStatusLabels[item.status]}</span>
         </a></li>,
