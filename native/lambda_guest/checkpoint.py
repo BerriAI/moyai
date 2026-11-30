@@ -17,7 +17,7 @@ import time
 # Runtime machinery, kernel mounts, host-injected networking, and per-exec
 # credentials do not belong to another VM. Everything else is included, even
 # ignored/untracked files, package databases, home directories, and /session.
-EXCLUDED = ('proc', 'sys', 'dev', 'run', 'var/lib/moyai-runtime', 'opt/moyai-lambda',
+EXCLUDED = ('proc', 'sys', 'dev', 'run', 'var/lib/moyai-runtime', 'opt/moyai-lambda', 'opt/moyai-kubernetes',
             'etc/hostname', 'etc/hosts', 'etc/resolv.conf', '.dockerenv')
 RUNTIME = Path('/var/lib/moyai-runtime')
 BASELINE = Path('/opt/moyai-lambda/base.json')

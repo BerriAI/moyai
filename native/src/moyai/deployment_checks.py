@@ -8,6 +8,7 @@ from typing import cast
 
 import httpx
 import psycopg
+from app.kubernetes_sandbox_config import kubernetes_environment
 from botocore.exceptions import BotoCoreError, ClientError
 from cryptography.fernet import InvalidToken
 from grpclib import GRPCError
@@ -55,6 +56,7 @@ def settings(values: Mapping[str, str]) -> Settings:
         artifact_secret_access_key=SecretStr(values.get("OBJECT_STORAGE_SECRET_ACCESS_KEY", "")),
         artifact_session_token=SecretStr(values.get("OBJECT_STORAGE_SESSION_TOKEN", "")),
         sandbox_provider=values.get("SANDBOX_PROVIDER", "modal"),
+        **kubernetes_environment(values),
         modal_runtime=values.get("MOYAI_MODAL_RUNTIME", "vm"),
         lambda_region=values.get("LAMBDA_REGION", "us-east-1"),
         lambda_profile=values.get("LAMBDA_PROFILE", ""),
@@ -128,7 +130,12 @@ async def check(values: Mapping[str, str], *, providers: bool = True) -> dict[st
                     ):
                         raise InstallationError("The selected model is not available to the supplied key.")
                 report[component] = "model_listed"
-                if configured.sandbox_provider == "lambda":
+                if configured.sandbox_provider == "kubernetes":
+                    from .kubernetes_control import KubernetesControl
+                    component = "kubernetes"
+                    await KubernetesControl(configured).check()
+                    report[component] = "runtime_and_bucket_verified"
+                elif configured.sandbox_provider == "lambda":
                     from .lambda_control import LambdaControl
                     component = "lambda"
                     control = LambdaControl(configured)

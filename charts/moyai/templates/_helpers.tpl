@@ -23,9 +23,15 @@ env:
 volumeMounts:
   - {name: state, mountPath: /data}
   - {name: ingress, mountPath: /data/ingress}
+  {{- if .Values.kubernetesSandbox.enabled }}
+  - {name: kubernetes-api, mountPath: /var/run/secrets/moyai-kubernetes, readOnly: true}
+  {{- end }}
 {{- end -}}
 {{- define "moyai.security" -}}
 securityContext:
   allowPrivilegeEscalation: false
   capabilities: {drop: [ALL]}
+{{- end -}}
+{{- define "moyai.sandboxNamespace" -}}
+{{- default (printf "%s-sandboxes" (include "moyai.name" .)) .Values.kubernetesSandbox.namespace -}}
 {{- end -}}
