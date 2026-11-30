@@ -58,6 +58,7 @@ async function open(t, options = {}) {
     }
     if (path.startsWith("/api/sessions/bot-chat")) {
       if (state.sessionStatus !== 200) return json({ detail: "Conversation access removed." }, state.sessionStatus);
+      if (path.endsWith("/peer-requests")) return json({ items: [], next_before: null });
       if (path === "/api/sessions/bot-chat") return json({
         session: state.session, bot: { bot: state.bot, role: state.role, can_send: state.canSend && state.bot.state === "active" },
         turns: state.turns, messages: state.messages, transcript_version: String(state.messages.length), pending: null,
