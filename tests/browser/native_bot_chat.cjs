@@ -96,6 +96,7 @@ for (const width of [1440, 768, 320]) test(`Shared bot uses its own admission an
   assert.deepEqual(state.inputPaths, ["/api/bots/release-bot/sessions/bot-chat/messages"]);
   assert.equal((await input.innerText()).trim(), "");
   assert.equal(await page.getByRole("link", { name: "Bot settings", exact: true }).count(), 1);
+  assert.equal(await page.getByRole("link", { name: "Needs you", exact: true }).getAttribute("href"), "#bots/release-bot/inbox");
   assert.equal(await page.getByRole("button", { name: "Send now", exact: true }).count(), 0);
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
   assert.deepEqual(state.unexpected, []);

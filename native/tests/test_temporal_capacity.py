@@ -37,6 +37,8 @@ from moyai.runtime import Runtime, configure
 from moyai.storage import encrypted_converter
 from moyai.worker import make_worker
 from moyai.worker_capacity import (
+    BOT_INBOX_CONTROL_OPERATIONS,
+    BOT_INBOX_CONTROL_ROUTING_VERSION,
     CHAT_CONTROL_OPERATIONS,
     CHAT_CONTROL_ROUTING_VERSION,
     DOT_CONTROL_OPERATIONS,
@@ -233,6 +235,7 @@ async def test_blocked_tool_cannot_consume_model_or_control_capacity_and_new_his
                         "agent__moyai__capability__moyai_commentary__save",
                         "agent__moyai__toolset__planning__call_tool",
                         "agent__moyai__capability__moyai_dot_controls__available",
+                        "agent__moyai__capability__moyai_bot_inbox__available",
                     ):
                         assert scheduled[name] == runtime.settings.temporal_queue + "-control"
                     if default_capabilities == "bot":
@@ -241,6 +244,7 @@ async def test_blocked_tool_cannot_consume_model_or_control_capacity_and_new_his
                     else:
                         assert scheduled["agent__moyai__toolset__moyai_dot_controls__call_tool"] == runtime.settings.temporal_queue + "-control"
                     assert routed_marker(fast_history, DOT_CONTROL_ROUTING_VERSION)
+                    assert routed_marker(fast_history, BOT_INBOX_CONTROL_ROUTING_VERSION)
             finally:
                 scenario.release()
             assert (await asyncio.wait_for(slow_handle.result(), 15))["status"] == "completed"
@@ -323,8 +327,9 @@ async def test_blocked_gmail_probe_uses_tool_capacity_without_blocking_chat_and_
 
 
 def test_workspace_receipt_and_no_computer_settlement_use_control_capacity():
-    for operation in PREPARATION_CONTROL_OPERATIONS:
+    for operation in (*PREPARATION_CONTROL_OPERATIONS, *BOT_INBOX_CONTROL_OPERATIONS):
         assert activity_pool("agent__moyai" + operation) == "control"
+    assert activity_pool("agent__moyai__toolset__moyai_bot_inbox__call_tool") == "tools"
     assert activity_pool("agent__moyai__capability__moyai_private_instructions__load") == "control"
     assert activity_pool("agent__moyai__capability__moyai_commentary__save") == "control"
     assert activity_pool("agent__moyai__toolset__planning__call_tool") == "control"
@@ -407,6 +412,7 @@ async def test_histories_with_either_prior_dot_availability_patch_replay(runtime
     (CHAT_CONTROL_OPERATIONS, False, True),
     (("__capability__moyai_dot_instructions__load",), True, True),
     (DOT_CONTROL_OPERATIONS, True, False),
+    (BOT_INBOX_CONTROL_OPERATIONS, True, True),
 ])
 async def test_existing_split_chat_control_history_replays_before_and_after_completion(
     runtime, actor, monkeypatch, operations, has_control_marker, has_dot_marker,
@@ -455,6 +461,9 @@ async def test_existing_split_chat_control_history_replays_before_and_after_comp
             assert routed_marker(history)
             assert routed_marker(history, CHAT_CONTROL_ROUTING_VERSION) is has_control_marker
             assert routed_marker(history, DOT_CONTROL_ROUTING_VERSION) is has_dot_marker
+            assert routed_marker(history, BOT_INBOX_CONTROL_ROUTING_VERSION) is (
+                operations != BOT_INBOX_CONTROL_OPERATIONS
+            )
         calls = scenario.model_calls
         await Replayer(
             workflows=[TurnWorkflow], plugins=[PydanticAIPlugin()], data_converter=converter,
