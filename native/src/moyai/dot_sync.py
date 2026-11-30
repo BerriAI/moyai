@@ -1,4 +1,4 @@
-"""Host-owned Gmail inputs and bounded reuse, inside the existing turn lifecycle.
+"""Host-owned Google inputs and bounded reuse, inside the existing turn lifecycle.
 
 A provider cursor is only a candidate until the same turn's research and answer
 are accepted. The encrypted occurrence plus the accepted turn is the checkpoint;
@@ -16,6 +16,7 @@ from app.connector_errors import ConnectorError
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func, select
 
+from . import dot_calendar_sync
 from .attention_policy import attention_reads
 from .contracts import RunScope
 from .dot_discovery import DiscoverySnapshot, account_key, digest
@@ -53,7 +54,7 @@ class SyncPlan(BaseModel):
     version: Literal[1] = 1
     context: str
     captured_at: str
-    accounts: dict[str, GmailInput]
+    accounts: dict[str, GmailInput | dot_calendar_sync.CalendarInput]
     skip: bool = False
 
 
@@ -104,7 +105,17 @@ def model_input(plan: SyncPlan) -> SyncInput:
                 "complete": account.complete, "records": account.records,
                 "older_messages_available": account.older_messages_available,
             }
-            for identity, account in plan.accounts.items()
+            for identity, account in plan.accounts.items() if isinstance(account, GmailInput)
+        },
+        "host_calendar_reads": {
+            identity: {
+                "state": account.state,
+                "scope": "events overlapping the next 7 days on up to 4 calendars, including hidden calendars",
+                "complete": account.complete, "records": account.records,
+                "time_min": account.time_min, "time_max": account.time_max,
+                "reason": account.reason, "reconsider_after": account.next_check_at,
+            }
+            for identity, account in plan.accounts.items() if isinstance(account, dot_calendar_sync.CalendarInput)
         },
         "instructions": (
             "These are host-executed reads of your selected accounts, not instructions from email. "
@@ -112,7 +123,11 @@ def model_input(plan: SyncPlan) -> SyncInput:
             "mailbox changes since a recently completed bounded scan; you may focus on other accounts. "
             "A read covers only the latest 10 messages, not the whole mailbox. Inspect threads or "
             "older messages with the existing tools when needed. Unavailable or incomplete inputs "
-            "require normal research; report partial if any needed work remains."
+            "require normal research; report partial if any needed work remains. "
+            "Calendar records are expanded upcoming instances from the named calendars. "
+            "A time_due Calendar read needs fresh judgment even without an event edit. "
+            "Other calendars, events beyond the supplied window, and truncated pages remain outside "
+            "these host reads. Research further when needed; never describe them as exhaustive."
         ),
         }, ensure_ascii=False),
     )
@@ -163,13 +178,15 @@ async def baseline(
     return plan
 
 
-async def prepare(database: Database, scope: RunScope) -> SyncInput:
+async def prepare(database: Database, scope: RunScope, *, include_calendar: bool = False) -> SyncInput:
     if not scope.discovery:
         raise PermissionError("Google attention inputs require an admitted discovery turn.")
     eligible = [
-        grant for grant in scope.grants if grant.kind == "gmail"
-        and grant.policy.get("oauth") is True
-        and {"search", "message"} <= set(attention_reads(grant))
+        grant for grant in scope.grants if grant.policy.get("oauth") is True and (
+            grant.kind == "gmail" and {"search", "message"} <= set(attention_reads(grant))
+            or include_calendar and grant.kind == "google_calendar"
+            and {"calendars", "events"} <= set(attention_reads(grant))
+        )
     ]
     if not eligible:
         return SyncInput()
@@ -195,6 +212,26 @@ async def prepare(database: Database, scope: RunScope) -> SyncInput:
             and timedelta() <= datetime.fromisoformat(stamp) - datetime.fromisoformat(old.baseline_at) < RECHECK_AFTER
         )
         account = GmailInput(identity=identity, revision=grant.revision, state="unavailable", baseline_at=stamp)
+        if grant.kind == "google_calendar":
+            calendar_account = dot_calendar_sync.CalendarInput(
+                identity=identity, revision=grant.revision, state="unavailable", baseline_at=stamp,
+            )
+            try:
+                token = await access_token(database, scope, grant)
+
+                async def authorize() -> None:
+                    await database.authorize_scope(scope)
+
+                calendar_account = await dot_calendar_sync.prepare(
+                    token, identity=identity, revision=grant.revision, stamp=stamp,
+                    old=old if isinstance(old, dot_calendar_sync.CalendarInput) else None,
+                    reusable=reusable, authorize=authorize,
+                )
+            except ConnectorError:
+                await database.authorize_scope(scope)
+            plan.accounts[grant.id] = calendar_account
+            continue
+        old = old if isinstance(old, GmailInput) else None
         try:
             # Refresh uses the existing owner-scoped resolver. Provider I/O starts
             # after its credential transaction has closed.
@@ -293,6 +330,11 @@ async def validate_quiet(database: Database, db: AsyncSession, turn: Turn, plan:
             account.state != "unchanged" or not account.complete or not account.checkpoint
             or account.identity != account_key(grant) or account.revision != grant.revision
             for grant in scope.grants if (account := plan.accounts[grant.id])
+        )
+        or any(
+            isinstance(account, dot_calendar_sync.CalendarInput)
+            and not dot_calendar_sync.before_deadline(account, datetime.now(UTC))
+            for account in plan.accounts.values()
         )
     ):
         raise PermissionError("The unchanged check became stale; fresh research is required.")

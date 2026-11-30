@@ -171,11 +171,24 @@ async def read(
                     "checked" if identity in snapshot.checked_accounts else "selected"
                 ),
             ))
+        detail = explanation(turn, attention, notification is not None)
+        if sync is not None:
+            from .dot_calendar_sync import CalendarInput
+            calendar_inputs = [account for account in sync.accounts.values() if isinstance(account, CalendarInput)]
+            if calendar_inputs and attention.outcome == "unchanged" and turn.status == "completed":
+                detail = (
+                    "The selected Google accounts reported no changes within their last completed scan, "
+                    "and no Calendar reconsideration deadline was due. No model ran and no notification "
+                    "was sent. Calendar reads cover the next 7 days on up to 4 calendars; Gmail reads "
+                    "cover the latest 10 messages when included."
+                )
+            elif any(account.reason == "time_due" for account in calendar_inputs):
+                detail += " Calendar timing required fresh research even though no event had changed."
         checks.append(DotCheckView(
             turn_id=turn.id, created_at=turn.created_at, finished_at=turn.finished_at,
             status=CHECK_STATUSES.get(turn.status, "unknown"),
             coverage=snapshot.research.coverage if snapshot is not None else "unknown",
-            notified=notification is not None, explanation=explanation(turn, attention, notification is not None),
+            notified=notification is not None, explanation=detail,
             accounts=accounts, unavailable_account_count=len(selected) - len(accounts),
             deferred_account_count=await discovery.deferred_count(db, turn),
         ))

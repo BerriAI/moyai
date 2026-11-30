@@ -114,15 +114,50 @@ reads the encrypted occurrence rather than trusting model-supplied records.
 Read failures remain visible and fall back to ordinary tools.
 
 Only accepted, successfully processed host inputs establish a history checkpoint.
-Unchanged Gmail-only cohorts settle without invoking either model phase.
-Mixed cohorts still research Calendar and other providers. Activity distinguishes
+Unchanged eligible Google cohorts settle without invoking either model phase.
+Other providers continue normal research. Activity distinguishes
 “No mailbox changes” from a newly read account and explains when no model ran;
 it does not manufacture a fresh research-coverage result.
 
 Account/consent changes, new private chat, unfinished or snoozed items, and a
 three-hour reconsideration deadline prevent reuse. This does not implement push
-subscriptions, faster account rotation, Calendar timing, or whole-mailbox sync.
+subscriptions, faster account rotation, or whole-mailbox sync.
 See [Gmail's checkpoint contract](gmail.md#dots-recent-message-checkpoint).
+
+## Calendar changes and time
+
+Calendar inputs use Google's official incremental sync tokens and the existing
+read adapters. Each check enumerates the user's calendar list, including hidden
+entries, and checks up to four calendars. Calendar IDs, access, timezone and list
+metadata are part of the checkpoint. A truncated list, unreadable calendar, failed
+read, truncated event or incomplete pagination cannot establish an unchanged
+account. The model still runs and the check remains partial where necessary.
+
+The initial event sync starts one day before capture with unexpanded events,
+then incremental reads omit time filters and include cancellations. The host
+accepts a replacement token only from the last page of a completed sync and only
+after the same occurrence's research/result is accepted. Expired tokens (410)
+discard incremental progress and require full reconciliation. There is no new
+mutable cursor consumer, scheduler or recurrence implementation.
+
+When research is needed, Google expands upcoming events in a seven-day window.
+Host input is bounded to 30 events and 16,000 scalar characters across calendars.
+This is a bounded scan, not whole-account history. Provider URLs retain existing
+item identities; URL-less event identities also include their calendar ID.
+
+Event equality alone never permits indefinite silence. The checkpoint records
+the earliest future boundary at 24 hours before a start, one hour before a start,
+the start, the end, or three hours after research. All-day dates use the calendar's
+IANA timezone. The next scheduled or manual check at/after that boundary runs
+fresh research even with an unchanged sync token. Acceptance checks the deadline
+again so a result waiting past it cannot publish as unchanged. Open/snoozed items
+and changed private context continue to bypass reuse.
+
+**Timing remains limited by the existing schedule and account rotation.** These
+deadlines invalidate reuse; they do not create earlier checks, push subscriptions
+or per-meeting reminders. Activity explains when unchanged provider state skipped
+the model and when Calendar timing required fresh research. Gmail-only histories
+retain their existing wording.
 
 ## Reused infrastructure
 
