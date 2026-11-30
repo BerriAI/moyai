@@ -3,6 +3,7 @@
 .bots-heading h1 { font-size: 28px; font-weight: 500; letter-spacing: -.035em; margin: 0 0 8px; }
 .bots-heading h1:focus { outline: none; }
 .bots-heading p, .bot-hint, .bot-card p, .bot-empty p, .bot-section-heading p { color: var(--ui-muted); line-height: 1.6; }
+.bots-heading .bot-actions { margin: 0; }
 .bots-toolbar { display: flex; gap: 12px; margin-bottom: 24px; }
 .bots-search { position: relative; flex: 1; min-width: 0; }
 .bots-search > svg { position: absolute; left: 12px; top: 10px; width: 16px; height: 16px; color: var(--ui-muted); }
@@ -112,3 +113,17 @@
 .bot-usage-days summary { cursor: pointer; padding-block: 8px; }
 
 .bot-usage code { overflow-wrap: anywhere; }
+.bot-template-card { text-decoration: none; }
+.bot-template-prompt { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.7; padding: 20px; border: 1px solid var(--ui-border); border-radius: 8px; background: var(--ui-reading-surface); }
+.bot-template-prompt:focus-visible { outline: 2px solid var(--ui-primary); outline-offset: 3px; }
+.bot-inbox-explanation { line-height: 1.6; margin-block: 12px 20px; }
+.bot-inbox-status { min-height: 20px; margin-bottom: 12px; }
+.bot-inbox-list { list-style: none; padding: 0; display: grid; gap: 16px; }
+.bot-inbox-item { padding: 20px; border: 1px solid var(--ui-border); border-radius: 8px; background: var(--ui-reading-surface); overflow-wrap: anywhere; }
+.bot-inbox-item h2 { font-size: 17px; font-weight: 500; margin-block: 12px; }
+.bot-inbox-meta { display: flex; flex-wrap: wrap; gap: 8px 16px; font-size: 12px; }
+.bot-inbox-meta > span:last-child { color: var(--ui-muted); }
+.bot-inbox-meta [data-kind="decision"], .bot-inbox-meta [data-kind="permission"] { color: var(--ui-warning); }
+.bot-inbox-summary { white-space: pre-wrap; line-height: 1.6; max-height: 240px; overflow-y: auto; }
+.bot-inbox-state { margin-top: 12px; }
+.bot-inbox-summary:focus-visible { outline: 2px solid var(--ui-primary); outline-offset: 3px; }

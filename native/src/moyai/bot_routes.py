@@ -15,6 +15,8 @@ from .bot_contracts import (
     BotConnections,
     BotControl,
     BotCreate,
+    BotDelete,
+    BotDeletion,
     BotEdit,
     BotList,
     BotMemberEdit,
@@ -25,25 +27,64 @@ from .bot_contracts import (
     BotMemoryFiles,
     BotModels,
     BotModelsEdit,
+    BotOverview,
     BotSettings,
     BotSharing,
     BotSummary,
     BotWorkFilter,
     BotWorkList,
+    BotWorkScope,
 )
+from .bot_inbox import BotInboxService
+from .bot_inbox_contracts import BotInbox, BotInboxChanged, BotInboxEdit, InboxView
 from .bot_memory_library import BotMemoryLibrary
 from .bot_usage import BotBudgetEdit, BotUsage, BotUsageService
-from .bot_work import list_work
+from .bot_work import list_overview, list_work
 from .contracts import NewMessage
 from .models import User
 
 
 def routes(runtime, actor) -> APIRouter:
+    from .bot_secrets import routes as secret_routes
+
     router = APIRouter()
+    router.include_router(secret_routes(runtime, actor))
     bots = runtime.database.bots
     resources = runtime.database.bot_resources
     memory = BotMemoryLibrary(runtime.database, runtime.stores)
     usage = BotUsageService(runtime.database)
+    inbox = BotInboxService(runtime)
+
+    @router.get("/api/bot-inbox", operation_id="listBotInbox")
+    async def all_inbox(
+        response: Response, view: InboxView = "open",
+        before: str | None = Query(default=None, min_length=1, max_length=100),
+        limit: int = Query(default=50, ge=1, le=100), user: User = Depends(actor),
+    ) -> BotInbox:
+        response.headers["Cache-Control"] = "no-store"
+        return await inbox.listing(user, bot_id=None, view=view, before=before, limit=limit)
+
+    @router.get("/api/bots/{bot_id}/inbox", operation_id="getBotInbox")
+    async def bot_inbox(
+        bot_id: str, response: Response, view: InboxView = "open",
+        before: str | None = Query(default=None, min_length=1, max_length=100),
+        limit: int = Query(default=50, ge=1, le=100), user: User = Depends(actor),
+    ) -> BotInbox:
+        response.headers["Cache-Control"] = "no-store"
+        return await inbox.listing(user, bot_id=bot_id, view=view, before=before, limit=limit)
+
+    @router.put("/api/bots/{bot_id}/inbox/{item_key}", operation_id="updateBotInboxItem")
+    async def edit_inbox(
+        bot_id: str, item_key: str, body: BotInboxEdit, response: Response, user: User = Depends(actor),
+    ) -> BotInboxChanged:
+        response.headers["Cache-Control"] = "no-store"
+        return await inbox.edit(user, bot_id, item_key, body)
+
+    @router.post("/api/bots/{bot_id}/delete", operation_id="deleteBot")
+    async def delete_bot(bot_id: str, body: BotDelete, user: User = Depends(actor)) -> BotDeletion:
+        from .bot_deletion import BotDeletionService
+
+        return await BotDeletionService(runtime).request(user, bot_id, body)
 
     @router.get("/api/bots/{bot_id}/usage", operation_id="getBotUsage")
     async def bot_usage(bot_id: str, response: Response, user: User = Depends(actor)) -> BotUsage:
@@ -107,6 +148,17 @@ def routes(runtime, actor) -> APIRouter:
     @router.get("/api/bots", operation_id="listBots")
     async def listing(archived: bool = False, user: User = Depends(actor)) -> BotList:
         return BotList(items=await bots.list(user, archived=archived))
+
+    @router.get("/api/bot-work", operation_id="listBotOverview")
+    async def overview(
+        scope: BotWorkScope = "all", view: BotWorkFilter = "all",
+        search: str = Query(default="", max_length=200),
+        before: str | None = Query(default=None, min_length=1, max_length=36),
+        limit: int = Query(default=50, ge=1, le=100), user: User = Depends(actor),
+    ) -> BotOverview:
+        return await list_overview(
+            runtime.database, user, scope=scope, view=view, search=search, before=before, limit=limit,
+        )
 
     @router.post("/api/bots", operation_id="createBot")
     async def create(body: BotCreate, user: User = Depends(actor)) -> BotSettings:

@@ -61,6 +61,7 @@ BOT_SLACK_EXECUTION_VERSION = "2026-11-28-bot-slack-execution-v41"
 BOT_SLACK_RUNTIME_VERSION = "2026-11-30-bot-slack-runtime-v42"
 BOT_MODELS_VERSION = "2026-11-30-bot-models-v43"
 BOT_USAGE_VERSION = "2026-11-30-bot-usage-v44"
+BOT_INBOX_VERSION = "2026-11-30-bot-inbox-v45"
 LEDGER = "moyai_native_online_migrations"
 ADDED = frozenset({"moyai_goals", "moyai_goal_turns", "moyai_goal_receipts"})
 PARENTS = ("moyai_sessions", "moyai_turns", "moyai_users")
@@ -631,6 +632,31 @@ def _bot_usage_tables(metadata: MetaData, schema: str) -> None:
     )
 
 
+def _bot_inbox_tables(metadata: MetaData, schema: str) -> None:
+    Table(
+        "moyai_bot_inbox_notices", metadata,
+        Column("id", String(64), primary_key=True),
+        Column("bot_id", String(36), ForeignKey(f"{schema}.moyai_bots.id"), nullable=False, index=True),
+        Column("session_id", String(36), ForeignKey(f"{schema}.moyai_sessions.id"), nullable=False, index=True),
+        Column("turn_id", String(36), ForeignKey(f"{schema}.moyai_turns.id"), nullable=False),
+        Column("actor_id", String(512), ForeignKey(f"{schema}.moyai_users.id"), nullable=False),
+        Column("link_id", String(36), nullable=True, index=True),
+        Column("fingerprint", String(64), nullable=False),
+        Column("content", Text, nullable=False),
+        Column("created_at", String(40), nullable=False), schema=schema,
+    )
+    Table(
+        "moyai_bot_inbox_preferences", metadata,
+        Column("user_id", String(512), ForeignKey(f"{schema}.moyai_users.id"), primary_key=True),
+        Column("item_key", String(100), primary_key=True),
+        Column("bot_id", String(36), ForeignKey(f"{schema}.moyai_bots.id"), nullable=False, index=True),
+        Column("state", String(20), nullable=False),
+        Column("snoozed_until", String(40), nullable=True),
+        Column("revision", Integer, nullable=False),
+        Column("updated_at", String(40), nullable=False), schema=schema,
+    )
+
+
 EXPANSIONS = (
     Expansion(FROM_VERSION, TO_VERSION, ADDED, (), _goal_tables),
     Expansion(TO_VERSION, AUTOMATION_CHAT_VERSION, frozenset({"moyai_product_automation_turns"}), (),
@@ -683,6 +709,8 @@ EXPANSIONS = (
               (), _bot_model_tables),
     Expansion(BOT_MODELS_VERSION, BOT_USAGE_VERSION, frozenset({"moyai_bot_model_budgets"}),
               (), _bot_usage_tables),
+    Expansion(BOT_USAGE_VERSION, BOT_INBOX_VERSION,
+              frozenset({"moyai_bot_inbox_notices", "moyai_bot_inbox_preferences"}), (), _bot_inbox_tables),
 )
 
 
