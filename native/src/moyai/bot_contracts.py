@@ -5,7 +5,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 BotAvatar = Literal["moyai", "spark", "code", "compass"]
-BotState = Literal["active", "paused", "archived"]
+BotState = Literal["active", "paused", "archived", "deleting", "deleted"]
 BotPermission = Literal["use", "configure", "share"]
 
 
@@ -41,7 +41,18 @@ class BotEdit(BotInput):
 
 class BotControl(BotInput):
     revision: int = Field(ge=1)
-    action: Literal["pause", "resume", "archive", "unarchive"]
+    action: Literal["pause", "resume", "archive", "unarchive", "restart"]
+
+
+class BotDelete(BotInput):
+    revision: int = Field(ge=1)
+    request_key: str = Field(min_length=8, max_length=100)
+    confirm_name: str = Field(min_length=1, max_length=100)
+
+
+class BotDeletion(BotOutput):
+    bot_id: str
+    state: Literal["deleting", "deleted"]
 
 
 class BotSummary(BotOutput):
@@ -54,6 +65,8 @@ class BotSummary(BotOutput):
     revision: int
     permissions: BotPermissions
     can_archive: bool
+    can_manage_usage: bool = False
+    can_delete: bool = False
     shared: bool
     created_at: str
     updated_at: str
@@ -69,10 +82,95 @@ class BotConversation(BotOutput):
     can_send: bool
 
 
+class BotChatRecord(BotOutput):
+    session_id: str
+    title: str
+    created_at: str
+    current: bool
+
+
+class BotChatHistory(BotOutput):
+    items: list[BotChatRecord]
+    next_cursor: str | None
+
+
+BotWorkFilter = Literal["all", "active", "waiting", "inactive"]
+BotWorkStatus = Literal["idle", "queued", "starting", "running", "saving", "stopping", "waiting", "failed", "stopped"]
+
+
+class BotWorkItem(BotOutput):
+    session_id: str
+    title: str
+    role: Literal["coordinator", "child"]
+    status: BotWorkStatus
+    created_at: str
+    updated_at: str
+
+
+class BotWorkList(BotOutput):
+    items: list[BotWorkItem]
+    next_cursor: str | None
+
+
+BotWorkScope = Literal["all", "mine", "shared"]
+
+
+class BotOverviewItem(BotWorkItem):
+    bot_id: str
+    bot_name: str
+    bot_avatar: BotAvatar
+
+
+class BotOverview(BotOutput):
+    items: list[BotOverviewItem]
+    next_cursor: str | None
+
+
 class BotSettings(BotOutput):
     bot: BotSummary
     instructions: str
     creator_name: str
+
+
+class BotModels(BotOutput):
+    bot_id: str
+    revision: int
+    coordinator_model: str
+    child_model: str | None
+    available_models: list[str]
+
+
+class BotModelsEdit(BotInput):
+    revision: int = Field(ge=1)
+    coordinator_model: str = Field(min_length=1, max_length=200)
+    child_model: str | None = Field(max_length=200)
+
+
+class BotMemoryFiles(BotOutput):
+    scope_id: str
+    paths: list[str]
+    truncated: bool
+    can_delete: bool
+
+
+class BotMemoryFile(BotOutput):
+    scope_id: str
+    path: str
+    content: str
+    version: str
+    truncated: bool
+
+
+class BotMemoryDelete(BotInput):
+    scope_id: str = Field(pattern=r"^[0-9a-f]{64}$")
+    path: str = Field(min_length=1, max_length=1024)
+    version: str = Field(min_length=1, max_length=200)
+    request_key: str = Field(min_length=1, max_length=100)
+
+
+class BotMemoryDeleted(BotOutput):
+    deleted: bool
+    replayed: bool
 
 
 class BotMember(BotOutput):
@@ -88,16 +186,20 @@ class BotSharing(BotOutput):
     revision: int
     members: list[BotMember]
     exposure: list[str]
+    member_lookup: Literal["email", "username"] = "username"
 
 
 class BotMemberEdit(BotInput):
     revision: int = Field(ge=1)
-    username: str = Field(min_length=1, max_length=200)
+    username: str | None = Field(default=None, min_length=1, max_length=254)
+    user_id: str | None = Field(default=None, min_length=1, max_length=512)
     permissions: BotPermissions
     acknowledge_history: bool = False
 
     @model_validator(mode="after")
     def some_permission(self):
+        if (self.username is None) == (self.user_id is None):
+            raise ValueError("Provide a sign-in name to add someone, or a user ID to edit existing access.")
         if not any(self.permissions.model_dump().values()):
             raise ValueError("Choose a permission, or remove this person's access.")
         return self

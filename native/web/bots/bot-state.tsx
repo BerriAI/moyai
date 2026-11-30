@@ -6,7 +6,9 @@ import { pollVisible } from "../polling"
 export const message = (error: unknown) => error instanceof Error ? error.message : "The request could not be completed."
 
 /** Cancel on navigation; confirmed permission loss clears protected content. */
-export function useBotRead<T>(key: string, read: (signal: AbortSignal) => Promise<T>) {
+export function useBotRead<T>(
+  key: string, read: (signal: AbortSignal) => Promise<T>, { clearOnError = false }: { clearOnError?: boolean } = {},
+) {
   const loader = useRef(read)
   loader.current = read
   const [version, setVersion] = useState(0)
@@ -16,10 +18,10 @@ export function useBotRead<T>(key: string, read: (signal: AbortSignal) => Promis
     if (!signal.aborted) setState({ key, data })
   }, () => 15000, error => setState(previous => ({
     key,
-    data: error instanceof ApiError && [401, 403, 404].includes(error.status)
+    data: clearOnError || (error instanceof ApiError && [401, 403, 404].includes(error.status))
       ? undefined : previous.key === key ? previous.data : undefined,
     error: message(error),
-  }))), [key, version])
+  }))), [key, version, clearOnError])
   return {
     data: state.key === key ? state.data : undefined,
     error: state.key === key ? state.error : undefined,

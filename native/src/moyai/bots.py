@@ -15,6 +15,8 @@ from .bot_contracts import (
     BotMember,
     BotMemberEdit,
     BotMemberRemove,
+    BotModels,
+    BotModelsEdit,
     BotPermission,
     BotPermissions,
     BotSettings,
@@ -22,6 +24,7 @@ from .bot_contracts import (
     BotState,
     BotSummary,
 )
+from .bot_execution_models import BotModelDefaults, BotRuntimeState
 from .bot_models import Bot, BotChange, BotMembership
 from .models import User, new_id, now
 
@@ -46,6 +49,8 @@ class Bots:
             raise HTTPException(401, "Your access changed. Sign in again.")
 
     async def permissions(self, db: AsyncSession, bot: Bot, actor: User) -> BotPermissions:
+        if bot.state in {"deleting", "deleted"}:
+            return BotPermissions()
         if bot.owner_id == actor.id:
             return BotPermissions(can_use=True, can_configure=True, can_share=True)
         member = await db.get(BotMembership, (bot.id, actor.id), populate_existing=True)
@@ -60,7 +65,7 @@ class Bots:
         await self._actor(db, actor, lock=lock)
         query = select(Bot).where(Bot.id == bot_id).execution_options(populate_existing=True)
         bot = await db.scalar(query.with_for_update() if lock else query)
-        if bot is None:
+        if bot is None or bot.state in {"deleting", "deleted"}:
             raise HTTPException(404, "Bot not found.")
         permissions = await self.permissions(db, bot, actor)
         if not any(permissions.model_dump().values()):
@@ -76,7 +81,13 @@ class Bots:
         return BotSummary(
             id=bot.id, owner_id=bot.owner_id, name=bot.name, description=bot.description, avatar=bot.avatar,
             state=bot.state, revision=bot.revision, permissions=await self.permissions(db, bot, actor),
-            can_archive=bot.owner_id == actor.id,
+            can_archive=bot.state not in {"deleting", "deleted"} and bot.owner_id == actor.id,
+            can_manage_usage=bot.state not in {"deleting", "deleted"} and (
+                bot.owner_id == actor.id or actor.role == "admin"
+            ),
+            can_delete=bot.state not in {"deleting", "deleted"} and (
+                bot.owner_id == actor.id or actor.role == "admin"
+            ),
             shared=shared, created_at=bot.created_at, updated_at=bot.updated_at,
         )
 
@@ -113,7 +124,8 @@ class Bots:
             membership = select(BotMembership.bot_id).where(BotMembership.user_id == actor.id)
             rows = list(await db.scalars(select(Bot).where(
                 or_(Bot.owner_id == actor.id, Bot.id.in_(membership)),
-                (Bot.state == "archived") if archived else (Bot.state != "archived"),
+                (Bot.state == "archived") if archived else (Bot.state.in_(["active", "paused", "deleting"])),
+                or_(Bot.state != "deleting", Bot.owner_id == actor.id),
             ).order_by(Bot.updated_at.desc(), Bot.id)))
             return [await self._summary(db, actor, bot) for bot in rows]
 
@@ -128,6 +140,8 @@ class Bots:
                 Bot.owner_id == actor.id, Bot.request_key == body.request_key,
             ))
             if existing:
+                if existing.state in {"deleting", "deleted"}:
+                    raise HTTPException(409, "This creation key belongs to a removed bot. Create a new bot instead.")
                 if existing.request_fingerprint != fingerprint:
                     raise HTTPException(409, "This creation key was already used for a different bot.")
                 return await self._settings(db, actor, existing)
@@ -144,6 +158,12 @@ class Bots:
 
     async def read(self, actor: User, bot_id: str) -> BotSummary:
         async with self.database.sessions.begin() as db:
+            await self._actor(db, actor)
+            bot = await db.get(Bot, bot_id, populate_existing=True)
+            if bot is not None and bot.state in {"deleting", "deleted"}:
+                if actor.id != bot.owner_id and actor.role != "admin":
+                    raise HTTPException(404, "Bot not found.")
+                return await self._summary(db, actor, bot)
             return await self._summary(db, actor, await self.require(db, actor, bot_id))
 
     async def settings(self, actor: User, bot_id: str) -> BotSettings:
@@ -160,18 +180,56 @@ class Bots:
             self._change(db, actor, bot, "configure", body.model_dump_json())
             return await self._settings(db, actor, bot)
 
+    async def _models(self, db: AsyncSession, bot: Bot) -> BotModels:
+        state = await db.get(BotRuntimeState, bot.id, populate_existing=True)
+        if state is None:
+            raise HTTPException(409, "The creator needs to initialize this bot before changing its models.")
+        coordinator_model, child_model = await self.database.bot_execution.models(db, state)
+        return BotModels(
+            bot_id=bot.id, revision=bot.revision, coordinator_model=coordinator_model,
+            child_model=child_model, available_models=list(self.database.settings.models),
+        )
+
+    async def models(self, actor: User, bot_id: str) -> BotModels:
+        async with self.database.sessions.begin() as db:
+            bot = await self.require(db, actor, bot_id, "configure")
+            return await self._models(db, bot)
+
+    async def set_models(self, actor: User, bot_id: str, body: BotModelsEdit) -> BotModels:
+        async with self.database.sessions.begin() as db:
+            bot = await self.require(db, actor, bot_id, "configure", lock=True)
+            selected = [body.coordinator_model] + ([body.child_model] if body.child_model is not None else [])
+            if any(model not in self.database.settings.models for model in selected):
+                raise HTTPException(422, "Choose an enabled model.")
+            await self._advance(db, bot, body.revision)
+            state = await db.get(BotRuntimeState, bot.id, populate_existing=True)
+            if state is None:
+                raise HTTPException(409, "The creator needs to initialize this bot before changing its models.")
+            defaults = await db.get(BotModelDefaults, bot.id, populate_existing=True)
+            if defaults is None:
+                defaults = BotModelDefaults(bot_id=bot.id)
+                db.add(defaults)
+            defaults.coordinator_model, defaults.child_model = body.coordinator_model, body.child_model
+            self._change(db, actor, bot, "models", body.model_dump_json())
+            await db.flush()
+            return await self._models(db, bot)
+
     async def control(self, actor: User, bot_id: str, body: BotControl) -> BotSummary:
         async with self.database.sessions.begin() as db:
             bot = await self.require(db, actor, bot_id, "configure", lock=True)
             if body.action in {"archive", "unarchive"} and bot.owner_id != actor.id:
                 raise HTTPException(403, "Only the creator can archive or unarchive this bot.")
-            expected = {"pause": "active", "resume": "paused", "unarchive": "archived"}
+            expected = {"pause": "active", "resume": "paused", "unarchive": "archived", "restart": "active"}
             if body.action == "archive":
                 if bot.state == "archived":
                     raise HTTPException(409, "This bot is already archived.")
             elif bot.state != expected[body.action]:
                 raise HTTPException(409, "The bot's state changed. Refresh it before continuing.")
-            await self._advance(db, bot, body.revision, authority=True)
+            await self._advance(db, bot, body.revision, authority=body.action != "restart")
+            if body.action == "restart":
+                await self.database.bot_execution.restart(db, actor, bot)
+                self._change(db, actor, bot, body.action, body.model_dump_json())
+                return await self._summary(db, actor, bot)
             states: dict[str, BotState] = {
                 "pause": "paused", "resume": "active", "archive": "archived", "unarchive": "paused",
             }
@@ -182,21 +240,34 @@ class Bots:
     async def _sharing(self, db: AsyncSession, bot: Bot) -> BotSharing:
         owner = await db.get(User, bot.owner_id)
         assert owner is not None
+        rows = list(await db.execute(select(BotMembership, User).join(User, User.id == BotMembership.user_id).where(
+            BotMembership.bot_id == bot.id,
+        ).order_by(User.display_name, User.id)))
+        identity = self.database._identity() if self.database.product_authority_enabled else None
+        profiles = await identity.account_profiles(db, [owner.id, *(user.id for _, user in rows)]) if identity else {}
+
+        def profile(user: User) -> tuple[str, str]:
+            if identity is None:
+                return user.display_name, user.username
+            current = profiles.get(user.id)
+            return (current.name, current.email) if current else ("Former member", "")
+
+        name, username = profile(owner)
         members = [BotMember(
-            user_id=owner.id, name=owner.display_name, username=owner.username, creator=True,
+            user_id=owner.id, name=name, username=username, creator=True,
             permissions=BotPermissions(can_use=True, can_configure=True, can_share=True),
         )]
-        rows = await db.execute(select(BotMembership, User).join(User, User.id == BotMembership.user_id).where(
-            BotMembership.bot_id == bot.id,
-        ).order_by(User.display_name, User.id))
-        members.extend(BotMember(
-            user_id=user.id, name=user.display_name, username=user.username, creator=False,
-            permissions=BotPermissions(
-                can_use=member.can_use, can_configure=member.can_configure, can_share=member.can_share,
-            ),
-        ) for member, user in rows)
+        for member, user in rows:
+            name, username = profile(user)
+            members.append(BotMember(
+                user_id=user.id, name=name, username=username, creator=False,
+                permissions=BotPermissions(
+                    can_use=member.can_use, can_configure=member.can_configure, can_share=member.can_share,
+                ),
+            ))
         return BotSharing(
             bot_id=bot.id, revision=bot.revision, members=members,
+            member_lookup="email" if identity else "username",
             exposure=[
                 "Can use includes the bot's existing conversation, memory, and managed sessions.",
                 "People using the bot can ask it to act with the resources granted to it.",
@@ -212,7 +283,23 @@ class Bots:
     async def set_member(self, actor: User, bot_id: str, body: BotMemberEdit) -> BotSharing:
         async with self.database.sessions.begin() as db:
             bot = await self.require(db, actor, bot_id, "share", lock=True)
-            target = await db.scalar(select(User).where(User.username == body.username, User.enabled.is_(True)))
+            if body.user_id is not None and await db.get(BotMembership, (bot.id, body.user_id)) is None:
+                raise HTTPException(404, "Bot member not found.")
+            if self.database.product_authority_enabled:
+                identity = self.database._identity()
+                principal = await identity.individual_recipient(db, email=body.username, user_id=body.user_id)
+                if principal is None:
+                    raise HTTPException(422, "Choose the sign-in email of one existing, active individual Moyai account.")
+                if principal.id in {bot.owner_id, actor.id}:
+                    raise HTTPException(422, "You cannot change the creator's access or your own permissions.")
+                target = await identity.read_native_user(db, principal)
+                if target is None:
+                    target = await identity.project_native_user(db, principal)
+            else:
+                target = await db.scalar(select(User).where(
+                    User.id == body.user_id if body.user_id is not None else User.username == body.username,
+                    User.enabled.is_(True),
+                ))
             if target is None or target.id.startswith(("slack:", "shared:")):
                 raise HTTPException(422, "Choose an existing individual Moyai account by its exact sign-in name.")
             if target.id == bot.owner_id or target.id == actor.id:

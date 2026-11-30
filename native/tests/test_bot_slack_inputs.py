@@ -15,7 +15,7 @@ from test_bot_slack_installations import configure, installed, pending, slack_sd
 from test_bots import person
 from test_delegated_sessions import finish
 
-from moyai.bot_contracts import BotControl, BotMemberEdit, BotMemberRemove, BotPermissions
+from moyai.bot_contracts import BotControl, BotMemberEdit, BotMemberRemove, BotModelsEdit, BotPermissions
 from moyai.bot_execution_models import BotInputReceipt, BotSession
 from moyai.bot_memory import BotMemoryStore
 from moyai.bot_resource_models import BotConnectionGrant
@@ -105,6 +105,24 @@ async def test_thread_replies_require_subscription_and_reuse_only_that_bot_threa
     assert follow.session_id == root.session_id and follow.id != root.id
     other = await send(runtime, bot_slack, message(stamp="1795900003.000001", event_id="EvROOT2"))
     assert other.session_id != root.session_id
+
+
+async def test_existing_slack_threads_capture_changed_models_on_the_next_input(runtime, actor, bot_slack):
+    root = await send(runtime, bot_slack, message())
+    runtime.settings.model_catalog = "coordinator,child"
+    models = await runtime.database.bots.models(actor, bot_slack.bot_id)
+    await runtime.database.bots.set_models(actor, bot_slack.bot_id, BotModelsEdit(
+        revision=models.revision, coordinator_model="coordinator", child_model="child",
+    ))
+    follow = await send(runtime, bot_slack, message(
+        kind="message", text="Next task.", root="1795900000.000001",
+        stamp="1795900002.000001", event_id="EvMODELS",
+    ))
+    assert root.model == "test" and follow.model == "coordinator"
+    assert follow.session_id == root.session_id
+    authority, _ = await authorize(runtime, follow)
+    original, _ = await authorize(runtime, root)
+    assert authority.child_model == "child" and original.child_model == "test"
 
 
 @pytest.mark.parametrize("change", [

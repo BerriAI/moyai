@@ -9,9 +9,8 @@ import hashlib
 import re
 
 CORE_IDENTITY = "pydantic-v1"
-# Bot Slack inputs retain signed source authority and audience-limited grants.
-# All roles must understand that authority before accepting Slack bot turns.
-NATIVE_PROTOCOL_REVISION = 18
+# Bot inbox adds a replay-gated SDK tool and its durable notice receipts.
+NATIVE_PROTOCOL_REVISION = 25
 FRAMEWORK_VERSIONS = {
     "pydantic-ai": "2.55.0",
     "pydantic-ai-harness": "0.55.0",
