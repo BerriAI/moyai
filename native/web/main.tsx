@@ -2,7 +2,7 @@ import { appPath } from "./api"
 import { SlackMessage } from "./messages/slack-content"
 import React, { useCallback, useEffect, useId, useLayoutEffect, useReducer, useRef, useState } from "react"
 import { createRoot } from "react-dom/client"
-import { Send, Bug, Download, FileText, Check, Clock, ExternalLink, Link2, LockKeyhole, LogOut, Menu, MessageCircleQuestion, MessageSquare, PanelRight, Plus, Search, Settings, Square, SquarePen, Users, X } from "lucide-react"
+import { Send, Bug, Download, FileText, Check, Clock, ExternalLink, Inbox, Link2, ListTodo, LockKeyhole, LogOut, Menu, MessageCircleQuestion, MessageSquare, PanelRight, Plus, Search, Settings, Square, SquarePen, Users, X } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
@@ -15,7 +15,7 @@ import "@/theme.css"
 import "./style.css"
 import "./product-shell.css"
 import { csrfToken, setCsrf } from "./api"
-import { createBotMessage, createBotSessionMessage, getMe, listPullRequestStatuses, startGoogleSignIn, startOktaSignIn, type Me, type PullRequestStatus } from "./generated/api"
+import { createBotSessionMessage, getMe, listPullRequestStatuses, startGoogleSignIn, startOktaSignIn, type Me, type PullRequestStatus } from "./generated/api"
 import { cancelQueuedTurn, createSession, createSessionAnswer, createSessionMessage, getAuthConfig, getSession, listConnections, listSessions, loginWithPassword, logout, retrySlackDelivery, steerQueuedTurn, stopSession, updateQueuedTurn, type AuthConfig, type ConnectionView, type PendingRequests as Pending } from "./generated/api"
 import { listHistorySessions, searchHistory } from "./generated/api"
 import { downloadDebugTrace } from "./debug-trace"
@@ -57,6 +57,7 @@ import { previewFileLink, type OpenFile } from "./file-links"
 import { waitsBehindActive, type Session, type Message, type NewConversation } from "./conversations/conversation-state"
 import { ProductCredentialRequest } from "./messages/product-credentials"
 import { QuestionChoices } from "./messages/question-choices"
+import { AutomationApprovalDetails } from "./messages/automation-approval"
 import { BrowserLoginCard, type BrowserLoginMetadata, type LoginOutcome } from "./messages/browser-login"
 import { DotFollowing, DotWelcome, usePersonalDot } from "./messages/personal-dot"
 import type { DotView } from "./generated/api"
@@ -91,7 +92,7 @@ function currentRoute() {
   if (hash === "tasks") return ""
   if (hash === "spend") return "settings/usage"
   if (settingsDestinations.some(item => item.page === hash)) return `settings/${hash}`
-  return hash.startsWith("run=") || hash.startsWith("settings/") ? hash : decodeRoute(hash)
+  return hash.startsWith("run=") || hash.startsWith("settings/") || hash.startsWith("bots/") ? hash : decodeRoute(hash)
 }
 function decodeRoute(value: string) { try { return decodeURIComponent(value) } catch { return value } }
 const searchSessions: PaletteSearchAdapter = async (query, { signal, limit }) => {
@@ -134,7 +135,7 @@ function App() {
   const lastConversation = useRef("")
   const botsOpen = selected === "bots" || selected.startsWith("bots/")
   const settingsOpen = selected === "settings" || selected.startsWith("settings/")
-    || botsOpen && Boolean(selected.split("/")[2]) && selected.split("/")[2] !== "chat"
+    || botsOpen && selected.split("/")[1] !== "templates" && Boolean(selected.split("/")[2]) && selected.split("/")[2] !== "chat"
   const historical = selected.startsWith("run=")
   const scopeKey = `${me?.user.id}:${me?.user.role}:${me?.user.individual}:${me?.csrf}`
   const personalDot = usePersonalDot(me, scopeKey, selected, setError)
@@ -653,9 +654,7 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
     if (lastRequest.current?.payload !== serialized) lastRequest.current = { payload: serialized, key: crypto.randomUUID() }
     try {
       const { data: turn } = bot
-        ? botConversation?.role === "child"
-          ? await createBotSessionMessage({ path: { bot_id: bot.id, session_id: id }, body: { ...body, request_key: lastRequest.current.key } })
-          : await createBotMessage({ path: { bot_id: bot.id }, body: { ...body, request_key: lastRequest.current.key } })
+        ? await createBotSessionMessage({ path: { bot_id: bot.id, session_id: id }, body: { ...body, request_key: lastRequest.current.key } })
         : await createSessionMessage({ path: { session_id: id }, body: { ...body, request_key: lastRequest.current.key } })
       if (!current()) return
       conversation.acceptMessage(turn, prompt, attachments, body.reply_to)
@@ -914,7 +913,9 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
             : <span className="privacy-icon" title={session.surface === "slack" ? "Replies are delivered to Slack" : session.visibility === "private" ? "Private conversation" : "Shared conversation"} aria-label={session.surface === "slack" ? "Slack conversation" : `${session.visibility} conversation`}>{session.visibility === "private" ? <LockKeyhole size={13} /> : <Users size={13} />}</span>}
         </div>
         <div className="header-controls">
-          {bot && <Button asChild variant="ghost" size="icon-sm"><a href={`#bots/${bot.id}/general`} aria-label="Bot settings" title="Bot settings"><Settings size={16} /></a></Button>}
+          {bot && <Button asChild variant="ghost" size="icon-sm"><a href={`#bots/${bot.id}/work`} aria-label="Bot work" title="Bot work"><ListTodo size={16} /></a></Button>}
+          {bot && <><Button asChild variant="ghost" size="icon-sm"><a href={`#bots/${bot.id}/inbox`} aria-label="Needs you" title="Needs you"><Inbox size={16} /></a></Button>
+            <Button asChild variant="ghost" size="icon-sm"><a href={`#bots/${bot.id}/general`} aria-label="Bot settings" title="Bot settings"><Settings size={16} /></a></Button></>}
           <Button type="button" variant="ghost" size="icon-sm" className="header-debug-trace" disabled={traceBusy} aria-busy={traceBusy} title={traceBusy ? "Preparing debug trace…" : "Download this session's debug trace (ATIF JSON)"} aria-label="Debug trace" onClick={exportTrace}><Bug size={14} /></Button>
           {session.parent_session_id && <Button asChild variant="ghost" size="sm"><a href={`#${session.parent_session_id}`}>Parent chat</a></Button>}
           <Button variant={panelState.visible ? "secondary" : "ghost"} size="icon-sm" aria-label={panelState.visible ? "Hide side panel" : "Open side panel"} title={panelState.visible ? "Hide panel" : "Open panel"} onClick={() => dispatchPanel({ type: panelState.visible ? "hide" : "show" })}><PanelRight size={16} /></Button>
@@ -1107,7 +1108,7 @@ function PendingRequests({ pending, turnId, sessionId, submitted, onAccepted, on
           if (value.trim()) setValues(previous => ({ ...previous, [key]: [] }))
         }} />
     }))}
-    {pending.approvals.map(call => <fieldset key={call.tool_call_id} className={questions.length ? "question-approval" : undefined}><legend>Allow {call.tool_name.replaceAll("_", " ")}?</legend><pre>{JSON.stringify(typeof call.args === "string" ? JSON.parse(call.args) : call.args, null, 2)}</pre><div className="question-options">{[true, false].map(value => <Button key={String(value)} type="button" disabled={disabled} variant={approvals[call.tool_call_id] === value ? "secondary" : "outline"} onClick={() => setApprovals(previous => ({ ...previous, [call.tool_call_id]: value }))}>{value ? "Allow this action" : "Decline"}</Button>)}</div></fieldset>)}
+    {pending.approvals.map(call => <fieldset key={call.tool_call_id} className={questions.length ? "question-approval" : undefined}><legend>{call.automation_approval?.title ?? `Allow ${call.tool_name.replaceAll("_", " ")}?`}</legend><AutomationApprovalDetails call={call} /><div className="question-options">{[true, false].map(value => <Button key={String(value)} type="button" disabled={disabled} variant={approvals[call.tool_call_id] === value ? "secondary" : "outline"} onClick={() => setApprovals(previous => ({ ...previous, [call.tool_call_id]: value }))}>{value ? "Allow this action" : "Decline"}</Button>)}</div></fieldset>)}
     {credentials.length > 0 && <p>Resolve secure access above before continuing with these answers.</p>}
     {error && <p className="error" role="alert">{error}</p>}
     {submitted && <div className={questions.length ? "question-form-actions" : undefined}><Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => void refreshSubmitted()}>Refresh conversation</Button></div>}
