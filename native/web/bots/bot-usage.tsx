@@ -58,7 +58,7 @@ function BudgetForm({ initial, onChanged, onAccessLost }: {
 }) {
   const [draft, setDraft] = useState({ revision: initial.revision, amount: initial.limit_usd ?? "" })
   const [saved, setSaved] = useState(false), write = useBotWrite(onAccessLost), id = useId()
-  const stale = draft.revision !== initial.revision
+  const stale = initial.revision > draft.revision
   const valid = draft.amount === "" || /^(0|[1-9][0-9]{0,8})(\.[0-9]{1,6})?$/.test(draft.amount)
   return <form className="bot-general-form" onSubmit={event => {
     event.preventDefault()

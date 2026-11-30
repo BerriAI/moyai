@@ -103,10 +103,12 @@
 .bot-usage { display: grid; gap: 18px; }
 .bot-usage p { line-height: 1.6; }
 .bot-usage-totals { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr)); gap: 16px; }
-.bot-usage-totals > div { padding: 16px; border: 1px solid var(--border); border-radius: 8px; }
+.bot-usage-totals > div { padding: 16px; border: 1px solid var(--ui-border); border-radius: 8px; }
 .bot-usage-totals dt { margin-bottom: 8px; }
 .bot-usage-totals dd { margin: 0; font-size: 21px; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
-.bot-usage-limit { display: grid; gap: 12px; padding-block: 16px; border-block: 1px solid var(--border); }
+.bot-usage-limit { display: grid; gap: 12px; padding-block: 16px; border-block: 1px solid var(--ui-border); }
 .bot-usage-limit input { max-width: 320px; }
 .bot-usage .bot-member-row { overflow-wrap: anywhere; }
 .bot-usage-days summary { cursor: pointer; padding-block: 8px; }
+
+.bot-usage code { overflow-wrap: anywhere; }
