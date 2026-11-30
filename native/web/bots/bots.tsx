@@ -48,7 +48,7 @@ export function BotsPage({ route, userId, renderConversation }: { route: string;
 }
 
 function BotInventory({ userId }: { userId: string }) {
-  const [filter, setFilter] = useState("all"), [query, setQuery] = useState(""), [creating, setCreating] = useState(false)
+  const [filter, setFilter] = useState("all"), [query, setQuery] = useState("")
   const read = useBotRead<BotList>(filter === "archived" ? "archived" : "active",
     async signal => (await listBots({ query: { archived: filter === "archived" }, signal })).data)
   const heading = useRef<HTMLHeadingElement>(null)
@@ -59,7 +59,7 @@ function BotInventory({ userId }: { userId: string }) {
     <header className="bots-heading"><div><h1 ref={heading} tabIndex={-1}>Bots</h1><p>Give each bot a purpose, instructions, and its own access.</p></div>
       <div className="bot-actions"><Button variant="outline" asChild><a href="#bots/templates"><FileText />Templates</a></Button>
         <Button variant="outline" asChild><a href="#bots/work"><ListTodo />All bot work</a></Button>
-        <Button onClick={() => setCreating(true)}><Plus />Create bot</Button></div></header>
+        <CreateBotDialog><Button><Plus />Create bot</Button></CreateBotDialog></div></header>
     <BotSlackCallbackNotice />
     <div className="bots-toolbar">
       <label className="bots-search"><Search aria-hidden="true" /><Input type="search" aria-label="Search bots" placeholder="Search bots" value={query} onChange={event => setQuery(event.target.value)} /></label>
@@ -77,7 +77,6 @@ function BotInventory({ userId }: { userId: string }) {
       : <div className="bot-empty"><BotAvatar avatar="moyai" /><h2>{query || filter !== "all" ? "No matching bots" : "Create your first bot"}</h2>
         <p>{query || filter !== "all" ? "Try another search or clear your filters." : "Start with a private bot. Share access when you’re ready."}</p>
         {(query || filter !== "all") && <Button variant="outline" onClick={() => { setQuery(""); setFilter("all") }}>Clear filters</Button>}</div>}
-    <CreateBotDialog open={creating} onClose={() => setCreating(false)} />
   </section>
 }
 

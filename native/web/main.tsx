@@ -135,7 +135,7 @@ function App() {
   const lastConversation = useRef("")
   const botsOpen = selected === "bots" || selected.startsWith("bots/")
   const settingsOpen = selected === "settings" || selected.startsWith("settings/")
-    || botsOpen && Boolean(selected.split("/")[2]) && selected.split("/")[2] !== "chat"
+    || botsOpen && selected.split("/")[1] !== "templates" && Boolean(selected.split("/")[2]) && selected.split("/")[2] !== "chat"
   const historical = selected.startsWith("run=")
   const scopeKey = `${me?.user.id}:${me?.user.role}:${me?.user.individual}:${me?.csrf}`
   const personalDot = usePersonalDot(me, scopeKey, selected, setError)

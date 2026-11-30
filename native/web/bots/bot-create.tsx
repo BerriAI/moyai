@@ -1,6 +1,6 @@
-import { useId, useState } from "react"
+import { useId, useState, type ReactNode } from "react"
 import { Button } from "@/components/ui/button"
-import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
 import { createBot, type BotCreate } from "../generated/api"
@@ -8,16 +8,18 @@ import { useBotWrite } from "./bot-state"
 
 export type BotCreationDefaults = Required<Pick<BotCreate, "name" | "description" | "instructions" | "avatar">>
 
-export function CreateBotDialog({ open, onClose, initial }: {
-  open: boolean; onClose: () => void; initial?: BotCreationDefaults
+export function CreateBotDialog({ children, initial }: {
+  children: ReactNode; initial?: BotCreationDefaults
 }) {
-  return <Dialog open={open} onOpenChange={value => { if (!value) onClose() }}>
+  const [open, setOpen] = useState(false)
+  return <Dialog open={open} onOpenChange={setOpen}>
+    <DialogTrigger asChild>{children}</DialogTrigger>
     <DialogContent className="native-settings-dialog">
       <DialogHeader><DialogTitle>Create a bot</DialogTitle><DialogDescription>
         {initial ? "Review and edit your copy of these instructions. Your bot starts private, with no accounts, secrets or saved memory."
           : "Your bot starts private. Give it a clear purpose and share it later."}
       </DialogDescription></DialogHeader>
-      {open && <CreateBotForm onClose={onClose} initial={initial} />}
+      {open && <CreateBotForm onClose={() => setOpen(false)} initial={initial} />}
     </DialogContent>
   </Dialog>
 }

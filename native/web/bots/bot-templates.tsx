@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useRef } from "react"
 import { ArrowLeft, ChevronRight, FileText } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { CreateBotDialog, type BotCreationDefaults } from "./bot-create"
@@ -41,7 +41,6 @@ Keep private data within its authorized scope. Ask before modifying source data,
 
 export function BotTemplates({ templateId }: { templateId?: string }) {
   const template = templates.find(item => item.id === templateId)
-  const [creating, setCreating] = useState(false)
   const heading = useRef<HTMLHeadingElement>(null)
   const title = template?.name ?? (templateId ? "Template not found" : "Bot templates")
   useEffect(() => { document.title = `${title} · Moyai`; heading.current?.focus() }, [title])
@@ -51,10 +50,9 @@ export function BotTemplates({ templateId }: { templateId?: string }) {
     </div><Button variant="outline" asChild><a href={templateId ? "#bots/templates" : "#bots"}><ArrowLeft />{templateId ? "All templates" : "All bots"}</a></Button></header>
     {template ? <>
       <div className="bot-section-heading"><div><h2>Instructions</h2><p>Provided by Moyai. Read the full instructions before creating your bot.</p></div>
-        <Button onClick={() => setCreating(true)}>Use template</Button></div>
+        <CreateBotDialog initial={template}><Button>Use template</Button></CreateBotDialog></div>
       <div className="bot-template-prompt" role="region" tabIndex={0} aria-label={`${template.name} instructions`}>{template.instructions}</div>
       <p className="bot-hint">Your bot gets its own copy. Later template changes will not update it. Accounts, secrets, memory, chats and automations are not copied.</p>
-      <CreateBotDialog open={creating} onClose={() => setCreating(false)} initial={template} />
     </> : templateId ? <div className="bot-empty"><p>This template is not available. Choose one from the library.</p></div>
       : <div className="bots-grid">{templates.map(item => <a className="bot-card bot-template-card" key={item.id} href={`#bots/templates/${item.id}`}>
         <div className="bot-card-top"><span className="bot-avatar"><FileText aria-hidden="true" /></span><span className="bot-state">Moyai</span></div>

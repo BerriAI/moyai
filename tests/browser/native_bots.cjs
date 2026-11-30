@@ -279,6 +279,7 @@ test("bot templates preview full instructions, cancel without creating and retry
   assert.equal(await dialog.getByLabel("Instructions", { exact: true }).inputValue(), original);
   await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
   await dialog.waitFor({ state: "hidden" });
+  await page.waitForFunction(() => document.activeElement?.textContent === "Use template");
   assert.equal(state.writes.length, 0);
   await page.getByRole("button", { name: "Use template", exact: true }).click();
   await dialog.getByLabel("Name", { exact: true }).fill("Release QA");
@@ -341,6 +342,7 @@ for (const theme of ["dark", "light"]) for (const width of [1440, 768, 320]) tes
   const { page } = await open(t, "bots/templates", width, theme);
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
   await page.getByRole("link", { name: /Migration Engineer/ }).click();
+  if (width === 1440) await page.getByRole("button", { name: "Bots", exact: true }).waitFor();
   await page.getByRole("region", { name: "Migration Engineer instructions" }).focus();
   await page.keyboard.press("Tab");
   await page.getByRole("button", { name: "Use template", exact: true }).click();
@@ -351,6 +353,7 @@ for (const theme of ["dark", "light"]) for (const width of [1440, 768, 320]) tes
   assert.equal(await dialog.evaluate(element => element.scrollWidth <= element.clientWidth), true);
   await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
   await dialog.waitFor({ state: "hidden" });
+  await page.waitForFunction(() => document.activeElement?.textContent === "Use template");
   if (process.env.MOYAI_UI_CAPTURE_DIR) {
     await fs.mkdir(process.env.MOYAI_UI_CAPTURE_DIR, { recursive: true });
     await page.screenshot({ path: path.join(process.env.MOYAI_UI_CAPTURE_DIR, `bot-templates-${width}-${theme}.png`), fullPage: true });
