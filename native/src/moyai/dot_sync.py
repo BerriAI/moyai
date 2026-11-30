@@ -110,7 +110,7 @@ def model_input(plan: SyncPlan) -> SyncInput:
         "host_calendar_reads": {
             identity: {
                 "state": account.state,
-                "scope": "events overlapping the next 7 days on up to 4 calendars, including hidden calendars",
+                "scope": "events in the fixed 7-day window below on up to 4 calendars, including hidden calendars",
                 "complete": account.complete, "records": account.records,
                 "time_min": account.time_min, "time_max": account.time_max,
                 "reason": account.reason, "reconsider_after": account.next_check_at,

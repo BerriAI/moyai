@@ -179,7 +179,7 @@ async def read(
                 detail = (
                     "The selected Google accounts reported no changes within their last completed scan, "
                     "and no Calendar reconsideration deadline was due. No model ran and no notification "
-                    "was sent. Calendar reads cover the next 7 days on up to 4 calendars; Gmail reads "
+                    "was sent. Calendar reads cover the 7-day window from the last scan on up to 4 calendars; Gmail reads "
                     "cover the latest 10 messages when included."
                 )
             elif any(account.reason == "time_due" for account in calendar_inputs):

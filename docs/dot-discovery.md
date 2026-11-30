@@ -140,10 +140,15 @@ after the same occurrence's research/result is accepted. Expired tokens (410)
 discard incremental progress and require full reconciliation. There is no new
 mutable cursor consumer, scheduler or recurrence implementation.
 
-When research is needed, Google expands upcoming events in a seven-day window.
+When research is needed, Google expands upcoming events in a fixed seven-day window.
 Host input is bounded to 30 events and 16,000 scalar characters across calendars.
 This is a bounded scan, not whole-account history. Provider URLs retain existing
 item identities; URL-less event identities also include their calendar ID.
+An unchanged check reuses that same window, not a newly shifted window. An
+unchanged event entering its far edge can therefore wait until the next full
+research (at most three hours of reuse, plus the existing check cadence). Events
+approaching the 24-hour or one-hour preparation windows are already inside the
+captured range and invalidate reuse at those boundaries.
 
 Event equality alone never permits indefinite silence. The checkpoint records
 the earliest future boundary at 24 hours before a start, one hour before a start,

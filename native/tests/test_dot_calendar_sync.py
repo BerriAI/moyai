@@ -89,6 +89,7 @@ async def test_calendar_scope_and_deadline(provider):
     assert second.state == "unchanged" and second.records == []
     assert second.baseline_at == first.baseline_at
     assert second.next_check_at == first.next_check_at
+    assert second.time_min == first.time_min and second.time_max == first.time_max
     # Time alone invalidates reuse at the exact preparation boundary.
     third = await prepare(provider, old=second, stamp=STAMP + timedelta(hours=1))
     assert third.state == "read" and third.reason == "time_due"
@@ -151,6 +152,12 @@ def test_url_identity_is_preserved_and_url_less_ids_include_calendar():
     assert native_record("google_calendar", "events", {"calendar_id": "a"}, event())["id"] != (
         native_record("google_calendar", "events", {"calendar_id": "b"}, event())["id"]
     )
+
+
+@pytest.mark.parametrize("field", ["id", "etag", "updated", "url", "html_url", "web_url", "permalink"])
+def test_oversized_identity_or_version_is_omitted_without_clipping(field):
+    rows, complete = calendar.bounded_records([event(**{field: "x" * 2100})], "team-calendar")
+    assert rows == [] and not complete
 
 
 async def calendar_observer(runtime, actor):

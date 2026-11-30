@@ -17,6 +17,7 @@ from app import google_calendar_sync as sync
 from app import google_calendar_tools as calendar
 from pydantic import BaseModel, ConfigDict, Field
 
+from .dot_evidence import IDENTITY_FIELDS, VERSION_FIELDS
 from .dot_provider_records import native_record
 
 MAX_CALENDARS = 4
@@ -102,7 +103,10 @@ def bounded_records(
         if any(isinstance(value, str) and len(value) > 2000 for value in scalars.values()):
             complete = False
         # Identity/version are exact or the row is omitted, not clipped.
-        if any(isinstance(scalars.get(key), str) and len(str(scalars[key])) > 2000 for key in ("id", "etag", "updated")):
+        if any(
+            isinstance(scalars.get(key), str) and len(str(scalars[key])) > 2000
+            for key in (*IDENTITY_FIELDS, *VERSION_FIELDS)
+        ):
             continue
         result.append({key: value[:2000] if isinstance(value, str) else value for key, value in scalars.items()})
     return result, complete
