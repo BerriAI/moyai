@@ -388,6 +388,10 @@ class ProductAutomationService:
 
     @staticmethod
     def _tool_target(scope: RunScope, definition: Definition) -> None:
+        if scope.bot is not None:
+            if definition.bot_id != scope.bot.bot_id or definition.visibility != "private":
+                raise HTTPException(403, "Manage only this bot's own schedules.")
+            return
         if definition.bot_id:
             raise HTTPException(403, "Manage this automation from the bot's Automations settings.")
         if definition.visibility != scope.authority.visibility:
@@ -741,11 +745,13 @@ class ProductAutomationService:
 
     async def preview(
         self, grant: ProductGrant, identity: str, *, shared_library: bool = False,
-        visibility: str | None = None,
+        visibility: str | None = None, bot_id: str | None = None,
     ) -> dict[str, Any]:
         principal = await self.identity.require_current(grant)
         async with self.database.sessions() as db:
             row = await self._row(db, identity)
+            if bot_id is not None and _definition(row).bot_id != bot_id:
+                raise HTTPException(404, "Automation not found.")
             definition = await self._readable(db, row, principal, visibility=visibility)
             owner = definition.bot_id is not None or row["owner_id"] == principal.id
             if not shared_library:
@@ -912,7 +918,7 @@ class ProductAutomationService:
         self, scope: RunScope, run_id: str | None, *, db: AsyncSession | None = None,
     ) -> Any:
         """Preserve the original direct-chat and persisted private-sink rules."""
-        if scope.bot is not None or run_id != scope.root_run_id or scope.delegation_generated or scope.product_grant is None:
+        if run_id != scope.root_run_id or scope.delegation_generated or scope.product_grant is None:
             raise HTTPException(403, "Manage automations from an authenticated direct user chat.")
         if db is None:
             async with self.database.sessions.begin() as transaction:
@@ -920,7 +926,10 @@ class ProductAutomationService:
                 return await self.authorize_tool(scope, run_id, db=transaction)
         await self.authorize_scope_in(db, scope)
         principal = await self.management_principal(db, scope)
-        await self._tool_source(db, scope, lock=True)
+        if scope.bot is not None:
+            await self.bots.tool_source(db, scope, principal)
+        else:
+            await self._tool_source(db, scope, lock=True)
         return principal
 
     async def management_principal(self, db: AsyncSession, scope: RunScope) -> Any:
@@ -1005,7 +1014,7 @@ class ProductAutomationService:
             return None, set()
         principal = await self.identity.require_current(grant)
         if scope is not None:
-            await self.check_tool_caller(scope, scope.turn_id, grant)
+            await self.check_tool_caller(scope, scope.root_run_id, grant)
         async with self.database.sessions() as db:
             previous = await db.get(Operation, (principal.id, operation_scope, body.request_key))
             if previous is not None:
@@ -1113,7 +1122,7 @@ class ProductAutomationService:
             raise HTTPException(403, "Select the exact verified repository connection before saving.")
         await self.identity.require_current(grant)
         if scope is not None:
-            await self.check_tool_caller(scope, scope.turn_id, grant)
+            await self.check_tool_caller(scope, scope.root_run_id, grant)
         return Definition.model_validate(definition.model_dump()), required
 
     async def _store_definition(
@@ -1287,7 +1296,7 @@ class ProductAutomationService:
             await self._writer(db)
             principal = await self.identity.authorize_admission(db, grant)
             if scope is not None:
-                caller = await self.authorize_tool(scope, scope.turn_id, db=db)
+                caller = await self.authorize_tool(scope, scope.root_run_id, db=db)
                 if caller.grant != grant:
                     raise HTTPException(403, "The automation caller changed.")
             await self.identity.project_native_user(db, principal)

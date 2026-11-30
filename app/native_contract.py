@@ -9,9 +9,9 @@ import hashlib
 import re
 
 CORE_IDENTITY = "pydantic-v1"
-# Bot schedules admit generated inputs with bot grants and occurrence receipts.
-# Every role must preserve their bot scope and non-human origin.
-NATIVE_PROTOCOL_REVISION = 20
+# Bot schedule tools preserve bot ownership and SDK-approved resume provenance.
+# Older roles must not process their approved mutations as personal schedules.
+NATIVE_PROTOCOL_REVISION = 21
 FRAMEWORK_VERSIONS = {
     "pydantic-ai": "2.55.0",
     "pydantic-ai-harness": "0.55.0",
