@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi import HTTPException
 from pydantic_ai_harness.memory import MemoryOperation
-from sqlalchemy import select
+from sqlalchemy import select, update
 from test_bot_execution import share
 from test_bots import create, person
 from test_dispatch_capacity import postgres_database
@@ -19,7 +19,7 @@ from moyai.bot_models import Bot, BotChange
 from moyai.bot_slack_models import BotSlackApp
 from moyai.contracts import NewMessage
 from moyai.delegation import DelegationService
-from moyai.models import Session, Turn
+from moyai.models import Session, Turn, User
 from moyai.stores import NativeStores
 
 __all__ = ["postgres_database"]
@@ -75,6 +75,13 @@ async def test_delete_requires_current_name_revision_and_creator_or_admin(runtim
     admin = await person(runtime, "other-admin", role="admin")
     with pytest.raises(HTTPException):  # manage permission does not reveal chat/settings
         await runtime.database.bots.settings(admin, bot.id)
+    async with runtime.database.sessions.begin() as db:
+        await db.execute(update(User).where(User.id == admin.id).values(role="member"))
+    with pytest.raises(HTTPException) as downgraded:
+        await service.request(admin, bot.id, deletion(bot))
+    assert downgraded.value.status_code == 403
+    async with runtime.database.sessions.begin() as db:
+        await db.execute(update(User).where(User.id == admin.id).values(role="admin"))
     assert (await service.request(admin, bot.id, deletion(bot))).state == "deleting"
     with pytest.raises(HTTPException):
         await runtime.database.bots.read(member, bot.id)

@@ -45,10 +45,11 @@ class BotDeletionService:
                 await self.runtime.product_automations._writer(db)
             await bots._actor(db, actor, lock=True)
             await db.execute(update(User).where(User.id == actor.id).values(auth_version=User.auth_version))
+            current_actor = await db.get(User, actor.id, populate_existing=True)
             bot = await db.scalar(select(Bot).where(Bot.id == bot_id).with_for_update())
             if bot is None:
                 raise HTTPException(404, "Bot not found.")
-            if bot.owner_id != actor.id and actor.role != "admin":
+            if bot.owner_id != actor.id and (current_actor is None or current_actor.role != "admin"):
                 raise HTTPException(403, "Only the creator or an administrator can delete this bot.")
             if bot.state in {"deleting", "deleted"}:
                 receipt = await db.scalar(select(BotChange).where(
