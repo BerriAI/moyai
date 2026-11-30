@@ -3,11 +3,13 @@
 import asyncio
 from types import SimpleNamespace
 
+from fastapi import HTTPException
 from sqlalchemy import func, select
 from test_bot_execution import share
 from test_bots import create, person
 from test_dispatch_capacity import postgres_database
 
+from moyai.bot_contracts import BotControl
 from moyai.bot_execution_models import BotInputReceipt, BotSession, BotTurnAuthority
 from moyai.contracts import NewMessage
 from moyai.delegation import DelegationService
@@ -50,3 +52,25 @@ async def test_concurrent_bot_retries_have_one_durable_receipt(postgres_database
         database.bot_execution.submit(actor, bot.id, message) for _ in range(8)
     )), 15)
     assert len({turn.id for turn in turns}) == 1
+
+
+async def test_restart_and_input_serialize_without_admitting_work_to_the_retired_chat(postgres_database):
+    database, actor = postgres_database
+    bot = (await create(SimpleNamespace(database=database), actor)).bot
+    old = await database.bot_execution.open(actor, bot.id)
+    outcomes = await asyncio.wait_for(asyncio.gather(
+        database.bots.control(actor, bot.id, BotControl(revision=1, action="restart")),
+        database.bot_execution.submit(actor, bot.id, NewMessage(prompt="Concurrent input", request_key="race"),
+                                      session_id=old.id),
+        return_exceptions=True,
+    ), 15)
+    assert not isinstance(outcomes[0], Exception), outcomes[0]
+    raced = outcomes[1]
+    if isinstance(raced, HTTPException):
+        assert raced.status_code == 409
+    else:
+        assert isinstance(raced, Turn)
+        async with database.sessions() as db:
+            assert (await db.get(Turn, raced.id)).status == "stopped"
+    current = await database.bot_execution.open(actor, bot.id)
+    assert current.id != old.id

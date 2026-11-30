@@ -14,6 +14,10 @@ async function open(t, route = "bots/bot-one/general", width = 1440, theme = "da
     status: 200, writes: [], instructions: "Ask before publishing.",
     models: { coordinator_model: "test", child_model: null, available_models: ["test", "coordinator", "child"] },
     memoryScope: "a".repeat(64),
+    history: { items: [
+      { session_id: "new-chat", title: "Release helper", created_at: "2026-11-30T12:00:00Z", current: true },
+      { session_id: "old-chat", title: "Release helper", created_at: "2026-11-28T12:00:00Z", current: false },
+    ], next_cursor: null },
     memories: {
       "MEMORY.md": { content: "Release notes belong to the bot.", version: "1", truncated: false },
       "projects/release.md": { content: "Run the release checks before publishing.", version: "2", truncated: false },
@@ -44,6 +48,18 @@ async function open(t, route = "bots/bot-one/general", width = 1440, theme = "da
     const url = new URL(request.request().url()), method = request.request().method();
     const json = (data, status = state.status) => request.fulfill({ status, json: data });
     if (state.status !== 200) return json({ detail: state.status === 403 ? "Access removed." : "Temporarily unavailable." });
+    if (url.pathname.endsWith("/history")) {
+      const result = url.searchParams.get("before") ? state.olderHistory : state.history;
+      if (state.historyGate) await state.historyGate;
+      return json(result);
+    }
+    if (url.pathname.endsWith("/control")) {
+      const edit = request.request().postDataJSON();
+      state.writes.push(edit);
+      if (edit.revision !== state.bot.revision) return json({ detail: "This bot changed. Refresh it before saving." }, 409);
+      state.bot.revision += 1;
+      return json(state.bot);
+    }
     if (url.pathname.includes("/memory")) {
       if (!state.bot.permissions.can_use) return json({ detail: "You cannot use this bot." }, 403);
       if (url.pathname.endsWith("/delete")) {
@@ -130,12 +146,77 @@ async function open(t, route = "bots/bot-one/general", width = 1440, theme = "da
     return json(state.bot);
   });
   await page.goto(fixture.base + "/#" + route);
-  await page.getByRole("heading", { name: route === "bots" ? "Bots" : route.endsWith("/memory") ? "Memory" : route.endsWith("/models") ? "Agent models" : route.endsWith("/slack") ? "Slack" : /\/(?:access|sharing)$/.test(route) ? "Sharing" : "General", exact: true }).waitFor();
+  await page.getByRole("heading", { name: route === "bots" ? "Bots" : route.endsWith("/history") ? "Chat history" : route.endsWith("/memory") ? "Memory" : route.endsWith("/models") ? "Agent models" : route.endsWith("/slack") ? "Slack" : /\/(?:access|sharing)$/.test(route) ? "Sharing" : "General", exact: true }).waitFor();
   return { page, state };
 }
 
 async function refresh(page) {
   await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+}
+
+test("Restart explains its scope, preserves a settings draft and requires confirmation", async t => {
+  const { page, state } = await open(t);
+  await page.getByRole("textbox", { name: "Instructions", exact: true }).fill("My unsaved instructions.");
+  const trigger = page.getByRole("button", { name: "Restart chat", exact: true });
+  await trigger.click();
+  const dialog = page.getByRole("dialog", { name: "Restart this bot’s chat?" });
+  await dialog.getByText(/Child sessions and Slack threads continue independently/).waitFor();
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  await dialog.waitFor({ state: "hidden" });
+  await page.waitForFunction(() => document.activeElement?.textContent === "Restart chat");
+  assert.equal(state.writes.length, 0);
+  assert.equal(await trigger.evaluate(element => element === document.activeElement), true);
+  await trigger.click();
+  await dialog.getByRole("button", { name: "Confirm", exact: true }).click();
+  await dialog.waitFor({ state: "hidden" });
+  assert.deepEqual(state.writes, [{ revision: 1, action: "restart" }]);
+  assert.equal(await page.getByRole("textbox", { name: "Instructions", exact: true }).inputValue(), "My unsaved instructions.");
+});
+
+test("A stale restart confirmation cannot target the replacement chat", async t => {
+  const { page, state } = await open(t);
+  await page.getByRole("button", { name: "Restart chat", exact: true }).click();
+  state.bot.revision = 2;
+  await refresh(page);
+  await page.getByRole("button", { name: "Load latest settings", includeHidden: true }).waitFor();
+  await page.getByRole("dialog").getByRole("button", { name: "Confirm", exact: true }).click();
+  await page.getByRole("dialog").getByRole("alert").filter({ hasText: "This bot changed" }).waitFor();
+  assert.deepEqual(state.writes, [{ revision: 1, action: "restart" }]);
+});
+
+test("Chat history pages through stable cursors and clears after permission loss", async t => {
+  const { page, state } = await open(t, "bots/bot-one/history");
+  state.history.next_cursor = "old-chat";
+  state.olderHistory = { items: [{ session_id: "oldest-chat", title: "Archived context", created_at: "2026-11-26T12:00:00Z", current: false }], next_cursor: null };
+  await refresh(page);
+  await page.getByRole("button", { name: "Older chats" }).click();
+  assert.equal(await page.getByRole("link", { name: /Archived context/ }).getAttribute("href"), "#oldest-chat");
+  assert.equal(await page.getByRole("link", { name: /Current chat/ }).count(), 0);
+  await page.getByRole("button", { name: "Newer chats" }).click();
+  await page.getByRole("link", { name: /Current chat/ }).waitFor();
+  state.bot.permissions = { can_use: false, can_configure: true, can_share: false };
+  await refresh(page);
+  await page.getByRole("alert").filter({ hasText: "permission to read" }).waitFor();
+  assert.equal(await page.getByRole("link", { name: /Previous chat/ }).count(), 0);
+  assert.equal(await page.getByRole("link", { name: "Chat history", exact: true }).count(), 0);
+});
+
+for (const width of [1440, 768, 320]) for (const theme of ["dark", "light"]) {
+  test(`Chat history and restart confirmation fit ${width}px in ${theme}`, async t => {
+    const { page } = await open(t, "bots/bot-one/history", width, theme);
+    const link = page.getByRole("link", { name: /Previous chat/ });
+    await link.waitFor();
+    await link.focus();
+    assert.equal(await link.evaluate(element => element === document.activeElement), true);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    await page.getByRole("link", { name: "General", exact: true }).click();
+    await page.getByRole("button", { name: "Restart chat", exact: true }).click();
+    const dialog = page.getByRole("dialog");
+    await dialog.waitFor();
+    assert.equal(await dialog.evaluate(element => element.scrollWidth <= element.clientWidth), true);
+    await page.keyboard.press("Escape");
+    await dialog.waitFor({ state: "hidden" });
+  });
 }
 
 test("Bot drafts survive a failed refresh and subsequent successful reads", async t => {

@@ -2646,6 +2646,42 @@ export type BillingUserTotals = {
 };
 
 /**
+ * BotChatHistory
+ */
+export type BotChatHistory = {
+    /**
+     * Items
+     */
+    items: Array<BotChatRecord>;
+    /**
+     * Next Cursor
+     */
+    next_cursor: string | null;
+};
+
+/**
+ * BotChatRecord
+ */
+export type BotChatRecord = {
+    /**
+     * Created At
+     */
+    created_at: string;
+    /**
+     * Current
+     */
+    current: boolean;
+    /**
+     * Session Id
+     */
+    session_id: string;
+    /**
+     * Title
+     */
+    title: string;
+};
+
+/**
  * BotConnectionAccess
  */
 export type BotConnectionAccess = {
@@ -2806,7 +2842,7 @@ export type BotControl = {
     /**
      * Action
      */
-    action: 'pause' | 'resume' | 'archive' | 'unarchive';
+    action: 'pause' | 'resume' | 'archive' | 'unarchive' | 'restart';
     /**
      * Revision
      */
@@ -13852,6 +13888,45 @@ export type OpenBotConversationResponses = {
 };
 
 export type OpenBotConversationResponse = OpenBotConversationResponses[keyof OpenBotConversationResponses];
+
+export type ListBotChatHistoryData = {
+    body?: never;
+    path: {
+        /**
+         * Bot Id
+         */
+        bot_id: string;
+    };
+    query?: {
+        /**
+         * Before
+         */
+        before?: string | null;
+        /**
+         * Limit
+         */
+        limit?: number;
+    };
+    url: '/api/bots/{bot_id}/history';
+};
+
+export type ListBotChatHistoryErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ListBotChatHistoryError = ListBotChatHistoryErrors[keyof ListBotChatHistoryErrors];
+
+export type ListBotChatHistoryResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotChatHistory;
+};
+
+export type ListBotChatHistoryResponse = ListBotChatHistoryResponses[keyof ListBotChatHistoryResponses];
 
 export type SetBotMemberData = {
     body: BotMemberEdit;

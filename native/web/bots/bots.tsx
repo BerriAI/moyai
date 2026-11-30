@@ -1,8 +1,8 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from "react"
-import { Archive, ArrowLeft, ChevronRight, Code2, Compass, Cpu, FileText, LockKeyhole, MessageSquare, Plus, Search, Settings2, Sparkles, Users, X } from "lucide-react"
+import { Archive, ArrowLeft, ChevronRight, Code2, Compass, Cpu, FileText, History, LockKeyhole, MessageSquare, Plus, Search, Settings2, Sparkles, Users, X } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
-import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Textarea } from "@/components/ui/textarea"
@@ -17,6 +17,7 @@ import { message, useBotRead, useBotWrite, ReadState, ReadNotice } from "./bot-s
 import { BotSlackCallbackNotice, BotSlackPage } from "./bot-slack"
 import { BotModelsPage } from "./bot-models"
 import { BotMemoryPage } from "./bot-memory"
+import { BotHistoryPage } from "./bot-history"
 import slackLogo from "../assets/slack-logo.svg"
 import "../settings/settings.css"
 import "./bots.css"
@@ -100,7 +101,7 @@ function BotChat({ bot, renderConversation }: { bot: BotSummary; renderConversat
       if (!controller.signal.aborted) setSessionId(data.id)
     }, reason => { if (!controller.signal.aborted) setError(message(reason)) })
     return () => controller.abort()
-  }, [bot.id, retry])
+  }, [bot.id, bot.revision, retry])
   if (sessionId) return renderConversation(sessionId)
   return <div className="bot-empty" role={error ? "alert" : "status"}>
     <p>{error || "Opening bot conversation…"}</p>
@@ -114,7 +115,7 @@ function BotPage({ botId, page, userId, renderConversation }: { botId: string; p
   const read = useBotRead(botId, async signal => (await getBot({ path: { bot_id: botId }, signal })).data)
   const heading = useRef<HTMLHeadingElement>(null)
   const sharingPage = page === "sharing" || page === "access"
-  const title = page === "memory" ? "Memory" : page === "models" ? "Agent models" : page === "slack" ? "Slack" : sharingPage ? "Sharing" : "General"
+  const title = page === "history" ? "Chat history" : page === "memory" ? "Memory" : page === "models" ? "Agent models" : page === "slack" ? "Slack" : sharingPage ? "Sharing" : "General"
   useEffect(() => {
     if (page !== "chat") { document.title = `${title} · ${read.data?.name || "Bot"} · Moyai`; heading.current?.focus() }
   }, [botId, page, Boolean(read.data)])
@@ -130,9 +131,10 @@ function BotPage({ botId, page, userId, renderConversation }: { botId: string; p
       {bot && <><div className="bot-rail-name"><BotAvatar avatar={bot.avatar} /><strong>{bot.name}</strong></div>
         <nav className="ns-navigation open" aria-label="Bot settings">
           {bot.permissions.can_use && <a href={`#bots/${botId}/chat`}><MessageSquare size={17} />Chat</a>}
-          <a href={`#bots/${botId}/general`} aria-current={!sharingPage && !["slack", "models", "memory"].includes(page) ? "page" : undefined}><Settings2 size={17} />General</a>
+          <a href={`#bots/${botId}/general`} aria-current={!sharingPage && !["slack", "models", "memory", "history"].includes(page) ? "page" : undefined}><Settings2 size={17} />General</a>
           {bot.permissions.can_configure && <a href={`#bots/${botId}/models`} aria-current={page === "models" ? "page" : undefined}><Cpu size={17} />Agent models</a>}
           {bot.permissions.can_use && <a href={`#bots/${botId}/memory`} aria-current={page === "memory" ? "page" : undefined}><FileText size={17} />Memory</a>}
+          {bot.permissions.can_use && <a href={`#bots/${botId}/history`} aria-current={page === "history" ? "page" : undefined}><History size={17} />Chat history</a>}
           <div className="ns-nav-group"><h2>Access</h2><a href={`#bots/${botId}/${bot.permissions.can_share ? "sharing" : "access"}`} aria-current={sharingPage ? "page" : undefined}><Users size={17} />Sharing</a>
             {bot.permissions.can_configure && <a href={`#bots/${botId}/slack`} aria-current={page === "slack" ? "page" : undefined}><img src={slackLogo} alt="" width={17} height={17} />Slack</a>}</div>
         </nav></>}
@@ -140,7 +142,11 @@ function BotPage({ botId, page, userId, renderConversation }: { botId: string; p
     <div className="ns-main"><div className="ns-content">
       <header className="bots-heading"><h1 ref={heading} tabIndex={-1}>{title}</h1><Button variant="ghost" size="icon" aria-label="Close bot settings" onClick={() => { location.hash = bot?.permissions.can_use ? `bots/${botId}/chat` : "bots" }}><X /></Button></header>
       {bot && <ReadNotice error={read.error} retry={read.refresh} />}
-      {!bot ? <ReadState error={read.error} retry={read.refresh} /> : page === "memory"
+      {!bot ? <ReadState error={read.error} retry={read.refresh} /> : page === "history"
+        ? bot.permissions.can_use
+          ? <BotHistoryPage key={`${botId}:history`} bot={bot} />
+          : <p role="alert">You do not have permission to read this bot’s chat history.</p>
+        : page === "memory"
         ? bot.permissions.can_use
           ? <BotMemoryPage key={`${botId}:memory`} bot={bot} onChanged={read.refresh} onAccessLost={read.clear} />
           : <p role="alert">You do not have permission to read this bot’s memory.</p>
@@ -265,7 +271,6 @@ function GeneralForm({ initial, onChanged, onAccessLost }: { initial: BotSetting
     avatar: value.bot.avatar, instructions: value.instructions,
   })
   const [draft, setDraft] = useState(() => toDraft(initial)), [saved, setSaved] = useState(false)
-  const [control, setControl] = useState<BotControl["action"] | null>(null)
   const write = useBotWrite(onAccessLost), id = useId()
   const stale = draft.revision !== initial.bot.revision
   return <div className="bot-general-form">
@@ -285,18 +290,41 @@ function GeneralForm({ initial, onChanged, onAccessLost }: { initial: BotSetting
     </form>
     <div className="bot-details"><span>Created by</span><strong>{initial.creator_name}</strong><span>Status</span><strong>{initial.bot.state}</strong></div>
     <div className="bot-actions">
-      {initial.bot.state === "archived" ? initial.bot.can_archive && <Button variant="outline" onClick={() => setControl("unarchive")}>Unarchive</Button> : <>
-        <Button variant="outline" onClick={() => setControl(initial.bot.state === "paused" ? "resume" : "pause")}>{initial.bot.state === "paused" ? "Resume" : "Pause"}</Button>
-        {initial.bot.can_archive && <Button variant="outline" onClick={() => setControl("archive")}><Archive />Archive bot</Button>}
-      </>}
+      {(initial.bot.state === "archived" ? initial.bot.can_archive ? ["unarchive"] as const : []
+        : [initial.bot.state === "paused" ? "resume" : "pause", ...(initial.bot.state === "active" ? ["restart"] as const : []),
+          ...(initial.bot.can_archive ? ["archive"] as const : [])] satisfies BotControl["action"][]).map(action =>
+        <BotControlButton key={action} bot={initial.bot} action={action} onChanged={onChanged} onAccessLost={onAccessLost} />)}
     </div>
-    <Dialog open={control !== null} onOpenChange={open => { if (!open) setControl(null) }}><DialogContent className="native-settings-dialog">
-      <DialogHeader><DialogTitle>{control === "archive" ? "Archive this bot?" : control === "unarchive" ? "Unarchive this bot?" : control === "pause" ? "Pause this bot?" : "Resume this bot?"}</DialogTitle>
-        <DialogDescription>{control === "archive" ? "Keep the bot’s settings and access records in the archived list. Unarchiving leaves it paused until you resume it." : control === "unarchive" ? "Return this bot to the active list in a paused state." : control === "pause" ? "Keep this bot available in your list while its work is paused." : "Make this bot active again."}</DialogDescription></DialogHeader>
-      <div className="ns-dialog-actions"><Button variant="outline" onClick={() => setControl(null)}>Cancel</Button><Button disabled={write.busy} onClick={() => { if (control) void write.run(() => controlBot({ path: { bot_id: initial.bot.id }, body: { revision: initial.bot.revision, action: control } }), () => { setControl(null); onChanged() }) }}>Confirm</Button></div>
-      {write.error && <p role="alert">{write.error}</p>}
-    </DialogContent></Dialog>
   </div>
+}
+
+const botControls = {
+  restart: { label: "Restart chat", title: "Restart this bot’s chat?", description: "Stop active and queued work in the current web chat and start a fresh chat when it opens. Saved memory, instructions and granted accounts stay available. Earlier chats remain in Chat history. Child sessions and Slack threads continue independently." },
+  pause: { label: "Pause", title: "Pause this bot?", description: "Keep this bot available in your list while its work is paused." },
+  resume: { label: "Resume", title: "Resume this bot?", description: "Make this bot active again." },
+  archive: { label: "Archive bot", title: "Archive this bot?", description: "Keep the bot’s settings and access records in the archived list. Unarchiving leaves it paused until you resume it." },
+  unarchive: { label: "Unarchive", title: "Unarchive this bot?", description: "Return this bot to the active list in a paused state." },
+} satisfies Record<BotControl["action"], { label: string; title: string; description: string }>
+
+function BotControlButton({ bot, action, onChanged, onAccessLost }: {
+  bot: BotSummary; action: BotControl["action"]; onChanged: () => void; onAccessLost: () => void
+}) {
+  const [revision, setRevision] = useState<number>()
+  const write = useBotWrite(onAccessLost), copy = botControls[action]
+  return <Dialog open={revision !== undefined} onOpenChange={open => setRevision(open ? bot.revision : undefined)}>
+    <DialogTrigger asChild><Button variant="outline">{action === "archive" && <Archive />}{copy.label}</Button></DialogTrigger>
+    <DialogContent className="native-settings-dialog">
+      <DialogHeader><DialogTitle>{copy.title}</DialogTitle><DialogDescription>{copy.description}</DialogDescription></DialogHeader>
+      <div className="ns-dialog-actions">
+        <Button variant="outline" onClick={() => setRevision(undefined)}>Cancel</Button>
+        <Button disabled={write.busy} onClick={() => {
+          if (revision !== undefined) void write.run(() => controlBot({ path: { bot_id: bot.id }, body: { revision, action } }),
+            () => { setRevision(undefined); onChanged() })
+        }}>Confirm</Button>
+      </div>
+      {write.error && <p role="alert">{write.error}</p>}
+    </DialogContent>
+  </Dialog>
 }
 
 function BotSharingPage({ bot, userId, onChanged, onAccessLost }: { bot: BotSummary; userId: string; onChanged: () => void; onAccessLost: () => void }) {

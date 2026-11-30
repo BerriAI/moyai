@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, Query, Request
 
 from .api_views import SessionSummary, TurnView, session_view, turn_view
 from .bot_contracts import (
+    BotChatHistory,
     BotConnectionAccess,
     BotConnectionAdd,
     BotConnectionRemoved,
@@ -39,6 +40,13 @@ def routes(runtime, actor) -> APIRouter:
     @router.post("/api/bots/{bot_id}/conversation", operation_id="openBotConversation")
     async def conversation(bot_id: str, user: User = Depends(actor)) -> SessionSummary:
         return SessionSummary.model_validate(session_view(await runtime.database.bot_execution.open(user, bot_id)))
+
+    @router.get("/api/bots/{bot_id}/history", operation_id="listBotChatHistory")
+    async def chat_history(
+        bot_id: str, before: str | None = Query(default=None, min_length=1, max_length=36),
+        limit: int = Query(default=50, ge=1, le=100), user: User = Depends(actor),
+    ) -> BotChatHistory:
+        return await runtime.database.bot_execution.history(user, bot_id, before=before, limit=limit)
 
     @router.post("/api/bots/{bot_id}/messages", status_code=202, operation_id="createBotMessage")
     async def message(bot_id: str, body: NewMessage, request: Request, user: User = Depends(actor)) -> TurnView:

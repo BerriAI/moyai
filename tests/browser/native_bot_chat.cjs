@@ -93,6 +93,7 @@ for (const width of [1440, 768, 320]) test(`Shared bot uses its own admission an
   await page.locator(".message.user").filter({ hasText: "Check the release." }).waitFor();
   assert.deepEqual(Object.keys(state.inputs[0]).sort(), ["attachments", "prompt", "request_key"]);
   assert.equal(state.inputs.length, 1);
+  assert.deepEqual(state.inputPaths, ["/api/bots/release-bot/sessions/bot-chat/messages"]);
   assert.equal((await input.innerText()).trim(), "");
   assert.equal(await page.getByRole("link", { name: "Bot settings", exact: true }).count(), 1);
   assert.equal(await page.getByRole("button", { name: "Send now", exact: true }).count(), 0);

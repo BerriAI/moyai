@@ -41,7 +41,7 @@ class BotEdit(BotInput):
 
 class BotControl(BotInput):
     revision: int = Field(ge=1)
-    action: Literal["pause", "resume", "archive", "unarchive"]
+    action: Literal["pause", "resume", "archive", "unarchive", "restart"]
 
 
 class BotSummary(BotOutput):
@@ -67,6 +67,18 @@ class BotConversation(BotOutput):
     bot: BotSummary
     role: Literal["coordinator", "child"]
     can_send: bool
+
+
+class BotChatRecord(BotOutput):
+    session_id: str
+    title: str
+    created_at: str
+    current: bool
+
+
+class BotChatHistory(BotOutput):
+    items: list[BotChatRecord]
+    next_cursor: str | None
 
 
 class BotSettings(BotOutput):

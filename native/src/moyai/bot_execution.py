@@ -13,11 +13,11 @@ from typing import TYPE_CHECKING, Literal
 
 from fastapi import HTTPException
 from pydantic import TypeAdapter
-from sqlalchemy import select, update
+from sqlalchemy import and_, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .bot_authority import BotExecutionAuthority, BotSlackSource
-from .bot_contracts import BotConversation
+from .bot_contracts import BotChatHistory, BotChatRecord, BotConversation
 from .bot_execution_models import (
     BotInputReceipt,
     BotModelDefaults,
@@ -59,6 +59,43 @@ class BotExecution:
         async with self.database.sessions.begin() as db:
             bot = await self.database.bots.require(db, actor, bot_id, "use", lock=True)
             return await self.coordinator(db, actor, bot, for_execution=False)
+
+    async def restart(self, db: AsyncSession, actor: User, bot: Bot) -> None:
+        """Replace only the web coordinator, retaining independent child authority."""
+        state = await db.get(BotRuntimeState, bot.id, populate_existing=True)
+        if state is None or state.session_id is None:
+            raise HTTPException(409, "Open this bot's chat before restarting it.")
+        session = await self.coordinator(db, actor, bot, for_execution=False)
+        await self.database._stop_in(db, session)
+        # The existing Stop dispatcher owns cancellation and cleanup. Keeping
+        # generation/authority unchanged lets admitted children finish normally.
+        state.session_id = None
+        await db.flush()
+
+    async def history(self, actor: User, bot_id: str, *, before: str | None, limit: int) -> BotChatHistory:
+        async with self.database.sessions.begin() as db:
+            await self.database.bots.require(db, actor, bot_id, "use")
+            state = await db.get(BotRuntimeState, bot_id, populate_existing=True)
+            query = select(Session).join(BotSession, BotSession.session_id == Session.id).where(
+                BotSession.bot_id == bot_id, BotSession.role == "coordinator", BotSession.audience == "web",
+                Session.deleted.is_(False),
+            )
+            if before is not None:
+                cursor = await db.scalar(query.where(Session.id == before))
+                if cursor is None:
+                    raise HTTPException(404, "Bot chat history cursor not found.")
+                query = query.where(or_(
+                    Session.created_at < cursor.created_at,
+                    and_(Session.created_at == cursor.created_at, Session.id < cursor.id),
+                ))
+            rows = list(await db.scalars(query.order_by(Session.created_at.desc(), Session.id.desc()).limit(limit + 1)))
+            return BotChatHistory(
+                items=[BotChatRecord(
+                    session_id=row.id, title=row.title, created_at=row.created_at,
+                    current=state is not None and state.session_id == row.id,
+                ) for row in rows[:limit]],
+                next_cursor=rows[limit - 1].id if len(rows) > limit else None,
+            )
 
     async def submit(
         self, actor: User, bot_id: str, body: NewMessage, *, received_at: str | None = None,
@@ -222,6 +259,8 @@ class BotExecution:
         if session_id is not None and session_id != session.id:
             session = await self.database.allowed_session(db, session_id, actor)
             link = await db.get(BotSession, session.id, populate_existing=True)
+            if link is not None and link.bot_id == bot.id and link.role == "coordinator":
+                raise HTTPException(409, "This bot chat was restarted. Open its current chat before sending.")
             if link is None or link.bot_id != bot.id or link.role != "child":
                 raise HTTPException(404, "Bot conversation not found.")
             if (

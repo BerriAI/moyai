@@ -15,7 +15,7 @@ import "@/theme.css"
 import "./style.css"
 import "./product-shell.css"
 import { csrfToken, setCsrf } from "./api"
-import { createBotMessage, createBotSessionMessage, getMe, listPullRequestStatuses, startGoogleSignIn, startOktaSignIn, type Me, type PullRequestStatus } from "./generated/api"
+import { createBotSessionMessage, getMe, listPullRequestStatuses, startGoogleSignIn, startOktaSignIn, type Me, type PullRequestStatus } from "./generated/api"
 import { cancelQueuedTurn, createSession, createSessionAnswer, createSessionMessage, getAuthConfig, getSession, listConnections, listSessions, loginWithPassword, logout, retrySlackDelivery, steerQueuedTurn, stopSession, updateQueuedTurn, type AuthConfig, type ConnectionView, type PendingRequests as Pending } from "./generated/api"
 import { listHistorySessions, searchHistory } from "./generated/api"
 import { downloadDebugTrace } from "./debug-trace"
@@ -653,9 +653,7 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
     if (lastRequest.current?.payload !== serialized) lastRequest.current = { payload: serialized, key: crypto.randomUUID() }
     try {
       const { data: turn } = bot
-        ? botConversation?.role === "child"
-          ? await createBotSessionMessage({ path: { bot_id: bot.id, session_id: id }, body: { ...body, request_key: lastRequest.current.key } })
-          : await createBotMessage({ path: { bot_id: bot.id }, body: { ...body, request_key: lastRequest.current.key } })
+        ? await createBotSessionMessage({ path: { bot_id: bot.id, session_id: id }, body: { ...body, request_key: lastRequest.current.key } })
         : await createSessionMessage({ path: { session_id: id }, body: { ...body, request_key: lastRequest.current.key } })
       if (!current()) return
       conversation.acceptMessage(turn, prompt, attachments, body.reply_to)

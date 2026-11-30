@@ -202,13 +202,17 @@ class Bots:
             bot = await self.require(db, actor, bot_id, "configure", lock=True)
             if body.action in {"archive", "unarchive"} and bot.owner_id != actor.id:
                 raise HTTPException(403, "Only the creator can archive or unarchive this bot.")
-            expected = {"pause": "active", "resume": "paused", "unarchive": "archived"}
+            expected = {"pause": "active", "resume": "paused", "unarchive": "archived", "restart": "active"}
             if body.action == "archive":
                 if bot.state == "archived":
                     raise HTTPException(409, "This bot is already archived.")
             elif bot.state != expected[body.action]:
                 raise HTTPException(409, "The bot's state changed. Refresh it before continuing.")
-            await self._advance(db, bot, body.revision, authority=True)
+            await self._advance(db, bot, body.revision, authority=body.action != "restart")
+            if body.action == "restart":
+                await self.database.bot_execution.restart(db, actor, bot)
+                self._change(db, actor, bot, body.action, body.model_dump_json())
+                return await self._summary(db, actor, bot)
             states: dict[str, BotState] = {
                 "pause": "paused", "resume": "active", "archive": "archived", "unarchive": "paused",
             }

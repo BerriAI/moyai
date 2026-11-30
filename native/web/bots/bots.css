@@ -87,3 +87,5 @@
   .bot-member-row > div:first-child { flex-basis: 100%; }
   .bot-avatar-options button { flex: 1; }
 }
+.bot-history-row { color: var(--ui-foreground); text-decoration: none; }
+.bot-history-row:focus-visible { outline: 2px solid var(--ui-primary); outline-offset: 2px; }
