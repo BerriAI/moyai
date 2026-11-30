@@ -32,6 +32,49 @@ admitted_product = fixtures.admitted_product
 automations = fixtures.automations
 
 
+@pytest.mark.parametrize("wrapped", [False, True])
+async def test_bot_approval_presents_validated_request_without_mutating(automations, wrapped):
+    from moyai.api_views import PendingToolCall
+    from moyai.automations.automation_approvals import proposal
+    ctx = automations
+    bot, _, run = await bot_context(ctx)
+    body = request(run).model_dump(mode="json")
+    call = PendingToolCall(
+        tool_name="automation_create", tool_call_id="approval", part_kind="tool-call",
+        args={"request": body} if wrapped else body,
+    )
+    summary = await proposal(ctx.service, ctx.grant, bot.id, call)
+    assert summary.name == body["definition"]["name"]
+    assert summary.prompt == body["definition"]["prompt"]
+    assert "paused" in summary.effect
+    assert summary.schedules[0].timezone == body["definition"]["triggers"][0]["schedule"]["timezone"]
+    assert not (await ctx.service.listing(ctx.grant, bot_id=bot.id))["automations"]
+    call.args = '{"revision":'
+    assert await proposal(ctx.service, ctx.grant, bot.id, call) is None
+    call.args = {**body, "destination": "new_chat"}
+    assert await proposal(ctx.service, ctx.grant, bot.id, call) is None
+
+
+async def test_bot_approval_resolves_authorized_current_target_and_rejects_stale_requests(automations):
+    from moyai.api_views import PendingToolCall
+    from moyai.automations.automation_approvals import proposal
+    ctx = automations
+    bot, saved, _ = await bots.bot_schedule(ctx, activate=False)
+    body = {"automation_id": saved["id"], "revision": saved["revision"],
+            "request_key": "enable-test-approval", "turn_id": str(uuid4())}
+    call = PendingToolCall(
+        tool_name="automation_enable", tool_call_id="enable", part_kind="tool-call", args=body,
+    )
+    summary = await proposal(ctx.service, ctx.grant, bot.id, call)
+    assert summary.name == (await ctx.service.preview(ctx.grant, saved["id"]))["definition"]["name"]
+    assert "creator" in summary.effect
+    assert await proposal(ctx.service, ctx.grant, str(uuid4()), call) is None
+    principal, _ = await bots.member(ctx, bot, use=True)
+    assert await proposal(ctx.service, principal.grant, bot.id, call) is None
+    call.args = {**body, "revision": body["revision"] + 1}
+    assert await proposal(ctx.service, ctx.grant, bot.id, call) is None
+
+
 async def bot_context(ctx, *, actor=None, bot=None):
     actor = actor or ctx.product.actor
     if bot is None:

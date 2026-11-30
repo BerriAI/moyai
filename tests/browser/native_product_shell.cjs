@@ -2720,6 +2720,33 @@ test('choosing an answer never implicitly resolves a pending approval',async t=>
   assert.deepEqual(answerRequests()[0].body.approvals,{publish:false});
 });
 
+for(const theme of ['dark','light'])for(const width of [1440,768,320])test(`bot schedule approval stays readable and requires a decision at ${width}px in ${theme}`,async t=>{
+  const call={tool_call_id:'schedule-create',tool_name:'automation_create',part_kind:'tool-call',
+    args:{revision:0,request_key:'internal-test-key',turn_id:'internal-turn'},
+    automation_approval:{title:'Create this automation?',effect:'Saves paused. It will not run until you enable it.',
+      name:'Morning release check',prompt:'Reply exactly: Ready for review.',
+      schedules:[{frequency:'daily',time:'09:00',weekday:1,timezone:'America/Los_Angeles',cron:'',run_at:null}]}};
+  reset({status:'waiting',pending:{calls:[],approvals:[call],metadata:{}}});
+  const page=await pageFor(t,'#'+sessionId,width,async page=>{
+    await page.addInitScript(theme=>localStorage.setItem('moyai-appearance',theme),theme);
+  });
+  await page.getByText('Create this automation?',{exact:true}).waitFor();
+  assert.equal(await page.locator('html').getAttribute('data-theme'),theme);
+  await page.getByText('Every day at 09:00 · America/Los_Angeles',{exact:true}).waitFor();
+  assert.equal(await page.getByRole('region',{name:'Exact approval request'}).isVisible(),false);
+  assert.equal(await page.getByRole('button',{name:'Continue',exact:true}).isEnabled(),false);
+  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+  const disclosure=page.getByText('Technical details',{exact:true});
+  await disclosure.focus();await disclosure.press('Enter');
+  assert.match(await page.getByRole('region',{name:'Exact approval request'}).innerText(),/internal-test-key/);
+  await disclosure.press('Enter');
+  await page.getByRole('button',{name:'Allow this action',exact:true}).click();
+  assert.equal(answerRequests().length,0);
+  await page.getByRole('button',{name:'Continue',exact:true}).click();
+  await waitFor(()=>answerRequests().length===1);
+  assert.deepEqual(answerRequests()[0].body.approvals,{'schedule-create':true});
+});
+
 test('failed answer submission preserves text and retries the same request identity',async t=>{
   reset({status:'waiting',pending:colorQuestion(),answerError:true});
   const page=await pageFor(t);

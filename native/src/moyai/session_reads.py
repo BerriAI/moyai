@@ -18,6 +18,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import load_only
 
 from .api_views import (
+    PendingRequests,
     SavedActivity,
     SessionDetail,
     TurnFailureDetails,
@@ -174,6 +175,12 @@ class SessionReads:
             if result["can_answer"]:
                 conversation = ConversationTypeAdapter.validate_json(runtime.security.unseal(row.conversation))
                 result["pending"] = TypeAdapter(Any).dump_python(conversation.deferred_tool_requests, mode="json")
+                if row.surface == "bot" and runtime.product_automations is not None:
+                    from .automations.automation_approvals import present_bot_approvals
+                    result["pending"] = await present_bot_approvals(
+                        runtime.product_automations, request.state.product_principal.grant,
+                        result["bot"].bot.id, PendingRequests.model_validate(result["pending"]),
+                    )
                 from .questions import can_reply_with_text
                 result["can_reply_with_text"] = row.surface != "bot" and can_reply_with_text(conversation.deferred_tool_requests)
                 async with runtime.database.sessions() as db:

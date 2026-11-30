@@ -1483,6 +1483,34 @@ export type AuthConfig = {
 };
 
 /**
+ * AutomationApproval
+ *
+ * Validated bot scheduling proposal; the SDK call remains the approval identity.
+ */
+export type AutomationApproval = {
+    /**
+     * Effect
+     */
+    effect: string;
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * Prompt
+     */
+    prompt: string;
+    /**
+     * Schedules
+     */
+    schedules: Array<TimingOutput>;
+    /**
+     * Title
+     */
+    title: string;
+};
+
+/**
  * AutomationDefinition
  */
 export type AutomationDefinition = {
@@ -7025,6 +7053,7 @@ export type PendingToolCall = {
     args: string | {
         [key: string]: JsonValue;
     } | null;
+    automation_approval: AutomationApproval | null;
     /**
      * Id
      */

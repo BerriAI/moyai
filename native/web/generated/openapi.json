@@ -2651,6 +2651,43 @@
         "title": "AuthConfig",
         "type": "object"
       },
+      "AutomationApproval": {
+        "description": "Validated bot scheduling proposal; the SDK call remains the approval identity.",
+        "properties": {
+          "effect": {
+            "title": "Effect",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "prompt": {
+            "title": "Prompt",
+            "type": "string"
+          },
+          "schedules": {
+            "items": {
+              "$ref": "#/components/schemas/Timing-Output"
+            },
+            "title": "Schedules",
+            "type": "array"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "title",
+          "effect",
+          "name",
+          "prompt",
+          "schedules"
+        ],
+        "title": "AutomationApproval",
+        "type": "object"
+      },
       "AutomationDefinition": {
         "additionalProperties": false,
         "properties": {
@@ -12471,6 +12508,16 @@
             ],
             "title": "Args"
           },
+          "automation_approval": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AutomationApproval"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "id": {
             "anyOf": [
               {
@@ -12539,7 +12586,8 @@
           "id",
           "provider_name",
           "provider_details",
-          "part_kind"
+          "part_kind",
+          "automation_approval"
         ],
         "title": "PendingToolCall",
         "type": "object"

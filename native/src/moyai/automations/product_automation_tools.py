@@ -91,6 +91,21 @@ class WebhookRequest(TargetRequest):
     credential_request_id: str = Field(pattern=r"^[0-9a-f]{32}$")
 
 
+def bot_create_request(request: CreateRequest, bot_id: str) -> CreateRequest:
+    """Use the same server-assigned definition for approval and execution."""
+    if request.destination != "current_chat" or request.definition.bot_id not in {None, bot_id}:
+        raise ToolFailed("Bot schedules must message this bot's current coordinator.")
+    try:
+        definition = AutomationDefinition.model_validate({
+            **request.definition.model_dump(), "bot_id": bot_id,
+            "visibility": "private",
+            "environment_id": "none" if request.definition.environment_id == "auto" else request.definition.environment_id,
+        })
+    except ValidationError as error:
+        raise ToolFailed("Bot schedules use only calendar triggers and this bot's current accounts, models and settings.") from error
+    return request.model_copy(update={"definition": definition})
+
+
 def toolset(service: ProductAutomationService) -> AbstractToolset[RunScope]:
     tools: FunctionToolset[RunScope] = FunctionToolset(id=TOOLSET_ID)
 
@@ -160,17 +175,7 @@ def toolset(service: ProductAutomationService) -> AbstractToolset[RunScope]:
     async def mutate_checked(ctx, action, request, grant, receipt, attempt):
         identity = getattr(request, "automation_id", None)
         if action == "create" and ctx.deps.bot is not None:
-            if request.destination != "current_chat" or request.definition.bot_id not in {None, ctx.deps.bot.bot_id}:
-                raise ToolFailed("Bot schedules must message this bot's current coordinator.")
-            try:
-                definition = AutomationDefinition.model_validate({
-                    **request.definition.model_dump(), "bot_id": ctx.deps.bot.bot_id,
-                    "visibility": "private",
-                    "environment_id": "none" if request.definition.environment_id == "auto" else request.definition.environment_id,
-                })
-            except ValidationError as error:
-                raise ToolFailed("Bot schedules use only calendar triggers and this bot's current accounts, models and settings.") from error
-            request = request.model_copy(update={"definition": definition})
+            request = bot_create_request(request, ctx.deps.bot.bot_id)
         elif action == "create":
             connections = sorted(grant.id for grant in ctx.deps.grants)
             if request.definition.kind == "attention":

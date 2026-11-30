@@ -21,7 +21,8 @@ const features = {
       "micromark-util-decode-string", "radix-ui", "mdast"],
     modules: ["api.ts", "debug-trace.ts", "attachment-files.ts", "attachment-uploads.ts",
       "conversations/conversation-state.ts", "conversations/live-transcript.ts", "conversations/work-timeline.ts",
-      "workspace/workspace.tsx", "workspace/workspace-types.ts", "settings/settings.css"],
+      "workspace/workspace.tsx", "workspace/workspace-types.ts", "settings/settings.css",
+      "automations/automation-helpers.js"],
   },
 }
 
