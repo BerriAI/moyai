@@ -44,6 +44,26 @@ class BotMembership(Base):
     updated_at: Mapped[str] = mapped_column(String(40), default=now)
 
 
+class BotAccessRequest(Base):
+    """An opaque request receipt; its existence never proves a bot exists.
+
+    Deliberately no bot FK: missing, archived and inaccessible targets must
+    support the same requester lifecycle. Only a live bot's sharers can review.
+    """
+
+    __tablename__ = "moyai_bot_access_requests"
+    __table_args__ = (UniqueConstraint("bot_id", "requester_id", name="bot_access_request_identity"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    bot_id: Mapped[str] = mapped_column(String(36), index=True)
+    requester_id: Mapped[str] = mapped_column(String(512), ForeignKey("moyai_users.id"), index=True)
+    state: Mapped[Literal["pending", "cancelled", "declined", "approved"]] = mapped_column(String(20))
+    reason: Mapped[str] = mapped_column(Text)  # encrypted; never model instructions
+    revision: Mapped[int] = mapped_column(Integer, default=1)
+    created_at: Mapped[str] = mapped_column(String(40), default=now)
+    updated_at: Mapped[str] = mapped_column(String(40), default=now)
+
+
 class BotChange(Base):
     """Attributable administration history, separate from model conversations."""
 

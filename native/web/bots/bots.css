@@ -127,3 +127,12 @@
 .bot-inbox-summary { white-space: pre-wrap; line-height: 1.6; max-height: 240px; overflow-y: auto; }
 .bot-inbox-state { margin-top: 12px; }
 .bot-inbox-summary:focus-visible { outline: 2px solid var(--ui-primary); outline-offset: 3px; }
+.bot-access-request > p, .bot-access-request form { max-width: 640px; }
+.bot-access-request form { display: grid; gap: 16px; justify-items: start; }
+.bot-access-request .ns-field { width: 100%; }
+.bot-access-notification { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; padding: 12px; margin-bottom: 24px; border: 1px solid var(--ui-border); border-radius: 8px; }
+.bot-access-notification > span { flex: 1; min-width: 180px; }
+.bot-access-review { display: flex; justify-content: space-between; align-items: start; flex-wrap: wrap; gap: 16px; padding: 16px 0; border-bottom: 1px solid var(--ui-border); }
+.bot-access-review > div:first-child { flex: 1; min-width: min(220px, 100%); overflow-wrap: anywhere; }
+.bot-access-review p { margin: 4px 0; }
+.bot-access-reason { white-space: pre-wrap; color: var(--ui-foreground); }

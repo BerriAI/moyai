@@ -259,6 +259,8 @@ async function open(t, route = "bots/bot-one/general", width = 1440, theme = "da
     }
     if (url.pathname === "/api/bots") return json({ items: state.botChoices ?? [state.bot] });
     if (url.pathname.endsWith("/settings")) return json({ bot: state.bot, instructions: state.instructions, creator_name: "Alex Example" });
+    if (url.pathname.endsWith("/access-requests")) return json({ items: [], next_cursor: null, total: 0 });
+    if (url.pathname.endsWith("/access-request")) return json({ state: "not_requested", revision: 0 });
     if (url.pathname.endsWith("/sharing")) return json({ bot_id: state.bot.id, revision: state.bot.revision, exposure: ["Existing history is shared."], members: [] });
     return json(state.bot);
   });

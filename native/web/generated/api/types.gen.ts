@@ -2680,6 +2680,142 @@ export type BillingUserTotals = {
 };
 
 /**
+ * BotAccessDecided
+ */
+export type BotAccessDecided = {
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Revision
+     */
+    revision: number;
+    /**
+     * State
+     */
+    state: 'approved' | 'declined';
+};
+
+/**
+ * BotAccessDecision
+ */
+export type BotAccessDecision = {
+    /**
+     * Acknowledge History
+     */
+    acknowledge_history?: boolean;
+    /**
+     * Action
+     */
+    action: 'approve' | 'decline';
+    /**
+     * Bot Revision
+     */
+    bot_revision: number;
+    /**
+     * Revision
+     */
+    revision: number;
+};
+
+/**
+ * BotAccessEdit
+ */
+export type BotAccessEdit = {
+    /**
+     * Action
+     */
+    action: 'request' | 'cancel';
+    /**
+     * Reason
+     */
+    reason?: string;
+    /**
+     * Revision
+     */
+    revision: number;
+};
+
+/**
+ * BotAccessRequests
+ */
+export type BotAccessRequests = {
+    /**
+     * Items
+     */
+    items: Array<BotAccessReview>;
+    /**
+     * Next Cursor
+     */
+    next_cursor: string | null;
+    /**
+     * Total
+     */
+    total: number;
+};
+
+/**
+ * BotAccessReview
+ */
+export type BotAccessReview = {
+    /**
+     * Bot Id
+     */
+    bot_id: string;
+    /**
+     * Bot Name
+     */
+    bot_name: string;
+    /**
+     * Bot Revision
+     */
+    bot_revision: number;
+    /**
+     * Created At
+     */
+    created_at: string;
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Reason
+     */
+    reason: string;
+    /**
+     * Requester Id
+     */
+    requester_id: string;
+    /**
+     * Requester Name
+     */
+    requester_name: string;
+    /**
+     * Requester Username
+     */
+    requester_username: string;
+    /**
+     * Revision
+     */
+    revision: number;
+};
+
+/**
+ * BotAccessStatus
+ */
+export type BotAccessStatus = {
+    /**
+     * Revision
+     */
+    revision: number;
+    /**
+     * State
+     */
+    state: 'not_requested' | 'pending' | 'cancelled' | 'declined' | 'granted';
+};
+
+/**
  * BotBudgetEdit
  */
 export type BotBudgetEdit = {
@@ -14165,6 +14301,40 @@ export type StartOktaSignInResponses = {
 
 export type StartOktaSignInResponse = StartOktaSignInResponses[keyof StartOktaSignInResponses];
 
+export type ListBotAccessRequestsData = {
+    body?: never;
+    path?: never;
+    query?: {
+        /**
+         * Before
+         */
+        before?: string | null;
+        /**
+         * Limit
+         */
+        limit?: number;
+    };
+    url: '/api/bot-access-requests';
+};
+
+export type ListBotAccessRequestsErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ListBotAccessRequestsError = ListBotAccessRequestsErrors[keyof ListBotAccessRequestsErrors];
+
+export type ListBotAccessRequestsResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotAccessRequests;
+};
+
+export type ListBotAccessRequestsResponse = ListBotAccessRequestsResponses[keyof ListBotAccessRequestsResponses];
+
 export type ListGivenBotConnectionsData = {
     body?: never;
     path?: never;
@@ -14351,6 +14521,139 @@ export type GetBotResponses = {
 };
 
 export type GetBotResponse = GetBotResponses[keyof GetBotResponses];
+
+export type GetBotAccessRequestData = {
+    body?: never;
+    path: {
+        /**
+         * Bot Id
+         */
+        bot_id: string;
+    };
+    query?: never;
+    url: '/api/bots/{bot_id}/access-request';
+};
+
+export type GetBotAccessRequestErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type GetBotAccessRequestError = GetBotAccessRequestErrors[keyof GetBotAccessRequestErrors];
+
+export type GetBotAccessRequestResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotAccessStatus;
+};
+
+export type GetBotAccessRequestResponse = GetBotAccessRequestResponses[keyof GetBotAccessRequestResponses];
+
+export type UpdateBotAccessRequestData = {
+    body: BotAccessEdit;
+    path: {
+        /**
+         * Bot Id
+         */
+        bot_id: string;
+    };
+    query?: never;
+    url: '/api/bots/{bot_id}/access-request';
+};
+
+export type UpdateBotAccessRequestErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type UpdateBotAccessRequestError = UpdateBotAccessRequestErrors[keyof UpdateBotAccessRequestErrors];
+
+export type UpdateBotAccessRequestResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotAccessStatus;
+};
+
+export type UpdateBotAccessRequestResponse = UpdateBotAccessRequestResponses[keyof UpdateBotAccessRequestResponses];
+
+export type GetBotAccessRequestsData = {
+    body?: never;
+    path: {
+        /**
+         * Bot Id
+         */
+        bot_id: string;
+    };
+    query?: {
+        /**
+         * Before
+         */
+        before?: string | null;
+        /**
+         * Limit
+         */
+        limit?: number;
+    };
+    url: '/api/bots/{bot_id}/access-requests';
+};
+
+export type GetBotAccessRequestsErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type GetBotAccessRequestsError = GetBotAccessRequestsErrors[keyof GetBotAccessRequestsErrors];
+
+export type GetBotAccessRequestsResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotAccessRequests;
+};
+
+export type GetBotAccessRequestsResponse = GetBotAccessRequestsResponses[keyof GetBotAccessRequestsResponses];
+
+export type DecideBotAccessRequestData = {
+    body: BotAccessDecision;
+    path: {
+        /**
+         * Bot Id
+         */
+        bot_id: string;
+        /**
+         * Request Id
+         */
+        request_id: string;
+    };
+    query?: never;
+    url: '/api/bots/{bot_id}/access-requests/{request_id}';
+};
+
+export type DecideBotAccessRequestErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type DecideBotAccessRequestError = DecideBotAccessRequestErrors[keyof DecideBotAccessRequestErrors];
+
+export type DecideBotAccessRequestResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotAccessDecided;
+};
+
+export type DecideBotAccessRequestResponse = DecideBotAccessRequestResponses[keyof DecideBotAccessRequestResponses];
 
 export type ListBotConnectionsData = {
     body?: never;

@@ -27,6 +27,7 @@ import { BotDeleteButton } from "./bot-delete"
 import { CreateBotDialog } from "./bot-create"
 import { BotTemplates } from "./bot-templates"
 import { BotInboxPage } from "./bot-inbox"
+import { BotAccessNotification, BotAccessRequestPage, BotAccessRequestsPage, BotAccessReviewList } from "./bot-access-requests"
 import slackLogo from "../assets/slack-logo.svg"
 import "../settings/settings.css"
 import "./bots.css"
@@ -40,6 +41,7 @@ function BotAvatar({ avatar }: { avatar: BotSummary["avatar"] }) {
 }
 
 export function BotsPage({ route, userId, renderConversation }: { route: string; userId: string; renderConversation: (id: string) => ReactNode }) {
+  if (route.split("?")[0] === "bots/requests") return <BotAccessRequestsPage />
   if (route.split("?")[0] === "bots/work") return <BotWorkOverview route={route} />
   if (route.split("?")[0] === "bots/inbox") return <BotInboxPage route={route} />
   if (route.split("/")[1] === "templates") return <BotTemplates key={route} templateId={route.split("/")[2]} />
@@ -64,6 +66,7 @@ function BotInventory({ userId }: { userId: string }) {
         <Button variant="outline" asChild><a href="#bots/inbox"><Inbox />Needs you</a></Button>
         <CreateBotDialog><Button><Plus />Create bot</Button></CreateBotDialog></div></header>
     <BotSlackCallbackNotice />
+    <BotAccessNotification />
     <div className="bots-toolbar">
       <label className="bots-search"><Search aria-hidden="true" /><Input type="search" aria-label="Search bots" placeholder="Search bots" value={query} onChange={event => setQuery(event.target.value)} /></label>
       <Select value={filter} onValueChange={setFilter}><SelectTrigger aria-label="Filter bots"><SelectValue /></SelectTrigger>
@@ -111,6 +114,7 @@ function BotPage({ botId, page, route, userId, renderConversation }: { botId: st
     if (page !== "chat") { document.title = `${title} · ${read.data?.name || "Bot"} · Moyai`; heading.current?.focus() }
   }, [botId, page, Boolean(read.data)])
   const bot = read.data
+  if (!bot && (read.status === 403 || read.status === 404)) return <BotAccessRequestPage botId={botId} onGranted={read.refresh} />
   if (bot?.state === "deleting" || bot?.state === "deleted") return <section className="bot-empty" role="status">
     <h1>{bot.state === "deleted" ? "Bot deleted" : "Deleting bot…"}</h1>
     <p>{bot.state === "deleted" ? "This bot can no longer be opened or restored." : "Access is removed. Waiting for active work to stop and saved data to be cleared."}</p>
@@ -121,7 +125,7 @@ function BotPage({ botId, page, route, userId, renderConversation }: { botId: st
     ? <ReadState error={read.error} retry={read.refresh} />
     : bot.permissions.can_use
       ? <BotChat bot={bot} renderConversation={renderConversation} />
-      : <div className="bot-empty" role="alert"><p>You do not have permission to use this bot.</p><Button variant="outline" onClick={() => openBot(botId, "general")}>Bot settings</Button></div>
+      : <BotAccessRequestPage botId={botId} onGranted={read.refresh} settings />
   return <section className="native-settings bot-settings">
     <aside className="ns-rail">
       <Button variant="ghost" className="ns-back" onClick={() => { location.hash = "bots" }}><ArrowLeft />All bots</Button>
@@ -368,6 +372,7 @@ function BotSharingPage({ bot, userId, onChanged, onAccessLost }: { bot: BotSumm
       {!member.creator && member.user_id !== userId && <div className="bot-actions"><Button variant="ghost" size="sm" onClick={event => { editingTrigger.current = event.currentTarget; setEditing(member) }}>Edit</Button><Button variant="ghost" size="sm" onClick={() => setRemoving(member)}>Remove</Button></div>}
     </div>)}</div>
     <div className="bot-sharing-note"><h2>What sharing includes</h2>{sharing.exposure.map(line => <p key={line}>{line}</p>)}</div>
+    <BotAccessReviewList botId={bot.id} userId={userId} onChanged={refresh} onAccessLost={onAccessLost} />
     <Dialog open={editing !== null} onOpenChange={open => { if (!open) setEditing(null) }}><DialogContent className="native-settings-dialog" onCloseAutoFocus={event => { event.preventDefault(); if (editingTrigger.current?.isConnected) editingTrigger.current.focus() }}>
       <DialogHeader><DialogTitle>{editing === "new" ? "Add person" : "Edit access"}</DialogTitle><DialogDescription>Choose who can use this bot, configure it, or share it with others.</DialogDescription></DialogHeader>
       {editing && <MemberForm key={editing === "new" ? "new" : editing.user_id} sharing={sharing} member={editing === "new" ? undefined : editing} onClose={() => setEditing(null)} onSaved={() => { setEditing(null); refresh() }} onAccessLost={onAccessLost} />}
