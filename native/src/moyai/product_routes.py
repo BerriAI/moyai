@@ -23,7 +23,6 @@ from sqlalchemy import and_, case, column, false, func, or_, select, table
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import aliased
 
-from .database import SESSION_METADATA
 from .delegation_models import DelegatedSession
 from .models import Message, Session, SessionPreference, SessionRead, Turn, User
 from .product_files import routes as file_routes
@@ -319,6 +318,8 @@ class ProductReadService:
     async def native_recheck(
         self, reader: Reader, ids: list[str], *, deleted: bool = False, include_bots: bool = False,
     ) -> set[str]:
+        from .database import SESSION_METADATA
+
         await self.current(reader)
         await self.runtime.database.prefetch_session_audiences(reader.user, ids, deleted=deleted)
         mapped: dict[str, str] = {}
