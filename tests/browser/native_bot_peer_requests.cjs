@@ -120,6 +120,7 @@ for (const width of [320, 768, 1440]) for (const theme of ["dark", "light"]) {
     assert.equal(await dialog.evaluate(el => el.scrollWidth > el.clientWidth + 1), false);
     await dialog.getByRole("button", { name: "Cancel", exact: true }).press("Escape");
     await dialog.waitFor({ state: "detached" });
+    await trigger.and(page.locator(":focus")).waitFor();
     assert.equal(await trigger.evaluate(el => el === document.activeElement), true);
     await trigger.click(); await dialog.getByRole("checkbox").check(); await grant.click();
     await page.getByText("No pending bot connection requests.", { exact: true }).waitFor();
