@@ -87,15 +87,4 @@ def native_record(provider: str | None, tool: str, arguments: dict, record: dict
         return notion_record(record)
     if provider == "slack":
         return slack_record(record, tool, arguments)
-    if provider == "google_calendar" and tool in {"events", "event"} and record.get("id"):
-        result = dict(record)
-        calendar_id = arguments.get("calendar_id", "primary")
-        # Keep existing provider URLs as canonical identities so previously
-        # dismissed items retain their suppression. URL-less records (including
-        # cancellation tombstones) need the calendar as well as the event ID.
-        result["calendar_id"] = calendar_id
-        result["provider_id"] = result["id"]
-        if not any(result.get(key) for key in ("html_url", "web_url", "permalink", "url")):
-            result["id"] = f"google_calendar:{calendar_id}:{result['id']}"
-        return result
     return record

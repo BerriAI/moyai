@@ -16,7 +16,6 @@ from moyai import dot_calendar_sync as calendar
 from moyai import dot_sync
 from moyai.connection_policy import ConnectionPolicy
 from moyai.dot_models import DotDiscoveryTurn
-from moyai.dot_provider_records import native_record
 from moyai.dot_status import read
 from moyai.models import Connection
 from moyai.oauth_models import OAuthCredential
@@ -28,6 +27,7 @@ def event(start=None, **fields):
     start = start or STAMP + timedelta(hours=2)
     return {
         "id": "event-1", "etag": '"v1"', "summary": "Project review",
+        "url": "https://calendar.google.com/calendar/event?eid=synthetic",
         "content": "Review the project", "truncated_fields": [],
         "start": {"dateTime": start.isoformat()},
         "end": {"dateTime": (start + timedelta(hours=1)).isoformat()},
@@ -145,13 +145,17 @@ def test_all_day_dst_and_recurring_instances():
     assert calendar.reconsider_at([instance], "America/Los_Angeles", STAMP) == STAMP + timedelta(hours=3)
 
 
-def test_url_identity_is_preserved_and_url_less_ids_include_calendar():
+def test_url_identity_is_preserved_and_url_less_records_cannot_change_identity():
     original = event(url="https://calendar.google.com/calendar/event?eid=synthetic")
-    normalized = native_record("google_calendar", "events", {"calendar_id": "a"}, original)
+    rows, complete = calendar.bounded_records([original], "a")
+    normalized = rows[0]
+    assert complete
     assert normalized["url"] == original["url"] and normalized["id"] == original["id"]
-    assert native_record("google_calendar", "events", {"calendar_id": "a"}, event())["id"] != (
-        native_record("google_calendar", "events", {"calendar_id": "b"}, event())["id"]
-    )
+    bare = event()
+    del bare["url"]
+    for identity in ("a", "b"):
+        rows, complete = calendar.bounded_records([bare], identity)
+        assert rows == [] and not complete
 
 
 @pytest.mark.parametrize("field", ["id", "etag", "updated", "url", "html_url", "web_url", "permalink"])

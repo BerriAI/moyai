@@ -143,7 +143,9 @@ mutable cursor consumer, scheduler or recurrence implementation.
 When research is needed, Google expands upcoming events in a fixed seven-day window.
 Host input is bounded to 30 events and 16,000 scalar characters across calendars.
 This is a bounded scan, not whole-account history. Provider URLs retain existing
-item identities; URL-less event identities also include their calendar ID.
+item identities. Upcoming records without a provider URL make host input partial
+and require ordinary research; the optimization does not replace an existing
+bare-ID identity and bypass an earlier owner dismissal.
 An unchanged check reuses that same window, not a newly shifted window. An
 unchanged event entering its far edge can therefore wait until the next full
 research (at most three hours of reuse, plus the existing check cadence). Events

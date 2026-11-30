@@ -18,7 +18,6 @@ from app import google_calendar_tools as calendar
 from pydantic import BaseModel, ConfigDict, Field
 
 from .dot_evidence import IDENTITY_FIELDS, VERSION_FIELDS
-from .dot_provider_records import native_record
 
 MAX_CALENDARS = 4
 MAX_EVENTS = 30
@@ -94,7 +93,13 @@ def bounded_records(
     result: list[dict[str, str | int | bool]] = []
     complete = True
     for source in records:
-        record = native_record("google_calendar", "events", {"calendar_id": calendar_id}, dict(source))
+        # Preserve canonical provider URLs and existing dismissal identities.
+        # Bare event IDs are calendar-local; inventing a new qualified identity
+        # here would bypass owner controls saved under the legacy identity.
+        if not source.get("url"):
+            complete = False
+            continue
+        record = {**source, "calendar_id": calendar_id}
         complete &= not bool(source["truncated_fields"])
         scalars = {
             key: value for key, value in record.items()
