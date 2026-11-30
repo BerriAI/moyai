@@ -16,7 +16,7 @@ async function open(t, route = "bots/bot-one/general", width = 1440, theme = "da
     usage: { limit_usd: "5", state: "available", limit_supported: true, start_at: "2026-11-01T00:00:00Z", resets_at: "2026-12-01T00:00:00Z",
       timezone: "UTC", currency: "USD", total: { requests: 12, priced_requests: 11, cost_usd_exact: "1.250000001", pricing_status: "partial" },
       in_flight_requests: 1, unsettled_requests: 0, daily: [], models: [], },
-    status: 200, writes: [], instructions: "Ask before publishing.",
+    status: 200, writes: [], messageWrites: [], instructions: "Ask before publishing.",
     models: { coordinator_model: "test", child_model: null, available_models: ["test", "coordinator", "child"] },
     work: { items: [
       { session_id: "root-chat", title: "Release helper", role: "coordinator", status: "idle", created_at: "2026-11-28T12:00:00Z", updated_at: "2026-11-30T12:00:00Z" },
@@ -110,6 +110,12 @@ async function open(t, route = "bots/bot-one/general", width = 1440, theme = "da
       state.instructions = body.instructions;
       state.bot = { ...state.bot, name: body.name, description: body.description, avatar: body.avatar };
       return json({ bot: state.bot, instructions: state.instructions, creator_name: "Alex Example" });
+    }
+    if (url.pathname.endsWith("/messages")) {
+      state.messageWrites.push({ path: url.pathname, body: request.request().postDataJSON() });
+      if (state.messageGate) await state.messageGate;
+      if (state.messageError) return json({ detail: "Message could not be confirmed." }, state.messageError);
+      return json({ id: "template-turn", session_id: "template-session", status: "queued" }, 202);
     }
     if (url.pathname.endsWith("/conversation")) return json({ detail: "Conversation unavailable in this fixture." }, 503);
     if (url.pathname.includes("/secrets")) {
@@ -251,7 +257,7 @@ async function open(t, route = "bots/bot-one/general", width = 1440, theme = "da
       state.instructions = edit.instructions;
       state.bot = { ...state.bot, name: edit.name, description: edit.description, avatar: edit.avatar, revision: state.bot.revision + 1 };
     }
-    if (url.pathname === "/api/bots") return json({ items: [state.bot] });
+    if (url.pathname === "/api/bots") return json({ items: state.botChoices ?? [state.bot] });
     if (url.pathname.endsWith("/settings")) return json({ bot: state.bot, instructions: state.instructions, creator_name: "Alex Example" });
     if (url.pathname.endsWith("/sharing")) return json({ bot_id: state.bot.id, revision: state.bot.revision, exposure: ["Existing history is shared."], members: [] });
     return json(state.bot);
@@ -267,6 +273,123 @@ async function open(t, route = "bots/bot-one/general", width = 1440, theme = "da
 async function refresh(page) {
   await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
 }
+
+test("existing-bot templates review, cancel and send an attributed chat message without changing settings", async t => {
+  const { page, state } = await open(t, "bots/templates/qa-engineer");
+  state.botChoices = [
+    { ...state.bot, id: "shared-bot", name: "Shared QA", shared: true, permissions: { can_use: true, can_configure: false, can_share: false } },
+    { ...state.bot, name: "Configure only", permissions: { can_use: false, can_configure: true, can_share: true } },
+    { ...state.bot, id: "paused-bot", name: "Paused helper", state: "paused" },
+    { ...state.bot, id: "archived-bot", name: "Archived helper", state: "archived" },
+  ];
+  const original = await page.getByRole("region", { name: "QA Engineer instructions" }).innerText();
+  const trigger = page.getByRole("button", { name: "Add to an existing bot", exact: true });
+  await trigger.click();
+  const dialog = page.getByRole("dialog", { name: "Add QA Engineer to a bot" });
+  assert.equal(await dialog.getByLabel("Instructions to send").inputValue(), original);
+  assert.equal(await dialog.getByRole("button", { name: "Send to bot" }).isEnabled(), false);
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  await dialog.waitFor({ state: "hidden" });
+  await page.waitForFunction(() => document.activeElement?.textContent === "Add to an existing bot");
+  assert.equal(state.messageWrites.length, 0);
+  await trigger.click();
+  await dialog.getByRole("combobox", { name: "Bot", exact: true }).click();
+  assert.deepEqual(await page.getByRole("option").allTextContents(), ["Shared QA · Shared"]);
+  await page.getByRole("option", { name: "Shared QA · Shared" }).click();
+  await dialog.getByLabel("Instructions to send").fill(original + "\nOnly inspect the release branch.");
+  await dialog.getByRole("button", { name: "Send to bot" }).click();
+  await page.waitForURL(/#template-session$/);
+  assert.equal(state.messageWrites.length, 1);
+  assert.equal(state.messageWrites[0].path, "/api/bots/shared-bot/messages");
+  assert.equal(state.messageWrites[0].body.prompt, original + "\nOnly inspect the release branch.");
+  assert.deepEqual(Object.keys(state.messageWrites[0].body).sort(), ["prompt", "request_key"]);
+  assert.equal(state.instructions, "Ask before publishing.");
+  assert.equal(state.writes.length, 0);
+});
+
+test("existing-bot template retry keeps the exact destination and request after an uncertain send", async t => {
+  const { page, state } = await open(t, "bots/templates/data-analyst");
+  await page.getByRole("button", { name: "Add to an existing bot" }).click();
+  const dialog = page.getByRole("dialog", { name: "Add Data Analyst to a bot" });
+  await dialog.getByRole("combobox", { name: "Bot", exact: true }).click();
+  await page.getByRole("option", { name: "Release helper · Private" }).click();
+  state.messageError = 503;
+  await dialog.getByRole("button", { name: "Send to bot" }).click();
+  await dialog.getByRole("alert").waitFor();
+  assert.equal(await dialog.getByLabel("Instructions to send").isEnabled(), false);
+  assert.equal(await dialog.getByRole("combobox").isEnabled(), false);
+  assert.equal(await dialog.getByRole("link", { name: "Open bot chat" }).getAttribute("href"), "#bots/bot-one/chat");
+  const first = structuredClone(state.messageWrites[0]);
+  state.messageError = null;
+  await dialog.getByRole("button", { name: "Retry send" }).click();
+  await page.waitForURL(/#template-session$/);
+  assert.equal(state.messageWrites.length, 2);
+  assert.deepEqual(state.messageWrites[1], first);
+});
+
+test("existing-bot template clears revoked choices and recovers empty and failed lists", async t => {
+  const { page, state } = await open(t, "bots/templates/migration-engineer");
+  state.status = 503;
+  await page.getByRole("button", { name: "Add to an existing bot" }).click();
+  const dialog = page.getByRole("dialog", { name: "Add Migration Engineer to a bot" });
+  await dialog.getByRole("alert").waitFor();
+  state.status = 200;
+  state.botChoices = [];
+  await dialog.getByRole("button", { name: "Try again" }).click();
+  await dialog.getByText("No active bots are available to message.", { exact: false }).waitFor();
+  state.botChoices = [state.bot];
+  await refresh(page);
+  await dialog.getByRole("combobox", { name: "Bot", exact: true }).click();
+  await page.getByRole("option", { name: "Release helper · Private" }).click();
+  state.botChoices = [];
+  await refresh(page);
+  await dialog.getByText("This bot is no longer available to message.").waitFor();
+  assert.equal(await dialog.getByRole("button", { name: "Send to bot" }).isEnabled(), false);
+  assert.equal(state.messageWrites.length, 0);
+});
+
+test("existing-bot template denies a revoked send and prevents dismissal while it is pending", async t => {
+  const { page, state } = await open(t, "bots/templates/qa-engineer");
+  await page.getByRole("button", { name: "Add to an existing bot" }).click();
+  const dialog = page.getByRole("dialog", { name: "Add QA Engineer to a bot" });
+  await dialog.getByRole("combobox", { name: "Bot", exact: true }).click();
+  await page.getByRole("option", { name: "Release helper · Private" }).click();
+  let release;
+  state.messageGate = new Promise(resolve => { release = resolve; });
+  state.messageError = 403;
+  const posted = page.waitForRequest(request => new URL(request.url()).pathname.endsWith("/messages"));
+  await dialog.getByRole("button", { name: "Send to bot" }).click();
+  await posted;
+  assert.equal(await dialog.getByRole("button", { name: "Cancel", exact: true }).isEnabled(), false);
+  await page.keyboard.press("Escape");
+  assert.equal(await dialog.isVisible(), true);
+  release();
+  await dialog.getByText("Message could not be confirmed.", { exact: true }).waitFor();
+  assert.equal(await dialog.getByRole("combobox").count(), 0);
+  assert.equal(await dialog.getByRole("button", { name: "Retry send" }).isEnabled(), false);
+  assert.equal(state.messageWrites.length, 1);
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  await dialog.waitFor({ state: "hidden" });
+});
+
+for (const theme of ["dark", "light"]) for (const width of [1440, 768, 320]) test(`existing-bot template dialog fits at ${width}px in ${theme}`, async t => {
+  const { page, state } = await open(t, "bots/templates/qa-engineer", width, theme);
+  state.bot.name = "A-very-long-bot-name-".repeat(5).slice(0, 100);
+  await page.getByRole("button", { name: "Add to an existing bot" }).click();
+  const dialog = page.getByRole("dialog", { name: "Add QA Engineer to a bot" });
+  await dialog.getByRole("combobox", { name: "Bot", exact: true }).click();
+  await page.getByRole("option").click();
+  const bounds = await dialog.boundingBox();
+  assert.ok(bounds.x >= 0 && bounds.x + bounds.width <= width + 1);
+  assert.ok(bounds.y >= 0 && bounds.y + bounds.height <= 1001);
+  assert.equal(await dialog.evaluate(element => element.scrollWidth <= element.clientWidth), true);
+  if (width === 320) assert.ok(Number.parseFloat(await dialog.getByLabel("Instructions to send").evaluate(element => getComputedStyle(element).fontSize)) >= 16);
+  await dialog.getByLabel("Instructions to send").fill("Review only.");
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  await dialog.waitFor({ state: "hidden" });
+  await page.waitForFunction(() => document.activeElement?.textContent === "Add to an existing bot");
+  assert.equal(state.messageWrites.length, 0);
+});
 
 test("bot templates preview full instructions, cancel without creating and retry the same edited copy", async t => {
   const { page, state } = await open(t, "bots");
