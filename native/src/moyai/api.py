@@ -200,20 +200,31 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
             run_dispatcher and runtime.product_config is not None
             and runtime.product_config.local_rehearsal and runtime.product_config.role == "standalone"
         ) else None
+        local_bot_slack = runtime.bot_slack if run_dispatcher and (
+            runtime.product is None or local_slack is not None
+        ) else None
         try:
             if local_slack is not None:
                 local_slack.start()
+            if local_bot_slack is not None:
+                local_bot_slack.start()
             yield
         finally:
-            if local_slack is not None:
-                await local_slack.close()
-            for task in tasks:
-                task.cancel()
-            if tasks:
-                await asyncio.gather(*tasks, return_exceptions=True)
-            runtime.work_progress.clear()
-            if owned:
-                await runtime.close()
+            try:
+                try:
+                    if local_bot_slack is not None:
+                        await local_bot_slack.close()
+                finally:
+                    if local_slack is not None:
+                        await local_slack.close()
+            finally:
+                for task in tasks:
+                    task.cancel()
+                if tasks:
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                runtime.work_progress.clear()
+                if owned:
+                    await runtime.close()
 
     app = FastAPI(title="Moyai", lifespan=lifespan)
     app.state.runtime = runtime
@@ -362,6 +373,8 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
     app.include_router(dot_routes(runtime, actor))
     from .bot_routes import routes as bot_routes
     app.include_router(bot_routes(runtime, actor))
+    from .bot_slack_routes import routes as bot_slack_routes
+    app.include_router(bot_slack_routes(runtime, actor))
     app.include_router(workspace_routes(runtime, actor))
     app.include_router(file_preview_routes(runtime, actor))
     app.include_router(pull_request_routes(runtime, actor))
@@ -420,6 +433,7 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
 
     @app.middleware("http")
     async def security_headers(request: Request, call_next):
+        from .bot_slack_routes import public_landing as bot_slack_landing
         from .personal_oauth import landing, personal_callback, public_oauth_landing
 
         if not hasattr(request.state, "moyai_received_at"):
@@ -433,6 +447,7 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
             request.url.path not in {"/health", "/healthz"}
             and not request.url.path.startswith(("/hooks/", "/broker/native/"))
             and not public_oauth_landing(request)
+            and not bot_slack_landing(request)
         ):
             from .product_access import access_session
             try:

@@ -15,6 +15,7 @@ import httpx
 import httpx2
 import pytest
 import pytest_asyncio
+import test_inference_usage as usage_tests
 import test_product_authority as authority
 from app.model_slots import PostgresModelSlots
 from fastapi import FastAPI
@@ -54,6 +55,7 @@ from moyai.reporting.analytics import ReportRange
 pytestmark = pytest.mark.skipif(not os.getenv("MOYAI_TEST_POSTGRES"), reason="Disposable local PostgreSQL required.")
 product_database = authority.product_database
 admitted_product = authority.admitted_product
+accounting_result_deadline = usage_tests.accounting_result_deadline
 ACCESS_HEADERS = {
     "CF-Access-Client-Id": "synthetic-broker.access",
     "CF-Access-Client-Secret": "synthetic-access-secret",
@@ -434,11 +436,17 @@ async def test_legacy_and_native_slots_share_postgres_capacity(inference):
             await asyncio.gather(task, return_exceptions=True)
 
 
-async def test_final_accounting_failure_does_not_repeat_paid_request(inference, monkeypatch):
+@pytest.mark.parametrize("failure", ["exception", "timeout"])
+async def test_final_accounting_failure_does_not_repeat_paid_request(inference, monkeypatch, failure):
     async def unavailable(_):
+        if failure == "timeout":
+            await asyncio.Event().wait()
         raise RuntimeError("synthetic analytics outage")
+    if failure == "timeout":
+        monkeypatch.setattr("moyai.inference_usage.WRITE_TIMEOUT_SECONDS", 0.01)
     monkeypatch.setattr(inference.service, "observe", unavailable)
-    result = await perform(inference)
+    async with asyncio.timeout(5):
+        result = await perform(inference)
     assert result.status_code == 200
     row, = await requests(inference)
     assert row.status == "dispatching" and row.cost_usd is None

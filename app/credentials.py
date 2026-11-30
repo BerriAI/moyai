@@ -345,7 +345,7 @@ class Credentials:
                 'can_manage': admin if row['scope'] == 'organization' else row['owner_id'] == user_id}
 
     def permitted(self, secret, run, actor_id, *, connection=None):
-        if not actor_id or secret['revoked_at']:
+        if not actor_id or secret['revoked_at'] or secret['scope'] == 'bot':
             return False
         # Lifetime bounds every source of reachability, including shared access.
         if secret['lifetime'] == 'session' and secret['root_id'] != self.root(run, connection=connection):
@@ -355,7 +355,7 @@ class Credentials:
     def list_secrets(self, user_id, admin=False, root_id=''):
         rows = self.store.rows("SELECT * FROM provider_secrets WHERE revoked_at='' ORDER BY created_at DESC")
         return [self.metadata(row, user_id, admin) for row in rows
-                if ((row['scope'] == 'organization' or self.same_requester(row['owner_id'], user_id))
+                if ((row['scope'] == 'organization' or row['scope'] != 'bot' and self.same_requester(row['owner_id'], user_id))
                     and (not root_id or row['lifetime'] != 'session' or row['root_id'] == root_id))]
 
     def inventory(self, run, args):

@@ -87,11 +87,12 @@ class BotResources:
         return replace(source, read_only=source.read_only or row.read_only, policy=policy.model_dump())
 
     async def resolve(
-        self, db: AsyncSession, bot_id: str, references: list[BotConnectionAuthority],
+        self, db: AsyncSession, bot_id: str, references: list[BotConnectionAuthority], *, audience: str = "web",
+        for_execution: bool = True,
     ) -> list[ResolvedBotConnection]:
         """Return only captured grants; regranting never revives an old receipt."""
         bot = await db.get(Bot, bot_id, populate_existing=True)
-        if bot is None or bot.state != "active":
+        if bot is None or (for_execution and bot.state != "active"):
             raise PermissionError("The bot is not active.")
         if len({item.id for item in references}) != len(references):
             raise PermissionError("Duplicate bot connection authority.")
@@ -100,17 +101,21 @@ class BotResources:
             row = await db.get(BotConnectionGrant, reference.id, populate_existing=True)
             if row is None or row.bot_id != bot_id or row.revoked or row.revision != reference.revision:
                 raise PermissionError("Bot connection access was revoked or replaced.")
+            if audience != "web" and row.slack_allowed is not True:
+                raise PermissionError("This bot connection was not granted to Slack conversations.")
             source = await self._source(db, row)
             result.append(ResolvedBotConnection(reference, row.giver_id, self._narrow(row, source)))
         return result
 
-    async def capture(self, db: AsyncSession, bot_id: str) -> list[BotConnectionAuthority]:
+    async def capture(self, db: AsyncSession, bot_id: str, *, audience: str = "web") -> list[BotConnectionAuthority]:
         """Capture currently usable grants for new work; old receipts stay strict."""
         rows = await db.scalars(select(BotConnectionGrant).where(
             BotConnectionGrant.bot_id == bot_id, BotConnectionGrant.revoked.is_(False),
         ).order_by(BotConnectionGrant.id))
         result = []
         for row in rows:
+            if audience != "web" and row.slack_allowed is not True:
+                continue
             try:
                 await self._source(db, row)
             except PermissionError:
@@ -138,6 +143,7 @@ class BotResources:
             id=row.id, bot_id=row.bot_id, connection_id=row.connection_id, name=row.name, kind=row.kind,
             giver_id=row.giver_id, giver_name=giver.display_name if giver else "Former member",
             read_only=row.read_only, require_approval=row.require_approval,
+            slack_allowed=row.slack_allowed is True,
             allowed_tools=json.loads(row.allowed_tools) if row.allowed_tools is not None else None,
             revision=row.revision, status=status, can_revoke=not row.revoked and (can_share or actor_id == row.giver_id),
             created_at=row.created_at, updated_at=row.updated_at,
@@ -207,6 +213,7 @@ class BotResources:
             row.connection_revision, row.source_fingerprint = source.revision, self._fingerprint(source)
             row.kind, row.read_only = source.kind, body.read_only
             row.require_approval = body.require_approval
+            row.slack_allowed = body.slack_allowed
             # Capture existing limits too, so the UI displays the effective grant.
             tools = body.allowed_tools if body.allowed_tools is not None else policy.allowed_tools
             row.allowed_tools = json.dumps(tools) if tools is not None else None

@@ -76,9 +76,14 @@ class ProductCredentialExecution:
     async def authorize(
         self, db: AsyncSession, scope: RunScope, run_id: str | None = None, *, direct: bool = False,
     ) -> ProductPrincipal:
-        if scope.bot is not None:
-            raise HTTPException(403, "Bots require their own explicit secret grants.")
         principal = await self.identity.authorize_admission(db, scope.product_grant)
+        if scope.bot is not None:
+            # The existing authorizer retains sender, bot, payer, source and
+            # current resource authority, including for managed child sessions.
+            await self.database.authorize_scope(scope, db=db)
+            if principal.id != scope.actor_id or (direct and run_id != scope.root_run_id):
+                raise HTTPException(403, "This bot credential request has no direct execution authority.")
+            return principal
         actor, turn = await db.get(User, scope.actor_id), await db.get(Turn, scope.turn_id)
         if actor is None or not actor.enabled or turn is None:
             raise HTTPException(403, "This credential execution is unavailable.")
@@ -104,6 +109,20 @@ class ProductCredentialExecution:
         return dict(row) if row else None
 
     async def visible(self, db: AsyncSession, secret: dict, actor_id: str, session_id: str) -> bool:
+        from .bot_execution_models import BotSession
+        from .bot_secrets import owner
+
+        session = await db.get(Session, session_id)
+        bot = await db.get(BotSession, session_id) if session is not None and session.surface == "bot" else None
+        if bot is not None:
+            # Bot work never borrows the requester's personal credentials.
+            # Organization values have the same lifetime bounds as elsewhere.
+            if secret["scope"] == "bot":
+                return secret["owner_id"] == owner(bot.bot_id) and secret["lifetime"] == "persistent"
+            if secret["scope"] != "organization":
+                return False
+        elif secret["scope"] == "bot":
+            return False
         if secret["lifetime"] == "session" and secret["root_id"] != "native:" + session_id:
             from .continuations.product_continuation_models import ProductContinuation
             continuation = await db.scalar(select(ProductContinuation).where(
@@ -230,6 +249,10 @@ class ProductCredentialExecution:
             if args.secret_id and not matches:
                 raise HTTPException(403, "The selected saved credential is not available for this request.")
             selected = matches[0] if matches else None
+            if selected is None and scope.bot is not None:
+                # A personal secure-request form is not a bot resource grant.
+                # Configuration is explicit; chat never collects secret values.
+                raise HTTPException(409, "Ask someone with Can configure to add this key in the bot's Secrets settings.")
             if selected is None:
                 lookup = await self.source_lookup(db, scope, args, rows)
                 if lookup:

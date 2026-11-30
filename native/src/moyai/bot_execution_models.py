@@ -19,6 +19,16 @@ class BotRuntimeState(Base):
     created_at: Mapped[str] = mapped_column(String(40), default=now)
 
 
+class BotModelDefaults(Base):
+    """Optional overrides; existing bots keep their original runtime default."""
+
+    __tablename__ = "moyai_bot_model_defaults"
+
+    bot_id: Mapped[str] = mapped_column(ForeignKey("moyai_bots.id"), primary_key=True)
+    coordinator_model: Mapped[str] = mapped_column(String(200))
+    child_model: Mapped[str | None] = mapped_column(String(200))
+
+
 class BotSession(Base):
     __tablename__ = "moyai_bot_sessions"
 

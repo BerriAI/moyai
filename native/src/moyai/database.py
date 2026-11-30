@@ -71,6 +71,7 @@ from .swarm_service import SwarmService, dispatchable
 from .turn_admission import TurnAdmission
 
 if TYPE_CHECKING:
+    from .bot_slack_controls import BotSlackResume
     from .product_connections import ProductConnections
     from .product_drain import ProductDrainService
     from .product_inference import ProductInferenceService
@@ -143,6 +144,10 @@ class Database:
         self.bot_resources = BotResources(self)
         from .bot_execution import BotExecution
         self.bot_execution = BotExecution(self)
+        from .bot_slack_installations import BotSlackInstallations
+        self.bot_slack = BotSlackInstallations(self)
+        from .bot_slack_inputs import BotSlackInputs
+        self.bot_slack_inputs = BotSlackInputs(self)
         self.admission = TurnAdmission(self)
         if settings.sqlalchemy_url.startswith("sqlite"):
             @event.listens_for(self.engine.sync_engine, "connect")
@@ -341,6 +346,13 @@ class Database:
     async def check_source_audience(
         self, db: AsyncSession, session: Session, actor: User, *, metadata_only: bool = False,
     ) -> None:
+        if session.surface == "bot":
+            from .bot_execution_models import BotSession
+            bot = await db.get(BotSession, session.id)
+            if bot is None or bot.audience != "web":
+                # Web bot sharing does not establish membership in a Slack
+                # channel/DM, including for managed children of that source.
+                raise HTTPException(404, "Open this bot conversation in its original Slack thread.")
         delegated = await db.get(DelegatedSession, session.id)
         member = await db.get(SwarmMember, session.id) if session.surface == "slack" else None
         parent_id = delegated.parent_session_id if delegated else member.mission_id if member else None
@@ -935,24 +947,25 @@ class Database:
             bot = await self.bot_execution.require_session(db, actor, session_id)
             if bot is None and not await self.same_person(db, actor, session.owner_id) and actor.role != "admin":
                 raise HTTPException(403, "Only the conversation owner or an administrator can stop it.")
-            workflow_id = None
-            if session.active_turn:
-                turn = await db.get(Turn, session.active_turn)
-                if turn:
-                    workflow_id = turn.workflow_id
-            await db.execute(update(Session).where(
-                Session.id == session_id
-            ).values(status="stopped"))
-            goal = await db.get(Goal, session_id, populate_existing=True)
-            if goal is not None and goal.status == "active":
-                self.goals.change(goal, "paused", "Paused by Stop.")
-            await db.execute(update(Turn).where(
-                Turn.session_id == session_id,
-                Turn.status.in_(["queued", "starting", "running", "waiting", "steering",
-                                 "signal_sent", "accepted"]),
-            ).values(status="stopped", finished_at=now()))
-            # Keep ownership until execution/cleanup acknowledges Stop; don't admit competing work.
-            return workflow_id
+            return await self._stop_in(db, session)
+
+    async def _stop_in(self, db: AsyncSession, session: Session) -> str | None:
+        """Persist Stop after the caller authorizes its web or signed source."""
+        workflow_id = None
+        if session.active_turn:
+            turn = await db.get(Turn, session.active_turn)
+            if turn:
+                workflow_id = turn.workflow_id
+        await db.execute(update(Session).where(Session.id == session.id).values(status="stopped"))
+        goal = await db.get(Goal, session.id, populate_existing=True)
+        if goal is not None and goal.status == "active":
+            self.goals.change(goal, "paused", "Paused by Stop.")
+        await db.execute(update(Turn).where(
+            Turn.session_id == session.id,
+            Turn.status.in_(["queued", "starting", "running", "waiting", "steering", "signal_sent", "accepted"]),
+        ).values(status="stopped", finished_at=now()))
+        # Execution/cleanup retains ownership until it acknowledges Stop.
+        return workflow_id
 
     async def delete_session(self, actor: User, session_id: str) -> None:
         """Hide a session and fence work atomically; the existing Stop dispatcher cancels execution."""
@@ -981,18 +994,22 @@ class Database:
                 await self.swarms.stop_in(
                     db, mission, "attention", "A team conversation was deleted. Restore it before resuming.",
                 )
-            session.deleted = True
-            goal = await db.get(Goal, session_id, populate_existing=True)
-            if goal is not None and goal.status == "active":
-                self.goals.change(goal, "paused", "The conversation was deleted.")
-            session.updated_at = now()
-            # An answer already being saved retains its confirmed outcome.
-            if session.status != "saving":
-                session.status = "stopped"
-            await db.execute(update(Turn).where(
-                Turn.session_id == session_id,
-                Turn.status.in_(["queued", "starting", "running", "waiting", "steering", "signal_sent", "accepted"]),
-            ).values(status="stopped", finished_at=now()))
+            await self._delete_session_in(db, session)
+
+    async def _delete_session_in(self, db: AsyncSession, session: Session) -> None:
+        """Authorized caller holds the session lock; Stop retains execution ownership."""
+        session.deleted = True
+        goal = await db.get(Goal, session.id, populate_existing=True)
+        if goal is not None and goal.status == "active":
+            self.goals.change(goal, "paused", "The conversation was deleted.")
+        session.updated_at = now()
+        # An answer already being saved retains its confirmed outcome.
+        if session.status != "saving":
+            session.status = "stopped"
+        await db.execute(update(Turn).where(
+            Turn.session_id == session.id,
+            Turn.status.in_(["queued", "starting", "running", "waiting", "steering", "signal_sent", "accepted"]),
+        ).values(status="stopped", finished_at=now()))
 
     async def restore_session(self, actor: User, session_id: str) -> None:
         await self.prefetch_session_audiences(actor, [session_id], deleted=True)
@@ -1136,6 +1153,7 @@ class Database:
         request_key: str, results: dict[str, Any], fingerprint: str,
         *, received_at: str | None = None, admitted_at: str | None = None,
         transaction: AsyncSession | None = None, reply: NewMessage | None = None,
+        bot_control: BotSlackResume | None = None,
     ) -> Turn:
         if transaction is None:
             await self.prefetch_session_audiences(actor, [session_id])
@@ -1148,7 +1166,15 @@ class Database:
             ).values(auth_version=User.auth_version).returning(User.id))
             if locked_actor is None:
                 raise HTTPException(401, "Your access changed. Sign in again.")
-            session = await self.allowed_session(db, session_id, actor)
+            if bot_control is not None:
+                from .bot_slack_controls import BotSlackControls
+                if transaction is None:
+                    raise PermissionError("Slack controls must commit with their signed input.")
+                session = await BotSlackControls(self).resume_session(
+                    db, bot_control, actor, session_id, previous_id, request_key, results, reply,
+                )
+            else:
+                session = await self.allowed_session(db, session_id, actor)
             existing = await db.scalar(select(Turn).where(
                 Turn.session_id == session_id, Turn.actor_id == actor.id, Turn.request_key == request_key
             ))
