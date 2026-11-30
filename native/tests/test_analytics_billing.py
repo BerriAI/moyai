@@ -147,6 +147,18 @@ async def test_usage_financial_metrics_and_csv_share_full_billing_projection(run
         assert await db.scalar(text("SELECT count(*) FROM model_requests")) == 1
 
 
+async def test_daily_csv_preserves_exact_cumulative_historical_spend(runtime, actor, shared):
+    async with client_for(runtime, actor) as client:
+        response = await client.get("/api/settings/usage", params=params(
+            start="2026-10-02T00:00:00+00:00", end="2026-10-03T00:00:00+00:00",
+            format="csv", export="daily",
+        ))
+    assert response.status_code == 200, response.text
+    [row] = list(csv.DictReader(io.StringIO(response.text)))
+    assert row["cost_usd_exact"] == "0.123400000000000001"
+    assert row["cumulative_cost_usd_exact"] == "0.123400000000000001"
+
+
 async def test_usage_root_filters_match_shared_billing_cohorts(runtime, actor, shared):
     async with client_for(runtime, actor) as client:
         for model in ("legacy-root", "native-root", "does-not-exist"):
