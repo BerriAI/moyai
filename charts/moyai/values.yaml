@@ -39,6 +39,27 @@ resources:
 nodeSelector: {}
 tolerations: []
 affinity: {}
+# Optional in-cluster computers. Requires EKS 1.36+ Auto Mode sandbox support.
+# The trusted application and the untrusted computers use different namespaces.
+kubernetesSandbox:
+  enabled: false
+  # Empty selects <release>-moyai-sandboxes.
+  namespace: ""
+  createNamespace: true
+  # Full workspace image reference including @sha256:... (not the Moyai app image).
+  image: ""
+  architecture: amd64
+  cpu: 2
+  memoryGiB: 8
+  maxActive: 10
+  idleTimeoutSeconds: 600
+  lifetimeSeconds: 3600
+  startupTimeoutSeconds: 300
+  # Empty selects <installationId>/kubernetes within OBJECT_STORAGE_BUCKET.
+  checkpointPrefix: ""
+  # Explicit private destinations for package mirrors / private S3 endpoints.
+  # Entries are standard Kubernetes NetworkPolicy egress rules.
+  extraEgress: []
 proxy:
   image: nginx:1.28-alpine@sha256:a8b39bd9cf0f83869a2162827a0caf6137ddf759d50a171451b335cecc87d236
   resources:
