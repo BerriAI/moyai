@@ -83,7 +83,7 @@ class ProductSkillTools:
         # Reuse the product's existing persisted human-origin and execution fences.
         # Scope, owner and role are server-authored; none is a model-selected identity.
         if (
-            run_id != scope.root_run_id or scope.delegation_generated
+            scope.bot is not None or run_id != scope.root_run_id or scope.delegation_generated
             or scope.surface not in {"web", "slack"} or scope.product_grant is None
         ):
             raise HTTPException(403, "Manage skills from an authenticated direct web or Slack conversation.")
@@ -336,4 +336,6 @@ def toolset(service: ProductSkillTools) -> FunctionToolset[RunScope]:
 
 
 def capability(catalog: ProductSkillCatalog, authority: ProductAutomationService) -> Toolset[RunScope]:
-    return Toolset(toolset(ProductSkillTools(catalog, authority)), id=TOOLSET_ID)
+    return Toolset(
+        toolset(ProductSkillTools(catalog, authority)).filtered(lambda ctx, _tool: ctx.deps.bot is None), id=TOOLSET_ID,
+    )

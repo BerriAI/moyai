@@ -63,7 +63,7 @@ from typing import TYPE_CHECKING, Any, Protocol, cast
 
 from fastapi import HTTPException, Request
 from itsdangerous import BadSignature, SignatureExpired
-from sqlalchemy import inspect, select, text
+from sqlalchemy import bindparam, inspect, select, text
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import DBAPIError, SQLAlchemyError
@@ -83,6 +83,12 @@ class ProductAuthorityBusy(SQLAlchemyError):
 class ProductGrant:
     user_id: str
     authority_version: str
+
+
+@dataclass(frozen=True)
+class ProductAccountProfile:
+    name: str
+    email: str
 
 
 class _GrantedUser(Protocol):
@@ -367,6 +373,47 @@ class ProductIdentityAdapter:
             raise HTTPException(401, "Product authority changed; fresh authorization is required.")
         return principal
 
+    async def individual_recipient(
+        self, db: AsyncSession, *, email: str | None = None, user_id: str | None = None,
+    ) -> ProductPrincipal | None:
+        """Resolve an existing recipient under the caller's canonical writer fence.
+
+        Email is a locator, never authentication or account linking. Ambiguous
+        emails fail closed; the recipient retains its canonical account ID.
+        The caller must already have authorized its own mutation in this db.
+        """
+        if (email is None) == (user_id is None):
+            raise ValueError("Provide one recipient identifier.")
+        if email is not None:
+            matches = (await db.execute(text(
+                f"SELECT id FROM {self._table('users')} "
+                "WHERE lower(email)=:email AND kind IN ('google','cloudflare','okta') LIMIT 2"
+            ), {"email": email.strip().lower()})).scalars().all()
+            if len(matches) != 1:
+                return None
+            user_id = matches[0]
+        assert user_id is not None
+        try:
+            principal = await self._current(db, user_id, await self._native_controls(user_id, db))
+        except HTTPException as error:
+            if error.status_code == 401:
+                return None
+            raise
+        return principal if principal.individual else None
+
+    async def account_profiles(self, db: AsyncSession, user_ids: list[str]) -> dict[str, ProductAccountProfile]:
+        """Read display metadata for already-authorized IDs; this grants no access."""
+        if not user_ids:
+            return {}
+        rows = (await db.execute(text(
+            f"SELECT id,name,email FROM {self._table('users')} "
+            "WHERE id IN :ids AND kind IN ('google','cloudflare','okta')"
+        ).bindparams(bindparam("ids", expanding=True)), {"ids": user_ids})).mappings()
+        return {
+            row["id"]: ProductAccountProfile(name=row["name"] or row["email"], email=row["email"])
+            for row in rows
+        }
+
     async def personal_memory_owner(self, db: AsyncSession, actor_id: str) -> str | None:
         """Resolve a verified relationship, never issue an owner's authority.
 
@@ -499,6 +546,18 @@ class ProductIdentityAdapter:
         self, db: AsyncSession, grant: ProductGrant | ProductPrincipal | None,
     ) -> ProductPrincipal:
         grant = self._grant(grant)
+        await self.admission_gate(db)
+        principal = await self._current(db, grant.user_id, await self._native_controls(grant.user_id, db))
+        if not hmac.compare_digest(principal.authority_version, grant.authority_version):
+            raise HTTPException(401, "Product authority changed before admission.")
+        return principal
+
+    async def admission_gate(self, db: AsyncSession) -> None:
+        """Hold the canonical writer fence on the caller's native transaction.
+
+        This is coordination, not a grant. Transport adapters still need their
+        own authenticated source and live individual relationship checks.
+        """
         bind = db.get_bind()
         source = self.source_engine.url
         target = bind.engine.url
@@ -526,10 +585,6 @@ class ProductIdentityAdapter:
             # The caller's transaction rolls back. Never retry a mutation or
             # turn contention into missing permission or an empty inventory.
             raise ProductAuthorityBusy("Account access is busy. Try again shortly.") from None
-        principal = await self._current(db, grant.user_id, await self._native_controls(grant.user_id, db))
-        if not hmac.compare_digest(principal.authority_version, grant.authority_version):
-            raise HTTPException(401, "Product authority changed before admission.")
-        return principal
 
     async def read_native_user(self, db: AsyncSession, principal: ProductPrincipal) -> User | None:
         """Use authenticated authority without updating the native profile cache."""

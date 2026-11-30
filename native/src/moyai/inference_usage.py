@@ -163,7 +163,7 @@ class UsageCapture:
         endpoint = f"{request.url.scheme}://{request.url.host}:{request.url.port}{base}"
         self.values: dict[str, Any] = {
             "id": key, "request_key": key, "session_id": scope.session_id,
-            "turn_id": scope.turn_id, "actor_id": scope.actor_id, "model": scope.model,
+            "turn_id": scope.turn_id, "actor_id": scope.payer_id, "model": scope.model,
             "provider": "litellm", "provider_scope": hashlib.sha256(endpoint.encode()).hexdigest(),
             "created_at": now(), "cost_status": "missing", "status": "pending",
         }
@@ -578,8 +578,10 @@ class InferenceUsageTransport(httpx.AsyncBaseTransport):
                 context.admission_error = error
                 raise
         else:
+            if context.scope.bot is not None:
+                await context.database.authorize_scope(context.scope)
             attribute_request(
-                request, actor_id=context.scope.actor_id,
+                request, actor_id=context.scope.payer_id,
                 organization=context.database.settings.customer_org_alias,
             )
             await capture.persist()

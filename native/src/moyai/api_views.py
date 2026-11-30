@@ -8,10 +8,12 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
+from app.automation_definitions import Timing
 from pydantic import MISSING, BaseModel, ConfigDict, Field, JsonValue, RootModel, computed_field
 from pydantic_ai.messages import ToolCallPart
 from pydantic_ai_harness.ask_user import AskUserRequest
 
+from .bot_contracts import BotConversation
 from .connection_attention_models import ConnectionAttentionView
 from .gateway_config import GatewayConfig, GatewayDiscovery
 from .mcp_remote import RemoteMCPConfig
@@ -243,6 +245,16 @@ class PendingEffect(SessionEffect):
     created_at: str
 
 
+class AutomationApproval(ApiView):
+    """Validated bot scheduling proposal; the SDK call remains the approval identity."""
+
+    title: str
+    effect: str
+    name: str
+    prompt: str
+    schedules: list[Timing]
+
+
 class PendingToolCall(ApiView):
     """A pydantic-ai ToolCallPart awaiting an answer or approval."""
 
@@ -254,6 +266,7 @@ class PendingToolCall(ApiView):
     provider_name: str | None = None
     provider_details: dict[str, JsonValue] | None = None
     part_kind: str
+    automation_approval: AutomationApproval | None = None
 
 
 class PendingRequests(ApiView):
@@ -365,6 +378,7 @@ class LiveEvent(RootModel[Annotated[
 
 class SessionDetail(ApiView):
     goal: GoalView | None = None
+    bot: BotConversation | None = None
     session: SessionDetailSession
     turns: list[SessionTurn]
     has_unsettled_effects: bool

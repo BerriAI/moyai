@@ -1910,6 +1910,32 @@ for(const width of [1440,768,320])test(`unreadable API successes recover without
   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
 });
 
+test('first input after an empty composer mounts retains its draft and focus',async t=>{
+  reset({httpErrors:{'GET:/api/connections':{status:503}}});
+  const page=await pageFor(t,'#'+sessionId,320,async page=>{
+    // Exercise input before the browser's deferred selectionchange event.
+    // No editor internals or model response is substituted.
+    await page.addInitScript(()=>{
+      const observer=new MutationObserver(()=>{
+        const input=document.querySelector('.skill-editor[contenteditable="true"]');
+        if(!input)return;
+        observer.disconnect();input.focus();document.execCommand('insertText',false,'Keep this draft.');
+      });
+      observer.observe(document,{subtree:true,childList:true});
+    });
+  });
+  const input=page.getByRole('textbox',{name:'Message Moyai'});
+  await page.getByRole('button',{name:'Send message',exact:true}).waitFor();
+  await page.waitForFunction(()=>document.querySelector('.skill-editor')?.textContent==='Keep this draft.');
+  assert.equal(await input.innerText(),'Keep this draft.');
+  assert.equal(await input.evaluate(node=>document.activeElement===node),true);
+  assert.equal(await page.getByRole('button',{name:'Send message',exact:true}).isEnabled(),true);
+  delete state.httpErrors['GET:/api/connections'];
+  await page.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')));
+  await page.locator('.global-error').waitFor({state:'hidden'});
+  assert.equal(await input.innerText(),'Keep this draft.');
+});
+
 for(const width of [1440,768,320])test(`transient global and conversation errors recover independently at ${width}px`,async t=>{
   const conversation=`GET:/api/sessions/${sessionId}`,catalog='GET:/api/connections';
   reset({httpErrors:{[catalog]:{status:503}}});
@@ -1917,6 +1943,7 @@ for(const width of [1440,768,320])test(`transient global and conversation errors
   const globalError=page.locator('.global-error'),localError=page.locator('.composer-wrap [role="alert"]');
   await globalError.getByText(/temporarily unavailable \(HTTP 503\)/).waitFor();
   await page.getByRole('textbox',{name:'Message Moyai'}).fill('Keep this draft.');
+  assert.equal(await page.getByRole('textbox',{name:'Message Moyai'}).innerText(),'Keep this draft.');
   await waitFor(()=>clients.size>0,'SSE connected');
   state.httpErrors[conversation]={status:500};
   emit({},undefined,'refresh');
@@ -2691,6 +2718,33 @@ test('choosing an answer never implicitly resolves a pending approval',async t=>
   await page.getByRole('button',{name:'Decline',exact:true}).click();
   await page.getByRole('button',{name:'Continue',exact:true}).click();await waitFor(()=>answerRequests().length===1);
   assert.deepEqual(answerRequests()[0].body.approvals,{publish:false});
+});
+
+for(const theme of ['dark','light'])for(const width of [1440,768,320])test(`bot schedule approval stays readable and requires a decision at ${width}px in ${theme}`,async t=>{
+  const call={tool_call_id:'schedule-create',tool_name:'automation_create',part_kind:'tool-call',
+    args:{revision:0,request_key:'internal-test-key',turn_id:'internal-turn'},
+    automation_approval:{title:'Create this automation?',effect:'Saves paused. It will not run until you enable it.',
+      name:'Morning release check',prompt:'Reply exactly: Ready for review.',
+      schedules:[{frequency:'daily',time:'09:00',weekday:1,timezone:'America/Los_Angeles',cron:'',run_at:null}]}};
+  reset({status:'waiting',pending:{calls:[],approvals:[call],metadata:{}}});
+  const page=await pageFor(t,'#'+sessionId,width,async page=>{
+    await page.addInitScript(theme=>localStorage.setItem('moyai-appearance',theme),theme);
+  });
+  await page.getByText('Create this automation?',{exact:true}).waitFor();
+  assert.equal(await page.locator('html').getAttribute('data-theme'),theme);
+  await page.getByText('Every day at 09:00 · America/Los_Angeles',{exact:true}).waitFor();
+  assert.equal(await page.getByRole('region',{name:'Exact approval request'}).isVisible(),false);
+  assert.equal(await page.getByRole('button',{name:'Continue',exact:true}).isEnabled(),false);
+  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+  const disclosure=page.getByText('Technical details',{exact:true});
+  await disclosure.focus();await disclosure.press('Enter');
+  assert.match(await page.getByRole('region',{name:'Exact approval request'}).innerText(),/internal-test-key/);
+  await disclosure.press('Enter');
+  await page.getByRole('button',{name:'Allow this action',exact:true}).click();
+  assert.equal(answerRequests().length,0);
+  await page.getByRole('button',{name:'Continue',exact:true}).click();
+  await waitFor(()=>answerRequests().length===1);
+  assert.deepEqual(answerRequests()[0].body.approvals,{'schedule-create':true});
 });
 
 test('failed answer submission preserves text and retries the same request identity',async t=>{

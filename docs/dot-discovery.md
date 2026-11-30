@@ -202,7 +202,7 @@ attention consent rejects the old channel locally; remote channels without usabl
 credentials expire within their requested lifetime. This is not an exact
 per-meeting timer, a delivery guarantee, or Gmail Pub/Sub support.
 
-The channel table is native schema v37, with a frozen additive expansion. The V3
+The channel table is native schema v46, with a frozen additive expansion. The V3
 input activity and workflow patch preserve replay of V1/V2 histories. Deploy with
 the normal versioned/drained worker procedure; old workers cannot execute V3.
 

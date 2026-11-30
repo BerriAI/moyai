@@ -229,6 +229,7 @@ async def test_opt_in_captures_conversation_but_not_private_context_or_private_t
     history = [
         ModelRequest(parts=[UserPromptPart([
             TextContent("private-preference", metadata="moyai.private-context:preferences"),
+            TextContent("private-bot-configuration", metadata="moyai.private-context:bot-configuration"),
         ])]),
         ModelRequest(parts=[UserPromptPart([
             TextContent("private-memory", metadata="pydantic-ai-harness.memory.v1:scope"),
@@ -246,7 +247,7 @@ async def test_opt_in_captures_conversation_but_not_private_context_or_private_t
         assert "read_memory" in serialized
         assert session_id in serialized
         for excluded in (
-            "private-preference", "private-memory", "private-binary", "private-system-instruction",
+            "private-preference", "private-bot-configuration", "private-memory", "private-binary", "private-system-instruction",
             "private-reasoning", "private-tool-argument", "private-tool-result",
             "private-cookie-value", "12345678-1234-1234-1234-123456789012",
             "synthetic-gateway-key", "synthetic-export-key",

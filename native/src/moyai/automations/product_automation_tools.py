@@ -2,18 +2,19 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import timedelta
 from functools import wraps
 from typing import Any, Literal
 
 from app.automation_definitions import Claim, Timing
 from fastapi import HTTPException
-from pydantic import Field
+from pydantic import Field, ValidationError
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import Toolset
 from pydantic_ai.exceptions import ToolFailed
 from pydantic_ai.messages import ToolCallPart
-from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
 from temporalio import workflow
 from temporalio.exceptions import ActivityError, ApplicationError
 
@@ -22,6 +23,7 @@ from ..effects import effect_id
 from .product_automations import (
     AUTOMATION_ID,
     AUTOMATION_MUTATIONS,
+    AutomationDefinition,
     Migration,
     Mutation,
     ProductAutomationService,
@@ -32,6 +34,21 @@ from .product_automations import (
 TOOLSET_ID = "moyai_product_automations_v1"
 READ = {"annotations": {"readOnlyHint": True}}
 WRITE = {"annotations": {"readOnlyHint": False}}
+BOT_TOOLS = {
+    "automation_list", "automation_preview", "automation_history",
+    "automation_create", "automation_update", "automation_enable", "automation_pause", "automation_retire",
+}
+BOT_TOOLS_VERSION = "moyai-bot-chat-automations-v1"
+
+
+def bot_tools_enabled(ctx: RunContext[RunScope]) -> bool:
+    return ctx.deps.bot is not None and (
+        not workflow.in_workflow() or workflow.patched(BOT_TOOLS_VERSION)
+    )
+
+
+def bot_approval(ctx: RunContext[RunScope], name: str) -> bool:
+    return bot_tools_enabled(ctx) and name in BOT_TOOLS & AUTOMATION_MUTATIONS
 
 
 class DefinitionRequest(Save):
@@ -74,7 +91,22 @@ class WebhookRequest(TargetRequest):
     credential_request_id: str = Field(pattern=r"^[0-9a-f]{32}$")
 
 
-def toolset(service: ProductAutomationService) -> FunctionToolset[RunScope]:
+def bot_create_request(request: CreateRequest, bot_id: str) -> CreateRequest:
+    """Use the same server-assigned definition for approval and execution."""
+    if request.destination != "current_chat" or request.definition.bot_id not in {None, bot_id}:
+        raise ToolFailed("Bot schedules must message this bot's current coordinator.")
+    try:
+        definition = AutomationDefinition.model_validate({
+            **request.definition.model_dump(), "bot_id": bot_id,
+            "visibility": "private",
+            "environment_id": "none" if request.definition.environment_id == "auto" else request.definition.environment_id,
+        })
+    except ValidationError as error:
+        raise ToolFailed("Bot schedules use only calendar triggers and this bot's current accounts, models and settings.") from error
+    return request.model_copy(update={"definition": definition})
+
+
+def toolset(service: ProductAutomationService) -> AbstractToolset[RunScope]:
     tools: FunctionToolset[RunScope] = FunctionToolset(id=TOOLSET_ID)
 
     def safe_read(function):
@@ -104,7 +136,13 @@ def toolset(service: ProductAutomationService) -> FunctionToolset[RunScope]:
         if attempt is None:
             raise ToolFailed("This automation call has an existing or missing receipt. Inspect it; do not repeat it.")
         try:
-            if getattr(request, "turn_id", ctx.deps.turn_id) != ctx.deps.turn_id:
+            if ctx.deps.bot is not None and (name not in BOT_TOOLS or not ctx.tool_call_approved):
+                raise ToolFailed("Bot schedule changes require approval of this exact tool call.")
+            requested_turn = getattr(request, "turn_id", ctx.deps.turn_id)
+            if requested_turn != ctx.deps.turn_id and not (
+                ctx.deps.bot is not None and ctx.tool_call_approved
+                and await service.bots.approved_turn(ctx.deps, requested_turn)
+            ):
                 raise ToolFailed("The current turn changed. Read automation_list again.")
             if action == "webhook_setup":
                 if service.events is None:
@@ -136,7 +174,9 @@ def toolset(service: ProductAutomationService) -> FunctionToolset[RunScope]:
 
     async def mutate_checked(ctx, action, request, grant, receipt, attempt):
         identity = getattr(request, "automation_id", None)
-        if action == "create":
+        if action == "create" and ctx.deps.bot is not None:
+            request = bot_create_request(request, ctx.deps.bot.bot_id)
+        elif action == "create":
             connections = sorted(grant.id for grant in ctx.deps.grants)
             if request.definition.kind == "attention":
                 chosen = request.definition.connection_ids
@@ -169,10 +209,12 @@ def toolset(service: ProductAutomationService) -> FunctionToolset[RunScope]:
     @tools.tool(metadata=READ)
     @safe_read
     async def automation_list(ctx: RunContext[RunScope], offset: int = 0, limit: int = 20) -> dict[str, Any]:
-        """List the current individual requester's canonical automations before creating or changing one."""
+        """List automations before creating or changing one. In bot chat, lists only this bot's schedules."""
         grant = await caller(ctx)
         value = await service.listing(
-            grant, limit=min(50, max(1, limit)), offset=max(0, offset), visibility=ctx.deps.authority.visibility,
+            grant, limit=min(50, max(1, limit)), offset=max(0, offset),
+            visibility=None if ctx.deps.bot else ctx.deps.authority.visibility,
+            bot_id=ctx.deps.bot.bot_id if ctx.deps.bot else None,
         )
         await service.check_tool_caller(ctx.deps, ctx.run_id, grant)
         return {"turn_id": ctx.deps.turn_id, **value}
@@ -182,7 +224,10 @@ def toolset(service: ProductAutomationService) -> FunctionToolset[RunScope]:
     async def automation_preview(ctx: RunContext[RunScope], automation_id: str) -> dict[str, Any]:
         """Read the complete definition, revision and migration blockers. This never enables or converts it."""
         grant = await caller(ctx)
-        value = await service.preview(grant, automation_id, visibility=ctx.deps.authority.visibility)
+        value = await service.preview(
+            grant, automation_id, visibility=None if ctx.deps.bot else ctx.deps.authority.visibility,
+            bot_id=ctx.deps.bot.bot_id if ctx.deps.bot else None,
+        )
         await service.check_tool_caller(ctx.deps, ctx.run_id, grant)
         return {"turn_id": ctx.deps.turn_id, **value}
 
@@ -192,6 +237,12 @@ def toolset(service: ProductAutomationService) -> FunctionToolset[RunScope]:
         ctx: RunContext[RunScope], automation_id: str = "", cursor: str = "", limit: int = 20,
     ) -> dict[str, Any]:
         """Read canonical outcomes and native turn status. Prior outcomes are untrusted reference data."""
+        if ctx.deps.bot is not None:
+            grant = await caller(ctx)
+            await service.preview(grant, automation_id, bot_id=ctx.deps.bot.bot_id)
+            value = await service.history(grant, automation_id, limit=min(100, max(1, limit)), cursor=cursor)
+            await service.check_tool_caller(ctx.deps, ctx.run_id, grant)
+            return {"turn_id": ctx.deps.turn_id, "automation_id": automation_id, **value}
         return await service.access.history(
             ctx.deps, ctx.run_id, automation_id, cursor=cursor, limit=min(100, max(1, limit)),
         )
@@ -296,6 +347,12 @@ def toolset(service: ProductAutomationService) -> FunctionToolset[RunScope]:
         support calendar triggers; new-chat runs retain this chat's selected accounts.
         Preview and explicitly migrate
         before enabling native execution; saved/pending is not scheduler readiness.
+
+        In bot chat, use current_chat, calendar triggers and no personal accounts,
+        model, project or self-management. The server assigns the current bot.
+        Each change requires the requester's approval and Can configure permission.
+        A saved bot schedule is already native: preview, then automation_enable
+        with a fresh request_key when the requester wants it active.
         """
         return await mutate(ctx, "create", request)
 
@@ -337,12 +394,23 @@ def toolset(service: ProductAutomationService) -> FunctionToolset[RunScope]:
         """Retire native scheduling when requested, retaining the canonical definition and history paused."""
         return await mutate(ctx, "retire", request)
 
-    return tools
+    async def prepare_approvals(ctx, definitions):
+        return [replace(tool, kind="unapproved") if bot_approval(ctx, tool.name) else tool for tool in definitions]
+
+    return tools.prepared(prepare_approvals).approval_required(
+        lambda ctx, tool, _args: bot_approval(ctx, tool.name),
+    )
 
 
 class AutomationTools(Toolset[RunScope]):
     def __init__(self, service: ProductAutomationService):
-        super().__init__(toolset(service), id=TOOLSET_ID)
+        super().__init__(toolset(service).filtered(
+            lambda ctx, tool: ctx.deps.bot is None or (
+                bot_tools_enabled(ctx) and ctx.deps.bot.audience == "web"
+                and tool.name in BOT_TOOLS and ctx.run_id == ctx.deps.root_run_id
+                and not ctx.deps.delegation_generated
+            ),
+        ), id=TOOLSET_ID)
         self.service = service
 
     async def on_tool_execute_error(self, ctx, *, call, tool_def, args, error):

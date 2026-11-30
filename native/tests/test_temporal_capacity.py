@@ -28,6 +28,7 @@ from test_dot_sync import later, seeded
 
 from moyai.activities import ACTIVITIES
 from moyai.agent import HarnessActivityContext, make_agent
+from moyai.bot_contracts import BotCreate
 from moyai.contracts import NewMessage, NewSession, RunScope
 from moyai.execution import ExecutionAuthority
 from moyai.preferences.settings_runtime import SETTINGS_ACTIVITIES, SETTINGS_WORKFLOWS
@@ -36,10 +37,14 @@ from moyai.runtime import Runtime, configure
 from moyai.storage import encrypted_converter
 from moyai.worker import make_worker
 from moyai.worker_capacity import (
+    BOT_INBOX_CONTROL_OPERATIONS,
+    BOT_INBOX_CONTROL_ROUTING_VERSION,
     CHAT_CONTROL_OPERATIONS,
     CHAT_CONTROL_ROUTING_VERSION,
     DOT_CONTROL_OPERATIONS,
     DOT_CONTROL_ROUTING_VERSION,
+    PREPARATION_CONTROL_OPERATIONS,
+    PREPARATION_CONTROL_ROUTING_VERSION,
     ROUTING_VERSION,
     ActivityCapacity,
     CapacityOutbound,
@@ -61,7 +66,7 @@ class CapacityScenario:
         # same request as the actual prompt.
         prompt = next(
             str(part.content) for message in reversed(messages) for part in reversed(message.parts)
-            if isinstance(part, UserPromptPart)
+            if isinstance(part, UserPromptPart) and isinstance(part.content, str) and part.content in {"slow", "fast"}
         )
         returned = any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts)
         dot_reads = [
@@ -163,7 +168,7 @@ def routed_marker(history, version=ROUTING_VERSION):
     )
 
 
-@pytest.mark.parametrize("default_capabilities", [False, True])
+@pytest.mark.parametrize("default_capabilities", [False, True, "bot"])
 async def test_blocked_tool_cannot_consume_model_or_control_capacity_and_new_history_replays(
     runtime, actor, default_capabilities,
 ):
@@ -172,7 +177,16 @@ async def test_blocked_tool_cannot_consume_model_or_control_capacity_and_new_his
     runtime.settings.temporal_worker_activities = 1
     runtime.settings.temporal_workflow_cache_size = 0
     slow = await queued(runtime, actor, "slow")
-    fast = await queued(runtime, actor, "fast", dot=default_capabilities)
+    if default_capabilities == "bot":
+        created = await runtime.database.bots.create(actor, BotCreate(
+            name="Capacity bot", instructions="Answer the user's request.", request_key="capacity-bot",
+        ))
+        fast = await runtime.database.bot_execution.submit(
+            actor, created.bot.id, NewMessage(prompt="fast", request_key="fast"),
+        )
+        assert (await runtime.database.claim_next()).id == fast.id
+    else:
+        fast = await queued(runtime, actor, "fast", dot=default_capabilities)
     converter = encrypted_converter(runtime.security, runtime.objects)
     async with await WorkflowEnvironment.start_local(
         plugins=[PydanticAIPlugin()], data_converter=converter,
@@ -221,10 +235,16 @@ async def test_blocked_tool_cannot_consume_model_or_control_capacity_and_new_his
                         "agent__moyai__capability__moyai_commentary__save",
                         "agent__moyai__toolset__planning__call_tool",
                         "agent__moyai__capability__moyai_dot_controls__available",
-                        "agent__moyai__toolset__moyai_dot_controls__call_tool",
+                        "agent__moyai__capability__moyai_bot_inbox__available",
                     ):
                         assert scheduled[name] == runtime.settings.temporal_queue + "-control"
+                    if default_capabilities == "bot":
+                        assert scheduled["agent__moyai__capability__moyai_bot_instructions__load"] == runtime.settings.temporal_queue + "-control"
+                        assert routed_marker(fast_history, PREPARATION_CONTROL_ROUTING_VERSION)
+                    else:
+                        assert scheduled["agent__moyai__toolset__moyai_dot_controls__call_tool"] == runtime.settings.temporal_queue + "-control"
                     assert routed_marker(fast_history, DOT_CONTROL_ROUTING_VERSION)
+                    assert routed_marker(fast_history, BOT_INBOX_CONTROL_ROUTING_VERSION)
             finally:
                 scenario.release()
             assert (await asyncio.wait_for(slow_handle.result(), 15))["status"] == "completed"
@@ -307,6 +327,9 @@ async def test_blocked_gmail_probe_uses_tool_capacity_without_blocking_chat_and_
 
 
 def test_workspace_receipt_and_no_computer_settlement_use_control_capacity():
+    for operation in (*PREPARATION_CONTROL_OPERATIONS, *BOT_INBOX_CONTROL_OPERATIONS):
+        assert activity_pool("agent__moyai" + operation) == "control"
+    assert activity_pool("agent__moyai__toolset__moyai_bot_inbox__call_tool") == "tools"
     assert activity_pool("agent__moyai__capability__moyai_private_instructions__load") == "control"
     assert activity_pool("agent__moyai__capability__moyai_commentary__save") == "control"
     assert activity_pool("agent__moyai__toolset__planning__call_tool") == "control"
@@ -318,8 +341,17 @@ def test_workspace_receipt_and_no_computer_settlement_use_control_capacity():
 
 class PriorSplitOutbound(CapacityOutbound):
     operations = CHAT_CONTROL_OPERATIONS
+    single_control_patch: str | None = None
 
     def start_activity(self, input: StartActivityInput) -> workflow.ActivityHandle[object]:
+        if self.single_control_patch is not None and input.activity.endswith(DOT_CONTROL_OPERATIONS):
+            control = (
+                input.activity.endswith("__capability__moyai_dot_controls__available")
+                or self.single_control_patch == DOT_CONTROL_ROUTING_VERSION
+            )
+            if control:
+                workflow.patched(self.single_control_patch)
+            input = replace(input, task_queue=workflow.info().task_queue + ("-control" if control else "-tools"))
         if input.activity.endswith(self.operations):
             # Record the selected operations on their prior tool queue.
             # Explicit queues bypass all versions of the routing decision.
@@ -337,10 +369,50 @@ class PriorSplitCapacity(ActivityCapacity):
         return PriorSplitInbound
 
 
+@pytest.mark.parametrize("patch", [PREPARATION_CONTROL_ROUTING_VERSION, DOT_CONTROL_ROUTING_VERSION])
+async def test_histories_with_either_prior_dot_availability_patch_replay(runtime, actor, monkeypatch, patch):
+    monkeypatch.setattr(PriorSplitOutbound, "operations", ())
+    monkeypatch.setattr(PriorSplitOutbound, "single_control_patch", patch)
+    scenario = CapacityScenario()
+    scenario.install(runtime, default_capabilities=True)
+    turn = await queued(runtime, actor, "slow", dot=True)
+    converter = encrypted_converter(runtime.security, runtime.objects)
+    async with await WorkflowEnvironment.start_local(
+        plugins=[PydanticAIPlugin()], data_converter=converter,
+    ) as environment:
+        runtime.client = environment.client
+        with monkeypatch.context() as prior:
+            prior.setattr("moyai.worker.ActivityCapacity", PriorSplitCapacity)
+            pools = make_worker(runtime)
+        async with pools:
+            handle = await runtime.client.start_workflow(
+                TurnWorkflow.run, turn.id, id=turn.workflow_id, task_queue=runtime.settings.temporal_queue,
+            )
+            try:
+                await asyncio.wait_for(scenario.wait_started(), 15)
+                pending = await handle.fetch_history()
+            finally:
+                scenario.release()
+            assert (await asyncio.wait_for(handle.result(), 15))["status"] == "completed"
+            completed = await handle.fetch_history()
+        calls = scenario.model_calls
+        for history in (pending, completed):
+            assert routed_marker(history, PREPARATION_CONTROL_ROUTING_VERSION) is (
+                patch == PREPARATION_CONTROL_ROUTING_VERSION
+            )
+            assert routed_marker(history, DOT_CONTROL_ROUTING_VERSION) is (patch == DOT_CONTROL_ROUTING_VERSION)
+            await Replayer(
+                workflows=[TurnWorkflow], plugins=[PydanticAIPlugin()], data_converter=converter,
+                interceptors=[ActivityCapacity()],
+            ).replay_workflow(history)
+        assert scenario.model_calls == calls
+
+
 @pytest.mark.parametrize("operations,has_control_marker,has_dot_marker", [
     (CHAT_CONTROL_OPERATIONS, False, True),
     (("__capability__moyai_dot_instructions__load",), True, True),
     (DOT_CONTROL_OPERATIONS, True, False),
+    (BOT_INBOX_CONTROL_OPERATIONS, True, True),
 ])
 async def test_existing_split_chat_control_history_replays_before_and_after_completion(
     runtime, actor, monkeypatch, operations, has_control_marker, has_dot_marker,
@@ -389,6 +461,9 @@ async def test_existing_split_chat_control_history_replays_before_and_after_comp
             assert routed_marker(history)
             assert routed_marker(history, CHAT_CONTROL_ROUTING_VERSION) is has_control_marker
             assert routed_marker(history, DOT_CONTROL_ROUTING_VERSION) is has_dot_marker
+            assert routed_marker(history, BOT_INBOX_CONTROL_ROUTING_VERSION) is (
+                operations != BOT_INBOX_CONTROL_OPERATIONS
+            )
         calls = scenario.model_calls
         await Replayer(
             workflows=[TurnWorkflow], plugins=[PydanticAIPlugin()], data_converter=converter,

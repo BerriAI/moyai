@@ -31,11 +31,18 @@ CHAT_CONTROL_OPERATIONS = (
     "__capability__moyai_commentary__save",
     "__toolset__planning__call_tool",
 )
+PREPARATION_CONTROL_ROUTING_VERSION = "moyai-preparation-control-capacity-v1"
+PREPARATION_CONTROL_OPERATIONS = (
+    "__capability__moyai_dot_controls__available",
+    "__capability__moyai_bot_instructions__load",
+)
 DOT_CONTROL_ROUTING_VERSION = "moyai-dot-control-capacity-v1"
 DOT_CONTROL_OPERATIONS = (
     "__capability__moyai_dot_controls__available",
     "__toolset__moyai_dot_controls__call_tool",
 )
+BOT_INBOX_CONTROL_ROUTING_VERSION = "moyai-bot-inbox-control-capacity-v1"
+BOT_INBOX_CONTROL_OPERATIONS = ("__capability__moyai_bot_inbox__available",)
 WORKER_SHUTDOWN_VERSION = "moyai-worker-shared-drain-v1"
 DELEGATION_RETRY_VERSION = "moyai-delegation-receipt-retries-v1"
 ActivityPool = Literal["model", "tools", "control"]
@@ -73,7 +80,8 @@ def activity_pool(name: str, args: Sequence[object] = ()) -> ActivityPool:
             return "model"
         if name.endswith((
             "__event_stream_handler", "__get_tools", "__get_instructions", "__validate_args",
-            *CHAT_CONTROL_OPERATIONS, *DOT_CONTROL_OPERATIONS,
+            *CHAT_CONTROL_OPERATIONS, *DOT_CONTROL_OPERATIONS, *PREPARATION_CONTROL_OPERATIONS,
+            *BOT_INBOX_CONTROL_OPERATIONS,
         )) or any(
             marker in name for marker in (
                 "__capability__step_persistence__", "__capability__moyai_effects__",
@@ -118,13 +126,19 @@ class CapacityOutbound(WorkflowOutboundInterceptor):
                 # Existing split histories used tool capacity for these local
                 # database operations. Preserve their recorded queue on replay.
                 pool = "tools"
-            if (
-                input.activity.endswith(DOT_CONTROL_OPERATIONS)
-                and not workflow.patched(DOT_CONTROL_ROUTING_VERSION)
-            ):
-                # Dot availability and saved-item controls are local database
-                # work, but pre-patch split histories scheduled them as tools.
-                pool = "tools"
+            if input.activity.endswith((*PREPARATION_CONTROL_OPERATIONS, *DOT_CONTROL_OPERATIONS)):
+                # Both branches shipped a patch for Dot availability. Preserve
+                # the control queue when either recorded decision exists; older
+                # split histories with neither marker retain their tool queue.
+                preparation = input.activity.endswith(PREPARATION_CONTROL_OPERATIONS) and workflow.patched(
+                    PREPARATION_CONTROL_ROUTING_VERSION,
+                )
+                dot = input.activity.endswith(DOT_CONTROL_OPERATIONS) and workflow.patched(DOT_CONTROL_ROUTING_VERSION)
+                pool = "control" if preparation or dot else "tools"
+            if input.activity.endswith(BOT_INBOX_CONTROL_OPERATIONS):
+                # Tool availability is local admission work, needed even by
+                # ordinary chats. Retain the tool queue in prior inbox histories.
+                pool = "control" if workflow.patched(BOT_INBOX_CONTROL_ROUTING_VERSION) else "tools"
             input = replace(input, task_queue=f"{queue}-{pool}")
         if (
             input.activity in {

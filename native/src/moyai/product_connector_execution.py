@@ -90,6 +90,10 @@ class CanonicalConnectorExecution:
     async def tool(self, scope: RunScope, grant: Grant, name: str, arguments: dict[str, Any]) -> Any:
         """Execute a selected canonical tool without exposing helper rebinding."""
         service = self.connections
+        account_actor = scope.actor_id
+        if scope.bot is not None:
+            async with service.database.sessions.begin() as db:
+                account_actor = await service.database.bot_execution.connection_giver(db, scope, grant)
         _, write, model, _ = TOOLS[name]
         args = model.model_validate(arguments).model_dump()
         if grant.kind in {"gmail", "google_calendar"}:
@@ -153,11 +157,11 @@ class CanonicalConnectorExecution:
             bound.slack_identities.check_requester = lambda *_args, **_kwargs: None
             try:
                 if name == "linear_my_issues":
-                    return await bound.my_linear_issues({"active_user_id": scope.actor_id}, args)
+                    return await bound.my_linear_issues({"active_user_id": account_actor}, args)
                 if grant.kind == "slack" and args.get("as_bot"):
                     await invocation.check()
                 result = await bound.call(
-                    name, args, run={"id": scope.session_id, "active_user_id": scope.actor_id}
+                    name, args, run={"id": scope.session_id, "active_user_id": account_actor}
                     if name in {"slack_me", "slack_send"} else None,
                 )
             except ConnectorError as error:

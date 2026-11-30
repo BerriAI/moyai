@@ -171,6 +171,14 @@ class AnswerSettlement:
                 return bool(turn.result_accepted)
             product_allowed = True
             try:
+                await self.database.bot_execution.authorize(db, turn, scope=scope, lock=True)
+            except PermissionError:
+                product_allowed = False
+            except HTTPException as error:
+                if error.status_code not in {401, 403, 404}:
+                    raise
+                product_allowed = False
+            try:
                 await self.database.responsibilities.authorize(db, turn, scope=scope, publication=True)
             except (PermissionError, HTTPException):
                 product_allowed = False
@@ -261,9 +269,9 @@ class AnswerSettlement:
                         session_id=session.id, turn_id=turn.id, role="assistant",
                         content=self.database.security.seal(output), identity=f"answer:{turn.id}",
                     ))
-                if self.database.product_memory_review is not None and not scope.attention:
+                if self.database.product_memory_review is not None and not scope.attention and scope.bot is None:
                     await self.database.product_memory_review.enqueue_in(db, turn, session)
-                if self.database.product_skill_learning is not None and not scope.attention:
+                if self.database.product_skill_learning is not None and not scope.attention and scope.bot is None:
                     await self.database.product_skill_learning.enqueue_in(db, turn, session)
                 await db.flush()
                 await settle_failed_action_attempts(db, session.id, accepted_turn_id=turn.id)

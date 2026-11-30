@@ -25,6 +25,44 @@ PROFILE_MAX_AGE_SECONDS = 3600
 PROFILE_REFRESH_SECONDS = PROFILE_MAX_AGE_SECONDS // 2
 
 
+def profile_fields(result, team, user, domains, fallback_name):
+    """Shared provider observation; it neither creates a login nor grants access."""
+    if not result.get('ok'):
+        raise ValueError('Profile unavailable')
+    profile = result.get('user')
+    if not isinstance(profile, dict) or profile.get('id') != user or profile.get('team_id') != team:
+        raise ValueError('Profile identity did not match')
+    eligible = not any(profile.get(key) for key in (
+        'deleted', 'is_bot', 'is_app_user', 'is_restricted', 'is_ultra_restricted', 'is_stranger',
+    ))
+    data = profile.get('profile') or {}
+    email = data.get('email', '')
+    email = email.strip().lower() if isinstance(email, str) else ''
+    eligible &= bool(re.fullmatch(r'[^\s@]+@[^\s@]+', email)) and email.rpartition('@')[2] in domains
+    name = data.get('real_name') or data.get('display_name') or profile.get('real_name') or fallback_name
+    return email, eligible, str(name)[:160]
+
+
+def record_profile_in(conn, row, email, eligible, checked, name, reconcile_email):
+    """Reuse canonical link/conflict policy inside the caller's writer transaction."""
+    current = conn.execute('SELECT * FROM users WHERE id=?', (row['id'],)).fetchone()
+    # Provider IDs remain authoritative after linking. A changed email must
+    # never move historical spend or active work to a different individual.
+    changed = bool(current['email'] and email and current['email'] != email)
+    blocked = changed or bool(current['profile_conflict'])
+    status = 'email_changed' if blocked else 'pending_profile' if eligible else 'ineligible'
+    if current['link_method'] == 'manual':
+        status = 'manual'
+    elif current['linked_user_id'] and not eligible:
+        status = 'review'
+    refresh_after = PROFILE_REFRESH_SECONDS if eligible and not blocked else 86400
+    conn.execute('UPDATE users SET email=?,name=?,profile_eligible=?,profile_conflict=?,profile_checked_at=?,profile_next_check=?,link_status=?,updated_at=? WHERE id=?',
+                 (email if eligible else current['email'], name, int(eligible and not blocked), int(blocked), checked,
+                  int(time.time()) + refresh_after, status, now(), row['id']))
+    for value in {email, current['email']}:
+        reconcile_email(conn, value)
+
+
 class SlackIdentities:
     def __init__(self, store, connectors, settings, security, checkpoints, same_requester: Callable[[str, str], bool]):
         self.store, self.connectors, self.settings = store, connectors, settings
@@ -201,18 +239,7 @@ class SlackIdentities:
                 raise ConnectorError('Slack profile lookup is rate limited.', code='ratelimited', retryable=True)
             if result.get('error') == 'missing_scope':
                 raise ConnectorError('The Slack connection cannot read profiles.', code='missing_scope')
-            if not result.get('ok'):
-                raise ValueError('Profile unavailable')
-            profile = result.get('user')
-            if not isinstance(profile, dict) or profile.get('id') != user or profile.get('team_id') != team:
-                raise ValueError('Profile identity did not match')
-            eligible = not any(profile.get(key) for key in ('deleted', 'is_bot', 'is_app_user', 'is_restricted', 'is_ultra_restricted', 'is_stranger'))
-            data = profile.get('profile') or {}
-            email = data.get('email', '')
-            email = email.strip().lower() if isinstance(email, str) else ''
-            eligible &= bool(re.fullmatch(r'[^\s@]+@[^\s@]+', email)) and email.rpartition('@')[2] in self.settings.identity_domains()
-            name = data.get('real_name') or data.get('display_name') or profile.get('real_name') or row['name']
-            name = str(name)[:160]
+            email, eligible, name = profile_fields(result, team, user, self.settings.identity_domains(), row['name'])
         except Exception as error:
             if isinstance(error, (TimeoutError, OSError, httpx.TransportError, ConnectorError, DatabaseError)):
                 # Keep the last verified observation unchanged, but do not admit
@@ -228,24 +255,7 @@ class SlackIdentities:
     def record_profile(self, row, email, eligible, checked, name):
         with self.store.connect() as conn:
             conn.begin_write()
-            current = conn.execute('SELECT * FROM users WHERE id=?', (row['id'],)).fetchone()
-            # Do not move past spend to a different human after a profile email
-            # change. Keep the first matched provider IDs and flag a review.
-            changed = bool(current['email'] and email and current['email'] != email)
-            blocked = changed or bool(current['profile_conflict'])
-            status = 'email_changed' if blocked else 'pending_profile' if eligible else 'ineligible'
-            if current['link_method'] == 'manual':
-                status = 'manual'
-            elif current['linked_user_id'] and not eligible:
-                status = 'review'
-            # Eligible profiles saved by older releases can still carry a daily
-            # timer; sync_due also considers their last successful check above.
-            refresh_after = PROFILE_REFRESH_SECONDS if eligible and not blocked else 86400
-            conn.execute('UPDATE users SET email=?,name=?,profile_eligible=?,profile_conflict=?,profile_checked_at=?,profile_next_check=?,link_status=?,updated_at=? WHERE id=?',
-                         (email if eligible else current['email'], name, int(eligible and not blocked), int(blocked), checked,
-                          int(time.time()) + refresh_after, status, now(), row['id']))
-            for value in {email, current['email']}:
-                self.store.reconcile_email_in(conn, value)
+            record_profile_in(conn, row, email, eligible, checked, name, self.store.reconcile_email_in)
 
     def routes(self):
         router = APIRouter()

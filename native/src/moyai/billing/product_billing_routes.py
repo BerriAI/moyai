@@ -314,7 +314,7 @@ def _period(preset: str, start: str | None, end: str | None) -> ReportRange:
         raise HTTPException(422, str(error)) from None
 
 
-def _totals(charges: list[BillingCharge]) -> dict[str, Any]:
+def billing_totals(charges: list[BillingCharge]) -> dict[str, Any]:
     """Report recorded quantities, not prices; canonical charges are deduped first."""
     actual = exact_sum(row.amount for row in charges if row.cost_state == "final" and row.amount is not None)
     estimated = exact_sum(row.amount for row in charges if row.cost_state == "estimated" and row.amount is not None)
@@ -648,7 +648,7 @@ class ProductBillingService:
                     undated.append(charge)
                 else:
                     by_day[charge.occurred_at.date().isoformat()].append(charge)
-            total = _totals(charges)
+            total = billing_totals(charges)
             daily = []
             cumulative_spend: Decimal | None = None
             cumulative_partial = cumulative_has_usage = False
@@ -656,7 +656,7 @@ class ProductBillingService:
                 daily_models: dict[str | None, list[BillingCharge]] = defaultdict(list)
                 for value in values:
                     daily_models[value.model].append(value)
-                day_total = _totals(values)
+                day_total = billing_totals(values)
                 cumulative_spend = exact_sum(
                     amount for amount in (
                         cumulative_spend, Decimal(day_total["spend"]) if day_total["spend"] is not None else None,
@@ -674,7 +674,7 @@ class ProductBillingService:
                 daily.append({
                     "date": day, **day_total,
                     "active_users": len({row.actor_id for row in values if row.actor_id}),
-                    "models": [{"model": key, **_totals(items)} for key, items in daily_models.items()],
+                    "models": [{"model": key, **billing_totals(items)} for key, items in daily_models.items()],
                     "cumulative_spend": _amount(cumulative_spend),
                     "cumulative_pricing_status": (
                         "partial" if cumulative_spend is not None else "unpriced"
@@ -717,13 +717,13 @@ class ProductBillingService:
                 "total": total, "priced_requests": total["priced_requests"], "daily": daily,
                 "users": [{
                     **labels.get(key or "", {"id": key, "name": key or "Unattributed", "email": "", "kind": "unattributed"}),
-                    **_totals(values),
+                    **billing_totals(values),
                 } for key, values in by_user.items()],
                 "sessions": [{
                     "user_id": actor, "user_name": labels.get(actor or "", {}).get("name", actor or "Unattributed"),
-                    "run_id": session, "session_id": session, "title": "Session", **_totals(values),
+                    "run_id": session, "session_id": session, "title": "Session", **billing_totals(values),
                 } for (actor, session), values in by_session.items() if any(visible_row(row) for row in values)],
-                "models": [{"model": key, **_totals(values)} for key, values in by_model.items()],
+                "models": [{"model": key, **billing_totals(values)} for key, values in by_model.items()],
                 "request_details": [_public_charge(row) for row in detail_page],
                 "request_total": len(visible_charges), "limit": limit, "offset": offset,
                 "root_models": sorted({value[0] for value in cohorts.values() if value[0]}),

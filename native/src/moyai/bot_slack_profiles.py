@@ -1,0 +1,156 @@
+"""Per-installation profile observations using the canonical identity policy."""
+
+from __future__ import annotations
+
+import asyncio
+import re
+import time
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any, cast
+
+from aiohttp import ClientError
+from app.database import Row
+from app.db import Store
+from app.identities import PROFILE_REFRESH_SECONDS, profile_fields, record_profile_in
+from fastapi import HTTPException
+from slack_sdk.errors import SlackApiError
+from sqlalchemy import text
+
+from .background_stop import finish
+from .bot_models import Bot
+from .bot_slack_models import BotSlackApp
+from .models import SlackInbox
+
+if TYPE_CHECKING:
+    from .database import Database
+    from .product_identity import ProductIdentityAdapter
+
+
+class ProfileConnection:
+    """Finite canonical profile/link queries on the existing native transaction."""
+
+    def __init__(self, session: Any, identity: ProductIdentityAdapter):
+        self.session, self.identity = session, identity
+
+    def execute(self, statement: str, parameters=()):
+        # These policy helpers use only users and the link audit. Preserve all
+        # literals, bind values and query logic in their canonical implementation.
+        from app.database import SQL_PARTS
+        parts, index, values = SQL_PARTS.split(statement), 0, {}
+        for position in range(0, len(parts), 2):
+            part = re.sub(r"\b(users|identity_audit)\b", lambda m: self.identity._table(m[0]), parts[position])
+            chunks = part.split("?")
+            bound = chunks[0]
+            for chunk in chunks[1:]:
+                values[f"p{index}"] = parameters[index]
+                bound += f":p{index}" + chunk
+                index += 1
+            parts[position] = bound
+        if index != len(parameters):
+            raise ValueError("The canonical profile query parameters changed.")
+        result = self.session.execute(text("".join(parts)), values)
+        if not result.returns_rows:
+            return result
+        rows = [Row(list(result.keys()), tuple(row)) for row in result]
+        return SimpleNamespace(fetchone=lambda: rows[0] if rows else None, fetchall=lambda: rows)
+
+
+class BotSlackProfiles:
+    def __init__(self, database: Database):
+        self.database = database
+
+    async def refresh(self, inbox_id: str, *, force: bool = False) -> None:
+        if not self.database.product_authority_enabled:
+            return  # Standalone uses explicitly administered native mappings.
+        identity = self.database._identity()
+        if not identity.settings.slack_identity_linking_enabled:
+            raise HTTPException(403, "Slack identity linking is disabled.")
+        async with self.database.sessions() as db:
+            inbox = await db.get(SlackInbox, inbox_id)
+            if inbox is None or inbox.status not in {"bot_pending", "bot_admitted", "bot_controlled"}:
+                return
+            saved = self.database.bot_slack_inputs.envelope(inbox)
+            app = await db.get(BotSlackApp, saved.bot_id)
+            if app is None:
+                raise PermissionError("The bot Slack installation is unavailable.")
+            _, message = self.database.bot_slack_inputs.message(saved, app)
+            if message is None:
+                return
+            self.database.bot_slack_inputs.channel(app, message)
+            source_id = f"slack:{message.origin['team_id']}:{message.origin['user_id']}"
+            row = (await db.execute(text(
+                f"SELECT * FROM {identity._table('users')} WHERE id=:id AND kind='slack'",
+            ), {"id": source_id})).mappings().first()
+            if row is None:
+                raise HTTPException(403, "Link this Slack identity to an individual Moyai sign-in first.")
+            before = (datetime.now(UTC) - timedelta(seconds=PROFILE_REFRESH_SECONDS)).isoformat()
+            if not force and row.get("profile_next_check", 0) > time.time() and row.get("profile_checked_at", "") > before:
+                return
+            previous = dict(row)
+
+        async def credentials():
+            async with self.database.sessions.begin() as db:
+                current = await self.database.bot_slack._app(db, saved.bot_id, lock=True)
+                if current.id != saved.installation_id or current.generation != saved.generation:
+                    raise PermissionError("The Slack installation changed before profile refresh.")
+                token = await self.database.bot_slack.token(db, current)
+                installed = self.database.bot_slack.installed(current)
+                if not {"users:read", "users:read.email"}.issubset(installed.bot_scopes or []):
+                    raise HTTPException(409, "Reconnect this bot's Slack app with profile verification scopes.")
+                return token
+
+        token = await finish(asyncio.create_task(credentials()))
+        checked = datetime.now(UTC).isoformat()
+        try:
+            result = await self.database.bot_slack.client(token).users_info(user=message.origin["user_id"])
+        except SlackApiError as error:
+            if (
+                error.response.status_code >= 500 or error.response.status_code == 429
+                or error.response.get("error") == "ratelimited"
+            ):
+                raise HTTPException(
+                    503, "Slack profile verification is temporarily unavailable.",
+                    headers={"Retry-After": str(error.response.headers.get("Retry-After", "30"))},
+                ) from None
+            if error.response.get("error") != "user_not_found":
+                raise HTTPException(409, "This bot's Slack profile authorization needs attention.") from None
+            result = error.response
+        except (ClientError, TimeoutError, OSError):
+            raise HTTPException(503, "Slack profile verification is temporarily unavailable.") from None
+        try:
+            email, eligible, name = profile_fields(
+                result, message.origin["team_id"], message.origin["user_id"],
+                identity.settings.identity_domains(), previous["name"],
+            )
+        except (ValueError, TypeError, AttributeError):
+            email, eligible, name = previous["email"], False, previous["name"]
+
+        async with self.database.sessions.begin() as db:
+            # The same writer gate used by admission and canonical profile writes
+            # precedes the app lock; reinstallation cannot accept an old lookup.
+            await identity.admission_gate(db)
+            current = await self.database.bot_slack._app(db, saved.bot_id, lock=True)
+            bot = await db.get(Bot, saved.bot_id)
+            if (
+                current.id != saved.installation_id or current.generation != saved.generation
+                or current.installation is None or bot is None or bot.state != "active"
+                or not identity.settings.slack_identity_linking_enabled
+            ):
+                raise PermissionError("The Slack installation changed during profile verification.")
+            existing = (await db.execute(text(
+                f"SELECT * FROM {identity._table('users')} WHERE id=:id AND kind='slack'",
+            ), {"id": source_id})).mappings().first()
+            if existing is None or existing["created_at"] != previous["created_at"]:
+                raise PermissionError("The original Slack identity was removed during verification.")
+            if existing.get("profile_checked_at", "") > checked:
+                return  # A newer lookup won; stale observations cannot overwrite it.
+
+            def record(session):
+                connection = ProfileConnection(session, identity)
+                policy = SimpleNamespace(auto_link_identities=True)
+                record_profile_in(
+                    connection, existing, email, eligible, checked, name,
+                    lambda conn, address: Store.reconcile_email_in(cast(Any, policy), conn, address),
+                )
+            await db.run_sync(record)
