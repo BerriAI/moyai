@@ -7381,6 +7381,20 @@
         "title": "BrowserTabs",
         "type": "object"
       },
+      "CalendarHintReceipt": {
+        "properties": {
+          "received": {
+            "default": true,
+            "title": "Received",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "received"
+        ],
+        "title": "CalendarHintReceipt",
+        "type": "object"
+      },
       "CapabilityUpdateEvent": {
         "properties": {
           "data": {
@@ -35032,6 +35046,24 @@
           }
         },
         "summary": "Receive"
+      }
+    },
+    "/hooks/dot/google-calendar": {
+      "post": {
+        "operationId": "receiveDotCalendarHint",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CalendarHintReceipt"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Calendar Hint"
       }
     },
     "/hooks/slack": {

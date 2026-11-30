@@ -83,6 +83,27 @@ class DotDiscoveryTurn(Base):
     sync_probe: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
+class DotCalendarWatch(Base):
+    """Expiring provider channels; encrypted metadata never becomes model input."""
+
+    __tablename__ = "moyai_dot_calendar_watches"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    connection_id: Mapped[str] = mapped_column(ForeignKey("moyai_connections.id"), index=True)
+    automation_id: Mapped[str] = mapped_column(ForeignKey("moyai_product_automation_bindings.id"))
+    generation: Mapped[int] = mapped_column(Integer)
+    connection_revision: Mapped[int] = mapped_column(Integer)
+    account_key: Mapped[str] = mapped_column(String(64))
+    calendar_key: Mapped[str] = mapped_column(String(64))
+    content: Mapped[str] = mapped_column(Text)
+    state: Mapped[str] = mapped_column(String(20))
+    # Google numbers increase, but are not consecutive. Store bounded decimal
+    # text rather than assuming their unsigned values fit a database integer.
+    last_message: Mapped[str] = mapped_column(String(32), default="0")
+    expires_at: Mapped[str] = mapped_column(String(40), index=True)
+    created_at: Mapped[str] = mapped_column(String(40), default=now)
+
+
 class DotItem(Base):
     __tablename__ = "moyai_dot_items"
     __table_args__ = (UniqueConstraint("owner_id", "source_key", name="dot_item_source"),)

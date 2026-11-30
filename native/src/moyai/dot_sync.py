@@ -8,7 +8,9 @@ there is no second scheduler or independently advancing consumer offset.
 from __future__ import annotations
 
 import json
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from typing import TYPE_CHECKING, Literal
 
 from app import gmail_sync
@@ -178,7 +180,9 @@ async def baseline(
     return plan
 
 
-async def prepare(database: Database, scope: RunScope, *, include_calendar: bool = False) -> SyncInput:
+async def prepare(
+    database: Database, scope: RunScope, *, include_calendar: bool = False, include_calendar_watch: bool = False,
+) -> SyncInput:
     if not scope.discovery:
         raise PermissionError("Google attention inputs require an admitted discovery turn.")
     eligible = [
@@ -222,10 +226,21 @@ async def prepare(database: Database, scope: RunScope, *, include_calendar: bool
                 async def authorize() -> None:
                     await database.authorize_scope(scope)
 
+                watch_arguments: dict[str, Callable[[dict[str, dict[str, str | bool]]], Awaitable[None]]] = {}
+                if include_calendar_watch:
+                    from . import dot_calendar_watch
+
+                    if dot_calendar_watch.callback_url(
+                        database.settings.calendar_watch_public_url or database.settings.public_url,
+                    ) is not None:
+                        watch_arguments["on_calendars"] = partial(
+                            dot_calendar_watch.ensure, database, scope, grant, token,
+                        )
                 calendar_account = await dot_calendar_sync.prepare(
                     token, identity=identity, revision=grant.revision, stamp=stamp,
                     old=old if isinstance(old, dot_calendar_sync.CalendarInput) else None,
                     reusable=reusable, authorize=authorize,
+                    **watch_arguments,
                 )
             except ConnectorError:
                 await database.authorize_scope(scope)

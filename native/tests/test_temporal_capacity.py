@@ -300,7 +300,7 @@ async def test_blocked_gmail_probe_uses_tool_capacity_without_blocking_chat_and_
                 queues = [
                     event.activity_task_scheduled_event_attributes.task_queue.name
                     for event in pending.events if event.HasField("activity_task_scheduled_event_attributes")
-                    and event.activity_task_scheduled_event_attributes.activity_type.name == "moyai_dot_sync_input_v2"
+                    and event.activity_task_scheduled_event_attributes.activity_type.name == "moyai_dot_sync_input_v3"
                 ]
                 assert queues == [runtime.settings.temporal_queue + "-tools"]
                 fast_handle = await runtime.client.start_workflow(
