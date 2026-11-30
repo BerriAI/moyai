@@ -44,7 +44,8 @@ class BotMemoryLibrary:
             raise HTTPException(403, "You need Can configure to delete this bot's memory files.")
         references = await self.database.bot_resources.capture(db, bot_id)
         resolved = await self.database.bot_resources.resolve(db, bot_id, references, for_execution=False)
-        key = bot_grants_key([item.grant for item in resolved], references)
+        peers = await self.database.bot_peers.capture(db, bot_id, audience="web")
+        key = bot_grants_key([item.grant for item in resolved], references, peers)
         return bot, bot_memory_namespace(bot_id, "web", key) + "/main/", permissions.can_configure
 
     @staticmethod

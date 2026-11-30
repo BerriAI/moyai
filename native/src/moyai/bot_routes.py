@@ -48,6 +48,7 @@ from .bot_contracts import (
 from .bot_inbox import BotInboxService
 from .bot_inbox_contracts import BotInbox, BotInboxChanged, BotInboxEdit, InboxView
 from .bot_memory_library import BotMemoryLibrary
+from .bot_peer_contracts import BotPeer, BotPeerAdd, BotPeerRemove, BotPeerRemoved, BotPeersView
 from .bot_usage import BotBudgetEdit, BotUsage, BotUsageService
 from .bot_work import list_overview, list_work
 from .contracts import NewMessage
@@ -65,6 +66,28 @@ def routes(runtime, actor) -> APIRouter:
     usage = BotUsageService(runtime.database)
     inbox = BotInboxService(runtime)
     access = BotAccessRequestsService(runtime.database)
+
+    @router.get("/api/bots/{bot_id}/peers", operation_id="listBotPeers")
+    async def peers(
+        bot_id: UUID, response: Response, query: str = Query(default="", max_length=100),
+        user: User = Depends(actor),
+    ) -> BotPeersView:
+        response.headers["Cache-Control"] = "no-store"
+        return await runtime.database.bot_peers.listing(user, str(bot_id), query=query)
+
+    @router.post("/api/bots/{bot_id}/peers", operation_id="addBotPeer")
+    async def add_peer(
+        bot_id: UUID, body: BotPeerAdd, response: Response, user: User = Depends(actor),
+    ) -> BotPeer:
+        response.headers["Cache-Control"] = "no-store"
+        return await runtime.database.bot_peers.add(user, str(bot_id), body)
+
+    @router.put("/api/bots/{bot_id}/peers/{grant_id}/revoke", operation_id="revokeBotPeer")
+    async def revoke_peer(
+        bot_id: UUID, grant_id: UUID, body: BotPeerRemove, response: Response, user: User = Depends(actor),
+    ) -> BotPeerRemoved:
+        response.headers["Cache-Control"] = "no-store"
+        return await runtime.database.bot_peers.revoke(user, str(bot_id), str(grant_id), body.revision)
 
     @router.get("/api/bots/{bot_id}/access-request", operation_id="getBotAccessRequest")
     async def access_status(bot_id: UUID, response: Response, user: User = Depends(actor)) -> BotAccessStatus:

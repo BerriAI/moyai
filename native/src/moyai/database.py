@@ -142,6 +142,8 @@ class Database:
         self.bots = Bots(self)
         from .bot_resources import BotResources
         self.bot_resources = BotResources(self)
+        from .bot_peers import BotPeers
+        self.bot_peers = BotPeers(self)
         from .bot_execution import BotExecution
         self.bot_execution = BotExecution(self)
         from .bot_slack_installations import BotSlackInstallations
@@ -318,6 +320,7 @@ class Database:
 
     async def execution_session(
         self, db: AsyncSession, session_id: str, actor: User, *, metadata_only: bool = False,
+        turn: Turn | None = None,
     ) -> Session:
         """Local session checks for work whose saved turn authority is revalidated by the caller.
 
@@ -329,7 +332,14 @@ class Database:
         if session is None or session.deleted:
             raise HTTPException(404, "Conversation not found.")
         await self.responsibilities.read_authority(db, actor, session)
-        bot = await self.bot_execution.require_session(db, actor, session_id) if session.surface == "bot" else None
+        if session.surface == "bot" and turn is not None:
+            # Runtime callers supply the persisted input, never an arbitrary
+            # reader's scope. A peer's initiating human need not be a member.
+            if turn.actor_id != actor.id or turn.session_id != session_id:
+                raise PermissionError("This execution does not belong to the original requester.")
+            bot = await self.bot_execution.authorize(db, turn)
+        else:
+            bot = await self.bot_execution.require_session(db, actor, session_id) if session.surface == "bot" else None
         if bot is None and session.surface == "bot":
             raise HTTPException(404, "Conversation not found.")
         if bot is None and session.visibility == "private" and session.owner_id != actor.id:
@@ -477,10 +487,14 @@ class Database:
                     files = [{"id": item.id, "name": item.name, "media_type": item.media_type, "size": item.size}
                              for file in source["files"] if (item := originals.get(file.get("upload_id")))]
                 author = authors.get(row.author_id or "")
+                author_name = author.display_name if author else None
+                if source and source.get("kind") == "bot":
+                    author_name = f"{source['bot_name']} · requested by {author_name or 'Former member'}"
                 result.append({
                     "id": row.id, "turn_id": row.turn_id, "role": row.role,
-                    "author_id": row.author_id, "author_name": author.display_name if author else None,
-                    "is_self": identities.get(row.author_id or "", False), "content": content,
+                    "author_id": row.author_id, "author_name": author_name,
+                    "is_self": (source or {}).get("kind") != "bot" and identities.get(row.author_id or "", False),
+                    "content": content,
                     "sent_as_goal": row.role == "user" and bool(
                         (source or {}).get("sent_as_goal") or (goal and row.turn_id == goal.source_turn_id)
                     ),
@@ -869,7 +883,7 @@ class Database:
             await self.goals.authorize(db, turn)
             await self.responsibilities.authorize(db, turn, scope=scope)
             await self.dots.authorize(db, turn, scope=scope)
-            session = await self.execution_session(db, scope.session_id, actor)
+            session = await self.execution_session(db, scope.session_id, actor, turn=turn)
             if (
                 session.active_turn != turn.id or session.status != "running" or turn.status != "running"
                 or turn.actor_id != actor.id or turn.session_id != session.id

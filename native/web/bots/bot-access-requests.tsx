@@ -109,7 +109,7 @@ export function BotAccessReviewList({ botId, userId, onChanged, onAccessLost }: 
         Their other permissions stay unchanged.
       </DialogDescription></DialogHeader>
       <div className="bot-permission-option bot-sharing-ack"><Checkbox id={`${id}-ack`} checked={ack} onCheckedChange={value => setAck(value === true)} />
-        <label htmlFor={`${id}-ack`}>I understand this person can access existing bot history and use its granted resources.</label></div>
+        <label htmlFor={`${id}-ack`}>I understand this person can access existing bot history and use its granted resources, including other bots. Existing bot grants stay available to this larger audience.</label></div>
       {stale && <p role="alert">This request or bot changed. Close this dialog and review the latest requests.</p>}
       {write.error && <p role="alert">{write.error}</p>}
       <div className="ns-dialog-actions"><Button variant="outline" onClick={() => setReviewing(undefined)}>Cancel</Button>
