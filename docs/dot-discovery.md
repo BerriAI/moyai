@@ -120,8 +120,8 @@ Other providers continue normal research. Activity distinguishes
 it does not manufacture a fresh research-coverage result.
 
 Account/consent changes, new private chat, unfinished or snoozed items, and a
-three-hour reconsideration deadline prevent reuse. This does not implement push
-subscriptions, faster account rotation, or whole-mailbox sync.
+three-hour reconsideration deadline prevent reuse. This checkpoint does not
+change scheduled account rotation or implement whole-mailbox sync.
 See [Gmail's checkpoint contract](gmail.md#dots-recent-message-checkpoint).
 
 ## Calendar changes and time
@@ -161,10 +161,74 @@ again so a result waiting past it cannot publish as unchanged. Open/snoozed item
 and changed private context continue to bypass reuse.
 
 **Timing remains limited by the existing schedule and account rotation.** These
-deadlines invalidate reuse; they do not create earlier checks, push subscriptions
-or per-meeting reminders. Activity explains when unchanged provider state skipped
+deadlines invalidate reuse; they do not create earlier checks or exact reminders
+by themselves. Activity explains when unchanged provider state skipped
 the model and when Calendar timing required fresh research. Gmail-only histories
 retain their existing wording.
+
+## Calendar change wakeups
+
+On a deployment with an HTTPS public URL, the first admitted Calendar attention
+check registers Google `events.watch` channels for up to four readable calendars
+in its current list. Existing proactive account consent is the authority; users
+do not configure an extra reminder or webhook. Registration and renewal use the
+same owner-scoped token resolver, official Google SDK and tools-capacity activity
+as the account read. They add no Calendar write scope.
+
+Channels request a one-day lifetime. Ordinary checks renew channels with less
+than twelve hours remaining; the new receiver is committed before the previous
+channel is stopped. Registration intent and tokens are persisted before the
+provider call; the returned resource ID is committed before accepting change
+notifications. Private fields are encrypted. Ambiguous
+creation is bounded to two unexpired channels per account/calendar, including
+older authority generations. Definite rejections release their reservations;
+changes to the callback address require replacement. The initial `sync` callback
+does not run the model. A change arriving
+before the provider confirms the resource receives a retryable response.
+
+Verified change hints enter the existing canonical event inbox. Repeated
+deliveries and bursts coalesce; admission waits while another discovery check is
+running and rechecks the saved owner/account authority. It selects the changed
+account directly rather than waiting for its scheduled rotation. A thirty-second
+debounce and a six-event-checks-per-hour ceiling (or a lower configured limit)
+bound interruptions and model work. The ordinary discovery read, judgment,
+owner controls and notification delivery decide whether the user hears anything.
+The callback contains no event content and never advances a Calendar sync token.
+
+Scheduled checks remain the recovery path for missed callbacks, unavailable
+receivers, watch failures or expired channels. New calendars are found at the next
+ordinary account enumeration. Disconnecting, replacing, pausing or removing
+attention consent rejects the old channel locally; remote channels without usable
+credentials expire within their requested lifetime. This is not an exact
+per-meeting timer or a delivery guarantee.
+
+The channel table is native schema v46, with a frozen additive expansion. The V3
+input activity and workflow patch preserve replay of V1/V2 histories. Deploy with
+the normal versioned/drained worker procedure; old workers cannot execute V3.
+
+## Gmail change wakeups
+
+When the installation has configured an authenticated Pub/Sub subscription,
+ordinary Gmail attention checks register and renew mailbox watches using the
+existing per-user read-only OAuth grant. No additional user reminder is needed.
+Google-signed notifications with the exact configured sender, audience and
+subscription enter the same event inbox used by Calendar. Changes select the
+affected account directly, with the existing thirty-second debounce and
+six-event-checks-per-hour ceiling. Duplicate and initial watch notifications do
+not create extra checks.
+
+The notification contains a mailbox identity and history ID, not message
+content. It is a hint to read current provider state, not a research result or
+permission to notify. The normal incremental probe, research, judgment and
+delivery controls still apply. Consent, account revisions and automation
+generation fence both registration and admission. Scheduled checks recover from
+missed delivery and watch failures.
+
+The watch transport watermark is separate from the accepted research checkpoint;
+only normal successful processing advances the latter. Native schema v47 and the
+V4 activity preserve earlier workflow paths. See
+[Gmail change wakeups](gmail.md#gmail-change-wakeups) for the lifecycle,
+infrastructure settings and rollout requirements.
 
 ## Reused infrastructure
 

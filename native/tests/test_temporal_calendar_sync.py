@@ -24,7 +24,7 @@ from test_dot_sync import google as google  # noqa: PLC0414 - shared provider fi
 from test_temporal_capacity import CapacityScenario, queued, routed_marker
 
 from moyai import dot_calendar_sync, dot_sync
-from moyai.activities import dot_sync_input, dot_sync_input_v2
+from moyai.activities import dot_sync_input, dot_sync_input_v2, dot_sync_input_v3, dot_sync_input_v4
 from moyai.automations.product_automation_models import ProductAutomationBinding
 from moyai.connection_policy import ConnectionPolicy
 from moyai.contracts import NewMessage, NewSession
@@ -37,7 +37,12 @@ from moyai.runtime import configure
 from moyai.storage import encrypted_converter
 from moyai.worker import make_worker
 from moyai.worker_capacity import ActivityCapacity
-from moyai.workflow import DOT_CALENDAR_SYNC_VERSION, TurnWorkflow
+from moyai.workflow import (
+    DOT_CALENDAR_SYNC_VERSION,
+    DOT_CALENDAR_WATCH_VERSION,
+    DOT_GMAIL_WATCH_VERSION,
+    TurnWorkflow,
+)
 
 
 @pytest.fixture
@@ -156,7 +161,7 @@ def research_model(runtime):
 
 @pytest.mark.parametrize("providers", [("gmail",), ("google_calendar",), ("gmail", "google_calendar")])
 @pytest.mark.parametrize("stop", [False, True])
-async def test_unchanged_v2_google_cohort_settles_without_model_and_replays(
+async def test_unchanged_v4_google_cohort_settles_without_model_and_replays(
     runtime, actor, google, calendar_input, monkeypatch, providers, stop,
 ):
     setup = await seeded(runtime, actor, providers, google)
@@ -188,9 +193,10 @@ async def test_unchanged_v2_google_cohort_settles_without_model_and_replays(
             assert (await asyncio.wait_for(handle.result(), 30))["status"] == ("stopped" if stop else "completed")
             history = await handle.fetch_history()
         scheduled = sync_activities(history)
-        assert len(scheduled) == 1 and scheduled[0].activity_type.name == "moyai_dot_sync_input_v2"
+        assert len(scheduled) == 1 and scheduled[0].activity_type.name == "moyai_dot_sync_input_v4"
         assert scheduled[0].task_queue.name == runtime.settings.temporal_queue + "-tools"
         assert routed_marker(history, DOT_CALENDAR_SYNC_VERSION)
+        assert routed_marker(history, DOT_CALENDAR_WATCH_VERSION)
         async with runtime.database.sessions() as db:
             turn = await db.get(Turn, prepared.scope.turn_id)
             assert turn.status == ("stopped" if stop else "completed")
@@ -255,7 +261,7 @@ async def test_calendar_needing_research_prevents_mixed_cohort_model_skip(
         assert (google[0].await_count, calendar_input.await_count, len(phases)) == calls
 
 
-async def test_blocked_calendar_v2_probe_leaves_chat_control_and_model_capacity(
+async def test_blocked_calendar_v4_probe_leaves_chat_control_and_model_capacity(
     runtime, actor, google, calendar_input,
 ):
     scenario = CapacityScenario()
@@ -269,7 +275,7 @@ async def test_blocked_calendar_v2_probe_leaves_chat_control_and_model_capacity(
     original = calendar_input.side_effect
 
     async def blocked(*args, **kwargs):
-        assert activity.info().activity_type == "moyai_dot_sync_input_v2"
+        assert activity.info().activity_type == "moyai_dot_sync_input_v4"
         started.set()
         await release.wait()
         return await original(*args, **kwargs)
@@ -312,8 +318,9 @@ async def test_blocked_calendar_v2_probe_leaves_chat_control_and_model_capacity(
 
 
 @pytest.mark.parametrize("mixed", [False, True])
-async def test_v1_gmail_history_replays_pending_and_completed_without_calendar_reads(
-    runtime, actor, google, calendar_input, monkeypatch, mixed,
+@pytest.mark.parametrize("version", [1, 2, 3])
+async def test_legacy_google_history_replays_pending_and_completed_without_watch_activity(
+    runtime, actor, google, calendar_input, monkeypatch, mixed, version,
 ):
     providers = ("gmail", "google_calendar") if mixed else ("gmail",)
     setup = await seeded(runtime, actor, providers, google)
@@ -323,7 +330,7 @@ async def test_v1_gmail_history_replays_pending_and_completed_without_calendar_r
     started, release = asyncio.Event(), asyncio.Event()
 
     async def blocked_probe(*args, **kwargs):
-        assert activity.info().activity_type == "moyai_dot_sync_input_v1"
+        assert activity.info().activity_type == f"moyai_dot_sync_input_v{version}"
         started.set()
         await release.wait()
         return google[0].return_value
@@ -337,7 +344,9 @@ async def test_v1_gmail_history_replays_pending_and_completed_without_calendar_r
         runtime.client = environment.client
         with monkeypatch.context() as prior:
             prior.setattr(workflow, "patched", lambda marker, **kwargs: (
-                False if marker == DOT_CALENDAR_SYNC_VERSION else original_patched(marker, **kwargs)
+                False if marker == DOT_GMAIL_WATCH_VERSION or (version < 3 and marker == DOT_CALENDAR_WATCH_VERSION) or (
+                    version == 1 and marker == DOT_CALENDAR_SYNC_VERSION
+                ) else original_patched(marker, **kwargs)
             ))
             async with make_worker(runtime):
                 handle = await runtime.client.start_workflow(
@@ -359,21 +368,30 @@ async def test_v1_gmail_history_replays_pending_and_completed_without_calendar_r
                 assert (await asyncio.wait_for(handle.result(), 30))["status"] == "completed"
                 completed = await handle.fetch_history()
         for history in (pending, completed):
-            assert not routed_marker(history, DOT_CALENDAR_SYNC_VERSION)
-            assert [item.activity_type.name for item in sync_activities(history)] == ["moyai_dot_sync_input_v1"]
-        assert phases == (["research", "judgment"] if mixed else [])
+            assert routed_marker(history, DOT_CALENDAR_SYNC_VERSION) == (version >= 2)
+            assert routed_marker(history, DOT_CALENDAR_WATCH_VERSION) == (version == 3)
+            assert not routed_marker(history, DOT_GMAIL_WATCH_VERSION)
+            assert [item.activity_type.name for item in sync_activities(history)] == [f"moyai_dot_sync_input_v{version}"]
+        assert phases == (["research", "judgment"] if mixed and version == 1 else [])
+        calendar_calls = int(mixed and version >= 2)
+        assert calendar_input.await_count == calendar_calls
         calls = google[0].await_count, len(phases)
         await Replayer(
             workflows=[TurnWorkflow], plugins=[PydanticAIPlugin()], data_converter=converter,
             interceptors=[ActivityCapacity()],
         ).replay_workflow(completed)
-        assert (google[0].await_count, len(phases)) == calls and calendar_input.await_count == 0
+        assert (google[0].await_count, len(phases)) == calls and calendar_input.await_count == calendar_calls
 
 
-@pytest.mark.parametrize("operation,include_calendar", [(dot_sync_input, False), (dot_sync_input_v2, True)])
+@pytest.mark.parametrize("operation,options", [
+    (dot_sync_input, {}),
+    (dot_sync_input_v2, {"include_calendar": True}),
+    (dot_sync_input_v3, {"include_calendar": True, "include_calendar_watch": True}),
+    (dot_sync_input_v4, {"include_calendar": True, "include_calendar_watch": True, "include_gmail_watch": True}),
+])
 @pytest.mark.parametrize("revoked", [False, True])
 async def test_sync_activity_keeps_versioned_scope_heartbeat_and_permission_failure(
-    runtime, active, monkeypatch, operation, include_calendar, revoked,
+    runtime, active, monkeypatch, operation, options, revoked,
 ):
     configure(runtime)
     scope = active[2].scope
@@ -381,7 +399,7 @@ async def test_sync_activity_keeps_versioned_scope_heartbeat_and_permission_fail
 
     async def prepare(database, received, **kwargs):
         assert database is runtime.database and received is scope
-        assert kwargs == ({"include_calendar": True} if include_calendar else {})
+        assert kwargs == options
         await asyncio.sleep(0)  # Let the owned heartbeat task report before this read settles.
         if revoked:
             raise PermissionError("Account access changed.")

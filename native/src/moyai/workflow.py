@@ -78,6 +78,8 @@ CONTROL = {
 }
 PREPARE_VERSION = "moyai-turn-preparation-timeout-v1"
 DOT_CALENDAR_SYNC_VERSION = "moyai-dot-calendar-inputs-v1"
+DOT_GMAIL_WATCH_VERSION = "moyai-dot-gmail-watch-v1"
+DOT_CALENDAR_WATCH_VERSION = "moyai-dot-calendar-watches-v1"
 PREPARE = {
     **CONTROL,
     "start_to_close_timeout": timedelta(minutes=20),
@@ -410,10 +412,16 @@ class TurnWorkflow(PydanticAIWorkflow):
             if prepared is None:
                 raise ValueError("Turn preparation returned no authorized input.")
             if prepared.scope.discovery and resumed is None and workflow.patched(DOT_SYNC_VERSION):
+                sync_activity = "moyai_dot_sync_input_v1"
+                if workflow.patched(DOT_CALENDAR_SYNC_VERSION):
+                    sync_activity = (
+                        "moyai_dot_sync_input_v3" if workflow.patched(DOT_CALENDAR_WATCH_VERSION)
+                        else "moyai_dot_sync_input_v2"
+                    )
+                    if sync_activity == "moyai_dot_sync_input_v3" and workflow.patched(DOT_GMAIL_WATCH_VERSION):
+                        sync_activity = "moyai_dot_sync_input_v4"
                 synced = await workflow.execute_activity(
-                    "moyai_dot_sync_input_v2" if workflow.patched(DOT_CALENDAR_SYNC_VERSION)
-                    else "moyai_dot_sync_input_v1",
-                    prepared.scope, result_type=SyncInput,
+                    sync_activity, prepared.scope, result_type=SyncInput,
                     start_to_close_timeout=timedelta(minutes=10),
                     schedule_to_close_timeout=timedelta(minutes=20),
                     heartbeat_timeout=timedelta(seconds=30),

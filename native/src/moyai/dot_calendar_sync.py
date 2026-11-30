@@ -120,6 +120,7 @@ def bounded_records(
 async def prepare(
     token: str, *, identity: str, revision: int, stamp: str,
     old: CalendarInput | None, reusable: bool, authorize: Callable[[], Awaitable[None]],
+    on_calendars: Callable[[dict[str, dict[str, str | bool]]], Awaitable[None]] | None = None,
 ) -> CalendarInput:
     captured = datetime.fromisoformat(stamp)
     start = captured.replace(microsecond=0)
@@ -141,6 +142,11 @@ async def prepare(
             and isinstance(value, (str, bool))
         } for entry in listing["items"]
     }
+    if on_calendars is not None:
+        # Register before reading events so subsequent change hints can be
+        # reconciled against the same ordinary provider reads. This callback
+        # receives metadata, not sync tokens, and cannot advance the checkpoint.
+        await on_calendars(selected)
     previous = old.checkpoint if old is not None and reusable else None
     same_scope = previous is not None and selected == previous.calendars
     equal = complete and same_scope

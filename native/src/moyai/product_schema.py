@@ -89,8 +89,10 @@ BOT_SLACK_RUNTIME_SCHEMA_VERSION = "2026-11-30-bot-slack-runtime-v42"
 BOT_MODELS_SCHEMA_VERSION = "2026-11-30-bot-models-v43"
 BOT_USAGE_SCHEMA_VERSION = "2026-11-30-bot-usage-v44"
 BOT_INBOX_SCHEMA_VERSION = "2026-11-30-bot-inbox-v45"
-BOT_ACCESS_REQUEST_SCHEMA_VERSION = "2026-11-30-bot-access-requests-v46"
-BOT_PEER_SCHEMA_VERSION = "2026-11-30-bot-peers-v47"
+DOT_CALENDAR_WATCH_SCHEMA_VERSION = "2026-11-30-dot-calendar-watch-v46"
+DOT_GMAIL_WATCH_SCHEMA_VERSION = "2026-11-30-dot-gmail-watch-v47"
+BOT_ACCESS_REQUEST_SCHEMA_VERSION = "2026-11-30-bot-access-requests-v48"
+BOT_PEER_SCHEMA_VERSION = "2026-11-30-bot-peers-v49"
 PRODUCT_SCHEMA_VERSION = BOT_PEER_SCHEMA_VERSION
 RECEIPTS = "moyai_app_schema_versions"
 GRANT_TABLE = "moyai_product_turn_authority"
@@ -205,6 +207,8 @@ MIGRATIONS = (
     (BOT_MODELS_SCHEMA_VERSION, frozenset({"moyai_bot_model_defaults"})),
     (BOT_USAGE_SCHEMA_VERSION, frozenset({"moyai_bot_model_budgets"})),
     (BOT_INBOX_SCHEMA_VERSION, frozenset({"moyai_bot_inbox_notices", "moyai_bot_inbox_preferences"})),
+    (DOT_CALENDAR_WATCH_SCHEMA_VERSION, frozenset({"moyai_dot_calendar_watches"})),
+    (DOT_GMAIL_WATCH_SCHEMA_VERSION, frozenset({"moyai_dot_gmail_watches"})),
     (BOT_ACCESS_REQUEST_SCHEMA_VERSION, frozenset({"moyai_bot_access_requests"})),
     (BOT_PEER_SCHEMA_VERSION, frozenset({"moyai_bot_peer_grants"})),
 )

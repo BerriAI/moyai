@@ -52,9 +52,11 @@ async def test_gmail_tool_search_grounding_and_replay_stay_inside_temporal_bound
     replaying = False
     record = {"id": "abc123", "revision": "100", "text": "The review is due tomorrow."}
 
-    async def no_prefetch(database, scope, *, include_calendar=False):
+    async def no_prefetch(
+        database, scope, *, include_calendar=False, include_calendar_watch=False, include_gmail_watch=False,
+    ):
         assert not replaying and activity.in_activity() and not workflow.in_workflow()
-        assert include_calendar
+        assert include_calendar and include_calendar_watch
         await database.authorize_scope(scope)
         return SyncInput()
 

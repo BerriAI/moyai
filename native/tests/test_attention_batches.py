@@ -10,11 +10,12 @@ from uuid import UUID
 import pytest
 import test_connection_attention as connection_fixtures
 import test_google_attention as enrollment
+import test_product_automation_events as event_fixtures
 from fastapi import HTTPException
 from pydantic import ValidationError
 from pydantic_ai import Conversation, ConversationTypeAdapter
 from pydantic_ai.messages import ModelRequest, ToolReturnPart
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 
 from moyai.automations.product_automation_context_models import (
     ProductAutomationExecutionContext as ExecutionContext,
@@ -24,7 +25,7 @@ from moyai.automations.product_automation_models import ProductAutomationOccurre
 from moyai.automations.product_automations import Mutation, ProductAutomationService, Save
 from moyai.database import grant_fingerprint
 from moyai.dot_contracts import DotResearch
-from moyai.dot_discovery import DiscoverySnapshot
+from moyai.dot_discovery import DiscoverySnapshot, account_key
 from moyai.dot_models import DotAttentionTurn, DotDiscoveryTurn
 from moyai.dot_sources import GITHUB_MCP
 from moyai.models import Connection, Turn
@@ -36,6 +37,7 @@ canonical_connections = connection_fixtures.canonical_connections
 google = connection_fixtures.google
 connected = connection_fixtures.connected
 remote_reads = connection_fixtures.remote_reads
+events = event_fixtures.events
 
 
 async def enroll(ctx, count, **policy):
@@ -112,6 +114,50 @@ async def test_more_than_four_accounts_remain_active_and_rotate_persisted_batche
         assert await db.scalar(select(func.count()).select_from(Occurrence).where(
             Occurrence.automation_id == row["id"], Occurrence.turn_id.is_not(None),
         )) == 2 * len(chunks)
+
+
+@pytest.mark.parametrize("mode", ["scheduled", "manual"])
+async def test_account_hints_do_not_advance_regular_rotation(connected, remote_reads, events, mode):
+    ctx = connected
+    pool = await enroll(ctx, 4)
+    calendar = await enrollment.connect(ctx, "google_calendar")
+    pool = sorted([*pool, calendar["connection_id"]])
+    row, _, _, _ = await enrollment.saved(ctx)
+    await ctx.service.reconcile(row["id"])
+    async with ctx.product.database.sessions() as db:
+        grant = (await ctx.product.database.dots.grants(
+            db, ctx.product.user_id, [calendar["connection_id"]],
+        ))[0]
+    chunks = [pool[:4], pool[4:]]
+    observed = []
+    for index in range(4):
+        receipt = await admit(ctx, mode, index)
+        prepared = await prepare(ctx, receipt)
+        selected = sorted(item.id for item in prepared.scope.grants)
+        assert selected == chunks[index % len(chunks)]
+        observed.extend(selected)
+        await ctx.product.database.fail(receipt["turn_id"], "Synthetic completed regular check")
+        if index == 3:
+            break
+        # A real host hint creates its own single-account turn and receipt.
+        # Interleave one between checks: counting it would repeat the first cohort.
+        async with ctx.product.database.sessions.begin() as db:
+            await ctx.service._writer(db)
+            assert await ctx.events.accept_attention_hint(
+                db, automation_id=row["id"], connection_id=grant.id,
+                connection_revision=grant.revision, account_key=account_key(grant),
+            ) == "accepted"
+        key = (await event_fixtures.pending(ctx))[-1]["occurrence"]
+        async with ctx.product.database.sessions.begin() as db:
+            await ctx.service._writer(db)
+            await db.execute(text(
+                "UPDATE moyai.automation_events SET received_at=:stamp WHERE occurrence=:key"
+            ), {"key": key, "stamp": (datetime.now(UTC) - timedelta(seconds=31)).isoformat()})
+        hint = await ctx.events.admit(key)
+        hinted = await prepare(ctx, hint)
+        assert [item.id for item in hinted.scope.grants] == [grant.id]
+        await ctx.product.database.fail(hint["turn_id"], "Synthetic completed account check")
+    assert all(observed.count(identity) == 2 for identity in pool)
 
 
 @pytest.mark.parametrize("mode", ["scheduled", "manual"])

@@ -118,7 +118,22 @@ async def dot_sync_input_v2(scope: RunScope) -> SyncInput:
     return await _dot_sync_input(scope, include_calendar=True)
 
 
-async def _dot_sync_input(scope: RunScope, *, include_calendar: bool) -> SyncInput:
+@activity.defn(name="moyai_dot_sync_input_v3")
+async def dot_sync_input_v3(scope: RunScope) -> SyncInput:
+    return await _dot_sync_input(scope, include_calendar=True, include_calendar_watch=True)
+
+
+@activity.defn(name="moyai_dot_sync_input_v4")
+async def dot_sync_input_v4(scope: RunScope) -> SyncInput:
+    return await _dot_sync_input(
+        scope, include_calendar=True, include_calendar_watch=True, include_gmail_watch=True,
+    )
+
+
+async def _dot_sync_input(
+    scope: RunScope, *, include_calendar: bool, include_calendar_watch: bool = False,
+    include_gmail_watch: bool = False,
+) -> SyncInput:
     from .dot_sync import prepare
 
     async def heartbeat():
@@ -128,6 +143,12 @@ async def _dot_sync_input(scope: RunScope, *, include_calendar: bool) -> SyncInp
 
     heartbeats = asyncio.create_task(heartbeat()) if activity.in_activity() else None
     try:
+        if include_gmail_watch:
+            return await prepare(
+                current().database, scope, include_calendar=True, include_calendar_watch=True, include_gmail_watch=True,
+            )
+        if include_calendar_watch:
+            return await prepare(current().database, scope, include_calendar=True, include_calendar_watch=True)
         if include_calendar:
             return await prepare(current().database, scope, include_calendar=True)
         return await prepare(current().database, scope)
@@ -198,7 +219,7 @@ async def steering_receipt(turn_id: str, enqueue_id: str | None) -> None:
 
 
 ACTIVITIES = [
-    dot_sync_input, dot_sync_input_v2,
+    dot_sync_input, dot_sync_input_v2, dot_sync_input_v3, dot_sync_input_v4,
     dot_judgment_input,
     active_workspace_boundary,
     prepare_turn, save_answer, save_computer, settle_answer, fail_turn, stopped_turn,
