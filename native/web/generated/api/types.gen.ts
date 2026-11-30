@@ -4549,6 +4549,16 @@ export type BrowserTabs = {
 };
 
 /**
+ * CalendarHintReceipt
+ */
+export type CalendarHintReceipt = {
+    /**
+     * Received
+     */
+    received: boolean;
+};
+
+/**
  * CapabilityUpdateEvent
  */
 export type CapabilityUpdateEvent = {
@@ -6421,6 +6431,30 @@ export type GitLabProjectSelection = {
      * Revision
      */
     revision: string;
+};
+
+/**
+ * GmailHintReceipt
+ */
+export type GmailHintReceipt = {
+    /**
+     * Received
+     */
+    received: boolean;
+};
+
+/**
+ * GmailPushMessage
+ */
+export type GmailPushMessage = {
+    /**
+     * Data
+     */
+    data: string;
+    /**
+     * Messageid
+     */
+    messageId: string;
 };
 
 /**
@@ -22032,6 +22066,47 @@ export type ReceiveBotSlackEventResponses = {
 };
 
 export type ReceiveBotSlackEventResponse = ReceiveBotSlackEventResponses[keyof ReceiveBotSlackEventResponses];
+
+export type ReceiveDotGmailHintData = {
+    /**
+     * GmailPushEnvelope
+     */
+    body: {
+        message: GmailPushMessage;
+        /**
+         * Subscription
+         */
+        subscription: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/hooks/dot/gmail';
+};
+
+export type ReceiveDotGmailHintResponses = {
+    /**
+     * Successful Response
+     */
+    200: GmailHintReceipt;
+};
+
+export type ReceiveDotGmailHintResponse = ReceiveDotGmailHintResponses[keyof ReceiveDotGmailHintResponses];
+
+export type ReceiveDotCalendarHintData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/hooks/dot/google-calendar';
+};
+
+export type ReceiveDotCalendarHintResponses = {
+    /**
+     * Successful Response
+     */
+    200: CalendarHintReceipt;
+};
+
+export type ReceiveDotCalendarHintResponse = ReceiveDotCalendarHintResponses[keyof ReceiveDotCalendarHintResponses];
 
 export type EventHooksSlackPostData = {
     body?: never;

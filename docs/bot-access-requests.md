@@ -46,7 +46,7 @@ All reviewer operations require the target bot's current Can share permission.
 `Bots._recipient` and `Bots._set_member_in` are shared by direct sharing and
 request approval. FastAPI exposes Pydantic contracts through the generated client;
 the UI uses the existing shadcn/Radix forms, dialogs and read/write hooks.
-Schema v46 adds one table through the existing explicit and frozen additive
+Schema v48 adds one table through the existing explicit and frozen additive
 migration mechanisms. No alternate permission engine, scheduler or notification
 transport is introduced.
 

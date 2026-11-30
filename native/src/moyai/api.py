@@ -13,6 +13,7 @@ from typing import Any, Literal, cast
 from urllib.parse import quote, urlsplit
 from uuid import UUID
 
+from app.github_setup import install_json_body_schemas
 from app.public_url import app_path, base_path, cookie_name, origin
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
@@ -405,7 +406,11 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
         app.include_router(product_billing_routes(runtime.product_billing, runtime=runtime))
     if runtime.product_automations is not None:
         from .automations.product_automations import routes as product_automation_routes
+        from .dot_calendar_watch import routes as calendar_watch_routes
+        from .dot_gmail_watch import routes as gmail_watch_routes
         app.include_router(product_automation_routes(runtime.product_automations))
+        app.include_router(calendar_watch_routes(runtime.product_automations))
+        app.include_router(gmail_watch_routes(runtime.product_automations))
     from .product_routes import routes as product_routes
     app.include_router(product_routes(runtime, actor))
     app.include_router(settings_routes(runtime, actor))
@@ -1325,4 +1330,5 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
         raise HTTPException(503, "Build the web application with npm run build in native/web.")
 
     app.add_middleware(PublicPathMiddleware, public_url=runtime.settings.public_url)
+    install_json_body_schemas(app)
     return app

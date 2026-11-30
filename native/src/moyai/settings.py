@@ -120,6 +120,19 @@ class Settings(BaseSettings):
     )
     secure_cookies: bool = Field(default=False, validation_alias="MOYAI_SECURE_COOKIES")
     public_url: str = Field(default="", validation_alias=AliasChoices("MOYAI_PUBLIC_URL", "PUBLIC_URL"))
+    calendar_watch_public_url: str = Field(
+        default="", max_length=2048, validation_alias="MOYAI_CALENDAR_WATCH_PUBLIC_URL",
+    )
+    gmail_watch_public_url: str = Field(
+        default="", max_length=2048, validation_alias="MOYAI_GMAIL_WATCH_PUBLIC_URL",
+    )
+    gmail_watch_topic: str = Field(default="", max_length=512, validation_alias="MOYAI_GMAIL_WATCH_TOPIC")
+    gmail_push_subscription: str = Field(
+        default="", max_length=512, validation_alias="MOYAI_GMAIL_PUSH_SUBSCRIPTION",
+    )
+    gmail_push_service_account: str = Field(
+        default="", max_length=320, validation_alias="MOYAI_GMAIL_PUSH_SERVICE_ACCOUNT",
+    )
     slack_signing_secret: SecretStr = Field(default=SecretStr(""), validation_alias="SLACK_SIGNING_SECRET")
     slack_bot_token: SecretStr = Field(default=SecretStr(""), validation_alias="SLACK_BOT_TOKEN")
     slack_team_id: str = Field(default="", validation_alias="SLACK_TEAM_ID")
@@ -152,6 +165,67 @@ class Settings(BaseSettings):
             # Accessing port also rejects malformed and out-of-range ports.
             _ = parsed.port
         return values
+
+    @field_validator("calendar_watch_public_url", "gmail_watch_public_url")
+    @classmethod
+    def calendar_receiver_origin(cls, value: str) -> str:
+        if value:
+            from app.public_url import base_path
+
+            parsed = urlsplit(value)
+            if (
+                parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password
+                or parsed.query or parsed.fragment or "\\" in value
+            ):
+                raise ValueError("Google webhook origins require HTTPS without credentials, query or fragment.")
+            _ = parsed.port
+            base_path(value)
+        return value
+
+    @model_validator(mode="after")
+    def calendar_receiver_path(self) -> Settings:
+        if self.calendar_watch_public_url:
+            from app.public_url import base_path
+
+            if base_path(self.calendar_watch_public_url) != base_path(self.public_url):
+                raise ValueError("Calendar receiver and browser URLs must use the same application base path.")
+        return self
+
+    @model_validator(mode="after")
+    def gmail_push_configuration(self) -> Settings:
+        import re
+
+        from app.public_url import base_path
+
+        configured = (self.gmail_watch_topic, self.gmail_push_subscription, self.gmail_push_service_account)
+        if any(configured) and not all(configured):
+            raise ValueError("Gmail push requires a topic, subscription and push service-account identity together.")
+        if self.gmail_watch_public_url:
+            if not all(configured):
+                raise ValueError("A Gmail receiver URL requires the complete Gmail push configuration.")
+            if base_path(self.gmail_watch_public_url) != base_path(self.public_url):
+                raise ValueError("Gmail receiver and browser URLs must use the same application base path.")
+        if all(configured):
+            project = r"projects/[a-z][a-z0-9-]{4,28}[a-z0-9]"
+            resource = r"[A-Za-z][A-Za-z0-9._~+%-]{2,254}"
+            if (
+                re.fullmatch(project + r"/topics/" + resource, self.gmail_watch_topic) is None
+                or re.fullmatch(project + r"/subscriptions/" + resource, self.gmail_push_subscription) is None
+                or self.gmail_watch_topic.rsplit("/", 1)[-1].startswith("goog")
+                or self.gmail_push_subscription.rsplit("/", 1)[-1].startswith("goog")
+                or self.gmail_watch_topic.split("/")[1] != self.gmail_push_subscription.split("/")[1]
+                or re.fullmatch(r"[a-z0-9-]+@[a-z0-9-]+\.iam\.gserviceaccount\.com",
+                                self.gmail_push_service_account) is None
+            ):
+                raise ValueError("Use a Gmail topic/subscription in one project and an exact push service-account email.")
+            parsed = urlsplit(self.gmail_watch_public_url or self.public_url)
+            if (
+                parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password
+                or parsed.query or parsed.fragment or "\\" in parsed.geturl()
+            ):
+                raise ValueError("Configured Gmail push requires a reachable HTTPS receiver origin.")
+            _ = parsed.port
+        return self
 
     @model_validator(mode="after")
     def tracing_configuration(self) -> Settings:
