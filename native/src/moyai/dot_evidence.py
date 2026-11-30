@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from datetime import datetime
 
 from pydantic_ai import ConversationTypeAdapter
@@ -101,8 +101,11 @@ def match(item: DotEvidence, account: str, record: dict) -> tuple[str, str, str]
     return None
 
 
-def validate_evidence(evidence: list[DotEvidence], conversation: str, grants: list[Grant]) -> list[tuple[str, str, str]]:
-    sources = connected_records(conversation, grants)
+def validate_evidence(
+    evidence: list[DotEvidence], conversation: str, grants: list[Grant],
+    *, host_records: Sequence[tuple[str, dict]] = (),
+) -> list[tuple[str, str, str]]:
+    sources = [*connected_records(conversation, grants), *host_records]
     identities = []
     for item in evidence:
         matches = {identity for account, record in sources if (identity := match(item, account, record))}

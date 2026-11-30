@@ -52,11 +52,12 @@ DOT_SLACK_VERSION = "2026-11-24-dot-slack-v32"
 SLACK_APPS_VERSION = "2026-11-25-slack-apps-v33"
 OAUTH_AUTHORIZATION_VERSION = "2026-11-25-oauth-authorization-v34"
 DOT_CANONICAL_ITEM_VERSION = "2026-11-26-dot-canonical-items-v35"
-BOT_VERSION = "2026-11-28-bots-v36"
-BOT_RESOURCE_VERSION = "2026-11-28-bot-resources-v37"
-BOT_EXECUTION_VERSION = "2026-11-28-bot-execution-v38"
-BOT_SLACK_VERSION = "2026-11-28-bot-slack-v39"
-BOT_SLACK_EXECUTION_VERSION = "2026-11-28-bot-slack-execution-v40"
+DOT_SYNC_PROBE_VERSION = "2026-11-28-dot-sync-probe-v36"
+BOT_VERSION = "2026-11-28-bots-v37"
+BOT_RESOURCE_VERSION = "2026-11-28-bot-resources-v38"
+BOT_EXECUTION_VERSION = "2026-11-28-bot-execution-v39"
+BOT_SLACK_VERSION = "2026-11-28-bot-slack-v40"
+BOT_SLACK_EXECUTION_VERSION = "2026-11-28-bot-slack-execution-v41"
 LEDGER = "moyai_native_online_migrations"
 ADDED = frozenset({"moyai_goals", "moyai_goal_turns", "moyai_goal_receipts"})
 PARENTS = ("moyai_sessions", "moyai_turns", "moyai_users")
@@ -426,6 +427,12 @@ def _dot_canonical_item_tables(metadata: MetaData, schema: str) -> None:
     )
 
 
+def _dot_sync_probe_columns(metadata: MetaData, schema: str) -> None:
+    metadata.tables[f"{schema}.moyai_dot_discovery_turns"].append_column(
+        Column("sync_probe", Text, nullable=True),
+    )
+
+
 def _bot_tables(metadata: MetaData, schema: str) -> None:
     # Frozen v36 inventory. Execution/admission records belong to a later step.
     Table(
@@ -618,7 +625,9 @@ EXPANSIONS = (
               (("moyai_oauth_credentials", "authorization_revision"),), _oauth_authorization_columns),
     Expansion(OAUTH_AUTHORIZATION_VERSION, DOT_CANONICAL_ITEM_VERSION,
               frozenset({"moyai_dot_canonical_items"}), (), _dot_canonical_item_tables),
-    Expansion(DOT_CANONICAL_ITEM_VERSION, BOT_VERSION,
+    Expansion(DOT_CANONICAL_ITEM_VERSION, DOT_SYNC_PROBE_VERSION, frozenset(),
+              (("moyai_dot_discovery_turns", "sync_probe"),), _dot_sync_probe_columns),
+    Expansion(DOT_SYNC_PROBE_VERSION, BOT_VERSION,
               frozenset({"moyai_bots", "moyai_bot_memberships", "moyai_bot_changes"}), (), _bot_tables),
     Expansion(BOT_VERSION, BOT_RESOURCE_VERSION,
               frozenset({"moyai_bot_connection_grants"}), (), _bot_resource_tables),

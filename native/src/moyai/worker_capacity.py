@@ -36,6 +36,11 @@ PREPARATION_CONTROL_OPERATIONS = (
     "__capability__moyai_dot_controls__available",
     "__capability__moyai_bot_instructions__load",
 )
+DOT_CONTROL_ROUTING_VERSION = "moyai-dot-control-capacity-v1"
+DOT_CONTROL_OPERATIONS = (
+    "__capability__moyai_dot_controls__available",
+    "__toolset__moyai_dot_controls__call_tool",
+)
 WORKER_SHUTDOWN_VERSION = "moyai-worker-shared-drain-v1"
 DELEGATION_RETRY_VERSION = "moyai-delegation-receipt-retries-v1"
 ActivityPool = Literal["model", "tools", "control"]
@@ -58,7 +63,9 @@ async def finish_cleanup[Result](operation: Awaitable[Result]) -> Result:
 
 
 def activity_pool(name: str, args: Sequence[object] = ()) -> ActivityPool:
-    if name == "moyai_active_workspace_boundary_v1":
+    if name in {"moyai_active_workspace_boundary_v1", "moyai_dot_sync_input_v1"}:
+        # Dot sync includes provider I/O. Its workflow patch introduces the
+        # activity, so there is no prior queue to retain for old histories.
         return "tools"
     if name.startswith("agent__"):
         if name.endswith((
@@ -68,7 +75,7 @@ def activity_pool(name: str, args: Sequence[object] = ()) -> ActivityPool:
             return "model"
         if name.endswith((
             "__event_stream_handler", "__get_tools", "__get_instructions", "__validate_args",
-            *CHAT_CONTROL_OPERATIONS, *PREPARATION_CONTROL_OPERATIONS,
+            *CHAT_CONTROL_OPERATIONS, *DOT_CONTROL_OPERATIONS, *PREPARATION_CONTROL_OPERATIONS,
         )) or any(
             marker in name for marker in (
                 "__capability__step_persistence__", "__capability__moyai_effects__",
@@ -113,14 +120,15 @@ class CapacityOutbound(WorkflowOutboundInterceptor):
                 # Existing split histories used tool capacity for these local
                 # database operations. Preserve their recorded queue on replay.
                 pool = "tools"
-            if (
-                input.activity.endswith(PREPARATION_CONTROL_OPERATIONS)
-                and not workflow.patched(PREPARATION_CONTROL_ROUTING_VERSION)
-            ):
-                # These local admission/configuration reads must remain
-                # available while a model-selected tool occupies tool capacity.
-                # Histories recorded before this split keep their tool queue.
-                pool = "tools"
+            if input.activity.endswith((*PREPARATION_CONTROL_OPERATIONS, *DOT_CONTROL_OPERATIONS)):
+                # Both branches shipped a patch for Dot availability. Preserve
+                # the control queue when either recorded decision exists; older
+                # split histories with neither marker retain their tool queue.
+                preparation = input.activity.endswith(PREPARATION_CONTROL_OPERATIONS) and workflow.patched(
+                    PREPARATION_CONTROL_ROUTING_VERSION,
+                )
+                dot = input.activity.endswith(DOT_CONTROL_OPERATIONS) and workflow.patched(DOT_CONTROL_ROUTING_VERSION)
+                pool = "control" if preparation or dot else "tools"
             input = replace(input, task_queue=f"{queue}-{pool}")
         if (
             input.activity in {

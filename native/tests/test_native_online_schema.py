@@ -36,6 +36,7 @@ from moyai.product_schema import (
     DOT_CANONICAL_ITEM_SCHEMA_VERSION,
     DOT_DISCOVERY_SCHEMA_VERSION,
     DOT_SLACK_SCHEMA_VERSION,
+    DOT_SYNC_PROBE_SCHEMA_VERSION,
     OAUTH_AUTHORIZATION_SCHEMA_VERSION,
     PERSONAL_DOT_SCHEMA_VERSION,
     PERSONAL_OAUTH_SCHEMA_VERSION,
@@ -201,7 +202,8 @@ async def test_slack_web_expansion_preserves_existing_receipts(product_database)
     (DOT_SLACK_SCHEMA_VERSION, SLACK_APPS_SCHEMA_VERSION),
     (SLACK_APPS_SCHEMA_VERSION, OAUTH_AUTHORIZATION_SCHEMA_VERSION),
     (OAUTH_AUTHORIZATION_SCHEMA_VERSION, DOT_CANONICAL_ITEM_SCHEMA_VERSION),
-    (DOT_CANONICAL_ITEM_SCHEMA_VERSION, BOT_SCHEMA_VERSION),
+    (DOT_CANONICAL_ITEM_SCHEMA_VERSION, DOT_SYNC_PROBE_SCHEMA_VERSION),
+    (DOT_SYNC_PROBE_SCHEMA_VERSION, BOT_SCHEMA_VERSION),
     (BOT_SCHEMA_VERSION, BOT_RESOURCE_SCHEMA_VERSION),
     (BOT_RESOURCE_SCHEMA_VERSION, BOT_EXECUTION_SCHEMA_VERSION),
     (BOT_EXECUTION_SCHEMA_VERSION, BOT_SLACK_SCHEMA_VERSION),
@@ -224,6 +226,130 @@ async def test_latest_expansions_match_runtime_and_preserve_receipts(product_dat
         assert apply(connection, value, guard=lambda _: None)["status"] == "already_applied"
         assert set(original) <= set(connection.execute(sql.SQL("SELECT * FROM {}").format(receipts)).fetchall())
     await verify_product_schema(product.source, schema=product.schema, version=target)
+
+
+@pytest.mark.parametrize("migration", ["online", "offline"])
+async def test_dot_sync_probe_preserves_legacy_discovery_rows_and_encrypted_plans(product_database, migration):
+    from uuid import uuid4
+
+    from sqlalchemy import text
+
+    from moyai.automations.product_automation_models import ProductAutomationBinding
+    from moyai.dot_models import DotAttentionTurn, DotDiscoveryTurn
+    from moyai.models import Session, Turn, User
+
+    product = product_database
+    await migrate_product_schema(
+        product.source, schema=product.schema, source_schema="moyai", version=DOT_CANONICAL_ITEM_SCHEMA_VERSION,
+    )
+    sources = product.database.security.seal("[]")
+    snapshot = product.database.security.seal('{"legacy":"completed-research"}')
+    turn_ids = []
+    async with product.database.sessions.begin() as db:
+        user = User(username="probe-owner", display_name="Owner", password="synthetic")
+        db.add(user)
+        await db.flush()
+        session = Session(owner_id=user.id, model="test")
+        binding = ProductAutomationBinding(
+            id=uuid4().hex, owner_id=user.id, authority_version="a" * 64,
+            source_revision=1, definition_digest="b" * 64,
+        )
+        db.add_all([session, binding])
+        await db.flush()
+        for index in range(3):
+            turn = Turn(
+                session_id=session.id, actor_id=user.id, request_key=f"legacy-probe-{index}",
+                request_fingerprint="c" * 64, prompt="synthetic", model="test",
+                workflow_id=f"legacy-probe-{index}",
+            )
+            db.add(turn)
+            await db.flush()
+            turn_ids.append(turn.id)
+            db.add(DotAttentionTurn(
+                turn_id=turn.id, automation_id=binding.id, generation=1,
+                destination_session_id=session.id, grants_key="d" * 64,
+            ))
+            await db.flush()
+            if index < 2:
+                # Exercise an actual v35 writer, which knows nothing about sync_probe.
+                await db.execute(text(
+                    f'INSERT INTO "{product.schema}".moyai_dot_discovery_turns (turn_id,snapshot,sources) '
+                    "VALUES (:id,:snapshot,:sources)"
+                ), {"id": turn.id, "snapshot": snapshot if index == 0 else None, "sources": sources})
+
+    value = plan(
+        "moyai", product.schema, "dot-sync-probe-test",
+        from_version=DOT_CANONICAL_ITEM_SCHEMA_VERSION, to_version=DOT_SYNC_PROBE_SCHEMA_VERSION,
+    )
+    with psycopg.connect(product.settings.postgres_url, autocommit=True) as connection:
+        receipt_table = sql.Identifier(product.schema, "moyai_app_schema_versions")
+        discovery_table = sql.Identifier(product.schema, "moyai_dot_discovery_turns")
+        old_receipts = connection.execute(sql.SQL("SELECT * FROM {}").format(receipt_table)).fetchall()
+        old_rows = connection.execute(sql.SQL("SELECT turn_id,snapshot,sources FROM {} ORDER BY turn_id").format(
+            discovery_table,
+        )).fetchall()
+        if migration == "online":
+            calls = 0
+
+            def fail_after_ddl(_):
+                nonlocal calls
+                calls += 1
+                if calls == 2:
+                    raise OnlineSchemaError("test_probe_guard_changed")
+
+            with pytest.raises(OnlineSchemaError, match="test_probe_guard_changed"):
+                apply(connection, value, guard=fail_after_ddl)
+            assert inspect(connection, value)["status"] == "planned"
+            assert apply(connection, value, guard=lambda _: None)["status"] == "applied"
+        else:
+            assert await migrate_product_schema(
+                product.source, schema=product.schema, source_schema="moyai", version=DOT_SYNC_PROBE_SCHEMA_VERSION,
+            ) == DOT_SYNC_PROBE_SCHEMA_VERSION
+        current_receipts = connection.execute(sql.SQL("SELECT * FROM {}").format(receipt_table)).fetchall()
+        assert set(old_receipts) <= set(current_receipts)
+        assert {row[0] for row in current_receipts} - {row[0] for row in old_receipts} == {
+            DOT_SYNC_PROBE_SCHEMA_VERSION,
+        }
+        assert connection.execute(sql.SQL(
+            "SELECT turn_id,snapshot,sources,sync_probe FROM {} ORDER BY turn_id"
+        ).format(discovery_table)).fetchall() == [(*row, None) for row in old_rows]
+        assert connection.execute(
+            "SELECT data_type,is_nullable,column_default FROM information_schema.columns "
+            "WHERE table_schema=%s AND table_name='moyai_dot_discovery_turns' AND column_name='sync_probe'",
+            (product.schema,),
+        ).fetchone() == ("text", "YES", None)
+        # An older writer can still insert after expansion, without a fake baseline.
+        connection.execute(sql.SQL(
+            "INSERT INTO {} (turn_id,snapshot,sources) VALUES (%s,NULL,%s)"
+        ).format(discovery_table), (turn_ids[2], sources))
+
+    payload = '{"candidate_cursor":"synthetic-candidate","accepted":false}'
+    encrypted = product.database.security.seal(payload)
+    async with product.database.sessions.begin() as db:
+        for identity in turn_ids:
+            row = await db.get(DotDiscoveryTurn, identity)
+            assert row is not None and row.sync_probe is None
+        row = await db.get(DotDiscoveryTurn, turn_ids[0])
+        assert row is not None
+        row.sync_probe = encrypted
+
+    if migration == "online":
+        with psycopg.connect(product.settings.postgres_url, autocommit=True) as connection:
+            assert apply(connection, value, guard=lambda _: None)["status"] == "already_applied"
+    else:
+        await migrate_product_schema(
+            product.source, schema=product.schema, source_schema="moyai", version=DOT_SYNC_PROBE_SCHEMA_VERSION,
+        )
+    for version in (DOT_CANONICAL_ITEM_SCHEMA_VERSION, DOT_SYNC_PROBE_SCHEMA_VERSION):
+        await verify_product_schema(product.source, schema=product.schema, version=version)
+    async with product.database.sessions() as db:
+        row = await db.get(DotDiscoveryTurn, turn_ids[0])
+        assert row is not None and row.sync_probe == encrypted and row.sync_probe != payload
+        assert product.database.security.unseal(row.sync_probe).decode() == payload
+        assert row.snapshot == snapshot and row.sources == sources
+        for identity in turn_ids[1:]:
+            row = await db.get(DotDiscoveryTurn, identity)
+            assert row is not None and row.sync_probe is None and row.sources == sources
 
 
 @pytest.mark.parametrize("change", ["sql", "digest", "prefix", "schema", "queue", "extra"])
