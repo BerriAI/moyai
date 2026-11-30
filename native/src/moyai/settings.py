@@ -12,11 +12,12 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
 
+from app.kubernetes_sandbox_config import KubernetesSandboxConfig
 from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import SettingsConfigDict
 
 
-class Settings(BaseSettings):
+class Settings(KubernetesSandboxConfig):
     model_config = SettingsConfigDict(
         env_file=".env", extra="ignore", populate_by_name=True, hide_input_in_errors=True,
     )
@@ -93,7 +94,7 @@ class Settings(BaseSettings):
         default="vm",
         validation_alias=AliasChoices("MOYAI_MODAL_RUNTIME", "MODAL_FUNCTION_RUNTIME"),
     )
-    sandbox_provider: Literal["modal", "lambda"] = Field(default="modal", validation_alias="SANDBOX_PROVIDER")
+    sandbox_provider: Literal["modal", "lambda", "kubernetes"] = Field(default="modal", validation_alias="SANDBOX_PROVIDER")
     lambda_region: str = Field(default="us-east-1", validation_alias="LAMBDA_REGION")
     lambda_profile: str = Field(default="", validation_alias="LAMBDA_PROFILE")
     lambda_image: str = Field(default="", validation_alias="LAMBDA_IMAGE")
@@ -310,6 +311,10 @@ class Settings(BaseSettings):
         return value
 
     def validate_worker(self, *, brokered: bool = False) -> None:
+        if self.sandbox_provider == "kubernetes":
+            self.validate_kubernetes()
+            if not self.artifact_bucket:
+                raise ValueError("Kubernetes sandboxes require OBJECT_STORAGE_BUCKET.")
         if self.sandbox_provider == "lambda" and not all((
             self.lambda_region, self.lambda_image, self.lambda_image_version, self.lambda_checkpoint_bucket,
         )):

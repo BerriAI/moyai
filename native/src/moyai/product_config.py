@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, cast
 from urllib.parse import urlsplit
 
+from app.kubernetes_sandbox_config import KubernetesSandboxConfig
 from cryptography.fernet import Fernet
 from pydantic import SecretStr, ValidationError
 from pydantic_settings import BaseSettings, EnvSettingsSource, InitSettingsSource
@@ -164,6 +165,7 @@ class ProductConfig:
                 artifact_secret_access_key=SecretStr(source.object_storage_secret_access_key),
                 artifact_session_token=SecretStr(source.object_storage_session_token),
                 sandbox_provider=source.sandbox_provider,
+                **{name: getattr(source, name) for name in KubernetesSandboxConfig.model_fields},
                 lambda_region=source.lambda_region,
                 lambda_profile=source.lambda_profile,
                 lambda_image=source.lambda_image,

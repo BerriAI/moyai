@@ -1,0 +1,112 @@
+{{- if .Values.kubernetesSandbox.enabled -}}
+{{- $name := include "moyai.name" . -}}
+{{- $namespace := include "moyai.sandboxNamespace" . -}}
+{{- if .Values.kubernetesSandbox.createNamespace }}
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ $namespace }}
+  annotations:
+    helm.sh/resource-policy: keep
+  labels:
+    moyai.ai/sandbox-namespace: "true"
+---
+{{- end }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: {{ $name }}-computers, namespace: {{ $namespace }}}
+rules:
+  - apiGroups: [batch]
+    resources: [jobs]
+    verbs: [get, create, delete]
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list]
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [get, create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: {{ $name }}-computers, namespace: {{ $namespace }}}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "moyai.account" . }}
+    namespace: {{ .Release.Namespace }}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $name }}-computers}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: {{ .Release.Namespace }}-{{ $name }}-sandbox-runtime}
+rules:
+  - apiGroups: [node.k8s.io]
+    resources: [runtimeclasses]
+    resourceNames: [isolated-sandbox]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: {{ .Release.Namespace }}-{{ $name }}-sandbox-runtime}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "moyai.account" . }}
+    namespace: {{ .Release.Namespace }}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: {{ .Release.Namespace }}-{{ $name }}-sandbox-runtime}
+---
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: {{ $name }}-computers
+  namespace: {{ $namespace }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  hard:
+    pods: {{ .Values.kubernetesSandbox.maxActive | quote }}
+    requests.cpu: {{ mul .Values.kubernetesSandbox.maxActive .Values.kubernetesSandbox.cpu | quote }}
+    limits.cpu: {{ mul .Values.kubernetesSandbox.maxActive .Values.kubernetesSandbox.cpu | quote }}
+    # RuntimeClass admission adds 256Mi to each isolated-sandbox Pod.
+    requests.memory: {{ printf "%dMi" (mul .Values.kubernetesSandbox.maxActive (add (mul .Values.kubernetesSandbox.memoryGiB 1024) 256)) | quote }}
+    limits.memory: {{ printf "%dMi" (mul .Values.kubernetesSandbox.maxActive (add (mul .Values.kubernetesSandbox.memoryGiB 1024) 256)) | quote }}
+    requests.ephemeral-storage: {{ printf "%dGi" (mul .Values.kubernetesSandbox.maxActive 20) | quote }}
+    limits.ephemeral-storage: {{ printf "%dGi" (mul .Values.kubernetesSandbox.maxActive 20) | quote }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}-computers
+  namespace: {{ $namespace }}
+  annotations:
+    # Uninstall must not remove network isolation from surviving sandbox Jobs.
+    helm.sh/resource-policy: keep
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: {{ .Release.Namespace | quote }}}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: {{ .Release.Name | quote }}
+              app.kubernetes.io/component: moyai
+      ports: [{protocol: TCP, port: 8443}]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: kube-system}
+          podSelector:
+            matchLabels: {k8s-app: kube-dns}
+      ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 127.0.0.0/8, 100.64.0.0/10]
+        - ipBlock:
+            cidr: "::/0"
+            except: ["fc00::/7", "fe80::/10", "::1/128"]
+      ports: [{protocol: TCP, port: 80}, {protocol: TCP, port: 443}]
+    {{- with .Values.kubernetesSandbox.extraEgress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+{{- end }}

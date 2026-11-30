@@ -126,6 +126,16 @@ spec:
             httpGet: {path: /health, port: http}
           resources: {{ .Values.proxy.resources | toJson }}
       volumes:
+        {{- if .Values.kubernetesSandbox.enabled }}
+        - name: kubernetes-api
+          projected:
+            defaultMode: 420
+            sources:
+              - serviceAccountToken: {path: token, expirationSeconds: 3600}
+              - configMap:
+                  name: kube-root-ca.crt
+                  items: [{key: ca.crt, path: ca.crt}]
+        {{- end }}
         - name: state
           persistentVolumeClaim:
             claimName: {{ default (printf "%s-state" $name) .Values.persistence.existingClaim }}
