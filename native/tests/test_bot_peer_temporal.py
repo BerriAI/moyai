@@ -3,6 +3,7 @@
 import asyncio
 import json
 
+import pytest
 from pydantic import BaseModel
 from pydantic_ai.capabilities import LocalWorkspace
 from pydantic_ai.durable_exec.temporal import PydanticAIPlugin
@@ -19,6 +20,7 @@ from test_delegation_temporal import dispatching
 from moyai.agent import make_agent
 from moyai.bot_contracts import BotCreate
 from moyai.bot_execution_models import BotInputReceipt
+from moyai.bot_peer_models import BotPeerRequest
 from moyai.contracts import NewMessage
 from moyai.models import Turn
 from moyai.storage import encrypted_converter
@@ -114,3 +116,73 @@ async def test_peer_wait_releases_worker_capacity_and_both_workflows_replay(runt
                 workflows=[TurnWorkflow], plugins=[PydanticAIPlugin()], data_converter=converter,
                 interceptors=[ActivityCapacity()],
             ).replay_workflow(history)
+
+
+@pytest.mark.parametrize("approved", [False, True])
+async def test_peer_request_without_grants_defers_to_original_human_and_replays(runtime, actor, approved):
+    source = (await runtime.database.bots.create(actor, BotCreate(name="Source", request_key="source"))).bot
+    other = await person(runtime)
+    target = (await runtime.database.bots.create(other, BotCreate(name="Private target", request_key="target"))).bot
+
+    def respond(messages, info):
+        assert "bot_peer_send" not in {tool.name for tool in info.function_tools}
+        returned = {part.tool_name for message in messages for part in message.parts if isinstance(part, ToolReturnPart)}
+        if "bot_peer_request_status" not in returned:
+            return ModelResponse(parts=[ToolCallPart(
+                "bot_peer_request_status", {"target_bot_id": target.id}, tool_call_id="status",
+            )])
+        if "bot_peer_request_access" not in returned:
+            return ModelResponse(parts=[ToolCallPart("bot_peer_request_access", {"request": {
+                "target_bot_id": target.id, "revision": 0, "action": "request",
+                "reason": "Please review this connection.", "acknowledge_audience": True,
+            }}, tool_call_id="request")])
+        return ModelResponse(parts=[TextPart("The source human made their request decision.")])
+
+    async def stream(messages, info):
+        for index, part in enumerate(respond(messages, info).parts):
+            if isinstance(part, TextPart):
+                yield part.content
+            else:
+                yield {index: DeltaToolCall(name=part.tool_name, json_args=json.dumps(part.args), tool_call_id=part.tool_call_id)}
+
+    runtime.models = {"test": FunctionModel(respond, stream_function=stream)}
+    runtime.agent, runtime.durability = make_agent(
+        runtime.settings, runtime.database, runtime.stores, runtime.objects, models=runtime.models,
+        workspace=LocalWorkspace(runtime.settings.data_dir.parent / "computer"),
+    )
+    turn = await runtime.database.bot_execution.submit(actor, source.id, NewMessage(
+        prompt="Request a connection after I approve sharing the source audience and my sign-in.", request_key="request",
+    ))
+    assert (await runtime.database.claim_next()).id == turn.id
+    converter = encrypted_converter(runtime.security, runtime.objects)
+    async with await WorkflowEnvironment.start_local(plugins=[PydanticAIPlugin()], data_converter=converter) as environment:
+        runtime.client = environment.client
+        histories = []
+        async with make_worker(runtime):
+            first = await environment.client.start_workflow(
+                TurnWorkflow.run, turn.id, id=turn.workflow_id, task_queue=runtime.settings.temporal_queue,
+            )
+            assert (await asyncio.wait_for(first.result(), 45))["status"] == "waiting"
+            histories.append(await first.fetch_history())
+            async with runtime.database.sessions() as db:
+                assert not list(await db.scalars(select(BotPeerRequest)))
+            resumed = await runtime.database.resume(
+                actor, turn.session_id, turn.id, "approve-request", {"approvals": {"request": approved}},
+            )
+            assert (await runtime.database.claim_next()).id == resumed.id
+            second = await environment.client.start_workflow(
+                TurnWorkflow.run, resumed.id, id=resumed.workflow_id, task_queue=runtime.settings.temporal_queue,
+            )
+            assert (await asyncio.wait_for(second.result(), 45))["status"] == "completed"
+            histories.append(await second.fetch_history())
+        for history in histories:
+            await Replayer(
+                workflows=[TurnWorkflow], plugins=[PydanticAIPlugin()], data_converter=converter,
+                interceptors=[ActivityCapacity()],
+            ).replay_workflow(history)
+    async with runtime.database.sessions() as db:
+        requests = list(await db.scalars(select(BotPeerRequest)))
+        assert len(requests) == int(approved)
+        if approved:
+            assert requests[0].requested_by == actor.id and requests[0].source_bot_id == source.id
+    assert (await runtime.database.bot_peer_requests.status(actor, source.id, target.id)).state == ("pending" if approved else "not_requested")

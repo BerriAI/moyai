@@ -15,6 +15,7 @@ import {
 } from "../generated/api"
 import { message, useBotRead, useBotWrite, ReadState, ReadNotice } from "./bot-state"
 import { BotPeersPanel } from "./bot-peers"
+import { BotPeerRequestsPanel, BotPeerReviewList } from "./bot-peer-requests"
 import { BotSlackCallbackNotice, BotSlackPage } from "./bot-slack"
 import { BotModelsPage } from "./bot-models"
 import { BotUsagePage } from "./bot-usage"
@@ -42,7 +43,7 @@ function BotAvatar({ avatar }: { avatar: BotSummary["avatar"] }) {
 }
 
 export function BotsPage({ route, userId, renderConversation }: { route: string; userId: string; renderConversation: (id: string) => ReactNode }) {
-  if (route.split("?")[0] === "bots/requests") return <BotAccessRequestsPage />
+  if (route.split("?")[0] === "bots/requests") return <BotAccessRequestsPage userId={userId} />
   if (route.split("?")[0] === "bots/work") return <BotWorkOverview route={route} />
   if (route.split("?")[0] === "bots/inbox") return <BotInboxPage route={route} />
   if (route.split("/")[1] === "templates") return <BotTemplates key={route} templateId={route.split("/")[2]} />
@@ -223,6 +224,7 @@ function BotConnectionsPage({ bot, onChanged, onAccessLost }: { bot: BotSummary;
     </div>)}</div> : <div className="bot-empty"><LockKeyhole /><h3>No connections granted</h3><p>Add an account you can access. The bot keeps that grant when someone else messages it.</p></div>}
     <p className="bot-hint">A grant ends if its giver loses access or the connection changes. People with sharing permission and the original giver can remove it.</p>
     <BotPeersPanel bot={bot} onChanged={refresh} onAccessLost={onAccessLost} />
+    {bot.permissions.can_configure && <BotPeerRequestsPanel bot={bot} onChanged={refresh} onAccessLost={onAccessLost} />}
     <Dialog open={adding && canAdd} onOpenChange={setAdding}><DialogContent className="native-settings-dialog">
       <DialogHeader><DialogTitle>Add connection</DialogTitle><DialogDescription>Choose one of your connected accounts and review the access you are giving this bot.</DialogDescription></DialogHeader>
       {adding && canAdd && <BotConnectionForm access={access} onSaved={() => { setAdding(false); refresh() }} onClose={() => setAdding(false)} onAccessLost={onAccessLost} />}
@@ -375,6 +377,7 @@ function BotSharingPage({ bot, userId, onChanged, onAccessLost }: { bot: BotSumm
     </div>)}</div>
     <div className="bot-sharing-note"><h2>What sharing includes</h2>{sharing.exposure.map(line => <p key={line}>{line}</p>)}</div>
     <BotAccessReviewList botId={bot.id} userId={userId} onChanged={refresh} onAccessLost={onAccessLost} />
+    <BotPeerReviewList botId={bot.id} userId={userId} onChanged={refresh} onAccessLost={onAccessLost} />
     <BotPeersPanel bot={bot} incoming onChanged={refresh} onAccessLost={onAccessLost} />
     <Dialog open={editing !== null} onOpenChange={open => { if (!open) setEditing(null) }}><DialogContent className="native-settings-dialog" onCloseAutoFocus={event => { event.preventDefault(); if (editingTrigger.current?.isConnected) editingTrigger.current.focus() }}>
       <DialogHeader><DialogTitle>{editing === "new" ? "Add person" : "Edit access"}</DialogTitle><DialogDescription>Choose who can use this bot, configure it, or share it with others.</DialogDescription></DialogHeader>

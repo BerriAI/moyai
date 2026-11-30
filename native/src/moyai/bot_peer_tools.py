@@ -3,6 +3,7 @@
 import asyncio
 import time
 from typing import Annotated
+from uuid import UUID
 
 from pydantic import Field
 from pydantic_ai import RunContext
@@ -20,6 +21,7 @@ from .bot_peer_contracts import (
     BotPeerSubmitted,
 )
 from .bot_peer_execution import BotPeerExecution
+from .bot_peer_request_contracts import BotPeerRequestCommand, BotPeerRequestStatus
 from .contracts import RunScope
 from .database import Database
 
@@ -30,6 +32,34 @@ class BotPeerTools(AbstractCapability[RunScope]):
     def __init__(self, database: Database):
         self.service = BotPeerExecution(database)
         tools: FunctionToolset[RunScope] = FunctionToolset(id=self.id)
+
+        @tools.tool(metadata={"annotations": {"readOnlyHint": True}})
+        async def bot_peer_request_status(ctx: RunContext[RunScope], target_bot_id: UUID) -> BotPeerRequestStatus:
+            """Check this bot's connection request using a known target bot ID.
+
+            The requester must have Can configure on this source bot. This
+            returns only a receipt, never private target metadata or existence.
+            A granted connection becomes usable in a fresh bot message.
+            """
+            self.require_request(ctx)
+            return await self.request_status(ctx.deps, str(target_bot_id))
+
+        @tools.tool(metadata={"annotations": {"readOnlyHint": False}}, sequential=True, requires_approval=True)
+        async def bot_peer_request_access(ctx: RunContext[RunScope], request: BotPeerRequestCommand) -> BotPeerRequestStatus:
+            """Request or cancel this bot's access to a known target bot.
+
+            Requires Can configure and native human approval. Check request
+            status first for its revision. Before requesting, explain that
+            target reviewers will see this bot, its audience counts, the human
+            requester's sign-in identity and the optional note. If approved,
+            everyone who can use this source bot, now or later (including via
+            other bots), can reach the target's history and granted resources.
+            Set acknowledge_audience only after explaining this disclosure.
+            No access is granted until a different human with Can share on
+            the target approves. Never include secrets in the note.
+            """
+            self.require_request(ctx)
+            return await self.request_edit(ctx.deps, request)
 
         @tools.tool(metadata={"annotations": {"readOnlyHint": True}})
         async def bot_peer_list(ctx: RunContext[RunScope]) -> list[BotPeerAvailable]:
@@ -111,10 +141,19 @@ class BotPeerTools(AbstractCapability[RunScope]):
 
     @staticmethod
     def enabled(scope: RunScope, run_id: str | None) -> bool:
+        return BotPeerTools.requests_enabled(scope, run_id) and bool(scope.bot and scope.bot.peers)
+
+    @staticmethod
+    def requests_enabled(scope: RunScope, run_id: str | None) -> bool:
         return bool(
             scope.bot and scope.bot.audience == "web" and scope.bot.slack is None
-            and scope.bot.peers and run_id == scope.root_run_id
+            and run_id == scope.root_run_id
         )
+
+    @classmethod
+    def require_request(cls, ctx: RunContext[RunScope]) -> None:
+        if not cls.requests_enabled(ctx.deps, ctx.run_id):
+            raise ToolFailed("Bot access requests require the admitted bot's current web task.")
 
     @classmethod
     def require(cls, ctx: RunContext[RunScope]) -> None:
@@ -125,10 +164,24 @@ class BotPeerTools(AbstractCapability[RunScope]):
         enabled = self.enabled(ctx.deps, ctx.run_id)
         if workflow.in_workflow() and not workflow.patched("moyai-bot-peers-v1"):
             enabled = False
-        return [tool for tool in tool_defs if enabled or not tool.name.startswith("bot_peer_")]
+        requests_enabled = self.requests_enabled(ctx.deps, ctx.run_id)
+        if workflow.in_workflow() and not workflow.patched("moyai-bot-peer-requests-v1"):
+            requests_enabled = False
+        return [tool for tool in tool_defs if (
+            requests_enabled if tool.name.startswith("bot_peer_request_")
+            else enabled if tool.name.startswith("bot_peer_") else True
+        )]
 
     def get_toolset(self) -> AbstractToolset[RunScope]:
         return self.tools
+
+    @durable_operation("request_status")
+    async def request_status(self, scope: RunScope, target_id: str) -> BotPeerRequestStatus:
+        return await self.service.request_status(scope, target_id)
+
+    @durable_operation("request_edit")
+    async def request_edit(self, scope: RunScope, body: BotPeerRequestCommand) -> BotPeerRequestStatus:
+        return await self.service.request_edit(scope, body)
 
     @durable_operation("available")
     async def available(self, scope: RunScope) -> list[BotPeerAvailable]:

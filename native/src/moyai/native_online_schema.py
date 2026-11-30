@@ -64,6 +64,7 @@ BOT_USAGE_VERSION = "2026-11-30-bot-usage-v44"
 BOT_INBOX_VERSION = "2026-11-30-bot-inbox-v45"
 BOT_ACCESS_REQUEST_VERSION = "2026-11-30-bot-access-requests-v46"
 BOT_PEER_VERSION = "2026-11-30-bot-peers-v47"
+BOT_PEER_REQUEST_VERSION = "2026-11-30-bot-peer-requests-v48"
 LEDGER = "moyai_native_online_migrations"
 ADDED = frozenset({"moyai_goals", "moyai_goal_turns", "moyai_goal_receipts"})
 PARENTS = ("moyai_sessions", "moyai_turns", "moyai_users")
@@ -689,6 +690,23 @@ def _bot_peer_tables(metadata: MetaData, schema: str) -> None:
     )
 
 
+def _bot_peer_request_tables(metadata: MetaData, schema: str) -> None:
+    Table(
+        "moyai_bot_peer_requests", metadata,
+        Column("id", String(36), primary_key=True),
+        Column("source_bot_id", String(36), ForeignKey(f"{schema}.moyai_bots.id"), nullable=False, index=True),
+        Column("target_bot_id", String(36), nullable=False, index=True),
+        Column("requested_by", String(512), ForeignKey(f"{schema}.moyai_users.id"), nullable=False),
+        Column("state", String(20), nullable=False, index=True),
+        Column("reason", Text, nullable=False),
+        Column("fingerprint", String(64), nullable=False),
+        Column("revision", Integer, nullable=False),
+        Column("created_at", String(40), nullable=False),
+        Column("updated_at", String(40), nullable=False),
+        UniqueConstraint("source_bot_id", "target_bot_id", name="bot_peer_request_identity"), schema=schema,
+    )
+
+
 EXPANSIONS = (
     Expansion(FROM_VERSION, TO_VERSION, ADDED, (), _goal_tables),
     Expansion(TO_VERSION, AUTOMATION_CHAT_VERSION, frozenset({"moyai_product_automation_turns"}), (),
@@ -747,6 +765,8 @@ EXPANSIONS = (
               frozenset({"moyai_bot_access_requests"}), (), _bot_access_request_tables),
     Expansion(BOT_ACCESS_REQUEST_VERSION, BOT_PEER_VERSION,
               frozenset({"moyai_bot_peer_grants"}), (), _bot_peer_tables),
+    Expansion(BOT_PEER_VERSION, BOT_PEER_REQUEST_VERSION,
+              frozenset({"moyai_bot_peer_requests"}), (), _bot_peer_request_tables),
 )
 
 

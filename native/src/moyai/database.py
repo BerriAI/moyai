@@ -144,6 +144,8 @@ class Database:
         self.bot_resources = BotResources(self)
         from .bot_peers import BotPeers
         self.bot_peers = BotPeers(self)
+        from .bot_peer_requests import BotPeerRequests
+        self.bot_peer_requests = BotPeerRequests(self)
         from .bot_execution import BotExecution
         self.bot_execution = BotExecution(self)
         from .bot_slack_installations import BotSlackInstallations

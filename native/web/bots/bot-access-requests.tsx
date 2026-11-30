@@ -5,10 +5,11 @@ import { Checkbox } from "@/components/ui/checkbox"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Textarea } from "@/components/ui/textarea"
 import {
-  decideBotAccessRequest, getBotAccessRequest, getBotAccessRequests, listBotAccessRequests, updateBotAccessRequest,
+  decideBotAccessRequest, getBotAccessRequest, getBotAccessRequests, listBotAccessRequests, listBotPeerAccessRequests, updateBotAccessRequest,
   type BotAccessReview,
 } from "../generated/api"
 import { ReadNotice, ReadState, useBotRead, useBotWrite } from "./bot-state"
+import { BotPeerReviewList } from "./bot-peer-requests"
 
 /** The same screen serves inaccessible, missing and archived target links. */
 export function BotAccessRequestPage({ botId, onGranted, settings = false }: {
@@ -51,20 +52,23 @@ export function BotAccessRequestPage({ botId, onGranted, settings = false }: {
 
 export function BotAccessNotification() {
   const read = useBotRead("creator-access-notifications", async signal => (await listBotAccessRequests({ query: { limit: 1 }, signal })).data)
-  if (!read.data?.total) return read.error ? <ReadNotice error="Access request notifications could not be loaded." retry={read.refresh} /> : null
+  const peers = useBotRead("creator-peer-notifications", async signal => (await listBotPeerAccessRequests({ query: { limit: 1 }, signal })).data)
+  const total = (read.data?.total || 0) + (peers.data?.total || 0)
+  if (!total) return read.error || peers.error ? <ReadNotice error="Access request notifications could not be loaded." retry={() => { read.refresh(); peers.refresh() }} /> : null
   return <div className="bot-access-notification" role="status"><Users aria-hidden="true" />
-    <span>{read.data.total} pending access {read.data.total === 1 ? "request" : "requests"} for bots you created.</span>
+    <span>{total} pending access {total === 1 ? "request" : "requests"} for bots you created.</span>
     <Button variant="outline" size="sm" asChild><a href="#bots/requests">Review requests</a></Button>
   </div>
 }
 
-export function BotAccessRequestsPage() {
+export function BotAccessRequestsPage({ userId }: { userId: string }) {
   const heading = useRef<HTMLHeadingElement>(null)
   useEffect(() => { document.title = "Bot access requests · Moyai"; heading.current?.focus() }, [])
   return <section className="bots-inventory">
-    <header className="bots-heading"><div><h1 ref={heading} tabIndex={-1}>Bot access requests</h1><p>Requests for bots you created. Approvals grant Can use.</p></div>
+    <header className="bots-heading"><div><h1 ref={heading} tabIndex={-1}>Bot access requests</h1><p>Review requests from people and other bots for bots you created.</p></div>
       <Button variant="outline" asChild><a href="#bots"><ArrowLeft />All bots</a></Button></header>
-    <BotAccessReviewList />
+    <BotAccessReviewList userId={userId} />
+    <BotPeerReviewList userId={userId} />
   </section>
 }
 

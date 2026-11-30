@@ -91,7 +91,8 @@ BOT_USAGE_SCHEMA_VERSION = "2026-11-30-bot-usage-v44"
 BOT_INBOX_SCHEMA_VERSION = "2026-11-30-bot-inbox-v45"
 BOT_ACCESS_REQUEST_SCHEMA_VERSION = "2026-11-30-bot-access-requests-v46"
 BOT_PEER_SCHEMA_VERSION = "2026-11-30-bot-peers-v47"
-PRODUCT_SCHEMA_VERSION = BOT_PEER_SCHEMA_VERSION
+BOT_PEER_REQUEST_SCHEMA_VERSION = "2026-11-30-bot-peer-requests-v48"
+PRODUCT_SCHEMA_VERSION = BOT_PEER_REQUEST_SCHEMA_VERSION
 RECEIPTS = "moyai_app_schema_versions"
 GRANT_TABLE = "moyai_product_turn_authority"
 GRANT_TRIGGER = "moyai_product_grant_immutable"
@@ -207,6 +208,7 @@ MIGRATIONS = (
     (BOT_INBOX_SCHEMA_VERSION, frozenset({"moyai_bot_inbox_notices", "moyai_bot_inbox_preferences"})),
     (BOT_ACCESS_REQUEST_SCHEMA_VERSION, frozenset({"moyai_bot_access_requests"})),
     (BOT_PEER_SCHEMA_VERSION, frozenset({"moyai_bot_peer_grants"})),
+    (BOT_PEER_REQUEST_SCHEMA_VERSION, frozenset({"moyai_bot_peer_requests"})),
 )
 
 # Existing tables can gain reviewed plain nullable columns without changing

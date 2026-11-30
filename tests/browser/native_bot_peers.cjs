@@ -25,6 +25,7 @@ async function open(t, { width = 1440, theme = "dark", incoming = false } = {}) 
   await page.addInitScript(value => localStorage.setItem("moyai-appearance", value), theme);
   await page.route(/\/api\/bots(?:\/|$|\?)/, async route => {
     const req = route.request(), url = new URL(req.url()), path = url.pathname;
+    if (path.endsWith("/peer-access-requests") || path.endsWith("/peer-requests")) return route.fulfill({ json: { items: [], next_cursor: null, total: 0 } });
     if (path.includes("/peers")) {
       if (state.status !== 200) return route.fulfill({ status: state.status, json: { detail: "Bot access unavailable." } });
       if (req.method() !== "GET") {
