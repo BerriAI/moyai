@@ -13,6 +13,11 @@ async function open(t, route = "bots/bot-one/general", width = 1440, theme = "da
   const state = {
     status: 200, writes: [], instructions: "Ask before publishing.",
     models: { coordinator_model: "test", child_model: null, available_models: ["test", "coordinator", "child"] },
+    memoryScope: "a".repeat(64),
+    memories: {
+      "MEMORY.md": { content: "Release notes belong to the bot.", version: "1", truncated: false },
+      "projects/release.md": { content: "Run the release checks before publishing.", version: "2", truncated: false },
+    },
     grants: [],
     slack: { configured: false, connected: false, app_id: null, team_id: null, team_name: null, bot_user_id: null,
       selected_channels: [], setup_available: true, sender_policy: "people_with_access", provisioning: "manifest_oauth" },
@@ -39,6 +44,30 @@ async function open(t, route = "bots/bot-one/general", width = 1440, theme = "da
     const url = new URL(request.request().url()), method = request.request().method();
     const json = (data, status = state.status) => request.fulfill({ status, json: data });
     if (state.status !== 200) return json({ detail: state.status === 403 ? "Access removed." : "Temporarily unavailable." });
+    if (url.pathname.includes("/memory")) {
+      if (!state.bot.permissions.can_use) return json({ detail: "You cannot use this bot." }, 403);
+      if (url.pathname.endsWith("/delete")) {
+        const edit = request.request().postDataJSON();
+        state.writes.push(edit);
+        if (!state.bot.permissions.can_configure) return json({ detail: "Configure access required." }, 403);
+        if (edit.scope_id !== state.memoryScope || edit.version !== state.memories[edit.path]?.version) {
+          return json({ detail: "This memory file changed. Refresh and review it before deleting." }, 409);
+        }
+        delete state.memories[edit.path];
+        return json({ deleted: true, replayed: false });
+      }
+      if (url.pathname.endsWith("/file")) {
+        if (state.memoryScope !== url.searchParams.get("scope_id")) return json({ detail: "Memory access changed. Refresh its files." }, 409);
+        const name = url.searchParams.get("path"), file = state.memories[name];
+        const result = file ? { ...file, scope_id: state.memoryScope, path: name } : { detail: "This memory file no longer exists." };
+        if (state.memoryGate) await state.memoryGate;
+        return json(result, file ? 200 : 404);
+      }
+      return json({
+        scope_id: state.memoryScope, paths: Object.keys(state.memories).filter(name => name.startsWith(url.searchParams.get("prefix") || "")),
+        truncated: false, can_delete: state.bot.permissions.can_configure,
+      });
+    }
     if (url.pathname.endsWith("/models")) {
       if (method === "PUT") {
         const edit = request.request().postDataJSON();
@@ -101,7 +130,7 @@ async function open(t, route = "bots/bot-one/general", width = 1440, theme = "da
     return json(state.bot);
   });
   await page.goto(fixture.base + "/#" + route);
-  await page.getByRole("heading", { name: route === "bots" ? "Bots" : route.endsWith("/models") ? "Agent models" : route.endsWith("/slack") ? "Slack" : /\/(?:access|sharing)$/.test(route) ? "Sharing" : "General", exact: true }).waitFor();
+  await page.getByRole("heading", { name: route === "bots" ? "Bots" : route.endsWith("/memory") ? "Memory" : route.endsWith("/models") ? "Agent models" : route.endsWith("/slack") ? "Slack" : /\/(?:access|sharing)$/.test(route) ? "Sharing" : "General", exact: true }).waitFor();
   return { page, state };
 }
 
@@ -392,6 +421,92 @@ test("bot models save independently with keyboard selection and preserve stale d
   assert.equal(await page.getByRole("button", { name: "Save models" }).isEnabled(), false);
   await page.getByRole("button", { name: "Load latest models" }).click();
   assert.equal(await child.innerText(), "Same as coordinator");
+});
+
+test("bot memory filters, reads inert content, cancels and deletes the reviewed version", async t => {
+  const { page, state } = await open(t, "bots/bot-one/memory");
+  await page.getByRole("button", { name: "MEMORY.md", exact: true }).click();
+  const contents = page.getByLabel("Contents of MEMORY.md");
+  await contents.waitFor();
+  assert.equal(await contents.innerText(), "Release notes belong to the bot.");
+  const trigger = page.getByRole("button", { name: "Delete file", exact: true });
+  await trigger.click();
+  const dialog = page.getByRole("dialog", { name: "Delete saved file?" });
+  await dialog.getByText(/running sessions can save/).waitFor();
+  await page.keyboard.press("Escape");
+  await dialog.waitFor({ state: "hidden" });
+  assert.equal(state.writes.length, 0);
+  await page.waitForFunction(el => document.activeElement === el, await trigger.elementHandle());
+  await trigger.click();
+  await dialog.getByRole("button", { name: "Delete saved file", exact: true }).click();
+  await page.getByRole("status").filter({ hasText: "Saved file deleted." }).waitFor();
+  assert.equal(state.writes.length, 1);
+  assert.equal(state.writes[0].path, "MEMORY.md");
+  assert.equal(state.writes[0].version, "1");
+  assert.equal(state.writes[0].scope_id, state.memoryScope);
+  assert.ok(state.writes[0].request_key);
+  await page.getByRole("textbox", { name: "Filter memory by path prefix" }).fill("no-matches/");
+  await page.getByRole("button", { name: "Filter", exact: true }).click();
+  await page.getByRole("heading", { name: "No matching files" }).waitFor();
+  await page.getByRole("button", { name: "Clear filter" }).click();
+  await page.getByRole("button", { name: "projects/release.md", exact: true }).waitFor();
+});
+
+test("bot memory rejects stale deletion and clears protected content when scope changes", async t => {
+  const { page, state } = await open(t, "bots/bot-one/memory");
+  await page.getByRole("button", { name: "MEMORY.md", exact: true }).click();
+  await page.getByRole("button", { name: "Delete file", exact: true }).click();
+  state.memories["MEMORY.md"] = { content: "New note", version: "3", truncated: false };
+  await page.getByRole("button", { name: "Delete saved file", exact: true }).click();
+  await page.getByRole("alert").filter({ hasText: "changed" }).waitFor();
+  assert.equal(state.memories["MEMORY.md"].content, "New note");
+  await page.getByRole("button", { name: "Cancel", exact: true }).click();
+  await page.getByLabel("Contents of MEMORY.md").filter({ hasText: "New note" }).waitFor();
+  state.memoryScope = "b".repeat(64);
+  state.memories = {};
+  await refresh(page);
+  await page.getByRole("heading", { name: "No saved memories yet" }).waitFor();
+  assert.equal(await page.getByLabel("Contents of MEMORY.md").count(), 0);
+});
+
+test("bot memory permission loss closes deletion and clears stale asynchronous reads", async t => {
+  const { page, state } = await open(t, "bots/bot-one/memory");
+  await page.getByRole("button", { name: "MEMORY.md", exact: true }).click();
+  await page.getByRole("button", { name: "Delete file", exact: true }).click();
+  state.bot.permissions.can_configure = false;
+  await refresh(page);
+  await page.getByRole("dialog").waitFor({ state: "hidden" });
+  assert.equal(await page.getByRole("button", { name: "Delete file", exact: true }).count(), 0);
+  await page.getByLabel("Contents of MEMORY.md").waitFor();
+  let release;
+  state.memoryGate = new Promise(resolve => { release = resolve; });
+  await refresh(page);
+  state.bot.permissions.can_use = false;
+  await refresh(page);
+  await page.getByRole("alert").filter({ hasText: "do not have permission" }).waitFor();
+  release();
+  assert.equal(await page.getByLabel("Contents of MEMORY.md").count(), 0);
+  assert.equal(state.writes.length, 0);
+});
+
+for (const theme of ["dark", "light"]) for (const width of [1440, 768, 320]) test(`bot memory fits at ${width}px in ${theme}`, async t => {
+  const { page, state } = await open(t, "bots/bot-one/memory", width, theme);
+  const name = "projects/" + "long-filename-".repeat(12) + ".md";
+  state.memories[name] = { content: "<script>Not executable</script>\n" + "long-text-".repeat(300), version: "3", truncated: true };
+  await refresh(page);
+  await page.getByRole("button", { name, exact: true }).click();
+  const content = page.getByLabel(`Contents of ${name}`);
+  await content.waitFor();
+  assert.equal(await content.locator("script").count(), 0);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  await page.getByRole("button", { name: "Delete file", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Delete saved file?" });
+  await dialog.waitFor();
+  assert.equal(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth), true);
+  if (process.env.MOYAI_UI_CAPTURE_DIR) {
+    await fs.mkdir(process.env.MOYAI_UI_CAPTURE_DIR, { recursive: true });
+    await page.screenshot({ path: path.join(process.env.MOYAI_UI_CAPTURE_DIR, `bot-memory-${width}-${theme}.png`), fullPage: true });
+  }
 });
 
 test("bot models clear on configure revocation and reject disabled catalog choices", async t => {

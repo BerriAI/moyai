@@ -1,6 +1,6 @@
 """Authenticated bot controls. Runtime authority stays in the bot service."""
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Query, Request
 
 from .api_views import SessionSummary, TurnView, session_view, turn_view
 from .bot_contracts import (
@@ -15,12 +15,17 @@ from .bot_contracts import (
     BotList,
     BotMemberEdit,
     BotMemberRemove,
+    BotMemoryDelete,
+    BotMemoryDeleted,
+    BotMemoryFile,
+    BotMemoryFiles,
     BotModels,
     BotModelsEdit,
     BotSettings,
     BotSharing,
     BotSummary,
 )
+from .bot_memory_library import BotMemoryLibrary
 from .contracts import NewMessage
 from .models import User
 
@@ -29,6 +34,7 @@ def routes(runtime, actor) -> APIRouter:
     router = APIRouter()
     bots = runtime.database.bots
     resources = runtime.database.bot_resources
+    memory = BotMemoryLibrary(runtime.database, runtime.stores)
 
     @router.post("/api/bots/{bot_id}/conversation", operation_id="openBotConversation")
     async def conversation(bot_id: str, user: User = Depends(actor)) -> SessionSummary:
@@ -79,6 +85,25 @@ def routes(runtime, actor) -> APIRouter:
     @router.put("/api/bots/{bot_id}/models", operation_id="setBotModels")
     async def set_models(bot_id: str, body: BotModelsEdit, user: User = Depends(actor)) -> BotModels:
         return await bots.set_models(user, bot_id, body)
+
+    @router.get("/api/bots/{bot_id}/memory", operation_id="listBotMemory")
+    async def memory_files(
+        bot_id: str, prefix: str = Query(default="", max_length=1024), user: User = Depends(actor),
+    ) -> BotMemoryFiles:
+        return await memory.listing(user, bot_id, prefix)
+
+    @router.get("/api/bots/{bot_id}/memory/file", operation_id="getBotMemoryFile")
+    async def memory_file(
+        bot_id: str, path: str = Query(min_length=1, max_length=1024),
+        scope_id: str = Query(pattern=r"^[0-9a-f]{64}$"), user: User = Depends(actor),
+    ) -> BotMemoryFile:
+        return await memory.read(user, bot_id, path, scope_id)
+
+    @router.post("/api/bots/{bot_id}/memory/delete", operation_id="deleteBotMemoryFile")
+    async def delete_memory_file(
+        bot_id: str, body: BotMemoryDelete, user: User = Depends(actor),
+    ) -> BotMemoryDeleted:
+        return await memory.delete(user, bot_id, body)
 
     @router.post("/api/bots/{bot_id}/control", operation_id="controlBot")
     async def control(bot_id: str, body: BotControl, user: User = Depends(actor)) -> BotSummary:

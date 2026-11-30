@@ -89,6 +89,33 @@ class BotModelsEdit(BotInput):
     child_model: str | None = Field(max_length=200)
 
 
+class BotMemoryFiles(BotOutput):
+    scope_id: str
+    paths: list[str]
+    truncated: bool
+    can_delete: bool
+
+
+class BotMemoryFile(BotOutput):
+    scope_id: str
+    path: str
+    content: str
+    version: str
+    truncated: bool
+
+
+class BotMemoryDelete(BotInput):
+    scope_id: str = Field(pattern=r"^[0-9a-f]{64}$")
+    path: str = Field(min_length=1, max_length=1024)
+    version: str = Field(min_length=1, max_length=200)
+    request_key: str = Field(min_length=1, max_length=100)
+
+
+class BotMemoryDeleted(BotOutput):
+    deleted: bool
+    replayed: bool
+
+
 class BotMember(BotOutput):
     user_id: str
     name: str

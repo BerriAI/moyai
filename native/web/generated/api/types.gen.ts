@@ -2947,6 +2947,90 @@ export type BotMemberRemove = {
 };
 
 /**
+ * BotMemoryDelete
+ */
+export type BotMemoryDelete = {
+    /**
+     * Path
+     */
+    path: string;
+    /**
+     * Request Key
+     */
+    request_key: string;
+    /**
+     * Scope Id
+     */
+    scope_id: string;
+    /**
+     * Version
+     */
+    version: string;
+};
+
+/**
+ * BotMemoryDeleted
+ */
+export type BotMemoryDeleted = {
+    /**
+     * Deleted
+     */
+    deleted: boolean;
+    /**
+     * Replayed
+     */
+    replayed: boolean;
+};
+
+/**
+ * BotMemoryFile
+ */
+export type BotMemoryFile = {
+    /**
+     * Content
+     */
+    content: string;
+    /**
+     * Path
+     */
+    path: string;
+    /**
+     * Scope Id
+     */
+    scope_id: string;
+    /**
+     * Truncated
+     */
+    truncated: boolean;
+    /**
+     * Version
+     */
+    version: string;
+};
+
+/**
+ * BotMemoryFiles
+ */
+export type BotMemoryFiles = {
+    /**
+     * Can Delete
+     */
+    can_delete: boolean;
+    /**
+     * Paths
+     */
+    paths: Array<string>;
+    /**
+     * Scope Id
+     */
+    scope_id: string;
+    /**
+     * Truncated
+     */
+    truncated: boolean;
+};
+
+/**
  * BotModels
  */
 export type BotModels = {
@@ -13828,6 +13912,110 @@ export type RemoveBotMemberResponses = {
 };
 
 export type RemoveBotMemberResponse = RemoveBotMemberResponses[keyof RemoveBotMemberResponses];
+
+export type ListBotMemoryData = {
+    body?: never;
+    path: {
+        /**
+         * Bot Id
+         */
+        bot_id: string;
+    };
+    query?: {
+        /**
+         * Prefix
+         */
+        prefix?: string;
+    };
+    url: '/api/bots/{bot_id}/memory';
+};
+
+export type ListBotMemoryErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ListBotMemoryError = ListBotMemoryErrors[keyof ListBotMemoryErrors];
+
+export type ListBotMemoryResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotMemoryFiles;
+};
+
+export type ListBotMemoryResponse = ListBotMemoryResponses[keyof ListBotMemoryResponses];
+
+export type DeleteBotMemoryFileData = {
+    body: BotMemoryDelete;
+    path: {
+        /**
+         * Bot Id
+         */
+        bot_id: string;
+    };
+    query?: never;
+    url: '/api/bots/{bot_id}/memory/delete';
+};
+
+export type DeleteBotMemoryFileErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type DeleteBotMemoryFileError = DeleteBotMemoryFileErrors[keyof DeleteBotMemoryFileErrors];
+
+export type DeleteBotMemoryFileResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotMemoryDeleted;
+};
+
+export type DeleteBotMemoryFileResponse = DeleteBotMemoryFileResponses[keyof DeleteBotMemoryFileResponses];
+
+export type GetBotMemoryFileData = {
+    body?: never;
+    path: {
+        /**
+         * Bot Id
+         */
+        bot_id: string;
+    };
+    query: {
+        /**
+         * Path
+         */
+        path: string;
+        /**
+         * Scope Id
+         */
+        scope_id: string;
+    };
+    url: '/api/bots/{bot_id}/memory/file';
+};
+
+export type GetBotMemoryFileErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type GetBotMemoryFileError = GetBotMemoryFileErrors[keyof GetBotMemoryFileErrors];
+
+export type GetBotMemoryFileResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotMemoryFile;
+};
+
+export type GetBotMemoryFileResponse = GetBotMemoryFileResponses[keyof GetBotMemoryFileResponses];
 
 export type CreateBotMessageData = {
     body: NewMessage;
