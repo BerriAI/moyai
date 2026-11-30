@@ -1,7 +1,5 @@
 """Serializable bot authority. Only admission may issue these references."""
 
-from __future__ import annotations
-
 import hashlib
 import json
 from dataclasses import dataclass
@@ -19,7 +17,7 @@ class BotConnectionAuthority:
     revision: int
 
 
-def bot_grants_key(grants: list[Grant], resources: list[BotConnectionAuthority]) -> str:
+def bot_grants_key(grants: list["Grant"], resources: list[BotConnectionAuthority]) -> str:
     """One stable identity for runtime and human access to a bot's saved context."""
     return hashlib.sha256(json.dumps([
         sorted((grant.id, grant.revision) for grant in grants),
