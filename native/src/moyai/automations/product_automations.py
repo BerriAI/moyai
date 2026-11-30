@@ -734,16 +734,18 @@ class ProductAutomationService:
     ) -> tuple[list[str], dict]:
         """Select one bounded cohort while the existing admission writer is held.
 
-        Only committed admissions consume a cohort. The occurrence receipt and
-        turn retain the selection across retries, failures and process restarts.
+        Only committed scheduled/manual admissions consume a cohort. Account
+        hints select one account independently and never advance pool rotation.
+        The receipt retains the selection across retries, failures and restarts.
         """
         if definition.attention_mode != "discovery" or len(connections) <= DISCOVERY_BATCH_SIZE:
             return connections, workspace
         from ..database import grant_fingerprint
+        from .product_automation_attention_events import PROVIDER as ATTENTION_HINT_PROVIDER
 
         admitted = await db.scalar(select(func.count()).select_from(Occurrence).where(
             Occurrence.automation_id == binding.id, Occurrence.generation == binding.generation,
-            Occurrence.turn_id.is_not(None),
+            Occurrence.turn_id.is_not(None), Occurrence.trigger_id != ATTENTION_HINT_PROVIDER,
         ))
         pool = sorted(connections)
         batches = (len(pool) + DISCOVERY_BATCH_SIZE - 1) // DISCOVERY_BATCH_SIZE

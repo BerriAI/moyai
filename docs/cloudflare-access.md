@@ -32,6 +32,15 @@ Slack signature verification. Automation exceptions apply only to configured
 individual webhook paths. Never bypass Access for all `/api/*` or `/hooks/*`.
 Provider OAuth callbacks and all new paths need their actual deployed policies.
 
+Google change receivers use provider authentication rather than an employee
+assertion. When enabling them, configure only their exact deployed paths in
+`CLOUDFLARE_ACCESS_WEBHOOK_PATHS` and the corresponding edge policy:
+`/hooks/dot/gmail` and `/hooks/dot/google-calendar`. The edge policy and public
+receiver URLs must also include any app base path.
+Gmail still verifies the Google-signed Pub/Sub sender and exact audience;
+Calendar still verifies its saved channel token and provider resource ID.
+Keep the UI private and the separate broker ingress limited to broker routes.
+
 During the maintenance release, preserve both source and candidate routing.
 After activation verify an approved employee reaches the same account, a missing
 or wrong-audience assertion is rejected, an unapproved identity is blocked,

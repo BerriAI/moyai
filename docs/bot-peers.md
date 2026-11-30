@@ -50,7 +50,7 @@ design choices, not claims about undocumented Devin behavior.
 
 SDK tool-call identity and source-turn identity deduplicate sends across targets
 and changed arguments. Administration takes bot locks in stable ID order.
-The source actor lock serializes concurrent peer inputs. Schema v47 registers the
+The source actor lock serializes concurrent peer inputs. Schema v49 registers the
 same table in the explicit migrations and frozen online expansion plan.
 
 Peer references participate in the existing context and memory namespace key.
