@@ -46,6 +46,7 @@ from temporalio.common import RetryPolicy
 
 from . import private_instructions
 from .artifacts import artifact_capability
+from .bot_inbox_tools import BotInboxTools
 from .bot_instructions import BotInstructions
 from .bot_memory import BotMemoryStore
 from .browser import browser_capability
@@ -414,6 +415,7 @@ def make_agent(
             authority,
             private_instructions.PrivateInstructions(database),
             BotInstructions(database),
+            BotInboxTools(database),
             DotInstructions(database),
             DotTools(database, dot_automations),
             InteractiveDelegation(database),

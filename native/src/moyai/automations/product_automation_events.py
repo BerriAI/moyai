@@ -273,7 +273,7 @@ class ProductAutomationEvents:
         principal = await service.identity.require_current(grant)
         async with service.database.sessions() as db:
             row = await service._row(db, identity)
-            service._owner(row, principal)
+            await service._owner(db, row, principal)
             definition = _definition(row)
             keys = await self._webhooks(db, identity)
             providers = []
@@ -316,7 +316,7 @@ class ProductAutomationEvents:
             await service._writer(db)
             principal = await service.identity.authorize_admission(db, grant)
             row = await service._row(db, identity)
-            service._owner(row, principal)
+            await service._owner(db, row, principal)
             definition = _definition(row)
             providers = {t.event.provider for t in definition.triggers if t.event} - {"slack", "session"}
             if body.provider not in providers:
@@ -383,7 +383,7 @@ class ProductAutomationEvents:
             await service._writer(db)
             principal = await service.authorize_tool(scope, run_id, db=db)
             row = await service._row(db, request.automation_id)
-            service._owner(row, principal)
+            await service._owner(db, row, principal)
             definition = _definition(row)
             service._tool_target(scope, definition)
             providers = {t.event.provider for t in definition.triggers if t.event} - {"slack", "session"}
@@ -420,7 +420,7 @@ class ProductAutomationEvents:
         principal = await self.service.identity.require_current(grant)
         async with self.service.database.sessions() as db:
             row = await self.service._row(db, identity)
-            self.service._owner(row, principal)
+            await self.service._owner(db, row, principal)
             definition = _definition(row)
             if body.provider not in {t.event.provider for t in definition.triggers if t.event}:
                 raise HTTPException(422, "Choose a configured event provider.")

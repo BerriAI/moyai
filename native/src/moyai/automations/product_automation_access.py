@@ -107,8 +107,8 @@ class ProductAutomationAccess:
                 if identity not in targets and (occurrence is None or occurrence.automation_id != identity):
                     raise HTTPException(403, "Read history only for this execution's automation targets.")
             row = await self.service._row(db, identity)
-            self.service._owner(row, principal)
-            self.service._readable(row, principal, visibility=scope.authority.visibility)
+            await self.service._owner(db, row, principal)
+            await self.service._readable(db, row, principal, visibility=scope.authority.visibility)
         return principal.grant
 
     async def history(self, scope: RunScope, run_id: str | None, identity: str, *, cursor: str, limit: int) -> dict:
@@ -143,7 +143,7 @@ class ProductAutomationAccess:
                 return await self.claim(db, scope, source, request.item_key, effect, attempt)
             identity = request.automation_id
             row = await service._row(db, identity)
-            service._owner(row, principal)
+            await service._owner(db, row, principal)
             service._tool_target(scope, _definition(row))
             if action == "grant":
                 # No automated/delegated call may create owner authority.

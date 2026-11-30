@@ -295,6 +295,12 @@ class ProductInferenceService:
                 ))
                 if self.settings.max_agent_iterations and (count or 0) >= self.settings.max_agent_iterations * 3:
                     raise InferenceAdmissionError("This turn reached its product model request limit.")
+                if bot is not None:
+                    from .bot_usage import BotUsageService
+
+                    # Bot authorization holds the same row lock as budget edits.
+                    # This covers coordinators, children and every transport.
+                    await BotUsageService(self.database).check(db, bot[0].bot_id)
                 # A runtime settings/key change while waiting cannot bind another scope.
                 if self.validate_request(request, capture) != (gateway, key_hash):
                     raise InferenceAdmissionError("The inference policy changed during admission.")

@@ -88,10 +88,11 @@ class BotResources:
 
     async def resolve(
         self, db: AsyncSession, bot_id: str, references: list[BotConnectionAuthority], *, audience: str = "web",
+        for_execution: bool = True,
     ) -> list[ResolvedBotConnection]:
         """Return only captured grants; regranting never revives an old receipt."""
         bot = await db.get(Bot, bot_id, populate_existing=True)
-        if bot is None or bot.state != "active":
+        if bot is None or (for_execution and bot.state != "active"):
             raise PermissionError("The bot is not active.")
         if len({item.id for item in references}) != len(references):
             raise PermissionError("Duplicate bot connection authority.")

@@ -9,9 +9,8 @@ import hashlib
 import re
 
 CORE_IDENTITY = "pydantic-v1"
-# Bot inputs freeze independent coordinator/child model choices at admission.
-# All roles must honor the captured choices, including resumed/delegated work.
-NATIVE_PROTOCOL_REVISION = 19
+# Bot inbox adds a replay-gated SDK tool and its durable notice receipts.
+NATIVE_PROTOCOL_REVISION = 25
 FRAMEWORK_VERSIONS = {
     "pydantic-ai": "2.55.0",
     "pydantic-ai-harness": "0.55.0",
