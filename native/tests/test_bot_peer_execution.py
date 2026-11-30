@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+from itertools import pairwise
 from uuid import UUID
 
 import pytest
@@ -213,7 +214,7 @@ async def test_result_follows_approval_continuations_but_not_later_human_work(ru
 async def test_peer_causal_path_stops_at_eight_distinct_bots(runtime, actor):
     bots, peers = runtime.database.bots, runtime.database.bot_peers
     chain = [(await create(runtime, actor, f"chain-{index}")).bot for index in range(9)]
-    for source, target in zip(chain, chain[1:]):
+    for source, target in pairwise(chain):
         await peers.add(actor, source.id, grant(
             await bots.read(actor, source.id), await bots.read(actor, target.id),
         ))
