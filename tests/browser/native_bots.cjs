@@ -68,6 +68,7 @@ async function open(t, route = "bots/bot-one/general", width = 1440, theme = "da
         const grant = {
           id: "grant-one", bot_id: state.bot.id, connection_id: edit.connection_id, name: "Release repository", kind: "github",
           giver_id: "viewer", giver_name: "Alex Example", read_only: edit.read_only, require_approval: edit.require_approval,
+          slack_allowed: edit.slack_allowed,
           allowed_tools: null, revision: 1, status: "available", can_revoke: true,
           created_at: state.bot.created_at, updated_at: state.bot.updated_at,
         };
@@ -150,6 +151,22 @@ test("Bot connection grants require acknowledgement and preserve selected limits
   assert.equal(state.writes[0].read_only, false);
   assert.equal(state.writes[0].require_approval, true);
   assert.equal(state.writes[0].connection_id, "connection-one");
+  assert.equal(state.writes[0].slack_allowed, false);
+  await page.getByText("Available in web chat only", { exact: true }).waitFor();
+});
+
+test("Slack account access requires separate consent and discloses the channel audience", async t => {
+  const { page, state } = await open(t, "bots/bot-one/access");
+  const dialog = await addConnectionDialog(page);
+  const consent = dialog.getByRole("checkbox", { name: "Allow use in Slack", exact: false });
+  assert.equal(await consent.isChecked(), false);
+  await dialog.getByText(/including people without Moyai access/).waitFor();
+  await consent.check();
+  await dialog.getByRole("checkbox", { name: "I understand", exact: false }).check();
+  await dialog.getByRole("button", { name: "Grant access" }).click();
+  await dialog.waitFor({ state: "hidden" });
+  assert.equal(state.writes[0].slack_allowed, true);
+  await page.getByText("Available in web chat and enabled Slack conversations", { exact: true }).waitFor();
 });
 
 test("Open connection grants close on configure loss and stale drafts cannot save", async t => {

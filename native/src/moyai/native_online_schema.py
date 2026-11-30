@@ -56,6 +56,7 @@ BOT_VERSION = "2026-11-28-bots-v36"
 BOT_RESOURCE_VERSION = "2026-11-28-bot-resources-v37"
 BOT_EXECUTION_VERSION = "2026-11-28-bot-execution-v38"
 BOT_SLACK_VERSION = "2026-11-28-bot-slack-v39"
+BOT_SLACK_EXECUTION_VERSION = "2026-11-28-bot-slack-execution-v40"
 LEDGER = "moyai_native_online_migrations"
 ADDED = frozenset({"moyai_goals", "moyai_goal_turns", "moyai_goal_receipts"})
 PARENTS = ("moyai_sessions", "moyai_turns", "moyai_users")
@@ -565,6 +566,27 @@ def _bot_slack_tables(metadata: MetaData, schema: str) -> None:
     )
 
 
+def _bot_slack_execution_tables(metadata: MetaData, schema: str) -> None:
+    metadata.tables[f"{schema}.moyai_bot_connection_grants"].append_column(
+        Column("slack_allowed", Boolean, nullable=True),
+    )
+    Table(
+        "moyai_bot_slack_threads", metadata,
+        Column("id", String(36), primary_key=True),
+        Column("installation_id", String(36), ForeignKey(f"{schema}.moyai_bot_slack_apps.id"),
+               nullable=False, index=True),
+        Column("generation", Integer, nullable=False),
+        Column("app_id", String(100), nullable=False),
+        Column("team_id", String(100), nullable=False),
+        Column("channel_id", String(100), nullable=False),
+        Column("thread_ts", String(50), nullable=False),
+        Column("session_id", String(36), ForeignKey(f"{schema}.moyai_sessions.id"), nullable=False, unique=True),
+        Column("created_at", String(40), nullable=False),
+        UniqueConstraint("installation_id", "generation", "channel_id", "thread_ts",
+                         name="bot_slack_thread_identity"), schema=schema,
+    )
+
+
 EXPANSIONS = (
     Expansion(FROM_VERSION, TO_VERSION, ADDED, (), _goal_tables),
     Expansion(TO_VERSION, AUTOMATION_CHAT_VERSION, frozenset({"moyai_product_automation_turns"}), (),
@@ -606,6 +628,8 @@ EXPANSIONS = (
     Expansion(BOT_EXECUTION_VERSION, BOT_SLACK_VERSION, frozenset({
         "moyai_bot_slack_apps", "moyai_bot_slack_authorizations",
     }), (), _bot_slack_tables),
+    Expansion(BOT_SLACK_VERSION, BOT_SLACK_EXECUTION_VERSION, frozenset({"moyai_bot_slack_threads"}),
+              (("moyai_bot_connection_grants", "slack_allowed"),), _bot_slack_execution_tables),
 )
 
 

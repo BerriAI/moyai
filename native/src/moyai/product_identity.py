@@ -499,6 +499,18 @@ class ProductIdentityAdapter:
         self, db: AsyncSession, grant: ProductGrant | ProductPrincipal | None,
     ) -> ProductPrincipal:
         grant = self._grant(grant)
+        await self.admission_gate(db)
+        principal = await self._current(db, grant.user_id, await self._native_controls(grant.user_id, db))
+        if not hmac.compare_digest(principal.authority_version, grant.authority_version):
+            raise HTTPException(401, "Product authority changed before admission.")
+        return principal
+
+    async def admission_gate(self, db: AsyncSession) -> None:
+        """Hold the canonical writer fence on the caller's native transaction.
+
+        This is coordination, not a grant. Transport adapters still need their
+        own authenticated source and live individual relationship checks.
+        """
         bind = db.get_bind()
         source = self.source_engine.url
         target = bind.engine.url
@@ -526,10 +538,6 @@ class ProductIdentityAdapter:
             # The caller's transaction rolls back. Never retry a mutation or
             # turn contention into missing permission or an empty inventory.
             raise ProductAuthorityBusy("Account access is busy. Try again shortly.") from None
-        principal = await self._current(db, grant.user_id, await self._native_controls(grant.user_id, db))
-        if not hmac.compare_digest(principal.authority_version, grant.authority_version):
-            raise HTTPException(401, "Product authority changed before admission.")
-        return principal
 
     async def read_native_user(self, db: AsyncSession, principal: ProductPrincipal) -> User | None:
         """Use authenticated authority without updating the native profile cache."""

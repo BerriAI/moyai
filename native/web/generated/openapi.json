@@ -5060,6 +5060,10 @@
             "title": "Revision",
             "type": "integer"
           },
+          "slack_allowed": {
+            "title": "Slack Allowed",
+            "type": "boolean"
+          },
           "status": {
             "enum": [
               "available",
@@ -5084,6 +5088,7 @@
           "giver_name",
           "read_only",
           "require_approval",
+          "slack_allowed",
           "allowed_tools",
           "revision",
           "status",
@@ -5142,6 +5147,11 @@
             "minimum": 1.0,
             "title": "Revision",
             "type": "integer"
+          },
+          "slack_allowed": {
+            "default": false,
+            "title": "Slack Allowed",
+            "type": "boolean"
           }
         },
         "required": [

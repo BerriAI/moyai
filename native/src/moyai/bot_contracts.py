@@ -116,6 +116,7 @@ class BotConnectionAdd(BotInput):
     require_approval: bool = True
     allowed_tools: list[str] | None = Field(default=None, max_length=200)
     acknowledge_access: bool = False
+    slack_allowed: bool = False
 
     @model_validator(mode="after")
     def valid_tools(self):
@@ -141,6 +142,7 @@ class BotConnectionAccess(BotOutput):
     giver_name: str
     read_only: bool
     require_approval: bool
+    slack_allowed: bool
     allowed_tools: list[str] | None
     revision: int
     status: Literal["available", "unavailable", "revoked"]

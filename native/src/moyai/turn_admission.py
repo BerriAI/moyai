@@ -129,6 +129,7 @@ class TurnAdmission:
                 raise HTTPException(401, "Your access changed. Sign in again.")
             mission = await self.database.swarms.admit(transaction, actor, session_id, body, generated=swarm_generated)
             session = await (self.database.execution_session if swarm_generated or delegated_authority is not None
+                             or (bot_input is not None and bot_input.authority.slack is not None)
                              else self.database.allowed_session)(transaction, session_id, actor)
             locked = await transaction.scalar(update(Session).where(
                 Session.id == session_id, Session.deleted.is_(False),

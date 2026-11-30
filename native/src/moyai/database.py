@@ -145,6 +145,8 @@ class Database:
         self.bot_execution = BotExecution(self)
         from .bot_slack_installations import BotSlackInstallations
         self.bot_slack = BotSlackInstallations(self)
+        from .bot_slack_inputs import BotSlackInputs
+        self.bot_slack_inputs = BotSlackInputs(self)
         self.admission = TurnAdmission(self)
         if settings.sqlalchemy_url.startswith("sqlite"):
             @event.listens_for(self.engine.sync_engine, "connect")
@@ -343,6 +345,13 @@ class Database:
     async def check_source_audience(
         self, db: AsyncSession, session: Session, actor: User, *, metadata_only: bool = False,
     ) -> None:
+        if session.surface == "bot":
+            from .bot_execution_models import BotSession
+            bot = await db.get(BotSession, session.id)
+            if bot is None or bot.audience != "web":
+                # Web bot sharing does not establish membership in a Slack
+                # channel/DM, including for managed children of that source.
+                raise HTTPException(404, "Open this bot conversation in its original Slack thread.")
         delegated = await db.get(DelegatedSession, session.id)
         member = await db.get(SwarmMember, session.id) if session.surface == "slack" else None
         parent_id = delegated.parent_session_id if delegated else member.mission_id if member else None

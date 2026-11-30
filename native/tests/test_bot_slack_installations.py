@@ -28,6 +28,7 @@ async def slack_sdk(runtime, monkeypatch):
     state = SimpleNamespace(
         calls=[], oauth_overrides={}, auth_overrides={}, error=None,
         rotation_entered=asyncio.Event(), rotation_release=asyncio.Event(), hold_rotation=False,
+        messages=[], post_mode="confirmed", post_entered=asyncio.Event(), post_release=asyncio.Event(),
         channels={
             "CPUBLIC1": {"id": "CPUBLIC1", "name": "release-test", "is_member": False, "is_private": False},
             "GPRIVATE1": {"id": "GPRIVATE1", "name": "private-test", "is_member": False, "is_private": True},
@@ -69,6 +70,26 @@ async def slack_sdk(runtime, monkeypatch):
         if method == "conversations.join":
             state.channels[body["channel"]]["is_member"] = True
             return web.json_response({"ok": True, "channel": state.channels[body["channel"]]})
+        if method == "chat.postMessage":
+            state.post_entered.set()
+            if state.post_mode == "rate":
+                return web.json_response({"ok": False, "error": "ratelimited"}, status=429, headers={"Retry-After": "12"})
+            if state.post_mode == "denied":
+                return web.json_response({"ok": False, "error": "not_in_channel"})
+            if state.post_mode == "hold":
+                await state.post_release.wait()
+            message = {
+                **body, "ts": f"1795900001.{len(state.messages) + 1:06d}", "user": "UBOT001", "app_id": "ATEST001",
+            }
+            state.messages.append(message)
+            if state.post_mode == "lost":
+                request.transport.close()
+            return web.json_response({"ok": True, "channel": body["channel"], "ts": message["ts"], "message": message})
+        if method == "conversations.replies":
+            return web.json_response({"ok": True, "messages": [
+                message for message in state.messages
+                if message["channel"] == body["channel"] and message["thread_ts"] == body["ts"]
+            ], "response_metadata": {"next_cursor": ""}})
         raise AssertionError(method)
 
     app = web.Application()

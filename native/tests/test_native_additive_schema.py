@@ -19,8 +19,8 @@ from moyai import product_schema as product
 expansion = expansion_fixture
 product_database = product_database_fixture
 
-FUTURE_FIRST = "2026-11-24-test-online-v40"
-FUTURE_SECOND = "2026-11-24-test-online-v41"
+FUTURE_FIRST = "2026-11-24-test-online-v41"
+FUTURE_SECOND = "2026-11-24-test-online-v42"
 NOTES = "moyai_online_test_notes"
 PG = pytest.mark.skipif(not os.getenv("MOYAI_TEST_POSTGRES"), reason="Disposable PostgreSQL required.")
 
@@ -432,7 +432,7 @@ exec(body["engine"],engine.__dict__)
 scope=engine.__dict__
 scope.update(NOTES="moyai_online_test_notes")
 exec(body["definitions"],scope)
-v31,v32="2026-11-24-test-online-v40","2026-11-24-test-online-v41"
+v31,v32="2026-11-24-test-online-v41","2026-11-24-test-online-v42"
 engine.EXPANSIONS=(*engine.EXPANSIONS,
     engine.Expansion(engine.EXPANSIONS[-1].after,v31,frozenset({scope["NOTES"]}),
                      (("moyai_sessions","online_note"),),scope["notes"]),

@@ -1,6 +1,6 @@
 """Per-bot Slack credentials and one-use installation consent."""
 
-from sqlalchemy import ForeignKey, Integer, String, Text
+from sqlalchemy import ForeignKey, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from .models import Base, new_id, now
@@ -34,3 +34,20 @@ class BotSlackAuthorization(Base):
     session_hash: Mapped[str] = mapped_column(String(64))
     app_revision: Mapped[int] = mapped_column(Integer)
     expires_at: Mapped[int] = mapped_column(Integer)
+
+
+class BotSlackThread(Base):
+    __tablename__ = "moyai_bot_slack_threads"
+    __table_args__ = (UniqueConstraint(
+        "installation_id", "generation", "channel_id", "thread_ts", name="bot_slack_thread_identity",
+    ),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    installation_id: Mapped[str] = mapped_column(ForeignKey("moyai_bot_slack_apps.id"), index=True)
+    generation: Mapped[int] = mapped_column(Integer)
+    app_id: Mapped[str] = mapped_column(String(100))
+    team_id: Mapped[str] = mapped_column(String(100))
+    channel_id: Mapped[str] = mapped_column(String(100))
+    thread_ts: Mapped[str] = mapped_column(String(50))
+    session_id: Mapped[str] = mapped_column(ForeignKey("moyai_sessions.id"), unique=True)
+    created_at: Mapped[str] = mapped_column(String(40), default=now)

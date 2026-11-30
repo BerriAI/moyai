@@ -16,7 +16,7 @@ from pydantic import TypeAdapter
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from .bot_authority import BotExecutionAuthority
+from .bot_authority import BotExecutionAuthority, BotSlackSource
 from .bot_contracts import BotConversation
 from .bot_execution_models import BotInputReceipt, BotRuntimeState, BotSession, BotTurnAuthority
 from .bot_models import Bot
@@ -219,10 +219,23 @@ class BotExecution:
             ):
                 raise HTTPException(409, "This bot conversation no longer accepts web messages.")
             await self.require_child(db, link)
-        resources = await self.database.bot_resources.capture(db, bot.id)
-        resolved = await self.database.bot_resources.resolve(db, bot.id, resources)
+        return await self.capture(db, actor, bot, session, body, source="web", fingerprint=fingerprint)
+
+    async def capture(
+        self, db: AsyncSession, actor: User, bot: Bot, session: Session, body: NewMessage, *,
+        source: Literal["web", "slack"], fingerprint: str, slack: BotSlackSource | None = None,
+    ) -> AdmittedBotInput:
+        """Capture bot configuration and grants after the adapter admits its source."""
+        state = await db.get(BotRuntimeState, bot.id)
+        link = await db.get(BotSession, session.id)
+        if state is None or link is None or link.bot_id != bot.id or link.generation != state.generation:
+            raise PermissionError("Bot conversation ownership changed before input capture.")
+        if (source == "web") != (slack is None) or (source == "web") != (link.audience == "web"):
+            raise PermissionError("The bot input source does not match its conversation.")
+        resources = await self.database.bot_resources.capture(db, bot.id, audience=link.audience)
+        resolved = await self.database.bot_resources.resolve(db, bot.id, resources, audience=link.audience)
         receipt = BotInputReceipt(
-            id=new_id(), bot_id=bot.id, sender_id=actor.id, source="web",
+            id=new_id(), bot_id=bot.id, sender_id=actor.id, source=source,
             request_key=body.request_key, fingerprint=fingerprint,
         )
         db.add(receipt)
@@ -232,6 +245,7 @@ class BotExecution:
             authority_revision=bot.authority_revision, sender_auth_version=actor.auth_version,
             payer_id=state.payer_id, payer_auth_version=state.payer_auth_version,
             payer_product_grant=await self.payer(db, state), resources=resources,
+            audience=link.audience, slack=slack,
         )
         instructions = json.dumps({
             "name": bot.name, "purpose": bot.description,
@@ -326,12 +340,14 @@ class BotExecution:
         ):
             raise PermissionError("The bot's original input and session authority do not match.")
         if receipt.source == "web":
-            if receipt.parent_turn_id is not None or link.audience != "web":
+            if receipt.parent_turn_id is not None or link.audience != "web" or authority.slack is not None:
                 raise PermissionError("A web input requires its own bot admission.")
             if link.role == "child":
                 await self.require_child(db, link)
             elif link.role != "coordinator":
                 raise PermissionError("This bot conversation does not accept web input.")
+        elif receipt.source == "slack":
+            await self.database.bot_slack_inputs.saved(db, turn, link, authority, receipt)
         else:
             parent = await db.get(Turn, receipt.parent_turn_id) if receipt.parent_turn_id else None
             parent_binding = await db.get(BotTurnAuthority, parent.id) if parent else None
@@ -396,7 +412,11 @@ class BotExecution:
             raise PermissionError("The original sender can no longer use this bot.")
         if await self.payer(db, state) != saved.payer_product_grant:
             raise PermissionError("The bot's original billing authority changed.")
-        grants = [item.grant for item in await self.database.bot_resources.resolve(db, bot.id, saved.resources)]
+        if saved.slack is not None:
+            await self.database.bot_slack_inputs.authorize(db, saved, sender)
+        grants = [item.grant for item in await self.database.bot_resources.resolve(
+            db, bot.id, saved.resources, audience=saved.audience,
+        )]
         if json.loads(turn.connections) != [grant.id for grant in grants]:
             raise PermissionError("The bot's admitted accounts cannot be replaced.")
         if scope is not None and grants != scope.grants:

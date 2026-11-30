@@ -5,18 +5,34 @@ layer in PR #771.
 
 The local branch has encrypted app configuration, browser-bound OAuth consent,
 SDK installation/token rotation, channel-selection APIs, signed webhook
-verification and durable intake. The API contracts are generated. Twenty-two
-supplementary SDK/webhook/API tests pass, but no real Slack workspace has been
-connected. The required PostgreSQL migration suites passed: 103 tests, one skip.
+verification, attributed admission and a durable reply adapter. The API contracts
+are generated. No real Slack workspace has been connected. Version 40 adds
+installation-owned threads and explicit Slack consent on account grants; execution
+protocol 18 retains signed Slack source authority. The required PostgreSQL
+migration suites pass for this expansion: 104 tests passed with one skip.
 The settings page uses the shared Radix/shadcn controls and generated client for
 app credentials, OAuth, channel selection, event instructions and disconnection.
 Browser checks cover failure recovery, secret clearing, stale revisions, permission
 loss, pagination, focus and 1440/768/320px layouts in both themes.
 
-Message admission, audience-aware execution, delivery and lifecycle integration
-remain required. Bot inbox entries use `bot_pending` so
-the existing deployment-wide Slack dispatcher cannot execute them. This is
-not an available Slack bot experience or a feature-parity claim yet.
+The new admission adapter uses the existing `SlackHost` normalization and native
+turn runtime. Each channel/DM has separate bot memory; each thread has a distinct
+conversation. Web bot sharing cannot reveal those conversations or their children.
+Canonical identity checks require a fresh eligible Slack profile, an exact existing
+link and current individual authorization. Connection grants remain web-only unless
+their giver explicitly allows Slack use.
+
+The reply adapter reuses `Delivery`, `DeliverySchedule`, `Event`, AgentChat
+rendering and the Slack SDK. It checks original source authority before posting;
+uncertain sends can only be reconciled by reading exact bot/message metadata.
+Signed uninstall and token revocation remove local installation authority.
+
+**The message/reply pump is not enabled yet.** Deferred questions and approvals,
+verified source controls, profile refresh, input attachments and coordinator
+lifecycle integration remain required. Commands currently fail explicitly rather
+than being interpreted as ordinary model tasks. Bot inbox entries use `bot_pending`;
+ordinary Slack pumps also exclude bot-marked deliveries. This remains local work
+in progress, not an available Slack bot experience or a feature-parity claim.
 
 ## Supported installation
 
@@ -70,7 +86,7 @@ or refresh algorithm. It does not grant account tools to the bot.
 
 Use additive tables for bot app configuration, pending OAuth state, thread
 ownership, and admitted Slack input provenance. Register the next native schema
-version and its frozen online expansion; preserve v36–v38 identities.
+version and its frozen online expansion; preserve v36–v39 identities.
 
 The transport's routing key includes installation ID, Slack app ID, workspace
 ID, channel ID, and thread timestamp. The current `SlackThread` table has

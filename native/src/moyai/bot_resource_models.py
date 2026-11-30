@@ -27,3 +27,5 @@ class BotConnectionGrant(Base):
     revoked: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[str] = mapped_column(String(40), default=now)
     updated_at: Mapped[str] = mapped_column(String(40), default=now)
+    # Existing grants have no consent to disclose results into Slack audiences.
+    slack_allowed: Mapped[bool | None] = mapped_column(Boolean, nullable=True)

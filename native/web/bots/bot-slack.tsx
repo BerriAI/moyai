@@ -164,7 +164,7 @@ function EventInstructions({ setup }: { setup: BotSlackSetup }) {
   return <div className="bot-slack-event-instructions">
     <ol><li>Turn on <strong>Enable Events</strong> in Slack.</li>
       <li>Set the Request URL below and wait for Slack to verify it.</li>
-      <li>Subscribe to these bot events: <code>app_mention</code>, <code>message.im</code>, <code>message.channels</code>, and <code>message.groups</code>.</li>
+      <li>Subscribe to these bot events: <code>app_mention</code>, <code>message.im</code>, <code>message.channels</code>, <code>message.groups</code>, <code>app_uninstalled</code>, and <code>tokens_revoked</code>.</li>
       <li>Save changes. If Slack requests it, reinstall the app from this bot’s Add to Slack step.</li></ol>
     <label>Request URL<Input readOnly value={setup.events_url} onFocus={e => e.target.select()} /></label>
     <label>OAuth redirect URL<Input readOnly value={setup.redirect_url} onFocus={e => e.target.select()} /></label>

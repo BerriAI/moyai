@@ -805,6 +805,9 @@ class ProductSlack:
         await resume_replies(self.runtime, resumed_actor, turn)
 
     async def delivery_allowed(self, delivery: Delivery) -> bool:
+        from .bot_slack_delivery import is_bot_delivery
+        if is_bot_delivery(delivery):
+            return False
         from .dot_notifications import allowed, is_dot_delivery
         if saved_slack_app(delivery.slack_app) != self.app:
             return False

@@ -12,6 +12,23 @@ class BotConnectionAuthority:
 
 
 @dataclass(frozen=True)
+class BotSlackSource:
+    """Original verified ingress, retained by children and resumed work."""
+
+    inbox_id: str
+    thread_id: str
+    installation_id: str
+    installation_generation: int
+    app_id: str
+    team_id: str
+    channel_id: str
+    thread_ts: str
+    message_ts: str
+    user_id: str
+    sender_link: str
+
+
+@dataclass(frozen=True)
 class BotExecutionAuthority:
     bot_id: str
     input_id: str
@@ -24,3 +41,4 @@ class BotExecutionAuthority:
     resources: list[BotConnectionAuthority]
     # The server assigns this boundary; a Slack channel is not the bot's web chat.
     audience: str = "web"
+    slack: BotSlackSource | None = None

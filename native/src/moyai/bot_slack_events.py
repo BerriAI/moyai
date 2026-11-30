@@ -12,12 +12,13 @@ from typing import TYPE_CHECKING
 
 from fastapi import HTTPException
 from slack_sdk.signature import SignatureVerifier
+from sqlalchemy import delete
 from sqlalchemy.exc import IntegrityError
 
 from .bot_models import Bot
 from .bot_slack_contracts import BotSlackHookResponse
-from .bot_slack_models import BotSlackApp
-from .models import SlackInbox
+from .bot_slack_models import BotSlackApp, BotSlackAuthorization
+from .models import SlackInbox, now
 
 if TYPE_CHECKING:
     from .database import Database
@@ -54,6 +55,9 @@ class BotSlackEvents:
             return BotSlackHookResponse(challenge=challenge)
         if body.get("type") != "event_callback":
             return BotSlackHookResponse()
+        event = body.get("event")
+        if isinstance(event, dict) and event.get("type") in {"app_uninstalled", "tokens_revoked"}:
+            return await self.lifecycle(saved, body)
         if (
             body.get("api_app_id") != saved.app_id or body.get("team_id") != saved.team_id
             or saved.installation is None
@@ -88,4 +92,51 @@ class BotSlackEvents:
             async with self.database.sessions() as db:
                 if await db.get(SlackInbox, identity) is None:
                     raise
+        return BotSlackHookResponse(accepted=True)
+
+    async def lifecycle(self, saved: BotSlackApp, body: dict) -> BotSlackHookResponse:
+        """Only signed provider revocation can remove an installation here.
+
+        Slack can deliver revocation/uninstall events in either order. Retain a
+        receipt independent of generation so retries still acknowledge after
+        credentials have been removed. Older events cannot revoke a later install.
+        """
+        event_id = body.get("event_id")
+        if not isinstance(event_id, str) or not 1 <= len(event_id) <= 200 or body.get("api_app_id") != saved.app_id:
+            raise HTTPException(422, "Invalid Slack lifecycle event.")
+        identity = self.database.security.object_id(json.dumps([saved.id, "lifecycle", event_id]).encode())
+        async with self.database.sessions.begin() as db:
+            app = await self.database.bot_slack._app(db, saved.bot_id, lock=True)
+            if await db.get(SlackInbox, identity):
+                return BotSlackHookResponse(accepted=True)
+            if (
+                app.id != saved.id or app.generation != saved.generation or app.revision != saved.revision
+                or app.credentials != saved.credentials
+            ):
+                raise HTTPException(409, "The Slack installation changed before revocation was saved.")
+            event = body["event"]
+            if app.installation is None:
+                return BotSlackHookResponse()
+            if body.get("team_id") != app.team_id or body.get("api_app_id") != app.app_id:
+                raise HTTPException(403, "This lifecycle event belongs to another Slack installation.")
+            installation = self.database.bot_slack.installed(app)
+            stamp = body.get("event_time")
+            if type(stamp) is not int or stamp < int(installation.installed_at):
+                return BotSlackHookResponse()
+            if event["type"] == "tokens_revoked":
+                revoked = event.get("tokens")
+                if not isinstance(revoked, dict) or not isinstance(revoked.get("bot"), list):
+                    return BotSlackHookResponse()
+                if app.bot_user_id not in revoked["bot"]:
+                    return BotSlackHookResponse()
+            # The signed provider event is the audit source. Do not attribute
+            # provider revocation to the creator's interactive sign-in.
+            db.add(SlackInbox(id=identity, status="bot_disconnected", payload=self.database.security.seal({
+                "installation_id": app.id, "bot_id": app.bot_id, "generation": app.generation, "envelope": body,
+            })))
+            app.installation, app.team_id, app.bot_user_id = None, None, None
+            app.generation += 1
+            app.revision += 1
+            app.channels, app.updated_at = "[]", now()
+            await db.execute(delete(BotSlackAuthorization).where(BotSlackAuthorization.bot_id == app.bot_id))
         return BotSlackHookResponse(accepted=True)

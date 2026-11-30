@@ -171,6 +171,7 @@ function BotConnectionsPage({ bot, onChanged, onAccessLost }: { bot: BotSummary;
       <div><strong>{item.name}</strong><p>Given by {item.giver_name} · {item.kind}</p>
         <p>{item.read_only ? "Read only" : "Read and write"} · {item.require_approval ? "Writes require approval" : "Connection approval policy"}
           {item.allowed_tools && ` · ${item.allowed_tools.length} permitted tools`}</p>
+        <p>{item.slack_allowed ? "Available in web chat and enabled Slack conversations" : "Available in web chat only"}</p>
         {item.status === "unavailable" && <p role="status">Access changed. Remove this grant and review the connection before adding it again.</p>}</div>
       <span className="bot-state">{item.status === "available" ? "Access granted" : "Needs attention"}</span>
       {item.can_revoke && <Button variant="outline" size="sm" onClick={() => setRemoving(item)}>Remove</Button>}
@@ -196,6 +197,7 @@ function BotConnectionForm({ access, onSaved, onClose, onAccessLost }: {
   const read = useBotRead(`${access.bot_id}:available-connections`, async signal => (await listConnections({ signal })).data)
   const [selected, setSelected] = useState<ConnectionView | null>(null)
   const [readOnly, setReadOnly] = useState(true), [approval, setApproval] = useState(true), [ack, setAck] = useState(false)
+  const [slackAllowed, setSlackAllowed] = useState(false)
   const [revision] = useState(access.revision)
   const write = useBotWrite(onAccessLost), id = useId()
   const choices = read.data?.filter(item => item.enabled && !access.items.some(grant => grant.connection_id === item.id && grant.status !== "revoked"))
@@ -204,20 +206,21 @@ function BotConnectionForm({ access, onSaved, onClose, onAccessLost }: {
     event.preventDefault()
     if (selected) void write.run(() => addBotConnection({ path: { bot_id: access.bot_id }, body: {
       revision, connection_id: selected.id, connection_revision: selected.revision,
-      read_only: readOnly, require_approval: approval, acknowledge_access: ack,
+      read_only: readOnly, require_approval: approval, acknowledge_access: ack, slack_allowed: slackAllowed,
     } }), onSaved)
   }}>
     <div className="ns-fields">
       <ReadNotice error={read.error} retry={read.refresh} />
       {!read.data ? <ReadState error={read.error} retry={read.refresh} /> : choices?.length
         ? <div className="ns-field"><label id={`${id}-account`}>Connected account</label><Select value={selected?.id || ""} onValueChange={value => {
-          setSelected(choices.find(item => item.id === value) || null); setReadOnly(true); setApproval(true); setAck(false)
+          setSelected(choices.find(item => item.id === value) || null); setReadOnly(true); setApproval(true); setAck(false); setSlackAllowed(false)
         }}><SelectTrigger aria-labelledby={`${id}-account`}><SelectValue placeholder="Choose an account" /></SelectTrigger>
           <SelectContent>{choices.map(item => <SelectItem key={item.id} value={item.id}>{item.name} · {item.kind}</SelectItem>)}</SelectContent></Select></div>
         : <p>No additional accounts are available. Connect an account in your personal Connections settings first.</p>}
       {selected && read.data && <>
         <div className="bot-permission-option"><Checkbox id={`${id}-read`} checked={readOnly} disabled={selected.read_only} onCheckedChange={value => setReadOnly(value === true)} /><label htmlFor={`${id}-read`}><strong>Read only</strong><span>The bot can read this account without making changes.</span></label></div>
         <div className="bot-permission-option"><Checkbox id={`${id}-approval`} checked={approval} disabled={selected.policy.require_approval !== false} onCheckedChange={value => setApproval(value === true)} /><label htmlFor={`${id}-approval`}><strong>Require approval for writes</strong><span>Existing connection restrictions still apply.</span></label></div>
+        <div className="bot-permission-option"><Checkbox id={`${id}-slack`} checked={slackAllowed} onCheckedChange={value => setSlackAllowed(value === true)} /><label htmlFor={`${id}-slack`}><strong>Allow use in Slack</strong><span>People allowed to use this bot can request this account in enabled Slack conversations. Results may be visible to everyone in the channel or DM, including people without Moyai access.</span></label></div>
         <div className="bot-permission-option bot-sharing-ack"><Checkbox id={`${id}-ack`} checked={ack} onCheckedChange={value => setAck(value === true)} /><label htmlFor={`${id}-ack`}>I understand that people using this bot can ask it to use this connection with the permissions above.</label></div>
       </>}
       {stale && <p role="alert">Access changed while you were editing. Close this dialog and review the latest connections.</p>}

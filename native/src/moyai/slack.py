@@ -19,7 +19,7 @@ from urllib.parse import parse_qs
 import httpx
 from app.slack_format import STAMP
 from fastapi import APIRouter, HTTPException, Request
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 
 from .contracts import NewMessage
@@ -248,6 +248,9 @@ async def _settle_delivery(
 
 
 async def deliver_one(runtime: Runtime, client: httpx.AsyncClient, delivery: Delivery) -> None:
+    from .bot_slack_delivery import is_bot_delivery
+    if is_bot_delivery(delivery):
+        return
     from .slack_progress import claim_delivery, reply_target, skip_obsolete
     if await skip_obsolete(runtime, delivery, product=False):
         return
@@ -335,6 +338,9 @@ async def reconcile_one(
     runtime: Runtime, client: httpx.AsyncClient, delivery: Delivery, *,
     headers: dict[str, str] | None = None, root_ts: str | None = None,
 ) -> None:
+    from .bot_slack_delivery import is_bot_delivery
+    if is_bot_delivery(delivery):
+        return
     from .dot_notifications import allowed, is_dot_delivery
     dot = is_dot_delivery(delivery)
     product = getattr(runtime, "product_slack", None)
@@ -406,7 +412,9 @@ async def pump(runtime: Runtime) -> None:
     await stage_deliveries(runtime)
     async with runtime.database.sessions() as db:
         deliveries = list((await db.scalars(select(Delivery).where(
-            Delivery.status.in_(["pending", "sending"])
+            Delivery.status.in_(["pending", "sending"]),
+            func.coalesce(Delivery.slack_app, "dev") != "bot",
+            ~Delivery.identity.startswith("bot-slack:"),
         ).order_by(Delivery.created_at).limit(10))).all())
     async with httpx.AsyncClient(
         base_url="https://slack.com/api/", timeout=20,

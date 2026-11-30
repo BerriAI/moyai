@@ -275,6 +275,8 @@ class BotSlackInstallations:
             ):
                 return bot.id, "expired"
             await self.database.bots._advance(db, bot, bot.revision, authority=True)
+            runtime_state = await self.database.bot_execution.initialize(db, actor, bot)
+            await self.database.bot_execution.payer(db, runtime_state)
             # Match the SDK's file store serialization (numeric expiry times).
             app.installation = self.database.security.seal(vars(installation))
             app.team_id, app.bot_user_id = installation.team_id, installation.bot_user_id
@@ -294,8 +296,13 @@ class BotSlackInstallations:
             rotated = await AsyncTokenRotator(
                 client_id=app.client_id, client_secret=credentials["client_secret"], client=self.client(),
             ).perform_token_rotation(installation=installation, minutes_before_expiration=5)
-        except (SlackApiError, SlackTokenRotationError, ClientError, TimeoutError, OSError):
+        except (SlackApiError, SlackTokenRotationError) as error:
+            response = error.api_error.response if isinstance(error, SlackTokenRotationError) else error.response
+            if response.status_code >= 500 or response.status_code == 429 or response.get("error") == "ratelimited":
+                raise HTTPException(503, "Slack authorization is temporarily unavailable. Try again.") from None
             raise HTTPException(409, "Slack authorization needs attention. Reinstall this bot's app.") from None
+        except (ClientError, TimeoutError, OSError):
+            raise HTTPException(503, "Slack authorization is temporarily unavailable. Try again.") from None
         if rotated is not None:
             installation = rotated
             app.installation = self.database.security.seal(vars(installation))

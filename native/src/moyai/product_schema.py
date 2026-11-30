@@ -83,7 +83,8 @@ BOT_SCHEMA_VERSION = "2026-11-28-bots-v36"
 BOT_RESOURCE_SCHEMA_VERSION = "2026-11-28-bot-resources-v37"
 BOT_EXECUTION_SCHEMA_VERSION = "2026-11-28-bot-execution-v38"
 BOT_SLACK_SCHEMA_VERSION = "2026-11-28-bot-slack-v39"
-PRODUCT_SCHEMA_VERSION = BOT_SLACK_SCHEMA_VERSION
+BOT_SLACK_EXECUTION_SCHEMA_VERSION = "2026-11-28-bot-slack-execution-v40"
+PRODUCT_SCHEMA_VERSION = BOT_SLACK_EXECUTION_SCHEMA_VERSION
 RECEIPTS = "moyai_app_schema_versions"
 GRANT_TABLE = "moyai_product_turn_authority"
 GRANT_TRIGGER = "moyai_product_grant_immutable"
@@ -189,6 +190,7 @@ MIGRATIONS = (
         "moyai_bot_runtime", "moyai_bot_sessions", "moyai_bot_inputs", "moyai_bot_turn_authority",
     })),
     (BOT_SLACK_SCHEMA_VERSION, frozenset({"moyai_bot_slack_apps", "moyai_bot_slack_authorizations"})),
+    (BOT_SLACK_EXECUTION_SCHEMA_VERSION, frozenset({"moyai_bot_slack_threads"})),
 )
 
 # Existing tables can gain reviewed plain nullable columns without changing
@@ -196,6 +198,7 @@ MIGRATIONS = (
 # migration version, alongside a frozen online expansion. No entries are
 # needed for columns introduced with their table.
 COLUMN_MIGRATIONS: dict[str, frozenset[tuple[str, str]]] = {
+    BOT_SLACK_EXECUTION_SCHEMA_VERSION: frozenset({("moyai_bot_connection_grants", "slack_allowed")}),
     OAUTH_AUTHORIZATION_SCHEMA_VERSION: frozenset({("moyai_oauth_credentials", "authorization_revision")}),
     PRIVATE_AUTOMATION_SCHEMA_VERSION: frozenset({("moyai_product_automation_turns", "visibility")}),
     SLACK_APPS_SCHEMA_VERSION: frozenset({

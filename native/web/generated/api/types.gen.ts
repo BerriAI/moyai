@@ -2702,6 +2702,10 @@ export type BotConnectionAccess = {
      */
     revision: number;
     /**
+     * Slack Allowed
+     */
+    slack_allowed: boolean;
+    /**
      * Status
      */
     status: 'available' | 'unavailable' | 'revoked';
@@ -2743,6 +2747,10 @@ export type BotConnectionAdd = {
      * Revision
      */
     revision: number;
+    /**
+     * Slack Allowed
+     */
+    slack_allowed?: boolean;
 };
 
 /**
