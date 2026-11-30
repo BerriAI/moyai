@@ -256,7 +256,7 @@ async def test_unexpected_attachment_read_error_is_logged_and_does_not_drop_turn
 
     assert "file_unavailable" in prepared.prompt
     assert any(
-        record.name == "moyai.product_slack_files"
+        record.name == "moyai.slack_input_files"
         and record.getMessage() == "Slack attachment read unavailable (RuntimeError)"
         and not record.exc_info
         for record in caplog.records
