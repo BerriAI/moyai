@@ -179,8 +179,10 @@ Channels request a one-day lifetime. Ordinary checks renew channels with less
 than twelve hours remaining; the new receiver is committed before the previous
 channel is stopped. Registration intent, tokens and provider resource IDs are
 persisted before the provider call, with private fields encrypted. Ambiguous
-creation is bounded to two unexpired channels per calendar and authority
-generation. The initial `sync` callback does not run the model. A change arriving
+creation is bounded to two unexpired channels per account/calendar, including
+older authority generations. Definite rejections release their reservations;
+changes to the callback address require replacement. The initial `sync` callback
+does not run the model. A change arriving
 before the provider confirms the resource receives a retryable response.
 
 Verified change hints enter the existing canonical event inbox. Repeated

@@ -46,6 +46,7 @@ class ChannelContent(BaseModel):
     calendar_id: str = Field(repr=False)
     token: str = Field(repr=False)
     resource_id: str | None = Field(default=None, repr=False)
+    address_key: str = ""
 
 
 class CalendarHintReceipt(BaseModel):
@@ -97,6 +98,7 @@ async def ensure(
     address = callback_url(database.settings.calendar_watch_public_url or database.settings.public_url)
     if address is None or not database.product_authority_enabled or grant.policy.get("use_proactively") is not True:
         return
+    address_key = hashlib.sha256(address.encode()).hexdigest()
     selected = [
         identity for identity, metadata in calendars.items()
         if metadata.get("accessRole") in {"owner", "writer", "reader"}
@@ -113,17 +115,19 @@ async def ensure(
             rows = list(await db.scalars(select(DotCalendarWatch).where(
                 DotCalendarWatch.connection_id == grant.id,
                 DotCalendarWatch.account_key == account_key(grant),
-                DotCalendarWatch.connection_revision == grant.revision,
-                DotCalendarWatch.automation_id == attention.automation_id,
-                DotCalendarWatch.generation == attention.generation,
                 DotCalendarWatch.calendar_key == calendar_key,
             )))
             if any(
                 row.state == "active"
+                and row.connection_revision == grant.revision and row.generation == attention.generation
+                and row.automation_id == attention.automation_id
+                and content(database, row).address_key == address_key
                 and datetime.fromisoformat(row.expires_at) > stamp + RENEW_BEFORE for row in rows
             ) or len(rows) >= MAX_CHANNELS_PER_CALENDAR:
                 continue
-            value = ChannelContent(calendar_id=calendar_id, token=secrets.token_urlsafe(32))
+            value = ChannelContent(
+                calendar_id=calendar_id, token=secrets.token_urlsafe(32), address_key=address_key,
+            )
             row = DotCalendarWatch(
                 id=str(uuid4()), connection_id=grant.id, automation_id=attention.automation_id,
                 generation=attention.generation, connection_revision=grant.revision,
@@ -141,12 +145,17 @@ async def ensure(
                 token, calendar_id=calendar_id, channel_id=channel_id, channel_token=value.token,
                 address=address, expires_at=expires_at,
             )
-        except ConnectorError:
+        except ConnectorError as error:
             async with database.sessions.begin() as db:
                 await _attention(database, db, scope)
                 saved = await db.get(DotCalendarWatch, channel_id)
                 if saved is not None:
-                    saved.state = "uncertain"
+                    if error.dispatched is False or error.rejected is True:
+                        # A definite rejection created no remote channel. Do not
+                        # consume the uncertain-channel budget for a full day.
+                        await db.delete(saved)
+                    else:
+                        saved.state = "uncertain"
             continue
         async with database.sessions.begin() as db:
             await _attention(database, db, scope)

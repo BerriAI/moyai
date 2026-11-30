@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -102,6 +103,46 @@ async def test_ambiguous_creation_is_bounded_and_does_not_stop_check(google, mon
     assert create.call_args_list[0].kwargs["channel_id"] != create.call_args_list[1].kwargs["channel_id"]
 
 
+async def test_older_authority_generations_still_count_toward_channel_budget(google, monkeypatch):
+    database, scope, create, _ = await setup(google, monkeypatch)
+    create.side_effect = ConnectorError("Synthetic ambiguous failure.", dispatched=True)
+    await ensure(database, scope)
+    await ensure(database, scope)
+    async with database.sessions.begin() as db:
+        for row in await db.scalars(select(DotCalendarWatch)):
+            row.generation -= 1
+            row.connection_revision -= 1
+    await ensure(database, scope)
+    assert create.await_count == 2
+    assert len(await rows(database)) == 2
+
+
+@pytest.mark.parametrize("error", [
+    ConnectorError("Rejected quota request.", dispatched=True, rejected=True, status_code=429),
+    ConnectorError("Transport not created.", dispatched=False),
+])
+async def test_definite_rejection_releases_channel_reservation(google, monkeypatch, error):
+    database, scope, create, _ = await setup(google, monkeypatch)
+    success = create.side_effect
+    create.side_effect = error
+    await ensure(database, scope)
+    assert await rows(database) == []
+    create.side_effect = success
+    await ensure(database, scope)
+    assert create.await_count == 2 and (await rows(database))[0].state == "active"
+
+
+async def test_callback_origin_change_replaces_old_channel(google, monkeypatch):
+    database, scope, create, stop = await setup(google, monkeypatch)
+    await ensure(database, scope)
+    old = (await rows(database))[0]
+    monkeypatch.setattr(database.settings, "calendar_watch_public_url", "https://new-hooks.example.test")
+    await ensure(database, scope)
+    assert create.await_count == 2 and stop.call_args.kwargs["channel_id"] == old.id
+    assert create.call_args.kwargs["address"].startswith("https://new-hooks.example.test/")
+    assert len(await rows(database)) == 1
+
+
 async def test_callback_authentication_duplicates_and_initial_sync(google, monkeypatch):
     database, scope, _, _ = await setup(google, monkeypatch)
     await ensure(database, scope)
@@ -189,6 +230,6 @@ async def test_dedicated_receiver_keeps_browser_origin_unchanged(google, monkeyp
 async def test_scheduled_read_without_proactive_consent_does_not_register(google, monkeypatch):
     database, scope, create, _ = await setup(google, monkeypatch)
     original = scope.grants[0]
-    grant = original.model_copy(update={"policy": {**original.policy, "use_proactively": False}})
+    grant = replace(original, policy={**original.policy, "use_proactively": False})
     await watches.ensure(database, scope, grant, "synthetic", CALENDARS)
     assert create.await_count == 0
