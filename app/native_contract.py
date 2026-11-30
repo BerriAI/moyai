@@ -9,8 +9,8 @@ import hashlib
 import re
 
 CORE_IDENTITY = "pydantic-v1"
-# Bot deletion requires every memory writer to share its authority lock.
-NATIVE_PROTOCOL_REVISION = 24
+# Bot inbox adds a replay-gated SDK tool and its durable notice receipts.
+NATIVE_PROTOCOL_REVISION = 25
 FRAMEWORK_VERSIONS = {
     "pydantic-ai": "2.55.0",
     "pydantic-ai-harness": "0.55.0",

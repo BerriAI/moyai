@@ -41,6 +41,8 @@ DOT_CONTROL_OPERATIONS = (
     "__capability__moyai_dot_controls__available",
     "__toolset__moyai_dot_controls__call_tool",
 )
+BOT_INBOX_CONTROL_ROUTING_VERSION = "moyai-bot-inbox-control-capacity-v1"
+BOT_INBOX_CONTROL_OPERATIONS = ("__capability__moyai_bot_inbox__available",)
 WORKER_SHUTDOWN_VERSION = "moyai-worker-shared-drain-v1"
 DELEGATION_RETRY_VERSION = "moyai-delegation-receipt-retries-v1"
 ActivityPool = Literal["model", "tools", "control"]
@@ -76,6 +78,7 @@ def activity_pool(name: str, args: Sequence[object] = ()) -> ActivityPool:
         if name.endswith((
             "__event_stream_handler", "__get_tools", "__get_instructions", "__validate_args",
             *CHAT_CONTROL_OPERATIONS, *DOT_CONTROL_OPERATIONS, *PREPARATION_CONTROL_OPERATIONS,
+            *BOT_INBOX_CONTROL_OPERATIONS,
         )) or any(
             marker in name for marker in (
                 "__capability__step_persistence__", "__capability__moyai_effects__",
@@ -129,6 +132,10 @@ class CapacityOutbound(WorkflowOutboundInterceptor):
                 )
                 dot = input.activity.endswith(DOT_CONTROL_OPERATIONS) and workflow.patched(DOT_CONTROL_ROUTING_VERSION)
                 pool = "control" if preparation or dot else "tools"
+            if input.activity.endswith(BOT_INBOX_CONTROL_OPERATIONS):
+                # Tool availability is local admission work, needed even by
+                # ordinary chats. Retain the tool queue in prior inbox histories.
+                pool = "control" if workflow.patched(BOT_INBOX_CONTROL_ROUTING_VERSION) else "tools"
             input = replace(input, task_queue=f"{queue}-{pool}")
         if (
             input.activity in {

@@ -240,21 +240,34 @@ class Bots:
     async def _sharing(self, db: AsyncSession, bot: Bot) -> BotSharing:
         owner = await db.get(User, bot.owner_id)
         assert owner is not None
+        rows = list(await db.execute(select(BotMembership, User).join(User, User.id == BotMembership.user_id).where(
+            BotMembership.bot_id == bot.id,
+        ).order_by(User.display_name, User.id)))
+        identity = self.database._identity() if self.database.product_authority_enabled else None
+        profiles = await identity.account_profiles(db, [owner.id, *(user.id for _, user in rows)]) if identity else {}
+
+        def profile(user: User) -> tuple[str, str]:
+            if identity is None:
+                return user.display_name, user.username
+            current = profiles.get(user.id)
+            return (current.name, current.email) if current else ("Former member", "")
+
+        name, username = profile(owner)
         members = [BotMember(
-            user_id=owner.id, name=owner.display_name, username=owner.username, creator=True,
+            user_id=owner.id, name=name, username=username, creator=True,
             permissions=BotPermissions(can_use=True, can_configure=True, can_share=True),
         )]
-        rows = await db.execute(select(BotMembership, User).join(User, User.id == BotMembership.user_id).where(
-            BotMembership.bot_id == bot.id,
-        ).order_by(User.display_name, User.id))
-        members.extend(BotMember(
-            user_id=user.id, name=user.display_name, username=user.username, creator=False,
-            permissions=BotPermissions(
-                can_use=member.can_use, can_configure=member.can_configure, can_share=member.can_share,
-            ),
-        ) for member, user in rows)
+        for member, user in rows:
+            name, username = profile(user)
+            members.append(BotMember(
+                user_id=user.id, name=name, username=username, creator=False,
+                permissions=BotPermissions(
+                    can_use=member.can_use, can_configure=member.can_configure, can_share=member.can_share,
+                ),
+            ))
         return BotSharing(
             bot_id=bot.id, revision=bot.revision, members=members,
+            member_lookup="email" if identity else "username",
             exposure=[
                 "Can use includes the bot's existing conversation, memory, and managed sessions.",
                 "People using the bot can ask it to act with the resources granted to it.",
@@ -270,7 +283,23 @@ class Bots:
     async def set_member(self, actor: User, bot_id: str, body: BotMemberEdit) -> BotSharing:
         async with self.database.sessions.begin() as db:
             bot = await self.require(db, actor, bot_id, "share", lock=True)
-            target = await db.scalar(select(User).where(User.username == body.username, User.enabled.is_(True)))
+            if body.user_id is not None and await db.get(BotMembership, (bot.id, body.user_id)) is None:
+                raise HTTPException(404, "Bot member not found.")
+            if self.database.product_authority_enabled:
+                identity = self.database._identity()
+                principal = await identity.individual_recipient(db, email=body.username, user_id=body.user_id)
+                if principal is None:
+                    raise HTTPException(422, "Choose the sign-in email of one existing, active individual Moyai account.")
+                if principal.id in {bot.owner_id, actor.id}:
+                    raise HTTPException(422, "You cannot change the creator's access or your own permissions.")
+                target = await identity.read_native_user(db, principal)
+                if target is None:
+                    target = await identity.project_native_user(db, principal)
+            else:
+                target = await db.scalar(select(User).where(
+                    User.id == body.user_id if body.user_id is not None else User.username == body.username,
+                    User.enabled.is_(True),
+                ))
             if target is None or target.id.startswith(("slack:", "shared:")):
                 raise HTTPException(422, "Choose an existing individual Moyai account by its exact sign-in name.")
             if target.id == bot.owner_id or target.id == actor.id:
