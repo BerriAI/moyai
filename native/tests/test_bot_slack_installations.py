@@ -29,6 +29,7 @@ async def slack_sdk(runtime, monkeypatch):
         calls=[], oauth_overrides={}, auth_overrides={}, error=None,
         rotation_entered=asyncio.Event(), rotation_release=asyncio.Event(), hold_rotation=False,
         messages=[], post_mode="confirmed", post_entered=asyncio.Event(), post_release=asyncio.Event(),
+        profile_overrides={}, profile_entered=asyncio.Event(), profile_release=asyncio.Event(), hold_profile=False,
         channels={
             "CPUBLIC1": {"id": "CPUBLIC1", "name": "release-test", "is_member": False, "is_private": False},
             "GPRIVATE1": {"id": "GPRIVATE1", "name": "private-test", "is_member": False, "is_private": True},
@@ -62,6 +63,15 @@ async def slack_sdk(runtime, monkeypatch):
             return web.json_response({
                 "ok": True, "team_id": "TLOCAL01", "user_id": "UBOT001", "bot_id": "BBOT001", **state.auth_overrides,
             })
+        if method == "users.info":
+            state.profile_entered.set()
+            if state.hold_profile:
+                await state.profile_release.wait()
+            return web.json_response({"ok": True, "user": {
+                "id": body["user"], "team_id": "TLOCAL01",
+                "profile": {"email": "admin@example.test", "real_name": "Verified sender"},
+                **state.profile_overrides,
+            }})
         if method == "conversations.list":
             return web.json_response({"ok": True, "channels": list(state.channels.values()),
                                       "response_metadata": {"next_cursor": ""}})

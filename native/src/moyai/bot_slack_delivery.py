@@ -12,7 +12,7 @@ import asyncio
 import json
 import time
 from datetime import datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from agentchat.channels.slack.rendering import message_request
 from agentchat.models import RichReply
@@ -27,18 +27,21 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from .background_stop import finish
 from .bot_authority import BotExecutionAuthority
 from .bot_execution_models import BotSession
+from .bot_models import Bot
 from .bot_slack_models import BotSlackApp
-from .models import Delivery, DeliverySchedule, Event, Turn, new_id
+from .models import Delivery, DeliverySchedule, Event, Session, Turn, new_id
 from .slack import confirmed_delivery
 from .slack_messages import pr_cards, thread_message
 from .slack_progress import claim_delivery
 
 if TYPE_CHECKING:
+    from .database import Database
     from .runtime import Runtime
 
 
 BOT_SLACK_APP = "bot"
 PREFIX = "bot-slack:"
+ReplyKind = Literal["result", "waiting", "control"]
 
 
 class BotSlackDestination(BaseModel):
@@ -50,17 +53,41 @@ class BotSlackDestination(BaseModel):
     channel: str
     thread_ts: str
     part: int
+    kind: ReplyKind = "result"
+    control_id: int | None = None
 
     @classmethod
-    def for_authority(cls, authority: BotExecutionAuthority, part: int) -> BotSlackDestination:
+    def for_authority(
+        cls, authority: BotExecutionAuthority, part: int, *,
+        kind: ReplyKind = "result", control_id: int | None = None,
+    ) -> BotSlackDestination:
         source = authority.slack
         if source is None:
             raise PermissionError("This bot turn has no Slack reply destination.")
         return cls(
             bot_id=authority.bot_id, installation_id=source.installation_id,
             generation=source.installation_generation, thread_id=source.thread_id,
-            channel=source.channel_id, thread_ts=source.thread_ts, part=part,
+            channel=source.channel_id, thread_ts=source.thread_ts, part=part, kind=kind, control_id=control_id,
         )
+
+    def identity(self, turn_id: str, *, part: int | None = None) -> str:
+        suffix = "" if self.kind == "result" else f"{self.kind}:{self.control_id or ''}:"
+        return f"{PREFIX}{turn_id}:{suffix}{self.part if part is None else part}"
+
+
+async def enqueue(
+    database: Database, db: AsyncSession, turn: Turn, authority: BotExecutionAuthority,
+    content: str, *, kind: ReplyKind = "result", control_id: int | None = None,
+) -> None:
+    # Each source has its own reply identity while sharing the existing ledger.
+    for part, text in enumerate(split_reply(content, limit=30_000)):
+        destination = BotSlackDestination.for_authority(authority, part, kind=kind, control_id=control_id)
+        db.add(Delivery(
+            id=new_id(), identity=destination.identity(turn.id), slack_app=BOT_SLACK_APP,
+            session_id=turn.session_id, turn_id=turn.id,
+            destination=destination.model_dump_json(),
+            content=database.security.seal(thread_message(text, "", cards=pr_cards(text, ""))),
+        ))
 
 
 def is_bot_delivery(delivery: Delivery) -> bool:
@@ -74,21 +101,31 @@ class BotSlackDelivery:
         self.database = runtime.database
 
     async def stage(self) -> None:
+        from .bot_slack_controls import waiting_text
+
         async with self.database.sessions() as db:
-            ids = list(await db.scalars(select(Turn.id).join(
+            ids = list((await db.execute(select(Turn.id, Turn.session_id, BotSession.bot_id).join(
                 BotSession, BotSession.session_id == Turn.session_id,
             ).where(
-                BotSession.role == "slack", Turn.status.in_(["completed", "failed", "stopped"]),
-                ~select(Event.id).where(Event.identity == (PREFIX + Turn.id + ":staged")).exists(),
-            ).order_by(Turn.created_at, Turn.id).limit(100)))
-        for identity in ids:
+                BotSession.role == "slack", Turn.status.in_(["completed", "failed", "stopped", "waiting"]),
+                ~select(Event.id).where(
+                    Event.identity == (PREFIX + Turn.id + ":" + Turn.status + ":staged"),
+                ).exists(),
+            ).order_by(Turn.created_at, Turn.id).limit(100))).all())
+        for identity, session_id, bot_id in ids:
             async with self.database.sessions.begin() as db:
-                # Serialize competing stagers without a new queue or scheduler.
+                # Match admission/controls: canonical gate, bot, session, turn.
+                if self.database.product_authority_enabled:
+                    await self.database._identity().admission_gate(db)
+                await db.execute(update(Bot).where(Bot.id == bot_id).values(revision=Bot.revision))
+                await db.execute(update(Session).where(Session.id == session_id).values(revision=Session.revision + 1))
                 turn = await db.get(Turn, identity, with_for_update=True, populate_existing=True)
                 if turn is None:
                     continue
                 await db.execute(update(Turn).where(Turn.id == identity).values(status=Turn.status))
-                marker = PREFIX + identity + ":staged"
+                if turn.status not in {"completed", "failed", "stopped", "waiting"}:
+                    continue
+                marker = PREFIX + identity + ":" + turn.status + ":staged"
                 if await db.scalar(select(Event.id).where(Event.identity == marker)):
                     continue
                 status = "staged"
@@ -106,18 +143,16 @@ class BotSlackDelivery:
                         content = "This task could not complete. Send a new message in this thread to try again."
                     elif turn.status == "stopped":
                         content = "This task was stopped."
+                    elif turn.status == "waiting":
+                        content = waiting_text(self.database, turn)
                     else:
                         continue
                     # No web link: bot sharing does not grant this Slack audience
                     # access to the source conversation in the web application.
-                    for part, text in enumerate(split_reply(content, limit=30_000)):
-                        rendered = thread_message(text, "", cards=pr_cards(text, ""))
-                        db.add(Delivery(
-                            id=new_id(), identity=f"{PREFIX}{turn.id}:{part}", slack_app=BOT_SLACK_APP,
-                            session_id=turn.session_id, turn_id=turn.id,
-                            destination=BotSlackDestination.for_authority(authority, part).model_dump_json(),
-                            content=self.database.security.seal(rendered),
-                        ))
+                    await enqueue(
+                        self.database, db, turn, authority, content,
+                        kind="waiting" if turn.status == "waiting" else "result",
+                    )
                 except (PermissionError, HTTPException) as error:
                     if isinstance(error, HTTPException) and error.status_code >= 500:
                         raise
@@ -128,23 +163,44 @@ class BotSlackDelivery:
                 ))
 
     async def authorized(
-        self, db: AsyncSession, delivery: Delivery, *, lock: bool = False,
+        self, db: AsyncSession, delivery: Delivery, *, lock: bool = False, reconcile: bool = False,
     ) -> BotSlackDestination:
         destination = BotSlackDestination.model_validate_json(delivery.destination)
         if (
             delivery.slack_app != BOT_SLACK_APP or destination.part < 0
-            or delivery.identity != f"{PREFIX}{delivery.turn_id}:{destination.part}"
+            or delivery.identity != destination.identity(delivery.turn_id)
+            or (destination.kind == "control") != (destination.control_id is not None)
         ):
             raise PermissionError("This delivery is not owned by the bot Slack transport.")
         turn = await db.get(Turn, delivery.turn_id, populate_existing=True)
-        if (
-            turn is None or turn.session_id != delivery.session_id
-            or turn.status not in {"completed", "failed", "stopped"}
-            or (turn.status == "completed" and not turn.result_accepted)
-        ):
+        if turn is None or turn.session_id != delivery.session_id:
             raise PermissionError("The bot turn is not ready for publication.")
+        if reconcile and (delivery.status != "sending" or not delivery.claimed_at):
+            raise PermissionError("Only an uncertain send can be reconciled.")
+        if destination.kind == "result":
+            if not reconcile and (turn.status not in {"completed", "failed", "stopped"} or (
+                turn.status == "completed" and not turn.result_accepted
+            )):
+                raise PermissionError("The bot result is not ready for publication.")
+        elif destination.kind == "waiting":
+            if not reconcile and turn.status != "waiting":
+                raise PermissionError("This task is no longer waiting for a reply.")
+        else:
+            from .bot_slack_controls import BotSlackControls
+            from .models import User
+            receipt = await db.get(Event, destination.control_id)
+            actor = await db.get(User, turn.actor_id)
+            if (
+                receipt is None or receipt.kind != "bot_slack_control" or receipt.turn_id != turn.id
+                or receipt.session_id != turn.session_id or actor is None
+            ):
+                raise PermissionError("The bot control reply has no accepted command receipt.")
+            value = json.loads(self.database.security.unseal(receipt.content))
+            await BotSlackControls(self.database).authorize(db, actor, value["inbox_id"], turn.id)
         authorized = await self.database.bot_execution.authorize(db, turn, lock=lock)
-        if authorized is None or destination != BotSlackDestination.for_authority(authorized[0], destination.part):
+        if authorized is None or destination != BotSlackDestination.for_authority(
+            authorized[0], destination.part, kind=destination.kind, control_id=destination.control_id,
+        ):
             raise PermissionError("The bot's original reply destination cannot be replaced.")
         source = authorized[0].slack
         assert source is not None
@@ -153,10 +209,10 @@ class BotSlackDelivery:
             raise PermissionError("Only the source thread publishes the bot's reply.")
         return destination
 
-    async def credentials(self, delivery: Delivery) -> tuple[BotSlackApp, str]:
+    async def credentials(self, delivery: Delivery, *, reconcile: bool = False) -> tuple[BotSlackApp, str]:
         async def rotate():
             async with self.database.sessions.begin() as db:
-                destination = await self.authorized(db, delivery, lock=True)
+                destination = await self.authorized(db, delivery, lock=True, reconcile=reconcile)
                 app = await self.database.bot_slack._app(db, destination.bot_id, lock=True)
                 token = await self.database.bot_slack.token(db, app)
                 return app, token
@@ -174,7 +230,7 @@ class BotSlackDelivery:
         if destination.part:
             async with self.database.sessions() as db:
                 predecessor = await db.scalar(select(Delivery).where(
-                    Delivery.identity == f"{PREFIX}{delivery.turn_id}:{destination.part - 1}",
+                    Delivery.identity == destination.identity(delivery.turn_id, part=destination.part - 1),
                     Delivery.slack_app == BOT_SLACK_APP,
                 ))
             if predecessor is None or predecessor.status != "sent":
@@ -252,7 +308,7 @@ class BotSlackDelivery:
         if delivery.status != "sending" or not delivery.claimed_at:
             return
         try:
-            app, token = await self.credentials(delivery)
+            app, token = await self.credentials(delivery, reconcile=True)
         except (PermissionError, HTTPException) as error:
             if isinstance(error, HTTPException) and error.status_code >= 500:
                 raise

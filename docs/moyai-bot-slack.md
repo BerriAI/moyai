@@ -1,11 +1,11 @@
 # Per-bot Slack apps
 
-Implementation in progress, November 28, 2026. Builds on the bot execution
+Implementation in progress, November 30, 2026. Builds on the bot execution
 layer in PR #771.
 
 The local branch has encrypted app configuration, browser-bound OAuth consent,
 SDK installation/token rotation, channel-selection APIs, signed webhook
-verification, attributed admission and a durable reply adapter. The API contracts
+verification, attributed admission, source-bound controls and a durable reply adapter. The API contracts
 are generated. No real Slack workspace has been connected. Version 40 adds
 installation-owned threads and explicit Slack consent on account grants; execution
 protocol 18 retains signed Slack source authority. The required PostgreSQL
@@ -27,10 +27,22 @@ rendering and the Slack SDK. It checks original source authority before posting;
 uncertain sends can only be reconciled by reading exact bot/message metadata.
 Signed uninstall and token revocation remove local installation authority.
 
-**The message/reply pump is not enabled yet.** Deferred questions and approvals,
-verified source controls, profile refresh, input attachments and coordinator
-lifecycle integration remain required. Commands currently fail explicitly rather
-than being interpreted as ordinary model tasks. Bot inbox entries use `bot_pending`;
+Questions, per-action approvals/rejections, status and Stop use the existing
+native deferred-result and stop machinery. Answers name the exact waiting task;
+approvals name its exact pending call. Only the original sender in the original
+thread can control it. Command receipts deduplicate provider retries and retain
+the original authority through resume without granting web-history access.
+
+The per-bot SDK profile adapter reuses the canonical profile eligibility,
+email-conflict and account-linking policy under the existing writer gate.
+Refreshing a healthy profile preserves running authority; changed or ineligible
+profiles fence it. Provider outages do not overwrite the last verified observation.
+Installation generation is rechecked after network reads.
+
+**The message/reply pump is not enabled yet.** Scheduling profile refresh, input
+attachments, rejected-input notices, deferred requests from children and
+coordinator lifecycle integration remain required. Unsupported commands fail
+explicitly rather than becoming ordinary model tasks. Bot inbox entries use `bot_pending`;
 ordinary Slack pumps also exclude bot-marked deliveries. This remains local work
 in progress, not an available Slack bot experience or a feature-parity claim.
 

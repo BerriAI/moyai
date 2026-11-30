@@ -47,6 +47,7 @@ if TYPE_CHECKING:
 SCOPES = (
     "app_mentions:read", "chat:write", "channels:read", "channels:join",
     "channels:history", "groups:read", "groups:history", "im:history", "im:read",
+    "users:read", "users:read.email",
 )
 STATE_PREFIX = "bot-slack:"
 CALLBACK = "/oauth/bots/slack/callback"

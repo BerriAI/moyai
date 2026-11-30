@@ -9,6 +9,8 @@ import pytest
 import pytest_asyncio
 import test_product_authority as authority
 from fastapi import HTTPException
+from pydantic_ai import Conversation, ConversationTypeAdapter, DeferredToolRequests
+from pydantic_ai.messages import ToolCallPart
 from sqlalchemy import select, text, update
 from test_bot_execution import authorize
 from test_bot_slack_inputs import intake, message
@@ -34,12 +36,12 @@ async def linked_bot(admitted_product, runtime, slack_sdk, monkeypatch):
         for column in (
             "profile_eligible INTEGER NOT NULL DEFAULT 0", "profile_conflict INTEGER NOT NULL DEFAULT 0",
             "profile_checked_at TEXT NOT NULL DEFAULT ''", "link_status TEXT NOT NULL DEFAULT ''",
-            "link_method TEXT NOT NULL DEFAULT ''",
+            "link_method TEXT NOT NULL DEFAULT ''", "profile_next_check INTEGER NOT NULL DEFAULT 0",
         ):
             await db.execute(text("ALTER TABLE moyai.users ADD COLUMN " + column))
         await db.execute(text(
             "CREATE TABLE moyai.identity_audit(id SERIAL PRIMARY KEY,actor_id TEXT,source_id TEXT,"
-            "target_id TEXT,created_at TEXT)"
+            "target_id TEXT,created_at TEXT,reason TEXT)"
         ))
         await db.execute(text(
             "INSERT INTO moyai.users(id,kind,email,name,linked_user_id,created_at,updated_at,"
@@ -175,3 +177,52 @@ async def test_reply_publication_rechecks_canonical_and_source_authority(linked_
     async with ctx.product.database.sessions() as db:
         assert (await db.get(Delivery, row.id)).status == ("sent" if change == "unchanged" else "suppressed")
     assert len(slack_sdk.messages) == (1 if change == "unchanged" else 0)
+
+
+@pytest.mark.parametrize("change", ["unchanged", "canonical_role", "source_profile", "link_audit"])
+async def test_slack_approval_retains_original_canonical_and_source_authority(linked_bot, change):
+    ctx = linked_bot
+    database = ctx.product.database
+    turn = await admit(ctx)
+    assert (await database.claim_next()).id == turn.id
+    prepared = await database.admission.prepare(turn.id)
+    pending = DeferredToolRequests(approvals=[
+        ToolCallPart("create_issue", {"title": "Local only"}, tool_call_id="approval-1"),
+    ])
+    assert await database.save_result(
+        prepared.scope, output="", workspace=None, usage={}, deferred=True,
+        conversation=ConversationTypeAdapter.dump_json(Conversation(deferred_tool_requests=pending)).decode(),
+    )
+    if change == "canonical_role":
+        await authority.demote(ctx.product)
+    elif change == "source_profile":
+        async with ctx.product.source.begin() as db:
+            await db.execute(text("UPDATE moyai.users SET profile_eligible=0 WHERE id=:id"), {"id": ctx.source})
+    elif change == "link_audit":
+        async with ctx.product.source.begin() as db:
+            await db.execute(text(
+                "INSERT INTO moyai.identity_audit(actor_id,source_id,target_id,created_at) "
+                "VALUES('admin',:source,:target,:stamp)"
+            ), {"source": ctx.source, "target": ctx.product.user_id, "stamp": datetime.now(UTC).isoformat()})
+    key = await intake(database, ctx.bot.bot_id, message(
+        kind="message", channel="DIRECT01", root="1795900000.000001",
+        text=f"approve {turn.id} approval-1", event_id="EvAPPROVE", stamp="1795900001.000001",
+    ))
+    if change != "unchanged":
+        with pytest.raises((PermissionError, HTTPException)):
+            await database.bot_slack_inputs.admit(key)
+        async with database.sessions() as db:
+            assert len(list(await db.scalars(select(Turn)))) == 1
+        return
+    results = await asyncio.wait_for(asyncio.gather(*(
+        database.bot_slack_inputs.admit(key) for _ in range(3)
+    ), BotSlackDelivery(ctx.ctx).stage()), timeout=15)
+    results = results[:3]
+    assert len({item.id for item in results}) == 1
+    resumed = results[0]
+    assert (await database.claim_next()).id == resumed.id
+    current = await database.admission.prepare(resumed.id)
+    assert current.scope.bot.slack == prepared.scope.bot.slack
+    assert current.scope.product_grant == prepared.scope.product_grant
+    assert current.scope.bot.payer_product_grant == prepared.scope.bot.payer_product_grant
+    await database.authorize_scope(current.scope)

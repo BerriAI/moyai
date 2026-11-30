@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from agentchat.channels.slack.host import SlackHost
@@ -82,7 +83,11 @@ class BotSlackInputs:
             or saved.envelope.get("is_ext_shared_channel") or event.get("is_ext_shared_channel")
         ):
             return host, None
-        return host, SlackMessage.parse(saved.envelope, event, host)
+        message = SlackMessage.parse(saved.envelope, event, host)
+        if message is not None and message.command is None:
+            from .bot_slack_controls import approval_command
+            message = replace(message, command=approval_command(message.prompt))
+        return host, message
 
     @staticmethod
     def channel(app: BotSlackApp, message: SlackMessage) -> None:
@@ -102,7 +107,7 @@ class BotSlackInputs:
         """Consume one durable input; competing/retried envelopes share one turn."""
         async with self.database._admission_session(None) as db:
             inbox = await db.get(SlackInbox, inbox_id, with_for_update=True, populate_existing=True)
-            if inbox is None or inbox.status not in {"bot_pending", "bot_admitted"}:
+            if inbox is None or inbox.status not in {"bot_pending", "bot_admitted", "bot_controlled"}:
                 return None
             await db.execute(update(SlackInbox).where(SlackInbox.id == inbox_id).values(status=SlackInbox.status))
             saved = self.envelope(inbox)
@@ -129,7 +134,8 @@ class BotSlackInputs:
                 inbox.status = "bot_ignored"
                 return None
             if message.command is not None:
-                raise HTTPException(409, "Slack bot controls are not enabled yet.")
+                from .bot_slack_controls import BotSlackControls
+                return await BotSlackControls(self.database).consume(db, actor, inbox, app, message, thread)
             body = message_body(message, actor.id, app.id, app.generation)
             fingerprint = self.fingerprint(body)
             existing = await db.scalar(select(BotInputReceipt).where(
