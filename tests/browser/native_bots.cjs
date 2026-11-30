@@ -48,11 +48,28 @@ async function open(t, route = "bots/bot-one/general", width = 1440, theme = "da
     },
   };
   const page = await browser.newPage({ viewport: { width, height: 1000 }, reducedMotion: "reduce" });
+  state.overview = { items: state.work.items.map((item, index) => ({
+    ...item, bot_id: index ? "bot-two" : "bot-one", bot_name: index ? "QA helper" : "Release helper", bot_avatar: "moyai",
+  })), next_cursor: null };
+  state.overviewRequests = [];
   t.after(() => page.close());
   await page.addInitScript(value => localStorage.setItem("moyai-appearance", value), theme);
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));
   t.after(() => assert.deepEqual(errors, []));
+  await page.route(/\/api\/bot-work(?:\?|$)/, async request => {
+    const url = new URL(request.request().url());
+    state.overviewRequests.push(Object.fromEntries(url.searchParams));
+    if (state.overviewError) return request.fulfill({ status: state.overviewError, json: { detail: "Work access unavailable." } });
+    const result = structuredClone(url.searchParams.get("before") ? state.olderOverview : state.overview);
+    const view = url.searchParams.get("view"), search = (url.searchParams.get("search") ?? "").toLowerCase();
+    result.items = result.items.filter(item => (view === "waiting" ? item.status === "waiting"
+      : view === "active" ? ["queued", "starting", "running", "saving", "stopping"].includes(item.status)
+      : view === "inactive" ? ["idle", "failed", "stopped"].includes(item.status) : true)
+      && `${item.bot_name} ${item.title}`.toLowerCase().includes(search));
+    if (state.overviewGate) await state.overviewGate;
+    return request.fulfill({ json: result });
+  });
   await page.route(/\/api\/product\/automations/, async request => {
     const url = new URL(request.request().url()), method = request.request().method();
     const json = (data, status = state.automationStatus) => request.fulfill({ status, json: data });
@@ -230,13 +247,95 @@ async function open(t, route = "bots/bot-one/general", width = 1440, theme = "da
     return json(state.bot);
   });
   await page.goto(fixture.base + "/#" + route);
-  await page.getByRole("heading", { name: route === "bots" ? "Bots" : route.endsWith("/secrets") ? "Secrets" : route.endsWith("/usage") ? "Usage & limits" : route.endsWith("/automations") ? "Automations" : route.endsWith("/work") ? "Work" : route.endsWith("/history") ? "Chat history" : route.endsWith("/memory") ? "Memory" : route.endsWith("/models") ? "Agent models" : route.endsWith("/slack") ? "Slack" : /\/(?:access|sharing)$/.test(route) ? "Sharing" : "General", exact: true }).waitFor();
+  await page.getByRole("heading", { name: route.split("?")[0] === "bots/work" ? "Bot work" : route === "bots" ? "Bots" : route.endsWith("/secrets") ? "Secrets" : route.endsWith("/usage") ? "Usage & limits" : route.endsWith("/automations") ? "Automations" : route.endsWith("/work") ? "Work" : route.endsWith("/history") ? "Chat history" : route.endsWith("/memory") ? "Memory" : route.endsWith("/models") ? "Agent models" : route.endsWith("/slack") ? "Slack" : /\/(?:access|sharing)$/.test(route) ? "Sharing" : "General", exact: true }).waitFor();
   return { page, state };
 }
 
 async function refresh(page) {
   await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
 }
+
+test("cross-bot work preserves filters in the route and opens exact sessions", async t => {
+  const { page, state } = await open(t, "bots");
+  await page.getByRole("link", { name: "All bot work", exact: true }).click();
+  const list = page.getByRole("list", { name: "Work across bots" });
+  await list.getByRole("link", { name: /QA helper/ }).waitFor();
+  assert.equal(await list.getByRole("link", { name: /QA helper/ }).getAttribute("href"), "#child-chat");
+  await page.getByRole("button", { name: "Needs input", exact: true }).click();
+  await list.getByRole("link", { name: /Release helper/ }).waitFor({ state: "hidden" });
+  await list.getByRole("link", { name: /QA helper/ }).waitFor();
+  assert.equal(await list.getByRole("link", { name: /Release helper/ }).count(), 0);
+  await page.getByRole("searchbox", { name: "Search bot work" }).fill("QA");
+  await page.getByRole("button", { name: "Search", exact: true }).click();
+  await page.waitForURL(/view=waiting.*search=QA/);
+  await page.getByRole("link", { name: "All bots", exact: true }).click();
+  await page.getByRole("heading", { name: "Bots", exact: true }).waitFor();
+  await page.goBack();
+  await list.getByRole("link", { name: /QA helper/ }).waitFor();
+  assert.equal(await page.getByRole("searchbox", { name: "Search bot work" }).inputValue(), "QA");
+  assert.equal(await page.getByRole("button", { name: "Needs input", exact: true }).getAttribute("aria-pressed"), "true");
+  await page.getByRole("searchbox", { name: "Search bot work" }).fill("all");
+  await page.getByRole("button", { name: "Search", exact: true }).click();
+  await page.getByRole("heading", { name: "No sessions need input" }).waitFor();
+  assert.equal(state.overviewRequests.at(-1).search, "all");
+  const literalQuery = "QA / %2F";
+  await page.getByRole("searchbox", { name: "Search bot work" }).fill(literalQuery);
+  const queryResponse = page.waitForResponse(response => response.url().includes("/api/bot-work?")
+    && new URL(response.url()).searchParams.get("search") === literalQuery);
+  await page.getByRole("button", { name: "Search", exact: true }).click();
+  await queryResponse;
+  assert.equal(state.overviewRequests.at(-1).search, literalQuery);
+  await page.getByRole("heading", { name: "Bot work", exact: true }).waitFor();
+  await page.getByRole("button", { name: "Clear filters", exact: true }).click();
+  await list.getByRole("link", { name: /Release helper/ }).waitFor();
+  assert.equal(state.writes.length, 0);
+});
+
+test("cross-bot work clears revoked content and keeps cursor recovery available", async t => {
+  const { page, state } = await open(t, "bots/work");
+  const list = page.getByRole("list", { name: "Work across bots" });
+  await list.waitFor();
+  state.overview.next_cursor = "page-one";
+  state.olderOverview = { items: [{ ...state.overview.items[0], session_id: "older-chat", title: "Earlier work" }], next_cursor: null };
+  await page.getByRole("button", { name: "Refresh work" }).click();
+  await page.getByRole("link", { name: "Older sessions" }).click();
+  await list.getByRole("link", { name: /Earlier work/ }).waitFor();
+  state.overviewError = 404;
+  await page.getByRole("button", { name: "Refresh work" }).click();
+  await page.getByRole("alert").filter({ hasText: "Work access unavailable." }).waitFor();
+  assert.equal(await list.count(), 0);
+  state.overviewError = null;
+  await page.getByRole("link", { name: "Newest sessions" }).click();
+  await list.waitFor();
+  let release;
+  state.overviewGate = new Promise(resolve => { release = resolve; });
+  const stale = page.waitForRequest(/\/api\/bot-work/);
+  await page.getByRole("button", { name: "Refresh work" }).click();
+  await stale;
+  state.overviewGate = null;
+  state.overview.items = [];
+  await page.getByRole("button", { name: "Refresh work" }).click();
+  await page.getByRole("heading", { name: "No matching work" }).waitFor();
+  release();
+  assert.equal(await list.count(), 0);
+});
+
+for (const theme of ["dark", "light"]) for (const width of [1440, 768, 320]) test(`cross-bot work fits at ${width}px in ${theme}`, async t => {
+  const { page, state } = await open(t, "bots/work", width, theme);
+  state.overview.items[1].title = "Long-session-name-".repeat(20);
+  state.overview.items[1].bot_name = "Long-bot-name-".repeat(20);
+  await page.getByRole("button", { name: "Refresh work" }).click();
+  await page.getByRole("list", { name: "Work across bots" }).getByRole("link", { name: /Long-bot-name/ }).waitFor();
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  const active = page.getByRole("button", { name: "Active", exact: true });
+  await active.focus(); await page.keyboard.press("Enter");
+  await page.getByRole("heading", { name: "No matching work" }).waitFor();
+  await page.waitForFunction(el => el === document.activeElement, await active.elementHandle());
+  if (process.env.MOYAI_UI_CAPTURE_DIR) {
+    await fs.mkdir(process.env.MOYAI_UI_CAPTURE_DIR, { recursive: true });
+    await page.screenshot({ path: path.join(process.env.MOYAI_UI_CAPTURE_DIR, `bot-overview-${width}-${theme}.png`), fullPage: true });
+  }
+});
 
 for (const width of [1440, 768, 320]) for (const theme of ["dark", "light"]) {
   test(`Delete bot confirms its name, permits cancellation and shows cleanup status ${width}px ${theme}`, async t => {

@@ -3191,6 +3191,62 @@ export type BotModelsEdit = {
 };
 
 /**
+ * BotOverview
+ */
+export type BotOverview = {
+    /**
+     * Items
+     */
+    items: Array<BotOverviewItem>;
+    /**
+     * Next Cursor
+     */
+    next_cursor: string | null;
+};
+
+/**
+ * BotOverviewItem
+ */
+export type BotOverviewItem = {
+    /**
+     * Bot Avatar
+     */
+    bot_avatar: 'moyai' | 'spark' | 'code' | 'compass';
+    /**
+     * Bot Id
+     */
+    bot_id: string;
+    /**
+     * Bot Name
+     */
+    bot_name: string;
+    /**
+     * Created At
+     */
+    created_at: string;
+    /**
+     * Role
+     */
+    role: 'coordinator' | 'child';
+    /**
+     * Session Id
+     */
+    session_id: string;
+    /**
+     * Status
+     */
+    status: 'idle' | 'queued' | 'starting' | 'running' | 'saving' | 'stopping' | 'waiting' | 'failed' | 'stopped';
+    /**
+     * Title
+     */
+    title: string;
+    /**
+     * Updated At
+     */
+    updated_at: string;
+};
+
+/**
  * BotPermissions
  */
 export type BotPermissionsInput = {
@@ -14002,6 +14058,52 @@ export type ListGivenBotConnectionsResponses = {
 };
 
 export type ListGivenBotConnectionsResponse = ListGivenBotConnectionsResponses[keyof ListGivenBotConnectionsResponses];
+
+export type ListBotOverviewData = {
+    body?: never;
+    path?: never;
+    query?: {
+        /**
+         * Scope
+         */
+        scope?: 'all' | 'mine' | 'shared';
+        /**
+         * View
+         */
+        view?: 'all' | 'active' | 'waiting' | 'inactive';
+        /**
+         * Search
+         */
+        search?: string;
+        /**
+         * Before
+         */
+        before?: string | null;
+        /**
+         * Limit
+         */
+        limit?: number;
+    };
+    url: '/api/bot-work';
+};
+
+export type ListBotOverviewErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ListBotOverviewError = ListBotOverviewErrors[keyof ListBotOverviewErrors];
+
+export type ListBotOverviewResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotOverview;
+};
+
+export type ListBotOverviewResponse = ListBotOverviewResponses[keyof ListBotOverviewResponses];
 
 export type ListBotsData = {
     body?: never;

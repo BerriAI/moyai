@@ -22,6 +22,7 @@ import { BotMemoryPage } from "./bot-memory"
 import { BotHistoryPage } from "./bot-history"
 import { BotAutomationsPage } from "./bot-automations"
 import { BotWorkPage } from "./bot-work"
+import { BotWorkOverview } from "./bot-work-overview"
 import { BotDeleteButton } from "./bot-delete"
 import slackLogo from "../assets/slack-logo.svg"
 import "../settings/settings.css"
@@ -36,6 +37,7 @@ function BotAvatar({ avatar }: { avatar: BotSummary["avatar"] }) {
 }
 
 export function BotsPage({ route, userId, renderConversation }: { route: string; userId: string; renderConversation: (id: string) => ReactNode }) {
+  if (route.split("?")[0] === "bots/work") return <BotWorkOverview route={route} />
   const [, botId, page = "chat"] = route.split("/")
   return botId
     ? <BotPage key={botId} botId={botId} page={page} userId={userId} renderConversation={renderConversation} />
@@ -52,7 +54,8 @@ function BotInventory({ userId }: { userId: string }) {
     && (filter !== "shared" || bot.shared) && `${bot.name} ${bot.description}`.toLowerCase().includes(query.toLowerCase()))
   return <section className="bots-inventory">
     <header className="bots-heading"><div><h1 ref={heading} tabIndex={-1}>Bots</h1><p>Give each bot a purpose, instructions, and its own access.</p></div>
-      <Button onClick={() => setCreating(true)}><Plus />Create bot</Button></header>
+      <div className="bot-actions"><Button variant="outline" asChild><a href="#bots/work"><ListTodo />All bot work</a></Button>
+        <Button onClick={() => setCreating(true)}><Plus />Create bot</Button></div></header>
     <BotSlackCallbackNotice />
     <div className="bots-toolbar">
       <label className="bots-search"><Search aria-hidden="true" /><Input type="search" aria-label="Search bots" placeholder="Search bots" value={query} onChange={event => setQuery(event.target.value)} /></label>

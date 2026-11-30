@@ -112,6 +112,20 @@ class BotWorkList(BotOutput):
     next_cursor: str | None
 
 
+BotWorkScope = Literal["all", "mine", "shared"]
+
+
+class BotOverviewItem(BotWorkItem):
+    bot_id: str
+    bot_name: str
+    bot_avatar: BotAvatar
+
+
+class BotOverview(BotOutput):
+    items: list[BotOverviewItem]
+    next_cursor: str | None
+
+
 class BotSettings(BotOutput):
     bot: BotSummary
     instructions: str

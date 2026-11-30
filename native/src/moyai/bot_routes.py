@@ -27,15 +27,17 @@ from .bot_contracts import (
     BotMemoryFiles,
     BotModels,
     BotModelsEdit,
+    BotOverview,
     BotSettings,
     BotSharing,
     BotSummary,
     BotWorkFilter,
     BotWorkList,
+    BotWorkScope,
 )
 from .bot_memory_library import BotMemoryLibrary
 from .bot_usage import BotBudgetEdit, BotUsage, BotUsageService
-from .bot_work import list_work
+from .bot_work import list_overview, list_work
 from .contracts import NewMessage
 from .models import User
 
@@ -118,6 +120,17 @@ def routes(runtime, actor) -> APIRouter:
     @router.get("/api/bots", operation_id="listBots")
     async def listing(archived: bool = False, user: User = Depends(actor)) -> BotList:
         return BotList(items=await bots.list(user, archived=archived))
+
+    @router.get("/api/bot-work", operation_id="listBotOverview")
+    async def overview(
+        scope: BotWorkScope = "all", view: BotWorkFilter = "all",
+        search: str = Query(default="", max_length=200),
+        before: str | None = Query(default=None, min_length=1, max_length=36),
+        limit: int = Query(default=50, ge=1, le=100), user: User = Depends(actor),
+    ) -> BotOverview:
+        return await list_overview(
+            runtime.database, user, scope=scope, view=view, search=search, before=before, limit=limit,
+        )
 
     @router.post("/api/bots", operation_id="createBot")
     async def create(body: BotCreate, user: User = Depends(actor)) -> BotSettings:

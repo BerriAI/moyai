@@ -5,11 +5,11 @@ import { ReadNotice, ReadState, useBotRead } from "./bot-state"
 
 type BotWorkFilter = NonNullable<NonNullable<ListBotWorkData["query"]>["view"]>
 
-const filters = [
+export const workFilters = [
   { value: "all", label: "All work" }, { value: "waiting", label: "Needs input" },
   { value: "active", label: "Active" }, { value: "inactive", label: "Inactive" },
 ] satisfies { value: BotWorkFilter; label: string }[]
-const labels = {
+export const workStatusLabels = {
   idle: "Idle", queued: "Queued", starting: "Starting", running: "Working", saving: "Saving",
   stopping: "Stopping", waiting: "Needs input", failed: "Failed", stopped: "Stopped",
 } satisfies Record<BotWorkItem["status"], string>
@@ -27,7 +27,7 @@ export function BotWorkPage({ bot }: { bot: BotSummary }) {
       <p>Slack work stays in its original thread.</p>
     </div><Button variant="outline" onClick={read.refresh}>Refresh work</Button></div>
     <div className="bot-work-filters" role="group" aria-label="Filter bot work">
-      {filters.map(item => <Button key={item.value} variant={filter === item.value ? "secondary" : "ghost"}
+      {workFilters.map(item => <Button key={item.value} variant={filter === item.value ? "secondary" : "ghost"}
         aria-pressed={filter === item.value} onClick={() => choose(item.value)}>{item.label}</Button>)}
     </div>
     {!read.data ? <ReadState error={read.error} retry={read.refresh} /> : <>
@@ -35,7 +35,7 @@ export function BotWorkPage({ bot }: { bot: BotSummary }) {
       {read.data.items.length ? <ul className="bot-work-list" aria-label="Bot work">{read.data.items.map(item =>
         <li key={item.session_id}><a className="bot-member-row bot-history-row" href={`#${item.session_id}`}>
           <div><strong>{item.title}</strong><p>{item.role === "coordinator" ? "Bot chat" : "Managed session"} · Updated <time dateTime={item.updated_at}>{new Date(item.updated_at).toLocaleString()}</time></p></div>
-          <span className="bot-work-status" data-status={item.status}>{labels[item.status]}</span>
+          <span className="bot-work-status" data-status={item.status}>{workStatusLabels[item.status]}</span>
         </a></li>,
       )}</ul> : <div className="bot-empty">
         <h2>{filter === "waiting" ? "No sessions need input" : filter === "active" ? "No active work" : filter === "inactive" ? "No inactive sessions" : "No sessions yet"}</h2>

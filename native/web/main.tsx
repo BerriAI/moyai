@@ -92,7 +92,7 @@ function currentRoute() {
   if (hash === "tasks") return ""
   if (hash === "spend") return "settings/usage"
   if (settingsDestinations.some(item => item.page === hash)) return `settings/${hash}`
-  return hash.startsWith("run=") || hash.startsWith("settings/") ? hash : decodeRoute(hash)
+  return hash.startsWith("run=") || hash.startsWith("settings/") || hash.startsWith("bots/") ? hash : decodeRoute(hash)
 }
 function decodeRoute(value: string) { try { return decodeURIComponent(value) } catch { return value } }
 const searchSessions: PaletteSearchAdapter = async (query, { signal, limit }) => {
