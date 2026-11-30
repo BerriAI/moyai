@@ -2947,6 +2947,50 @@ export type BotMemberRemove = {
 };
 
 /**
+ * BotModels
+ */
+export type BotModels = {
+    /**
+     * Available Models
+     */
+    available_models: Array<string>;
+    /**
+     * Bot Id
+     */
+    bot_id: string;
+    /**
+     * Child Model
+     */
+    child_model: string | null;
+    /**
+     * Coordinator Model
+     */
+    coordinator_model: string;
+    /**
+     * Revision
+     */
+    revision: number;
+};
+
+/**
+ * BotModelsEdit
+ */
+export type BotModelsEdit = {
+    /**
+     * Child Model
+     */
+    child_model: string | null;
+    /**
+     * Coordinator Model
+     */
+    coordinator_model: string;
+    /**
+     * Revision
+     */
+    revision: number;
+};
+
+/**
  * BotPermissions
  */
 export type BotPermissionsInput = {
@@ -13814,6 +13858,66 @@ export type CreateBotMessageResponses = {
 };
 
 export type CreateBotMessageResponse = CreateBotMessageResponses[keyof CreateBotMessageResponses];
+
+export type GetBotModelsData = {
+    body?: never;
+    path: {
+        /**
+         * Bot Id
+         */
+        bot_id: string;
+    };
+    query?: never;
+    url: '/api/bots/{bot_id}/models';
+};
+
+export type GetBotModelsErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type GetBotModelsError = GetBotModelsErrors[keyof GetBotModelsErrors];
+
+export type GetBotModelsResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotModels;
+};
+
+export type GetBotModelsResponse = GetBotModelsResponses[keyof GetBotModelsResponses];
+
+export type SetBotModelsData = {
+    body: BotModelsEdit;
+    path: {
+        /**
+         * Bot Id
+         */
+        bot_id: string;
+    };
+    query?: never;
+    url: '/api/bots/{bot_id}/models';
+};
+
+export type SetBotModelsErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type SetBotModelsError = SetBotModelsErrors[keyof SetBotModelsErrors];
+
+export type SetBotModelsResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotModels;
+};
+
+export type SetBotModelsResponse = SetBotModelsResponses[keyof SetBotModelsResponses];
 
 export type CreateBotSessionMessageData = {
     body: NewMessage;

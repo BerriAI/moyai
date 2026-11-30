@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from "react"
-import { Archive, ArrowLeft, ChevronRight, Code2, Compass, LockKeyhole, MessageSquare, Plus, Search, Settings2, Sparkles, Users, X } from "lucide-react"
+import { Archive, ArrowLeft, ChevronRight, Code2, Compass, Cpu, LockKeyhole, MessageSquare, Plus, Search, Settings2, Sparkles, Users, X } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
@@ -15,6 +15,7 @@ import {
 } from "../generated/api"
 import { message, useBotRead, useBotWrite, ReadState, ReadNotice } from "./bot-state"
 import { BotSlackCallbackNotice, BotSlackPage } from "./bot-slack"
+import { BotModelsPage } from "./bot-models"
 import slackLogo from "../assets/slack-logo.svg"
 import "../settings/settings.css"
 import "./bots.css"
@@ -112,7 +113,7 @@ function BotPage({ botId, page, userId, renderConversation }: { botId: string; p
   const read = useBotRead(botId, async signal => (await getBot({ path: { bot_id: botId }, signal })).data)
   const heading = useRef<HTMLHeadingElement>(null)
   const sharingPage = page === "sharing" || page === "access"
-  const title = page === "slack" ? "Slack" : sharingPage ? "Sharing" : "General"
+  const title = page === "models" ? "Agent models" : page === "slack" ? "Slack" : sharingPage ? "Sharing" : "General"
   useEffect(() => {
     if (page !== "chat") { document.title = `${title} · ${read.data?.name || "Bot"} · Moyai`; heading.current?.focus() }
   }, [botId, page, Boolean(read.data)])
@@ -128,7 +129,8 @@ function BotPage({ botId, page, userId, renderConversation }: { botId: string; p
       {bot && <><div className="bot-rail-name"><BotAvatar avatar={bot.avatar} /><strong>{bot.name}</strong></div>
         <nav className="ns-navigation open" aria-label="Bot settings">
           {bot.permissions.can_use && <a href={`#bots/${botId}/chat`}><MessageSquare size={17} />Chat</a>}
-          <a href={`#bots/${botId}/general`} aria-current={!sharingPage && page !== "slack" ? "page" : undefined}><Settings2 size={17} />General</a>
+          <a href={`#bots/${botId}/general`} aria-current={!sharingPage && page !== "slack" && page !== "models" ? "page" : undefined}><Settings2 size={17} />General</a>
+          {bot.permissions.can_configure && <a href={`#bots/${botId}/models`} aria-current={page === "models" ? "page" : undefined}><Cpu size={17} />Agent models</a>}
           <div className="ns-nav-group"><h2>Access</h2><a href={`#bots/${botId}/${bot.permissions.can_share ? "sharing" : "access"}`} aria-current={sharingPage ? "page" : undefined}><Users size={17} />Sharing</a>
             {bot.permissions.can_configure && <a href={`#bots/${botId}/slack`} aria-current={page === "slack" ? "page" : undefined}><img src={slackLogo} alt="" width={17} height={17} />Slack</a>}</div>
         </nav></>}
@@ -136,7 +138,11 @@ function BotPage({ botId, page, userId, renderConversation }: { botId: string; p
     <div className="ns-main"><div className="ns-content">
       <header className="bots-heading"><h1 ref={heading} tabIndex={-1}>{title}</h1><Button variant="ghost" size="icon" aria-label="Close bot settings" onClick={() => { location.hash = bot?.permissions.can_use ? `bots/${botId}/chat` : "bots" }}><X /></Button></header>
       {bot && <ReadNotice error={read.error} retry={read.refresh} />}
-      {!bot ? <ReadState error={read.error} retry={read.refresh} /> : page === "slack"
+      {!bot ? <ReadState error={read.error} retry={read.refresh} /> : page === "models"
+        ? bot.permissions.can_configure
+          ? <BotModelsPage key={`${botId}:models`} bot={bot} onChanged={read.refresh} onAccessLost={read.clear} />
+          : <p role="alert">You do not have permission to configure this bot’s models.</p>
+        : page === "slack"
         ? bot.permissions.can_configure
           ? <BotSlackPage key={`${botId}:slack`} bot={bot} onChanged={read.refresh} onAccessLost={read.clear} />
           : <p role="alert">You do not have permission to configure this bot’s Slack app.</p>

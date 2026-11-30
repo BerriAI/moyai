@@ -42,3 +42,5 @@ class BotExecutionAuthority:
     # The server assigns this boundary; a Slack channel is not the bot's web chat.
     audience: str = "web"
     slack: BotSlackSource | None = None
+    # Frozen at admission. Older receipts inherit their original turn's model.
+    child_model: str | None = None

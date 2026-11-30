@@ -15,6 +15,8 @@ from .bot_contracts import (
     BotList,
     BotMemberEdit,
     BotMemberRemove,
+    BotModels,
+    BotModelsEdit,
     BotSettings,
     BotSharing,
     BotSummary,
@@ -69,6 +71,14 @@ def routes(runtime, actor) -> APIRouter:
     @router.patch("/api/bots/{bot_id}/settings", operation_id="updateBotSettings")
     async def edit(bot_id: str, body: BotEdit, user: User = Depends(actor)) -> BotSettings:
         return await bots.edit(user, bot_id, body)
+
+    @router.get("/api/bots/{bot_id}/models", operation_id="getBotModels")
+    async def models(bot_id: str, user: User = Depends(actor)) -> BotModels:
+        return await bots.models(user, bot_id)
+
+    @router.put("/api/bots/{bot_id}/models", operation_id="setBotModels")
+    async def set_models(bot_id: str, body: BotModelsEdit, user: User = Depends(actor)) -> BotModels:
+        return await bots.set_models(user, bot_id, body)
 
     @router.post("/api/bots/{bot_id}/control", operation_id="controlBot")
     async def control(bot_id: str, body: BotControl, user: User = Depends(actor)) -> BotSummary:

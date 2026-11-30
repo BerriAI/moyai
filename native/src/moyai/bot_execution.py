@@ -18,7 +18,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from .bot_authority import BotExecutionAuthority, BotSlackSource
 from .bot_contracts import BotConversation
-from .bot_execution_models import BotInputReceipt, BotRuntimeState, BotSession, BotTurnAuthority
+from .bot_execution_models import (
+    BotInputReceipt,
+    BotModelDefaults,
+    BotRuntimeState,
+    BotSession,
+    BotTurnAuthority,
+)
 from .bot_models import Bot
 from .bot_resource_models import BotConnectionGrant
 from .contracts import ExecutionContext, Grant, NewMessage, RunScope
@@ -38,11 +44,16 @@ class AdmittedBotInput:
     authority: BotExecutionAuthority
     instructions: str
     grants: list[Grant]
+    model: str
 
 
 class BotExecution:
     def __init__(self, database: Database):
         self.database = database
+
+    async def models(self, db: AsyncSession, state: BotRuntimeState) -> tuple[str, str | None]:
+        defaults = await db.get(BotModelDefaults, state.bot_id, populate_existing=True)
+        return (defaults.coordinator_model, defaults.child_model) if defaults else (state.model, None)
 
     async def open(self, actor: User, bot_id: str) -> Session:
         async with self.database.sessions.begin() as db:
@@ -144,9 +155,10 @@ class BotExecution:
         if state.session_id is None:
             if bot.state != "active":
                 raise HTTPException(409, "Resume this bot before starting its conversation.")
+            model, _ = await self.models(db, state)
             session = Session(
                 id=new_id(), owner_id=bot.owner_id, title=bot.name,
-                visibility="private", surface="bot", model=state.model,
+                visibility="private", surface="bot", model=model,
             )
             db.add(session)
             await db.flush()
@@ -240,18 +252,22 @@ class BotExecution:
         )
         db.add(receipt)
         await db.flush()
+        coordinator_model, child_model = await self.models(db, state)
         authority = BotExecutionAuthority(
             bot_id=bot.id, input_id=receipt.id, settings_revision=bot.revision,
             authority_revision=bot.authority_revision, sender_auth_version=actor.auth_version,
             payer_id=state.payer_id, payer_auth_version=state.payer_auth_version,
             payer_product_grant=await self.payer(db, state), resources=resources,
-            audience=link.audience, slack=slack,
+            audience=link.audience, slack=slack, child_model=child_model or coordinator_model,
         )
         instructions = json.dumps({
             "name": bot.name, "purpose": bot.description,
             "instructions": self.database.security.unseal(bot.instructions).decode(),
         }, ensure_ascii=False)
-        return AdmittedBotInput(session.id, authority, instructions, [item.grant for item in resolved])
+        return AdmittedBotInput(
+            session.id, authority, instructions, [item.grant for item in resolved],
+            session.model if link.role == "child" else coordinator_model,
+        )
 
     async def require_child(self, db: AsyncSession, link: BotSession) -> None:
         """Human follow-ups keep existing child ownership, without generated authority."""
@@ -321,6 +337,7 @@ class BotExecution:
         return AdmittedBotInput(
             session.id, replace(authority, input_id=receipt.id),
             self.database.security.unseal(binding.instructions).decode(), grants,
+            session.model if source == "delegation" else previous.model,
         )
 
     async def saved(self, db: AsyncSession, turn: Turn) -> BotExecutionAuthority | None:

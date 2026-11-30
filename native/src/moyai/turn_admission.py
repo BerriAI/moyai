@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 from fastapi import HTTPException
 from pydantic import TypeAdapter
 from pydantic_ai import Conversation, ConversationTypeAdapter
-from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserPromptPart
+from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserPromptPart, repair_messages
 from sqlalchemy import or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -150,7 +150,7 @@ class TurnAdmission:
                 if self.database.product_authority_enabled:
                     await self.database._check_product_turn(transaction, existing, product_grant)
                 return existing
-            model = body.model or session.model
+            model = bot_input.model if bot_input is not None else body.model or session.model
             if model not in self.database.settings.models:
                 raise HTTPException(422, "Choose an enabled model.")
             context = delegated_authority.context if delegated_authority else await self.database.execution_context(transaction, session)
@@ -425,11 +425,18 @@ class TurnAdmission:
             conversation = None
             scope.dot_notification_cursor = await self.database.dots.cursor(db, session.id)
             if (
-                (bot is not None or session.last_actor_id == actor.id) and session.last_model == turn.model
+                (bot is not None or (session.last_actor_id == actor.id and session.last_model == turn.model))
                 and session.last_grants == scope.grants_key
                 and session.conversation
             ):
                 conversation = self.database.security.unseal(session.conversation).decode()
+                if bot is not None and session.last_model != turn.model:
+                    # Keep the same authorized bot history when its model changes.
+                    # The SDK repairs dangling calls; it never dispatches them here.
+                    history = ConversationTypeAdapter.validate_json(conversation)
+                    conversation = ConversationTypeAdapter.dump_json(Conversation(
+                        messages=repair_messages(history.messages), conversation_id=scope.conversation_id,
+                    )).decode()
                 if scope.dot_notification_cursor is not None:
                     conversation = await self.database.dots.carry_notifications(
                         db, session.id, conversation, await self.database.dots.checkpoint_cursor(db, session.id),

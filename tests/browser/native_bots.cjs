@@ -12,6 +12,7 @@ async function open(t, route = "bots/bot-one/general", width = 1440, theme = "da
   fixture.reset();
   const state = {
     status: 200, writes: [], instructions: "Ask before publishing.",
+    models: { coordinator_model: "test", child_model: null, available_models: ["test", "coordinator", "child"] },
     grants: [],
     slack: { configured: false, connected: false, app_id: null, team_id: null, team_name: null, bot_user_id: null,
       selected_channels: [], setup_available: true, sender_policy: "people_with_access", provisioning: "manifest_oauth" },
@@ -38,6 +39,16 @@ async function open(t, route = "bots/bot-one/general", width = 1440, theme = "da
     const url = new URL(request.request().url()), method = request.request().method();
     const json = (data, status = state.status) => request.fulfill({ status, json: data });
     if (state.status !== 200) return json({ detail: state.status === 403 ? "Access removed." : "Temporarily unavailable." });
+    if (url.pathname.endsWith("/models")) {
+      if (method === "PUT") {
+        const edit = request.request().postDataJSON();
+        state.writes.push(edit);
+        if (edit.revision !== state.bot.revision) return json({ detail: "This bot changed. Refresh it before saving." }, 409);
+        state.models = { ...state.models, coordinator_model: edit.coordinator_model, child_model: edit.child_model };
+        state.bot.revision += 1;
+      }
+      return json({ ...state.models, bot_id: state.bot.id, revision: state.bot.revision });
+    }
     if (url.pathname.includes("/slack")) {
       const view = () => ({ ...state.slack, bot_id: state.bot.id, revision: state.bot.revision,
         can_authorize: state.bot.owner_id === "viewer", can_configure: state.bot.permissions.can_configure });
@@ -90,7 +101,7 @@ async function open(t, route = "bots/bot-one/general", width = 1440, theme = "da
     return json(state.bot);
   });
   await page.goto(fixture.base + "/#" + route);
-  await page.getByRole("heading", { name: route === "bots" ? "Bots" : route.endsWith("/slack") ? "Slack" : /\/(?:access|sharing)$/.test(route) ? "Sharing" : "General", exact: true }).waitFor();
+  await page.getByRole("heading", { name: route === "bots" ? "Bots" : route.endsWith("/models") ? "Agent models" : route.endsWith("/slack") ? "Slack" : /\/(?:access|sharing)$/.test(route) ? "Sharing" : "General", exact: true }).waitFor();
   return { page, state };
 }
 
@@ -355,6 +366,66 @@ test("Slack disconnect explains local removal and requires the explicit action",
   await page.getByRole("button", { name: "Add to Slack", exact: true }).waitFor();
   assert.equal(state.slack.connected, false);
   assert.deepEqual(state.writes, [{ revision: 1 }]);
+});
+
+test("bot models save independently with keyboard selection and preserve stale drafts", async t => {
+  const { page, state } = await open(t, "bots/bot-one/models");
+  const coordinator = page.getByRole("combobox", { name: "Coordinator model", exact: true });
+  const child = page.getByRole("combobox", { name: "New session model", exact: true });
+  await child.click();
+  await page.getByRole("option", { name: "child", exact: true }).click();
+  await coordinator.focus();
+  await page.keyboard.press("Enter");
+  await page.getByRole("listbox").waitFor();
+  await page.getByRole("option", { name: "test", exact: true }).focus();
+  await page.keyboard.press("ArrowDown");
+  await page.waitForFunction(() => document.activeElement?.textContent === "coordinator");
+  await page.keyboard.press("Enter");
+  await page.getByRole("button", { name: "Save models" }).click();
+  await page.getByRole("status").filter({ hasText: "Saved" }).waitFor();
+  assert.deepEqual(state.writes, [{ revision: 1, coordinator_model: "coordinator", child_model: "child" }]);
+  state.bot.revision += 1;
+  state.models.child_model = null;
+  await refresh(page);
+  await page.getByRole("button", { name: "Load latest models" }).waitFor();
+  assert.equal(await child.innerText(), "child");
+  assert.equal(await page.getByRole("button", { name: "Save models" }).isEnabled(), false);
+  await page.getByRole("button", { name: "Load latest models" }).click();
+  assert.equal(await child.innerText(), "Same as coordinator");
+});
+
+test("bot models clear on configure revocation and reject disabled catalog choices", async t => {
+  const { page, state } = await open(t, "bots/bot-one/models");
+  state.models.available_models = ["coordinator", "child"];
+  await refresh(page);
+  await page.getByRole("alert").filter({ hasText: "no longer enabled" }).waitFor();
+  assert.equal(await page.getByRole("button", { name: "Save models" }).isEnabled(), false);
+  state.bot.permissions.can_configure = false;
+  await refresh(page);
+  await page.getByRole("alert").filter({ hasText: "do not have permission" }).waitFor();
+  assert.equal(await page.getByRole("combobox").count(), 0);
+  assert.equal(await page.getByRole("link", { name: "Agent models", exact: true }).count(), 0);
+  assert.equal(state.writes.length, 0);
+});
+
+for (const theme of ["dark", "light"]) for (const width of [1440, 768, 320]) test(`bot models fit at ${width}px in ${theme}`, async t => {
+  const { page } = await open(t, "bots/bot-one/models", width, theme);
+  const child = page.getByRole("combobox", { name: "New session model", exact: true });
+  await child.waitFor();
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  assert.equal(await page.getByRole("navigation", { name: "Bot settings", exact: true }).evaluate(el => el.scrollWidth <= el.clientWidth), true);
+  if (process.env.MOYAI_UI_CAPTURE_DIR) {
+    await fs.mkdir(process.env.MOYAI_UI_CAPTURE_DIR, { recursive: true });
+    await page.screenshot({ path: path.join(process.env.MOYAI_UI_CAPTURE_DIR, `bot-models-${width}-${theme}.png`), fullPage: true });
+  }
+  await child.click();
+  const list = page.getByRole("listbox");
+  await list.waitFor();
+  const rect = await list.boundingBox();
+  assert.ok(rect.x >= 0 && rect.x + rect.width <= width);
+  await page.keyboard.press("Escape");
+  await list.waitFor({ state: "hidden" });
+  await page.waitForFunction(el => el === document.activeElement, await child.elementHandle());
 });
 
 for (const theme of ["dark", "light"]) for (const width of [1440, 768, 320]) test(`Slack setup and channel dialogs fit at ${width}px in ${theme}`, async t => {

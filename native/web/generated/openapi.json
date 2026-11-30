@@ -5475,6 +5475,85 @@
         "title": "BotMemberRemove",
         "type": "object"
       },
+      "BotModels": {
+        "additionalProperties": false,
+        "properties": {
+          "available_models": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Available Models",
+            "type": "array"
+          },
+          "bot_id": {
+            "title": "Bot Id",
+            "type": "string"
+          },
+          "child_model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Child Model"
+          },
+          "coordinator_model": {
+            "title": "Coordinator Model",
+            "type": "string"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "bot_id",
+          "revision",
+          "coordinator_model",
+          "child_model",
+          "available_models"
+        ],
+        "title": "BotModels",
+        "type": "object"
+      },
+      "BotModelsEdit": {
+        "additionalProperties": false,
+        "properties": {
+          "child_model": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Child Model"
+          },
+          "coordinator_model": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Coordinator Model",
+            "type": "string"
+          },
+          "revision": {
+            "minimum": 1.0,
+            "title": "Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "revision",
+          "coordinator_model",
+          "child_model"
+        ],
+        "title": "BotModelsEdit",
+        "type": "object"
+      },
       "BotPermissions-Input": {
         "additionalProperties": false,
         "properties": {
@@ -23618,6 +23697,92 @@
           }
         },
         "summary": "Message"
+      }
+    },
+    "/api/bots/{bot_id}/models": {
+      "get": {
+        "operationId": "getBotModels",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "bot_id",
+            "required": true,
+            "schema": {
+              "title": "Bot Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotModels"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Models"
+      },
+      "put": {
+        "operationId": "setBotModels",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "bot_id",
+            "required": true,
+            "schema": {
+              "title": "Bot Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BotModelsEdit"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotModels"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Set Models"
       }
     },
     "/api/bots/{bot_id}/sessions/{session_id}/messages": {

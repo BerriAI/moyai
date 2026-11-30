@@ -75,6 +75,20 @@ class BotSettings(BotOutput):
     creator_name: str
 
 
+class BotModels(BotOutput):
+    bot_id: str
+    revision: int
+    coordinator_model: str
+    child_model: str | None
+    available_models: list[str]
+
+
+class BotModelsEdit(BotInput):
+    revision: int = Field(ge=1)
+    coordinator_model: str = Field(min_length=1, max_length=200)
+    child_model: str | None = Field(max_length=200)
+
+
 class BotMember(BotOutput):
     user_id: str
     name: str

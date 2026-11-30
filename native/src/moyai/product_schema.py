@@ -86,7 +86,8 @@ BOT_EXECUTION_SCHEMA_VERSION = "2026-11-28-bot-execution-v39"
 BOT_SLACK_SCHEMA_VERSION = "2026-11-28-bot-slack-v40"
 BOT_SLACK_EXECUTION_SCHEMA_VERSION = "2026-11-28-bot-slack-execution-v41"
 BOT_SLACK_RUNTIME_SCHEMA_VERSION = "2026-11-30-bot-slack-runtime-v42"
-PRODUCT_SCHEMA_VERSION = BOT_SLACK_RUNTIME_SCHEMA_VERSION
+BOT_MODELS_SCHEMA_VERSION = "2026-11-30-bot-models-v43"
+PRODUCT_SCHEMA_VERSION = BOT_MODELS_SCHEMA_VERSION
 RECEIPTS = "moyai_app_schema_versions"
 GRANT_TABLE = "moyai_product_turn_authority"
 GRANT_TRIGGER = "moyai_product_grant_immutable"
@@ -197,6 +198,7 @@ MIGRATIONS = (
     (BOT_SLACK_RUNTIME_SCHEMA_VERSION, frozenset({
         "moyai_bot_slack_inbox_schedule", "moyai_bot_slack_turn_sources",
     })),
+    (BOT_MODELS_SCHEMA_VERSION, frozenset({"moyai_bot_model_defaults"})),
 )
 
 # Existing tables can gain reviewed plain nullable columns without changing

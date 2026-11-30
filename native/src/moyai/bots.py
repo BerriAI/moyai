@@ -15,6 +15,8 @@ from .bot_contracts import (
     BotMember,
     BotMemberEdit,
     BotMemberRemove,
+    BotModels,
+    BotModelsEdit,
     BotPermission,
     BotPermissions,
     BotSettings,
@@ -22,6 +24,7 @@ from .bot_contracts import (
     BotState,
     BotSummary,
 )
+from .bot_execution_models import BotModelDefaults, BotRuntimeState
 from .bot_models import Bot, BotChange, BotMembership
 from .models import User, new_id, now
 
@@ -159,6 +162,40 @@ class Bots:
             bot.instructions = self.database.security.seal(body.instructions)
             self._change(db, actor, bot, "configure", body.model_dump_json())
             return await self._settings(db, actor, bot)
+
+    async def _models(self, db: AsyncSession, bot: Bot) -> BotModels:
+        state = await db.get(BotRuntimeState, bot.id, populate_existing=True)
+        if state is None:
+            raise HTTPException(409, "The creator needs to initialize this bot before changing its models.")
+        coordinator_model, child_model = await self.database.bot_execution.models(db, state)
+        return BotModels(
+            bot_id=bot.id, revision=bot.revision, coordinator_model=coordinator_model,
+            child_model=child_model, available_models=list(self.database.settings.models),
+        )
+
+    async def models(self, actor: User, bot_id: str) -> BotModels:
+        async with self.database.sessions.begin() as db:
+            bot = await self.require(db, actor, bot_id, "configure")
+            return await self._models(db, bot)
+
+    async def set_models(self, actor: User, bot_id: str, body: BotModelsEdit) -> BotModels:
+        async with self.database.sessions.begin() as db:
+            bot = await self.require(db, actor, bot_id, "configure", lock=True)
+            selected = [body.coordinator_model] + ([body.child_model] if body.child_model is not None else [])
+            if any(model not in self.database.settings.models for model in selected):
+                raise HTTPException(422, "Choose an enabled model.")
+            await self._advance(db, bot, body.revision)
+            state = await db.get(BotRuntimeState, bot.id, populate_existing=True)
+            if state is None:
+                raise HTTPException(409, "The creator needs to initialize this bot before changing its models.")
+            defaults = await db.get(BotModelDefaults, bot.id, populate_existing=True)
+            if defaults is None:
+                defaults = BotModelDefaults(bot_id=bot.id)
+                db.add(defaults)
+            defaults.coordinator_model, defaults.child_model = body.coordinator_model, body.child_model
+            self._change(db, actor, bot, "models", body.model_dump_json())
+            await db.flush()
+            return await self._models(db, bot)
 
     async def control(self, actor: User, bot_id: str, body: BotControl) -> BotSummary:
         async with self.database.sessions.begin() as db:
