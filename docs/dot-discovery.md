@@ -105,6 +105,25 @@ The judgment context includes the 30 most recent items and 15 chat messages
 when its summary is outside that context. The UI lists the 100 most recent items.
 These are bounded attention checks, not exhaustive inbox scans.
 
+## Skipping unchanged Gmail inputs
+
+The host can prefetch the latest ten Gmail messages with bounded full bodies,
+then pass those scalar records to research as untrusted provider evidence.
+The SDK output validator and publication both verify citations; publication
+reads the encrypted occurrence rather than trusting model-supplied records.
+Read failures remain visible and fall back to ordinary tools.
+
+Only accepted, successfully processed host inputs establish a history checkpoint.
+Unchanged Gmail-only cohorts settle without invoking either model phase.
+Mixed cohorts still research Calendar and other providers. Activity distinguishes
+“No mailbox changes” from a newly read account and explains when no model ran;
+it does not manufacture a fresh research-coverage result.
+
+Account/consent changes, new private chat, unfinished or snoozed items, and a
+three-hour reconsideration deadline prevent reuse. This does not implement push
+subscriptions, faster account rotation, Calendar timing, or whole-mailbox sync.
+See [Gmail's checkpoint contract](gmail.md#dots-recent-message-checkpoint).
+
 ## Reused infrastructure
 
 | Responsibility | Implementation |
@@ -127,7 +146,7 @@ Existing focused attention definitions retain their old digests and workflow
 path. Discovery requires native schema v31 and execution protocol 12; drain old
 pollers and apply the registered additive expansion before enabling it.
 
-This slice delivers in the Dot chat. External writes, delegated action-taking,
-out-of-app notifications, native Gmail/Calendar adapters, and automatic
-natural-language item-control tools are separate work. A GitHub MCP proof does
-not establish calendar or email behavior.
+Delivery in Dot chat, Slack delivery, native Gmail/Calendar read adapters and
+owner-requested item-control tools have separate contracts and verification.
+Permissioned external writes and delegated action-taking remain future work.
+A GitHub MCP proof does not establish calendar or email behavior.
