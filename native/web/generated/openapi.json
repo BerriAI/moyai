@@ -5464,6 +5464,58 @@
         "title": "BotCreate",
         "type": "object"
       },
+      "BotDelete": {
+        "additionalProperties": false,
+        "properties": {
+          "confirm_name": {
+            "maxLength": 100,
+            "minLength": 1,
+            "title": "Confirm Name",
+            "type": "string"
+          },
+          "request_key": {
+            "maxLength": 100,
+            "minLength": 8,
+            "title": "Request Key",
+            "type": "string"
+          },
+          "revision": {
+            "minimum": 1.0,
+            "title": "Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "revision",
+          "request_key",
+          "confirm_name"
+        ],
+        "title": "BotDelete",
+        "type": "object"
+      },
+      "BotDeletion": {
+        "additionalProperties": false,
+        "properties": {
+          "bot_id": {
+            "title": "Bot Id",
+            "type": "string"
+          },
+          "state": {
+            "enum": [
+              "deleting",
+              "deleted"
+            ],
+            "title": "State",
+            "type": "string"
+          }
+        },
+        "required": [
+          "bot_id",
+          "state"
+        ],
+        "title": "BotDeletion",
+        "type": "object"
+      },
       "BotEdit": {
         "additionalProperties": false,
         "properties": {
@@ -6436,6 +6488,11 @@
             "title": "Can Archive",
             "type": "boolean"
           },
+          "can_delete": {
+            "default": false,
+            "title": "Can Delete",
+            "type": "boolean"
+          },
           "can_manage_usage": {
             "default": false,
             "title": "Can Manage Usage",
@@ -6476,7 +6533,9 @@
             "enum": [
               "active",
               "paused",
-              "archived"
+              "archived",
+              "deleting",
+              "deleted"
             ],
             "title": "State",
             "type": "string"
@@ -6497,6 +6556,7 @@
           "permissions",
           "can_archive",
           "can_manage_usage",
+          "can_delete",
           "shared",
           "created_at",
           "updated_at"
@@ -24209,6 +24269,55 @@
           }
         },
         "summary": "Conversation"
+      }
+    },
+    "/api/bots/{bot_id}/delete": {
+      "post": {
+        "operationId": "deleteBot",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "bot_id",
+            "required": true,
+            "schema": {
+              "title": "Bot Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BotDelete"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotDeletion"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Delete Bot"
       }
     },
     "/api/bots/{bot_id}/history": {

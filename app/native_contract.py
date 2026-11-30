@@ -9,8 +9,8 @@ import hashlib
 import re
 
 CORE_IDENTITY = "pydantic-v1"
-# Bot-owned credential handles require the same authority checks in all roles.
-NATIVE_PROTOCOL_REVISION = 23
+# Bot deletion requires every memory writer to share its authority lock.
+NATIVE_PROTOCOL_REVISION = 24
 FRAMEWORK_VERSIONS = {
     "pydantic-ai": "2.55.0",
     "pydantic-ai-harness": "0.55.0",

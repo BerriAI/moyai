@@ -15,6 +15,8 @@ from .bot_contracts import (
     BotConnections,
     BotControl,
     BotCreate,
+    BotDelete,
+    BotDeletion,
     BotEdit,
     BotList,
     BotMemberEdit,
@@ -47,6 +49,12 @@ def routes(runtime, actor) -> APIRouter:
     resources = runtime.database.bot_resources
     memory = BotMemoryLibrary(runtime.database, runtime.stores)
     usage = BotUsageService(runtime.database)
+
+    @router.post("/api/bots/{bot_id}/delete", operation_id="deleteBot")
+    async def delete_bot(bot_id: str, body: BotDelete, user: User = Depends(actor)) -> BotDeletion:
+        from .bot_deletion import BotDeletionService
+
+        return await BotDeletionService(runtime).request(user, bot_id, body)
 
     @router.get("/api/bots/{bot_id}/usage", operation_id="getBotUsage")
     async def bot_usage(bot_id: str, response: Response, user: User = Depends(actor)) -> BotUsage:

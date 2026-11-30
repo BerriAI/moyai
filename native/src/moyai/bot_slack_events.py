@@ -33,7 +33,7 @@ class BotSlackEvents:
             raise HTTPException(413, "Slack event is too large.")
         async with self.database.sessions() as db:
             saved = await db.get(BotSlackApp, bot_id)
-            if saved is None:
+            if saved is None or not saved.credentials:
                 raise HTTPException(404, "Slack application not found.")
             credentials = json.loads(self.database.security.unseal(saved.credentials))
         try:

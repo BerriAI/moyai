@@ -41,6 +41,74 @@ async def handle(f, secret, key="bot-key-use"):
     ))
 
 
+async def test_bot_deletion_revokes_owned_values_and_preexisting_handles(credentials):
+    from moyai.bot_contracts import BotDelete
+    from moyai.bot_deletion import BotDeletionService
+
+    f = credentials
+    state = await configured(f)
+    request = await handle(f, state.secret)
+    f.runtime.product_secrets, f.runtime.product_automations = f.vault, None
+    current = await f.product.database.bots.read(f.product.actor, state.bot.id)
+    await BotDeletionService(f.runtime).request(f.product.actor, state.bot.id, BotDelete(
+        revision=current.revision, request_key="delete-with-secret", confirm_name=current.name,
+    ))
+    with pytest.raises((HTTPException, PermissionError)):
+        await f.service.materialize(f.scope, [request["request_id"]])
+    async with f.product.database.sessions() as db:
+        saved = await f.service.secret(db, state.secret.id)
+        assert saved["encrypted"] == "" and saved["revoked_at"]
+
+
+async def test_product_bot_memory_and_work_reads_hold_canonical_authorization_transaction(credentials, monkeypatch):
+    import asyncio
+
+    from moyai.bot_contracts import BotDelete
+    from moyai.bot_deletion import BotDeletionService
+    from moyai.bot_memory import BotMemoryStore
+    from moyai.bot_memory_library import BotMemoryLibrary
+    from moyai.bot_work import list_work
+    from moyai.stores import NativeStores
+
+    f = credentials
+    state = await configured(f)
+    stores = NativeStores(f.product.database.settings)
+    await stores.start(provision=True)
+    try:
+        library = BotMemoryLibrary(f.product.database, stores)
+        files = await library.listing(state.member, state.bot.id)
+        assert files.paths == []
+        work = await list_work(
+            f.product.database, state.member, state.bot.id, view="all", before=None, limit=50,
+        )
+        assert work.items and work.items[0].session_id == f.scope.session_id
+        entered, release = asyncio.Event(), asyncio.Event()
+        original = stores.memory.write
+
+        async def slow_write(*args, **kwargs):
+            entered.set()
+            await release.wait()
+            return await original(*args, **kwargs)
+
+        monkeypatch.setattr(stores.memory, "write", slow_write)
+        memory = BotMemoryStore(f.product.database, stores.memory, f.scope)
+        writing = asyncio.create_task(memory.write(memory.prefix + "note.md", "Saved", expected_version=None))
+        await asyncio.wait_for(entered.wait(), 5)
+        f.runtime.stores, f.runtime.product_secrets, f.runtime.product_automations = stores, f.vault, None
+        bot = await f.product.database.bots.read(f.product.actor, state.bot.id)
+        removing = asyncio.create_task(BotDeletionService(f.runtime).request(f.product.actor, bot.id, BotDelete(
+            revision=bot.revision, request_key="delete-memory-race", confirm_name=bot.name,
+        )))
+        await asyncio.sleep(.1)
+        assert not removing.done()
+        release.set()
+        await asyncio.wait_for(asyncio.gather(writing, removing), 10)
+        with pytest.raises((HTTPException, PermissionError)):
+            await memory.write(memory.prefix + "new.md", "Not saved", expected_version=None)
+    finally:
+        await stores.close()
+
+
 @pytest.mark.parametrize("child", [False, True])
 async def test_member_and_child_use_only_bot_handles_without_personal_access(credentials, child):
     f = credentials

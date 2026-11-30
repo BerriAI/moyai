@@ -42,7 +42,7 @@ async function open(t, route = "bots/bot-one/general", width = 1440, theme = "da
     ], next_cursor: null } },
     bot: {
       id: "bot-one", owner_id: "viewer", name: "Release helper", description: "Follow releases.", avatar: "moyai",
-      state: "active", revision: 1, shared: false, can_archive: true, can_manage_usage: true,
+      state: "active", revision: 1, shared: false, can_archive: true, can_manage_usage: true, can_delete: true,
       permissions: { can_use: true, can_configure: true, can_share: true },
       created_at: "2026-11-28T20:00:00Z", updated_at: "2026-11-28T20:00:00Z",
     },
@@ -133,6 +133,16 @@ async function open(t, route = "bots/bot-one/general", width = 1440, theme = "da
       if (edit.revision !== state.bot.revision) return json({ detail: "This bot changed. Refresh it before saving." }, 409);
       state.bot.revision += 1;
       return json(state.bot);
+    }
+    if (url.pathname === "/api/bots/bot-one/delete") {
+      const edit = request.request().postDataJSON();
+      state.writes.push(edit);
+      if (edit.revision !== state.bot.revision) return json({ detail: "This bot changed. Refresh it before saving." }, 409);
+      assert.equal(edit.confirm_name, state.bot.name);
+      state.bot.state = "deleting";
+      state.bot.permissions = { can_use: false, can_configure: false, can_share: false };
+      state.bot.can_delete = false;
+      return json({ bot_id: state.bot.id, state: "deleting" });
     }
     if (url.pathname.includes("/memory")) {
       if (!state.bot.permissions.can_use) return json({ detail: "You cannot use this bot." }, 403);
@@ -227,6 +237,48 @@ async function open(t, route = "bots/bot-one/general", width = 1440, theme = "da
 async function refresh(page) {
   await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
 }
+
+for (const width of [1440, 768, 320]) for (const theme of ["dark", "light"]) {
+  test(`Delete bot confirms its name, permits cancellation and shows cleanup status ${width}px ${theme}`, async t => {
+    const { page, state } = await open(t, "bots/bot-one/general", width, theme);
+    const trigger = page.getByRole("button", { name: "Delete bot", exact: true });
+    await trigger.click();
+    let dialog = page.getByRole("dialog", { name: "Delete Release helper?" });
+    const confirm = dialog.getByRole("button", { name: "Delete permanently" });
+    assert.equal(await confirm.isDisabled(), true);
+    await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+    assert.equal(state.writes.length, 0);
+    await trigger.click();
+    dialog = page.getByRole("dialog", { name: "Delete Release helper?" });
+    await dialog.getByLabel("Type Release helper to confirm").fill("Release helper");
+    const bounds = await dialog.boundingBox();
+    assert.ok(bounds.x >= 0 && bounds.x + bounds.width <= width + 1);
+    await dialog.getByRole("button", { name: "Delete permanently" }).click();
+    await page.getByRole("heading", { name: "Deleting bot…" }).waitFor();
+    assert.equal(state.writes.length, 1);
+    assert.equal(state.writes[0].revision, 1);
+    assert.ok(state.writes[0].request_key);
+    assert.equal(await page.getByRole("textbox", { name: "Instructions", exact: true }).count(), 0);
+    state.bot.state = "deleted";
+    await page.getByRole("button", { name: "Refresh status" }).click();
+    await page.getByRole("heading", { name: "Bot deleted", exact: true }).waitFor();
+  });
+}
+
+test("Deletion refuses stale confirmation and disappears after management access loss", async t => {
+  const { page, state } = await open(t);
+  await page.getByRole("button", { name: "Delete bot", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Delete Release helper?" });
+  await dialog.getByLabel("Type Release helper to confirm").fill("Release helper");
+  state.bot.revision += 1;
+  await refresh(page);
+  await dialog.getByText(/This bot changed/).waitFor();
+  assert.equal(await dialog.getByRole("button", { name: "Delete permanently" }).isDisabled(), true);
+  state.bot.can_delete = false;
+  await refresh(page);
+  await dialog.waitFor({ state: "hidden" });
+  assert.equal(state.writes.length, 0);
+});
 
 test("Restart explains its scope, preserves a settings draft and requires confirmation", async t => {
   const { page, state } = await open(t);

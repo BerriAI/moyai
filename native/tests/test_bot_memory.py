@@ -17,7 +17,7 @@ from moyai.product_memory_store import memory_capability
 def authorization(runtime, monkeypatch):
     state = SimpleNamespace(allowed=True, calls=[])
 
-    async def check(value):
+    async def check(value, **kwargs):
         state.calls.append(value)
         if not state.allowed:
             raise PermissionError("Access revoked.")
@@ -37,7 +37,7 @@ async def test_sdk_memory_persists_for_the_bot_across_senders_and_recycling(runt
     assert (await other.search(other.prefix, "Friday", limit=3, max_files=10, max_chars=200, max_file_chars=100)).matches
     assert await other.list_paths(other.prefix, limit=10) == [path]
     assert (await store.get_operation(MemoryOperation("write", "first"))).version == result.version
-    assert len(authorization.calls) == 10
+    assert len(authorization.calls) == 9
 
 
 async def test_other_bots_audiences_and_grant_generations_cannot_read_or_replay_memory(runtime, authorization):

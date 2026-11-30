@@ -22,6 +22,7 @@ import { BotMemoryPage } from "./bot-memory"
 import { BotHistoryPage } from "./bot-history"
 import { BotAutomationsPage } from "./bot-automations"
 import { BotWorkPage } from "./bot-work"
+import { BotDeleteButton } from "./bot-delete"
 import slackLogo from "../assets/slack-logo.svg"
 import "../settings/settings.css"
 import "./bots.css"
@@ -124,6 +125,12 @@ function BotPage({ botId, page, userId, renderConversation }: { botId: string; p
     if (page !== "chat") { document.title = `${title} · ${read.data?.name || "Bot"} · Moyai`; heading.current?.focus() }
   }, [botId, page, Boolean(read.data)])
   const bot = read.data
+  if (bot?.state === "deleting" || bot?.state === "deleted") return <section className="bot-empty" role="status">
+    <h1>{bot.state === "deleted" ? "Bot deleted" : "Deleting bot…"}</h1>
+    <p>{bot.state === "deleted" ? "This bot can no longer be opened or restored." : "Access is removed. Waiting for active work to stop and saved data to be cleared."}</p>
+    <Button variant="outline" onClick={read.refresh}>Refresh status</Button>
+    <Button variant="ghost" onClick={() => { location.hash = "bots" }}>All bots</Button>
+  </section>
   if (page === "chat") return !bot
     ? <ReadState error={read.error} retry={read.refresh} />
     : bot.permissions.can_use
@@ -279,6 +286,7 @@ function BotGeneral({ bot, onChanged, onAccessLost }: { bot: BotSummary; onChang
     <div className="bot-overview-row"><Users size={18} /><span>{bot.shared ? "Shared with other people" : "Private to the creator"}</span>
       {bot.permissions.can_share && <Button variant="ghost" onClick={() => openBot(bot.id, "sharing")}>Manage sharing<ChevronRight /></Button>}</div>
     {bot.permissions.can_configure && <BotGeneralEditor bot={bot} onChanged={onChanged} onAccessLost={onAccessLost} />}
+    <BotDeleteButton bot={bot} onChanged={onChanged} onAccessLost={onAccessLost} />
   </>
 }
 

@@ -17,7 +17,7 @@ from .models import Session, Turn, User
 async def list_work(
     database: Database, actor: User, bot_id: str, *, view: BotWorkFilter, before: str | None, limit: int,
 ) -> BotWorkList:
-    async with database.sessions() as db:
+    async with database.sessions.begin() as db:
         await database.bots.require(db, actor, bot_id, "use")
         # An input can be queued before the dispatcher updates its session.
         # Do not hide waiting questions behind the queued follow-up.

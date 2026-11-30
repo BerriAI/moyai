@@ -24,7 +24,7 @@ class Bot(Base):
     description: Mapped[str] = mapped_column(String(1000), default="")
     avatar: Mapped[Literal["moyai", "spark", "code", "compass"]] = mapped_column(String(20), default="moyai")
     instructions: Mapped[str] = mapped_column(Text)  # encrypted; never personal preferences
-    state: Mapped[Literal["active", "paused", "archived"]] = mapped_column(String(20), default="active")
+    state: Mapped[Literal["active", "paused", "archived", "deleting", "deleted"]] = mapped_column(String(20), default="active")
     revision: Mapped[int] = mapped_column(Integer, default=1)
     authority_revision: Mapped[int] = mapped_column(Integer, default=1)
     created_at: Mapped[str] = mapped_column(String(40), default=now)
@@ -55,3 +55,10 @@ class BotChange(Base):
     action: Mapped[str] = mapped_column(String(30))
     detail: Mapped[str] = mapped_column(Text)  # encrypted settings/permission evidence
     created_at: Mapped[str] = mapped_column(String(40), default=now)
+
+
+class BotModelBudget(Base):
+    __tablename__ = "moyai_bot_model_budgets"
+
+    bot_id: Mapped[str] = mapped_column(ForeignKey("moyai_bots.id"), primary_key=True)
+    limit_usd: Mapped[str | None] = mapped_column(String(100))

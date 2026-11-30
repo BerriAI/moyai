@@ -49,6 +49,8 @@ class Bots:
             raise HTTPException(401, "Your access changed. Sign in again.")
 
     async def permissions(self, db: AsyncSession, bot: Bot, actor: User) -> BotPermissions:
+        if bot.state in {"deleting", "deleted"}:
+            return BotPermissions()
         if bot.owner_id == actor.id:
             return BotPermissions(can_use=True, can_configure=True, can_share=True)
         member = await db.get(BotMembership, (bot.id, actor.id), populate_existing=True)
@@ -63,7 +65,7 @@ class Bots:
         await self._actor(db, actor, lock=lock)
         query = select(Bot).where(Bot.id == bot_id).execution_options(populate_existing=True)
         bot = await db.scalar(query.with_for_update() if lock else query)
-        if bot is None:
+        if bot is None or bot.state in {"deleting", "deleted"}:
             raise HTTPException(404, "Bot not found.")
         permissions = await self.permissions(db, bot, actor)
         if not any(permissions.model_dump().values()):
@@ -79,8 +81,13 @@ class Bots:
         return BotSummary(
             id=bot.id, owner_id=bot.owner_id, name=bot.name, description=bot.description, avatar=bot.avatar,
             state=bot.state, revision=bot.revision, permissions=await self.permissions(db, bot, actor),
-            can_archive=bot.owner_id == actor.id,
-            can_manage_usage=bot.owner_id == actor.id or actor.role == "admin",
+            can_archive=bot.state not in {"deleting", "deleted"} and bot.owner_id == actor.id,
+            can_manage_usage=bot.state not in {"deleting", "deleted"} and (
+                bot.owner_id == actor.id or actor.role == "admin"
+            ),
+            can_delete=bot.state not in {"deleting", "deleted"} and (
+                bot.owner_id == actor.id or actor.role == "admin"
+            ),
             shared=shared, created_at=bot.created_at, updated_at=bot.updated_at,
         )
 
@@ -117,7 +124,8 @@ class Bots:
             membership = select(BotMembership.bot_id).where(BotMembership.user_id == actor.id)
             rows = list(await db.scalars(select(Bot).where(
                 or_(Bot.owner_id == actor.id, Bot.id.in_(membership)),
-                (Bot.state == "archived") if archived else (Bot.state != "archived"),
+                (Bot.state == "archived") if archived else (Bot.state.in_(["active", "paused", "deleting"])),
+                or_(Bot.state != "deleting", Bot.owner_id == actor.id),
             ).order_by(Bot.updated_at.desc(), Bot.id)))
             return [await self._summary(db, actor, bot) for bot in rows]
 
@@ -132,6 +140,8 @@ class Bots:
                 Bot.owner_id == actor.id, Bot.request_key == body.request_key,
             ))
             if existing:
+                if existing.state in {"deleting", "deleted"}:
+                    raise HTTPException(409, "This creation key belongs to a removed bot. Create a new bot instead.")
                 if existing.request_fingerprint != fingerprint:
                     raise HTTPException(409, "This creation key was already used for a different bot.")
                 return await self._settings(db, actor, existing)
@@ -148,6 +158,12 @@ class Bots:
 
     async def read(self, actor: User, bot_id: str) -> BotSummary:
         async with self.database.sessions.begin() as db:
+            await self._actor(db, actor)
+            bot = await db.get(Bot, bot_id, populate_existing=True)
+            if bot is not None and bot.state in {"deleting", "deleted"}:
+                if actor.id != bot.owner_id and actor.role != "admin":
+                    raise HTTPException(404, "Bot not found.")
+                return await self._summary(db, actor, bot)
             return await self._summary(db, actor, await self.require(db, actor, bot_id))
 
     async def settings(self, actor: User, bot_id: str) -> BotSettings:

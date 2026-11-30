@@ -2939,6 +2939,38 @@ export type BotCreate = {
 };
 
 /**
+ * BotDelete
+ */
+export type BotDelete = {
+    /**
+     * Confirm Name
+     */
+    confirm_name: string;
+    /**
+     * Request Key
+     */
+    request_key: string;
+    /**
+     * Revision
+     */
+    revision: number;
+};
+
+/**
+ * BotDeletion
+ */
+export type BotDeletion = {
+    /**
+     * Bot Id
+     */
+    bot_id: string;
+    /**
+     * State
+     */
+    state: 'deleting' | 'deleted';
+};
+
+/**
  * BotEdit
  */
 export type BotEdit = {
@@ -3538,6 +3570,10 @@ export type BotSummary = {
      */
     can_archive: boolean;
     /**
+     * Can Delete
+     */
+    can_delete: boolean;
+    /**
      * Can Manage Usage
      */
     can_manage_usage: boolean;
@@ -3573,7 +3609,7 @@ export type BotSummary = {
     /**
      * State
      */
-    state: 'active' | 'paused' | 'archived';
+    state: 'active' | 'paused' | 'archived' | 'deleting' | 'deleted';
     /**
      * Updated At
      */
@@ -14205,6 +14241,36 @@ export type OpenBotConversationResponses = {
 };
 
 export type OpenBotConversationResponse = OpenBotConversationResponses[keyof OpenBotConversationResponses];
+
+export type DeleteBotData = {
+    body: BotDelete;
+    path: {
+        /**
+         * Bot Id
+         */
+        bot_id: string;
+    };
+    query?: never;
+    url: '/api/bots/{bot_id}/delete';
+};
+
+export type DeleteBotErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type DeleteBotError = DeleteBotErrors[keyof DeleteBotErrors];
+
+export type DeleteBotResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotDeletion;
+};
+
+export type DeleteBotResponse = DeleteBotResponses[keyof DeleteBotResponses];
 
 export type ListBotChatHistoryData = {
     body?: never;

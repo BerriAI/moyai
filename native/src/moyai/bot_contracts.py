@@ -5,7 +5,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 BotAvatar = Literal["moyai", "spark", "code", "compass"]
-BotState = Literal["active", "paused", "archived"]
+BotState = Literal["active", "paused", "archived", "deleting", "deleted"]
 BotPermission = Literal["use", "configure", "share"]
 
 
@@ -44,6 +44,17 @@ class BotControl(BotInput):
     action: Literal["pause", "resume", "archive", "unarchive", "restart"]
 
 
+class BotDelete(BotInput):
+    revision: int = Field(ge=1)
+    request_key: str = Field(min_length=8, max_length=100)
+    confirm_name: str = Field(min_length=1, max_length=100)
+
+
+class BotDeletion(BotOutput):
+    bot_id: str
+    state: Literal["deleting", "deleted"]
+
+
 class BotSummary(BotOutput):
     id: str
     owner_id: str
@@ -55,6 +66,7 @@ class BotSummary(BotOutput):
     permissions: BotPermissions
     can_archive: bool
     can_manage_usage: bool = False
+    can_delete: bool = False
     shared: bool
     created_at: str
     updated_at: str

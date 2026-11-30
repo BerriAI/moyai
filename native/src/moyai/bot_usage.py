@@ -17,9 +17,8 @@ from typing import TYPE_CHECKING, Literal
 
 from fastapi import HTTPException
 from pydantic import Field
-from sqlalchemy import ForeignKey, Numeric, String, case, cast, func, or_, select
+from sqlalchemy import Numeric, case, cast, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import Mapped, mapped_column
 
 from .billing.product_billing import (
     MAX_RECORDS,
@@ -35,20 +34,13 @@ from .billing.product_billing import (
 from .billing.product_billing_routes import BillingModelTotals, BillingTotals, billing_totals
 from .bot_contracts import BotInput, BotOutput
 from .bot_execution_models import BotSession
-from .bot_models import Bot
+from .bot_models import Bot, BotModelBudget
 from .inference_usage import InferenceUsage
-from .models import Base, User
+from .models import User
 from .reporting.analytics import ReportRange
 
 if TYPE_CHECKING:
     from .database import Database
-
-
-class BotModelBudget(Base):
-    __tablename__ = "moyai_bot_model_budgets"
-
-    bot_id: Mapped[str] = mapped_column(ForeignKey("moyai_bots.id"), primary_key=True)
-    limit_usd: Mapped[str | None] = mapped_column(String(100))
 
 
 class BotBudgetEdit(BotInput):
@@ -153,7 +145,10 @@ class BotUsageService:
         current = await db.get(User, actor.id, populate_existing=True)
         query = select(Bot).where(Bot.id == bot_id).execution_options(populate_existing=True)
         bot = await db.scalar(query.with_for_update() if lock else query)
-        if bot is None or (bot.owner_id != actor.id and (current is None or current.role != "admin")):
+        if (
+            bot is None or bot.state in {"deleting", "deleted"}
+            or (bot.owner_id != actor.id and (current is None or current.role != "admin"))
+        ):
             # Financial authority is independent of configure/share/use access.
             raise HTTPException(404, "Bot usage is available only to its creator and administrators.")
         return bot
