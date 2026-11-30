@@ -7,7 +7,8 @@ export const message = (error: unknown) => error instanceof Error ? error.messag
 
 /** Cancel on navigation; confirmed permission loss clears protected content. */
 export function useBotRead<T>(
-  key: string, read: (signal: AbortSignal) => Promise<T>, { clearOnError = false }: { clearOnError?: boolean } = {},
+  key: string, read: (signal: AbortSignal) => Promise<T>,
+  { clearOnError = false, pollMs = 15000 }: { clearOnError?: boolean; pollMs?: number } = {},
 ) {
   const loader = useRef(read)
   loader.current = read
@@ -16,13 +17,13 @@ export function useBotRead<T>(
   useEffect(() => pollVisible(async signal => {
     const data = await loader.current(signal)
     if (!signal.aborted) setState({ key, data })
-  }, () => 15000, error => setState(previous => ({
+  }, () => pollMs, error => setState(previous => ({
     key,
     data: clearOnError || (error instanceof ApiError && [401, 403, 404].includes(error.status))
       ? undefined : previous.key === key ? previous.data : undefined,
     error: message(error),
     status: error instanceof ApiError ? error.status : undefined,
-  }))), [key, version, clearOnError])
+  }))), [key, version, clearOnError, pollMs])
   return {
     data: state.key === key ? state.data : undefined,
     error: state.key === key ? state.error : undefined,

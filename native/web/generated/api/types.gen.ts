@@ -3585,6 +3585,43 @@ export type BotPeerChoice = {
 };
 
 /**
+ * BotPeerPending
+ */
+export type BotPeerPending = {
+    /**
+     * Blocked Reason
+     */
+    blocked_reason: string | null;
+    /**
+     * Bot Id
+     */
+    bot_id: string;
+    /**
+     * Bot Name
+     */
+    bot_name: string;
+    pending: PendingRequests | null;
+    /**
+     * Turn Id
+     */
+    turn_id: string;
+};
+
+/**
+ * BotPeerPendingPage
+ */
+export type BotPeerPendingPage = {
+    /**
+     * Items
+     */
+    items: Array<BotPeerPending>;
+    /**
+     * Next Before
+     */
+    next_before: string | null;
+};
+
+/**
  * BotPeerRemove
  */
 export type BotPeerRemove = {
@@ -13961,6 +13998,43 @@ export type WorkspaceSubagent = {
 };
 
 /**
+ * BotPeerPending
+ */
+export type BotPeerPendingWritable = {
+    /**
+     * Blocked Reason
+     */
+    blocked_reason: string | null;
+    /**
+     * Bot Id
+     */
+    bot_id: string;
+    /**
+     * Bot Name
+     */
+    bot_name: string;
+    pending: PendingRequestsWritable | null;
+    /**
+     * Turn Id
+     */
+    turn_id: string;
+};
+
+/**
+ * BotPeerPendingPage
+ */
+export type BotPeerPendingPageWritable = {
+    /**
+     * Items
+     */
+    items: Array<BotPeerPendingWritable>;
+    /**
+     * Next Before
+     */
+    next_before: string | null;
+};
+
+/**
  * BotSecretCreate
  */
 export type BotSecretCreateWritable = {
@@ -20078,6 +20152,75 @@ export type MessageSourceApiSessionsSessionIdMessagesMessageIdSourceGetResponses
      */
     200: unknown;
 };
+
+export type CreateSessionPeerAnswerData = {
+    body: ApprovalReply;
+    path: {
+        /**
+         * Session Id
+         */
+        session_id: string;
+    };
+    query?: never;
+    url: '/api/sessions/{session_id}/peer-answers';
+};
+
+export type CreateSessionPeerAnswerErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type CreateSessionPeerAnswerError = CreateSessionPeerAnswerErrors[keyof CreateSessionPeerAnswerErrors];
+
+export type CreateSessionPeerAnswerResponses = {
+    /**
+     * Successful Response
+     */
+    202: TurnView;
+};
+
+export type CreateSessionPeerAnswerResponse = CreateSessionPeerAnswerResponses[keyof CreateSessionPeerAnswerResponses];
+
+export type ListSessionPeerRequestsData = {
+    body?: never;
+    path: {
+        /**
+         * Session Id
+         */
+        session_id: string;
+    };
+    query?: {
+        /**
+         * Before
+         */
+        before?: string | null;
+        /**
+         * Limit
+         */
+        limit?: number;
+    };
+    url: '/api/sessions/{session_id}/peer-requests';
+};
+
+export type ListSessionPeerRequestsErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ListSessionPeerRequestsError = ListSessionPeerRequestsErrors[keyof ListSessionPeerRequestsErrors];
+
+export type ListSessionPeerRequestsResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotPeerPendingPage;
+};
+
+export type ListSessionPeerRequestsResponse = ListSessionPeerRequestsResponses[keyof ListSessionPeerRequestsResponses];
 
 export type GetSessionPlanData = {
     body?: never;

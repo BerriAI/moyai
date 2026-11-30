@@ -71,6 +71,7 @@ from .swarm_service import SwarmService, dispatchable
 from .turn_admission import TurnAdmission
 
 if TYPE_CHECKING:
+    from .bot_peer_responses import BotPeerResume
     from .bot_slack_controls import BotSlackResume
     from .product_connections import ProductConnections
     from .product_drain import ProductDrainService
@@ -1170,7 +1171,10 @@ class Database:
         *, received_at: str | None = None, admitted_at: str | None = None,
         transaction: AsyncSession | None = None, reply: NewMessage | None = None,
         bot_control: BotSlackResume | None = None,
+        peer_control: BotPeerResume | None = None,
     ) -> Turn:
+        if bot_control is not None and peer_control is not None:
+            raise PermissionError("A response must have exactly one input source.")
         if transaction is None:
             await self.prefetch_session_audiences(actor, [session_id])
         async with self._admission_session(transaction) as db:
@@ -1188,6 +1192,13 @@ class Database:
                     raise PermissionError("Slack controls must commit with their signed input.")
                 session = await BotSlackControls(self).resume_session(
                     db, bot_control, actor, session_id, previous_id, request_key, results, reply,
+                )
+            elif peer_control is not None:
+                from .bot_peer_responses import BotPeerResponses
+                if transaction is None or reply is not None:
+                    raise PermissionError("Peer responses must commit with their verified human input.")
+                session = await BotPeerResponses(self).resume_session(
+                    db, peer_control, actor, session_id, previous_id, results,
                 )
             else:
                 session = await self.allowed_session(db, session_id, actor)
