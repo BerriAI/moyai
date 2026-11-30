@@ -243,7 +243,7 @@ async def prepare_workspace(runtime: Runtime, prepared: PreparedTurn) -> Prepare
                 # immutable event/object remain; a new task gets no old actions.
                 session.snapshot = None
         return prepared
-    if reference.get("provider") not in {"modal", "lambda"}:
+    if reference.get("provider") not in {"modal", "lambda", "kubernetes"}:
         return prepared
     async with computer_timing(runtime.database, prepared.scope, "reuse", preparation=True) as timing:
         return await _prepare_workspace(runtime, prepared, reference, timing)
@@ -272,12 +272,12 @@ async def _prepare_workspace(
             raise preparation_blocked(code)
         preparation, revision = turn.preparation, session.revision
     async with asyncio.timeout(30):
-        if reference["provider"] == "lambda":
+        if reference["provider"] in {"lambda", "kubernetes"}:
             from pydantic_ai.workspaces import WorkspaceUnavailableError
 
-            from .lambda_control import LambdaControl
+            from .remote_providers import control as provider_control
             try:
-                alive = await (await LambdaControl(runtime.settings).get(reference["id"])).alive()
+                alive = await (await provider_control(runtime.settings, reference["provider"]).get(reference["id"])).alive()
             except WorkspaceUnavailableError:
                 alive = False
         else:
@@ -293,13 +293,13 @@ async def _prepare_workspace(
                 raise RuntimeError("Preparation changed before restore; retry the authorized preparation.")
             saved = await validate_checkpoint(database, db, session, scope, reference)
             expected = session.snapshot
-        if reference["provider"] == "lambda":
-            from .lambda_control import LambdaControl
+        if reference["provider"] in {"lambda", "kubernetes"}:
+            from .remote_providers import control as provider_control
             name = "native-restore:" + hashlib.sha256(
                 f"{scope.workspace_key}:{scope.turn_id}:{saved.image_id}:{reference['id']}".encode()
             ).hexdigest()
-            restored = await LambdaControl(runtime.settings).create(name, checkpoint=saved.image_id)
-            replacement = {"provider": "lambda", "id": restored.id}
+            restored = await provider_control(runtime.settings, reference["provider"]).create(name, checkpoint=saved.image_id)
+            replacement = {"provider": reference["provider"], "id": restored.id}
         else:
             async with asyncio.timeout(180):
                 sandbox = await restored_sandbox(runtime, scope, saved)

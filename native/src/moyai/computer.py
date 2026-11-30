@@ -250,9 +250,9 @@ async def request(runtime: Runtime, session: Session, body: dict) -> dict:
     if not session.workspace:
         raise HTTPException(409, "Send Moyai a task to start this conversation's computer.")
     reference = TypeAdapter(WorkspaceRef).validate_json(session.workspace)
-    if reference.provider == "lambda":
-        from .lambda_workspace import LambdaBackend
-        workspace = Workspace(LambdaBackend(runtime.settings, ref=reference))
+    if reference.provider in {"lambda", "kubernetes"}:
+        from .remote_providers import backend
+        workspace = Workspace(backend(runtime.settings, reference))
     elif reference.provider == "modal":
         workspace = Workspace(ModalSandbox(working_dir="/workspace").backend(reference))
     else:

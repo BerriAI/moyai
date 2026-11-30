@@ -15,7 +15,7 @@ resources, DNS or Cloudflare policies are created.
 
 - Kubernetes 1.29+, Helm 3.19+ and an existing namespace.
 - A private S3-compatible bucket and workload credentials or storage keys.
-- A reachable LiteLLM Responses-capable model and Modal credentials.
+- A reachable LiteLLM Responses-capable model and credentials for the selected sandbox provider (Modal by default).
 - PostgreSQL and Temporal, or the bundled dev dependencies below.
 - An ingress/tunnel preserving Host, streaming and WebSockets, with a public
   broker URL that reaches this pod before activation.
@@ -36,6 +36,14 @@ The application URL must use user/database moyai, the same MOYAI_DB_PASSWORD
 (URL-encoded), and host <release>-moyai-postgres. For release product-dev, use
 product-dev-moyai-postgres. Each installation ID must be unique for shared
 databases, buckets and queues.
+
+## EKS-native sandbox backend
+
+Enable `kubernetesSandbox.enabled` to run computers as isolated Kubernetes Jobs.
+This requires EKS 1.36+, Auto Mode sandboxes, enforced network policy, and a
+digest-pinned workspace image. Modal remains the default. See the
+[build, install and recovery guide](../../docs/kubernetes-sandboxes.md) for the
+values overlay, capacity controls, and local/EKS qualification steps.
 
 ## Install
 

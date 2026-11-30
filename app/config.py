@@ -21,7 +21,10 @@ MODEL_CATALOG: dict[str, str] = {
 }
 
 
-class Settings(BaseSettings):
+from .kubernetes_sandbox_config import KubernetesSandboxConfig
+
+
+class Settings(KubernetesSandboxConfig):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore", hide_input_in_errors=True)
 
     @classmethod
@@ -278,7 +281,7 @@ class Settings(BaseSettings):
     agent_harness: str = 'deepagents-temporal'
     # Exact saved model IDs; other gateway/provider combinations must opt in.
     native_web_search_models: list[str] = Field(default_factory=lambda: [ASTRA])
-    sandbox_provider: Literal['modal', 'substrate', 'lambda'] = 'modal'
+    sandbox_provider: Literal['modal', 'substrate', 'lambda', 'kubernetes'] = 'modal'
     lambda_region: str = 'us-east-1'
     lambda_image: str = ''
     lambda_image_version: str = ''
@@ -638,6 +641,11 @@ class Settings(BaseSettings):
         return value
 
     def missing_sandbox(self, provider=None) -> list[str]:
+        if (provider or self.sandbox_provider) == "kubernetes":
+            required = {"KUBERNETES_SANDBOX_IMAGE": self.kubernetes_image,
+                        "KUBERNETES_SANDBOX_NAMESPACE": self.kubernetes_namespace,
+                        "OBJECT_STORAGE_BUCKET": self.object_storage_bucket}
+            return [key for key, value in required.items() if not value]
         if (provider or self.sandbox_provider) == 'lambda':
             required = {'LAMBDA_REGION': self.lambda_region, 'LAMBDA_IMAGE': self.lambda_image,
                         'LAMBDA_IMAGE_VERSION': self.lambda_image_version,
