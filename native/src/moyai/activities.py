@@ -110,15 +110,26 @@ async def dot_judgment_input(scope: RunScope, research: str, conversation: str) 
 
 @activity.defn(name="moyai_dot_sync_input_v1")
 async def dot_sync_input(scope: RunScope) -> SyncInput:
+    return await _dot_sync_input(scope, include_calendar=False)
+
+
+@activity.defn(name="moyai_dot_sync_input_v2")
+async def dot_sync_input_v2(scope: RunScope) -> SyncInput:
+    return await _dot_sync_input(scope, include_calendar=True)
+
+
+async def _dot_sync_input(scope: RunScope, *, include_calendar: bool) -> SyncInput:
     from .dot_sync import prepare
 
     async def heartbeat():
         while True:
-            activity.heartbeat("Reading the selected Gmail accounts.")
+            activity.heartbeat("Reading the selected accounts.")
             await asyncio.sleep(10)
 
     heartbeats = asyncio.create_task(heartbeat()) if activity.in_activity() else None
     try:
+        if include_calendar:
+            return await prepare(current().database, scope, include_calendar=True)
         return await prepare(current().database, scope)
     except PermissionError as error:
         raise ApplicationError(str(error), type="PermissionDenied", non_retryable=True) from error
@@ -187,7 +198,7 @@ async def steering_receipt(turn_id: str, enqueue_id: str | None) -> None:
 
 
 ACTIVITIES = [
-    dot_sync_input,
+    dot_sync_input, dot_sync_input_v2,
     dot_judgment_input,
     active_workspace_boundary,
     prepare_turn, save_answer, save_computer, settle_answer, fail_turn, stopped_turn,

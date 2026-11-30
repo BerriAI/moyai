@@ -65,7 +65,7 @@ async def finish_cleanup[Result](operation: Awaitable[Result]) -> Result:
 
 
 def activity_pool(name: str, args: Sequence[object] = ()) -> ActivityPool:
-    if name in {"moyai_active_workspace_boundary_v1", "moyai_dot_sync_input_v1"}:
+    if name in {"moyai_active_workspace_boundary_v1", "moyai_dot_sync_input_v1", "moyai_dot_sync_input_v2"}:
         # Dot sync includes provider I/O. Its workflow patch introduces the
         # activity, so there is no prior queue to retain for old histories.
         return "tools"

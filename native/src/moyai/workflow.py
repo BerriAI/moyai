@@ -77,6 +77,7 @@ CONTROL = {
     "retry_policy": RetryPolicy(maximum_attempts=3),
 }
 PREPARE_VERSION = "moyai-turn-preparation-timeout-v1"
+DOT_CALENDAR_SYNC_VERSION = "moyai-dot-calendar-inputs-v1"
 PREPARE = {
     **CONTROL,
     "start_to_close_timeout": timedelta(minutes=20),
@@ -410,7 +411,9 @@ class TurnWorkflow(PydanticAIWorkflow):
                 raise ValueError("Turn preparation returned no authorized input.")
             if prepared.scope.discovery and resumed is None and workflow.patched(DOT_SYNC_VERSION):
                 synced = await workflow.execute_activity(
-                    "moyai_dot_sync_input_v1", prepared.scope, result_type=SyncInput,
+                    "moyai_dot_sync_input_v2" if workflow.patched(DOT_CALENDAR_SYNC_VERSION)
+                    else "moyai_dot_sync_input_v1",
+                    prepared.scope, result_type=SyncInput,
                     start_to_close_timeout=timedelta(minutes=10),
                     schedule_to_close_timeout=timedelta(minutes=20),
                     heartbeat_timeout=timedelta(seconds=30),
