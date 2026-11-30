@@ -63,6 +63,7 @@ BOT_MODELS_VERSION = "2026-11-30-bot-models-v43"
 BOT_USAGE_VERSION = "2026-11-30-bot-usage-v44"
 BOT_INBOX_VERSION = "2026-11-30-bot-inbox-v45"
 DOT_CALENDAR_WATCH_VERSION = "2026-11-30-dot-calendar-watch-v46"
+DOT_GMAIL_WATCH_VERSION = "2026-11-30-dot-gmail-watch-v47"
 LEDGER = "moyai_native_online_migrations"
 ADDED = frozenset({"moyai_goals", "moyai_goal_turns", "moyai_goal_receipts"})
 PARENTS = ("moyai_sessions", "moyai_turns", "moyai_users")
@@ -677,6 +678,25 @@ def _dot_calendar_watch_tables(metadata: MetaData, schema: str) -> None:
     )
 
 
+def _dot_gmail_watch_tables(metadata: MetaData, schema: str) -> None:
+    Table(
+        "moyai_dot_gmail_watches", metadata,
+        Column("connection_id", String(36), ForeignKey(f"{schema}.moyai_connections.id"), primary_key=True),
+        Column("automation_id", String(32), ForeignKey(f"{schema}.moyai_product_automation_bindings.id"), nullable=False),
+        Column("generation", Integer, nullable=False),
+        Column("connection_revision", Integer, nullable=False),
+        Column("account_key", String(64), nullable=False),
+        Column("mailbox_key", String(64), nullable=False, index=True),
+        Column("attempt_key", String(36), nullable=False),
+        Column("content", Text, nullable=False),
+        Column("state", String(20), nullable=False),
+        Column("last_history", String(32), nullable=False),
+        Column("expires_at", String(40), nullable=False),
+        Column("retry_after", String(40), nullable=False),
+        schema=schema,
+    )
+
+
 EXPANSIONS = (
     Expansion(FROM_VERSION, TO_VERSION, ADDED, (), _goal_tables),
     Expansion(TO_VERSION, AUTOMATION_CHAT_VERSION, frozenset({"moyai_product_automation_turns"}), (),
@@ -733,6 +753,8 @@ EXPANSIONS = (
               frozenset({"moyai_bot_inbox_notices", "moyai_bot_inbox_preferences"}), (), _bot_inbox_tables),
     Expansion(BOT_INBOX_VERSION, DOT_CALENDAR_WATCH_VERSION,
               frozenset({"moyai_dot_calendar_watches"}), (), _dot_calendar_watch_tables),
+    Expansion(DOT_CALENDAR_WATCH_VERSION, DOT_GMAIL_WATCH_VERSION,
+              frozenset({"moyai_dot_gmail_watches"}), (), _dot_gmail_watch_tables),
 )
 
 

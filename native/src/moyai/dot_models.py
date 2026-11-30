@@ -104,6 +104,25 @@ class DotCalendarWatch(Base):
     created_at: Mapped[str] = mapped_column(String(40), default=now)
 
 
+class DotGmailWatch(Base):
+    """One mailbox watch lease per connection; provider hints are not sync cursors."""
+
+    __tablename__ = "moyai_dot_gmail_watches"
+
+    connection_id: Mapped[str] = mapped_column(ForeignKey("moyai_connections.id"), primary_key=True)
+    automation_id: Mapped[str] = mapped_column(ForeignKey("moyai_product_automation_bindings.id"))
+    generation: Mapped[int] = mapped_column(Integer)
+    connection_revision: Mapped[int] = mapped_column(Integer)
+    account_key: Mapped[str] = mapped_column(String(64))
+    mailbox_key: Mapped[str] = mapped_column(String(64), index=True)
+    attempt_key: Mapped[str] = mapped_column(String(36))
+    content: Mapped[str] = mapped_column(Text)
+    state: Mapped[str] = mapped_column(String(20))
+    last_history: Mapped[str] = mapped_column(String(32), default="0")
+    expires_at: Mapped[str] = mapped_column(String(40))
+    retry_after: Mapped[str] = mapped_column(String(40))
+
+
 class DotItem(Base):
     __tablename__ = "moyai_dot_items"
     __table_args__ = (UniqueConstraint("owner_id", "source_key", name="dot_item_source"),)

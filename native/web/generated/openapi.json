@@ -10646,6 +10646,42 @@
         "title": "GitLabProjectSelection",
         "type": "object"
       },
+      "GmailHintReceipt": {
+        "properties": {
+          "received": {
+            "default": true,
+            "title": "Received",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "received"
+        ],
+        "title": "GmailHintReceipt",
+        "type": "object"
+      },
+      "GmailPushMessage": {
+        "properties": {
+          "data": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "title": "Data",
+            "type": "string"
+          },
+          "messageId": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Messageid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "data",
+          "messageId"
+        ],
+        "title": "GmailPushMessage",
+        "type": "object"
+      },
       "GoalCommandResult": {
         "properties": {
           "goal": {
@@ -35046,6 +35082,50 @@
           }
         },
         "summary": "Receive"
+      }
+    },
+    "/hooks/dot/gmail": {
+      "post": {
+        "operationId": "receiveDotGmailHint",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "message": {
+                    "$ref": "#/components/schemas/GmailPushMessage"
+                  },
+                  "subscription": {
+                    "maxLength": 512,
+                    "minLength": 1,
+                    "title": "Subscription",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "message",
+                  "subscription"
+                ],
+                "title": "GmailPushEnvelope",
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GmailHintReceipt"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Gmail Hint"
       }
     },
     "/hooks/dot/google-calendar": {

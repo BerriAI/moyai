@@ -25,12 +25,11 @@ from sqlalchemy import delete, select
 from .automations.product_automation_models import ProductAutomationBinding as Binding
 from .contracts import Grant, RunScope
 from .dot_discovery import account_key
-from .dot_models import DotAttentionTurn, DotCalendarWatch
-from .models import Turn, now
+from .dot_models import DotCalendarWatch
+from .dot_watch import authorize as _attention
+from .models import now
 
 if TYPE_CHECKING:
-    from sqlalchemy.ext.asyncio import AsyncSession
-
     from .automations.product_automations import ProductAutomationService
     from .database import Database
 
@@ -70,19 +69,6 @@ def callback_url(public_url: str) -> str | None:
 
 def content(database: Database, row: DotCalendarWatch) -> ChannelContent:
     return ChannelContent.model_validate_json(database.security.unseal(row.content))
-
-
-async def _attention(database: Database, db: AsyncSession, scope: RunScope) -> DotAttentionTurn:
-    await database.authorize_scope(scope, db=db)
-    turn = await db.get(Turn, scope.turn_id)
-    if turn is None or not scope.discovery:
-        raise PermissionError("Calendar watches require an admitted attention check.")
-    record = await database.dots.authorize(db, turn, scope=scope, publication=True)
-    assert record is not None
-    binding = await db.get(Binding, record.automation_id, populate_existing=True)
-    if binding is None or binding.state != "active":
-        raise PermissionError("Calendar attention is paused.")
-    return record
 
 
 async def ensure(

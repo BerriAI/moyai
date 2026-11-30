@@ -5935,6 +5935,30 @@ export type GitLabProjectSelection = {
 };
 
 /**
+ * GmailHintReceipt
+ */
+export type GmailHintReceipt = {
+    /**
+     * Received
+     */
+    received: boolean;
+};
+
+/**
+ * GmailPushMessage
+ */
+export type GmailPushMessage = {
+    /**
+     * Data
+     */
+    data: string;
+    /**
+     * Messageid
+     */
+    messageId: string;
+};
+
+/**
  * GoalCommandResult
  */
 export type GoalCommandResult = {
@@ -20957,6 +20981,31 @@ export type ReceiveBotSlackEventResponses = {
 };
 
 export type ReceiveBotSlackEventResponse = ReceiveBotSlackEventResponses[keyof ReceiveBotSlackEventResponses];
+
+export type ReceiveDotGmailHintData = {
+    /**
+     * GmailPushEnvelope
+     */
+    body: {
+        message: GmailPushMessage;
+        /**
+         * Subscription
+         */
+        subscription: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/hooks/dot/gmail';
+};
+
+export type ReceiveDotGmailHintResponses = {
+    /**
+     * Successful Response
+     */
+    200: GmailHintReceipt;
+};
+
+export type ReceiveDotGmailHintResponse = ReceiveDotGmailHintResponses[keyof ReceiveDotGmailHintResponses];
 
 export type ReceiveDotCalendarHintData = {
     body?: never;
