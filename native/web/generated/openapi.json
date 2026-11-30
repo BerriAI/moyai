@@ -5861,6 +5861,174 @@
         "title": "BotPermissions",
         "type": "object"
       },
+      "BotSecretCreate": {
+        "additionalProperties": false,
+        "properties": {
+          "bot_revision": {
+            "minimum": 1.0,
+            "title": "Bot Revision",
+            "type": "integer"
+          },
+          "key": {
+            "pattern": "^[A-Z][A-Z0-9_]{0,63}$",
+            "title": "Key",
+            "type": "string"
+          },
+          "request_key": {
+            "pattern": "^[A-Za-z0-9_-]{8,80}$",
+            "title": "Request Key",
+            "type": "string"
+          },
+          "value": {
+            "format": "password",
+            "maxLength": 32768,
+            "minLength": 1,
+            "title": "Value",
+            "type": "string",
+            "writeOnly": true
+          }
+        },
+        "required": [
+          "bot_revision",
+          "request_key",
+          "key",
+          "value"
+        ],
+        "title": "BotSecretCreate",
+        "type": "object"
+      },
+      "BotSecretMetadata": {
+        "additionalProperties": false,
+        "properties": {
+          "created_at": {
+            "title": "Created At",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "key": {
+            "title": "Key",
+            "type": "string"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "key",
+          "revision",
+          "created_at",
+          "status"
+        ],
+        "title": "BotSecretMetadata",
+        "type": "object"
+      },
+      "BotSecretRemove": {
+        "additionalProperties": false,
+        "properties": {
+          "bot_revision": {
+            "minimum": 1.0,
+            "title": "Bot Revision",
+            "type": "integer"
+          },
+          "revision": {
+            "minimum": 1.0,
+            "title": "Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "bot_revision",
+          "revision"
+        ],
+        "title": "BotSecretRemove",
+        "type": "object"
+      },
+      "BotSecretRemoved": {
+        "additionalProperties": false,
+        "properties": {
+          "removed": {
+            "default": true,
+            "title": "Removed",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "removed"
+        ],
+        "title": "BotSecretRemoved",
+        "type": "object"
+      },
+      "BotSecretReplace": {
+        "additionalProperties": false,
+        "properties": {
+          "bot_revision": {
+            "minimum": 1.0,
+            "title": "Bot Revision",
+            "type": "integer"
+          },
+          "revision": {
+            "minimum": 1.0,
+            "title": "Revision",
+            "type": "integer"
+          },
+          "value": {
+            "format": "password",
+            "maxLength": 32768,
+            "minLength": 1,
+            "title": "Value",
+            "type": "string",
+            "writeOnly": true
+          }
+        },
+        "required": [
+          "bot_revision",
+          "revision",
+          "value"
+        ],
+        "title": "BotSecretReplace",
+        "type": "object"
+      },
+      "BotSecretsInventory": {
+        "additionalProperties": false,
+        "properties": {
+          "available": {
+            "title": "Available",
+            "type": "boolean"
+          },
+          "bot_id": {
+            "title": "Bot Id",
+            "type": "string"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/BotSecretMetadata"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "bot_id",
+          "revision",
+          "available",
+          "items"
+        ],
+        "title": "BotSecretsInventory",
+        "type": "object"
+      },
       "BotSettings": {
         "additionalProperties": false,
         "properties": {
@@ -24502,6 +24670,208 @@
           }
         },
         "summary": "Set Models"
+      }
+    },
+    "/api/bots/{bot_id}/secrets": {
+      "get": {
+        "operationId": "listBotSecrets",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "bot_id",
+            "required": true,
+            "schema": {
+              "title": "Bot Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotSecretsInventory"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Listing"
+      },
+      "post": {
+        "operationId": "createBotSecret",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "bot_id",
+            "required": true,
+            "schema": {
+              "title": "Bot Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BotSecretCreate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotSecretMetadata"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Create"
+      }
+    },
+    "/api/bots/{bot_id}/secrets/{identity}": {
+      "put": {
+        "operationId": "replaceBotSecret",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "bot_id",
+            "required": true,
+            "schema": {
+              "title": "Bot Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "identity",
+            "required": true,
+            "schema": {
+              "title": "Identity",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BotSecretReplace"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotSecretMetadata"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Replace"
+      }
+    },
+    "/api/bots/{bot_id}/secrets/{identity}/remove": {
+      "post": {
+        "operationId": "removeBotSecret",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "bot_id",
+            "required": true,
+            "schema": {
+              "title": "Bot Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "identity",
+            "required": true,
+            "schema": {
+              "title": "Identity",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BotSecretRemove"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotSecretRemoved"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Remove"
       }
     },
     "/api/bots/{bot_id}/sessions/{session_id}/messages": {

@@ -39,7 +39,10 @@ from .models import User
 
 
 def routes(runtime, actor) -> APIRouter:
+    from .bot_secrets import routes as secret_routes
+
     router = APIRouter()
+    router.include_router(secret_routes(runtime, actor))
     bots = runtime.database.bots
     resources = runtime.database.bot_resources
     memory = BotMemoryLibrary(runtime.database, runtime.stores)

@@ -3195,6 +3195,110 @@ export type BotPermissionsOutput = {
 };
 
 /**
+ * BotSecretCreate
+ */
+export type BotSecretCreate = {
+    /**
+     * Bot Revision
+     */
+    bot_revision: number;
+    /**
+     * Key
+     */
+    key: string;
+    /**
+     * Request Key
+     */
+    request_key: string;
+};
+
+/**
+ * BotSecretMetadata
+ */
+export type BotSecretMetadata = {
+    /**
+     * Created At
+     */
+    created_at: string;
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Key
+     */
+    key: string;
+    /**
+     * Revision
+     */
+    revision: number;
+    /**
+     * Status
+     */
+    status: string;
+};
+
+/**
+ * BotSecretRemove
+ */
+export type BotSecretRemove = {
+    /**
+     * Bot Revision
+     */
+    bot_revision: number;
+    /**
+     * Revision
+     */
+    revision: number;
+};
+
+/**
+ * BotSecretRemoved
+ */
+export type BotSecretRemoved = {
+    /**
+     * Removed
+     */
+    removed: boolean;
+};
+
+/**
+ * BotSecretReplace
+ */
+export type BotSecretReplace = {
+    /**
+     * Bot Revision
+     */
+    bot_revision: number;
+    /**
+     * Revision
+     */
+    revision: number;
+};
+
+/**
+ * BotSecretsInventory
+ */
+export type BotSecretsInventory = {
+    /**
+     * Available
+     */
+    available: boolean;
+    /**
+     * Bot Id
+     */
+    bot_id: string;
+    /**
+     * Items
+     */
+    items: Array<BotSecretMetadata>;
+    /**
+     * Revision
+     */
+    revision: number;
+};
+
+/**
  * BotSettings
  */
 export type BotSettings = {
@@ -13179,6 +13283,46 @@ export type WorkspaceSubagent = {
 };
 
 /**
+ * BotSecretCreate
+ */
+export type BotSecretCreateWritable = {
+    /**
+     * Bot Revision
+     */
+    bot_revision: number;
+    /**
+     * Key
+     */
+    key: string;
+    /**
+     * Request Key
+     */
+    request_key: string;
+    /**
+     * Value
+     */
+    value: string;
+};
+
+/**
+ * BotSecretReplace
+ */
+export type BotSecretReplaceWritable = {
+    /**
+     * Bot Revision
+     */
+    bot_revision: number;
+    /**
+     * Revision
+     */
+    revision: number;
+    /**
+     * Value
+     */
+    value: string;
+};
+
+/**
  * BotSlackConfigure
  */
 export type BotSlackConfigureWritable = {
@@ -14354,6 +14498,134 @@ export type SetBotModelsResponses = {
 };
 
 export type SetBotModelsResponse = SetBotModelsResponses[keyof SetBotModelsResponses];
+
+export type ListBotSecretsData = {
+    body?: never;
+    path: {
+        /**
+         * Bot Id
+         */
+        bot_id: string;
+    };
+    query?: never;
+    url: '/api/bots/{bot_id}/secrets';
+};
+
+export type ListBotSecretsErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ListBotSecretsError = ListBotSecretsErrors[keyof ListBotSecretsErrors];
+
+export type ListBotSecretsResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotSecretsInventory;
+};
+
+export type ListBotSecretsResponse = ListBotSecretsResponses[keyof ListBotSecretsResponses];
+
+export type CreateBotSecretData = {
+    body: BotSecretCreateWritable;
+    path: {
+        /**
+         * Bot Id
+         */
+        bot_id: string;
+    };
+    query?: never;
+    url: '/api/bots/{bot_id}/secrets';
+};
+
+export type CreateBotSecretErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type CreateBotSecretError = CreateBotSecretErrors[keyof CreateBotSecretErrors];
+
+export type CreateBotSecretResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotSecretMetadata;
+};
+
+export type CreateBotSecretResponse = CreateBotSecretResponses[keyof CreateBotSecretResponses];
+
+export type ReplaceBotSecretData = {
+    body: BotSecretReplaceWritable;
+    path: {
+        /**
+         * Bot Id
+         */
+        bot_id: string;
+        /**
+         * Identity
+         */
+        identity: string;
+    };
+    query?: never;
+    url: '/api/bots/{bot_id}/secrets/{identity}';
+};
+
+export type ReplaceBotSecretErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ReplaceBotSecretError = ReplaceBotSecretErrors[keyof ReplaceBotSecretErrors];
+
+export type ReplaceBotSecretResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotSecretMetadata;
+};
+
+export type ReplaceBotSecretResponse = ReplaceBotSecretResponses[keyof ReplaceBotSecretResponses];
+
+export type RemoveBotSecretData = {
+    body: BotSecretRemove;
+    path: {
+        /**
+         * Bot Id
+         */
+        bot_id: string;
+        /**
+         * Identity
+         */
+        identity: string;
+    };
+    query?: never;
+    url: '/api/bots/{bot_id}/secrets/{identity}/remove';
+};
+
+export type RemoveBotSecretErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type RemoveBotSecretError = RemoveBotSecretErrors[keyof RemoveBotSecretErrors];
+
+export type RemoveBotSecretResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotSecretRemoved;
+};
+
+export type RemoveBotSecretResponse = RemoveBotSecretResponses[keyof RemoveBotSecretResponses];
 
 export type CreateBotSessionMessageData = {
     body: NewMessage;

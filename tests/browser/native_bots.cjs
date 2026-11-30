@@ -11,6 +11,7 @@ after(async () => { await browser?.close(); await fixture?.close(); });
 async function open(t, route = "bots/bot-one/general", width = 1440, theme = "dark") {
   fixture.reset();
   const state = {
+    secrets: [], secretsAvailable: true, secretWrites: [],
     automations: [], automationWrites: [], automationStatus: 200,
     usage: { limit_usd: "5", state: "available", limit_supported: true, start_at: "2026-11-01T00:00:00Z", resets_at: "2026-12-01T00:00:00Z",
       timezone: "UTC", currency: "USD", total: { requests: 12, priced_requests: 11, cost_usd_exact: "1.250000001", pricing_status: "partial" },
@@ -84,6 +85,22 @@ async function open(t, route = "bots/bot-one/general", width = 1440, theme = "da
     const url = new URL(request.request().url()), method = request.request().method();
     const json = (data, status = state.status) => request.fulfill({ status, json: data });
     if (state.status !== 200) return json({ detail: state.status === 403 ? "Access removed." : "Temporarily unavailable." });
+    if (url.pathname.includes("/secrets")) {
+      if (!state.bot.permissions.can_configure) return json({ detail: "Configure access required." }, 403);
+      if (method === "GET") return json({ bot_id: state.bot.id, revision: state.bot.revision, available: state.secretsAvailable, items: state.secrets });
+      const body = request.request().postDataJSON();
+      state.secretWrites.push({ body, path: url.pathname });
+      if (body.bot_revision !== state.bot.revision) return json({ detail: "This bot changed. Reload before saving." }, 409);
+      state.bot.revision += 1;
+      if (url.pathname.endsWith("/remove")) { state.secrets = []; return json({ removed: true }); }
+      const identity = url.pathname.split("/")[5];
+      if (method === "PUT") {
+        const row = state.secrets.find(row => row.id === identity); row.revision += 1;
+        return json(row);
+      }
+      const row = { id: "secret-one", key: body.key, revision: 1, created_at: "2026-11-30T12:00:00Z", status: "active" };
+      state.secrets.push(row); return json(row);
+    }
     if (url.pathname.includes("/usage")) {
       if (state.usageError) return json({ detail: "Financial access unavailable." }, state.usageError);
       if (method === "PUT") {
@@ -203,7 +220,7 @@ async function open(t, route = "bots/bot-one/general", width = 1440, theme = "da
     return json(state.bot);
   });
   await page.goto(fixture.base + "/#" + route);
-  await page.getByRole("heading", { name: route === "bots" ? "Bots" : route.endsWith("/usage") ? "Usage & limits" : route.endsWith("/automations") ? "Automations" : route.endsWith("/work") ? "Work" : route.endsWith("/history") ? "Chat history" : route.endsWith("/memory") ? "Memory" : route.endsWith("/models") ? "Agent models" : route.endsWith("/slack") ? "Slack" : /\/(?:access|sharing)$/.test(route) ? "Sharing" : "General", exact: true }).waitFor();
+  await page.getByRole("heading", { name: route === "bots" ? "Bots" : route.endsWith("/secrets") ? "Secrets" : route.endsWith("/usage") ? "Usage & limits" : route.endsWith("/automations") ? "Automations" : route.endsWith("/work") ? "Work" : route.endsWith("/history") ? "Chat history" : route.endsWith("/memory") ? "Memory" : route.endsWith("/models") ? "Agent models" : route.endsWith("/slack") ? "Slack" : /\/(?:access|sharing)$/.test(route) ? "Sharing" : "General", exact: true }).waitFor();
   return { page, state };
 }
 
@@ -944,3 +961,58 @@ for (const theme of ["dark", "light"]) for (const width of [1440, 768, 320]) {
     assert.equal(await field.evaluate(el => parseFloat(getComputedStyle(el).fontSize) >= (innerWidth < 768 ? 16 : 13)), true);
   });
 }
+
+for (const theme of ["dark", "light"]) for (const width of [1440, 768, 320]) {
+  test(`Bot secrets keep values hidden and support keyboard replacement at ${width}px in ${theme}`, async t => {
+    const { page, state } = await open(t, "bots/bot-one/secrets", width, theme);
+    await page.getByRole("button", { name: "Add secret", exact: true }).click();
+    const dialog = page.getByRole("dialog");
+    await dialog.getByLabel("Key", { exact: true }).fill("RELEASE_API_KEY");
+    await dialog.getByLabel("Value", { exact: true }).fill("synthetic-ui-secret");
+    assert.equal(await dialog.getByLabel("Value", { exact: true }).getAttribute("type"), "password");
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    await dialog.getByLabel("Value", { exact: true }).press("Enter");
+    await dialog.waitFor({ state: "hidden" });
+    await page.getByText("Value hidden · Available").waitFor();
+    assert.equal(state.secretWrites[0].body.value, "synthetic-ui-secret");
+    assert.ok(!(await page.locator("body").innerText()).includes("synthetic-ui-secret"));
+    await page.getByRole("button", { name: "Replace RELEASE_API_KEY", exact: true }).click();
+    assert.equal(await page.getByLabel("Replacement value").inputValue(), "");
+    await page.getByLabel("Replacement value").fill("synthetic-replacement");
+    await page.getByRole("button", { name: "Replace value", exact: true }).click();
+    await dialog.waitFor({ state: "hidden" });
+    assert.equal(state.secretWrites[1].body.revision, 1);
+    await page.getByRole("button", { name: "Remove RELEASE_API_KEY", exact: true }).click();
+    await page.getByRole("button", { name: "Cancel", exact: true }).click();
+    assert.equal(state.secretWrites.length, 2);
+    await page.getByRole("button", { name: "Remove RELEASE_API_KEY", exact: true }).click();
+    await page.getByRole("button", { name: "Remove secret", exact: true }).click();
+    await page.getByRole("heading", { name: "No bot secrets yet" }).waitFor();
+    assert.equal(state.secretWrites[2].body.revision, 2);
+  });
+}
+
+test("Bot secret dialogs clear values after revoked configuration access", async t => {
+  const { page, state } = await open(t, "bots/bot-one/secrets");
+  await page.getByRole("button", { name: "Add secret", exact: true }).click();
+  await page.getByLabel("Key", { exact: true }).fill("RELEASE_API_KEY");
+  await page.getByLabel("Value", { exact: true }).fill("synthetic-unsaved-value");
+  state.bot.permissions.can_configure = false;
+  await refresh(page);
+  await page.getByRole("dialog").waitFor({ state: "hidden" });
+  assert.equal(state.secretWrites.length, 0);
+  assert.equal(await page.getByLabel("Value", { exact: true }).count(), 0);
+});
+
+test("Bot secret removal retains the reviewed revision across a background refresh", async t => {
+  const { page, state } = await open(t, "bots/bot-one/secrets");
+  state.secrets = [{ id: "secret-one", key: "RELEASE_API_KEY", revision: 1, created_at: "2026-11-30T12:00:00Z", status: "active" }];
+  await refresh(page);
+  await page.getByRole("button", { name: "Remove RELEASE_API_KEY", exact: true }).click();
+  state.bot.revision = 2;
+  await refresh(page);
+  await page.getByRole("button", { name: "Remove secret", exact: true }).click();
+  await page.getByRole("alert").getByText("This bot changed. Reload before saving.").waitFor();
+  assert.equal(state.secretWrites[0].body.bot_revision, 1);
+  assert.equal(state.secrets.length, 1);
+});
