@@ -185,13 +185,6 @@ class OnDemandRepository(WrapperCapability[RunScope]):
                     self.instructions = instructions
                 self.context_step = ctx.run_step if self.instructions else None
                 self.ready = True
-        if (
-            ctx.workspace.ref is not None
-            and ctx.workspace.ref.provider == "azure"
-            and tool_def.name in {"browser_open", "browser_read", "browser_action", "desktop_read", "desktop_action"}
-        ):
-            from .computer import AZURE_DESKTOP_UNAVAILABLE
-            raise ToolFailed(AZURE_DESKTOP_UNAVAILABLE)
         if self.context_step is not None and ctx.run_step <= self.context_step:
             raise ToolFailed(
                 "The computer is ready. Review its repository instructions before choosing the next action. "
