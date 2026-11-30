@@ -6,10 +6,9 @@ on:
 permissions:
   contents: read
 jobs:
-  ui:
+  quality:
+    name: Frontend contracts, types and build
     runs-on: ubuntu-latest
-    # The full browser suite can take ~14 minutes on CI; allow dependency/build
-    # setup and runner variance without truncating the final checks.
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4.4.0
@@ -28,5 +27,36 @@ jobs:
       - run: npm run typecheck
       - run: npm run build
       - run: test -z "$(git ls-files -- native/src/moyai/static)"
+  browser:
+    name: Browser tests (${{ matrix.shard }}/3)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4.4.0
+      - uses: actions/setup-node@v4.4.0
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
       - run: npx playwright install --with-deps chromium
-      - run: npm run test:ui
+      # Node partitions the same complete file set used by npm run test:ui.
+      # Keep each shard serial: fixtures have mutable state within a file.
+      - run: node --test --test-concurrency=1 --test-shard=${{ matrix.shard }}/3 tests/browser/native_*.cjs
+  ui:
+    # Preserve the existing required check; every prerequisite must succeed.
+    needs: [quality, browser]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require frontend quality and every browser shard
+        env:
+          QUALITY_RESULT: ${{ needs.quality.result }}
+          BROWSER_RESULT: ${{ needs.browser.result }}
+        run: |
+          test "$QUALITY_RESULT" = success
+          test "$BROWSER_RESULT" = success

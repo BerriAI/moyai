@@ -994,18 +994,22 @@ class Database:
                 await self.swarms.stop_in(
                     db, mission, "attention", "A team conversation was deleted. Restore it before resuming.",
                 )
-            session.deleted = True
-            goal = await db.get(Goal, session_id, populate_existing=True)
-            if goal is not None and goal.status == "active":
-                self.goals.change(goal, "paused", "The conversation was deleted.")
-            session.updated_at = now()
-            # An answer already being saved retains its confirmed outcome.
-            if session.status != "saving":
-                session.status = "stopped"
-            await db.execute(update(Turn).where(
-                Turn.session_id == session_id,
-                Turn.status.in_(["queued", "starting", "running", "waiting", "steering", "signal_sent", "accepted"]),
-            ).values(status="stopped", finished_at=now()))
+            await self._delete_session_in(db, session)
+
+    async def _delete_session_in(self, db: AsyncSession, session: Session) -> None:
+        """Authorized caller holds the session lock; Stop retains execution ownership."""
+        session.deleted = True
+        goal = await db.get(Goal, session.id, populate_existing=True)
+        if goal is not None and goal.status == "active":
+            self.goals.change(goal, "paused", "The conversation was deleted.")
+        session.updated_at = now()
+        # An answer already being saved retains its confirmed outcome.
+        if session.status != "saving":
+            session.status = "stopped"
+        await db.execute(update(Turn).where(
+            Turn.session_id == session.id,
+            Turn.status.in_(["queued", "starting", "running", "waiting", "steering", "signal_sent", "accepted"]),
+        ).values(status="stopped", finished_at=now()))
 
     async def restore_session(self, actor: User, session_id: str) -> None:
         await self.prefetch_session_audiences(actor, [session_id], deleted=True)

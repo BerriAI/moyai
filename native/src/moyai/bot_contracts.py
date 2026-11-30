@@ -5,7 +5,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 BotAvatar = Literal["moyai", "spark", "code", "compass"]
-BotState = Literal["active", "paused", "archived"]
+BotState = Literal["active", "paused", "archived", "deleting", "deleted"]
 BotPermission = Literal["use", "configure", "share"]
 
 
@@ -44,6 +44,17 @@ class BotControl(BotInput):
     action: Literal["pause", "resume", "archive", "unarchive", "restart"]
 
 
+class BotDelete(BotInput):
+    revision: int = Field(ge=1)
+    request_key: str = Field(min_length=8, max_length=100)
+    confirm_name: str = Field(min_length=1, max_length=100)
+
+
+class BotDeletion(BotOutput):
+    bot_id: str
+    state: Literal["deleting", "deleted"]
+
+
 class BotSummary(BotOutput):
     id: str
     owner_id: str
@@ -54,6 +65,8 @@ class BotSummary(BotOutput):
     revision: int
     permissions: BotPermissions
     can_archive: bool
+    can_manage_usage: bool = False
+    can_delete: bool = False
     shared: bool
     created_at: str
     updated_at: str
@@ -96,6 +109,20 @@ class BotWorkItem(BotOutput):
 
 class BotWorkList(BotOutput):
     items: list[BotWorkItem]
+    next_cursor: str | None
+
+
+BotWorkScope = Literal["all", "mine", "shared"]
+
+
+class BotOverviewItem(BotWorkItem):
+    bot_id: str
+    bot_name: str
+    bot_avatar: BotAvatar
+
+
+class BotOverview(BotOutput):
+    items: list[BotOverviewItem]
     next_cursor: str | None
 
 
@@ -159,16 +186,20 @@ class BotSharing(BotOutput):
     revision: int
     members: list[BotMember]
     exposure: list[str]
+    member_lookup: Literal["email", "username"] = "username"
 
 
 class BotMemberEdit(BotInput):
     revision: int = Field(ge=1)
-    username: str = Field(min_length=1, max_length=200)
+    username: str | None = Field(default=None, min_length=1, max_length=254)
+    user_id: str | None = Field(default=None, min_length=1, max_length=512)
     permissions: BotPermissions
     acknowledge_history: bool = False
 
     @model_validator(mode="after")
     def some_permission(self):
+        if (self.username is None) == (self.user_id is None):
+            raise ValueError("Provide a sign-in name to add someone, or a user ID to edit existing access.")
         if not any(self.permissions.model_dump().values()):
             raise ValueError("Choose a permission, or remove this person's access.")
         return self

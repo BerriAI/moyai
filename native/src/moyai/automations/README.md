@@ -40,5 +40,18 @@ retains its canonical history and does not stop work already admitted.
 
 This requires existing-product mode and its PostgreSQL/Temporal services.
 Standalone interval automations are not an alternative bot scheduler.
-Creating or changing schedules through bot chat, event-triggered bot work,
-delegated automation grants and Slack automation destinations remain unsupported.
+In a bot's web coordinator, an individual with Can use and Can configure may
+list, preview, create, edit, enable, pause and remove its calendar schedules.
+Every chat mutation uses the SDK's approval-required toolset and the existing
+requester-specific approval controls. The exact approved call resumes through
+persisted bot input ancestry; current membership, bot grants and original billing
+authority are checked again before mutation. Rejection creates no definition or
+effect receipt. Tool input cannot select another bot or a personal schedule.
+
+Scheduled work, delegated runs, managed child conversations and Slack sources
+cannot create schedule authority. Chat-created schedules are saved paused;
+enabling is a separate reviewed change. A workflow patch keeps existing bot
+histories on their original tool catalog during replay.
+
+Event-triggered bot work, delegated automation grants and Slack automation
+destinations remain unsupported.

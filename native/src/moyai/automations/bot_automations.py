@@ -16,9 +16,9 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..bot_contracts import BotPermission
-from ..bot_execution_models import BotRuntimeState
+from ..bot_execution_models import BotInputReceipt, BotRuntimeState, BotSession, BotTurnAuthority
 from ..bot_models import Bot, BotChange
-from ..contracts import NewMessage
+from ..contracts import NewMessage, RunScope
 from ..models import Session, Turn, User
 from ..product_identity import ProductGrant, ProductPrincipal
 
@@ -40,6 +40,41 @@ class BotAutomations:
         # This is the caller's already verified grant, never a fresh owner grant.
         cast(Any, actor).product_grant = principal.grant
         return await self.database.bots.require(db, actor, bot_id, permission, lock=lock)
+
+    async def tool_source(self, db: AsyncSession, scope: RunScope, principal: ProductPrincipal) -> None:
+        """Only the direct web coordinator's current human may manage schedules."""
+        if scope.bot is None or scope.bot.audience != "web" or scope.bot.slack is not None:
+            raise HTTPException(403, "Manage this bot's schedules in its web conversation.")
+        link = await db.get(BotSession, scope.session_id, populate_existing=True)
+        if (
+            link is None or link.bot_id != scope.bot.bot_id or link.role != "coordinator"
+            or link.audience != "web" or await self.database.human_origin(db, scope) is None
+        ):
+            raise HTTPException(403, "Bot schedule changes require a direct human request in the coordinator.")
+        await self.require(db, principal, scope.bot.bot_id, "configure", lock=True)
+
+    async def approved_turn(self, scope: RunScope, requested_turn: str) -> bool:
+        """Accept an SDK-approved call only from this input's persisted resume chain."""
+        async with self.database.sessions() as db:
+            current = await db.get(Turn, scope.turn_id)
+            seen: set[str] = set()
+            for _ in range(32):
+                if current is None or current.id in seen or (
+                    current.session_id != scope.session_id or current.actor_id != scope.actor_id
+                ):
+                    return False
+                if current.id == requested_turn:
+                    return True
+                seen.add(current.id)
+                binding = await db.get(BotTurnAuthority, current.id)
+                receipt = await db.get(BotInputReceipt, binding.input_id) if binding else None
+                if (
+                    receipt is None or receipt.source != "approval" or not receipt.parent_turn_id
+                    or not current.deferred_results
+                ):
+                    return False
+                current = await db.get(Turn, receipt.parent_turn_id)
+            return False
 
     async def payer(self, db: AsyncSession, bot_id: str, owner_id: str) -> ProductGrant:
         bot = await db.get(Bot, bot_id, populate_existing=True)
