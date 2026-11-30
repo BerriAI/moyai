@@ -34,7 +34,7 @@ async def shared_bot(ctx):
         product.actor, BotCreate(name="Canonical bot", request_key="canonical-runtime"),
     )).bot
     await product.database.bots.set_member(product.actor, bot.id, BotMemberEdit(
-        revision=1, username=member.username, permissions=BotPermissions(can_use=True), acknowledge_history=True,
+        revision=1, username=principal.email, permissions=BotPermissions(can_use=True), acknowledge_history=True,
     ))
     turn = await product.database.bot_execution.submit(
         member, bot.id, NewMessage(prompt="A bounded task.", request_key="member"),

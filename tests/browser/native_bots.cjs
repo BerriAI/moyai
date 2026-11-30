@@ -11,7 +11,12 @@ after(async () => { await browser?.close(); await fixture?.close(); });
 async function open(t, route = "bots/bot-one/general", width = 1440, theme = "dark") {
   fixture.reset();
   const state = {
-    status: 200, writes: [], instructions: "Ask before publishing.",
+    secrets: [], secretsAvailable: true, secretWrites: [],
+    automations: [], automationWrites: [], automationStatus: 200,
+    usage: { limit_usd: "5", state: "available", limit_supported: true, start_at: "2026-11-01T00:00:00Z", resets_at: "2026-12-01T00:00:00Z",
+      timezone: "UTC", currency: "USD", total: { requests: 12, priced_requests: 11, cost_usd_exact: "1.250000001", pricing_status: "partial" },
+      in_flight_requests: 1, unsettled_requests: 0, daily: [], models: [], },
+    status: 200, writes: [], messageWrites: [], instructions: "Ask before publishing.",
     models: { coordinator_model: "test", child_model: null, available_models: ["test", "coordinator", "child"] },
     work: { items: [
       { session_id: "root-chat", title: "Release helper", role: "coordinator", status: "idle", created_at: "2026-11-28T12:00:00Z", updated_at: "2026-11-30T12:00:00Z" },
@@ -37,21 +42,109 @@ async function open(t, route = "bots/bot-one/general", width = 1440, theme = "da
     ], next_cursor: null } },
     bot: {
       id: "bot-one", owner_id: "viewer", name: "Release helper", description: "Follow releases.", avatar: "moyai",
-      state: "active", revision: 1, shared: false, can_archive: true,
+      state: "active", revision: 1, shared: false, can_archive: true, can_manage_usage: true, can_delete: true,
       permissions: { can_use: true, can_configure: true, can_share: true },
       created_at: "2026-11-28T20:00:00Z", updated_at: "2026-11-28T20:00:00Z",
     },
   };
   const page = await browser.newPage({ viewport: { width, height: 1000 }, reducedMotion: "reduce" });
+  state.overview = { items: state.work.items.map((item, index) => ({
+    ...item, bot_id: index ? "bot-two" : "bot-one", bot_name: index ? "QA helper" : "Release helper", bot_avatar: "moyai",
+  })), next_cursor: null };
+  state.overviewRequests = [];
   t.after(() => page.close());
   await page.addInitScript(value => localStorage.setItem("moyai-appearance", value), theme);
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));
   t.after(() => assert.deepEqual(errors, []));
+  await page.route(/\/api\/bot-work(?:\?|$)/, async request => {
+    const url = new URL(request.request().url());
+    state.overviewRequests.push(Object.fromEntries(url.searchParams));
+    if (state.overviewError) return request.fulfill({ status: state.overviewError, json: { detail: "Work access unavailable." } });
+    const result = structuredClone(url.searchParams.get("before") ? state.olderOverview : state.overview);
+    const view = url.searchParams.get("view"), search = (url.searchParams.get("search") ?? "").toLowerCase();
+    result.items = result.items.filter(item => (view === "waiting" ? item.status === "waiting"
+      : view === "active" ? ["queued", "starting", "running", "saving", "stopping"].includes(item.status)
+      : view === "inactive" ? ["idle", "failed", "stopped"].includes(item.status) : true)
+      && `${item.bot_name} ${item.title}`.toLowerCase().includes(search));
+    if (state.overviewGate) await state.overviewGate;
+    return request.fulfill({ json: result });
+  });
+  await page.route(/\/api\/product\/automations/, async request => {
+    const url = new URL(request.request().url()), method = request.request().method();
+    const json = (data, status = state.automationStatus) => request.fulfill({ status, json: data });
+    if (state.automationStatus !== 200) return json({ detail: "Automation access unavailable." });
+    const identity = url.pathname.split("/")[4], row = state.automations.find(row => row.id === identity);
+    if (method === "GET") {
+      if (url.pathname.endsWith("/preview")) {
+        const result = structuredClone(row);
+        if (state.automationGate) await state.automationGate;
+        return json(result);
+      }
+      if (url.pathname.endsWith("/history")) return json({ history: [], next_cursor: null, untrusted_reference: true });
+      assert.equal(url.searchParams.get("bot_id"), state.bot.id);
+      return json({ automations: state.automations.map(row => ({ ...row, name: row.definition.name, triggers: row.definition.triggers, owned: true, visibility: "private" })), next_offset: null, capabilities: { create: true, read: true }, source: "canonical_product", migration: "opt_in", event_choices: {} });
+    }
+    const body = request.request().postDataJSON();
+    state.automationWrites.push({ method, path: url.pathname, body });
+    if (state.automationWriteError) return json({ detail: "The automation changed. Refresh it before saving." }, state.automationWriteError);
+    if (method === "POST" && !identity) {
+      state.automations.push(automationPreview(body.definition));
+      return json({ id: "schedule-one", revision: 1, outcome: "saved", legacy_paused: true, native_state: "paused", sync_state: "pending", previous_harness: null });
+    }
+    assert.equal(body.revision, row.revision);
+    row.revision += 1;
+    if (method === "PUT") { row.definition = body.definition; row.native.state = "paused"; }
+    else row.native.state = url.pathname.endsWith("/enable") ? "active" : url.pathname.endsWith("/retire") ? "deleted" : "paused";
+    return json({ id: row.id, revision: row.revision, outcome: "saved", legacy_paused: true, native_state: row.native.state, sync_state: "ready", previous_harness: null });
+  });
   await page.route(/\/api\/bots(?:\/|$|\?)/, async request => {
     const url = new URL(request.request().url()), method = request.request().method();
     const json = (data, status = state.status) => request.fulfill({ status, json: data });
     if (state.status !== 200) return json({ detail: state.status === 403 ? "Access removed." : "Temporarily unavailable." });
+    if (url.pathname === "/api/bots" && method === "POST") {
+      const body = request.request().postDataJSON();
+      state.writes.push(body);
+      if (state.createGate) await state.createGate;
+      if (state.createError) return json({ detail: "Creation unavailable. Try again." }, state.createError);
+      state.instructions = body.instructions;
+      state.bot = { ...state.bot, name: body.name, description: body.description, avatar: body.avatar };
+      return json({ bot: state.bot, instructions: state.instructions, creator_name: "Alex Example" });
+    }
+    if (url.pathname.endsWith("/messages")) {
+      state.messageWrites.push({ path: url.pathname, body: request.request().postDataJSON() });
+      if (state.messageGate) await state.messageGate;
+      if (state.messageError) return json({ detail: "Message could not be confirmed." }, state.messageError);
+      return json({ id: "template-turn", session_id: "template-session", status: "queued" }, 202);
+    }
+    if (url.pathname.endsWith("/conversation")) return json({ detail: "Conversation unavailable in this fixture." }, 503);
+    if (url.pathname.includes("/secrets")) {
+      if (!state.bot.permissions.can_configure) return json({ detail: "Configure access required." }, 403);
+      if (method === "GET") return json({ bot_id: state.bot.id, revision: state.bot.revision, available: state.secretsAvailable, items: state.secrets });
+      const body = request.request().postDataJSON();
+      state.secretWrites.push({ body, path: url.pathname });
+      if (body.bot_revision !== state.bot.revision) return json({ detail: "This bot changed. Reload before saving." }, 409);
+      state.bot.revision += 1;
+      if (url.pathname.endsWith("/remove")) { state.secrets = []; return json({ removed: true }); }
+      const identity = url.pathname.split("/")[5];
+      if (method === "PUT") {
+        const row = state.secrets.find(row => row.id === identity); row.revision += 1;
+        return json(row);
+      }
+      const row = { id: "secret-one", key: body.key, revision: 1, created_at: "2026-11-30T12:00:00Z", status: "active" };
+      state.secrets.push(row); return json(row);
+    }
+    if (url.pathname.includes("/usage")) {
+      if (state.usageError) return json({ detail: "Financial access unavailable." }, state.usageError);
+      if (method === "PUT") {
+        const edit = request.request().postDataJSON(); state.writes.push(edit);
+        if (edit.revision !== state.bot.revision) return json({ detail: "This bot changed. Refresh it before saving." }, 409);
+        state.bot.revision += 1; state.usage.limit_usd = edit.limit_usd;
+      }
+      const value = structuredClone({ ...state.usage, bot_id: state.bot.id, revision: state.bot.revision });
+      if (state.usageGate) await state.usageGate;
+      return json(value);
+    }
     if (url.pathname.endsWith("/work")) {
       if (state.workError) return json({ detail: "Work could not be loaded." }, state.workError);
       const view = url.searchParams.get("view");
@@ -73,6 +166,16 @@ async function open(t, route = "bots/bot-one/general", width = 1440, theme = "da
       if (edit.revision !== state.bot.revision) return json({ detail: "This bot changed. Refresh it before saving." }, 409);
       state.bot.revision += 1;
       return json(state.bot);
+    }
+    if (url.pathname === "/api/bots/bot-one/delete") {
+      const edit = request.request().postDataJSON();
+      state.writes.push(edit);
+      if (edit.revision !== state.bot.revision) return json({ detail: "This bot changed. Refresh it before saving." }, 409);
+      assert.equal(edit.confirm_name, state.bot.name);
+      state.bot.state = "deleting";
+      state.bot.permissions = { can_use: false, can_configure: false, can_share: false };
+      state.bot.can_delete = false;
+      return json({ bot_id: state.bot.id, state: "deleting" });
     }
     if (url.pathname.includes("/memory")) {
       if (!state.bot.permissions.can_use) return json({ detail: "You cannot use this bot." }, 403);
@@ -154,19 +257,355 @@ async function open(t, route = "bots/bot-one/general", width = 1440, theme = "da
       state.instructions = edit.instructions;
       state.bot = { ...state.bot, name: edit.name, description: edit.description, avatar: edit.avatar, revision: state.bot.revision + 1 };
     }
-    if (url.pathname === "/api/bots") return json({ items: [state.bot] });
+    if (url.pathname === "/api/bots") return json({ items: state.botChoices ?? [state.bot] });
     if (url.pathname.endsWith("/settings")) return json({ bot: state.bot, instructions: state.instructions, creator_name: "Alex Example" });
     if (url.pathname.endsWith("/sharing")) return json({ bot_id: state.bot.id, revision: state.bot.revision, exposure: ["Existing history is shared."], members: [] });
     return json(state.bot);
   });
   await page.goto(fixture.base + "/#" + route);
-  await page.getByRole("heading", { name: route === "bots" ? "Bots" : route.endsWith("/work") ? "Work" : route.endsWith("/history") ? "Chat history" : route.endsWith("/memory") ? "Memory" : route.endsWith("/models") ? "Agent models" : route.endsWith("/slack") ? "Slack" : /\/(?:access|sharing)$/.test(route) ? "Sharing" : "General", exact: true }).waitFor();
+  const templateTitles = { "qa-engineer": "QA Engineer", "migration-engineer": "Migration Engineer", "data-analyst": "Data Analyst" };
+  const title = route.startsWith("bots/templates") ? (route === "bots/templates" ? "Bot templates" : templateTitles[route.split("/")[2]] || "Template not found")
+    : route.split("?")[0] === "bots/work" ? "Bot work" : route === "bots" ? "Bots" : route.endsWith("/secrets") ? "Secrets" : route.endsWith("/usage") ? "Usage & limits" : route.endsWith("/automations") ? "Automations" : route.endsWith("/work") ? "Work" : route.endsWith("/history") ? "Chat history" : route.endsWith("/memory") ? "Memory" : route.endsWith("/models") ? "Agent models" : route.endsWith("/slack") ? "Slack" : /\/(?:access|sharing)$/.test(route) ? "Sharing" : "General";
+  await page.getByRole("heading", { name: title, exact: true }).waitFor();
   return { page, state };
 }
 
 async function refresh(page) {
   await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
 }
+
+test("existing-bot templates review, cancel and send an attributed chat message without changing settings", async t => {
+  const { page, state } = await open(t, "bots/templates/qa-engineer");
+  state.botChoices = [
+    { ...state.bot, id: "shared-bot", name: "Shared QA", shared: true, permissions: { can_use: true, can_configure: false, can_share: false } },
+    { ...state.bot, name: "Configure only", permissions: { can_use: false, can_configure: true, can_share: true } },
+    { ...state.bot, id: "paused-bot", name: "Paused helper", state: "paused" },
+    { ...state.bot, id: "archived-bot", name: "Archived helper", state: "archived" },
+  ];
+  const original = await page.getByRole("region", { name: "QA Engineer instructions" }).innerText();
+  const trigger = page.getByRole("button", { name: "Add to an existing bot", exact: true });
+  await trigger.click();
+  const dialog = page.getByRole("dialog", { name: "Add QA Engineer to a bot" });
+  assert.equal(await dialog.getByLabel("Instructions to send").inputValue(), original);
+  assert.equal(await dialog.getByRole("button", { name: "Send to bot" }).isEnabled(), false);
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  await dialog.waitFor({ state: "hidden" });
+  await page.waitForFunction(() => document.activeElement?.textContent === "Add to an existing bot");
+  assert.equal(state.messageWrites.length, 0);
+  await trigger.click();
+  await dialog.getByRole("combobox", { name: "Bot", exact: true }).click();
+  assert.deepEqual(await page.getByRole("option").allTextContents(), ["Shared QA · Shared"]);
+  await page.getByRole("option", { name: "Shared QA · Shared" }).click();
+  await dialog.getByLabel("Instructions to send").fill(original + "\nOnly inspect the release branch.");
+  await dialog.getByRole("button", { name: "Send to bot" }).click();
+  await page.waitForURL(/#template-session$/);
+  assert.equal(state.messageWrites.length, 1);
+  assert.equal(state.messageWrites[0].path, "/api/bots/shared-bot/messages");
+  assert.equal(state.messageWrites[0].body.prompt, original + "\nOnly inspect the release branch.");
+  assert.deepEqual(Object.keys(state.messageWrites[0].body).sort(), ["prompt", "request_key"]);
+  assert.equal(state.instructions, "Ask before publishing.");
+  assert.equal(state.writes.length, 0);
+});
+
+test("existing-bot template retry keeps the exact destination and request after an uncertain send", async t => {
+  const { page, state } = await open(t, "bots/templates/data-analyst");
+  await page.getByRole("button", { name: "Add to an existing bot" }).click();
+  const dialog = page.getByRole("dialog", { name: "Add Data Analyst to a bot" });
+  await dialog.getByRole("combobox", { name: "Bot", exact: true }).click();
+  await page.getByRole("option", { name: "Release helper · Private" }).click();
+  state.messageError = 503;
+  await dialog.getByRole("button", { name: "Send to bot" }).click();
+  await dialog.getByRole("alert").waitFor();
+  assert.equal(await dialog.getByLabel("Instructions to send").isEnabled(), false);
+  assert.equal(await dialog.getByRole("combobox").isEnabled(), false);
+  assert.equal(await dialog.getByRole("link", { name: "Open bot chat" }).getAttribute("href"), "#bots/bot-one/chat");
+  const first = structuredClone(state.messageWrites[0]);
+  state.messageError = null;
+  await dialog.getByRole("button", { name: "Retry send" }).click();
+  await page.waitForURL(/#template-session$/);
+  assert.equal(state.messageWrites.length, 2);
+  assert.deepEqual(state.messageWrites[1], first);
+});
+
+test("existing-bot template clears revoked choices and recovers empty and failed lists", async t => {
+  const { page, state } = await open(t, "bots/templates/migration-engineer");
+  state.status = 503;
+  await page.getByRole("button", { name: "Add to an existing bot" }).click();
+  const dialog = page.getByRole("dialog", { name: "Add Migration Engineer to a bot" });
+  await dialog.getByRole("alert").waitFor();
+  state.status = 200;
+  state.botChoices = [];
+  await dialog.getByRole("button", { name: "Try again" }).click();
+  await dialog.getByText("No active bots are available to message.", { exact: false }).waitFor();
+  state.botChoices = [state.bot];
+  await refresh(page);
+  await dialog.getByRole("combobox", { name: "Bot", exact: true }).click();
+  await page.getByRole("option", { name: "Release helper · Private" }).click();
+  state.botChoices = [];
+  await refresh(page);
+  await dialog.getByText("This bot is no longer available to message.").waitFor();
+  assert.equal(await dialog.getByRole("button", { name: "Send to bot" }).isEnabled(), false);
+  assert.equal(state.messageWrites.length, 0);
+});
+
+test("existing-bot template denies a revoked send and prevents dismissal while it is pending", async t => {
+  const { page, state } = await open(t, "bots/templates/qa-engineer");
+  await page.getByRole("button", { name: "Add to an existing bot" }).click();
+  const dialog = page.getByRole("dialog", { name: "Add QA Engineer to a bot" });
+  await dialog.getByRole("combobox", { name: "Bot", exact: true }).click();
+  await page.getByRole("option", { name: "Release helper · Private" }).click();
+  let release;
+  state.messageGate = new Promise(resolve => { release = resolve; });
+  state.messageError = 403;
+  const posted = page.waitForRequest(request => new URL(request.url()).pathname.endsWith("/messages"));
+  await dialog.getByRole("button", { name: "Send to bot" }).click();
+  await posted;
+  assert.equal(await dialog.getByRole("button", { name: "Cancel", exact: true }).isEnabled(), false);
+  await page.keyboard.press("Escape");
+  assert.equal(await dialog.isVisible(), true);
+  release();
+  await dialog.getByText("Message could not be confirmed.", { exact: true }).waitFor();
+  assert.equal(await dialog.getByRole("combobox").count(), 0);
+  assert.equal(await dialog.getByRole("button", { name: "Retry send" }).isEnabled(), false);
+  assert.equal(state.messageWrites.length, 1);
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  await dialog.waitFor({ state: "hidden" });
+});
+
+for (const theme of ["dark", "light"]) for (const width of [1440, 768, 320]) test(`existing-bot template dialog fits at ${width}px in ${theme}`, async t => {
+  const { page, state } = await open(t, "bots/templates/qa-engineer", width, theme);
+  state.bot.name = "A-very-long-bot-name-".repeat(5).slice(0, 100);
+  await page.getByRole("button", { name: "Add to an existing bot" }).click();
+  const dialog = page.getByRole("dialog", { name: "Add QA Engineer to a bot" });
+  await dialog.getByRole("combobox", { name: "Bot", exact: true }).click();
+  await page.getByRole("option").click();
+  const bounds = await dialog.boundingBox();
+  assert.ok(bounds.x >= 0 && bounds.x + bounds.width <= width + 1);
+  assert.ok(bounds.y >= 0 && bounds.y + bounds.height <= 1001);
+  assert.equal(await dialog.evaluate(element => element.scrollWidth <= element.clientWidth), true);
+  if (width === 320) assert.ok(Number.parseFloat(await dialog.getByLabel("Instructions to send").evaluate(element => getComputedStyle(element).fontSize)) >= 16);
+  await dialog.getByLabel("Instructions to send").fill("Review only.");
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  await dialog.waitFor({ state: "hidden" });
+  await page.waitForFunction(() => document.activeElement?.textContent === "Add to an existing bot");
+  assert.equal(state.messageWrites.length, 0);
+});
+
+test("bot templates preview full instructions, cancel without creating and retry the same edited copy", async t => {
+  const { page, state } = await open(t, "bots");
+  await page.getByRole("link", { name: "Templates", exact: true }).click();
+  await page.getByRole("link", { name: /QA Engineer/ }).click();
+  const original = await page.getByRole("region", { name: "QA Engineer instructions" }).innerText();
+  assert.ok(original.includes("Do not assume a pull-request trigger is installed."));
+  await page.getByRole("button", { name: "Use template", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Create a bot" });
+  assert.equal(await dialog.getByLabel("Instructions", { exact: true }).inputValue(), original);
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  await dialog.waitFor({ state: "hidden" });
+  await page.waitForFunction(() => document.activeElement?.textContent === "Use template");
+  assert.equal(state.writes.length, 0);
+  await page.getByRole("button", { name: "Use template", exact: true }).click();
+  await dialog.getByLabel("Name", { exact: true }).fill("Release QA");
+  await dialog.getByLabel("Instructions", { exact: true }).fill(original + "\nOnly test the release branch.");
+  state.createError = 503;
+  await dialog.getByRole("button", { name: "Create bot", exact: true }).click();
+  await dialog.getByRole("alert").waitFor();
+  assert.equal(await dialog.getByLabel("Name", { exact: true }).inputValue(), "Release QA");
+  assert.equal(state.writes.length, 1);
+  const submitted = state.writes[0];
+  assert.deepEqual(Object.keys(submitted).sort(), ["avatar", "description", "instructions", "name", "request_key"]);
+  state.createError = null;
+  await dialog.getByRole("button", { name: "Create bot", exact: true }).click();
+  await page.waitForURL(/#bots\/bot-one\/chat$/);
+  assert.equal(state.writes.length, 2);
+  assert.deepEqual(state.writes[1], submitted);
+  assert.equal(state.bot.shared, false);
+  assert.equal(state.grants.length, 0);
+  assert.equal(state.secrets.length, 0);
+});
+
+test("bot templates do not leak a canceled draft into blank creation and reject unknown links", async t => {
+  const { page, state } = await open(t, "bots/templates/data-analyst");
+  await page.getByRole("button", { name: "Use template", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Create a bot" });
+  await dialog.getByLabel("Name", { exact: true }).fill("Unsaved analyst");
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  await page.getByRole("link", { name: "All templates", exact: true }).click();
+  await page.getByRole("link", { name: "All bots", exact: true }).click();
+  await page.getByRole("button", { name: "Create bot", exact: true }).click();
+  assert.equal(await dialog.getByLabel("Name", { exact: true }).inputValue(), "");
+  assert.equal(await dialog.getByLabel("Instructions", { exact: true }).inputValue(), "");
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  await page.goto(fixture.base + "/#bots/templates/not-a-template");
+  await page.getByRole("heading", { name: "Template not found" }).waitFor();
+  assert.equal(await page.getByRole("button", { name: "Use template" }).count(), 0);
+  assert.equal(state.writes.length, 0);
+});
+
+test("bot template creation cannot redirect a page that has been left", async t => {
+  const { page, state } = await open(t, "bots/templates/migration-engineer");
+  let release;
+  state.createGate = new Promise(resolve => { release = resolve; });
+  await page.getByRole("button", { name: "Use template", exact: true }).click();
+  const posted = page.waitForRequest(request => request.method() === "POST" && new URL(request.url()).pathname === "/api/bots");
+  await page.getByRole("button", { name: "Create bot", exact: true }).click();
+  await posted;
+  await page.getByRole("dialog", { name: "Create a bot" }).getByRole("button", { name: "Cancel", exact: true }).click();
+  await page.getByRole("link", { name: "All templates", exact: true }).click();
+  await page.getByRole("heading", { name: "Bot templates", exact: true }).waitFor();
+  const finished = page.waitForResponse(response => response.request().method() === "POST" && new URL(response.url()).pathname === "/api/bots");
+  release();
+  await (await finished).finished();
+  await page.getByRole("link", { name: /Data Analyst/ }).waitFor();
+  assert.ok(page.url().endsWith("#bots/templates"));
+  assert.equal(state.writes.length, 1);
+});
+
+for (const theme of ["dark", "light"]) for (const width of [1440, 768, 320]) test(`bot templates fit at ${width}px in ${theme}`, async t => {
+  const { page } = await open(t, "bots/templates", width, theme);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  await page.getByRole("link", { name: /Migration Engineer/ }).click();
+  if (width === 1440) await page.getByRole("button", { name: "Bots", exact: true }).waitFor();
+  await page.getByRole("region", { name: "Migration Engineer instructions" }).focus();
+  await page.keyboard.press("Tab");
+  await page.getByRole("button", { name: "Use template", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Create a bot" });
+  await dialog.getByLabel("Name", { exact: true }).fill("A-very-long-bot-name-".repeat(5).slice(0, 100));
+  const bounds = await dialog.boundingBox();
+  assert.ok(bounds.x >= 0 && bounds.x + bounds.width <= width + 1);
+  assert.equal(await dialog.evaluate(element => element.scrollWidth <= element.clientWidth), true);
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  await dialog.waitFor({ state: "hidden" });
+  await page.waitForFunction(() => document.activeElement?.textContent === "Use template");
+  if (process.env.MOYAI_UI_CAPTURE_DIR) {
+    await fs.mkdir(process.env.MOYAI_UI_CAPTURE_DIR, { recursive: true });
+    await page.screenshot({ path: path.join(process.env.MOYAI_UI_CAPTURE_DIR, `bot-templates-${width}-${theme}.png`), fullPage: true });
+  }
+});
+
+test("cross-bot work preserves filters in the route and opens exact sessions", async t => {
+  const { page, state } = await open(t, "bots");
+  await page.getByRole("link", { name: "All bot work", exact: true }).click();
+  const list = page.getByRole("list", { name: "Work across bots" });
+  await list.getByRole("link", { name: /QA helper/ }).waitFor();
+  assert.equal(await list.getByRole("link", { name: /QA helper/ }).getAttribute("href"), "#child-chat");
+  await page.getByRole("button", { name: "Needs input", exact: true }).click();
+  await list.getByRole("link", { name: /Release helper/ }).waitFor({ state: "hidden" });
+  await list.getByRole("link", { name: /QA helper/ }).waitFor();
+  assert.equal(await list.getByRole("link", { name: /Release helper/ }).count(), 0);
+  await page.getByRole("searchbox", { name: "Search bot work" }).fill("QA");
+  await page.getByRole("button", { name: "Search", exact: true }).click();
+  await page.waitForURL(/view=waiting.*search=QA/);
+  await page.getByRole("link", { name: "All bots", exact: true }).click();
+  await page.getByRole("heading", { name: "Bots", exact: true }).waitFor();
+  await page.goBack();
+  await list.getByRole("link", { name: /QA helper/ }).waitFor();
+  assert.equal(await page.getByRole("searchbox", { name: "Search bot work" }).inputValue(), "QA");
+  assert.equal(await page.getByRole("button", { name: "Needs input", exact: true }).getAttribute("aria-pressed"), "true");
+  await page.getByRole("searchbox", { name: "Search bot work" }).fill("all");
+  await page.getByRole("button", { name: "Search", exact: true }).click();
+  await page.getByRole("heading", { name: "No sessions need input" }).waitFor();
+  assert.equal(state.overviewRequests.at(-1).search, "all");
+  const literalQuery = "QA / %2F";
+  await page.getByRole("searchbox", { name: "Search bot work" }).fill(literalQuery);
+  const queryResponse = page.waitForResponse(response => response.url().includes("/api/bot-work?")
+    && new URL(response.url()).searchParams.get("search") === literalQuery);
+  await page.getByRole("button", { name: "Search", exact: true }).click();
+  await queryResponse;
+  assert.equal(state.overviewRequests.at(-1).search, literalQuery);
+  await page.getByRole("heading", { name: "Bot work", exact: true }).waitFor();
+  await page.getByRole("button", { name: "Clear filters", exact: true }).click();
+  await list.getByRole("link", { name: /Release helper/ }).waitFor();
+  assert.equal(state.writes.length, 0);
+});
+
+test("cross-bot work clears revoked content and keeps cursor recovery available", async t => {
+  const { page, state } = await open(t, "bots/work");
+  const list = page.getByRole("list", { name: "Work across bots" });
+  await list.waitFor();
+  state.overview.next_cursor = "page-one";
+  state.olderOverview = { items: [{ ...state.overview.items[0], session_id: "older-chat", title: "Earlier work" }], next_cursor: null };
+  await page.getByRole("button", { name: "Refresh work" }).click();
+  await page.getByRole("link", { name: "Older sessions" }).click();
+  await list.getByRole("link", { name: /Earlier work/ }).waitFor();
+  state.overviewError = 404;
+  await page.getByRole("button", { name: "Refresh work" }).click();
+  await page.getByRole("alert").filter({ hasText: "Work access unavailable." }).waitFor();
+  assert.equal(await list.count(), 0);
+  state.overviewError = null;
+  await page.getByRole("link", { name: "Newest sessions" }).click();
+  await list.waitFor();
+  let release;
+  state.overviewGate = new Promise(resolve => { release = resolve; });
+  const stale = page.waitForRequest(/\/api\/bot-work/);
+  await page.getByRole("button", { name: "Refresh work" }).click();
+  await stale;
+  state.overviewGate = null;
+  state.overview.items = [];
+  await page.getByRole("button", { name: "Refresh work" }).click();
+  await page.getByRole("heading", { name: "No matching work" }).waitFor();
+  release();
+  assert.equal(await list.count(), 0);
+});
+
+for (const theme of ["dark", "light"]) for (const width of [1440, 768, 320]) test(`cross-bot work fits at ${width}px in ${theme}`, async t => {
+  const { page, state } = await open(t, "bots/work", width, theme);
+  state.overview.items[1].title = "Long-session-name-".repeat(20);
+  state.overview.items[1].bot_name = "Long-bot-name-".repeat(20);
+  await page.getByRole("button", { name: "Refresh work" }).click();
+  await page.getByRole("list", { name: "Work across bots" }).getByRole("link", { name: /Long-bot-name/ }).waitFor();
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  const active = page.getByRole("button", { name: "Active", exact: true });
+  await active.focus(); await page.keyboard.press("Enter");
+  await page.getByRole("heading", { name: "No matching work" }).waitFor();
+  await page.waitForFunction(el => el === document.activeElement, await active.elementHandle());
+  if (process.env.MOYAI_UI_CAPTURE_DIR) {
+    await fs.mkdir(process.env.MOYAI_UI_CAPTURE_DIR, { recursive: true });
+    await page.screenshot({ path: path.join(process.env.MOYAI_UI_CAPTURE_DIR, `bot-overview-${width}-${theme}.png`), fullPage: true });
+  }
+});
+
+for (const width of [1440, 768, 320]) for (const theme of ["dark", "light"]) {
+  test(`Delete bot confirms its name, permits cancellation and shows cleanup status ${width}px ${theme}`, async t => {
+    const { page, state } = await open(t, "bots/bot-one/general", width, theme);
+    const trigger = page.getByRole("button", { name: "Delete bot", exact: true });
+    await trigger.click();
+    let dialog = page.getByRole("dialog", { name: "Delete Release helper?" });
+    const confirm = dialog.getByRole("button", { name: "Delete permanently" });
+    assert.equal(await confirm.isDisabled(), true);
+    await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+    assert.equal(state.writes.length, 0);
+    await trigger.click();
+    dialog = page.getByRole("dialog", { name: "Delete Release helper?" });
+    await dialog.getByLabel("Type Release helper to confirm").fill("Release helper");
+    const bounds = await dialog.boundingBox();
+    assert.ok(bounds.x >= 0 && bounds.x + bounds.width <= width + 1);
+    await dialog.getByRole("button", { name: "Delete permanently" }).click();
+    await page.getByRole("heading", { name: "Deleting bot…" }).waitFor();
+    assert.equal(state.writes.length, 1);
+    assert.equal(state.writes[0].revision, 1);
+    assert.ok(state.writes[0].request_key);
+    assert.equal(await page.getByRole("textbox", { name: "Instructions", exact: true }).count(), 0);
+    state.bot.state = "deleted";
+    await page.getByRole("button", { name: "Refresh status" }).click();
+    await page.getByRole("heading", { name: "Bot deleted", exact: true }).waitFor();
+  });
+}
+
+test("Deletion refuses stale confirmation and disappears after management access loss", async t => {
+  const { page, state } = await open(t);
+  await page.getByRole("button", { name: "Delete bot", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Delete Release helper?" });
+  await dialog.getByLabel("Type Release helper to confirm").fill("Release helper");
+  state.bot.revision += 1;
+  await refresh(page);
+  await dialog.getByText(/This bot changed/).waitFor();
+  assert.equal(await dialog.getByRole("button", { name: "Delete permanently" }).isDisabled(), true);
+  state.bot.can_delete = false;
+  await refresh(page);
+  await dialog.waitFor({ state: "hidden" });
+  assert.equal(state.writes.length, 0);
+});
 
 test("Restart explains its scope, preserves a settings draft and requires confirmation", async t => {
   const { page, state } = await open(t);
@@ -744,4 +1183,215 @@ for (const theme of ["dark", "light"]) for (const width of [1440, 768, 320]) tes
   const events = page.getByRole("dialog", { name: "Enable Slack events" });
   await events.getByRole("textbox", { name: "Request URL", exact: true }).waitFor();
   assert.equal(await events.evaluate(el => el.scrollWidth <= el.clientWidth), true);
+});
+
+function automationPreview(definition = {}) {
+  return { id: "schedule-one", revision: 1, owner_id: "viewer", legacy_paused: true,
+    definition: { name: "Release check", prompt: "Check release readiness.", bot_id: "bot-one", kind: "task", attention_mode: "focused", attention_sources: [], visibility: "private", connection_ids: [], session_id: null,
+      triggers: [{ id: "daily", schedule: { frequency: "daily", time: "09:00", weekday: 1, timezone: "UTC", cron: "", run_at: null }, event: null }], max_runs_per_hour: 50, queue_events: false, metadata: {}, self_management: { instructions: false, schedule: false },
+      repo_url: "", github_repository_id: null, gitlab_project_id: null, environment_id: "none", plugins: [], model: "", harness: "pydantic-v1", mode: "modal", ...definition },
+    native: { state: "paused", sync_state: "ready", last_error: "", generation: 1, source_revision: 1, synced_generation: 1, core: "pydantic-v1" },
+    blockers: [], supported: true, capabilities: { update: true, migrate: false, enable: true, pause: true, retire: true, run: false, webhook: false, test_event: false },
+  };
+}
+
+async function populateAutomation(page, state) {
+  state.automations = [automationPreview()];
+  await page.getByRole("button", { name: "Refresh", exact: true }).click();
+  await page.getByRole("button", { name: "Manage Release check" }).click();
+  await page.getByRole("dialog").getByRole("heading", { name: "Release check" }).waitFor();
+}
+
+test("bot automations create a paused definition using bot authority and shared calendar fields", async t => {
+  const { page, state } = await open(t, "bots/bot-one/automations");
+  await page.getByRole("button", { name: "Create automation", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByLabel("Name", { exact: true }).fill("Weekday release check");
+  await dialog.getByLabel("Instructions", { exact: true }).fill("Summarize release readiness.");
+  assert.equal(await dialog.getByText("Connected accounts", { exact: true }).count(), 0);
+  await dialog.getByRole("button", { name: "Save paused" }).click();
+  await dialog.waitFor({ state: "hidden" });
+  assert.equal(state.automationWrites.length, 1);
+  const def = state.automationWrites[0].body.definition;
+  assert.equal(def.bot_id, "bot-one"); assert.equal(def.visibility, "private"); assert.equal(def.model, "");
+  assert.equal(def.session_id, null); assert.deepEqual(def.connection_ids, []);
+  await page.getByRole("heading", { name: "Weekday release check" }).waitFor();
+});
+
+test("bot automations support enable, pause, edit and confirmed remove with revisions", async t => {
+  const { page, state } = await open(t, "bots/bot-one/automations");
+  await populateAutomation(page, state);
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("button", { name: "Enable automation" }).click();
+  await dialog.getByRole("button", { name: "Pause", exact: true }).click();
+  await dialog.getByRole("button", { name: "Edit", exact: true }).click();
+  await dialog.getByLabel("Instructions", { exact: true }).fill("New instructions after review.");
+  await dialog.getByRole("button", { name: "Save paused" }).click();
+  await dialog.getByRole("button", { name: "Remove", exact: true }).click();
+  assert.equal(state.automationWrites.length, 3);
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  assert.equal(state.automationWrites.length, 3);
+  await dialog.getByRole("button", { name: "Remove", exact: true }).click();
+  await dialog.getByRole("button", { name: "Remove automation", exact: true }).click();
+  await dialog.getByText("Removed", { exact: true }).waitFor();
+  assert.deepEqual(state.automationWrites.map(row => row.body.revision), [1, 2, 3, 4]);
+});
+
+test("bot automation retries keep request identity and permission loss removes protected content", async t => {
+  const { page, state } = await open(t, "bots/bot-one/automations");
+  await populateAutomation(page, state);
+  const dialog = page.getByRole("dialog");
+  state.automationWriteError = 409;
+  await dialog.getByRole("button", { name: "Enable automation" }).click();
+  await dialog.getByRole("alert").waitFor();
+  await dialog.getByRole("button", { name: "Enable automation" }).click();
+  await page.waitForTimeout(100);
+  assert.equal(state.automationWrites[0].body.request_key, state.automationWrites[1].body.request_key);
+  state.automationStatus = 403;
+  await dialog.getByRole("button", { name: "Refresh", exact: true }).click();
+  await dialog.getByRole("alert").filter({ hasText: "Automation access unavailable." }).waitFor();
+  assert.equal(await dialog.getByText("Check release readiness.", { exact: true }).count(), 0);
+  assert.equal(await dialog.getByRole("button", { name: "Enable automation" }).count(), 0);
+});
+
+for (const theme of ["dark", "light"]) for (const width of [1440, 768, 320]) test(`bot automations fit at ${width}px in ${theme}`, async t => {
+  const { page, state } = await open(t, "bots/bot-one/automations", width, theme);
+  await populateAutomation(page, state);
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("button", { name: "Edit", exact: true }).click();
+  await dialog.getByLabel("Name", { exact: true }).fill("Release-check-".repeat(7));
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), true);
+  const box = await dialog.boundingBox(); assert.ok(box.x >= 0 && box.x + box.width <= width + 1);
+  await page.keyboard.press("Escape");
+  await dialog.waitFor({ state: "hidden" });
+  await page.getByRole("searchbox", { name: "Search bot automations" }).fill("no match");
+  await page.getByRole("heading", { name: "No matching automations" }).waitFor();
+  await page.getByRole("button", { name: "Clear search" }).click();
+  await page.getByRole("button", { name: "Manage Release check" }).waitFor();
+});
+
+test("Bot usage preserves an exact limit draft, fences stale writes, and clears financial access", async t => {
+  const { page, state } = await open(t, "bots/bot-one/usage");
+  const field = page.getByRole("textbox", { name: "Limit in USD", exact: true });
+  await field.fill("0.123456");
+  state.bot.revision += 1;
+  await refresh(page);
+  await page.getByRole("button", { name: "Load latest limit" }).waitFor();
+  assert.equal(await field.inputValue(), "0.123456");
+  assert.equal(await page.getByRole("button", { name: "Save limit" }).isEnabled(), false);
+  await page.getByRole("button", { name: "Load latest limit" }).click();
+  await field.fill("0");
+  await field.press("Enter");
+  await page.getByText("Saved", { exact: true }).waitFor();
+  assert.deepEqual(state.writes, [{ revision: 2, limit_usd: "0" }]);
+  state.usageError = 404;
+  await refresh(page);
+  await page.getByText("Financial access unavailable.").waitFor();
+  assert.equal(await field.count(), 0);
+  assert.equal(await page.getByText("$1.25", { exact: true }).count(), 0);
+});
+
+test("Bot usage rejects invalid amounts, shows unknown prices, and cannot restore a departed page", async t => {
+  const { page, state } = await open(t, "bots/bot-one/usage");
+  const field = page.getByRole("textbox", { name: "Limit in USD", exact: true });
+  await field.fill("1e9");
+  assert.equal(await page.getByRole("button", { name: "Save limit" }).isEnabled(), false);
+  await field.fill("");
+  await page.getByRole("button", { name: "Save limit" }).click();
+  await page.getByText("Saved", { exact: true }).waitFor();
+  assert.equal(state.writes[0].limit_usd, null);
+  state.usage.total.cost_usd_exact = null;
+  state.usage.total.pricing_status = "unpriced";
+  state.usage.state = "awaiting_prices";
+  state.usage.unsettled_requests = 2;
+  await page.getByRole("button", { name: "Refresh usage" }).click();
+  await page.getByText("Not priced", { exact: true }).waitFor();
+  await page.getByText("Waiting for prices", { exact: true }).waitFor();
+  let release;
+  state.usageGate = new Promise(resolve => { release = resolve; });
+  await page.getByRole("button", { name: "Refresh usage" }).click();
+  await page.getByRole("link", { name: "General", exact: true }).click();
+  release();
+  await page.getByRole("heading", { name: "General", exact: true }).waitFor();
+  assert.equal(await field.count(), 0);
+});
+
+test("Shared configuration alone cannot render the bot financial page", async t => {
+  const { page, state } = await open(t);
+  state.bot.can_manage_usage = false;
+  state.bot.owner_id = "another-person";
+  await refresh(page);
+  await page.waitForFunction(() => !document.querySelector('a[href$="/usage"]'));
+  await page.goto(fixture.base + "/#bots/bot-one/usage");
+  await page.getByText("Only this bot’s creator and administrators can view usage or manage limits.").waitFor();
+  assert.equal(await page.getByRole("textbox", { name: "Limit in USD" }).count(), 0);
+});
+
+for (const theme of ["dark", "light"]) for (const width of [1440, 768, 320]) {
+  test(`Bot usage is readable and keyboard accessible at ${width}px in ${theme}`, async t => {
+    const { page } = await open(t, "bots/bot-one/usage", width, theme);
+    const field = page.getByRole("textbox", { name: "Limit in USD", exact: true });
+    await field.waitFor();
+    await field.focus();
+    await field.press("Tab");
+    assert.equal(await page.getByRole("button", { name: "Save limit" }).evaluate(el => el === document.activeElement), true);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    await page.getByText("$1.25", { exact: true }).waitFor();
+    assert.equal(await field.evaluate(el => parseFloat(getComputedStyle(el).fontSize) >= (innerWidth < 768 ? 16 : 13)), true);
+  });
+}
+
+for (const theme of ["dark", "light"]) for (const width of [1440, 768, 320]) {
+  test(`Bot secrets keep values hidden and support keyboard replacement at ${width}px in ${theme}`, async t => {
+    const { page, state } = await open(t, "bots/bot-one/secrets", width, theme);
+    await page.getByRole("button", { name: "Add secret", exact: true }).click();
+    const dialog = page.getByRole("dialog");
+    await dialog.getByLabel("Key", { exact: true }).fill("RELEASE_API_KEY");
+    await dialog.getByLabel("Value", { exact: true }).fill("synthetic-ui-secret");
+    assert.equal(await dialog.getByLabel("Value", { exact: true }).getAttribute("type"), "password");
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    await dialog.getByLabel("Value", { exact: true }).press("Enter");
+    await dialog.waitFor({ state: "hidden" });
+    await page.getByText("Value hidden · Available").waitFor();
+    assert.equal(state.secretWrites[0].body.value, "synthetic-ui-secret");
+    assert.ok(!(await page.locator("body").innerText()).includes("synthetic-ui-secret"));
+    await page.getByRole("button", { name: "Replace RELEASE_API_KEY", exact: true }).click();
+    assert.equal(await page.getByLabel("Replacement value").inputValue(), "");
+    await page.getByLabel("Replacement value").fill("synthetic-replacement");
+    await page.getByRole("button", { name: "Replace value", exact: true }).click();
+    await dialog.waitFor({ state: "hidden" });
+    assert.equal(state.secretWrites[1].body.revision, 1);
+    await page.getByRole("button", { name: "Remove RELEASE_API_KEY", exact: true }).click();
+    await page.getByRole("button", { name: "Cancel", exact: true }).click();
+    assert.equal(state.secretWrites.length, 2);
+    await page.getByRole("button", { name: "Remove RELEASE_API_KEY", exact: true }).click();
+    await page.getByRole("button", { name: "Remove secret", exact: true }).click();
+    await page.getByRole("heading", { name: "No bot secrets yet" }).waitFor();
+    assert.equal(state.secretWrites[2].body.revision, 2);
+  });
+}
+
+test("Bot secret dialogs clear values after revoked configuration access", async t => {
+  const { page, state } = await open(t, "bots/bot-one/secrets");
+  await page.getByRole("button", { name: "Add secret", exact: true }).click();
+  await page.getByLabel("Key", { exact: true }).fill("RELEASE_API_KEY");
+  await page.getByLabel("Value", { exact: true }).fill("synthetic-unsaved-value");
+  state.bot.permissions.can_configure = false;
+  await refresh(page);
+  await page.getByRole("dialog").waitFor({ state: "hidden" });
+  assert.equal(state.secretWrites.length, 0);
+  assert.equal(await page.getByLabel("Value", { exact: true }).count(), 0);
+});
+
+test("Bot secret removal retains the reviewed revision across a background refresh", async t => {
+  const { page, state } = await open(t, "bots/bot-one/secrets");
+  state.secrets = [{ id: "secret-one", key: "RELEASE_API_KEY", revision: 1, created_at: "2026-11-30T12:00:00Z", status: "active" }];
+  await refresh(page);
+  await page.getByRole("button", { name: "Remove RELEASE_API_KEY", exact: true }).click();
+  state.bot.revision = 2;
+  await refresh(page);
+  await page.getByRole("button", { name: "Remove secret", exact: true }).click();
+  await page.getByRole("alert").getByText("This bot changed. Reload before saving.").waitFor();
+  assert.equal(state.secretWrites[0].body.bot_revision, 1);
+  assert.equal(state.secrets.length, 1);
 });

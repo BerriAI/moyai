@@ -63,6 +63,10 @@ def test_json_schema_matches_original_public_contract(name):
         destination = definition["properties"].pop("session_id")
         assert destination["default"] is None
         assert "session_id" not in definition.get("required", [])
+        bot = definition["properties"].pop("bot_id")
+        assert bot["default"] is None
+        assert bot["anyOf"][0]["pattern"] == destination["anyOf"][0]["pattern"]
+        assert "bot_id" not in definition.get("required", [])
         assert definition["properties"].pop("gitlab_project_id")["default"] is None
         visibility = definition["properties"].pop("visibility")
         assert visibility["enum"] == ["private", "shared"] and visibility["default"] == "shared"
@@ -146,7 +150,7 @@ def test_optional_gitlab_fields_preserve_old_automation_digest():
         }}],
     )
     old_payload = definition.model_dump(
-        mode="json", exclude={"session_id", "gitlab_project_id", "visibility", "connection_ids", "kind",
+        mode="json", exclude={"session_id", "bot_id", "gitlab_project_id", "visibility", "connection_ids", "kind",
                              "attention_mode", "attention_sources"},
     )
     old_payload["triggers"][0]["event"].pop("gitlab_origin")
