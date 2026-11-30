@@ -155,3 +155,17 @@ require live provider verification in addition to these fixture checks. See
 - [Events.get](https://developers.google.com/workspace/calendar/api/v3/reference/events/get)
 - [Event resource and cancellation semantics](https://developers.google.com/workspace/calendar/api/v3/reference/events)
 - [Google Python client thread safety](https://googleapis.github.io/google-api-python-client/docs/thread_safety.html)
+
+## Dot change detection
+
+Dot attention uses the same Google SDK and owner-scoped OAuth token resolver.
+Its host-owned checkpoint separates Calendar event mutations from the passage
+of time. See [Calendar changes and time](dot-discovery.md#calendar-changes-and-time)
+for the selected-calendar bounds, acceptance rules and timing limitations.
+
+Sync follows Google's documented [incremental synchronization](https://developers.google.com/workspace/calendar/api/guides/sync):
+capture a fixed `timeMin` for the initial full read; retain it across that read's
+pages; omit it from incremental `syncToken` requests; accept `nextSyncToken` only
+on the final page; reconcile after HTTP 410. Google expands recurring events for
+the separate upcoming window. Provider errors, cancellation tombstones, pagination
+and truncation never become a false “no changes” result.
