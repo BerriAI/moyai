@@ -64,6 +64,8 @@ BOT_USAGE_VERSION = "2026-11-30-bot-usage-v44"
 BOT_INBOX_VERSION = "2026-11-30-bot-inbox-v45"
 DOT_CALENDAR_WATCH_VERSION = "2026-11-30-dot-calendar-watch-v46"
 DOT_GMAIL_WATCH_VERSION = "2026-11-30-dot-gmail-watch-v47"
+BOT_ACCESS_REQUEST_VERSION = "2026-11-30-bot-access-requests-v48"
+BOT_PEER_VERSION = "2026-11-30-bot-peers-v49"
 LEDGER = "moyai_native_online_migrations"
 ADDED = frozenset({"moyai_goals", "moyai_goal_turns", "moyai_goal_receipts"})
 PARENTS = ("moyai_sessions", "moyai_turns", "moyai_users")
@@ -697,6 +699,36 @@ def _dot_gmail_watch_tables(metadata: MetaData, schema: str) -> None:
     )
 
 
+def _bot_access_request_tables(metadata: MetaData, schema: str) -> None:
+    Table(
+        "moyai_bot_access_requests", metadata,
+        Column("id", String(36), primary_key=True),
+        Column("bot_id", String(36), nullable=False, index=True),
+        Column("requester_id", String(512), ForeignKey(f"{schema}.moyai_users.id"), nullable=False, index=True),
+        Column("state", String(20), nullable=False),
+        Column("reason", Text, nullable=False),
+        Column("revision", Integer, nullable=False),
+        Column("created_at", String(40), nullable=False),
+        Column("updated_at", String(40), nullable=False),
+        UniqueConstraint("bot_id", "requester_id", name="bot_access_request_identity"), schema=schema,
+    )
+
+
+def _bot_peer_tables(metadata: MetaData, schema: str) -> None:
+    Table(
+        "moyai_bot_peer_grants", metadata,
+        Column("id", String(36), primary_key=True),
+        Column("source_bot_id", String(36), ForeignKey(f"{schema}.moyai_bots.id"), nullable=False, index=True),
+        Column("target_bot_id", String(36), ForeignKey(f"{schema}.moyai_bots.id"), nullable=False, index=True),
+        Column("granted_by", String(512), ForeignKey(f"{schema}.moyai_users.id"), nullable=False),
+        Column("revision", Integer, nullable=False),
+        Column("revoked", Boolean, nullable=False),
+        Column("created_at", String(40), nullable=False),
+        Column("updated_at", String(40), nullable=False),
+        UniqueConstraint("source_bot_id", "target_bot_id", name="bot_peer_identity"), schema=schema,
+    )
+
+
 EXPANSIONS = (
     Expansion(FROM_VERSION, TO_VERSION, ADDED, (), _goal_tables),
     Expansion(TO_VERSION, AUTOMATION_CHAT_VERSION, frozenset({"moyai_product_automation_turns"}), (),
@@ -755,6 +787,10 @@ EXPANSIONS = (
               frozenset({"moyai_dot_calendar_watches"}), (), _dot_calendar_watch_tables),
     Expansion(DOT_CALENDAR_WATCH_VERSION, DOT_GMAIL_WATCH_VERSION,
               frozenset({"moyai_dot_gmail_watches"}), (), _dot_gmail_watch_tables),
+    Expansion(DOT_GMAIL_WATCH_VERSION, BOT_ACCESS_REQUEST_VERSION,
+              frozenset({"moyai_bot_access_requests"}), (), _bot_access_request_tables),
+    Expansion(BOT_ACCESS_REQUEST_VERSION, BOT_PEER_VERSION,
+              frozenset({"moyai_bot_peer_grants"}), (), _bot_peer_tables),
 )
 
 

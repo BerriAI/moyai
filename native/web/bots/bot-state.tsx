@@ -12,7 +12,7 @@ export function useBotRead<T>(
   const loader = useRef(read)
   loader.current = read
   const [version, setVersion] = useState(0)
-  const [state, setState] = useState<{ key: string; data?: T; error?: string }>({ key })
+  const [state, setState] = useState<{ key: string; data?: T; error?: string; status?: number }>({ key })
   useEffect(() => pollVisible(async signal => {
     const data = await loader.current(signal)
     if (!signal.aborted) setState({ key, data })
@@ -21,12 +21,14 @@ export function useBotRead<T>(
     data: clearOnError || (error instanceof ApiError && [401, 403, 404].includes(error.status))
       ? undefined : previous.key === key ? previous.data : undefined,
     error: message(error),
+    status: error instanceof ApiError ? error.status : undefined,
   }))), [key, version, clearOnError])
   return {
     data: state.key === key ? state.data : undefined,
     error: state.key === key ? state.error : undefined,
+    status: state.key === key ? state.status : undefined,
     refresh: () => setVersion(value => value + 1),
-    clear: () => setState({ key, error: "Your access changed. Refresh to check your permissions." }),
+    clear: () => setState({ key, error: "Your access changed. Refresh to check your permissions.", status: 403 }),
   }
 }
 

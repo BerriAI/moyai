@@ -2,7 +2,7 @@
 
 import hashlib
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from .product_identity import ProductGrant
@@ -17,12 +17,33 @@ class BotConnectionAuthority:
     revision: int
 
 
-def bot_grants_key(grants: list["Grant"], resources: list[BotConnectionAuthority]) -> str:
+@dataclass(frozen=True)
+class BotPeerAuthority:
+    id: str
+    revision: int
+
+
+@dataclass(frozen=True)
+class BotPeerSource:
+    source_bot_id: str
+    source_turn_id: str
+    grant: BotPeerAuthority
+    path: list[str]
+
+
+def bot_grants_key(
+    grants: list["Grant"], resources: list[BotConnectionAuthority],
+    peers: list[BotPeerAuthority] | None = None,
+) -> str:
     """One stable identity for runtime and human access to a bot's saved context."""
-    return hashlib.sha256(json.dumps([
+    identity = [
         sorted((grant.id, grant.revision) for grant in grants),
         sorted((grant.id, grant.revision) for grant in resources),
-    ]).encode()).hexdigest()
+    ]
+    # Keep old receipts and namespaces byte-for-byte stable without peer grants.
+    if peers:
+        identity.append(sorted(("peer:" + grant.id, grant.revision) for grant in peers))
+    return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 
 
 def bot_memory_namespace(bot_id: str, audience: str, grants_key: str) -> str:
@@ -64,3 +85,5 @@ class BotExecutionAuthority:
     slack: BotSlackSource | None = None
     # Frozen at admission. Older receipts inherit their original turn's model.
     child_model: str | None = None
+    peers: list[BotPeerAuthority] = field(default_factory=list)
+    peer: BotPeerSource | None = None

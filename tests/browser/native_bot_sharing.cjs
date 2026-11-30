@@ -30,6 +30,8 @@ async function open(t, width = 1440, theme = "dark") {
   await page.addInitScript(value => localStorage.setItem("moyai-appearance", value), theme);
   await page.route(/\/api\/bots(?:\/|$|\?)/, async route => {
     const request = route.request(), path = new URL(request.url()).pathname;
+    if (path.endsWith("/access-requests")) return route.fulfill({ json: { items: [], next_cursor: null, total: 0 } });
+    if (path.endsWith("/peers")) return route.fulfill({ json: { bot_id: bot.id, revision: bot.revision, outgoing: [], incoming: [], choices: [], choices_truncated: false, can_add: false } });
     if (path.endsWith("/sharing")) {
       return route.fulfill(state.readError ? { status: state.readError, json: { detail: "Access unavailable." } }
         : { json: state.sharing });

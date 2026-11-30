@@ -234,7 +234,7 @@ class DelegationService:
             if locked is None:
                 raise PermissionError("The original requester authority changed.")
             await database.bot_execution.authorize(db, parent_turn, scope=scope, lock=True)
-            parent = await database.execution_session(db, scope.session_id, actor)
+            parent = await database.execution_session(db, scope.session_id, actor, turn=parent_turn)
             locked = await db.scalar(update(Session).where(
                 Session.id == parent.id, Session.active_turn == scope.turn_id,
                 Session.deleted.is_(False), Session.status == "running",

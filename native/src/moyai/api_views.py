@@ -208,7 +208,7 @@ class SessionMessage(ApiView):
     slack_mentions: dict[str, str] = Field(default_factory=dict)
     created_at: str
     attachments: list[MessageAttachment]
-    source: Literal["slack", "delegation"] | None = None
+    source: Literal["slack", "delegation", "bot"] | None = None
     # Slack provenance (message_sources.source_view) only.
     source_url: str | None = None
     source_timestamp: str | None = None

@@ -1,11 +1,21 @@
 """Authenticated bot controls. Runtime authority stays in the bot service."""
 
+from uuid import UUID
+
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from sqlalchemy.exc import SQLAlchemyError
 
 from .api_views import SessionSummary, TurnView, session_view, turn_view
 from .billing.product_billing import BillingReadError
 from .billing.product_billing_routes import accounting_failure
+from .bot_access_contracts import (
+    BotAccessDecided,
+    BotAccessDecision,
+    BotAccessEdit,
+    BotAccessRequests,
+    BotAccessStatus,
+)
+from .bot_access_requests import BotAccessRequestsService
 from .bot_contracts import (
     BotChatHistory,
     BotConnectionAccess,
@@ -38,6 +48,7 @@ from .bot_contracts import (
 from .bot_inbox import BotInboxService
 from .bot_inbox_contracts import BotInbox, BotInboxChanged, BotInboxEdit, InboxView
 from .bot_memory_library import BotMemoryLibrary
+from .bot_peer_contracts import BotPeer, BotPeerAdd, BotPeerRemove, BotPeerRemoved, BotPeersView
 from .bot_usage import BotBudgetEdit, BotUsage, BotUsageService
 from .bot_work import list_overview, list_work
 from .contracts import NewMessage
@@ -54,6 +65,64 @@ def routes(runtime, actor) -> APIRouter:
     memory = BotMemoryLibrary(runtime.database, runtime.stores)
     usage = BotUsageService(runtime.database)
     inbox = BotInboxService(runtime)
+    access = BotAccessRequestsService(runtime.database)
+
+    @router.get("/api/bots/{bot_id}/peers", operation_id="listBotPeers")
+    async def peers(
+        bot_id: UUID, response: Response, query: str = Query(default="", max_length=100),
+        user: User = Depends(actor),
+    ) -> BotPeersView:
+        response.headers["Cache-Control"] = "no-store"
+        return await runtime.database.bot_peers.listing(user, str(bot_id), query=query)
+
+    @router.post("/api/bots/{bot_id}/peers", operation_id="addBotPeer")
+    async def add_peer(
+        bot_id: UUID, body: BotPeerAdd, response: Response, user: User = Depends(actor),
+    ) -> BotPeer:
+        response.headers["Cache-Control"] = "no-store"
+        return await runtime.database.bot_peers.add(user, str(bot_id), body)
+
+    @router.put("/api/bots/{bot_id}/peers/{grant_id}/revoke", operation_id="revokeBotPeer")
+    async def revoke_peer(
+        bot_id: UUID, grant_id: UUID, body: BotPeerRemove, response: Response, user: User = Depends(actor),
+    ) -> BotPeerRemoved:
+        response.headers["Cache-Control"] = "no-store"
+        return await runtime.database.bot_peers.revoke(user, str(bot_id), str(grant_id), body.revision)
+
+    @router.get("/api/bots/{bot_id}/access-request", operation_id="getBotAccessRequest")
+    async def access_status(bot_id: UUID, response: Response, user: User = Depends(actor)) -> BotAccessStatus:
+        response.headers["Cache-Control"] = "no-store"
+        return await access.status(user, str(bot_id))
+
+    @router.put("/api/bots/{bot_id}/access-request", operation_id="updateBotAccessRequest")
+    async def edit_access_request(
+        bot_id: UUID, body: BotAccessEdit, response: Response, user: User = Depends(actor),
+    ) -> BotAccessStatus:
+        response.headers["Cache-Control"] = "no-store"
+        return await access.edit(user, str(bot_id), body)
+
+    @router.get("/api/bots/{bot_id}/access-requests", operation_id="getBotAccessRequests")
+    async def access_requests(
+        bot_id: UUID, response: Response,
+        before: UUID | None = None, limit: int = Query(default=50, ge=1, le=100), user: User = Depends(actor),
+    ) -> BotAccessRequests:
+        response.headers["Cache-Control"] = "no-store"
+        return await access.listing(user, bot_id=str(bot_id), before=str(before) if before else None, limit=limit)
+
+    @router.get("/api/bot-access-requests", operation_id="listBotAccessRequests")
+    async def access_notifications(
+        response: Response, before: UUID | None = None, limit: int = Query(default=50, ge=1, le=100),
+        user: User = Depends(actor),
+    ) -> BotAccessRequests:
+        response.headers["Cache-Control"] = "no-store"
+        return await access.listing(user, bot_id=None, before=str(before) if before else None, limit=limit)
+
+    @router.put("/api/bots/{bot_id}/access-requests/{request_id}", operation_id="decideBotAccessRequest")
+    async def decide_access(
+        bot_id: UUID, request_id: UUID, body: BotAccessDecision, response: Response, user: User = Depends(actor),
+    ) -> BotAccessDecided:
+        response.headers["Cache-Control"] = "no-store"
+        return await access.decide(user, str(bot_id), str(request_id), body)
 
     @router.get("/api/bot-inbox", operation_id="listBotInbox")
     async def all_inbox(

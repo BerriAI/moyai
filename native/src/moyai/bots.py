@@ -234,6 +234,8 @@ class Bots:
                 "pause": "paused", "resume": "active", "archive": "archived", "unarchive": "paused",
             }
             bot.state = states[body.action]
+            if body.action == "archive":
+                await self.database.bot_peers.revoke_all(db, bot.id)
             self._change(db, actor, bot, body.action, body.model_dump_json())
             return await self._summary(db, actor, bot)
 
@@ -271,6 +273,7 @@ class Bots:
             exposure=[
                 "Can use includes the bot's existing conversation, memory, and managed sessions.",
                 "People using the bot can ask it to act with the resources granted to it.",
+                "Granted bots remain available when this bot is shared. New members can reach them through web chat.",
                 "Can configure changes the bot's settings; can share manages who has access.",
             ],
         )
@@ -285,39 +288,56 @@ class Bots:
             bot = await self.require(db, actor, bot_id, "share", lock=True)
             if body.user_id is not None and await db.get(BotMembership, (bot.id, body.user_id)) is None:
                 raise HTTPException(404, "Bot member not found.")
-            if self.database.product_authority_enabled:
-                identity = self.database._identity()
-                principal = await identity.individual_recipient(db, email=body.username, user_id=body.user_id)
-                if principal is None:
-                    raise HTTPException(422, "Choose the sign-in email of one existing, active individual Moyai account.")
-                if principal.id in {bot.owner_id, actor.id}:
-                    raise HTTPException(422, "You cannot change the creator's access or your own permissions.")
-                target = await identity.read_native_user(db, principal)
-                if target is None:
-                    target = await identity.project_native_user(db, principal)
-            else:
-                target = await db.scalar(select(User).where(
-                    User.id == body.user_id if body.user_id is not None else User.username == body.username,
-                    User.enabled.is_(True),
-                ))
-            if target is None or target.id.startswith(("slack:", "shared:")):
-                raise HTTPException(422, "Choose an existing individual Moyai account by its exact sign-in name.")
-            if target.id == bot.owner_id or target.id == actor.id:
-                raise HTTPException(422, "You cannot change the creator's access or your own permissions.")
-            member = await db.get(BotMembership, (bot.id, target.id))
-            if body.permissions.can_use and (member is None or not member.can_use) and not body.acknowledge_history:
-                raise HTTPException(409, "Review and acknowledge access to the bot's existing history and resources.")
-            await self._advance(db, bot, body.revision, authority=True)
-            if member is None:
-                member = BotMembership(bot_id=bot.id, user_id=target.id, granted_by=actor.id)
-                db.add(member)
-            member.can_use = body.permissions.can_use
-            member.can_configure = body.permissions.can_configure
-            member.can_share = body.permissions.can_share
-            member.granted_by, member.updated_at = actor.id, now()
-            self._change(db, actor, bot, "share", body.model_dump_json())
-            await db.flush()
+            target = await self._recipient(db, actor, bot, username=body.username, user_id=body.user_id)
+            await self._set_member_in(
+                db, actor, bot, target, body.permissions, revision=body.revision,
+                acknowledge_history=body.acknowledge_history, action="share", detail=body.model_dump_json(),
+            )
             return await self._sharing(db, bot)
+
+    async def _recipient(
+        self, db: AsyncSession, actor: User, bot: Bot, *, username: str | None = None, user_id: str | None = None,
+    ) -> User:
+        """One canonical recipient check for direct sharing and request approval."""
+        if self.database.product_authority_enabled:
+            identity = self.database._identity()
+            principal = await identity.individual_recipient(db, email=username, user_id=user_id)
+            if principal is None:
+                raise HTTPException(422, "Choose the sign-in email of one existing, active individual Moyai account.")
+            if principal.id in {bot.owner_id, actor.id}:
+                raise HTTPException(422, "You cannot change the creator's access or your own permissions.")
+            target = await identity.read_native_user(db, principal)
+            if target is None:
+                target = await identity.project_native_user(db, principal)
+        else:
+            target = await db.scalar(select(User).where(
+                User.id == user_id if user_id is not None else User.username == username,
+                User.enabled.is_(True),
+            ).execution_options(populate_existing=True))
+        if target is None or target.id.startswith(("slack:", "shared:")):
+            raise HTTPException(422, "Choose an existing individual Moyai account by its exact sign-in name.")
+        if target.id in {bot.owner_id, actor.id}:
+            raise HTTPException(422, "You cannot change the creator's access or your own permissions.")
+        return target
+
+    async def _set_member_in(
+        self, db: AsyncSession, actor: User, bot: Bot, target: User, permissions: BotPermissions,
+        *, revision: int, acknowledge_history: bool, action: str, detail: str,
+    ) -> None:
+        """Transaction-local grant; callers hold current actor and bot authority."""
+        member = await db.get(BotMembership, (bot.id, target.id), populate_existing=True)
+        if permissions.can_use and (member is None or not member.can_use) and not acknowledge_history:
+            raise HTTPException(409, "Review and acknowledge access to the bot's existing history and resources.")
+        await self._advance(db, bot, revision, authority=True)
+        if member is None:
+            member = BotMembership(bot_id=bot.id, user_id=target.id, granted_by=actor.id)
+            db.add(member)
+        member.can_use, member.can_configure, member.can_share = (
+            permissions.can_use, permissions.can_configure, permissions.can_share,
+        )
+        member.granted_by, member.updated_at = actor.id, now()
+        self._change(db, actor, bot, action, detail)
+        await db.flush()
 
     async def remove_member(self, actor: User, bot_id: str, body: BotMemberRemove) -> BotSharing:
         async with self.database.sessions.begin() as db:
