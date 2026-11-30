@@ -429,7 +429,7 @@ async def test_future_batches_execute_on_the_actual_old_app_interpreter(expansio
     definitions = inspect.getsource(notes) + "\n" + inspect.getsource(later)
     payload = {
         "engine": Path(online.__file__).read_text(), "definitions": definitions, "dsn": database.settings.postgres_url,
-        "plan": value, "source": str(source),
+        "plan": value, "source": str(source), "future_first": FUTURE_FIRST, "future_second": FUTURE_SECOND,
     }
     child = '''
 import json,sys,types
@@ -445,11 +445,11 @@ exec(body["engine"],engine.__dict__)
 scope=engine.__dict__
 scope.update(NOTES="moyai_online_test_notes")
 exec(body["definitions"],scope)
-v31,v32="2026-11-24-test-online-v37","2026-11-24-test-online-v38"
+future_first,future_second=body["future_first"],body["future_second"]
 engine.EXPANSIONS=(*engine.EXPANSIONS,
-    engine.Expansion(engine.EXPANSIONS[-1].after,v31,frozenset({scope["NOTES"]}),
+    engine.Expansion(engine.EXPANSIONS[-1].after,future_first,frozenset({scope["NOTES"]}),
                      (("moyai_sessions","online_note"),),scope["notes"]),
-    engine.Expansion(v31,v32,frozenset(),((scope["NOTES"],"reviewed"),),scope["later"]))
+    engine.Expansion(future_first,future_second,frozenset(),((scope["NOTES"],"reviewed"),),scope["later"]))
 value=body["plan"]
 assert engine.plan(value["source_schema"],value["native_schema"],value["task_queue"])==value
 with psycopg.connect(body["dsn"],autocommit=True) as connection:
