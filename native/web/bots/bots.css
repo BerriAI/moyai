@@ -136,3 +136,4 @@
 .bot-access-review > div:first-child { flex: 1; min-width: min(220px, 100%); overflow-wrap: anywhere; }
 .bot-access-review p { margin: 4px 0; }
 .bot-access-reason { white-space: pre-wrap; color: var(--ui-foreground); }
+.bot-peer-section { margin-top: 32px; padding-top: 24px; border-top: 1px solid var(--ui-border); }

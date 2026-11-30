@@ -96,7 +96,7 @@ class RunScope:
     @property
     def grants_key(self) -> str:
         if self.bot is not None:
-            return bot_grants_key(self.grants, self.bot.resources)
+            return bot_grants_key(self.grants, self.bot.resources, self.bot.peers)
         return hashlib.sha256(json.dumps(
             sorted((grant.id, grant.revision) for grant in self.grants)
         ).encode()).hexdigest()

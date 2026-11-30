@@ -72,6 +72,7 @@ class BotDeletionService:
                 raise HTTPException(409, "Type this bot's current name to confirm deletion.")
             await bots._advance(db, bot, body.revision, authority=True)
             bot.state = "deleting"
+            await self.database.bot_peers.revoke_all(db, bot.id)
             bots._change(db, actor, bot, "delete_requested", json.dumps({"fingerprint": fingerprint}))
             await db.execute(delete(BotMembership).where(BotMembership.bot_id == bot_id))
             await db.execute(update(BotConnectionGrant).where(

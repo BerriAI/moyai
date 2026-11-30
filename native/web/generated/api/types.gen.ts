@@ -3503,6 +3503,150 @@ export type BotOverviewItem = {
 };
 
 /**
+ * BotPeer
+ */
+export type BotPeer = {
+    /**
+     * Can Revoke
+     */
+    can_revoke: boolean;
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Revision
+     */
+    revision: number;
+    /**
+     * Source Bot Id
+     */
+    source_bot_id: string;
+    /**
+     * Source Name
+     */
+    source_name: string;
+    /**
+     * State
+     */
+    state: 'available' | 'paused' | 'revoked';
+    /**
+     * Target Bot Id
+     */
+    target_bot_id: string;
+    /**
+     * Target Name
+     */
+    target_name: string;
+};
+
+/**
+ * BotPeerAdd
+ */
+export type BotPeerAdd = {
+    /**
+     * Acknowledge Audience
+     */
+    acknowledge_audience?: boolean;
+    /**
+     * Revision
+     */
+    revision: number;
+    /**
+     * Target Bot Id
+     */
+    target_bot_id: string;
+    /**
+     * Target Revision
+     */
+    target_revision: number;
+};
+
+/**
+ * BotPeerChoice
+ */
+export type BotPeerChoice = {
+    /**
+     * Avatar
+     */
+    avatar: 'moyai' | 'spark' | 'code' | 'compass';
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * Revision
+     */
+    revision: number;
+};
+
+/**
+ * BotPeerRemove
+ */
+export type BotPeerRemove = {
+    /**
+     * Revision
+     */
+    revision: number;
+};
+
+/**
+ * BotPeerRemoved
+ */
+export type BotPeerRemoved = {
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Revision
+     */
+    revision: number;
+    /**
+     * Revoked
+     */
+    revoked: boolean;
+};
+
+/**
+ * BotPeersView
+ */
+export type BotPeersView = {
+    /**
+     * Bot Id
+     */
+    bot_id: string;
+    /**
+     * Can Add
+     */
+    can_add: boolean;
+    /**
+     * Choices
+     */
+    choices: Array<BotPeerChoice>;
+    /**
+     * Choices Truncated
+     */
+    choices_truncated: boolean;
+    /**
+     * Incoming
+     */
+    incoming: Array<BotPeer>;
+    /**
+     * Outgoing
+     */
+    outgoing: Array<BotPeer>;
+    /**
+     * Revision
+     */
+    revision: number;
+};
+
+/**
  * BotPermissions
  */
 export type BotPermissionsInput = {
@@ -11441,7 +11585,7 @@ export type SessionMessage = {
     /**
      * Source
      */
-    source: 'slack' | 'delegation' | null;
+    source: 'slack' | 'delegation' | 'bot' | null;
     /**
      * Source Timestamp
      */
@@ -15208,6 +15352,105 @@ export type SetBotModelsResponses = {
 };
 
 export type SetBotModelsResponse = SetBotModelsResponses[keyof SetBotModelsResponses];
+
+export type ListBotPeersData = {
+    body?: never;
+    path: {
+        /**
+         * Bot Id
+         */
+        bot_id: string;
+    };
+    query?: {
+        /**
+         * Query
+         */
+        query?: string;
+    };
+    url: '/api/bots/{bot_id}/peers';
+};
+
+export type ListBotPeersErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ListBotPeersError = ListBotPeersErrors[keyof ListBotPeersErrors];
+
+export type ListBotPeersResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotPeersView;
+};
+
+export type ListBotPeersResponse = ListBotPeersResponses[keyof ListBotPeersResponses];
+
+export type AddBotPeerData = {
+    body: BotPeerAdd;
+    path: {
+        /**
+         * Bot Id
+         */
+        bot_id: string;
+    };
+    query?: never;
+    url: '/api/bots/{bot_id}/peers';
+};
+
+export type AddBotPeerErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type AddBotPeerError = AddBotPeerErrors[keyof AddBotPeerErrors];
+
+export type AddBotPeerResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotPeer;
+};
+
+export type AddBotPeerResponse = AddBotPeerResponses[keyof AddBotPeerResponses];
+
+export type RevokeBotPeerData = {
+    body: BotPeerRemove;
+    path: {
+        /**
+         * Bot Id
+         */
+        bot_id: string;
+        /**
+         * Grant Id
+         */
+        grant_id: string;
+    };
+    query?: never;
+    url: '/api/bots/{bot_id}/peers/{grant_id}/revoke';
+};
+
+export type RevokeBotPeerErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type RevokeBotPeerError = RevokeBotPeerErrors[keyof RevokeBotPeerErrors];
+
+export type RevokeBotPeerResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotPeerRemoved;
+};
+
+export type RevokeBotPeerResponse = RevokeBotPeerResponses[keyof RevokeBotPeerResponses];
 
 export type ListBotSecretsData = {
     body?: never;

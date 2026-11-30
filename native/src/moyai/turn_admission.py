@@ -128,9 +128,12 @@ class TurnAdmission:
             if authorized is None:
                 raise HTTPException(401, "Your access changed. Sign in again.")
             mission = await self.database.swarms.admit(transaction, actor, session_id, body, generated=swarm_generated)
-            session = await (self.database.execution_session if swarm_generated or delegated_authority is not None
-                             or (bot_input is not None and bot_input.authority.slack is not None)
-                             else self.database.allowed_session)(transaction, session_id, actor)
+            if bot_input is not None and bot_input.authority.peer is not None:
+                session = await self.database.bot_execution.peer_input_session(transaction, actor, bot_input)
+            else:
+                session = await (self.database.execution_session if swarm_generated or delegated_authority is not None
+                                 or (bot_input is not None and bot_input.authority.slack is not None)
+                                 else self.database.allowed_session)(transaction, session_id, actor)
             locked = await transaction.scalar(update(Session).where(
                 Session.id == session_id, Session.deleted.is_(False),
             ).values(revision=Session.revision + 1).returning(Session.id))
@@ -318,7 +321,7 @@ class TurnAdmission:
                 if locked_actor is None:
                     raise PermissionError("The requester changed before preparation.")
                 cast(Any, actor).product_grant = product_grant
-            session = await self.database.execution_session(db, turn.session_id, actor)
+            session = await self.database.execution_session(db, turn.session_id, actor, turn=turn)
             member = await self.database.swarms.authorize(db, turn)
             delegation = await db.get(DelegatedSession, session.id)
             generated_delegation = await db.get(DelegatedTurn, turn.id) if delegation else None

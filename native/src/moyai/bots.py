@@ -234,6 +234,8 @@ class Bots:
                 "pause": "paused", "resume": "active", "archive": "archived", "unarchive": "paused",
             }
             bot.state = states[body.action]
+            if body.action == "archive":
+                await self.database.bot_peers.revoke_all(db, bot.id)
             self._change(db, actor, bot, body.action, body.model_dump_json())
             return await self._summary(db, actor, bot)
 
@@ -271,6 +273,7 @@ class Bots:
             exposure=[
                 "Can use includes the bot's existing conversation, memory, and managed sessions.",
                 "People using the bot can ask it to act with the resources granted to it.",
+                "Granted bots remain available when this bot is shared. New members can reach them through web chat.",
                 "Can configure changes the bot's settings; can share manages who has access.",
             ],
         )
