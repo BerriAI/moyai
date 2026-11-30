@@ -187,7 +187,9 @@ coalescing, recovery and rollout limits.
 
 The callback base defaults to `MOYAI_PUBLIC_URL`. A deployment with a private
 browser origin can set `MOYAI_CALENDAR_WATCH_PUBLIC_URL` to its separate HTTPS
-webhook origin (including any application base path). It does not change browser
+webhook origin, using the same application base path as `MOYAI_PUBLIC_URL`.
+Mismatched prefixes are rejected at startup because the native router recognizes
+the application's configured prefix. It does not change browser
 sign-in or authorize a public app deployment. The callback must use HTTPS, and its proxy must
 route this hook to the native coordinator (or standalone process). Any edge
 authentication service needs an exact exception for this provider-authenticated

@@ -173,6 +173,15 @@ class Settings(BaseSettings):
         return value
 
     @model_validator(mode="after")
+    def calendar_receiver_path(self) -> Settings:
+        if self.calendar_watch_public_url:
+            from app.public_url import base_path
+
+            if base_path(self.calendar_watch_public_url) != base_path(self.public_url):
+                raise ValueError("Calendar receiver and browser URLs must use the same application base path.")
+        return self
+
+    @model_validator(mode="after")
     def tracing_configuration(self) -> Settings:
         if bool(self.trace_endpoint) != bool(self.trace_api_key.get_secret_value()):
             raise ValueError("Set both LITELLM_TRACE_ENDPOINT and LITELLM_TRACE_API_KEY.")

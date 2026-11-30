@@ -7,14 +7,18 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 import test_google_attention as enrollment
 from app.connector_errors import ConnectorError
-from fastapi import HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request
+from pydantic import ValidationError
 from sqlalchemy import select
 
 from moyai import dot_calendar_watch as watches
 from moyai.dot_models import DotCalendarWatch
+from moyai.public_path import PublicPathMiddleware
+from moyai.settings import Settings
 
 pytestmark = enrollment.pytestmark
 admitted_product = enrollment.admitted_product
@@ -220,11 +224,20 @@ async def test_no_public_https_receiver_preserves_polling(google, monkeypatch, u
 
 async def test_dedicated_receiver_keeps_browser_origin_unchanged(google, monkeypatch):
     database, scope, create, _ = await setup(google, monkeypatch)
-    monkeypatch.setattr(database.settings, "public_url", "http://127.0.0.1:8000")
+    monkeypatch.setattr(database.settings, "public_url", "http://127.0.0.1:8000/moyai")
     monkeypatch.setattr(database.settings, "calendar_watch_public_url", "https://hooks.example.test/moyai")
     await ensure(database, scope)
     assert create.call_args.kwargs["address"] == "https://hooks.example.test/moyai/hooks/dot/google-calendar"
-    assert database.settings.public_url == "http://127.0.0.1:8000"
+    assert database.settings.public_url == "http://127.0.0.1:8000/moyai"
+    app = FastAPI()
+    app.include_router(watches.routes(google.service))
+    app.add_middleware(PublicPathMiddleware, public_url=database.settings.public_url)
+    row = (await rows(database))[0]
+    headers = dict(notification(row, watches.content(database, row)).headers)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app)) as client:
+        response = await client.post(create.call_args.kwargs["address"], headers=headers)
+        assert response.status_code == 200 and response.json() == {"received": True}
+    assert google.service.events.accept_attention_hint.await_count == 1
 
 
 async def test_scheduled_read_without_proactive_consent_does_not_register(google, monkeypatch):
@@ -233,3 +246,21 @@ async def test_scheduled_read_without_proactive_consent_does_not_register(google
     grant = replace(original, policy={**original.policy, "use_proactively": False})
     await watches.ensure(database, scope, grant, "synthetic", CALENDARS)
     assert create.await_count == 0
+
+
+@pytest.mark.parametrize("browser,receiver", [
+    ("https://private.example.test", "https://hooks.example.test/moyai"),
+    ("https://private.example.test/moyai", "https://hooks.example.test"),
+])
+def test_mismatched_receiver_prefix_fails_at_startup(browser, receiver):
+    with pytest.raises(ValidationError, match="same application base path"):
+        Settings(_env_file=None, public_url=browser, calendar_watch_public_url=receiver)
+
+
+@pytest.mark.parametrize("receiver", [
+    "http://hooks.example.test", "https://user:secret@hooks.example.test",
+    "https://hooks.example.test?redirect=elsewhere", "https://hooks.example.test#fragment",
+])
+def test_invalid_explicit_receiver_fails_at_startup(receiver):
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, calendar_watch_public_url=receiver)
