@@ -95,3 +95,7 @@
 .bot-work-status { font-size: 12px; }
 .bot-work-status[data-status="waiting"] { color: var(--ui-warning); }
 .bot-work-status[data-status="failed"] { color: var(--ui-danger); }
+
+.bot-automation-prompt { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 240px; overflow-y: auto; }
+.bot-automation-history { padding-left: 20px; }
+.bot-automation-history li { margin-block: 12px; overflow-wrap: anywhere; }

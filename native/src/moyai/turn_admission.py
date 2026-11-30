@@ -106,7 +106,7 @@ class TurnAdmission:
             if bot_input is None:
                 await self.database.bot_execution.ordinary(transaction, session_id)
             elif (
-                bot_input.session_id != session_id or swarm_generated or automation_generated
+                bot_input.session_id != session_id or swarm_generated
                 or responsibility_generated or dot_accounts
                 or (delegated_authority is not None and (
                     delegated_authority.context != ExecutionContext("bot", "bot")
@@ -154,7 +154,7 @@ class TurnAdmission:
             if model not in self.database.settings.models:
                 raise HTTPException(422, "Choose an enabled model.")
             context = delegated_authority.context if delegated_authority else await self.database.execution_context(transaction, session)
-            if automation_generated:
+            if automation_generated and bot_input is None:
                 context = ExecutionContext(cast(Literal["private", "shared"], session.visibility), "automation")
             if context.surface == "slack" and body.connections and self.database.product_connections is None:
                 raise HTTPException(

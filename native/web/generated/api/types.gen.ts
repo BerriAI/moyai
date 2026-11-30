@@ -1499,6 +1499,12 @@ export type AutomationDefinition = {
      */
     attention_sources?: Array<AttentionSource>;
     /**
+     * Bot Id
+     *
+     * Message this bot’s current web coordinator. Bot access controls apply; its current accounts, instructions and models supply execution authority. Fixed after creation.
+     */
+    bot_id?: string | null;
+    /**
      * Connection Ids
      *
      * Exact authorized connection IDs for new-chat runs. Existing-chat runs retain that chat’s selected accounts.
@@ -7339,6 +7345,12 @@ export type ProductAutomationDefinition = {
      * Optional owner-approved starting locations for discovery. Omit to check account-native recent activity.
      */
     attention_sources: Array<AttentionSource>;
+    /**
+     * Bot Id
+     *
+     * Message this bot’s current web coordinator. Bot access controls apply; its current accounts, instructions and models supply execution authority. Fixed after creation.
+     */
+    bot_id: string | null;
     /**
      * Connection Ids
      *
@@ -16075,6 +16087,10 @@ export type ListProductAutomationsData = {
          * Offset
          */
         offset?: number;
+        /**
+         * Bot Id
+         */
+        bot_id?: string | null;
     };
     url: '/api/product/automations';
 };

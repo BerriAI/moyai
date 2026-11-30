@@ -2673,6 +2673,19 @@
             "title": "Attention Sources",
             "type": "array"
           },
+          "bot_id": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Message this bot\u2019s current web coordinator. Bot access controls apply; its current accounts, instructions and models supply execution authority. Fixed after creation.",
+            "title": "Bot Id"
+          },
           "connection_ids": {
             "description": "Exact authorized connection IDs for new-chat runs. Existing-chat runs retain that chat\u2019s selected accounts.",
             "items": {
@@ -13003,6 +13016,19 @@
             "title": "Attention Sources",
             "type": "array"
           },
+          "bot_id": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Message this bot\u2019s current web coordinator. Bot access controls apply; its current accounts, instructions and models supply execution authority. Fixed after creation.",
+            "title": "Bot Id"
+          },
           "connection_ids": {
             "description": "Exact authorized connection IDs for new-chat runs. Existing-chat runs retain that chat\u2019s selected accounts.",
             "items": {
@@ -13181,6 +13207,7 @@
           "visibility",
           "connection_ids",
           "session_id",
+          "bot_id",
           "triggers",
           "max_runs_per_hour",
           "queue_events",
@@ -27104,6 +27131,23 @@
               "minimum": 0,
               "title": "Offset",
               "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "bot_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "pattern": "^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Bot Id"
             }
           }
         ],

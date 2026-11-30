@@ -16,3 +16,29 @@ data remain in `app`.
 locations while retaining every migration identity and frozen expansion.
 Existing `test_product_automation*`, automation continuity, private automation,
 schema and Temporal suites exercise the interfaces.
+
+## Bot schedules
+
+`bot_automations.py` resolves bot ownership and admits calendar occurrences
+through `BotExecution`. `Definition.bot_id` is immutable. A bot schedule cannot
+select a personal account, model, repository, existing session, event source or
+self-management authority. It targets the current web coordinator, using current
+bot instructions, grants and models on every admission. Restart therefore changes
+the destination without changing a schedule. Slack conversations stay separate.
+
+Can configure manages definitions; Can use reads run history and is additionally
+required for Run now. The canonical owner and execution payer remain the bot
+creator. Mutation receipts identify the actual editor. The personal/shared
+automation library excludes bot definitions, including for the creator.
+
+Creation and edits save paused intent. Enable captures the original bot billing
+grant, and the existing synchronization workflow reconciles Temporal schedules.
+Occurrence receipts, rate limits, revision fences and generated-message
+provenance are shared with ordinary automations. Paused/archived bots skip work;
+occurrences before the last resume are not backfilled. Removing a schedule
+retains its canonical history and does not stop work already admitted.
+
+This requires existing-product mode and its PostgreSQL/Temporal services.
+Standalone interval automations are not an alternative bot scheduler.
+Creating or changing schedules through bot chat, event-triggered bot work,
+delegated automation grants and Slack automation destinations remain unsupported.

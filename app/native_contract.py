@@ -9,9 +9,9 @@ import hashlib
 import re
 
 CORE_IDENTITY = "pydantic-v1"
-# Bot inputs freeze independent coordinator/child model choices at admission.
-# All roles must honor the captured choices, including resumed/delegated work.
-NATIVE_PROTOCOL_REVISION = 19
+# Bot schedules admit generated inputs with bot grants and occurrence receipts.
+# Every role must preserve their bot scope and non-human origin.
+NATIVE_PROTOCOL_REVISION = 20
 FRAMEWORK_VERSIONS = {
     "pydantic-ai": "2.55.0",
     "pydantic-ai-harness": "0.55.0",
