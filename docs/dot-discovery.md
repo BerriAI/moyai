@@ -120,8 +120,8 @@ Other providers continue normal research. Activity distinguishes
 it does not manufacture a fresh research-coverage result.
 
 Account/consent changes, new private chat, unfinished or snoozed items, and a
-three-hour reconsideration deadline prevent reuse. This does not implement push
-subscriptions, faster account rotation, or whole-mailbox sync.
+three-hour reconsideration deadline prevent reuse. This checkpoint does not
+change scheduled account rotation or implement whole-mailbox sync.
 See [Gmail's checkpoint contract](gmail.md#dots-recent-message-checkpoint).
 
 ## Calendar changes and time
@@ -200,11 +200,35 @@ receivers, watch failures or expired channels. New calendars are found at the ne
 ordinary account enumeration. Disconnecting, replacing, pausing or removing
 attention consent rejects the old channel locally; remote channels without usable
 credentials expire within their requested lifetime. This is not an exact
-per-meeting timer, a delivery guarantee, or Gmail Pub/Sub support.
+per-meeting timer or a delivery guarantee.
 
 The channel table is native schema v46, with a frozen additive expansion. The V3
 input activity and workflow patch preserve replay of V1/V2 histories. Deploy with
 the normal versioned/drained worker procedure; old workers cannot execute V3.
+
+## Gmail change wakeups
+
+When the installation has configured an authenticated Pub/Sub subscription,
+ordinary Gmail attention checks register and renew mailbox watches using the
+existing per-user read-only OAuth grant. No additional user reminder is needed.
+Google-signed notifications with the exact configured sender, audience and
+subscription enter the same event inbox used by Calendar. Changes select the
+affected account directly, with the existing thirty-second debounce and
+six-event-checks-per-hour ceiling. Duplicate and initial watch notifications do
+not create extra checks.
+
+The notification contains a mailbox identity and history ID, not message
+content. It is a hint to read current provider state, not a research result or
+permission to notify. The normal incremental probe, research, judgment and
+delivery controls still apply. Consent, account revisions and automation
+generation fence both registration and admission. Scheduled checks recover from
+missed delivery and watch failures.
+
+The watch transport watermark is separate from the accepted research checkpoint;
+only normal successful processing advances the latter. Native schema v47 and the
+V4 activity preserve earlier workflow paths. See
+[Gmail change wakeups](gmail.md#gmail-change-wakeups) for the lifecycle,
+infrastructure settings and rollout requirements.
 
 ## Reused infrastructure
 

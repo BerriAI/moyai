@@ -78,6 +78,7 @@ CONTROL = {
 }
 PREPARE_VERSION = "moyai-turn-preparation-timeout-v1"
 DOT_CALENDAR_SYNC_VERSION = "moyai-dot-calendar-inputs-v1"
+DOT_GMAIL_WATCH_VERSION = "moyai-dot-gmail-watch-v1"
 DOT_CALENDAR_WATCH_VERSION = "moyai-dot-calendar-watches-v1"
 PREPARE = {
     **CONTROL,
@@ -417,6 +418,8 @@ class TurnWorkflow(PydanticAIWorkflow):
                         "moyai_dot_sync_input_v3" if workflow.patched(DOT_CALENDAR_WATCH_VERSION)
                         else "moyai_dot_sync_input_v2"
                     )
+                    if sync_activity == "moyai_dot_sync_input_v3" and workflow.patched(DOT_GMAIL_WATCH_VERSION):
+                        sync_activity = "moyai_dot_sync_input_v4"
                 synced = await workflow.execute_activity(
                     sync_activity, prepared.scope, result_type=SyncInput,
                     start_to_close_timeout=timedelta(minutes=10),
