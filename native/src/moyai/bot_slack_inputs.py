@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from agentchat.channels.slack.host import SlackHost
@@ -20,7 +20,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from .bot_authority import BotExecutionAuthority, BotSlackSource
 from .bot_execution_models import BotInputReceipt, BotRuntimeState, BotSession
-from .bot_slack_identity import BotSlackIdentity
+from .bot_models import Bot
+from .bot_slack_identity import BotSlackIdentity, BotSlackSender
 from .bot_slack_models import BotSlackApp, BotSlackThread
 from .contracts import NewMessage
 from .inbound_events import InboundEvent
@@ -31,22 +32,62 @@ if TYPE_CHECKING:
     from .database import Database
 
 
+class BotSlackAttachments(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    actor_id: str
+    auth_version: int
+    sender_link: str
+    installation_id: str
+    generation: int
+    message_key: str
+    uploads: list[str]
+    images: list[str]
+    files: list[dict[str, Any]]
+    context: str
+
+    def check(self, verified: VerifiedBotSlackInput) -> None:
+        if (
+            self.actor_id != verified.actor.id or self.auth_version != verified.actor.auth_version
+            or self.sender_link != verified.sender.link or self.installation_id != verified.app.id
+            or self.generation != verified.app.generation or self.message_key != verified.message.key
+        ):
+            raise PermissionError("The attachments belong to an earlier Slack sender or installation.")
+
+
 class BotSlackEnvelope(BaseModel):
     model_config = ConfigDict(extra="forbid")
     installation_id: str
     bot_id: str
     generation: int
     envelope: dict[str, Any]
+    attachments: BotSlackAttachments | None = None
+
+
+@dataclass(frozen=True)
+class VerifiedBotSlackInput:
+    app: BotSlackApp
+    bot: Bot
+    actor: User
+    sender: BotSlackSender
+    message: SlackMessage
+    thread: BotSlackThread | None
 
 
 def audience(installation_id: str, generation: int, team: str, channel: str) -> str:
     return "slack:" + hashlib.sha256(json.dumps([installation_id, generation, team, channel]).encode()).hexdigest()
 
 
-def message_body(message: SlackMessage, actor_id: str, installation_id: str, generation: int) -> NewMessage:
+def message_body(
+    message: SlackMessage, actor_id: str, installation_id: str, generation: int,
+    attachments: BotSlackAttachments | None = None,
+) -> NewMessage:
     key = hashlib.sha256(json.dumps([installation_id, generation, message.key]).encode()).hexdigest()
     context = ""
-    if message.event.get("files"):
+    provenance: dict[str, Any] = {key: value for key, value in message.origin.items() if key != "event_id"}
+    if attachments is not None:
+        context = attachments.context
+        provenance["files"] = attachments.files
+    elif message.event.get("files"):
         context = (
             "\n\nSlack attachment import is unavailable for this bot input. Do not claim to have read "
             "the attachments. Ask the sender to paste the relevant content when needed."
@@ -54,7 +95,8 @@ def message_body(message: SlackMessage, actor_id: str, installation_id: str, gen
     return NewMessage.from_event(InboundEvent(
         source="slack", sender_id=actor_id, deduplication_key=key,
         text=message.prompt, model_context=context,
-        provenance={key: value for key, value in message.origin.items() if key != "event_id"},
+        attachments=tuple(attachments.images) if attachments is not None else (),
+        provenance=provenance,
     ), mode="when_idle")
 
 
@@ -103,6 +145,33 @@ class BotSlackInputs:
             [body.model_dump(mode="json"), body.source], sort_keys=True,
         ).encode())
 
+    async def inspect(
+        self, db: AsyncSession, inbox: SlackInbox, *, lock: bool = False,
+    ) -> VerifiedBotSlackInput | None:
+        """Verify the signed source before transport reads or native admission."""
+        saved = self.envelope(inbox)
+        app = await self.database.bot_slack._app(db, saved.bot_id)
+        _, message = self.message(saved, app)
+        if message is None:
+            return None
+        sender = await self.identities.resolve(db, message.origin["team_id"], message.origin["user_id"])
+        actor = await self.identities.actor(db, sender)
+        bot = await self.database.bots.require(db, actor, saved.bot_id, "use", lock=lock)
+        app = await self.database.bot_slack._app(db, saved.bot_id, lock=lock)
+        host, message = self.message(saved, app)
+        assert message is not None
+        self.channel(app, message)
+        if bot.state != "active":
+            raise PermissionError("The bot is not active.")
+        thread = await db.scalar(select(BotSlackThread).where(
+            BotSlackThread.installation_id == app.id, BotSlackThread.generation == app.generation,
+            BotSlackThread.channel_id == message.origin["channel_id"],
+            BotSlackThread.thread_ts == message.origin["thread_ts"],
+        ))
+        if not host.accepts(message.source, subscribed=thread is not None):
+            return None
+        return VerifiedBotSlackInput(app, bot, actor, sender, message, thread)
+
     async def admit(self, inbox_id: str) -> Turn | None:
         """Consume one durable input; competing/retried envelopes share one turn."""
         async with self.database._admission_session(None) as db:
@@ -110,33 +179,20 @@ class BotSlackInputs:
             if inbox is None or inbox.status not in {"bot_pending", "bot_admitted", "bot_controlled"}:
                 return None
             await db.execute(update(SlackInbox).where(SlackInbox.id == inbox_id).values(status=SlackInbox.status))
-            saved = self.envelope(inbox)
-            app = await self.database.bot_slack._app(db, saved.bot_id)
-            host, message = self.message(saved, app)
-            if message is None:
+            verified = await self.inspect(db, inbox, lock=True)
+            if verified is None:
                 inbox.status = "bot_ignored"
                 return None
-            sender = await self.identities.resolve(db, message.origin["team_id"], message.origin["user_id"])
-            actor = await self.identities.actor(db, sender)
-            bot = await self.database.bots.require(db, actor, saved.bot_id, "use", lock=True)
-            app = await self.database.bot_slack._app(db, saved.bot_id, lock=True)
-            host, message = self.message(saved, app)
-            assert message is not None
-            self.channel(app, message)
-            if bot.state != "active":
-                raise PermissionError("The bot is not active.")
-            thread = await db.scalar(select(BotSlackThread).where(
-                BotSlackThread.installation_id == app.id, BotSlackThread.generation == app.generation,
-                BotSlackThread.channel_id == message.origin["channel_id"],
-                BotSlackThread.thread_ts == message.origin["thread_ts"],
-            ))
-            if not host.accepts(message.source, subscribed=thread is not None):
-                inbox.status = "bot_ignored"
-                return None
+            app, bot, actor, sender, message, thread = (
+                verified.app, verified.bot, verified.actor, verified.sender, verified.message, verified.thread,
+            )
             if message.command is not None:
                 from .bot_slack_controls import BotSlackControls
                 return await BotSlackControls(self.database).consume(db, actor, inbox, app, message, thread)
-            body = message_body(message, actor.id, app.id, app.generation)
+            attachments = self.envelope(inbox).attachments
+            if attachments is not None:
+                attachments.check(verified)
+            body = message_body(message, actor.id, app.id, app.generation, attachments)
             fingerprint = self.fingerprint(body)
             existing = await db.scalar(select(BotInputReceipt).where(
                 BotInputReceipt.bot_id == bot.id, BotInputReceipt.source == "slack",
@@ -192,6 +248,9 @@ class BotSlackInputs:
             admitted = await self.database.bot_execution.capture(
                 db, actor, bot, session, body, source="slack", fingerprint=fingerprint, slack=source,
             )
+            if attachments is not None:
+                from .slack_input_files import SlackInputFiles
+                await SlackInputFiles.bind(db, actor.id, session.id, attachments.uploads)
             turn = await self.database.admission.submit(actor, session.id, body, db=db, bot_input=admitted)
             inbox.status = "bot_admitted"
             return turn
@@ -229,7 +288,11 @@ class BotSlackInputs:
             raise PermissionError("A Slack input requires its original bot thread.")
         source = authority.slack
         assert source is not None
-        body = message_body(message, turn.actor_id, source.installation_id, source.installation_generation)
+        inbox = await db.get(SlackInbox, source.inbox_id)
+        assert inbox is not None
+        body = message_body(
+            message, turn.actor_id, source.installation_id, source.installation_generation, self.envelope(inbox).attachments,
+        )
         if (
             receipt.request_key != body.request_key or receipt.fingerprint != self.fingerprint(body)
             or self.database.security.unseal(turn.prompt).decode() != body.prompt

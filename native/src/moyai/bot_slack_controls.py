@@ -21,6 +21,7 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .bot_authority import BotExecutionAuthority
+from .bot_execution_models import BotSession
 from .bot_slack_models import BotSlackApp, BotSlackThread
 from .contracts import NewMessage
 from .models import Event, Session, SlackInbox, Turn, User
@@ -84,7 +85,7 @@ class BotSlackControls:
     ) -> tuple[Session, Turn, BotExecutionAuthority, SlackMessage]:
         inputs = self.database.bot_slack_inputs
         inbox = await db.get(SlackInbox, inbox_id, populate_existing=True)
-        if inbox is None or inbox.status not in {"bot_pending", "bot_controlled"}:
+        if inbox is None or inbox.status not in {"bot_pending", "bot_controlled", "bot_rejected"}:
             raise PermissionError("This control has no verified Slack input.")
         saved = inputs.envelope(inbox)
         app = await db.get(BotSlackApp, saved.bot_id, populate_existing=True)
@@ -117,7 +118,14 @@ class BotSlackControls:
             raise PermissionError("The control must come from the original sender and thread after the task.")
         thread, _ = await inputs.origin(db, authority)
         if thread.session_id != turn.session_id:
-            raise PermissionError("Slack controls cannot target a private child conversation.")
+            root = await db.get(Session, thread.session_id, populate_existing=True)
+            child = await db.get(BotSession, turn.session_id)
+            if (
+                root is None or root.deleted or root.archived or root.status == "stopped"
+                or child is None or child.role != "child" or child.audience != authority.audience
+            ):
+                raise PermissionError("Slack controls require the original conversation or its managed child.")
+            await self.database.bot_execution.require_child(db, child)
         session = await self.database.execution_session(db, turn.session_id, actor)
         return session, turn, authority, message
 
@@ -163,7 +171,16 @@ class BotSlackControls:
             raise HTTPException(409, "This Slack thread has no task to control.")
         checked_session, turn, authority, _ = await self.authorize(db, actor, inbox.id, target)
         if checked_session.id != session.id:
-            raise PermissionError("The control cannot target another conversation.")
+            # authorize() verified an inherited child of this exact source.
+            # Root before child matches the delegation/admission lock order.
+            if command.name not in {"answer", "approve", "reject"}:
+                raise PermissionError("Only a targeted deferred reply can control a child here.")
+            await db.execute(update(Session).where(
+                Session.id == checked_session.id,
+            ).values(revision=Session.revision + 1))
+            session = await db.get(Session, checked_session.id, populate_existing=True)
+            assert session is not None
+            await db.refresh(turn)
         value: dict[str, Any] = {
             "inbox_id": inbox.id, "sender_id": actor.id,
             "fingerprint": self.database.bot_slack_inputs.fingerprint(body),
@@ -227,6 +244,59 @@ class BotSlackControls:
         inbox.status = "bot_controlled"
         await enqueue(self.database, db, turn, authority, text, kind="control", control_id=receipt.id)
         return resumed
+
+    async def reject(self, inbox_id: str) -> bool:
+        """Explain an invalid command only to its still-authorized task owner.
+
+        No model turn or substitute user is created for an error. Unknown users,
+        unselected channels and commands without an existing task stay silent.
+        """
+        from .bot_slack_delivery import enqueue
+        from .bot_slack_inputs import message_body
+
+        async with self.database._admission_session(None) as db:
+            inbox = await db.get(SlackInbox, inbox_id, with_for_update=True, populate_existing=True)
+            if inbox is None or inbox.status != "bot_pending":
+                return False
+            verified = await self.database.bot_slack_inputs.inspect(db, inbox, lock=True)
+            if verified is None or verified.message.command is None or verified.thread is None:
+                return False
+            await db.execute(update(Session).where(
+                Session.id == verified.thread.session_id,
+            ).values(revision=Session.revision + 1))
+            session = await db.get(Session, verified.thread.session_id, populate_existing=True)
+            if session is None:
+                return False
+            target = session.active_turn or await db.scalar(select(Turn.id).where(
+                Turn.session_id == session.id,
+            ).order_by(Turn.created_at.desc(), Turn.id.desc()).limit(1))
+            if target is None:
+                return False
+            _, turn, authority, _ = await self.authorize(db, verified.actor, inbox.id, target)
+            body = message_body(
+                verified.message, verified.actor.id, verified.app.id, verified.app.generation,
+            )
+            identity = "bot-slack-rejected:" + body.request_key
+            previous = await db.scalar(select(Event).where(Event.identity == identity))
+            if previous is None:
+                text = (
+                    "I couldn't apply that command. Use `status` or `stop`, or reply to the current request with "
+                    "`answer <task ID> <answer>`, `approve <task ID> <approval ID>`, "
+                    "or `reject <task ID> <approval ID>`. "
+                    "The task and approval IDs must match the request in this thread."
+                )
+                receipt = Event(
+                    session_id=session.id, turn_id=turn.id, kind="bot_slack_rejected", identity=identity,
+                    content=self.database.security.seal({
+                        "inbox_id": inbox.id, "sender_id": verified.actor.id,
+                        "fingerprint": self.database.bot_slack_inputs.fingerprint(body),
+                    }),
+                )
+                db.add(receipt)
+                await db.flush()
+                await enqueue(self.database, db, turn, authority, text, kind="notice", control_id=receipt.id)
+            inbox.status = "bot_rejected"
+            return True
 
     async def resume_session(
         self, db: AsyncSession, proof: BotSlackResume, actor: User, session_id: str,

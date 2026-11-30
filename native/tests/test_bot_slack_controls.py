@@ -15,7 +15,8 @@ from test_bots import person
 from moyai.bot_contracts import BotControl
 from moyai.bot_slack_controls import BotSlackControls, BotSlackResume
 from moyai.bot_slack_delivery import BotSlackDelivery
-from moyai.models import Delivery, Event, Session, Turn, User
+from moyai.delegation import DelegationService
+from moyai.models import Delivery, Event, Session, SlackInbox, Turn, User
 
 __all__ = ["bot_slack", "slack_sdk"]
 
@@ -199,3 +200,101 @@ async def test_uncertain_question_send_reconciles_after_user_already_answered(ru
     async with runtime.database.sessions() as db:
         assert (await db.get(Delivery, row.id)).status == "sent"
     assert len(slack_sdk.messages) == 1
+
+
+async def waiting_child(runtime, bot_slack):
+    root = await send(runtime, bot_slack, message())
+    assert (await runtime.database.claim_next()).id == root.id
+    parent = await runtime.admission.prepare(root.id)
+    await DelegationService(runtime.database).start(parent.scope, "child", "Ask about the release.")
+    child = await runtime.database.claim_next()
+    prepared = await runtime.admission.prepare(child.id)
+    pending = DeferredToolRequests(calls=[
+        ToolCallPart("ask_user_question", {"questions": [
+            {"header": "Version", "question": "Which version?", "options": [{"label": "v1"}, {"label": "v2"}]},
+        ]}, tool_call_id="ask-version"),
+    ])
+    assert await runtime.database.save_result(
+        prepared.scope, output="", workspace=None, usage={}, deferred=True,
+        conversation=ConversationTypeAdapter.dump_json(Conversation(deferred_tool_requests=pending)).decode(),
+    )
+    return root, parent, child
+
+
+async def test_managed_child_question_returns_to_source_thread_and_resumes_only_child(runtime, bot_slack, slack_sdk):
+    root, parent, child = await waiting_child(runtime, bot_slack)
+    await deliveries(runtime)
+    assert len(slack_sdk.messages) == 1 and f"answer {child.id}" in slack_sdk.messages[0]["text"]
+    resumed = await send(runtime, bot_slack, control(f"answer {child.id} v2"))
+    assert resumed.session_id == child.session_id and resumed.session_id != root.session_id
+    assert (await runtime.database.claim_next()).id == resumed.id
+    continuation = await runtime.admission.prepare(resumed.id)
+    assert continuation.scope.bot.slack == parent.scope.bot.slack
+    assert continuation.scope.bot.audience == parent.scope.bot.audience
+    await runtime.database.authorize_scope(continuation.scope)
+    async with runtime.database.sessions() as db:
+        assert (await db.get(Session, root.session_id)).active_turn == root.id
+    await deliveries(runtime)
+    assert "task is continuing" in slack_sdk.messages[-1]["text"]
+    assert all(item["thread_ts"] == "1795900000.000001" for item in slack_sdk.messages)
+
+
+@pytest.mark.parametrize("staged_before_stop", [True, False])
+async def test_stopped_parent_suppresses_child_question_and_refuses_child_resume(
+    runtime, bot_slack, slack_sdk, staged_before_stop,
+):
+    root, _, child = await waiting_child(runtime, bot_slack)
+    delivery = BotSlackDelivery(runtime)
+    if staged_before_stop:
+        await delivery.stage()
+    await send(runtime, bot_slack, control("stop"))
+    await delivery.stage()
+    for row in await delivery.pending():
+        await delivery.deliver(row)
+    assert all("Which version?" not in item["text"] for item in slack_sdk.messages)
+    with pytest.raises((PermissionError, HTTPException)):
+        await send(runtime, bot_slack, control(f"answer {child.id} v2", 2))
+    async with runtime.database.sessions() as db:
+        assert (await db.get(Session, root.session_id)).status == "stopped"
+        assert len(list(await db.scalars(select(Turn)))) == 2
+
+
+async def test_invalid_command_notice_uses_original_thread_and_no_model_turn(runtime, bot_slack, slack_sdk):
+    turn, _ = await waiting(runtime, bot_slack)
+    key = await intake(runtime.database, bot_slack.bot_id, control("answer bogus Blue"))
+    with pytest.raises(HTTPException):
+        await runtime.database.bot_slack_inputs.admit(key)
+    controls = BotSlackControls(runtime.database)
+    assert await controls.reject(key)
+    assert not await controls.reject(key)
+    await deliveries(runtime)
+    assert any("couldn't apply that command" in item["text"] for item in slack_sdk.messages)
+    assert all(item["thread_ts"] == "1795900000.000001" for item in slack_sdk.messages)
+    async with runtime.database.sessions() as db:
+        assert len(list(await db.scalars(select(Turn)))) == 1
+        assert (await db.get(Turn, turn.id)).status == "waiting"
+        assert (await db.get(SlackInbox, key)).status == "bot_rejected"
+
+
+async def test_invalid_command_notice_cannot_borrow_another_requesters_task(runtime, actor, bot_slack, slack_sdk):
+    member = await person(runtime)
+    async with runtime.database.sessions.begin() as db:
+        await db.execute(update(User).where(User.id == member.id).values(slack_user_id="UMEMBER1"))
+    await share(runtime, actor, await runtime.database.bots.read(actor, bot_slack.bot_id), member)
+    await waiting(runtime, bot_slack)
+    key = await intake(runtime.database, bot_slack.bot_id, control("answer bogus Blue", user="UMEMBER1"))
+    with pytest.raises(HTTPException) as denied:
+        await BotSlackControls(runtime.database).reject(key)
+    assert denied.value.status_code == 403
+    async with runtime.database.sessions() as db:
+        assert not list(await db.scalars(select(Event).where(Event.kind == "bot_slack_rejected")))
+
+
+async def test_rejected_command_notice_is_suppressed_after_source_access_changes(runtime, actor, bot_slack, slack_sdk):
+    await waiting(runtime, bot_slack)
+    key = await intake(runtime.database, bot_slack.bot_id, control("answer bogus Blue"))
+    assert await BotSlackControls(runtime.database).reject(key)
+    async with runtime.database.sessions.begin() as db:
+        await db.execute(update(User).where(User.id == actor.id).values(auth_version=User.auth_version + 1))
+    await deliveries(runtime)
+    assert not slack_sdk.messages

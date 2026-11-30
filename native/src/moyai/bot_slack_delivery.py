@@ -21,7 +21,7 @@ from app.slack_format import STAMP, split_reply
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict
 from slack_sdk.errors import SlackApiError
-from sqlalchemy import func, select, update
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .background_stop import finish
@@ -41,7 +41,7 @@ if TYPE_CHECKING:
 
 BOT_SLACK_APP = "bot"
 PREFIX = "bot-slack:"
-ReplyKind = Literal["result", "waiting", "control"]
+ReplyKind = Literal["result", "waiting", "control", "notice"]
 
 
 class BotSlackDestination(BaseModel):
@@ -107,7 +107,11 @@ class BotSlackDelivery:
             ids = list((await db.execute(select(Turn.id, Turn.session_id, BotSession.bot_id).join(
                 BotSession, BotSession.session_id == Turn.session_id,
             ).where(
-                BotSession.role == "slack", Turn.status.in_(["completed", "failed", "stopped", "waiting"]),
+                or_(
+                    BotSession.role == "slack",
+                    and_(BotSession.role == "child", BotSession.audience != "web", Turn.status == "waiting"),
+                ),
+                Turn.status.in_(["completed", "failed", "stopped", "waiting"]),
                 ~select(Event.id).where(
                     Event.identity == (PREFIX + Turn.id + ":" + Turn.status + ":staged"),
                 ).exists(),
@@ -169,7 +173,7 @@ class BotSlackDelivery:
         if (
             delivery.slack_app != BOT_SLACK_APP or destination.part < 0
             or delivery.identity != destination.identity(delivery.turn_id)
-            or (destination.kind == "control") != (destination.control_id is not None)
+            or (destination.kind in {"control", "notice"}) != (destination.control_id is not None)
         ):
             raise PermissionError("This delivery is not owned by the bot Slack transport.")
         turn = await db.get(Turn, delivery.turn_id, populate_existing=True)
@@ -190,8 +194,9 @@ class BotSlackDelivery:
             from .models import User
             receipt = await db.get(Event, destination.control_id)
             actor = await db.get(User, turn.actor_id)
+            receipt_kind = "bot_slack_rejected" if destination.kind == "notice" else "bot_slack_control"
             if (
-                receipt is None or receipt.kind != "bot_slack_control" or receipt.turn_id != turn.id
+                receipt is None or receipt.kind != receipt_kind or receipt.turn_id != turn.id
                 or receipt.session_id != turn.session_id or actor is None
             ):
                 raise PermissionError("The bot control reply has no accepted command receipt.")
@@ -206,7 +211,15 @@ class BotSlackDelivery:
         assert source is not None
         thread, _ = await self.database.bot_slack_inputs.origin(db, authorized[0])
         if thread.session_id != turn.session_id:
-            raise PermissionError("Only the source thread publishes the bot's reply.")
+            root = await db.get(Session, thread.session_id, populate_existing=True)
+            child = await db.get(BotSession, turn.session_id)
+            if (
+                destination.kind == "result" or child is None or child.role != "child"
+                or child.audience != authorized[0].audience
+                or root is None or root.deleted or root.archived or (root.status == "stopped" and not reconcile)
+            ):
+                raise PermissionError("Only source-thread results and inherited child decisions can be published.")
+            await self.database.bot_execution.require_child(db, child)
         return destination
 
     async def credentials(self, delivery: Delivery, *, reconcile: bool = False) -> tuple[BotSlackApp, str]:

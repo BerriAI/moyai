@@ -41,10 +41,22 @@ Refreshing a healthy profile preserves running authority; changed or ineligible
 profiles fence it. Provider outages do not overwrite the last verified observation.
 Installation generation is rechecked after network reads.
 
-**The message/reply pump is not enabled yet.** Scheduling profile refresh, input
-attachments, rejected-input notices, deferred requests from children and
-coordinator lifecycle integration remain required. Unsupported commands fail
-explicitly rather than becoming ordinary model tasks. Bot inbox entries use `bot_pending`;
+Attachments reuse the existing verified Slack downloader, inspection cache,
+encrypted object storage, image previews and native attachment-copy tool. The
+bot's own SDK token reads file metadata; every read and final capture rechecks
+the signed source and sender. Audio originals are retained without invoking the
+legacy unmetered transcription path.
+
+Managed children return questions and approval requests to the original Slack
+thread. Targeted replies resume only that child under the original requester's
+authority. Stopping the root suppresses unsent child questions and prevents
+child resume. Invalid command notices use the existing delivery ledger and only
+an already-authorized task in the same thread; they create no model turn.
+
+**The message/reply pump is not enabled yet.** Scheduling input retries and
+profile refresh, and coordinator lifecycle integration remain required.
+Unsupported commands fail explicitly rather than becoming ordinary model tasks.
+Bot inbox entries use `bot_pending`;
 ordinary Slack pumps also exclude bot-marked deliveries. This remains local work
 in progress, not an available Slack bot experience or a feature-parity claim.
 

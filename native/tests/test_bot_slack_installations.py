@@ -30,6 +30,7 @@ async def slack_sdk(runtime, monkeypatch):
         rotation_entered=asyncio.Event(), rotation_release=asyncio.Event(), hold_rotation=False,
         messages=[], post_mode="confirmed", post_entered=asyncio.Event(), post_release=asyncio.Event(),
         profile_overrides={}, profile_entered=asyncio.Event(), profile_release=asyncio.Event(), hold_profile=False,
+        file_bytes=b"Verified local release notes.\n", file_overrides={}, file_error=None, downloads=0,
         channels={
             "CPUBLIC1": {"id": "CPUBLIC1", "name": "release-test", "is_member": False, "is_private": False},
             "GPRIVATE1": {"id": "GPRIVATE1", "name": "private-test", "is_member": False, "is_private": True},
@@ -72,6 +73,17 @@ async def slack_sdk(runtime, monkeypatch):
                 "profile": {"email": "admin@example.test", "real_name": "Verified sender"},
                 **state.profile_overrides,
             }})
+        if method == "files.info":
+            if state.file_error:
+                return web.json_response({"ok": False, "error": state.file_error})
+            return web.json_response({"ok": True, "file": {
+                "id": body["file"], "name": "notes.txt", "size": len(state.file_bytes), "mimetype": "text/plain",
+                "url_private_download": "https://files.slack.com/files-pri/TLOCAL01-FLOCAL01/notes.txt",
+                **state.file_overrides,
+            }})
+        if method == "download":
+            state.downloads += 1
+            return web.Response(body=state.file_bytes, content_type="application/octet-stream")
         if method == "conversations.list":
             return web.json_response({"ok": True, "channels": list(state.channels.values()),
                                       "response_metadata": {"next_cursor": ""}})
@@ -109,6 +121,7 @@ async def slack_sdk(runtime, monkeypatch):
     site = web.TCPSite(runner, "127.0.0.1", 0)
     await site.start()
     port = runner.addresses[0][1]
+    state.download_url = f"http://127.0.0.1:{port}/api/download"
     monkeypatch.setattr(runtime.database.bot_slack, "client", lambda token=None: AsyncWebClient(
         token=token, base_url=f"http://127.0.0.1:{port}/api/", proxy="", retry_handlers=[], timeout=2,
     ))
