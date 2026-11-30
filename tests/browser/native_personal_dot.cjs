@@ -115,7 +115,8 @@ for(const width of [1440,768,320])test(`Dot activity explains coverage and prese
   status:'completed',coverage:'partial',notified:false,
   explanation:'Some sources or results remain unchecked. No notification was published.',
   accounts:[{connection_id:'account-one',name:'Project inbox',provider:'gmail',read_status:'checked'},
-   {connection_id:'account-two',name:'Calendar',provider:'google_calendar',read_status:'selected'}],
+   {connection_id:'account-two',name:'Calendar',provider:'google_calendar',read_status:'selected'},
+   {connection_id:'account-three',name:'Quiet inbox',provider:'gmail',read_status:'unchanged'}],
   unavailable_account_count:0,deferred_account_count:3,
  }]};
  await page.route('**/api/dot/activity',route=>route.fulfill({json:activity}));
@@ -124,6 +125,7 @@ for(const width of [1440,768,320])test(`Dot activity explains coverage and prese
  const dialog=page.getByRole('dialog');
  await dialog.getByText(activity.checks[0].explanation,{exact:true}).waitFor();
  await dialog.getByText('Selected, read not confirmed',{exact:true}).waitFor();
+ await dialog.getByText('No mailbox changes',{exact:true}).waitFor();
  await dialog.getByText('3 enrolled accounts deferred to another check.',{exact:true}).waitFor();
  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
  await page.keyboard.press('Escape');

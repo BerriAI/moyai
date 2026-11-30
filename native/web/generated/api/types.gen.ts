@@ -4157,7 +4157,7 @@ export type DotCheckAccount = {
     /**
      * Read Status
      */
-    read_status: 'checked' | 'selected' | 'unknown';
+    read_status: 'checked' | 'unchanged' | 'selected' | 'unknown';
 };
 
 /**

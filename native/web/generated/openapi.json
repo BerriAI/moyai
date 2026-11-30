@@ -7516,6 +7516,7 @@
           "read_status": {
             "enum": [
               "checked",
+              "unchanged",
               "selected",
               "unknown"
             ],

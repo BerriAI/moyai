@@ -19,8 +19,8 @@ from moyai import product_schema as product
 expansion = expansion_fixture
 product_database = product_database_fixture
 
-FUTURE_FIRST = "2026-11-24-test-online-v39"
-FUTURE_SECOND = "2026-11-24-test-online-v40"
+FUTURE_FIRST = "2026-11-24-test-online-v40"
+FUTURE_SECOND = "2026-11-24-test-online-v41"
 NOTES = "moyai_online_test_notes"
 PG = pytest.mark.skipif(not os.getenv("MOYAI_TEST_POSTGRES"), reason="Disposable PostgreSQL required.")
 
@@ -85,6 +85,19 @@ def test_original_v22_plan_has_exact_historical_identity():
     )["digest"] == (
         "84cd528a35a78db3c1b71e270871ef127a7c71f5fccfa443c3cb3914e8e4607d"
     )
+
+
+@pytest.mark.parametrize(("schema", "expected"), [
+    ("native_online", "20af64030dfd1acab7da1df005570cc82e7a53d306ae1471b99ad4be6f0ac413"),
+    ("moyai_product_authority_regression_execution_schema",
+     "1a764e2acd058f1dcddfd3bdd99ced822be527de024d83879dc916869ee7340e"),
+])
+def test_original_v35_plan_has_exact_historical_identity(schema, expected):
+    value = online.plan("moyai", schema, "native-q", to_version=product.DOT_CANONICAL_ITEM_SCHEMA_VERSION)
+    assert value["digest"] == expected
+    assert "sync_probe" not in product.application_metadata(
+        schema, version=product.DOT_CANONICAL_ITEM_SCHEMA_VERSION,
+    ).tables[f"{schema}.moyai_dot_discovery_turns"].columns
 
 
 def test_frozen_prefixes_and_compiled_batches_are_stable(installed):

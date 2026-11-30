@@ -54,6 +54,8 @@ with workflow.unsafe.imports_passed_through():
     from .deployment_handoff import VERSION as DEPLOYMENT_HANDOFF_VERSION
     from .deployment_handoff import DeploymentHandoff
     from .dot_contracts import DotDecision, DotJudgment, DotResearch
+    from .dot_sync import VERSION as DOT_SYNC_VERSION
+    from .dot_sync import SyncInput
     from .failure_diagnostics import FAILURE_VERSION, capture_failure
     from .history_handoff import VERSION as HISTORY_VERSION
     from .history_handoff import AgentCheckpoint, CheckpointSave, HistoryHandoff, HistoryLimits
@@ -406,6 +408,36 @@ class TurnWorkflow(PydanticAIWorkflow):
                 )
             if prepared is None:
                 raise ValueError("Turn preparation returned no authorized input.")
+            if prepared.scope.discovery and resumed is None and workflow.patched(DOT_SYNC_VERSION):
+                synced = await workflow.execute_activity(
+                    "moyai_dot_sync_input_v1", prepared.scope, result_type=SyncInput,
+                    start_to_close_timeout=timedelta(minutes=10),
+                    schedule_to_close_timeout=timedelta(minutes=20),
+                    heartbeat_timeout=timedelta(seconds=30),
+                    retry_policy=RetryPolicy(maximum_attempts=2),
+                )
+                if synced.skip:
+                    # Use the normal acceptance and settlement path, including
+                    # Stop/consent fences and occurrence fairness. No agent runs.
+                    accepted = await workflow.execute_activity(
+                        "moyai_save_answer_v1", CompletedTurn(
+                            scope=prepared.scope,
+                            conversation=ConversationTypeAdapter.dump_json(Conversation(
+                                conversation_id=prepared.scope.conversation_id,
+                            )).decode(),
+                            output=DotJudgment(items=[], notify_observation=None, message="").model_dump_json(),
+                            workspace=None, usage={},
+                        ), result_type=bool, **CONTROL,
+                    )
+                    self.finished = True
+                    if not accepted:
+                        await workflow.execute_activity("moyai_stopped_turn_v1", args=[turn_id, None], **CONTROL)
+                        return {"turn_id": turn_id, "status": "stopped"}
+                    await workflow.execute_activity("moyai_save_computer_v1", args=[turn_id, None], **CONTROL)
+                    return {"turn_id": turn_id, "status": "completed"}
+                if synced.prompt:
+                    prepared.prompt += "\n\n" + synced.prompt
+                    prepared.scope.discovery_records = synced.records
             if keep_computer:
                 keepalive = asyncio.create_task(self.keep_computer_alive(prepared.scope))
             limits = await workflow.execute_activity(

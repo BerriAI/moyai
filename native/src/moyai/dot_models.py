@@ -78,6 +78,9 @@ class DotDiscoveryTurn(Base):
     # before judgment, so retries cannot acquire authority over newer edits.
     snapshot: Mapped[str | None] = mapped_column(Text, nullable=True)
     sources: Mapped[str] = mapped_column(Text)
+    # Encrypted per-turn probe plan. Candidate cursors become eligible only
+    # after successful publication of complete research; legacy turns stay NULL.
+    sync_probe: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
 class DotItem(Base):

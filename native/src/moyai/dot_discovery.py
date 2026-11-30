@@ -65,6 +65,9 @@ class DiscoverySnapshot(BaseModel):
     verified_closed: list[int]
     # Older snapshots did not distinguish selected accounts from successful reads.
     checked_accounts: list[str] | None = None
+    # Preserve the model's processing result separately from deferred accounts.
+    # Legacy bounded scans cannot bootstrap a provider synchronization baseline.
+    research_complete: bool | None = None
 
 
 class Discovery:
@@ -163,13 +166,21 @@ class Discovery:
             attention = await db.get(DotAttentionTurn, scope.turn_id)
             assert attention is not None
             research = DotResearch.model_validate_json(research_json)
+            research_complete = research.coverage == "complete"
+            from .dot_sync import evidence, unpack
+            sync = unpack(self.database, occurrence)
+            if sync is not None and datetime.now(UTC) - datetime.fromisoformat(sync.captured_at) > timedelta(minutes=15):
+                raise PermissionError("The host account reads expired. A fresh attention check is required.")
+            host_records = evidence(sync)
             accounts = {grant.id: account_key(grant) for grant in scope.grants}
             identities = [
-                validate_evidence(observation.evidence, conversation, scope.grants)[0]
+                validate_evidence(observation.evidence, conversation, scope.grants, host_records=host_records)[0]
                 for observation in research.observations
             ]
             for observation in research.observations:
-                for account, source, _ in validate_evidence(observation.evidence, conversation, scope.grants):
+                for account, source, _ in validate_evidence(
+                    observation.evidence, conversation, scope.grants, host_records=host_records,
+                ):
                     if account in scope.discovery_repositories and not source_allowed(source, scope.discovery_repositories[account]):
                         raise ValueError("Discovery evidence is outside the approved repositories.")
             if len({(account, source) for account, source, _ in identities}) != len(identities):
@@ -179,23 +190,42 @@ class Discovery:
                 for grant in scope.grants
                 for name in attention_reads(grant)
             }
-            checked: set[str] = set()
+            checked: set[str] = {
+                identity for identity, account in sync.accounts.items()
+                if account.state in {"read", "unchanged"}
+            } if sync is not None else set()
             partial = bool(await self.deferred_count(db, turn))
+            if sync is not None:
+                partial |= any(not account.complete for account in sync.accounts.values())
+            reads_incomplete = False
             for message in ConversationTypeAdapter.validate_json(conversation).messages:
                 for part in message.parts:
+                    if (
+                        isinstance(part, (ToolReturnPart, RetryPromptPart))
+                        and part.tool_name == "search_tools"
+                        and (isinstance(part, RetryPromptPart) or part.outcome != "success")
+                    ):
+                        # A complete host input cannot erase failed follow-up
+                        # discovery, even if the model still reports complete.
+                        partial = reads_incomplete = True
+                        continue
                     if not isinstance(part, (ToolReturnPart, RetryPromptPart)) or part.tool_name not in allowed:
                         continue
                     if isinstance(part, RetryPromptPart) or part.outcome != "success":
                         partial = True
+                        reads_incomplete = True
                     elif isinstance(part.content, dict) and part.content.get("dot_scan") is True:
-                        partial |= bool(
+                        incomplete = bool(
                             part.content.get("limited") or part.content.get("error")
                             or part.content.get("scanned") is not True
                         )
+                        partial |= incomplete
+                        reads_incomplete |= incomplete
                         if not part.content.get("error") and part.content.get("scanned"):
                             checked.add(allowed[part.tool_name])
                     else:
                         partial = True
+                        reads_incomplete = True
             if not checked:
                 research.coverage = "blocked"
             elif partial or checked != {grant.id for grant in scope.grants}:
@@ -227,6 +257,7 @@ class Discovery:
                     and verified_closed(observation.evidence[0], conversation, scope.grants)
                 ],
                 checked_accounts=sorted(checked),
+                research_complete=research_complete and not reads_incomplete,
             )
             payload = snapshot.model_dump_json()
             occurrence.snapshot = self.database.security.seal(payload)
@@ -238,6 +269,16 @@ class Discovery:
         """Caller holds the Dot publication fence. Return outcome and optional delivery."""
         occurrence = await db.get(DotDiscoveryTurn, turn.id)
         attention = await db.get(DotAttentionTurn, turn.id)
+        if occurrence is not None:
+            from .dot_sync import unpack, validate_quiet
+            sync = unpack(self.database, occurrence)
+            if sync is not None and sync.skip:
+                if DotJudgment.model_validate_json(output) != DotJudgment(
+                    items=[], notify_observation=None, message="",
+                ):
+                    raise PermissionError("An unchanged host check cannot publish model findings.")
+                await validate_quiet(self.database, db, turn, sync)
+                return "unchanged", None, None, None
         if occurrence is None or occurrence.snapshot is None or attention is None:
             raise PermissionError("Discovery has no validated research snapshot.")
         snapshot = DiscoverySnapshot.model_validate_json(self.database.security.unseal(occurrence.snapshot))
