@@ -388,7 +388,9 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
         app.include_router(product_billing_routes(runtime.product_billing, runtime=runtime))
     if runtime.product_automations is not None:
         from .automations.product_automations import routes as product_automation_routes
+        from .dot_calendar_watch import routes as calendar_watch_routes
         app.include_router(product_automation_routes(runtime.product_automations))
+        app.include_router(calendar_watch_routes(runtime.product_automations))
     from .product_routes import routes as product_routes
     app.include_router(product_routes(runtime, actor))
     app.include_router(settings_routes(runtime, actor))

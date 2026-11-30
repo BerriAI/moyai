@@ -169,3 +169,34 @@ pages; omit it from incremental `syncToken` requests; accept `nextSyncToken` onl
 on the final page; reconcile after HTTP 410. Google expands recurring events for
 the separate upcoming window. Provider errors, cancellation tombstones, pagination
 and truncation never become a false “no changes” result.
+
+## Host-owned watch channels
+
+`app/google_calendar_watch.py` wraps the official SDK's `events.watch` and
+`channels.stop`. The host persists the channel identity and random verification
+token before registering it. The helper performs no credential refresh,
+scheduling, callback admission or cursor advancement.
+
+The host receiver is `POST /hooks/dot/google-calendar`. It validates the stored
+channel token and resource ID, expiry, and increasing message number before
+queuing a change hint. Admission separately verifies current proactive consent,
+the account identity/revision, and the saved automation authority. No provider
+payload becomes a user instruction. See
+[Calendar change wakeups](dot-discovery.md#calendar-change-wakeups) for lifecycle,
+coalescing, recovery and rollout limits.
+
+The callback base defaults to `MOYAI_PUBLIC_URL`. A deployment with a private
+browser origin can set `MOYAI_CALENDAR_WATCH_PUBLIC_URL` to its separate HTTPS
+webhook origin (including any application base path). It does not change browser
+sign-in or authorize a public app deployment. The callback must use HTTPS, and its proxy must
+route this hook to the native coordinator (or standalone process). Any edge
+authentication service needs an exact exception for this provider-authenticated
+path; do not exempt all hooks. Loopback development without an HTTPS public
+URL continues polling. A provider-backed deployment must verify Google can reach
+the callback; local synthetic-provider tests do not establish public reachability.
+
+References:
+
+- [Google Calendar push notifications](https://developers.google.com/workspace/calendar/api/guides/push)
+- [Events.watch](https://developers.google.com/workspace/calendar/api/v3/reference/events/watch)
+- [Channels.stop](https://developers.google.com/workspace/calendar/api/v3/reference/channels/stop)

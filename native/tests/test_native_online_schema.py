@@ -28,6 +28,7 @@ from moyai.native_online_schema import (
 )
 from moyai.product_schema import (
     AUTOMATION_CHAT_SCHEMA_VERSION,
+    DOT_CALENDAR_WATCH_SCHEMA_VERSION,
     DOT_CANONICAL_ITEM_SCHEMA_VERSION,
     DOT_DISCOVERY_SCHEMA_VERSION,
     DOT_SLACK_SCHEMA_VERSION,
@@ -198,6 +199,7 @@ async def test_slack_web_expansion_preserves_existing_receipts(product_database)
     (SLACK_APPS_SCHEMA_VERSION, OAUTH_AUTHORIZATION_SCHEMA_VERSION),
     (OAUTH_AUTHORIZATION_SCHEMA_VERSION, DOT_CANONICAL_ITEM_SCHEMA_VERSION),
     (DOT_CANONICAL_ITEM_SCHEMA_VERSION, DOT_SYNC_PROBE_SCHEMA_VERSION),
+    (DOT_SYNC_PROBE_SCHEMA_VERSION, DOT_CALENDAR_WATCH_SCHEMA_VERSION),
 ])
 async def test_latest_expansions_match_runtime_and_preserve_receipts(product_database, before, target):
     product = product_database

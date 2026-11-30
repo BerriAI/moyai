@@ -80,7 +80,8 @@ SLACK_APPS_SCHEMA_VERSION = "2026-11-25-slack-apps-v33"
 OAUTH_AUTHORIZATION_SCHEMA_VERSION = "2026-11-25-oauth-authorization-v34"
 DOT_CANONICAL_ITEM_SCHEMA_VERSION = "2026-11-26-dot-canonical-items-v35"
 DOT_SYNC_PROBE_SCHEMA_VERSION = "2026-11-28-dot-sync-probe-v36"
-PRODUCT_SCHEMA_VERSION = DOT_SYNC_PROBE_SCHEMA_VERSION
+DOT_CALENDAR_WATCH_SCHEMA_VERSION = "2026-11-30-dot-calendar-watch-v37"
+PRODUCT_SCHEMA_VERSION = DOT_CALENDAR_WATCH_SCHEMA_VERSION
 RECEIPTS = "moyai_app_schema_versions"
 GRANT_TABLE = "moyai_product_turn_authority"
 GRANT_TRIGGER = "moyai_product_grant_immutable"
@@ -181,6 +182,7 @@ MIGRATIONS = (
     (OAUTH_AUTHORIZATION_SCHEMA_VERSION, frozenset()),
     (DOT_CANONICAL_ITEM_SCHEMA_VERSION, frozenset({"moyai_dot_canonical_items"})),
     (DOT_SYNC_PROBE_SCHEMA_VERSION, frozenset()),
+    (DOT_CALENDAR_WATCH_SCHEMA_VERSION, frozenset({"moyai_dot_calendar_watches"})),
 )
 
 # Existing tables can gain reviewed plain nullable columns without changing

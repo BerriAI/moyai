@@ -2785,6 +2785,16 @@ export type BrowserTabs = {
 };
 
 /**
+ * CalendarHintReceipt
+ */
+export type CalendarHintReceipt = {
+    /**
+     * Received
+     */
+    received: boolean;
+};
+
+/**
  * CapabilityUpdateEvent
  */
 export type CapabilityUpdateEvent = {
@@ -18262,6 +18272,22 @@ export type WebhookHooksAutomationsIdentityProviderPostResponses = {
      */
     202: unknown;
 };
+
+export type ReceiveDotCalendarHintData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/hooks/dot/google-calendar';
+};
+
+export type ReceiveDotCalendarHintResponses = {
+    /**
+     * Successful Response
+     */
+    200: CalendarHintReceipt;
+};
+
+export type ReceiveDotCalendarHintResponse = ReceiveDotCalendarHintResponses[keyof ReceiveDotCalendarHintResponses];
 
 export type EventHooksSlackPostData = {
     body?: never;

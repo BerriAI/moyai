@@ -161,10 +161,47 @@ again so a result waiting past it cannot publish as unchanged. Open/snoozed item
 and changed private context continue to bypass reuse.
 
 **Timing remains limited by the existing schedule and account rotation.** These
-deadlines invalidate reuse; they do not create earlier checks, push subscriptions
-or per-meeting reminders. Activity explains when unchanged provider state skipped
+deadlines invalidate reuse; they do not create earlier checks or exact reminders
+by themselves. Activity explains when unchanged provider state skipped
 the model and when Calendar timing required fresh research. Gmail-only histories
 retain their existing wording.
+
+## Calendar change wakeups
+
+On a deployment with an HTTPS public URL, the first admitted Calendar attention
+check registers Google `events.watch` channels for up to four readable calendars
+in its current list. Existing proactive account consent is the authority; users
+do not configure an extra reminder or webhook. Registration and renewal use the
+same owner-scoped token resolver, official Google SDK and tools-capacity activity
+as the account read. They add no Calendar write scope.
+
+Channels request a one-day lifetime. Ordinary checks renew channels with less
+than twelve hours remaining; the new receiver is committed before the previous
+channel is stopped. Registration intent, tokens and provider resource IDs are
+persisted before the provider call, with private fields encrypted. Ambiguous
+creation is bounded to two unexpired channels per calendar and authority
+generation. The initial `sync` callback does not run the model. A change arriving
+before the provider confirms the resource receives a retryable response.
+
+Verified change hints enter the existing canonical event inbox. Repeated
+deliveries and bursts coalesce; admission waits while another discovery check is
+running and rechecks the saved owner/account authority. It selects the changed
+account directly rather than waiting for its scheduled rotation. A thirty-second
+debounce and a six-event-checks-per-hour ceiling (or a lower configured limit)
+bound interruptions and model work. The ordinary discovery read, judgment,
+owner controls and notification delivery decide whether the user hears anything.
+The callback contains no event content and never advances a Calendar sync token.
+
+Scheduled checks remain the recovery path for missed callbacks, unavailable
+receivers, watch failures or expired channels. New calendars are found at the next
+ordinary account enumeration. Disconnecting, replacing, pausing or removing
+attention consent rejects the old channel locally; remote channels without usable
+credentials expire within their requested lifetime. This is not an exact
+per-meeting timer, a delivery guarantee, or Gmail Pub/Sub support.
+
+The channel table is native schema v37, with a frozen additive expansion. The V3
+input activity and workflow patch preserve replay of V1/V2 histories. Deploy with
+the normal versioned/drained worker procedure; old workers cannot execute V3.
 
 ## Reused infrastructure
 

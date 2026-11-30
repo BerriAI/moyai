@@ -53,6 +53,7 @@ SLACK_APPS_VERSION = "2026-11-25-slack-apps-v33"
 OAUTH_AUTHORIZATION_VERSION = "2026-11-25-oauth-authorization-v34"
 DOT_CANONICAL_ITEM_VERSION = "2026-11-26-dot-canonical-items-v35"
 DOT_SYNC_PROBE_VERSION = "2026-11-28-dot-sync-probe-v36"
+DOT_CALENDAR_WATCH_VERSION = "2026-11-30-dot-calendar-watch-v37"
 LEDGER = "moyai_native_online_migrations"
 ADDED = frozenset({"moyai_goals", "moyai_goal_turns", "moyai_goal_receipts"})
 PARENTS = ("moyai_sessions", "moyai_turns", "moyai_users")
@@ -428,6 +429,25 @@ def _dot_sync_probe_columns(metadata: MetaData, schema: str) -> None:
     )
 
 
+def _dot_calendar_watch_tables(metadata: MetaData, schema: str) -> None:
+    Table(
+        "moyai_dot_calendar_watches", metadata,
+        Column("id", String(36), primary_key=True),
+        Column("connection_id", String(36), ForeignKey(f"{schema}.moyai_connections.id"), nullable=False, index=True),
+        Column("automation_id", String(32), ForeignKey(f"{schema}.moyai_product_automation_bindings.id"), nullable=False),
+        Column("generation", Integer, nullable=False),
+        Column("connection_revision", Integer, nullable=False),
+        Column("account_key", String(64), nullable=False),
+        Column("calendar_key", String(64), nullable=False),
+        Column("content", Text, nullable=False),
+        Column("state", String(20), nullable=False),
+        Column("last_message", String(32), nullable=False),
+        Column("expires_at", String(40), nullable=False, index=True),
+        Column("created_at", String(40), nullable=False),
+        schema=schema,
+    )
+
+
 EXPANSIONS = (
     Expansion(FROM_VERSION, TO_VERSION, ADDED, (), _goal_tables),
     Expansion(TO_VERSION, AUTOMATION_CHAT_VERSION, frozenset({"moyai_product_automation_turns"}), (),
@@ -461,6 +481,8 @@ EXPANSIONS = (
               frozenset({"moyai_dot_canonical_items"}), (), _dot_canonical_item_tables),
     Expansion(DOT_CANONICAL_ITEM_VERSION, DOT_SYNC_PROBE_VERSION, frozenset(),
               (("moyai_dot_discovery_turns", "sync_probe"),), _dot_sync_probe_columns),
+    Expansion(DOT_SYNC_PROBE_VERSION, DOT_CALENDAR_WATCH_VERSION,
+              frozenset({"moyai_dot_calendar_watches"}), (), _dot_calendar_watch_tables),
 )
 
 

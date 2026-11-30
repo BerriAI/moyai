@@ -120,6 +120,9 @@ class Settings(BaseSettings):
     )
     secure_cookies: bool = Field(default=False, validation_alias="MOYAI_SECURE_COOKIES")
     public_url: str = Field(default="", validation_alias=AliasChoices("MOYAI_PUBLIC_URL", "PUBLIC_URL"))
+    calendar_watch_public_url: str = Field(
+        default="", max_length=2048, validation_alias="MOYAI_CALENDAR_WATCH_PUBLIC_URL",
+    )
     slack_signing_secret: SecretStr = Field(default=SecretStr(""), validation_alias="SLACK_SIGNING_SECRET")
     slack_bot_token: SecretStr = Field(default=SecretStr(""), validation_alias="SLACK_BOT_TOKEN")
     slack_team_id: str = Field(default="", validation_alias="SLACK_TEAM_ID")
@@ -152,6 +155,22 @@ class Settings(BaseSettings):
             # Accessing port also rejects malformed and out-of-range ports.
             _ = parsed.port
         return values
+
+    @field_validator("calendar_watch_public_url")
+    @classmethod
+    def calendar_receiver_origin(cls, value: str) -> str:
+        if value:
+            from app.public_url import base_path
+
+            parsed = urlsplit(value)
+            if (
+                parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password
+                or parsed.query or parsed.fragment or "\\" in value
+            ):
+                raise ValueError("Calendar webhook origins require HTTPS without credentials, query or fragment.")
+            _ = parsed.port
+            base_path(value)
+        return value
 
     @model_validator(mode="after")
     def tracing_configuration(self) -> Settings:
