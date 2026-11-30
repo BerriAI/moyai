@@ -112,6 +112,10 @@ for (const theme of ["dark", "light"]) for (const width of [1440, 768, 320]) {
     const dialog = page.getByRole("dialog", { name: "Add person", exact: true });
     await dialog.getByLabel("Sign-in email", { exact: true }).fill("existing-individual-account@example.test");
     assert.ok(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+    assert.ok(await dialog.evaluate(el => {
+      const rect = el.getBoundingClientRect();
+      return rect.left >= 0 && rect.right <= innerWidth + 1;
+    }));
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
     if (width === 320) assert.ok(await dialog.getByLabel("Sign-in email", { exact: true })
       .evaluate(el => parseFloat(getComputedStyle(el).fontSize) >= 16));
