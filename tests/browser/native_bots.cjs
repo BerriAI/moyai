@@ -13,6 +13,10 @@ async function open(t, route = "bots/bot-one/general", width = 1440, theme = "da
   const state = {
     status: 200, writes: [], instructions: "Ask before publishing.",
     models: { coordinator_model: "test", child_model: null, available_models: ["test", "coordinator", "child"] },
+    work: { items: [
+      { session_id: "root-chat", title: "Release helper", role: "coordinator", status: "idle", created_at: "2026-11-28T12:00:00Z", updated_at: "2026-11-30T12:00:00Z" },
+      { session_id: "child-chat", title: "Choose release color", role: "child", status: "waiting", created_at: "2026-11-29T12:00:00Z", updated_at: "2026-11-30T12:00:00Z" },
+    ], next_cursor: null },
     memoryScope: "a".repeat(64),
     history: { items: [
       { session_id: "new-chat", title: "Release helper", created_at: "2026-11-30T12:00:00Z", current: true },
@@ -48,6 +52,16 @@ async function open(t, route = "bots/bot-one/general", width = 1440, theme = "da
     const url = new URL(request.request().url()), method = request.request().method();
     const json = (data, status = state.status) => request.fulfill({ status, json: data });
     if (state.status !== 200) return json({ detail: state.status === 403 ? "Access removed." : "Temporarily unavailable." });
+    if (url.pathname.endsWith("/work")) {
+      if (state.workError) return json({ detail: "Work could not be loaded." }, state.workError);
+      const view = url.searchParams.get("view");
+      const result = structuredClone(url.searchParams.get("before") ? state.olderWork : state.work);
+      result.items = result.items.filter(item => view === "waiting" ? item.status === "waiting"
+        : view === "active" ? ["queued", "starting", "running", "saving", "stopping"].includes(item.status)
+        : view === "inactive" ? ["idle", "failed", "stopped"].includes(item.status) : true);
+      if (state.workGate) await state.workGate;
+      return json(result);
+    }
     if (url.pathname.endsWith("/history")) {
       const result = url.searchParams.get("before") ? state.olderHistory : state.history;
       if (state.historyGate) await state.historyGate;
@@ -146,7 +160,7 @@ async function open(t, route = "bots/bot-one/general", width = 1440, theme = "da
     return json(state.bot);
   });
   await page.goto(fixture.base + "/#" + route);
-  await page.getByRole("heading", { name: route === "bots" ? "Bots" : route.endsWith("/history") ? "Chat history" : route.endsWith("/memory") ? "Memory" : route.endsWith("/models") ? "Agent models" : route.endsWith("/slack") ? "Slack" : /\/(?:access|sharing)$/.test(route) ? "Sharing" : "General", exact: true }).waitFor();
+  await page.getByRole("heading", { name: route === "bots" ? "Bots" : route.endsWith("/work") ? "Work" : route.endsWith("/history") ? "Chat history" : route.endsWith("/memory") ? "Memory" : route.endsWith("/models") ? "Agent models" : route.endsWith("/slack") ? "Slack" : /\/(?:access|sharing)$/.test(route) ? "Sharing" : "General", exact: true }).waitFor();
   return { page, state };
 }
 
@@ -199,6 +213,7 @@ test("Chat history pages through stable cursors and clears after permission loss
   await page.getByRole("alert").filter({ hasText: "permission to read" }).waitFor();
   assert.equal(await page.getByRole("link", { name: /Previous chat/ }).count(), 0);
   assert.equal(await page.getByRole("link", { name: "Chat history", exact: true }).count(), 0);
+  assert.equal(await page.getByRole("link", { name: "Work", exact: true }).count(), 0);
 });
 
 for (const width of [1440, 768, 320]) for (const theme of ["dark", "light"]) {
@@ -622,6 +637,87 @@ for (const theme of ["dark", "light"]) for (const width of [1440, 768, 320]) tes
   await page.keyboard.press("Escape");
   await list.waitFor({ state: "hidden" });
   await page.waitForFunction(el => el === document.activeElement, await child.elementHandle());
+});
+
+test("bot work filters, refreshes, paginates and links to exact sessions", async t => {
+  const { page, state } = await open(t, "bots/bot-one/work");
+  const list = page.getByRole("list", { name: "Bot work", exact: true });
+  await list.getByRole("link", { name: /Choose release color/ }).waitFor();
+  assert.equal(await list.getByRole("link", { name: /Choose release color/ }).getAttribute("href"), "#child-chat");
+  await page.getByRole("button", { name: "Needs input", exact: true }).click();
+  await list.getByRole("link", { name: /Choose release color/ }).waitFor();
+  assert.equal(await list.getByRole("link", { name: /Release helper/ }).count(), 0);
+  await page.getByRole("button", { name: "Active", exact: true }).click();
+  await page.getByRole("heading", { name: "No active work" }).waitFor();
+  await page.getByRole("button", { name: "Show all work" }).click();
+  state.work.next_cursor = "page-one";
+  state.olderWork = { items: [{ ...state.work.items[1], session_id: "older-chat", title: "Earlier work", status: "failed" }], next_cursor: null };
+  await page.getByRole("button", { name: "Refresh work" }).click();
+  await page.getByRole("button", { name: "Older sessions" }).click();
+  await list.getByRole("link", { name: /Earlier work/ }).waitFor();
+  assert.equal(await list.getByRole("link", { name: /Choose release color/ }).count(), 0);
+  await page.getByRole("button", { name: "Needs input", exact: true }).click();
+  await list.getByRole("link", { name: /Choose release color/ }).waitFor();
+  assert.equal(await page.getByRole("button", { name: "Newer sessions" }).count(), 0);
+  state.work.items[1].status = "idle";
+  await page.getByRole("button", { name: "Refresh work" }).click();
+  await page.getByRole("heading", { name: "No sessions need input" }).waitFor();
+  assert.equal(state.writes.length, 0);
+});
+
+test("bot work recovers errors and rejects late content after access loss", async t => {
+  const { page, state } = await open(t, "bots/bot-one/work");
+  const list = page.getByRole("list", { name: "Bot work", exact: true });
+  await list.waitFor();
+  state.workError = 503;
+  await page.getByRole("button", { name: "Refresh work" }).click();
+  await page.getByRole("alert").filter({ hasText: "Work could not be loaded." }).waitFor();
+  await list.waitFor();
+  state.workError = null;
+  await page.getByRole("button", { name: "Retry", exact: true }).click();
+  await page.getByRole("alert").waitFor({ state: "hidden" });
+  let release;
+  state.workGate = new Promise(resolve => { release = resolve; });
+  await page.getByRole("button", { name: "Refresh work" }).click();
+  state.bot.permissions.can_use = false;
+  await refresh(page);
+  await page.getByRole("alert").filter({ hasText: "do not have permission" }).waitFor();
+  release();
+  assert.equal(await list.count(), 0);
+  assert.equal(await page.getByRole("link", { name: "Work", exact: true }).count(), 0);
+});
+
+test("bot work clears on endpoint denial and keeps cursor recovery reachable", async t => {
+  const { page, state } = await open(t, "bots/bot-one/work");
+  state.work.next_cursor = "page-one";
+  state.olderWork = { items: [], next_cursor: null };
+  await page.getByRole("button", { name: "Refresh work" }).click();
+  await page.getByRole("button", { name: "Older sessions" }).click();
+  state.workError = 404;
+  await page.getByRole("button", { name: "Refresh work" }).click();
+  await page.getByRole("alert").filter({ hasText: "Work could not be loaded." }).waitFor();
+  assert.equal(await page.getByRole("list", { name: "Bot work", exact: true }).count(), 0);
+  state.workError = null;
+  await page.getByRole("button", { name: "Newest sessions" }).click();
+  await page.getByRole("list", { name: "Bot work", exact: true }).getByRole("link", { name: /Choose release color/ }).waitFor();
+});
+
+for (const theme of ["dark", "light"]) for (const width of [1440, 768, 320]) test(`bot work fits at ${width}px in ${theme}`, async t => {
+  const { page, state } = await open(t, "bots/bot-one/work", width, theme);
+  state.work.items[1].title = "Long-session-name-".repeat(20);
+  await page.getByRole("button", { name: "Refresh work" }).click();
+  await page.getByRole("list", { name: "Bot work", exact: true }).getByRole("link", { name: /Long-session-name/ }).waitFor();
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  assert.equal(await page.getByRole("navigation", { name: "Bot settings", exact: true }).evaluate(el => el.scrollWidth <= el.clientWidth), true);
+  const active = page.getByRole("button", { name: "Active", exact: true });
+  await active.focus();
+  await page.keyboard.press("Enter");
+  await page.getByRole("heading", { name: "No active work" }).waitFor();
+  await page.waitForFunction(el => el === document.activeElement, await active.elementHandle());
+  if (process.env.MOYAI_UI_CAPTURE_DIR) {
+    await fs.mkdir(process.env.MOYAI_UI_CAPTURE_DIR, { recursive: true });
+    await page.screenshot({ path: path.join(process.env.MOYAI_UI_CAPTURE_DIR, `bot-work-${width}-${theme}.png`), fullPage: true });
+  }
 });
 
 for (const theme of ["dark", "light"]) for (const width of [1440, 768, 320]) test(`Slack setup and channel dialogs fit at ${width}px in ${theme}`, async t => {

@@ -3425,6 +3425,50 @@ export type BotSummary = {
 };
 
 /**
+ * BotWorkItem
+ */
+export type BotWorkItem = {
+    /**
+     * Created At
+     */
+    created_at: string;
+    /**
+     * Role
+     */
+    role: 'coordinator' | 'child';
+    /**
+     * Session Id
+     */
+    session_id: string;
+    /**
+     * Status
+     */
+    status: 'idle' | 'queued' | 'starting' | 'running' | 'saving' | 'stopping' | 'waiting' | 'failed' | 'stopped';
+    /**
+     * Title
+     */
+    title: string;
+    /**
+     * Updated At
+     */
+    updated_at: string;
+};
+
+/**
+ * BotWorkList
+ */
+export type BotWorkList = {
+    /**
+     * Items
+     */
+    items: Array<BotWorkItem>;
+    /**
+     * Next Cursor
+     */
+    next_cursor: string | null;
+};
+
+/**
  * BrowserActionResult
  */
 export type BrowserActionResult = {
@@ -14520,6 +14564,49 @@ export type GetBotSlackSetupResponses = {
 };
 
 export type GetBotSlackSetupResponse = GetBotSlackSetupResponses[keyof GetBotSlackSetupResponses];
+
+export type ListBotWorkData = {
+    body?: never;
+    path: {
+        /**
+         * Bot Id
+         */
+        bot_id: string;
+    };
+    query?: {
+        /**
+         * View
+         */
+        view?: 'all' | 'active' | 'waiting' | 'inactive';
+        /**
+         * Before
+         */
+        before?: string | null;
+        /**
+         * Limit
+         */
+        limit?: number;
+    };
+    url: '/api/bots/{bot_id}/work';
+};
+
+export type ListBotWorkErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ListBotWorkError = ListBotWorkErrors[keyof ListBotWorkErrors];
+
+export type ListBotWorkResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotWorkList;
+};
+
+export type ListBotWorkResponse = ListBotWorkResponses[keyof ListBotWorkResponses];
 
 export type ListConnectionsData = {
     body?: never;

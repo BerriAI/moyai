@@ -25,8 +25,11 @@ from .bot_contracts import (
     BotSettings,
     BotSharing,
     BotSummary,
+    BotWorkFilter,
+    BotWorkList,
 )
 from .bot_memory_library import BotMemoryLibrary
+from .bot_work import list_work
 from .contracts import NewMessage
 from .models import User
 
@@ -47,6 +50,14 @@ def routes(runtime, actor) -> APIRouter:
         limit: int = Query(default=50, ge=1, le=100), user: User = Depends(actor),
     ) -> BotChatHistory:
         return await runtime.database.bot_execution.history(user, bot_id, before=before, limit=limit)
+
+    @router.get("/api/bots/{bot_id}/work", operation_id="listBotWork")
+    async def work(
+        bot_id: str, view: BotWorkFilter = "all",
+        before: str | None = Query(default=None, min_length=1, max_length=36),
+        limit: int = Query(default=50, ge=1, le=100), user: User = Depends(actor),
+    ) -> BotWorkList:
+        return await list_work(runtime.database, user, bot_id, view=view, before=before, limit=limit)
 
     @router.post("/api/bots/{bot_id}/messages", status_code=202, operation_id="createBotMessage")
     async def message(bot_id: str, body: NewMessage, request: Request, user: User = Depends(actor)) -> TurnView:

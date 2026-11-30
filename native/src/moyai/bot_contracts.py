@@ -81,6 +81,24 @@ class BotChatHistory(BotOutput):
     next_cursor: str | None
 
 
+BotWorkFilter = Literal["all", "active", "waiting", "inactive"]
+BotWorkStatus = Literal["idle", "queued", "starting", "running", "saving", "stopping", "waiting", "failed", "stopped"]
+
+
+class BotWorkItem(BotOutput):
+    session_id: str
+    title: str
+    role: Literal["coordinator", "child"]
+    status: BotWorkStatus
+    created_at: str
+    updated_at: str
+
+
+class BotWorkList(BotOutput):
+    items: list[BotWorkItem]
+    next_cursor: str | None
+
+
 class BotSettings(BotOutput):
     bot: BotSummary
     instructions: str

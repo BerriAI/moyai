@@ -74,3 +74,21 @@ async def test_restart_and_input_serialize_without_admitting_work_to_the_retired
             assert (await db.get(Turn, raced.id)).status == "stopped"
     current = await database.bot_execution.open(actor, bot.id)
     assert current.id != old.id
+
+
+async def test_bot_work_projects_real_queue_state_and_pages_without_private_checkpoints(postgres_database):
+    from moyai.bot_work import list_work
+
+    database, actor = postgres_database
+    bot = (await create(SimpleNamespace(database=database), actor)).bot
+    parent = await database.bot_execution.submit(actor, bot.id, NewMessage(prompt="Task", request_key="root"))
+    page = await list_work(database, actor, bot.id, view="active", before=None, limit=1)
+    assert [(row.session_id, row.status) for row in page.items] == [(parent.session_id, "queued")]
+    await database.claim_next()
+    prepared = await database.admission.prepare(parent.id)
+    child = await DelegationService(database).start(prepared.scope, "child", "Bounded work")
+    page = await list_work(database, actor, bot.id, view="all", before=None, limit=1)
+    assert page.items[0].session_id == child["session_id"] and page.items[0].status == "queued"
+    older = await list_work(database, actor, bot.id, view="active", before=page.next_cursor, limit=1)
+    assert older.items[0].session_id == parent.session_id and older.next_cursor is None
+    assert (await list_work(database, actor, bot.id, view="waiting", before=None, limit=50)).items == []

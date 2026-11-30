@@ -89,3 +89,9 @@
 }
 .bot-history-row { color: var(--ui-foreground); text-decoration: none; }
 .bot-history-row:focus-visible { outline: 2px solid var(--ui-primary); outline-offset: 2px; }
+.bot-work-filters { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 20px; }
+.bot-work-list { list-style: none; margin: 0; padding: 0; border: 1px solid var(--ui-border); border-radius: 8px; }
+.bot-work-list li + li { border-top: 1px solid var(--ui-border); }
+.bot-work-status { font-size: 12px; }
+.bot-work-status[data-status="waiting"] { color: var(--ui-warning); }
+.bot-work-status[data-status="failed"] { color: var(--ui-danger); }
