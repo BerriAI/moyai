@@ -134,7 +134,7 @@ class BotSlackControls:
             if root.status == "stopped" and not task_control:
                 raise PermissionError("The main task was stopped. Its child can only report status or stop.")
             await self.database.bot_execution.require_child(db, child)
-        session = await self.database.execution_session(db, turn.session_id, actor)
+        session = await self.database.execution_session(db, turn.session_id, actor, turn=turn)
         return session, turn, authority, message
 
     async def consume(

@@ -21,6 +21,7 @@ from .bot_authority import (
     BotExecutionAuthority,
     BotMemoryScope,
     BotPeerSource,
+    BotPromiseSource,
     BotSlackSource,
 )
 from .bot_contracts import BotChatHistory, BotChatRecord, BotConversation
@@ -161,7 +162,7 @@ class BotExecution:
             await self.database.bots.require(db, actor, link.bot_id, "use")
         return link
 
-    async def peer_input_session(self, db: AsyncSession, actor: User, admitted: AdmittedBotInput) -> Session:
+    async def source_input_session(self, db: AsyncSession, actor: User, admitted: AdmittedBotInput) -> Session:
         """Use the adapter's unbound receipt while native admission creates its turn.
 
         This is internal to admission. Fresh human reads always use
@@ -174,15 +175,21 @@ class BotExecution:
         session = await db.get(Session, admitted.session_id)
         link = await db.get(BotSession, admitted.session_id)
         if (
-            saved.peer is None or receipt is None or receipt.turn_id is not None
+            (saved.peer is None) == (saved.slack is None) or receipt is None or receipt.turn_id is not None
             or receipt.sender_id != actor.id or receipt.bot_id != saved.bot_id
-            or receipt.source not in {"peer", "delegation", "approval"}
+            or receipt.source not in {"peer", "slack", "delegation", "approval", "promise"}
+            or (receipt.source == "peer" and saved.peer is None)
+            or (receipt.source == "slack" and saved.slack is None)
+            or (receipt.source == "promise" and saved.promise is None)
             or session is None or session.deleted or session.archived
             or session.owner_id != saved.payer_id or session.surface != "bot" or session.visibility != "private"
             or link is None or link.bot_id != saved.bot_id or link.audience != saved.session_audience
         ):
-            raise PermissionError("This bot input has no pending peer admission.")
-        await authorize_source(self.database, db, actor.id, saved, frozenset())
+            raise PermissionError("This bot input has no pending source admission.")
+        if saved.peer is not None:
+            await authorize_source(self.database, db, actor.id, saved, frozenset())
+        else:
+            await self.database.bot_slack_inputs.authorize(db, saved, actor)
         return session
 
     async def conversation(self, db: AsyncSession, actor: User, session_id: str) -> BotConversation:
@@ -313,8 +320,9 @@ class BotExecution:
 
     async def capture(
         self, db: AsyncSession, actor: User, bot: Bot, session: Session, body: NewMessage, *,
-        source: Literal["web", "slack", "automation", "peer"], fingerprint: str,
+        source: Literal["web", "slack", "automation", "peer", "promise"], fingerprint: str,
         slack: BotSlackSource | None = None, peer: BotPeerSource | None = None,
+        promise: BotPromiseSource | None = None, ceiling: BotExecutionAuthority | None = None,
     ) -> AdmittedBotInput:
         """Capture bot configuration and grants after the adapter admits its source."""
         from .bot_usage import BotBudgetReached, BotUsageService
@@ -335,15 +343,20 @@ class BotExecution:
                 slack.installation_id, slack.installation_generation, slack.team_id, slack.channel_id,
             )
         session_audience = "web" if conversation_scope == "bot" else audience
+        if (source == "promise") != (promise is not None and ceiling is not None):
+            raise PermissionError("Promise input requires its saved source and resource ceiling.")
+        if source != "promise" and (promise is not None or ceiling is not None):
+            raise PermissionError("Ordinary input cannot replace its admitted resource selection.")
+        slack_source = source == "slack" or (source == "promise" and slack is not None)
         if (
-            (source != "slack") != (slack is None) or link.audience != session_audience
-            or (source != "slack") != (audience == "web")
+            (not slack_source) != (slack is None) or link.audience != session_audience
+            or (not slack_source) != (audience == "web")
             or (slack is not None and conversation_scope == "bot" and slack.session_id != session.id)
         ):
             raise PermissionError("The bot input source does not match its conversation.")
         if (source == "peer") != (peer is not None):
             raise PermissionError("Peer input requires its original bot provenance.")
-        resources = await self.database.bot_resources.capture(db, bot.id, audience=audience)
+        resources = ceiling.resources if ceiling else await self.database.bot_resources.capture(db, bot.id, audience=audience)
         resolved = await self.database.bot_resources.resolve(db, bot.id, resources, audience=audience)
         receipt = BotInputReceipt(
             id=new_id(), bot_id=bot.id, sender_id=actor.id, source=source,
@@ -359,9 +372,10 @@ class BotExecution:
             payer_id=state.payer_id, payer_auth_version=state.payer_auth_version,
             payer_product_grant=await self.payer(db, state), resources=resources,
             audience=audience, slack=slack, child_model=child_model or coordinator_model,
-            peers=await self.database.bot_peers.capture(db, bot.id, audience=audience), peer=peer,
+            peers=ceiling.peers if ceiling else await self.database.bot_peers.capture(db, bot.id, audience=audience), peer=peer,
             memory_scope=await self.memory_scope(db, bot.id),
             conversation_scope=conversation_scope,
+            promise=promise,
         )
         instructions = json.dumps({
             "name": bot.name, "purpose": bot.description,
@@ -402,7 +416,7 @@ class BotExecution:
             authority=self.database.security.seal(AUTHORITY.dump_json(admitted.authority)),
             instructions=self.database.security.seal(admitted.instructions),
         ))
-        if admitted.authority.slack is not None:
+        if admitted.authority.slack is not None and admitted.authority.promise is None:
             from .bot_slack_models import BotSlackTurnRoute, BotSlackTurnSource
             db.add(BotSlackTurnSource(
                 turn_id=turn.id, inbox_id=admitted.authority.slack.inbox_id,
@@ -469,6 +483,8 @@ class BotExecution:
             or session.visibility != "private" or session.deleted or session.archived
         ):
             raise PermissionError("The bot's original input and session authority do not match.")
+        if authority.promise is not None and receipt.source not in {"promise", "approval", "delegation"}:
+            raise PermissionError("An ordinary input cannot acquire promise execution authority.")
         if receipt.source == "web":
             if (
                 receipt.parent_turn_id is not None or link.audience != "web"
@@ -479,6 +495,8 @@ class BotExecution:
                 await self.require_child(db, link)
             elif link.role != "coordinator":
                 raise PermissionError("This bot conversation does not accept web input.")
+        elif receipt.source == "promise":
+            await self.database.bot_promises.wakes.saved(db, turn, authority, receipt, link)
         elif receipt.source == "automation":
             from .automations.product_automation_models import (
                 ProductAutomationOccurrence,
@@ -569,17 +587,18 @@ class BotExecution:
             raise PermissionError("The bot's admitted memory scope changed.")
         if saved.conversation_scope != await self.conversation_scope(db, bot.id):
             raise PermissionError("The bot's admitted conversation scope changed.")
+        await self.database.bot_promises.wakes.authorize(db, turn, saved)
         if saved.peer is not None:
             from .bot_peer_execution import authorize_source
             await authorize_source(self.database, db, turn.actor_id, saved, peer_ancestors | {turn.id})
+        elif saved.slack is not None:
+            await self.database.bot_slack_inputs.authorize(db, saved, sender)
         else:
             permissions = await self.database.bots.permissions(db, bot, sender)
             if not permissions.can_use:
                 raise PermissionError("The original sender can no longer use this bot.")
         if await self.payer(db, state) != saved.payer_product_grant:
             raise PermissionError("The bot's original billing authority changed.")
-        if saved.slack is not None:
-            await self.database.bot_slack_inputs.authorize(db, saved, sender)
         grants = [item.grant for item in await self.database.bot_resources.resolve(
             db, bot.id, saved.resources, audience=saved.audience,
         )]

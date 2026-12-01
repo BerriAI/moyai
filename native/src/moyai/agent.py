@@ -50,6 +50,9 @@ from .bot_instructions import BotInstructions
 from .bot_memory import BotAwareMemory, BotMemoryStore
 from .bot_memory_files import BotMemoryFiles
 from .bot_peer_tools import BotPeerTools
+from .bot_promise_tools import BotPromiseTools
+from .bot_slack_message_tools import BotSlackMessages
+from .bot_task_tools import BotTaskTools
 from .bot_template_tools import BotTemplateTools
 from .browser import browser_capability
 from .browser_login import BrowserLogin
@@ -88,7 +91,8 @@ if not PACKAGE_ROOT.is_dir():
     PACKAGE_ROOT = Path(__file__).resolve().parents[2]
 READ_TOOLS = ["read_file", "list_files", "grep", "read_memory", "search_memory", "read_plan",
               "search_conversation_history", "private_history_search", "private_history_read",
-              "bot_memory_list", "bot_memory_read", "bot_memory_search"]
+              "bot_memory_list", "bot_memory_read", "bot_memory_search",
+              "bot_slack_lookup", "bot_slack_message_status"]
 PLAN_TOOLS = {
     "write_plan", "read_plan", "add_task", "update_task_status", "update_task_statuses",
     "remove_task", "add_subtask", "set_dependency", "get_available_tasks",
@@ -420,6 +424,8 @@ def make_agent(
             BotInstructions(database),
             BotInboxTools(database),
             BotPeerTools(database),
+            BotTaskTools(database),
+            BotPromiseTools(database),
             DotInstructions(database),
             DotTools(database, dot_automations),
             InteractiveDelegation(database),
@@ -473,6 +479,7 @@ def make_agent(
                 "retry_policy": RetryPolicy(maximum_attempts=3, initial_interval=timedelta(seconds=1)),
             }),
             BotTemplateTools(database),
+            BotSlackMessages(database),
             durability,
         ],
     )

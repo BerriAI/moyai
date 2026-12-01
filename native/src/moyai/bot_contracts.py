@@ -147,6 +147,17 @@ class BotModelsEdit(BotInput):
     child_model: str | None = Field(max_length=200)
 
 
+class BotAutomationPolicyView(BotOutput):
+    bot_id: str
+    revision: int
+    auto_approve: bool
+
+
+class BotAutomationPolicyEdit(BotInput):
+    revision: int = Field(ge=1)
+    auto_approve: bool
+
+
 class BotMemoryFiles(BotOutput):
     scope_id: str
     memory_scope: Literal["audience", "bot"]

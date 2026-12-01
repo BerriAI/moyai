@@ -17,6 +17,8 @@ from .bot_access_contracts import (
 )
 from .bot_access_requests import BotAccessRequestsService
 from .bot_contracts import (
+    BotAutomationPolicyEdit,
+    BotAutomationPolicyView,
     BotChatHistory,
     BotConnectionAccess,
     BotConnectionAdd,
@@ -64,11 +66,15 @@ from .models import User
 
 
 def routes(runtime, actor) -> APIRouter:
+    from .bot_promise_routes import routes as promise_routes
     from .bot_secrets import routes as secret_routes
+    from .bot_task_routes import routes as task_routes
     from .bot_template_routes import routes as template_routes
 
     router = APIRouter()
     router.include_router(secret_routes(runtime, actor))
+    router.include_router(task_routes(runtime, actor))
+    router.include_router(promise_routes(runtime, actor))
     router.include_router(template_routes(runtime, actor))
     bots = runtime.database.bots
     resources = runtime.database.bot_resources
@@ -304,6 +310,20 @@ def routes(runtime, actor) -> APIRouter:
     @router.get("/api/bots/{bot_id}/models", operation_id="getBotModels")
     async def models(bot_id: str, user: User = Depends(actor)) -> BotModels:
         return await bots.models(user, bot_id)
+
+    @router.get("/api/bots/{bot_id}/automation-policy", operation_id="getBotAutomationPolicy")
+    async def automation_policy(
+        bot_id: UUID, response: Response, user: User = Depends(actor),
+    ) -> BotAutomationPolicyView:
+        response.headers["Cache-Control"] = "no-store"
+        return await bots.automation_policy(user, str(bot_id))
+
+    @router.put("/api/bots/{bot_id}/automation-policy", operation_id="setBotAutomationPolicy")
+    async def set_automation_policy(
+        bot_id: UUID, body: BotAutomationPolicyEdit, response: Response, user: User = Depends(actor),
+    ) -> BotAutomationPolicyView:
+        response.headers["Cache-Control"] = "no-store"
+        return await bots.set_automation_policy(user, str(bot_id), body)
 
     @router.put("/api/bots/{bot_id}/models", operation_id="setBotModels")
     async def set_models(bot_id: str, body: BotModelsEdit, user: User = Depends(actor)) -> BotModels:

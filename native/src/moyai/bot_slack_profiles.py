@@ -82,7 +82,27 @@ class BotSlackProfiles:
             thread = await self.database.bot_slack_inputs.thread(db, app, message)
             if bot is None or bot.state != "active" or not host.accepts(message.source, subscribed=thread is not None):
                 return
-            source_id = f"slack:{message.origin['team_id']}:{message.origin['user_id']}"
+        await self.refresh_user(
+            saved.bot_id, saved.installation_id, saved.generation,
+            message.origin["team_id"], message.origin["user_id"], force=force,
+        )
+
+    async def refresh_user(
+        self, bot_id: str, installation_id: str, generation: int, team_id: str, user_id: str,
+        *, force: bool = False,
+    ) -> None:
+        """Refresh one identity through this bot's installation, without fabricating ingress.
+
+        Callers own input/output authorization. This only records a provider
+        observation through the canonical identity writer; it grants no access.
+        """
+        if not self.database.product_authority_enabled:
+            return
+        identity = self.database._identity()
+        if not identity.settings.slack_identity_linking_enabled:
+            raise HTTPException(403, "Slack identity linking is disabled.")
+        async with self.database.sessions() as db:
+            source_id = f"slack:{team_id}:{user_id}"
             row = (await db.execute(text(
                 f"SELECT * FROM {identity._table('users')} WHERE id=:id AND kind='slack'",
             ), {"id": source_id})).mappings().first()
@@ -96,8 +116,8 @@ class BotSlackProfiles:
 
         async def credentials():
             async with self.database.sessions.begin() as db:
-                current = await self.database.bot_slack._app(db, saved.bot_id, lock=True)
-                if current.id != saved.installation_id or current.generation != saved.generation:
+                current = await self.database.bot_slack._app(db, bot_id, lock=True)
+                if current.id != installation_id or current.generation != generation:
                     raise PermissionError("The Slack installation changed before profile refresh.")
                 token = await self.database.bot_slack.token(db, current)
                 installed = self.database.bot_slack.installed(current)
@@ -108,7 +128,7 @@ class BotSlackProfiles:
         token = await finish(asyncio.create_task(credentials()))
         checked = datetime.now(UTC).isoformat()
         try:
-            result = await self.database.bot_slack.client(token).users_info(user=message.origin["user_id"])
+            result = await self.database.bot_slack.client(token).users_info(user=user_id)
         except SlackApiError as error:
             if (
                 error.response.status_code >= 500 or error.response.status_code == 429
@@ -123,10 +143,10 @@ class BotSlackProfiles:
             result = error.response
         except (ClientError, TimeoutError, OSError):
             raise HTTPException(503, "Slack profile verification is temporarily unavailable.") from None
-        fallback_name = previous["name"] if previous else f"Slack {message.origin['user_id']}"
+        fallback_name = previous["name"] if previous else f"Slack {user_id}"
         try:
             email, eligible, name = profile_fields(
-                result, message.origin["team_id"], message.origin["user_id"],
+                result, team_id, user_id,
                 identity.settings.identity_domains(), fallback_name,
             )
         except (ValueError, TypeError, AttributeError):
@@ -136,10 +156,10 @@ class BotSlackProfiles:
             # The same writer gate used by admission and canonical profile writes
             # precedes the app lock; reinstallation cannot accept an old lookup.
             await identity.admission_gate(db)
-            current = await self.database.bot_slack._app(db, saved.bot_id, lock=True)
-            bot = await db.get(Bot, saved.bot_id)
+            current = await self.database.bot_slack._app(db, bot_id, lock=True)
+            bot = await db.get(Bot, bot_id)
             if (
-                current.id != saved.installation_id or current.generation != saved.generation
+                current.id != installation_id or current.generation != generation
                 or current.installation is None or bot is None or bot.state != "active"
                 or not identity.settings.slack_identity_linking_enabled
             ):
@@ -160,7 +180,7 @@ class BotSlackProfiles:
                     # The canonical writer below can match an existing
                     # individual by verified email; bot ACLs still admit work.
                     Store.slack_identity_in(
-                        ProfileConnection(session, identity), message.origin["team_id"], message.origin["user_id"],
+                        ProfileConnection(session, identity), team_id, user_id,
                     )
                 await db.run_sync(register)
                 existing = (await db.execute(text(

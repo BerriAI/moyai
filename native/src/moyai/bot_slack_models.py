@@ -6,6 +6,17 @@ from sqlalchemy.orm import Mapped, mapped_column
 from .models import Base, new_id, now
 
 
+class BotSlackPolicy(Base):
+    """Absent rows preserve the original People with access policy."""
+
+    __tablename__ = "moyai_bot_slack_policies"
+
+    bot_id: Mapped[str] = mapped_column(ForeignKey("moyai_bots.id"), primary_key=True)
+    sender_policy: Mapped[str] = mapped_column(String(30))
+    revision: Mapped[int] = mapped_column(Integer, default=1)
+    updated_at: Mapped[str] = mapped_column(String(40), default=now)
+
+
 class BotSlackApp(Base):
     __tablename__ = "moyai_bot_slack_apps"
 

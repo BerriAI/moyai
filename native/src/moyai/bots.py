@@ -9,6 +9,8 @@ from sqlalchemy import delete, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .bot_contracts import (
+    BotAutomationPolicyEdit,
+    BotAutomationPolicyView,
     BotControl,
     BotCreate,
     BotEdit,
@@ -25,7 +27,14 @@ from .bot_contracts import (
     BotSummary,
 )
 from .bot_execution_models import BotModelDefaults, BotRuntimeState
-from .bot_models import Bot, BotChange, BotMembership, BotSharedCoordinator, BotSharedMemory
+from .bot_models import (
+    Bot,
+    BotAutomationPolicy,
+    BotChange,
+    BotMembership,
+    BotSharedCoordinator,
+    BotSharedMemory,
+)
 from .models import User, new_id, now
 
 if TYPE_CHECKING:
@@ -173,6 +182,30 @@ class Bots:
         async with self.database.sessions.begin() as db:
             bot = await self.require(db, actor, bot_id, "configure")
             return await self._settings(db, actor, bot)
+
+    async def automation_policy(self, actor: User, bot_id: str) -> BotAutomationPolicyView:
+        async with self.database.sessions.begin() as db:
+            bot = await self.require(db, actor, bot_id, "configure")
+            row = await db.get(BotAutomationPolicy, bot.id, populate_existing=True)
+            return BotAutomationPolicyView(
+                bot_id=bot.id, revision=bot.revision, auto_approve=bool(row and row.auto_approve),
+            )
+
+    async def set_automation_policy(
+        self, actor: User, bot_id: str, body: BotAutomationPolicyEdit,
+    ) -> BotAutomationPolicyView:
+        async with self.database.sessions.begin() as db:
+            bot = await self.require(db, actor, bot_id, "configure", lock=True)
+            await self._advance(db, bot, body.revision, authority=True)
+            row = await db.get(BotAutomationPolicy, bot.id, populate_existing=True)
+            if row is None:
+                row = BotAutomationPolicy(bot_id=bot.id)
+                db.add(row)
+            row.auto_approve = body.auto_approve
+            self._change(db, actor, bot, "automation_policy", body.model_dump_json())
+            return BotAutomationPolicyView(
+                bot_id=bot.id, revision=bot.revision, auto_approve=row.auto_approve,
+            )
 
     async def edit(self, actor: User, bot_id: str, body: BotEdit) -> BotSettings:
         async with self.database.sessions.begin() as db:
