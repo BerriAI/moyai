@@ -17,7 +17,7 @@ from moyai.bot_contracts import (
     BotPermissions,
 )
 from moyai.bot_execution_models import BotRuntimeState
-from moyai.bot_models import Bot, BotChange, BotMembership
+from moyai.bot_models import Bot, BotChange, BotMembership, BotSharedMemory
 from moyai.bot_resource_models import BotConnectionGrant
 from moyai.bot_resources import BotConnectionAuthority
 from moyai.models import Connection, User
@@ -248,6 +248,7 @@ async def test_canonical_grants_reject_provider_aliases_and_track_upstream_revoc
             sync, tables=[
                 Bot.__table__, BotMembership.__table__, BotChange.__table__,
                 BotConnectionGrant.__table__, BotRuntimeState.__table__,
+                BotSharedMemory.__table__,
             ],
         ))
         owner = await db.get(User, "google:owner")
