@@ -11,6 +11,7 @@ import pytest_asyncio
 import test_product_inference as inference_fixtures
 import test_product_memory_broker as memory_fixtures
 from fastapi import FastAPI
+from test_bot_inference import shared_bot
 from test_inference_usage import WireStream
 
 from moyai.inference_usage import INFERENCE_ACTIVITY, InferenceActivity, UsageCapture
@@ -23,10 +24,12 @@ inference = inference_fixtures.inference
 maintenance = memory_fixtures.maintenance
 
 
-@pytest_asyncio.fixture(params=["foreground", "maintenance"])
+@pytest_asyncio.fixture(params=["foreground", "maintenance", "bot"])
 async def broker(maintenance, request):
     ctx = maintenance
     ctx.kind = request.param
+    if ctx.kind == "bot":
+        await shared_bot(ctx, connected=True)
     scope = ctx.review_scope if ctx.kind == "maintenance" else ctx.scope
     logical = ctx.logical_review if ctx.kind == "maintenance" else "shutdown-foreground"
     activity = InferenceActivity(

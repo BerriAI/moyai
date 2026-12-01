@@ -21,7 +21,7 @@ from starlette.responses import Response, StreamingResponse
 
 from .contracts import RunScope
 from .inference_usage import INFERENCE_ACTIVITY, InferenceActivity
-from .models import now
+from .models import Turn, now
 from .product_inference import InferenceAdmissionError, drain
 from .tracing import trace_headers
 
@@ -50,7 +50,7 @@ def broker_request(
     route = request.url.path.removeprefix(prefix)
     if route not in ROUTES:
         raise InferenceAdmissionError("The native model route is not supported.")
-    # The broker never needs connector credentials to check inference authority.
+    # Connector credentials must not travel in the signed model request.
     scope = replace(activity.scope, grants=[replace(grant, credential="") for grant in activity.scope.grants])
     envelope = _signer(service).dumps({
         "v": 1, "scope": SCOPE.dump_python(scope), "activity": activity.identity,
@@ -103,6 +103,21 @@ def _verify(
         return scope, value["activity"], value["logical"], value["ordinal"], value.get("foreground", False)
     except (BadSignature, ValidationError, ValueError, TypeError, KeyError):
         raise InferenceAdmissionError("The native broker authority envelope is invalid or expired.") from None
+
+
+async def _authorize_broker_scope(service: ProductInferenceService, scope: RunScope) -> RunScope:
+    """Restore only live sealed values after matching the signed resource policy."""
+    if scope.bot is not None:
+        async with service.database.sessions() as db:
+            turn = await db.get(Turn, scope.turn_id)
+            saved = await service.database.bot_execution.authorize(db, turn) if turn is not None else None
+            if saved is None or [replace(grant, credential="") for grant in saved[1]] != scope.grants:
+                raise PermissionError("The bot's admitted resource permissions changed.")
+            # The full bot check below still compares the original authority,
+            # audience, grant revision and policy. No credential is unsealed.
+            scope = replace(scope, grants=saved[1])
+    await service.database.authorize_scope(scope)
+    return scope
 
 
 async def _maintenance_response(
@@ -201,7 +216,7 @@ def product_inference_routes(service: ProductInferenceService) -> APIRouter:
                     raise InferenceAdmissionError("Native background review is not configured.")
                 await reviewer.authorize_scope(scope)
             else:
-                await service.database.authorize_scope(scope)
+                scope = await _authorize_broker_scope(service, scope)
         except (InferenceAdmissionError, PermissionError, HTTPException):
             return Response(status_code=403, headers={"x-moyai-inference-denied": "1"})
         activity = InferenceActivity(
