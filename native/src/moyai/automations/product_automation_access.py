@@ -10,6 +10,7 @@ from app.automation_definitions import Definition
 from fastapi import HTTPException
 from sqlalchemy import select, text
 
+from ..bot_execution_models import BotSession
 from ..contracts import RunScope
 from ..models import Session, Turn, now
 from ..product_config import CORE_IDENTITY
@@ -29,6 +30,108 @@ if TYPE_CHECKING:
 class ProductAutomationAccess:
     def __init__(self, service: ProductAutomationService):
         self.service = service
+
+    async def monitor_source(
+        self, db: AsyncSession, scope: RunScope, run_id: str | None,
+    ) -> tuple[Any, Occurrence]:
+        """Resolve completion authority from the current scheduled bot input."""
+        if (
+            scope.bot is None or scope.bot.audience != "web" or scope.bot.slack is not None
+            or scope.bot.peer is not None or scope.delegation_generated
+            or scope.delegation_depth or run_id != scope.root_run_id
+        ):
+            raise HTTPException(403, "Only the originating bot monitor can complete itself.")
+        service = self.service
+        await service.authorize_scope_in(db, scope)
+        link = await db.get(BotSession, scope.session_id)
+        generated = await db.get(ProductAutomationTurn, scope.turn_id)
+        if (
+            link is None or link.role != "coordinator" or link.audience != "web"
+            or link.bot_id != scope.bot.bot_id or generated is None
+        ):
+            raise HTTPException(403, "Completion requires this bot's persisted scheduled input.")
+        occurrence = await db.scalar(select(Occurrence).where(
+            Occurrence.turn_id == generated.origin_turn_id,
+            Occurrence.session_id == scope.session_id,
+            Occurrence.owner_id == scope.actor_id,
+        ))
+        if occurrence is None or occurrence.trigger_id == "manual":
+            raise HTTPException(403, "Only a scheduled occurrence can complete its monitor.")
+        if scope.product_grant is None:
+            raise HTTPException(403, "The monitor's original billing authority is required.")
+        principal = await service.identity.authorize_admission(db, scope.product_grant)
+        if principal.id != occurrence.owner_id:
+            raise HTTPException(403, "The monitor's original owner changed.")
+        return principal, occurrence
+
+    async def complete_current(
+        self, scope: RunScope, run_id: str | None, effect: str, attempt: str,
+    ) -> dict[str, Any]:
+        """Retire just the originating schedule, with one durable occurrence receipt."""
+        from .product_automations import _definition, _digest, definition_digest
+
+        service = self.service
+        async with service.database.sessions.begin() as db:
+            await service._writer(db)
+            principal, occurrence = await self.monitor_source(db, scope, run_id)
+            row = await service._row(db, occurrence.automation_id)
+            definition = _definition(row)
+            binding = await db.get(Binding, occurrence.automation_id)
+            if (
+                scope.bot is None or definition.bot_id != scope.bot.bot_id
+                or row["owner_id"] != principal.id or binding is None
+                or binding.owner_id != principal.id
+                or binding.authority_version != principal.grant.authority_version
+            ):
+                raise HTTPException(403, "The monitor's saved bot or owner authority changed.")
+            # Serialize with bot pause/archive and grant changes, then revalidate
+            # the exact persisted turn rather than minting an owner management grant.
+            await service.bots.available(db, scope.bot.bot_id, binding.owner_id)
+            await service.authorize_scope_in(db, scope)
+            operation_scope = f"bot-monitor:{occurrence.turn_id}"
+            request_key = "complete-current"
+            fingerprint = _digest({
+                "action": "complete_current", "occurrence": occurrence.occurrence,
+                "generation": occurrence.generation, "revision": occurrence.source_revision,
+            })
+            prior = await db.get(Operation, (principal.id, operation_scope, request_key))
+            if prior is not None:
+                if prior.fingerprint != fingerprint or prior.source_revision != row["revision"]:
+                    raise HTTPException(409, "This monitor completed earlier and was subsequently changed.")
+                result = json.loads(prior.result)
+            else:
+                if (
+                    binding.state != "active" or not row["paused"]
+                    or binding.generation != occurrence.generation
+                    or binding.source_revision != occurrence.source_revision
+                    or row["revision"] != occurrence.source_revision
+                    or binding.definition_digest != definition_digest(definition)
+                    or definition.harness != CORE_IDENTITY
+                    or not any(
+                        trigger.id == occurrence.trigger_id and trigger.schedule is not None
+                        for trigger in definition.triggers
+                    )
+                ):
+                    raise HTTPException(409, "The monitor changed after this occurrence was admitted.")
+                revision = await service._store_definition(
+                    db, row["id"], row["owner_id"], definition, row["revision"],
+                )
+                await service._transition_binding(
+                    db, binding, definition, principal, revision, "deleted", capture=False,
+                )
+                result = {
+                    "id": row["id"], "revision": revision, "outcome": "completed",
+                    "native_state": "deleted", "sync_state": "pending",
+                    "detail": "Future admissions stopped. History and already admitted work are retained.",
+                }
+                db.add(Operation(
+                    owner_id=principal.id, operation_scope=operation_scope, request_key=request_key,
+                    fingerprint=fingerprint, automation_id=row["id"], source_revision=revision,
+                    result=json.dumps(result),
+                ))
+            await service._confirm_effect(db, effect, scope, "complete_current", attempt)
+        await service.request_sync(occurrence.automation_id)
+        return result
 
     async def source(
         self, db: AsyncSession, scope: RunScope, *, individual: bool = True,

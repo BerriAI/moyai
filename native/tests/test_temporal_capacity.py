@@ -330,6 +330,7 @@ def test_workspace_receipt_and_no_computer_settlement_use_control_capacity():
     for operation in (*PREPARATION_CONTROL_OPERATIONS, *BOT_INBOX_CONTROL_OPERATIONS):
         assert activity_pool("agent__moyai" + operation) == "control"
     assert activity_pool("agent__moyai__toolset__moyai_bot_inbox__call_tool") == "tools"
+    assert activity_pool("agent__moyai__capability__moyai_product_automations_v1__monitor_available") == "control"
     assert activity_pool("agent__moyai__capability__moyai_private_instructions__load") == "control"
     assert activity_pool("agent__moyai__capability__moyai_commentary__save") == "control"
     assert activity_pool("agent__moyai__toolset__planning__call_tool") == "control"
