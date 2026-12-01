@@ -39,6 +39,17 @@ async def require(db: AsyncSession, chat: Session, actor_id: str, access: Role, 
     return member
 
 
+async def requester_lost_access(db: AsyncSession, chat: Session, turn: Turn) -> bool:
+    """Whether a running turn's requester may no longer act in an owner-private or restricted chat."""
+    if chat.surface != SURFACE:
+        return chat.visibility == "private" and chat.owner_id != turn.actor_id
+    try:
+        await require(db, chat, turn.actor_id, "contributor", turn=turn)
+    except HTTPException:
+        return True
+    return False
+
+
 class ChatPerson(BaseModel):
     id: str
     name: str

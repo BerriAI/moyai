@@ -23,6 +23,7 @@ import httpx2 as httpx
 from sqlalchemy import Integer, String, func, select
 from sqlalchemy.orm import Mapped, mapped_column
 
+from .chat_sharing import requester_lost_access
 from .inference_identity import attribute_request
 from .inference_usage import InferenceUsage
 from .models import Base, Session, Turn, User, now
@@ -276,7 +277,7 @@ class ProductInferenceService:
                     or session.active_turn != turn.id or turn.status != "running"
                     or turn.actor_id != scope.actor_id or turn.session_id != scope.session_id
                     or not actor.enabled
-                    or (bot is None and session.visibility == "private" and session.owner_id != actor.id)
+                    or (bot is None and await requester_lost_access(db, session, turn))
                 ):
                     raise InferenceAdmissionError("Inference authority changed before dispatch.")
                 grants = await self.database.scope_grants(db, scope, session)
