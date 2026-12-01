@@ -21,7 +21,7 @@ for (const width of [320, 768, 1440]) {
       return route.fulfill({ json: { url: fixture.base + "/test-authorization" } });
     });
     await page.route("**/test-authorization", route => route.fulfill({ body: "Test Microsoft authorization" }));
-    await page.goto(fixture.base);
+    await page.goto(fixture.base, { waitUntil: "domcontentloaded" });
     const microsoft = page.getByRole("button", { name: "Sign in with Microsoft" });
     await microsoft.click();
     await page.waitForURL("**/test-authorization");

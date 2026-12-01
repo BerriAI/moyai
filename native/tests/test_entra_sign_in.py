@@ -6,9 +6,10 @@ from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 import httpx
-import pytest
 import psycopg
+import pytest
 from app.schema_migrations import migrate
+from pydantic_ai.models.test import TestModel as LocalTestModel
 from test_product_deployment import configured
 from test_product_deployment import environment as deployment_environment
 from test_product_deployment import isolated_postgres as postgres_fixture
@@ -17,7 +18,7 @@ from test_product_identity import okta_provider as oidc_fixture
 
 from moyai.api import create_app
 from moyai.product_resources import ProductResources
-from moyai.product_schema import migrate_product_schema
+from moyai.product_start import prepare_native_schema
 from moyai.runtime import Runtime
 from moyai.settings import Settings
 
@@ -65,16 +66,23 @@ async def test_product_entra_registration_roles_private_chats_and_logout(isolate
     runtime = Runtime(Settings(_env_file=None), product_config=config)
     coordinator = ProductResources(source.model_copy(update={"moyai_runtime_role": "coordinator"}), runtime.database.engine)
     try:
-        await migrate_product_schema(runtime.product.engine, schema=config.native_schema, source_schema=source.moyai_database_schema)
+        await prepare_native_schema(config, apply=True)
         await coordinator.start()
         await coordinator.admit_role()
-        await runtime.product.start()
-        await runtime.product.admit_role()
-        await runtime.database.start()
+        await runtime.start(models={runtime.settings.default_model: LocalTestModel()})
         transport = httpx.ASGITransport(app=create_app(runtime, run_dispatcher=False))
         origin = "https://moyai.example.test"
         def browser():
             return st.http_client(transport=transport, base_url=origin, headers={"Origin": origin})
+        async with browser() as unassigned:
+            start = await unassigned.post(prefix + "/api/auth/entra/start", json={})
+            challenge = parse_qs(urlsplit(start.json()["url"]).query)
+            denied = await unassigned.get(prefix + "/auth/entra/callback", params={
+                "state": challenge["state"][0], "error": "access_denied",
+            })
+            assert denied.status_code == 303 and "signin=cancelled" in denied.headers["location"]
+            assert (await unassigned.get(prefix + "/api/me")).status_code == 401
+            assert not any(req.url.path.endswith("/token") for req in st.requests)
         async with browser() as alice, browser() as bob, browser() as admin:
             assert (await alice.get(prefix + "/api/auth/config")).json()["entra_enabled"]
             first = await login(st, alice, prefix, "Alice")

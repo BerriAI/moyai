@@ -1003,11 +1003,15 @@ def entra_provider(okta_provider, tmp_path):
                                   entra_client_secret="synthetic-entra-secret")
     issuer = state.settings.entra_issuer
     authority = issuer.removesuffix("/v2.0")
-    state.metadata = dict(issuer=issuer, authorization_endpoint=authority + "/oauth2/v2.0/authorize",
-                          token_endpoint=authority + "/oauth2/v2.0/token", jwks_uri=authority + "/discovery/v2.0/keys",
-                          userinfo_endpoint="https://graph.microsoft.com/oidc/userinfo",
-                          id_token_signing_alg_values_supported=["RS256"],
-                          token_endpoint_auth_methods_supported=["client_secret_post"])
+    state.metadata = {
+        "issuer": issuer,
+        "authorization_endpoint": authority + "/oauth2/v2.0/authorize",
+        "token_endpoint": authority + "/oauth2/v2.0/token",
+        "jwks_uri": authority + "/discovery/v2.0/keys",
+        "userinfo_endpoint": "https://graph.microsoft.com/oidc/userinfo",
+        "id_token_signing_alg_values_supported": ["RS256"],
+        "token_endpoint_auth_methods_supported": ["client_secret_post"],
+    }
     state.claims.update(iss=issuer, aud=client, tid=tenant, oid=str(uuid4()), ver="2.0", name="Test Employee")
     state.store = Store(tmp_path / "entra-store")
     state.roles = UserRoles(state.store, state.settings)
@@ -1028,6 +1032,13 @@ async def test_entra_rejects_invalid_signed_identity(entra_provider, change):
     with pytest.raises((jwt.PyJWTError, ValueError)):
         await state.flow.exchange("code", "verifier", "nonce")
     assert not state.store.rows("SELECT id FROM users WHERE kind='entra'")
+
+
+async def test_entra_requires_the_published_signing_key(entra_provider):
+    state = entra_provider
+    state.key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    with pytest.raises(jwt.InvalidSignatureError):
+        await state.flow.exchange("code", "verifier", "nonce")
 
 
 async def test_entra_browser_login_rename_roles_linking_and_local_disable(entra_provider):
@@ -1079,7 +1090,7 @@ async def test_entra_browser_login_rename_roles_linking_and_local_disable(entra_
             with pytest.raises(HTTPException):
                 await adapter.authenticate(request(browser.cookies["workspace_session"]))
 
-            google = dict(sub="existing-google", email="linked@example.test", name="Existing", domain="example.test")
+            google = {"sub": "existing-google", "email": "linked@example.test", "name": "Existing", "domain": "example.test"}
             owner = state.store.oidc_identity("google", google)
             state.claims.update(oid=str(uuid4()), email=google["email"])
             identity = await state.flow.exchange("code", "verifier", state.claims["nonce"])
