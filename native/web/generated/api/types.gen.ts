@@ -5359,6 +5359,86 @@ export type CapabilityUpdateEvent = {
 };
 
 /**
+ * ChatCandidate
+ */
+export type ChatCandidate = {
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * Revision
+     */
+    revision: number;
+    /**
+     * Username
+     */
+    username: string;
+};
+
+/**
+ * ChatMember
+ */
+export type ChatMember = {
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * Revision
+     */
+    revision: number;
+    /**
+     * Role
+     */
+    role: 'owner' | 'contributor' | 'viewer';
+    /**
+     * Username
+     */
+    username: string;
+};
+
+/**
+ * ChatMemberEdit
+ */
+export type ChatMemberEdit = {
+    /**
+     * Revision
+     */
+    revision: number;
+    /**
+     * Role
+     */
+    role: 'contributor' | 'viewer' | null;
+    /**
+     * User Id
+     */
+    user_id: string;
+};
+
+/**
+ * ChatSharing
+ */
+export type ChatSharing = {
+    /**
+     * Members
+     */
+    members: Array<ChatMember>;
+    /**
+     * Role
+     */
+    role: 'owner' | 'contributor' | 'viewer';
+};
+
+/**
  * ComputerCommand
  */
 export type ComputerCommand = {
@@ -8442,7 +8522,7 @@ export type NewSession = {
     /**
      * Visibility
      */
-    visibility?: 'private' | 'shared';
+    visibility?: 'private' | 'shared' | 'restricted';
 };
 
 /**
@@ -12234,6 +12314,10 @@ export type SessionDetailSession = {
      * Can Manage
      */
     can_manage: boolean;
+    /**
+     * Chat Role
+     */
+    chat_role: 'owner' | 'contributor' | 'viewer' | null;
     /**
      * Deleted
      */
@@ -22125,6 +22209,103 @@ export type RestoreSessionResponses = {
 };
 
 export type RestoreSessionResponse = RestoreSessionResponses[keyof RestoreSessionResponses];
+
+export type GetChatSharingData = {
+    body?: never;
+    path: {
+        /**
+         * Session Id
+         */
+        session_id: string;
+    };
+    query?: never;
+    url: '/api/sessions/{session_id}/sharing';
+};
+
+export type GetChatSharingErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type GetChatSharingError = GetChatSharingErrors[keyof GetChatSharingErrors];
+
+export type GetChatSharingResponses = {
+    /**
+     * Successful Response
+     */
+    200: ChatSharing;
+};
+
+export type GetChatSharingResponse = GetChatSharingResponses[keyof GetChatSharingResponses];
+
+export type SetChatMemberData = {
+    body: ChatMemberEdit;
+    path: {
+        /**
+         * Session Id
+         */
+        session_id: string;
+    };
+    query?: never;
+    url: '/api/sessions/{session_id}/sharing';
+};
+
+export type SetChatMemberErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type SetChatMemberError = SetChatMemberErrors[keyof SetChatMemberErrors];
+
+export type SetChatMemberResponses = {
+    /**
+     * Successful Response
+     */
+    200: ChatSharing;
+};
+
+export type SetChatMemberResponse = SetChatMemberResponses[keyof SetChatMemberResponses];
+
+export type FindChatPeopleData = {
+    body?: never;
+    path: {
+        /**
+         * Session Id
+         */
+        session_id: string;
+    };
+    query: {
+        /**
+         * Q
+         */
+        q: string;
+    };
+    url: '/api/sessions/{session_id}/sharing/people';
+};
+
+export type FindChatPeopleErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type FindChatPeopleError = FindChatPeopleErrors[keyof FindChatPeopleErrors];
+
+export type FindChatPeopleResponses = {
+    /**
+     * Response Findchatpeople
+     *
+     * Successful Response
+     */
+    200: Array<ChatCandidate>;
+};
+
+export type FindChatPeopleResponse = FindChatPeopleResponses[keyof FindChatPeopleResponses];
 
 export type GetSessionSlackData = {
     body?: never;

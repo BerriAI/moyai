@@ -9596,6 +9596,136 @@
         "title": "CapabilityUpdateEvent",
         "type": "object"
       },
+      "ChatCandidate": {
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          },
+          "username": {
+            "title": "Username",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "username",
+          "revision"
+        ],
+        "title": "ChatCandidate",
+        "type": "object"
+      },
+      "ChatMember": {
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          },
+          "role": {
+            "enum": [
+              "owner",
+              "contributor",
+              "viewer"
+            ],
+            "title": "Role",
+            "type": "string"
+          },
+          "username": {
+            "title": "Username",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "username",
+          "revision",
+          "role"
+        ],
+        "title": "ChatMember",
+        "type": "object"
+      },
+      "ChatMemberEdit": {
+        "additionalProperties": false,
+        "properties": {
+          "revision": {
+            "minimum": 0.0,
+            "title": "Revision",
+            "type": "integer"
+          },
+          "role": {
+            "anyOf": [
+              {
+                "enum": [
+                  "contributor",
+                  "viewer"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Role"
+          },
+          "user_id": {
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "User Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "user_id",
+          "role",
+          "revision"
+        ],
+        "title": "ChatMemberEdit",
+        "type": "object"
+      },
+      "ChatSharing": {
+        "properties": {
+          "members": {
+            "items": {
+              "$ref": "#/components/schemas/ChatMember"
+            },
+            "title": "Members",
+            "type": "array"
+          },
+          "role": {
+            "enum": [
+              "owner",
+              "contributor",
+              "viewer"
+            ],
+            "title": "Role",
+            "type": "string"
+          }
+        },
+        "required": [
+          "members",
+          "role"
+        ],
+        "title": "ChatSharing",
+        "type": "object"
+      },
       "ComputerCommand": {
         "properties": {
           "action": {
@@ -14901,7 +15031,8 @@
             "default": "shared",
             "enum": [
               "private",
-              "shared"
+              "shared",
+              "restricted"
             ],
             "title": "Visibility",
             "type": "string"
@@ -21761,6 +21892,22 @@
             "title": "Can Manage",
             "type": "boolean"
           },
+          "chat_role": {
+            "anyOf": [
+              {
+                "enum": [
+                  "owner",
+                  "contributor",
+                  "viewer"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Chat Role"
+          },
           "deleted": {
             "title": "Deleted",
             "type": "boolean"
@@ -21871,6 +22018,7 @@
           "workspace",
           "save_warning",
           "updated_at",
+          "chat_role",
           "can_manage",
           "pinned",
           "folder",
@@ -36922,6 +37070,146 @@
           }
         },
         "summary": "Restore Session"
+      }
+    },
+    "/api/sessions/{session_id}/sharing": {
+      "get": {
+        "operationId": "getChatSharing",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatSharing"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Sharing"
+      },
+      "put": {
+        "operationId": "setChatMember",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChatMemberEdit"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatSharing"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Edit"
+      }
+    },
+    "/api/sessions/{session_id}/sharing/people": {
+      "get": {
+        "operationId": "findChatPeople",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "q",
+            "required": true,
+            "schema": {
+              "maxLength": 200,
+              "minLength": 1,
+              "title": "Q",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/ChatCandidate"
+                  },
+                  "title": "Response Findchatpeople",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "People"
       }
     },
     "/api/sessions/{session_id}/slack": {

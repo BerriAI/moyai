@@ -126,6 +126,7 @@ class SessionListItem(SessionSummary):
 
 
 class SessionDetailSession(SessionSummary):
+    chat_role: Literal["owner", "contributor", "viewer"] | None = None
     can_manage: bool
     pinned: bool
     folder: str
@@ -587,7 +588,8 @@ def session_view(session: Session) -> dict[str, Any]:
 
     return {
         "id": session.id, "title": plain_slack_title(session.title) if session.surface == "slack" else session.title, "owner_id": session.owner_id,
-        "visibility": session.visibility, "surface": session.surface,
+        "visibility": "restricted" if session.surface == "restricted_web" else session.visibility,
+        "surface": "web" if session.surface == "restricted_web" else session.surface,
         "model": session.model, "status": session.status,
         "active_turn": session.active_turn, "archived": session.archived, "deleted": session.deleted,
         "workspace": json.loads(session.workspace) if session.workspace else None,

@@ -23,6 +23,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import defer
 
+from . import chat_sharing
 from .answer_settlement import AnswerSettlement
 from .automations.product_automation_models import ProductAutomationTurn
 from .contracts import (
@@ -307,10 +308,11 @@ class Database:
 
     async def allowed_session(
         self, db: AsyncSession, session_id: str, actor: User, *, metadata_only: bool = False,
+        access: chat_sharing.Role = "owner",
     ) -> Session:
         """Authorize a fresh reader or input, including its current source audience."""
         await self.responsibilities.ordinary_chat(db, session_id)
-        session = await self.execution_session(db, session_id, actor, metadata_only=metadata_only)
+        session = await self.execution_session(db, session_id, actor, metadata_only=metadata_only, access=access)
         await self.check_source_audience(db, session, actor, metadata_only=metadata_only)
         member = await db.get(SwarmMember, session_id)
         if member is not None and member.mission_id != session_id:
@@ -329,7 +331,7 @@ class Database:
 
     async def execution_session(
         self, db: AsyncSession, session_id: str, actor: User, *, metadata_only: bool = False,
-        turn: Turn | None = None,
+        turn: Turn | None = None, access: chat_sharing.Role = "owner",
     ) -> Session:
         """Local session checks for work whose saved turn authority is revalidated by the caller.
 
@@ -351,7 +353,9 @@ class Database:
             bot = await self.bot_execution.require_session(db, actor, session_id) if session.surface == "bot" else None
         if bot is None and session.surface == "bot":
             raise HTTPException(404, "Conversation not found.")
-        if bot is None and session.visibility == "private" and session.owner_id != actor.id:
+        if session.surface == chat_sharing.SURFACE:
+            await chat_sharing.require(db, session, actor.id, "contributor" if turn else access, turn=turn)
+        elif bot is None and session.visibility == "private" and session.owner_id != actor.id:
             link = await db.get(DelegatedSession, session.id)
             if link is None or not await self.same_person(db, actor, session.owner_id):
                 raise HTTPException(404, "Conversation not found.")
@@ -409,11 +413,12 @@ class Database:
             grant = await self._actor_product_grant(transaction, actor)
             if grant is not None:
                 principal = await self._identity().authorize_admission(transaction, grant)
-                if body.visibility == "private" and not principal.individual:
+                if body.visibility in {"private", "restricted"} and not principal.individual:
                     raise HTTPException(403, "Private sessions require an individual organization sign-in.")
             session = Session(
                 id=new_id(), owner_id=actor.id, title=body.title,
-                visibility=body.visibility, model=model,
+                visibility="private" if body.visibility == "restricted" else body.visibility, model=model,
+                surface=chat_sharing.SURFACE if body.visibility == "restricted" else "web",
             )
             transaction.add(session)
         return session
@@ -425,7 +430,8 @@ class Database:
                 Session.deleted.is_(deleted),
                 Session.surface != "bot",
                 ordinary_session(),
-                or_(Session.owner_id == actor.id, Session.visibility == "shared"),
+                or_(Session.owner_id == actor.id, Session.visibility == "shared",
+                    (Session.surface == chat_sharing.SURFACE) & chat_sharing.membership_filter(actor.id)),
             ).order_by(Session.updated_at.desc()).limit(100)
             if not deleted:
                 query = query.where(
@@ -447,7 +453,7 @@ class Database:
                             continue
                         await self.check_source_audience(db, session, actor)
                     else:
-                        await self.allowed_session(db, session.id, actor)
+                        await self.allowed_session(db, session.id, actor, access="viewer")
                 except HTTPException as error:
                     if error.status_code != 404:
                         raise
@@ -455,17 +461,18 @@ class Database:
                     visible.append(session)
             return visible
 
-    async def session(self, actor: User, session_id: str, *, metadata_only: bool = False) -> Session:
+    async def session(self, actor: User, session_id: str, *, metadata_only: bool = False,
+                      access: chat_sharing.Role = "owner") -> Session:
         await self.prefetch_session_audiences(actor, [session_id])
         async with self.sessions() as db:
-            return await self.allowed_session(db, session_id, actor, metadata_only=metadata_only)
+            return await self.allowed_session(db, session_id, actor, metadata_only=metadata_only, access=access)
 
     async def messages(self, actor: User, session_id: str, *, after: int = 0) -> list[dict[str, Any]]:
         from .message_sources import public_messages, source_view
 
         await self.prefetch_session_audiences(actor, [session_id])
         async with self.sessions() as db:
-            await self.allowed_session(db, session_id, actor, metadata_only=True)
+            await self.allowed_session(db, session_id, actor, metadata_only=True, access="viewer")
             rows = list((await db.scalars(select(Message).where(
                 Message.session_id == session_id, Message.id > after
             ).order_by(Message.id).limit(200))).all())
@@ -648,6 +655,8 @@ class Database:
 
     async def execution_context(self, db: AsyncSession, session: Session, *, turn_id: str | None = None) -> ExecutionContext:
         from .bot_execution_models import BotSession
+        if session.surface == chat_sharing.SURFACE:
+            return ExecutionContext("shared", chat_sharing.SURFACE)
         if session.surface == "bot":
             bot = await db.get(BotSession, session.id, populate_existing=True)
             if bot is None or session.visibility != "private":
@@ -755,7 +764,7 @@ class Database:
                 return []
             while len(claimed_turns) < limit:
                 before = len(claimed_turns)
-                candidates = (await db.scalars(select(Turn).join(
+                candidates = (await db.execute(select(Turn, Session.surface).join(
                     Session, Session.id == Turn.session_id
                 ).where(
                     Turn.status == "queued",
@@ -767,9 +776,17 @@ class Database:
                   .with_for_update(of=Session, skip_locked=True))).all()
                 if not candidates:
                     break
-                for turn in candidates:
+                for turn, surface in candidates:
                     if turn.session_id in claimed_sessions:
                         continue
+                    if surface == chat_sharing.SURFACE:
+                        chat = await db.get(Session, turn.session_id, options=SESSION_METADATA)
+                        assert chat is not None  # The joined session row is locked above.
+                        try:
+                            await chat_sharing.require(db, chat, turn.actor_id, "contributor", turn=turn)
+                        except HTTPException:
+                            turn.status, turn.finished_at, turn.error = "stopped", now(), "Chat permission changed before dispatch."
+                            continue
                     claimed = await db.scalar(update(Session).where(
                         Session.id == turn.session_id,
                         or_(Session.active_turn.is_(None), Session.active_turn == turn.id),
@@ -808,7 +825,7 @@ class Database:
             await db.execute(update(Session).where(
                 Session.id == turn.session_id,
             ).values(revision=Session.revision + 1))
-            session = await self.allowed_session(db, turn.session_id, actor)
+            session = await self.allowed_session(db, turn.session_id, actor, access="contributor")
             await self.swarms.authorize(db, turn)
             await db.refresh(turn)
             if turn.status in {"steering", "signal_sent", "accepted"}:
@@ -1207,7 +1224,7 @@ class Database:
                     db, peer_control, actor, session_id, previous_id, results,
                 )
             else:
-                session = await self.allowed_session(db, session_id, actor)
+                session = await self.allowed_session(db, session_id, actor, access="contributor")
             existing = await db.scalar(select(Turn).where(
                 Turn.session_id == session_id, Turn.actor_id == actor.id, Turn.request_key == request_key
             ))
@@ -1217,6 +1234,9 @@ class Database:
                 await self._check_product_turn(db, existing, product_grant)
                 return existing
             previous = await db.get(Turn, previous_id)
+            membership = None
+            if session.surface == chat_sharing.SURFACE and previous is not None:
+                membership = await chat_sharing.require(db, session, actor.id, "contributor", turn=previous)
             if (
                 previous is None or previous.actor_id != actor.id or previous.session_id != session.id
                 or previous.status != "waiting" or session.active_turn != previous.id
@@ -1260,6 +1280,8 @@ class Database:
             await handoff_login_control(self, db, actor, previous, results)
             db.add(turn)
             await db.flush()
+            if membership is not None:
+                db.add(chat_sharing.ChatTurnMembership(turn_id=turn.id, revision=membership.revision))
             from .performance import admission
             admission(
                 db, turn, received_at or admitted_at or turn.created_at,

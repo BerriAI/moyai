@@ -12,6 +12,7 @@ import { SkillMessage } from "./messages/skill-content"
 import { SkillMarkdown, SkillMarkdownProvider } from "./messages/skill-markdown"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import "@/theme.css"
+import { ShareChat } from "./navigation/share-chat"
 import "./style.css"
 import "./product-shell.css"
 import { csrfToken, setCsrf } from "./api"
@@ -405,7 +406,8 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
   const isBot = view?.session.surface === "bot"
   const botConversation = view?.bot
   const bot = botConversation?.bot
-  const sendBlocked = Boolean(isBot && !botConversation?.can_send)
+  const readOnlyChat = view?.session.chat_role === "viewer"
+  const sendBlocked = Boolean(readOnlyChat || (isBot && !botConversation?.can_send))
   const [traceBusy, setTraceBusy] = useState(false)
   const [traceError, setTraceError] = useState("")
   const [draft, setDraft] = useState("")
@@ -797,7 +799,11 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
                 {message.legacy_review_required && <p>Open this older message in Slack to review its files and text.</p>}
                 {message.attachment_status?.filter(file => file.error || file.preview_error).map((file, index) => <p role="status" key={file.file_id ?? index}>{file.name || "Slack attachment"}: {file.error ? "File unavailable. Open the message in Slack to retry or share it again." : "Preview unavailable. The original file is attached."}</p>)}
               </div>
-              {message.role === "user" && message.sent_as_goal && <GoalMessageLabel />}
+              {session.chat_role && message.role === "user" && turn && <details><summary>Execution details</summary>
+                  <p>Requester and payer: {message.author_name || turn.actor_id}</p>
+                  <p>Connected accounts: {turn.connections.length ? turn.connections.join(", ") : "None"}</p>
+                </details>}
+                {message.role === "user" && message.sent_as_goal && <GoalMessageLabel />}
             </article>{segment && renderProgress(segment)}</React.Fragment>
           })}
           {unanchored.get(null)?.map(renderProgress)}
@@ -818,6 +824,7 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
         </div>
         <form className="composer-wrap" onSubmit={e => { e.preventDefault(); void send() }}>
           {sending && <p className="composer-hint" role="status">Sending…</p>}
+          {readOnlyChat && <p className="composer-hint" role="status">You have viewer access to this chat.</p>}
           {isBot && <p className="composer-hint" role="status">{sendBlocked
             ? bot?.state === "paused" ? "This bot is paused. Resume it in Bot settings to send a message."
               : bot?.state === "archived" ? "This bot is archived. Its conversation remains available to people with access."
@@ -840,7 +847,7 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
           {session.status === "waiting" && view.can_answer && !answeringQuestion && !requestAnswered && <p className="notice">Resolve the requests above to continue. New messages will be queued.</p>}
           {queued.length > 0 && <div className="queued-messages" aria-label="Queued messages">{queued.map(message => <div className="queued-message" key={message.id}>
             <span><small>Queued after the current task</small><span>{message.content ? message.source === "slack" ? <SlackMessage content={message.content} mentions={message.slack_mentions} /> : <SkillMessage content={message.content} /> : "File message"}</span></span>
-            {!isBot && <><Button type="button" size="sm" variant="ghost" disabled={busy || Boolean(editing)} onClick={() => void sendNow(message.turn_id)}>Send now</Button>
+            {!isBot && !readOnlyChat && <><Button type="button" size="sm" variant="ghost" disabled={busy || Boolean(editing)} onClick={() => void sendNow(message.turn_id)}>Send now</Button>
             <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={() => { setEditing(message); setEditText(message.content); requestAnimationFrame(() => composerInput.current?.focus()) }}>Edit</Button>
             <Button type="button" size="icon-sm" variant="ghost" aria-label="Cancel queued message" disabled={busy} onClick={() => void runConversationAction(
               () => cancelQueuedTurn({ path: { turn_id: message.turn_id } }),
@@ -856,7 +863,7 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
           <div className="composer">
             <div className="composer-entry">
               <AttachmentPreviews files={editing ? editing.attachments ?? [] : pictures.files} remove={editing || busy ? undefined : pictures.remove} retry={editing || busy ? undefined : pictures.retry} draft />
-              <SkillComposer ref={composerInput} focusRequest={composerFocus} suggestions={!isBot} onGoalSelect={editing || isBot ? undefined : () => { setGoalMode(true); setDraft("") }} value={editing ? editText : draft} onChange={editing ? setEditText : setDraft} onSend={prompt => void send(prompt)} shared={session.visibility !== "private"} sessionId={id} disabled={busy || sendBlocked} placeholder={goalMode && !editing ? view.goal ? "Describe a goal to replace the current one…" : "Describe a goal to keep pursuing…" : answeringQuestion ? "Type your answer to the pending question…" : bot ? `Message ${bot.name}…` : "Ask Moyai to help with your work…"} onPaste={editing || sendBlocked ? undefined : pictures.paste} />
+              <SkillComposer ref={composerInput} focusRequest={composerFocus} suggestions={!isBot} onGoalSelect={editing || isBot || session.chat_role ? undefined : () => { setGoalMode(true); setDraft("") }} value={editing ? editText : draft} onChange={editing ? setEditText : setDraft} onSend={prompt => void send(prompt)} shared={session.visibility !== "private"} sessionId={id} disabled={busy || sendBlocked} placeholder={goalMode && !editing ? view.goal ? "Describe a goal to replace the current one…" : "Describe a goal to keep pursuing…" : answeringQuestion ? "Type your answer to the pending question…" : bot ? `Message ${bot.name}…` : "Ask Moyai to help with your work…"} onPaste={editing || sendBlocked ? undefined : pictures.paste} />
               <div className="send-actions">
                 <Button type="submit" size={editing ? "sm" : "icon"} aria-label={editing ? "Save queued message" : answeringQuestion ? "Answer question" : "Send message"} disabled={(editing ? !editText.trim() : !draft.trim() && (goalMode || !pictures.files.length)) || busy || sendBlocked || (!editing && (pictures.uploading || pictures.hasErrors || accountBlocked))}>{editing ? <><Check className="composer-save-icon" /><span className="composer-optional-label">Save message</span></> : <Send size={16} />}</Button>
               </div>
@@ -864,7 +871,7 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
             <div className="composer-actions">
               <AttachButton add={pictures.add} disabled={Boolean(editing) || busy || sendBlocked} compact />
               {!editing && goalMode && <GoalChip disabled={busy} replacing={Boolean(view.goal)} onRemove={() => { setGoalMode(false); setComposerFocus(value => value + 1) }} />}
-              {(session.active_turn || view.goal?.status === "active") && <Button type="button" variant="outline" aria-label="Stop task" onClick={() => void runConversationAction(() => stopSession({ path: { session_id: id } }))}><Square size={13} /><span className="composer-optional-label">Stop</span></Button>}
+              {(!session.chat_role || session.chat_role === "owner") && (session.active_turn || view.goal?.status === "active") && <Button type="button" variant="outline" aria-label="Stop task" onClick={() => void runConversationAction(() => stopSession({ path: { session_id: id } }))}><Square size={13} /><span className="composer-optional-label">Stop</span></Button>}
               {!isBot && <Choice value={model} onChange={setModel} label="Model" options={me.models.map(item => ({ value: item, label: item }))} />}
             </div>
           </div>
@@ -910,9 +917,13 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
         </h1>
           <span className={`status ${displayStatus}`}>{displayStatus === "waiting" ? "Needs input" : displayStatus}</span>
           {bot ? <span className="privacy-icon" title="Only people with permission to use this bot can read its chat." aria-label={bot.shared ? "Shared bot" : "Private bot"}>{bot.shared ? <Users size={13} /> : <LockKeyhole size={13} />}</span>
-            : <span className="privacy-icon" title={session.surface === "slack" ? "Replies are delivered to Slack" : session.visibility === "private" ? "Private conversation" : "Shared conversation"} aria-label={session.surface === "slack" ? "Slack conversation" : `${session.visibility} conversation`}>{session.visibility === "private" ? <LockKeyhole size={13} /> : <Users size={13} />}</span>}
+            : <span className="privacy-icon" title={session.surface === "slack" ? "Replies are delivered to Slack" : session.visibility === "restricted" ? "Shared with named people" : session.visibility === "private" ? "Private conversation" : "Shared conversation"} aria-label={session.surface === "slack" ? "Slack conversation" : `${session.visibility} conversation`}>{session.visibility === "private" ? <LockKeyhole size={13} /> : <Users size={13} />}</span>}
         </div>
         <div className="header-controls">
+          {session.surface === "web" && me.user.individual !== false && (session.can_manage || session.visibility === "restricted") &&
+            <ShareChat key={session.id} sessionId={session.id} restricted={session.visibility === "restricted"} onCreated={next => {
+              void refreshList(); location.hash = next
+            }} />}
           {bot && <Button asChild variant="ghost" size="icon-sm"><a href={`#bots/${bot.id}/work`} aria-label="Bot work" title="Bot work"><ListTodo size={16} /></a></Button>}
           {bot && <><Button asChild variant="ghost" size="icon-sm"><a href={`#bots/${bot.id}/inbox`} aria-label="Needs you" title="Needs you"><Inbox size={16} /></a></Button>
             <Button asChild variant="ghost" size="icon-sm"><a href={`#bots/${bot.id}/general`} aria-label="Bot settings" title="Bot settings"><Settings size={16} /></a></Button></>}

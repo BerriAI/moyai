@@ -200,7 +200,9 @@ class ProductReadService:
 
     def visible(self, reader: Reader, *, deleted: bool = False, include_bots: bool = False):
         from .responsibilities import ordinary_session
-        access = or_(self.private_candidate(reader), Session.visibility == "shared")
+        from .chat_sharing import SURFACE, membership_filter
+        access = or_(self.private_candidate(reader), Session.visibility == "shared",
+                     (Session.surface == SURFACE) & membership_filter(reader.user.id))
         # Bot history lives in Bots. An explicit detail read may be a shared
         # bot user's deep link; native_recheck still verifies its live use ACL.
         if include_bots and not deleted:
@@ -313,6 +315,9 @@ class ProductReadService:
                 "pin": not view["deleted"] and view["surface"] != "bot",
             },
         })
+        if view["surface"] == "restricted_web":
+            view.update(surface="web", visibility="restricted")
+            view["capabilities"]["rename"] = bool(view["created_by_me"])
         return sourced(view, "native")
 
     async def native_recheck(
@@ -350,7 +355,7 @@ class ProductReadService:
                             raise HTTPException(404, "Conversation not found.")
                         await self.runtime.database.check_source_audience(db, session, reader.user, metadata_only=True)
                     else:
-                        await self.runtime.database.allowed_session(db, session_id, reader.user, metadata_only=True)
+                        await self.runtime.database.allowed_session(db, session_id, reader.user, metadata_only=True, access="viewer")
                 except HTTPException as error:
                     if error.status_code != 404:
                         raise
@@ -437,7 +442,7 @@ class ProductReadService:
                         continue
                     try:
                         try:
-                            await self.runtime.database.allowed_session(db, row["session_id"], reader.user)
+                            await self.runtime.database.allowed_session(db, row["session_id"], reader.user, access="viewer")
                         except HTTPException as error:
                             if error.status_code != 404:
                                 raise

@@ -44,6 +44,7 @@ from moyai.product_schema import (
     BOT_SLACK_RUNTIME_SCHEMA_VERSION,
     BOT_SLACK_SCHEMA_VERSION,
     BOT_TASK_ASSIGNEE_SCHEMA_VERSION,
+    CHAT_SHARING_SCHEMA_VERSION,
     BOT_TASK_SCHEMA_VERSION,
     BOT_TEMPLATE_SCHEMA_VERSION,
     BOT_USAGE_SCHEMA_VERSION,
@@ -239,6 +240,7 @@ async def test_slack_web_expansion_preserves_existing_receipts(product_database)
     (BOT_AUTOMATION_POLICY_SCHEMA_VERSION, BOT_TASK_SCHEMA_VERSION),
     (BOT_TASK_SCHEMA_VERSION, BOT_PROMISE_SCHEMA_VERSION),
     (BOT_PROMISE_SCHEMA_VERSION, BOT_TASK_ASSIGNEE_SCHEMA_VERSION),
+    (BOT_TASK_ASSIGNEE_SCHEMA_VERSION, CHAT_SHARING_SCHEMA_VERSION),
 ])
 async def test_latest_expansions_match_runtime_and_preserve_receipts(product_database, before, target):
     product = product_database

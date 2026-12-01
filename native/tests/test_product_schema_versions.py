@@ -33,6 +33,7 @@ from moyai.product_schema import (
     BOT_SLACK_RUNTIME_SCHEMA_VERSION,
     BOT_SLACK_SCHEMA_VERSION,
     BOT_TASK_ASSIGNEE_SCHEMA_VERSION,
+    CHAT_SHARING_SCHEMA_VERSION,
     BOT_TASK_SCHEMA_VERSION,
     BOT_TEMPLATE_SCHEMA_VERSION,
     BOT_USAGE_SCHEMA_VERSION,
@@ -223,6 +224,7 @@ async def test_additive_versions_preserve_every_earlier_receipt(product_database
         BOT_TASK_SCHEMA_VERSION,
         BOT_PROMISE_SCHEMA_VERSION,
         BOT_TASK_ASSIGNEE_SCHEMA_VERSION,
+        CHAT_SHARING_SCHEMA_VERSION,
     ):
         await migrate_product_schema(product.source, schema=product.schema, source_schema="moyai", version=version)
         current = await receipts(product)

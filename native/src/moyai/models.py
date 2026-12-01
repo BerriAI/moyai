@@ -66,6 +66,20 @@ class Session(Base):
     updated_at: Mapped[str] = mapped_column(String(40), default=now, index=True)
 
 
+class ChatMembership(Base):
+    __tablename__ = "moyai_chat_memberships"
+    session_id: Mapped[str] = mapped_column(ForeignKey("moyai_sessions.id"), primary_key=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("moyai_users.id"), primary_key=True, index=True)
+    role: Mapped[str] = mapped_column(String(20))
+    revision: Mapped[int] = mapped_column(Integer)
+
+
+class ChatTurnMembership(Base):
+    __tablename__ = "moyai_chat_turn_memberships"
+    turn_id: Mapped[str] = mapped_column(ForeignKey("moyai_turns.id"), primary_key=True)
+    revision: Mapped[int] = mapped_column(Integer)
+
+
 class SessionPreference(Base):
     __tablename__ = "moyai_session_preferences"
     user_id: Mapped[str] = mapped_column(ForeignKey("moyai_users.id"), primary_key=True)

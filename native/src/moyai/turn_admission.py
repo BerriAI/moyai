@@ -20,6 +20,7 @@ from sqlalchemy import or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from . import chat_sharing
 from .automations.product_automation_models import ProductAutomationTurn
 from .bot_execution import AdmittedBotInput
 from .contracts import ExecutionContext, NewMessage, PreparedTurn, RunScope
@@ -78,7 +79,7 @@ class TurnAdmission:
         except IntegrityError:
             # Two requests can race the first lookup. The database's unique identity decides.
             async with self.database.sessions() as lookup:
-                await self.database.allowed_session(lookup, session_id, actor)
+                await self.database.allowed_session(lookup, session_id, actor, access="contributor")
                 existing = await lookup.scalar(select(Turn).where(
                     Turn.session_id == session_id, Turn.actor_id == actor.id,
                     Turn.request_key == body.request_key,
@@ -134,13 +135,18 @@ class TurnAdmission:
                 session = await self.database.bot_execution.source_input_session(transaction, actor, bot_input)
             else:
                 session = await (self.database.execution_session if swarm_generated or delegated_authority is not None
-                                 else self.database.allowed_session)(transaction, session_id, actor)
+                                 else self.database.allowed_session)(transaction, session_id, actor, access="contributor")
             locked = await transaction.scalar(update(Session).where(
                 Session.id == session_id, Session.deleted.is_(False),
             ).values(revision=Session.revision + 1).returning(Session.id))
             if locked is None:
                 raise HTTPException(404, "Conversation not found.")
             await transaction.refresh(session)
+            membership = None
+            if session.surface == chat_sharing.SURFACE:
+                if automation_generated or swarm_generated or delegated_authority is not None or responsibility_generated:
+                    raise HTTPException(403, "Restricted chats accept work from their named participants.")
+                membership = await chat_sharing.require(transaction, session, actor.id, "contributor")
             await settle_failed_action_attempts(transaction, session_id)
             existing = await transaction.scalar(select(Turn).where(
                 Turn.session_id == session_id, Turn.actor_id == actor.id,
@@ -169,7 +175,7 @@ class TurnAdmission:
             selections: list[str] = list(dict.fromkeys([
                 *body.connections, *(gateway_connection_ids(body.prompt) if not responsibility_generated else []),
             ]))
-            if dot_accounts and not (
+            if dot_accounts and session.surface != chat_sharing.SURFACE and not (
                 swarm_generated or automation_generated or responsibility_generated or delegated_authority is not None
             ):
                 selections = list(dict.fromkeys([
@@ -243,6 +249,8 @@ class TurnAdmission:
                     turn.status = "steering"
             transaction.add(turn)
             await transaction.flush()
+            if membership is not None:
+                transaction.add(chat_sharing.ChatTurnMembership(turn_id=turn.id, revision=membership.revision))
             if automation_generated:
                 transaction.add(ProductAutomationTurn(
                     turn_id=turn.id, origin_turn_id=turn.id, visibility=session.visibility,
@@ -350,7 +358,7 @@ class TurnAdmission:
                 swarm_name=member.name if member else None,
                 delegation_depth=delegation.depth if delegation else 0,
                 delegation_generated=generated_delegation is not None,
-                execution_context=context if bot or delegation or context.surface == "automation" else None,
+                execution_context=context if bot or delegation or context.surface in {"automation", chat_sharing.SURFACE} else None,
                 bot=bot[0] if bot is not None else None,
             )
             goal = await self.database.goals.authorize(db, turn)
@@ -458,12 +466,19 @@ class TurnAdmission:
                     conversation = await self.database.dots.carry_notifications(
                         db, session.id, conversation, await self.database.dots.checkpoint_cursor(db, session.id),
                     )
-            elif session.conversation and bot is None:
+            elif (session.conversation or session.surface == chat_sharing.SURFACE) and bot is None:
                 from .message_sources import public_messages
 
+                # A previous queued request may finish after this prompt arrived.
+                # Include its public reply once it has settled, without pulling in later inputs.
+                earlier = Message.created_at < turn.created_at
+                if session.surface == chat_sharing.SURFACE:
+                    earlier = Message.turn_id.in_(select(Turn.id).where(
+                        Turn.session_id == session.id, Turn.created_at <= turn.created_at,
+                    ))
                 public = list(await db.scalars(select(Message).where(
                     Message.session_id == session.id, Message.turn_id != turn.id,
-                    or_(Message.created_at < turn.created_at, Message.identity.like("dot:%")),
+                    or_(earlier, Message.identity.like("dot:%")),
                 ).order_by(Message.id)))
                 projected = await public_messages(self.database, db, public)
                 history = []

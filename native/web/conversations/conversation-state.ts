@@ -6,6 +6,7 @@ export type Session = SidebarSession & {
   visibility: string; surface: string; model: string; active_turn: string | null
   read_marker_key?: string; completion_marker?: string; save_warning?: SessionSummary["save_warning"]
   workspace?: SessionSummary["workspace"]
+  chat_role?: SessionDetailSession["chat_role"]
   swarm_id?: SessionDetailSession["swarm_id"]
 }
 /** A turn from a send/steer/answer receipt; session detail adds the viewer fields. */

@@ -102,7 +102,8 @@ BOT_AUTOMATION_POLICY_SCHEMA_VERSION = "2026-12-01-bot-automation-policy-v55"
 BOT_TASK_SCHEMA_VERSION = "2026-12-01-bot-tasks-v56"
 BOT_PROMISE_SCHEMA_VERSION = "2026-12-01-bot-promises-v57"
 BOT_TASK_ASSIGNEE_SCHEMA_VERSION = "2026-12-01-bot-task-assignees-v58"
-PRODUCT_SCHEMA_VERSION = BOT_TASK_ASSIGNEE_SCHEMA_VERSION
+CHAT_SHARING_SCHEMA_VERSION = "2026-12-01-chat-sharing-v59"
+PRODUCT_SCHEMA_VERSION = CHAT_SHARING_SCHEMA_VERSION
 RECEIPTS = "moyai_app_schema_versions"
 GRANT_TABLE = "moyai_product_turn_authority"
 GRANT_TRIGGER = "moyai_product_grant_immutable"
@@ -235,6 +236,7 @@ MIGRATIONS = (
         "moyai_bot_promises", "moyai_bot_promise_changes", "moyai_bot_promise_wakes",
     })),
     (BOT_TASK_ASSIGNEE_SCHEMA_VERSION, frozenset({"moyai_bot_task_assignees"})),
+    (CHAT_SHARING_SCHEMA_VERSION, frozenset({"moyai_chat_memberships", "moyai_chat_turn_memberships"})),
 )
 
 # Existing tables can gain reviewed plain nullable columns without changing
