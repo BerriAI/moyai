@@ -17,6 +17,7 @@ from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart, ToolRetu
 from pydantic_ai.models.function import DeltaToolCall, FunctionModel
 from pydantic_ai.toolsets import FunctionToolset
 from temporalio import workflow
+from temporalio.api.enums.v1 import PendingActivityState
 from temporalio.client import Client
 from temporalio.common import RetryPolicy
 from temporalio.runtime import Runtime as TemporalRuntime
@@ -82,7 +83,7 @@ class CapacityScenario:
                     *dot_reads,
                     ToolCallPart("shell", {
                         "command": "touch capacity-started; while [ ! -f capacity-release ]; do sleep .05; done",
-                        "timeout": 25,
+                        "timeout": 60,
                     }, tool_call_id="one-wait"),
                 ])
             return ModelResponse(parts=[ToolCallPart("wait_tool", {}, tool_call_id="one-wait")])
@@ -209,7 +210,10 @@ async def test_blocked_tool_cannot_consume_model_or_control_capacity_and_new_his
                     TurnWorkflow.run, fast.id, id=fast.workflow_id, task_queue=runtime.settings.temporal_queue,
                 )
                 try:
-                    result = await asyncio.wait_for(fast_handle.result(), 10)
+                    # Replaying every task without a workflow cache can exceed
+                    # ten seconds on CI. Assert the held tool is still running
+                    # below so this deadline is not the isolation guarantee.
+                    result = await asyncio.wait_for(fast_handle.result(), 30)
                 except TimeoutError as error:
                     pending = await fast_handle.fetch_history()
                     scheduled = [
@@ -220,6 +224,13 @@ async def test_blocked_tool_cannot_consume_model_or_control_capacity_and_new_his
                     raise AssertionError(f"Fast turn blocked after scheduling: {scheduled}") from error
                 assert result["status"] == "completed"
                 assert not scenario.release_tool.is_set()
+                pending = (await slow_handle.describe()).raw_description.pending_activities
+                toolset = "shell" if default_capabilities else "capacity"
+                assert any(
+                    item.activity_type.name == f"agent__moyai__toolset__{toolset}__call_tool"
+                    and item.state == PendingActivityState.PENDING_ACTIVITY_STATE_STARTED
+                    for item in pending
+                )
                 if default_capabilities:
                     fast_history = await fast_handle.fetch_history()
                     scheduled = {
