@@ -107,8 +107,8 @@ def _verify(
 
 async def _authorize_broker_scope(service: ProductInferenceService, scope: RunScope) -> RunScope:
     """Restore only live sealed values after matching the signed resource policy."""
-    async with service.database.sessions() as db:
-        if scope.bot is not None:
+    if scope.bot is not None:
+        async with service.database.sessions() as db:
             turn = await db.get(Turn, scope.turn_id)
             saved = await service.database.bot_execution.authorize(db, turn) if turn is not None else None
             if saved is None or [replace(grant, credential="") for grant in saved[1]] != scope.grants:
@@ -116,7 +116,7 @@ async def _authorize_broker_scope(service: ProductInferenceService, scope: RunSc
             # The full bot check below still compares the original authority,
             # audience, grant revision and policy. No credential is unsealed.
             scope = replace(scope, grants=saved[1])
-        await service.database.authorize_scope(scope, db=db)
+    await service.database.authorize_scope(scope)
     return scope
 
 
