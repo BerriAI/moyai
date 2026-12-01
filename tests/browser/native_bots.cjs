@@ -942,6 +942,9 @@ test("bot models save independently with keyboard selection and preserve stale d
   const child = page.getByRole("combobox", { name: "New session model", exact: true });
   await child.click();
   await page.getByRole("option", { name: "child", exact: true }).click();
+  // Radix restores focus when its closing scope unmounts; let that settle before
+  // moving to a different trigger, or its cleanup can steal the next keystroke.
+  await page.waitForFunction(el => document.activeElement === el, await child.elementHandle());
   await coordinator.focus();
   await page.keyboard.press("Enter");
   await page.getByRole("listbox").waitFor();
