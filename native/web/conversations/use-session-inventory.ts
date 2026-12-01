@@ -24,6 +24,12 @@ export function useSessionInventory(me: Me | null, updates: SessionUpdates) {
   const [state, setState] = useState(emptyInventory)
   const [error, setError] = useState("")
   const version = useRef(0)
+  const deniedDuringRead = useRef(new Set<string>())
+  const forgetSession = useCallback((id: string) => {
+    deniedDuringRead.current.add(id)
+    setSessions(previous => previous.some(row => row.source === "native" && row.id === id)
+      ? previous.filter(row => row.source !== "native" || row.id !== id) : previous)
+  }, [])
   const viewNow = useRef(view)
   viewNow.current = view
   const sessionsNow = useRef(sessions)
@@ -33,6 +39,7 @@ export function useSessionInventory(me: Me | null, updates: SessionUpdates) {
   // a failed send/rename merely because its subsequent inventory read failed.
   const refresh = useCallback(async (signal?: AbortSignal) => {
     const request = ++version.current
+    deniedDuringRead.current.clear()
     const checkpoint = updates.checkpoint()
     // Background reads leave an already loaded list quiet; pagination sets loading.
     setState(previous => previous.loaded ? previous : { ...previous, loading: true })
@@ -67,8 +74,9 @@ export function useSessionInventory(me: Me | null, updates: SessionUpdates) {
       const results = await Promise.allSettled([
         inventory().then(result => {
           if (result && current()) {
-            updates.acceptRead(checkpoint, result.rows)
-            setSessions(result.rows)
+            const rows = result.rows.filter(row => row.source !== "native" || !deniedDuringRead.current.has(row.id))
+            updates.acceptRead(checkpoint, rows)
+            setSessions(rows)
             setState({ loading: false, loaded: true, hasMore: result.hasMore, notice: result.notice })
           }
         }).catch(reason => {
@@ -128,5 +136,5 @@ export function useSessionInventory(me: Me | null, updates: SessionUpdates) {
     return updates.apply(sessionIsReadOnly(row) || !latest ? row : { ...row, pinned: latest.pinned, folder: latest.folder })
   }
 
-  return { sessions, folders, connections, view, state, error, refresh, loadMore, changeView, optimisticSession, dismissError: () => setError("") }
+  return { sessions, folders, connections, view, state, error, refresh, forgetSession, loadMore, changeView, optimisticSession, dismissError: () => setError("") }
 }

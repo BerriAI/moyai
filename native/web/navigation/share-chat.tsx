@@ -11,14 +11,14 @@ export function ShareChat({ sessionId, restricted, onCreated }: {
   const [open, setOpen] = useState(false)
   const [sharing, setSharing] = useState<ChatSharing | null>(null)
   const [query, setQuery] = useState("")
-  const [people, setPeople] = useState<ChatCandidate[]>([])
+  const [search, setSearch] = useState<{ people: ChatCandidate[]; error: string } | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
   const [copied, setCopied] = useState(false)
   useEffect(() => {
     if (!open || !restricted) return
     const controller = new AbortController()
-    setSharing(null); setQuery(""); setPeople([]); setError(""); setCopied(false)
+    setSharing(null); setQuery(""); setSearch(null); setError(""); setCopied(false)
     void getChatSharing({ path: { session_id: sessionId }, signal: controller.signal }).then(
       ({ data }) => { if (!controller.signal.aborted) setSharing(data) },
       reason => { if (!controller.signal.aborted) setError(String(reason)) },
@@ -27,12 +27,12 @@ export function ShareChat({ sessionId, restricted, onCreated }: {
   }, [open, restricted, sessionId])
   useEffect(() => {
     const controller = new AbortController()
-    setPeople([])
+    setSearch(null)
     if (!open || !query.trim() || sharing?.role !== "owner") return
     const timer = setTimeout(() => {
       void findChatPeople({ path: { session_id: sessionId }, query: { q: query.trim() }, signal: controller.signal }).then(
-        ({ data }) => { if (!controller.signal.aborted) setPeople(data) },
-        reason => { if (!controller.signal.aborted) setError(String(reason)) },
+        ({ data }) => { if (!controller.signal.aborted) setSearch({ people: data, error: "" }) },
+        reason => { if (!controller.signal.aborted) setSearch({ people: [], error: String(reason) }) },
       )
     }, 150)
     return () => { controller.abort(); clearTimeout(timer) }
@@ -44,6 +44,7 @@ export function ShareChat({ sessionId, restricted, onCreated }: {
       setSharing(data); setQuery("")
     } catch (reason) { setError(String(reason)) } finally { setBusy(false) }
   }
+  const candidates = search?.people.filter(p => !sharing?.members.some(m => m.id === p.id)) ?? []
   return <>
     <Button variant="outline" size="sm" onClick={() => setOpen(true)}>Share</Button>
     <Dialog open={open} onOpenChange={setOpen}><DialogContent className="chat-sharing-dialog">
@@ -68,8 +69,10 @@ export function ShareChat({ sessionId, restricted, onCreated }: {
             <Button variant="ghost" size="sm" disabled={busy} aria-label={"Remove " + m.name} onClick={() => void update({ user_id: m.id, revision: m.revision, role: null })}>Remove</Button>
           </> : <span>{m.role}</span>}
         </li>)}</ul>
-        {sharing.role === "owner" && <><label>Find a teammate<Input value={query} onChange={e => setQuery(e.target.value)} /></label>
-          {people.filter(p => !sharing.members.some(m => m.id === p.id)).map(p => <div className="chat-sharing-candidate" key={p.id}>
+        {sharing.role === "owner" && <><label>Find a teammate<Input value={query} maxLength={200} onChange={e => { setSearch(null); setQuery(e.target.value) }} /></label>
+          {query.trim() && (search?.error ? <p role="alert">{search.error}</p> : !candidates.length &&
+            <p role="status">{search ? "No matching teammates to add." : "Searching for teammates…"}</p>)}
+          {candidates.map(p => <div className="chat-sharing-candidate" key={p.id}>
             <span>{p.name} · {p.username}</span>{" "}
             {(["viewer", "contributor"] as const).map(role => <Button key={role} variant="outline" size="sm" disabled={busy}
               onClick={() => void update({ user_id: p.id, revision: p.revision, role })}>Add as {role}</Button>)}
