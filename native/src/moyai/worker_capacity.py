@@ -143,9 +143,8 @@ class CapacityOutbound(WorkflowOutboundInterceptor):
                 # ordinary chats. Retain the tool queue in prior inbox histories.
                 pool = "control" if workflow.patched(BOT_INBOX_CONTROL_ROUTING_VERSION) else "tools"
             if input.activity.endswith(BOT_TEMPLATE_CONTROL_OPERATIONS):
-                # This reads the saved template context before model requests;
-                # it does not draft with a model or save a template. Older
-                # histories retain their recorded tool queue on replay.
+                # Every chat reads its local draft scope before a model call.
+                # Preserve the original tool queue for recorded histories.
                 pool = "control" if workflow.patched(BOT_TEMPLATE_CONTROL_ROUTING_VERSION) else "tools"
             input = replace(input, task_queue=f"{queue}-{pool}")
         if (
