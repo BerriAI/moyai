@@ -17,6 +17,7 @@ from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart, ToolRetu
 from pydantic_ai.models.function import DeltaToolCall, FunctionModel
 from pydantic_ai.toolsets import FunctionToolset
 from temporalio import workflow
+from temporalio.api.enums.v1 import PendingActivityState
 from temporalio.client import Client
 from temporalio.common import RetryPolicy
 from temporalio.runtime import Runtime as TemporalRuntime
@@ -86,7 +87,7 @@ class CapacityScenario:
                     *dot_reads,
                     ToolCallPart("shell", {
                         "command": "touch capacity-started; while [ ! -f capacity-release ]; do sleep .05; done",
-                        "timeout": 25,
+                        "timeout": 90,
                     }, tool_call_id="one-wait"),
                 ])
             return ModelResponse(parts=[ToolCallPart("wait_tool", {}, tool_call_id="one-wait")])
@@ -178,6 +179,22 @@ def routed_marker(history, version=ROUTING_VERSION):
     )
 
 
+async def has_running_tool_activity(handle):
+    history = await handle.fetch_history()
+    scheduled = {
+        event.activity_task_scheduled_event_attributes.activity_id for event in history.events
+        if event.HasField("activity_task_scheduled_event_attributes")
+        and event.activity_task_scheduled_event_attributes.task_queue.name.endswith("-tools")
+    }
+    # Temporal can defer the started history event until an activity settles.
+    # Its live description is authoritative while the slow activity is running.
+    description = await handle.describe()
+    return any(
+        activity.activity_id in scheduled and activity.state == PendingActivityState.PENDING_ACTIVITY_STATE_STARTED
+        for activity in description.raw_description.pending_activities
+    )
+
+
 @pytest.mark.parametrize("default_capabilities", [False, True, "bot"])
 async def test_blocked_tool_cannot_consume_model_or_control_capacity_and_new_history_replays(
     runtime, actor, default_capabilities,
@@ -217,7 +234,11 @@ async def test_blocked_tool_cannot_consume_model_or_control_capacity_and_new_his
                     TurnWorkflow.run, fast.id, id=fast.workflow_id, task_queue=runtime.settings.temporal_queue,
                 )
                 try:
-                    result = await asyncio.wait_for(fast_handle.result(), 10)
+                    # This proves independent progress, not a latency target.
+                    # Cold CI may need more than ten seconds for the full
+                    # capability graph and final saves. The slow tool's own
+                    # timeout is longer, and its active receipt is checked below.
+                    result = await asyncio.wait_for(fast_handle.result(), 30)
                 except TimeoutError as error:
                     pending = await fast_handle.fetch_history()
                     scheduled = [
@@ -228,6 +249,7 @@ async def test_blocked_tool_cannot_consume_model_or_control_capacity_and_new_his
                     raise AssertionError(f"Fast turn blocked after scheduling: {scheduled}") from error
                 assert result["status"] == "completed"
                 assert not scenario.release_tool.is_set()
+                assert await has_running_tool_activity(slow_handle)
                 if default_capabilities:
                     fast_history = await fast_handle.fetch_history()
                     scheduled = {
