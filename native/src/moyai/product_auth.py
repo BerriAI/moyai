@@ -16,7 +16,8 @@ if TYPE_CHECKING:
 
 
 class RoleEdit(BaseModel):
-    email: str = Field(min_length=3, max_length=254)
+    email: str = Field(default="", max_length=254)
+    user_id: str | None = Field(default=None, min_length=1, max_length=512)
     role: Literal["admin", "member"]
     revision: int = Field(ge=0)
 
@@ -75,7 +76,7 @@ class ProductUserDirectory(BaseModel):
 
 class LinkedSignInProvider(BaseModel):
     model_config = _OUTPUT
-    provider: Literal["google", "okta"]
+    provider: Literal["google", "okta", "entra"]
     enabled: bool
     linked: bool
 
@@ -95,7 +96,7 @@ async def user_directory(runtime: Runtime) -> ProductUserDirectory:
     return ProductUserDirectory.model_validate({
         **directory,
         "users": [{
-            **row, "id": row["email"], "username": row["email"],
+            **row, "id": row.get("user_id", row["email"]), "username": row["email"] or row.get("user_id", ""),
             "display_name": row["name"] or row["email"], "enabled": True,
         } for row in directory["users"]],
         "source": "product", "capabilities": {
@@ -132,19 +133,23 @@ def routes(runtime: Runtime, actor) -> APIRouter:
     router = APIRouter()
     router.include_router(product.google.routes(authorize=product.identity.authenticate))
     router.include_router(product.okta.routes(authorize=product.identity.authenticate))
+    router.include_router(product.entra.routes(authorize=product.identity.authenticate))
 
     @router.get("/api/auth/identities", operation_id="listLinkedSignIns")
     async def identities(request: Request, user: User = Depends(actor)) -> LinkedSignIns:
         info = product.security.session_info(request) or {}
-        can_link = info.get('method') in {'google', 'okta'} and not product.settings.cloudflare_access_login
+        can_link = info.get('method') in {'google', 'okta', 'entra'} and not product.settings.cloudflare_access_login
         records = await asyncio.to_thread(product.store_proxy.rows,
             "SELECT provider,issuer,email FROM oidc_identities WHERE user_id=?", (user.id,))
-        from app.oidc_identity import GOOGLE_ISSUER
+        if product.settings.entra_enabled():
+            microsoft = await asyncio.to_thread(product.store_proxy.rows,
+                "SELECT issuer FROM entra_identities WHERE user_id=?", (user.id,))
+            records.extend({**dict(row), "provider": "entra"} for row in microsoft)
         providers = []
-        name: Literal["google", "okta"]
-        for name in ("google", "okta"):
-            flow = product.google if name == "google" else product.okta
-            issuer = GOOGLE_ISSUER if name == 'google' else product.settings.okta_issuer
+        name: Literal["google", "okta", "entra"]
+        for name in ("google", "okta", "entra"):
+            flow = getattr(product, name)
+            issuer = flow.issuer
             providers.append(LinkedSignInProvider(
                 provider=name, enabled=flow.enabled(),
                 linked=any(row['provider'] == name and row['issuer'] == issuer for row in records)

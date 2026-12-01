@@ -432,3 +432,22 @@ def test_performance_schema_upgrade_preserves_queued_conversations(split_setting
         assert performance.report(app.state.store)['metrics']['first_model']['total'] == 0
     finally:
         app.state.store.close()
+
+
+def test_entra_upgrade_preserves_existing_accounts_and_roles(split_settings):
+    ready(split_settings)
+    with psycopg.connect(split_settings.moyai_database_url) as conn:
+        conn.execute(f'SET search_path TO "{split_settings.moyai_database_schema}"')
+        conn.execute("INSERT INTO users(id,kind,email,name,created_at,updated_at) "
+                     "VALUES ('google:existing','google','owner@example.test','Owner','old','old')")
+        conn.execute("INSERT INTO user_roles(email,role,revision,updated_by,updated_at) "
+                     "VALUES ('owner@example.test','admin',1,'bootstrap','old')")
+        conn.execute("DROP TABLE entra_identities,account_roles")
+        conn.execute("UPDATE schema_state SET revision=23")
+    ready(split_settings)
+    ready(split_settings)
+    assert execute(split_settings, "SELECT id,email FROM users WHERE id='google:existing'") == [
+        ('google:existing', 'owner@example.test'),
+    ]
+    assert execute(split_settings, "SELECT role,revision FROM user_roles WHERE email='owner@example.test'") == [('admin', 1)]
+    assert execute(split_settings, "SELECT count(*) FROM entra_identities") == [(0,)]

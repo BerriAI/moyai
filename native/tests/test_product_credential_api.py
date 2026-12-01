@@ -79,7 +79,7 @@ async def assembled_client(f, runtime, monkeypatch, *, sub=None, email="admin@ex
         patch.setattr(runtime, "settings", f.product.settings.model_copy(update={
             "public_url": f.runtime.product.settings.public_url,
         }))
-        for provider in ("google", "okta"):
+        for provider in ("google", "okta", "entra"):
             patch.setattr(f.runtime.product, provider, SimpleNamespace(routes=oauth_routes), raising=False)
         patch.setattr(f.runtime, "product_secrets", f.vault, raising=False)
         cookie, csrf = google_cookie(f.product.adapter, sub=sub or f.product.subject, email=email)

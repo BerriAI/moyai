@@ -2620,6 +2620,11 @@
             "title": "Access Enabled",
             "type": "boolean"
           },
+          "entra_enabled": {
+            "default": false,
+            "title": "Entra Enabled",
+            "type": "boolean"
+          },
           "google_enabled": {
             "title": "Google Enabled",
             "type": "boolean"
@@ -2645,6 +2650,7 @@
           "mode",
           "password_enabled",
           "google_enabled",
+          "entra_enabled",
           "okta_enabled",
           "access_enabled"
         ],
@@ -14318,7 +14324,8 @@
           "provider": {
             "enum": [
               "google",
-              "okta"
+              "okta",
+              "entra"
             ],
             "title": "Provider",
             "type": "string"
@@ -21321,8 +21328,8 @@
       "RoleEdit": {
         "properties": {
           "email": {
+            "default": "",
             "maxLength": 254,
-            "minLength": 3,
             "title": "Email",
             "type": "string"
           },
@@ -21338,10 +21345,22 @@
             ],
             "title": "Role",
             "type": "string"
+          },
+          "user_id": {
+            "anyOf": [
+              {
+                "maxLength": 512,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "User Id"
           }
         },
         "required": [
-          "email",
           "role",
           "revision"
         ],
@@ -26434,6 +26453,44 @@
           }
         },
         "summary": "Auth Config"
+      }
+    },
+    "/api/auth/entra/start": {
+      "post": {
+        "operationId": "startEntraSignIn",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SignInStart"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SignInRedirect"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Start"
       }
     },
     "/api/auth/google/start": {

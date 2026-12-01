@@ -113,7 +113,7 @@ class ProductPrincipal:
 
     @property
     def individual(self) -> bool:
-        return self.kind in {"google", "cloudflare", "okta"} and self.method in {"google", "cloudflare", "okta", "oidc"}
+        return self.kind in {"google", "cloudflare", "okta", "entra"} and self.method in {"google", "cloudflare", "okta", "oidc"}
 
     @property
     def grant(self) -> ProductGrant:
@@ -135,7 +135,7 @@ class _OIDCConnection:
     def execute(self, statement, parameters=()):
         if not statement.startswith("SELECT "):
             raise ValueError("Identity resolution is read-only")
-        for table in ("users", "oidc_identities"):
+        for table in ("users", "oidc_identities", "entra_identities"):
             statement = re.sub(r"\b" + table + r"\b", self.table(table), statement)
         parts = statement.split("?")
         query = "".join(part + (f":p{i}" if i < len(parts) - 1 else "") for i, part in enumerate(parts))
@@ -258,7 +258,22 @@ class ProductIdentityAdapter:
             return await self.slack_authority.current(db, dict(row), (enabled, controls[1]))
         revision = 0
         binding = None
-        if kind in {"google", "cloudflare", "okta"}:
+        if kind == "entra":
+            email = ""
+            if self.settings.cloudflare_access_login or not self.settings.entra_enabled():
+                raise HTTPException(401, "Microsoft sign-in is unavailable.")
+            record = (await db.execute(text(
+                f"SELECT object_id,issuer FROM {self._table('entra_identities')} WHERE user_id=:id AND issuer=:issuer"
+            ), {"id": user_id, "issuer": self.settings.entra_issuer})).mappings().first()
+            if record is None:
+                raise HTTPException(401, "Microsoft sign-in is no longer bound to this account.")
+            binding = dict(record)
+            method = "oidc"
+            assignment = (await db.execute(text(
+                f"SELECT role,revision FROM {self._table('account_roles')} WHERE user_id=:id"
+            ), {"id": user_id})).first()
+            role, revision = assignment if assignment else ("member", 0)
+        elif kind in {"google", "cloudflare", "okta"}:
             if not self.roles.eligible(email):
                 raise HTTPException(401, "The product account is outside the allowed organization.")
             if self.settings.cloudflare_access_login:
@@ -337,6 +352,12 @@ class ProductIdentityAdapter:
                 "okta_client_id": self.settings.okta_client_id,
                 "okta_domains": sorted(self.settings.okta_domains()),
             })
+        if method == "oidc" and self.settings.entra_enabled():
+            authority["policy"].update(entra_issuer=self.settings.entra_issuer, entra_client_id=self.settings.entra_client_id.lower())
+            microsoft = (await db.execute(text(
+                f"SELECT issuer,object_id FROM {self._table('entra_identities')} WHERE user_id=:id ORDER BY issuer"
+            ), {"id": user_id})).mappings().all()
+            authority["microsoft_bindings"] = [dict(row) for row in microsoft]
         version = hmac.new(
             self.legacy_security.secret.encode(),
             json.dumps(authority, sort_keys=True, separators=(",", ":")).encode(),
@@ -406,8 +427,8 @@ class ProductIdentityAdapter:
         if not user_ids:
             return {}
         rows = (await db.execute(text(
-            f"SELECT id,name,email FROM {self._table('users')} "
-            "WHERE id IN :ids AND kind IN ('google','cloudflare','okta')"
+            f"SELECT id,name,CASE WHEN kind='entra' THEN '' ELSE email END AS email FROM {self._table('users')} "
+            "WHERE id IN :ids AND kind IN ('google','cloudflare','okta','entra')"
         ).bindparams(bindparam("ids", expanding=True)), {"ids": user_ids})).mappings()
         return {
             row["id"]: ProductAccountProfile(name=row["name"] or row["email"], email=row["email"])
@@ -518,7 +539,7 @@ class ProductIdentityAdapter:
             if binding is None:
                 raise HTTPException(401, "This Access identity must be enrolled by the product first.")
             user_id = binding["user_id"]
-        elif method in {"google", "okta"}:
+        elif method in {"google", "okta", "entra"}:
             from app.oidc_identity import resolve_in
             try:
                 async with self._reader(self.source_engine) as db:
@@ -530,9 +551,9 @@ class ProductIdentityAdapter:
         else:
             user_id = f"shared:{method}:{info['role']}"
         principal = await self.current(user_id)
-        if method in {"google", "cloudflare", "okta"} and principal.email != info["identity"]["email"].strip().lower():
+        if method in {"google", "cloudflare", "okta"} and principal.kind != "entra" and principal.email != info["identity"]["email"].strip().lower():
             raise HTTPException(401, "The product identity mapping changed.")
-        if principal.method != ("oidc" if method in {"google", "okta"} else method):
+        if principal.method != ("oidc" if method in {"google", "okta", "entra"} else method):
             raise HTTPException(401, "The product sign-in method changed.")
         if admin and principal.role != "admin":
             raise HTTPException(403, "An organization administrator must perform this action.")

@@ -56,6 +56,7 @@ class AuthConfig(ApiView):
     mode: Literal["existing", "standalone"]
     password_enabled: bool
     google_enabled: bool
+    entra_enabled: bool = False
     okta_enabled: bool
     access_enabled: bool
 

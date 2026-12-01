@@ -54,6 +54,24 @@ def test_slack_configuration_survives_installation_without_leaking_external_secr
             assert values[name] == value
 
 
+def test_split_installer_passes_entra_secret_through_environment(install_environment, tmp_path):
+    from uuid import uuid4
+
+    identity = {"ENTRA_TENANT_ID": str(uuid4()), "ENTRA_CLIENT_ID": str(uuid4()),
+                "ENTRA_CLIENT_SECRET": "synthetic-test-registration-value"}
+    values, overlay = install_config.prepare(
+        {**install_environment, **identity}, image=IMAGE, topology="split", temporal="external",
+        secrets_from_env=True,
+    )
+    install_config.write_configuration(tmp_path, values, overlay)
+    for key in ("ENTRA_TENANT_ID", "ENTRA_CLIENT_ID"):
+        assert values[key] == identity[key]
+    assert all("ENTRA_CLIENT_SECRET" in service["environment"] for service in overlay["services"].values())
+    assert all(identity["ENTRA_CLIENT_SECRET"] not in path.read_text() for path in tmp_path.iterdir())
+    wrapper = (Path(__file__).parents[2] / "deploy/docker/moyai.sh").read_text()
+    assert all("--env " + key in wrapper for key in identity)
+
+
 @pytest.mark.parametrize("provider", ["modal", "lambda"])
 def test_interactive_installer_requests_only_selected_sandbox_credentials(
     install_environment, tmp_path, monkeypatch, provider,

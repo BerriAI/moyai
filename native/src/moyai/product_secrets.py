@@ -251,7 +251,10 @@ class ProductSecrets:
         security: Any = copy.copy(self.security)
         if security.user_roles is not None:
             roles = security.user_roles
-            security.user_roles = SimpleNamespace(role=lambda email: roles.role_in(connection, email.strip().lower()))
+            security.user_roles = SimpleNamespace(
+                role=lambda email: roles.role_in(connection, email.strip().lower()),
+                bound_role=lambda info: roles.bound_role_in(connection, info),
+            )
         # This service checks source/native root privacy explicitly. The old
         # route-path guard understands legacy run IDs only.
         security.session_privacy = None
@@ -262,9 +265,10 @@ class ProductSecrets:
         if (principal.role == "admin") != admin:
             raise HTTPException(403, "Your product role changed. Refresh before saving.")
         if principal.individual:
-            saved_role = connection.execute(
-                "SELECT revision FROM user_roles WHERE email=?", (principal.email,),
-            ).fetchone()
+            if principal.kind == "entra":
+                saved_role = connection.execute("SELECT revision FROM account_roles WHERE user_id=?", (principal.id,)).fetchone()
+            else:
+                saved_role = connection.execute("SELECT revision FROM user_roles WHERE email=?", (principal.email,)).fetchone()
             if (saved_role["revision"] if saved_role else 0) != principal.role_revision:
                 raise HTTPException(403, "Your product role grant changed. Refresh before saving.")
         row = connection.execute("SELECT * FROM users WHERE id=?", (principal.id,)).fetchone()
