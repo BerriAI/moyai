@@ -18,6 +18,9 @@ class LearnedSkills(ContextSource):
     def __init__(self, service: SkillLearningService):
         self.service = service
 
+    def uses_provider(self, scope: RunScope) -> bool:
+        return False
+
     async def render(self, scope: RunScope) -> str:
         service = self.service
         if scope.bot is not None or not service.settings.skill_learning_enabled or scope.product_grant is None or scope.surface != "web":
