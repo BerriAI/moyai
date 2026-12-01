@@ -39,6 +39,8 @@ BOT_TOOLS = {
     "automation_create", "automation_update", "automation_enable", "automation_pause", "automation_retire",
 }
 BOT_TOOLS_VERSION = "moyai-bot-chat-automations-v1"
+BOT_SLACK_TOOLS_VERSION = "moyai-bot-slack-automations-v1"
+BOT_POLICY_VERSION = "moyai-bot-automation-policy-v1"
 COMPLETE_MONITOR = "automation_complete_current"
 MONITOR_VERSION = "moyai-bot-monitor-completion-v1"
 
@@ -51,6 +53,15 @@ def bot_tools_enabled(ctx: RunContext[RunScope]) -> bool:
 
 def bot_approval(ctx: RunContext[RunScope], name: str) -> bool:
     return bot_tools_enabled(ctx) and name in BOT_TOOLS & AUTOMATION_MUTATIONS
+
+
+def bot_schedule_source(ctx: RunContext[RunScope]) -> bool:
+    if not bot_tools_enabled(ctx):
+        return False
+    assert ctx.deps.bot is not None
+    if ctx.deps.bot.slack is not None:
+        return not workflow.in_workflow() or workflow.patched(BOT_SLACK_TOOLS_VERSION)
+    return ctx.deps.bot.audience == "web"
 
 
 class DefinitionRequest(Save):
@@ -138,10 +149,8 @@ def toolset(service: ProductAutomationService) -> AbstractToolset[RunScope]:
         if attempt is None:
             raise ToolFailed("This automation call has an existing or missing receipt. Inspect it; do not repeat it.")
         try:
-            if name != COMPLETE_MONITOR and ctx.deps.bot is not None and (
-                name not in BOT_TOOLS or not ctx.tool_call_approved
-            ):
-                raise ToolFailed("Bot schedule changes require approval of this exact tool call.")
+            if name != COMPLETE_MONITOR and ctx.deps.bot is not None and name not in BOT_TOOLS:
+                raise ToolFailed("This automation change is unavailable in bot chat.")
             requested_turn = getattr(request, "turn_id", ctx.deps.turn_id)
             if requested_turn != ctx.deps.turn_id and not (
                 ctx.deps.bot is not None and ctx.tool_call_approved
@@ -211,6 +220,7 @@ def toolset(service: ProductAutomationService) -> AbstractToolset[RunScope]:
         return await service.mutate(
             grant, action, identity, body, operation_scope=f"session:{ctx.deps.session_id}",
             scope=ctx.deps, effect=receipt, effect_attempt=attempt,
+            bot_approved=ctx.tool_call_approved, bot_auto_approval=True,
         )
 
     @tools.tool(metadata=READ)
@@ -418,7 +428,7 @@ def toolset(service: ProductAutomationService) -> AbstractToolset[RunScope]:
         return [replace(tool, kind="unapproved") if bot_approval(ctx, tool.name) else tool for tool in definitions]
 
     return tools.prepared(prepare_approvals).approval_required(
-        lambda ctx, tool, _args: bot_approval(ctx, tool.name),
+        lambda ctx, tool, _args: bot_approval(ctx, tool.name) and tool.kind == "unapproved",
     )
 
 
@@ -428,12 +438,32 @@ class AutomationTools(Toolset[RunScope]):
             lambda ctx, tool: (
                 ctx.deps.bot is not None if tool.name == COMPLETE_MONITOR else ctx.deps.bot is None
             ) or (
-                ctx.deps.bot is not None and bot_tools_enabled(ctx) and ctx.deps.bot.audience == "web"
+                ctx.deps.bot is not None and bot_schedule_source(ctx)
                 and tool.name in BOT_TOOLS and ctx.run_id == ctx.deps.root_run_id
                 and not ctx.deps.delegation_generated
             ),
         ), id=TOOLSET_ID)
         self.service = service
+
+    @durable_operation("bot_schedule_management_available")
+    async def bot_schedule_management_available(self, scope: RunScope, run_id: str | None) -> bool:
+        try:
+            await self.service.authorize_tool(scope, run_id)
+            return True
+        except (HTTPException, PermissionError):
+            return False
+
+    @durable_operation("bot_schedule_policy")
+    async def bot_schedule_policy(
+        self, scope: RunScope, run_id: str | None,
+    ) -> Literal["unavailable", "approval", "auto"]:
+        try:
+            async with self.service.database.sessions.begin() as db:
+                await self.service.authorize_tool(scope, run_id, db=db)
+                assert scope.bot is not None
+                return "auto" if await self.service.bots.auto_approve(db, scope.bot.bot_id) else "approval"
+        except (HTTPException, PermissionError):
+            return "unavailable"
 
     @durable_operation("monitor_available")
     async def monitor_available(self, scope: RunScope, run_id: str | None) -> bool:
@@ -445,6 +475,30 @@ class AutomationTools(Toolset[RunScope]):
             return False
 
     async def prepare_tools(self, ctx, tool_defs):
+        policy_enabled = ctx.deps.bot is not None and (
+            not workflow.in_workflow() or workflow.patched(BOT_POLICY_VERSION)
+        )
+        if policy_enabled and bot_schedule_source(ctx):
+            policy = await self.bot_schedule_policy(ctx.deps, ctx.run_id)
+            tool_defs = [tool for tool in tool_defs if tool.name not in BOT_TOOLS or policy != "unavailable"]
+            tool_defs = [
+                replace(tool, kind="function" if policy == "auto" else "unapproved", description=(
+                    (tool.description or "").replace(
+                        "Each change requires the requester's approval and Can configure permission.",
+                        "Direct requests require Can configure permission.",
+                    ) + (
+                        "\nAuto-approve automations is ON for this bot. No separate approval is needed for "
+                        "its schedules. After create or update, enable separately if work should run. "
+                        "Only the bot's existing accounts and permissions apply."
+                        if policy == "auto" else
+                        "\nAuto-approve automations is OFF. Each change requires exact-call approval."
+                    )
+                ))
+                if tool.name in BOT_TOOLS & AUTOMATION_MUTATIONS else tool for tool in tool_defs
+            ]
+        elif ctx.deps.bot is not None and ctx.deps.bot.slack is not None and bot_schedule_source(ctx):
+            available = await self.bot_schedule_management_available(ctx.deps, ctx.run_id)
+            tool_defs = [tool for tool in tool_defs if tool.name not in BOT_TOOLS or available]
         enabled = ctx.deps.bot is not None and (
             not workflow.in_workflow() or workflow.patched(MONITOR_VERSION)
         )

@@ -960,7 +960,11 @@ class ProductAutomationService:
         await self.authorize_scope_in(db, scope)
         principal = await self.management_principal(db, scope)
         if scope.bot is not None:
-            await self.bots.tool_source(db, scope, principal)
+            if await self.bots.tool_source(db, scope, principal) == "scheduled":
+                scheduled, occurrence = await self.access.monitor_source(db, scope, run_id)
+                source = _definition(await self._row(db, occurrence.automation_id))
+                if scheduled.id != principal.id or source.bot_id != scope.bot.bot_id:
+                    raise HTTPException(403, "The scheduled bot's original authority changed.")
         else:
             await self._tool_source(db, scope, lock=True)
         return principal
@@ -1313,7 +1317,8 @@ class ProductAutomationService:
     async def mutate(
         self, grant: ProductGrant, action: Action, identity: str | None, body: Mutation,
         *, operation_scope: str = "http", scope: RunScope | None = None, effect: str | None = None,
-        effect_attempt: str | None = None,
+        effect_attempt: str | None = None, bot_approved: bool = False,
+        bot_auto_approval: bool = False,
     ) -> dict[str, Any]:
         if not re.fullmatch(r"[A-Za-z0-9_:-]{1,80}", operation_scope):
             raise HTTPException(422, "Invalid operation scope.")
@@ -1332,6 +1337,10 @@ class ProductAutomationService:
                 caller = await self.authorize_tool(scope, scope.root_run_id, db=db)
                 if caller.grant != grant:
                     raise HTTPException(403, "The automation caller changed.")
+                if scope.bot is not None and not bot_approved and not (
+                    bot_auto_approval and await self.bots.auto_approve(db, scope.bot.bot_id)
+                ):
+                    raise HTTPException(403, "Bot schedule changes require approval of this exact tool call.")
             await self.identity.project_native_user(db, principal)
             prior = await db.get(Operation, (principal.id, operation_scope, body.request_key))
             if prior is not None:
