@@ -35,7 +35,7 @@ AUTOMATION_EFFECTS = {
     "automation_create", "automation_update", "automation_migrate",
     "automation_enable", "automation_pause", "automation_retire",
     "automation_grant", "automation_self_update", "automation_claim_item",
-    "automation_webhook_setup",
+    "automation_webhook_setup", "automation_complete_current",
 }
 SCOPED_AUTOMATION_EFFECTS = {
     "automation_grant", "automation_self_update", "automation_claim_item", "automation_webhook_setup",

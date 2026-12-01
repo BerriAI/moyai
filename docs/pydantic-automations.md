@@ -34,6 +34,29 @@ chat per run. The additive `2026-10-19-automation-chats-v23` migration records
 per-turn automation provenance without changing earlier schema receipts or
 existing enabled definitions' digests.
 
+## Completing a bot monitor
+
+A scheduled bot coordinator can call `automation_complete_current` after
+verifying the stopping condition in its saved instructions. The tool takes no
+automation ID: its target comes from the current turn's persisted occurrence.
+It retires future scheduling while retaining the definition, history and
+already admitted work. Required tracking and authorized notifications should
+finish before completion. An ordinary successful check is not a reason to stop.
+
+Human chat, manual **Run now**, Slack, peer and delegated child turns cannot
+use this permission. General schedule creation, editing and activation retain
+their existing human approval rules. Completion rechecks the current bot,
+requester, payer, selected resources and exact schedule revision/generation;
+an owner edit or revocation fences an older occurrence.
+
+The retirement and native effect receipt commit together through the canonical
+writer. An occurrence has one durable completion result, so subsequent tool
+calls cannot retire it twice. A later owner edit invalidates replay of that
+result. Pending Temporal reconciliation uses the existing dispatcher; scheduler
+unavailability does not undo the committed admission fence. No schema or new
+scheduler is introduced. The versioned SDK capability keeps older Temporal
+histories on their original tool catalog.
+
 ## Private schedules
 
 The definition's `visibility` is fixed at creation. Existing definitions and

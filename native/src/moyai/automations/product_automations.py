@@ -59,7 +59,8 @@ BindingState = Literal["active", "paused", "deleted"]
 EMPTY_ATTENTION_PAUSE = "google_empty_pause_generation"
 AUTOMATION_MUTATIONS = frozenset({
     f"automation_{action}" for action in (
-        "create", "update", "migrate", "enable", "pause", "retire", "grant", "self_update", "claim_item", "webhook_setup",
+        "create", "update", "migrate", "enable", "pause", "retire", "grant", "self_update", "claim_item",
+        "webhook_setup", "complete_current",
     )
 })
 
