@@ -2,7 +2,7 @@
 
 import asyncio
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import pytest
@@ -103,6 +103,45 @@ async def test_schedule_uses_bot_coordinator_and_generated_authority(automations
     assert prepared.scope.authority.surface == "bot"
     async with ctx.product.database.sessions() as db:
         assert await ctx.product.database.human_origin(db, prepared.scope) is None
+
+
+@pytest.mark.parametrize(("start_minutes", "end_minutes", "scheduled_minutes", "expected"), [
+    (-5, 5, 0, "admitted"),
+    (-5, 5, -6, "skipped"),
+    (-5, 5, 6, "skipped"),
+    (5, 10, 6, "skipped"),  # A forged future timestamp cannot bypass the start.
+    (-10, -5, -6, "skipped"),  # A late delivery cannot start after the window.
+])
+async def test_bot_schedule_checks_window_at_delivery_and_preserves_retry_receipts(
+    automations, start_minutes, end_minutes, scheduled_minutes, expected,
+):
+    from moyai.automations.product_automations import native_schedule_id
+
+    ctx = automations
+    at = datetime.now(UTC)
+    bot = await ctx.product.database.bots.create(ctx.product.actor, BotCreate(
+        request_key=uuid4().hex, name="Finite release watcher",
+    ))
+    saved, binding = await automation.activate(
+        ctx, bot_id=bot.bot.id, visibility="private", model="",
+        triggers=[{"id": "default", "schedule": {
+            "frequency": "hourly",
+            "start_at": at + timedelta(minutes=start_minutes),
+            "end_at": at + timedelta(minutes=end_minutes),
+        }}],
+    )
+    spec = ctx.remote.schedules[native_schedule_id(saved["id"], "default")].spec
+    assert spec.start_at == at + timedelta(minutes=start_minutes)
+    assert spec.end_at == at + timedelta(minutes=end_minutes)
+    stamp = at + timedelta(minutes=scheduled_minutes)
+    result = await automation.occurrence(ctx, saved, binding, stamp=stamp)
+    assert result["status"] == expected
+    assert await automation.occurrence(ctx, saved, binding, stamp=stamp) == result
+    if expected == "skipped":
+        assert result["turn_id"] is None
+        history = await ctx.service.history(ctx.grant, saved["id"])
+        assert len(history["history"]) == 1
+        assert "outside its schedule window" in history["history"][0]["detail"]
 
 
 async def test_schedule_follows_restarted_current_coordinator(automations):

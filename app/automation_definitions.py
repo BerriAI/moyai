@@ -31,13 +31,25 @@ class Timing(BaseModel):
     timezone: str = Field(default='America/Los_Angeles', max_length=100)
     cron: str = Field(default='', max_length=200)
     run_at: datetime | None = None
+    start_at: datetime | None = Field(default=None, description='Optional earliest scheduled admission, as an exact instant with a timezone.')
+    end_at: datetime | None = Field(default=None, description='Optional last scheduled admission, as an exact instant with a timezone. Already admitted work continues.')
 
     @model_validator(mode='after')
     def valid_schedule(self):
+        for field in ('start_at', 'end_at'):
+            value = getattr(self, field)
+            if value is not None:
+                if value.utcoffset() is None:
+                    raise ValueError('Schedule bounds must include a timezone.')
+                setattr(self, field, value.astimezone(UTC))
+        if self.start_at is not None and self.end_at is not None and self.start_at >= self.end_at:
+            raise ValueError('The schedule end must be after its start.')
         if self.frequency == 'once':
             if not self.run_at or self.run_at.utcoffset() is None:
                 raise ValueError('Choose a one-time date with its timezone.')
             self.run_at = self.run_at.astimezone(UTC).replace(microsecond=0)
+            if not self.within_window(self.run_at):
+                raise ValueError('The one-time run must be inside its schedule window.')
         if self.frequency == 'cron':
             fields = self.cron.split()
             if len(fields) != 5:
@@ -61,17 +73,22 @@ class Timing(BaseModel):
             raise ValueError('Choose a valid IANA timezone, such as America/Los_Angeles.') from None
         return value
 
+    def within_window(self, at: datetime) -> bool:
+        """Temporal bounds are inclusive; this does not match recurrence rules."""
+        return (self.start_at is None or at >= self.start_at) and (self.end_at is None or at <= self.end_at)
+
     def spec(self):
         if self.frequency == 'cron':
-            return ScheduleSpec(cron_expressions=[self.cron], time_zone_name=self.timezone)
+            return ScheduleSpec(cron_expressions=[self.cron], time_zone_name=self.timezone,
+                                start_at=self.start_at, end_at=self.end_at)
         if self.frequency == 'once':
             at = self.run_at
-            return ScheduleSpec(time_zone_name='UTC', calendars=[ScheduleCalendarSpec(
+            return ScheduleSpec(time_zone_name='UTC', start_at=self.start_at, end_at=self.end_at, calendars=[ScheduleCalendarSpec(
                 year=[ScheduleRange(at.year)], month=[ScheduleRange(at.month)], day_of_month=[ScheduleRange(at.day)],
                 hour=[ScheduleRange(at.hour)], minute=[ScheduleRange(at.minute)], second=[ScheduleRange(at.second)])])
         hour, minute = map(int, self.time.split(':'))
         days = [ScheduleRange(1, 5)] if self.frequency == 'weekdays' else [ScheduleRange(self.weekday)] if self.frequency == 'weekly' else [ScheduleRange(0, 6)]
-        return ScheduleSpec(time_zone_name=self.timezone, calendars=[ScheduleCalendarSpec(
+        return ScheduleSpec(time_zone_name=self.timezone, start_at=self.start_at, end_at=self.end_at, calendars=[ScheduleCalendarSpec(
             hour=[ScheduleRange(0, 23)] if self.frequency == 'hourly' else [ScheduleRange(hour)],
             minute=[ScheduleRange(minute)], day_of_week=days)])
 

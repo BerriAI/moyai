@@ -193,6 +193,21 @@ cron, once and IANA timezones. Temporal owns overlap and catch-up. Once receipts
 use the original product's exact occurrence key. A consumed once schedule is
 not reset during reconciliation.
 
+Calendar triggers can set optional `start_at` and `end_at` bounds. Each must be
+an exact instant with a timezone; the canonical model normalizes them to UTC,
+rejects an end at or before the start, and rejects a one-time run outside its
+window. The editor labels these inputs and summaries in UTC, independently of
+the recurrence's IANA timezone. All six calendar types use Temporal's
+`ScheduleSpec.start_at` and `end_at`, including its inclusive endpoints.
+
+Admission checks both the occurrence's scheduled timestamp and the current
+time. Delivery before the window or after its deadline receives a durable
+`skipped` receipt. Work already admitted continues, and explicit **Run now**
+remains a separate manual action. Expiry stops future scheduled admissions;
+it does not retire or delete the automation. Schedules without bounds keep
+their original definition and scoped-edit fingerprints, so existing receipts
+remain replayable. This does not grant bots new self-management permissions.
+
 Each occurrence holds the canonical writer lock and verifies source ownership,
 revision, digest, generation, intent and the saved original grant. It resolves
 captured connection IDs, never provider names or a fresh owner grant. Explicit

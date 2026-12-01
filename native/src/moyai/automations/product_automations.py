@@ -20,7 +20,7 @@ from temporalio import activity, workflow
 from temporalio.common import RetryPolicy, SearchAttributeKey
 
 with workflow.unsafe.imports_passed_through():
-    from app.automation_definitions import Definition, Trigger
+    from app.automation_definitions import Definition, Timing, Trigger
     from app.connector_errors import ConnectorError
     from app.repository_identity import repository_origin, repository_provider
     from fastapi import APIRouter, HTTPException, Query, Request
@@ -232,6 +232,15 @@ def _digest(value: Any) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
+def schedule_payload(timing: Timing) -> dict[str, Any]:
+    """Keep pre-window receipt identities for schedules without bounds."""
+    payload = timing.model_dump(mode="json")
+    for field in ("start_at", "end_at"):
+        if payload[field] is None:
+            payload.pop(field)
+    return payload
+
+
 def definition_payload(definition: Definition) -> dict[str, Any]:
     """Preserve existing receipts when new optional selections are absent."""
     payload = definition.model_dump(mode="json")
@@ -248,8 +257,10 @@ def definition_payload(definition: Definition) -> dict[str, Any]:
         payload.pop("visibility")
     if not payload["connection_ids"]:
         payload.pop("connection_ids")
-    for trigger in payload["triggers"]:
-        event = trigger.get("event")
+    for trigger, serialized in zip(definition.triggers, payload["triggers"], strict=True):
+        if trigger.schedule is not None:
+            serialized["schedule"] = schedule_payload(trigger.schedule)
+        event = serialized.get("event")
         if event is not None and not event.get("gitlab_origin"):
             event.pop("gitlab_origin", None)
     return payload
@@ -1572,6 +1583,12 @@ class ProductAutomationService:
                 return await receipt(db, row, binding, trigger_id, occurrence, "blocked", "Original owner authority is no longer current.")
             if datetime.now(UTC) - scheduled.astimezone(UTC) > timedelta(minutes=15):
                 return await receipt(db, row, binding, trigger_id, occurrence, "skipped", "Occurrence exceeded the fifteen-minute catch-up window.")
+            assert trigger.schedule is not None
+            if not trigger.schedule.within_window(scheduled) or not trigger.schedule.within_window(datetime.now(UTC)):
+                return await receipt(
+                    db, row, binding, trigger_id, occurrence, "skipped",
+                    "Occurrence is outside its schedule window. Already admitted work is retained.",
+                )
             if binding.sync_state != "ready" or binding.synced_generation != generation:
                 raise RuntimeError("Schedule synchronization is pending.")
             if await self._old_active(db, identity):

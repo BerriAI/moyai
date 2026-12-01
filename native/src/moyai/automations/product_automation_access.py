@@ -131,7 +131,7 @@ class ProductAutomationAccess:
     async def mutate(
         self, scope: RunScope, run_id: str | None, action: str, request: Any, effect: str, attempt: str,
     ) -> dict:
-        from .product_automations import _definition, _digest, definition_digest
+        from .product_automations import _definition, _digest, definition_digest, schedule_payload
         service = self.service
         sync = False
         async with service.database.sessions.begin() as db:
@@ -158,7 +158,10 @@ class ProductAutomationAccess:
             else:
                 raise ValueError("Unknown scoped automation action.")
             operation_scope = f"session:{scope.session_id}"
-            digest = _digest({"action": action, "request": request.model_dump(mode="json")})
+            payload = request.model_dump(mode="json")
+            if action == "self_update" and request.schedules is not None:
+                payload["schedules"] = {key: schedule_payload(timing) for key, timing in request.schedules.items()}
+            digest = _digest({"action": action, "request": payload})
             previous = await db.get(Operation, (principal.id, operation_scope, request.request_key))
             if previous:
                 if previous.fingerprint != digest or previous.source_revision != row["revision"]:
