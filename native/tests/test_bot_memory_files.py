@@ -121,7 +121,7 @@ async def test_nested_files_do_not_break_older_sdk_flat_search_or_main_notebook(
     bot = (await create(runtime, actor)).bot
     _, prepared = await active_bot(runtime, actor, bot.id)
     files, ctx = BotMemoryFiles(runtime.database, runtime.stores), context(prepared)
-    for i, path in enumerate(["MEMORY.md", "preferences.md", "customers/cedar.json"]):
+    for i, path in enumerate(["MEMORY.md", "preferences.md", "profile.json", "customers/cedar.json"]):
         await call(files, context(prepared, str(i)), "write", path=path, content="Friday review", expected_version=None)
     legacy = Memory(store=BotMemoryStore(runtime.database, runtime.stores.memory, prepared.scope),
                     namespace=prepared.scope.memory_namespace)
@@ -131,7 +131,7 @@ async def test_nested_files_do_not_break_older_sdk_flat_search_or_main_notebook(
     assert result["truncated"]
     main, paths, _, error = await resolved._load_snapshot(ctx)
     assert main.content == "Friday review" and paths == ["preferences.md"] and error is None
-    assert len((await call(files, ctx, "search", query="Friday")).matches) == 3
+    assert len((await call(files, ctx, "search", query="Friday")).matches) == 4
     with pytest.raises(ToolFailed, match="MEMORY.md"):
         await call(files, ctx, "delete", path="MEMORY.md", expected_version=main.version)
 

@@ -164,12 +164,13 @@ class BotMemoryStore:
         )
         await self.database.authorize_scope(self.scope)
         if self.flat_search:
-            # In-flight Harness memory tools accept only flat filenames. New
+            # In-flight Harness memory tools read only flat Markdown files. New
             # bot file tools can write nested entries in the same store; those
             # must not make an older search raise while its workflow finishes.
             matches = [
                 item for item in result.matches
-                if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", item.path.removeprefix(prefix))
+                if item.path.endswith(".md")
+                and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", item.path.removeprefix(prefix))
                 and ".." not in item.path.removeprefix(prefix)
             ]
             if len(matches) != len(result.matches):

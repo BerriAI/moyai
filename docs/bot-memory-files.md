@@ -33,8 +33,9 @@ including a replay, rechecks the admitted execution authority.
 
 New bot workflows expose these file tools instead of Harness's flat-only memory
 tools. The `moyai-bot-memory-files-v1` Temporal patch preserves old tool names
-and guidance for prior workflows. Older flat searches omit nested matches and
-report truncation rather than raising on a newly created nested path. Personal
+and guidance for prior workflows. Older flat searches omit nested and
+non-Markdown matches and report truncation rather than returning files their
+tools cannot read. Personal
 memory continues to use its existing tools and canonical storage.
 
 The regression suite exercises the actual admission and Harness storage
