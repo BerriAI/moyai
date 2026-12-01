@@ -63,8 +63,9 @@ def run(image: str, output: Path) -> None:
                     if request("/health", authenticated=False)["bootstrapped"]:
                         break
                 except (OSError, ValueError, KeyError):
-                    if time.monotonic() >= deadline:
-                        raise RuntimeError("Workspace did not become ready") from None
+                    pass
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("Workspace did not become ready") from None
                 time.sleep(1)
             try:
                 request("/health", {}, authenticated=False)
