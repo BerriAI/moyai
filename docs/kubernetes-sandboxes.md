@@ -40,11 +40,14 @@ AWS references (checked November 30, 2026):
 ## Build and install from this revision
 
 Build the application and workspace from the same source revision. The
-`Kubernetes workspace` workflow checks the workspace on pull requests and publishes
-AMD64 and ARM64 images from `main` to
+public `Kubernetes workspace` workflow checks the workspace on pull requests
+and `main`, without publishing. The private `BerriAI/moyai-releaser`
+**Publish images** workflow publishes tested AMD64 and ARM64 images from
+qualified `main` commits to
 `ghcr.io/berriai/moyai:kubernetes-workspace-sha-<full-source-sha>`.
-Use the digest and platform-specific digests from its `kubernetes-workspace-release`
-artifact. Publication is usable only after the anonymous pull check passes.
+Maintainers retrieve the digest and platform-specific digests from the private
+run's `kubernetes-workspace-release` artifact. Publication is usable only after
+the anonymous pull check passes; the image itself remains publicly pullable.
 Pin the digest, never the tag, in Helm. Preserve the published images for recovery.
 
 For a private registry, or before a revision has passed publication, build it

@@ -1,10 +1,8 @@
 name: Build and check Kubernetes workspace
 on:
   workflow_call:
-    inputs:
-      publish:
-        type: boolean
-        required: true
+permissions:
+  contents: read
 jobs:
   workspace:
     strategy:
@@ -45,36 +43,5 @@ jobs:
       - uses: actions/upload-artifact@v4.6.2
         if: always()
         with:
-          name: kubernetes-workspace-smoke-${{ inputs.publish && 'publication' || 'check' }}-${{ matrix.architecture }}
+          name: kubernetes-workspace-smoke-check-${{ matrix.architecture }}
           path: /tmp/evidence
-      - uses: docker/login-action@v3.7.0
-        if: inputs.publish
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Publish the exact tested image
-        if: inputs.publish
-        env:
-          ARCHITECTURE: ${{ matrix.architecture }}
-        run: |
-          image="ghcr.io/berriai/moyai:kubernetes-workspace-sha-$GITHUB_SHA-$ARCHITECTURE"
-          docker tag moyai-workspace-smoke "$image"
-          docker push "$image"
-          docker inspect "$image" --format '{{json .RepoDigests}}' > /tmp/repo-digests.json
-          python - <<'PY'
-          import json, os
-          from pathlib import Path
-          refs = json.loads(Path("/tmp/repo-digests.json").read_text())
-          ref, = [value for value in refs if value.startswith("ghcr.io/berriai/moyai@sha256:")]
-          Path("/tmp/platform").mkdir()
-          Path("/tmp/platform/" + os.environ["ARCHITECTURE"] + ".json").write_text(json.dumps({
-              "source_sha": os.environ["GITHUB_SHA"], "architecture": os.environ["ARCHITECTURE"],
-              "image": ref, "smoke": "passed",
-          }))
-          PY
-      - uses: actions/upload-artifact@v4.6.2
-        if: inputs.publish
-        with:
-          name: kubernetes-workspace-platform-${{ matrix.architecture }}
-          path: /tmp/platform
