@@ -20,7 +20,7 @@ from moyai.bot_peer_execution import BotPeerExecution
 from moyai.bot_peer_responses import BotPeerResponses
 from moyai.contracts import ApprovalReply
 from moyai.delegation import DelegationService
-from moyai.models import Turn
+from moyai.models import Turn, User
 from moyai.security import password_hash
 
 
@@ -216,7 +216,8 @@ async def test_invalid_cursor_and_incomplete_or_unknown_answers_fail_without_res
 async def test_http_contract_uses_source_authority_and_reports_revocation(runtime, actor, revoked):
     source, target, member, added, parent, _, submitted, _ = await waiting_peer(runtime, actor)
     async with runtime.database.sessions.begin() as db:
-        saved = await db.get(type(member), member.id)
+        saved = await db.get(User, member.id)
+        assert saved is not None
         saved.password = password_hash("peer-test-password")
     service = BotPeerResponses(runtime.database)
     async with sign_in(runtime) as client:
