@@ -41,6 +41,9 @@ class GitHubRepositories(ContextSource):
     def __init__(self, repository_names: RepositoryNames):
         self.repository_names = repository_names
 
+    def uses_provider(self, scope: RunScope) -> bool:
+        return False  # Repository names come from the saved installation catalog.
+
     async def render(self, scope: RunScope) -> str:
         repository_ids = tuple(dict.fromkeys(
             repository_id
