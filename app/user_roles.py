@@ -10,7 +10,8 @@ from .db import now
 
 class RoleChange(BaseModel):
     model_config = ConfigDict(extra='forbid', str_strip_whitespace=True)
-    email: str = Field(min_length=3, max_length=254)
+    email: str = Field(default="", max_length=254)
+    user_id: str | None = Field(default=None, min_length=1, max_length=512)
     role: Literal['admin', 'member']
     revision: int = Field(ge=0)
 
@@ -18,7 +19,7 @@ class RoleChange(BaseModel):
     @classmethod
     def normalize_email(cls, value):
         value = value.lower()
-        if not re.fullmatch(r"[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9.-]+", value):
+        if value and not re.fullmatch(r"[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9.-]+", value):
             raise ValueError('Enter a work email address.')
         return value
 
@@ -45,6 +46,28 @@ class UserRoles:
         with self.store.connect() as conn:
             return self.role_in(conn, email.strip().lower())
 
+    def bound_role(self, info):
+        with self.store.connect() as conn:
+            return self.bound_role_in(conn, info)
+
+    def bound_role_in(self, conn, info):
+        from .oidc_identity import resolve_in
+        user_id = resolve_in(conn, info['method'], info['identity'], require_binding=True)
+        user = conn.execute('SELECT kind,email FROM users WHERE id=?', (user_id,)).fetchone()
+        if user['kind'] == 'entra':
+            row = conn.execute('SELECT role FROM account_roles WHERE user_id=?', (user_id,)).fetchone()
+            return row['role'] if row else 'member'
+        return self.role_in(conn, user['email']) if self.eligible(user['email']) else 'member'
+
+    def entra_people(self, conn):
+        if not self.settings.entra_enabled() or self.settings.cloudflare_access_login:
+            return []
+        return conn.execute("SELECT u.id AS user_id,u.email,u.name,u.updated_at AS last_seen,"
+                            "COALESCE(r.role,'member') AS role,COALESCE(r.revision,0) AS revision "
+                            "FROM users u JOIN entra_identities e ON e.user_id=u.id "
+                            "LEFT JOIN account_roles r ON r.user_id=u.id WHERE u.kind='entra' AND e.issuer=?",
+                            (self.settings.entra_issuer,)).fetchall()
+
     def admins_in(self, conn):
         admins = set(self.settings.identity_admins())
         for row in conn.execute('SELECT email,role FROM user_roles'):
@@ -52,7 +75,7 @@ class UserRoles:
                 admins.add(row['email'])
             else:
                 admins.discard(row['email'])
-        return {email for email in admins if self.eligible(email)}
+        return {email for email in admins if self.eligible(email)} | {row["user_id"] for row in self.entra_people(conn) if row["role"] == "admin"}
 
     def directory(self):
         with self.store.connect() as conn:
@@ -73,6 +96,8 @@ class UserRoles:
             for email, person in people.items():
                 assignment = assignments.get(email, {})
                 person.update(role=self.role_in(conn, email), revision=assignment.get('revision', 0))
+            for row in self.entra_people(conn):
+                people[row['user_id']] = {**dict(row), 'has_signed_in': True}
             audit = [dict(row) for row in conn.execute('SELECT email,previous_role,role,actor,created_at FROM user_role_audit ORDER BY id DESC LIMIT 30')]
         return {'users': sorted(people.values(), key=lambda row: (row['role'] != 'admin', row['email'])),
                 'activity': audit, 'domains': sorted(self.settings.identity_domains())}
@@ -80,13 +105,22 @@ class UserRoles:
     def change(self, body, actor):
         if not actor:
             raise HTTPException(401, 'Sign in to the workspace.')
-        if not self.eligible(body.email):
+        if body.user_id is None and not self.eligible(body.email):
             raise HTTPException(422, 'Use an email in the workspace’s allowed organization domains.')
         with self.store.connect() as conn:
             # Serialize authorization, the last-admin check, and the write. Two
             # concurrent demotions must never remove both remaining admins.
             conn.begin_write()
-            if actor.get('method') in {'google', 'cloudflare', 'okta'}:
+            if actor.get('oidc_bound') and self.settings.entra_enabled():
+                try:
+                    current_role = self.bound_role_in(conn, actor)
+                except ValueError:
+                    current_role = None
+                if current_role != 'admin':
+                    raise HTTPException(403, 'An organization administrator must perform this action.')
+                from .oidc_identity import resolve_in
+                actor_label = resolve_in(conn, actor['method'], actor['identity'], require_binding=True)
+            elif actor.get('method') in {'google', 'cloudflare', 'okta'}:
                 actor_email = actor['identity']['email'].strip().lower()
                 if not self.eligible(actor_email) or self.role_in(conn, actor_email) != 'admin':
                     raise HTTPException(403, 'An organization administrator must perform this action.')
@@ -95,6 +129,25 @@ class UserRoles:
                 if actor.get('role') != 'admin' or actor.get('method') not in {'local', 'password'}:
                     raise HTTPException(403, 'An organization administrator must perform this action.')
                 actor_label = 'Local preview admin' if actor['method'] == 'local' else 'Shared password admin'
+            if body.user_id is not None:
+                person = next((r for r in self.entra_people(conn) if r['user_id'] == body.user_id), None)
+                if not person:
+                    raise HTTPException(404, 'The directory account is unavailable.')
+                if body.revision != person['revision']:
+                    raise HTTPException(409, 'This role changed. Refresh and try again.')
+                if person['role'] == 'admin' and body.role != 'admin' and len(self.admins_in(conn)) <= 1:
+                    raise HTTPException(409, 'Keep at least one administrator. Promote another user first.')
+                revision = person['revision']
+                if person['role'] != body.role:
+                    revision += 1
+                    stamp = now()
+                    conn.execute('INSERT INTO account_roles(user_id,role,revision,updated_by,updated_at) VALUES(?,?,?,?,?) '
+                                 'ON CONFLICT(user_id) DO UPDATE SET role=excluded.role,revision=excluded.revision,'
+                                 'updated_by=excluded.updated_by,updated_at=excluded.updated_at',
+                                 (body.user_id, body.role, revision, actor_label, stamp))
+                    conn.execute('INSERT INTO user_role_audit(email,previous_role,role,actor,created_at) VALUES(?,?,?,?,?)',
+                                 (body.user_id, person['role'], body.role, actor_label, stamp))
+                return {'email': person['email'], 'role': body.role, 'revision': revision}
             previous = conn.execute('SELECT * FROM user_roles WHERE email=?', (body.email,)).fetchone()
             revision = previous['revision'] if previous else 0
             if body.revision != revision:

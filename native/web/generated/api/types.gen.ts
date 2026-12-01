@@ -1465,6 +1465,10 @@ export type AuthConfig = {
      */
     access_enabled: boolean;
     /**
+     * Entra Enabled
+     */
+    entra_enabled: boolean;
+    /**
      * Google Enabled
      */
     google_enabled: boolean;
@@ -8129,7 +8133,7 @@ export type LinkedSignInProvider = {
     /**
      * Provider
      */
-    provider: 'google' | 'okta';
+    provider: 'google' | 'okta' | 'entra';
 };
 
 /**
@@ -12054,7 +12058,7 @@ export type RoleEdit = {
     /**
      * Email
      */
-    email: string;
+    email?: string;
     /**
      * Revision
      */
@@ -12063,6 +12067,10 @@ export type RoleEdit = {
      * Role
      */
     role: 'admin' | 'member';
+    /**
+     * User Id
+     */
+    user_id?: string | null;
 };
 
 /**
@@ -15468,6 +15476,31 @@ export type GetAuthConfigResponses = {
 };
 
 export type GetAuthConfigResponse = GetAuthConfigResponses[keyof GetAuthConfigResponses];
+
+export type StartEntraSignInData = {
+    body: SignInStart;
+    path?: never;
+    query?: never;
+    url: '/api/auth/entra/start';
+};
+
+export type StartEntraSignInErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type StartEntraSignInError = StartEntraSignInErrors[keyof StartEntraSignInErrors];
+
+export type StartEntraSignInResponses = {
+    /**
+     * Successful Response
+     */
+    200: SignInRedirect;
+};
+
+export type StartEntraSignInResponse = StartEntraSignInResponses[keyof StartEntraSignInResponses];
 
 export type StartGoogleSignInData = {
     body: SignInStart;

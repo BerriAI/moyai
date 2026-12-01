@@ -988,3 +988,106 @@ async def test_shared_flow_retains_google_workspace_validation(okta_provider, ch
         token = next(req for req in state.requests if req.url.path.endswith('/token'))
         assert parse_qs(token.content.decode())['client_id'] == [state.settings.google_client_id]
         assert not any(req.url.path.endswith('/userinfo') for req in state.requests)
+
+
+@pytest.fixture
+def entra_provider(okta_provider, tmp_path):
+    from app.db import Store
+    from app.oidc_sso import OIDCSignIn
+    from app.security import Security as ProductSecurity
+    from app.user_roles import UserRoles
+
+    state = okta_provider
+    tenant, client = str(uuid4()), str(uuid4())
+    state.settings = settings_for(tmp_path, entra_tenant_id=tenant, entra_client_id=client,
+                                  entra_client_secret="synthetic-entra-secret")
+    issuer = state.settings.entra_issuer
+    authority = issuer.removesuffix("/v2.0")
+    state.metadata = dict(issuer=issuer, authorization_endpoint=authority + "/oauth2/v2.0/authorize",
+                          token_endpoint=authority + "/oauth2/v2.0/token", jwks_uri=authority + "/discovery/v2.0/keys",
+                          userinfo_endpoint="https://graph.microsoft.com/oidc/userinfo",
+                          id_token_signing_alg_values_supported=["RS256"],
+                          token_endpoint_auth_methods_supported=["client_secret_post"])
+    state.claims.update(iss=issuer, aud=client, tid=tenant, oid=str(uuid4()), ver="2.0", name="Test Employee")
+    state.store = Store(tmp_path / "entra-store")
+    state.roles = UserRoles(state.store, state.settings)
+    state.flow = OIDCSignIn(state.settings, ProductSecurity(state.settings, state.roles), state.store, "entra")
+    try:
+        yield state
+    finally:
+        state.store.close()
+
+
+@pytest.mark.parametrize("change", [
+    {"tid": "other"}, {"iss": "https://issuer.example.test"}, {"oid": ""}, {"aud": "wrong"},
+    {"ver": "1.0"}, {"exp": 1}, {"nbf": 9999999999}, {"nonce": "wrong"},
+])
+async def test_entra_rejects_invalid_signed_identity(entra_provider, change):
+    state = entra_provider
+    state.claims.update(change)
+    with pytest.raises((jwt.PyJWTError, ValueError)):
+        await state.flow.exchange("code", "verifier", "nonce")
+    assert not state.store.rows("SELECT id FROM users WHERE kind='entra'")
+
+
+async def test_entra_browser_login_rename_roles_linking_and_local_disable(entra_provider):
+    from urllib.parse import parse_qs, urlencode
+
+    import httpx
+    from app.oidc_identity import IdentityLinkRequired
+    from app.user_roles import RoleChange
+    from fastapi import FastAPI
+
+    state = entra_provider
+    api = FastAPI()
+    api.include_router(state.flow.routes())
+    source = create_async_engine(f"sqlite+aiosqlite:///file:{state.store.path}?mode=ro&uri=true")
+    adapter = ProductIdentityAdapter(state.settings, source)
+    try:
+        async with state.http_client(transport=httpx.ASGITransport(app=api), base_url=state.settings.public_url) as browser:
+            browser.headers["Origin"] = state.settings.public_url
+
+            async def login():
+                start = await browser.post("/api/auth/entra/start", json={})
+                assert start.status_code == 200
+                params = parse_qs(urlsplit(start.json()["url"]).query)
+                assert params["code_challenge_method"] == ["S256"]
+                assert set(params["scope"][0].split()) == {"openid", "email", "profile"}
+                state.claims["nonce"] = params["nonce"][0]
+                callback = "/auth/entra/callback?" + urlencode({"state": params["state"][0], "code": "code"})
+                accepted = await browser.get(callback)
+                assert accepted.status_code == 303 and "signin=failed" not in accepted.headers["location"]
+                principal = await adapter.authenticate(request(browser.cookies["workspace_session"]))
+                assert "signin=failed" in (await browser.get(callback)).headers["location"]
+                return principal
+
+            state.claims["email"] = "old@example.test"
+            original = await login()
+            assert original.individual and original.role == "member"
+            state.roles.change(RoleChange(user_id=original.id, role="admin", revision=0), {"method": "password", "role": "admin"})
+            state.claims.update(email="renamed@example.test", name="Renamed")
+            renamed = await login()
+            assert (renamed.id, renamed.name, renamed.role) == (original.id, "Renamed", "admin")
+            del state.claims["email"]
+            absent = await login()
+            assert (absent.id, absent.role, absent.email) == (original.id, "admin", "")
+            state.claims.update(oid=str(uuid4()), email="old@example.test")
+            other = await login()
+            assert other.id != original.id and other.role == "member"
+            state.store.execute("ALTER TABLE users ADD COLUMN disabled INTEGER DEFAULT 0")
+            state.store.execute("UPDATE users SET disabled=1 WHERE id=?", (other.id,))
+            with pytest.raises(HTTPException):
+                await adapter.authenticate(request(browser.cookies["workspace_session"]))
+
+            google = dict(sub="existing-google", email="linked@example.test", name="Existing", domain="example.test")
+            owner = state.store.oidc_identity("google", google)
+            state.claims.update(oid=str(uuid4()), email=google["email"])
+            identity = await state.flow.exchange("code", "verifier", state.claims["nonce"])
+            with pytest.raises(IdentityLinkRequired):
+                state.store.oidc_identity("entra", identity)
+            assert state.store.oidc_identity("entra", identity,
+                link_info={"method": "google", "identity": google, "oidc_bound": True}) == owner
+            assert state.store.oidc_identity("entra", identity) == owner
+            assert all(req.url.host != "graph.microsoft.com" for req in state.requests)
+    finally:
+        await source.dispose()

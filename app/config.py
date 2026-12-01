@@ -195,7 +195,7 @@ class Settings(KubernetesSandboxConfig):
                 'WORKSPACE_ACCESS_CLIENT_SECRET': self.cloudflare_access_client_secret}
 
     def person_login_enabled(self) -> bool:
-        return self.google_enabled() or self.okta_enabled() or self.cloudflare_access_login
+        return self.google_enabled() or self.okta_enabled() or self.entra_enabled() or self.cloudflare_access_login
 
     workspace_password: str = ""
     workspace_member_password: str = ""
@@ -206,6 +206,32 @@ class Settings(KubernetesSandboxConfig):
     google_apps_client_secret: str = Field(default="", repr=False)
     google_allowed_domains: str = ""
     google_admin_emails: str = ""
+    entra_tenant_id: str = ""
+    entra_client_id: str = ""
+    entra_client_secret: str = Field(default="", repr=False)
+
+    @model_validator(mode="after")
+    def entra_configuration(self):
+        from uuid import UUID
+        values = (self.entra_tenant_id, self.entra_client_id, self.entra_client_secret)
+        if any(values):
+            if not all(values):
+                raise ValueError("Set ENTRA_TENANT_ID, ENTRA_CLIENT_ID and ENTRA_CLIENT_SECRET together.")
+            try:
+                for value in values[:2]:
+                    if str(UUID(value)) != value.lower():
+                        raise ValueError
+            except ValueError:
+                raise ValueError("Use the directory tenant ID and application client ID from the Web registration.") from None
+        return self
+
+    @property
+    def entra_issuer(self) -> str:
+        return f"https://login.microsoftonline.com/{self.entra_tenant_id.lower()}/v2.0"
+
+    def entra_enabled(self) -> bool:
+        return bool(self.entra_tenant_id and self.entra_client_id and self.entra_client_secret)
+
     okta_issuer: str = ""
     okta_client_id: str = ""
     okta_client_secret: str = Field(default="", repr=False)

@@ -1,0 +1,100 @@
+"""The signed Microsoft fixture drives the product app and real PostgreSQL at its public URL."""
+import asyncio
+import base64
+import hashlib
+from urllib.parse import parse_qs, urlsplit
+from uuid import uuid4
+
+import httpx
+import pytest
+import psycopg
+from app.schema_migrations import migrate
+from test_product_deployment import configured
+from test_product_deployment import environment as deployment_environment
+from test_product_deployment import isolated_postgres as postgres_fixture
+from test_product_identity import entra_provider as entra_fixture
+from test_product_identity import okta_provider as oidc_fixture
+
+from moyai.api import create_app
+from moyai.product_resources import ProductResources
+from moyai.product_schema import migrate_product_schema
+from moyai.runtime import Runtime
+from moyai.settings import Settings
+
+environment = deployment_environment
+isolated_postgres = postgres_fixture
+okta_provider = oidc_fixture
+entra_provider = entra_fixture
+
+
+async def login(state, browser, prefix, name, email=None):
+    start = await browser.post(prefix + "/api/auth/entra/start", json={})
+    assert start.status_code == 200, start.text
+    challenge = parse_qs(urlsplit(start.json()["url"]).query)
+    assert challenge["redirect_uri"] == [str(browser.base_url).rstrip("/") + prefix + "/auth/entra/callback"]
+    assert challenge["code_challenge_method"] == ["S256"]
+    state.claims.update(oid=str(uuid4()), sub=str(uuid4()), name=name, nonce=challenge["nonce"][0])
+    if email:
+        state.claims["email"] = email
+    else:
+        state.claims.pop("email", None)
+    callback = await browser.get(prefix + "/auth/entra/callback", params={"state": challenge["state"][0], "code": "fixture-code"})
+    assert callback.status_code == 303 and "signin=" not in callback.headers["location"]
+    exchange = next(req for req in reversed(state.requests) if req.url.path.endswith("/token"))
+    fields = parse_qs(exchange.content.decode())
+    digest = hashlib.sha256(fields["code_verifier"][0].encode()).digest()
+    assert base64.urlsafe_b64encode(digest).rstrip(b"=").decode() == challenge["code_challenge"][0]
+    assert fields["redirect_uri"] == challenge["redirect_uri"]
+    me = await browser.get(prefix + "/api/me")
+    assert me.status_code == 200, me.text
+    browser.headers["X-CSRF-Token"] = me.json()["csrf"]
+    return me.json()["user"]
+
+
+@pytest.mark.parametrize("prefix", ["", "/team"])
+async def test_product_entra_registration_roles_private_chats_and_logout(isolated_postgres, entra_provider, prefix):
+    st = entra_provider
+    env = {**isolated_postgres, "MOYAI_PUBLIC_URL": "https://moyai.example.test" + prefix,
+           "ENTRA_TENANT_ID": st.settings.entra_tenant_id, "ENTRA_CLIENT_ID": st.settings.entra_client_id,
+           "ENTRA_CLIENT_SECRET": st.settings.entra_client_secret, "WORKSPACE_PASSWORD": "synthetic-bootstrap-password"}
+    config = configured(env)
+    source = config.legacy_settings()
+    with psycopg.connect(config.database_url, autocommit=True) as db:
+        db.execute("CREATE SCHEMA moyai")
+    await asyncio.to_thread(migrate, source.model_copy(update={"moyai_database_initialize": True}))
+    runtime = Runtime(Settings(_env_file=None), product_config=config)
+    coordinator = ProductResources(source.model_copy(update={"moyai_runtime_role": "coordinator"}), runtime.database.engine)
+    try:
+        await migrate_product_schema(runtime.product.engine, schema=config.native_schema, source_schema=source.moyai_database_schema)
+        await coordinator.start()
+        await coordinator.admit_role()
+        await runtime.product.start()
+        await runtime.product.admit_role()
+        await runtime.database.start()
+        transport = httpx.ASGITransport(app=create_app(runtime, run_dispatcher=False))
+        origin = "https://moyai.example.test"
+        def browser():
+            return st.http_client(transport=transport, base_url=origin, headers={"Origin": origin})
+        async with browser() as alice, browser() as bob, browser() as admin:
+            assert (await alice.get(prefix + "/api/auth/config")).json()["entra_enabled"]
+            first = await login(st, alice, prefix, "Alice")
+            second = await login(st, bob, prefix, "Bob", "bob@example.test")
+            assert first["id"] != second["id"] and first["individual"] and second["individual"]
+            private = await alice.post(prefix + "/api/sessions", json={"visibility": "private"})
+            assert private.status_code < 300, private.text
+            path = prefix + "/api/sessions/" + private.json()["id"]
+            assert (await alice.get(path)).status_code == 200
+            assert (await bob.get(path)).status_code == 404
+            accepted = await admin.post(prefix + "/api/login", json={"password": env["WORKSPACE_PASSWORD"]})
+            assert accepted.status_code == 200, accepted.text
+            admin.headers["X-CSRF-Token"] = accepted.json()["csrf"]
+            promotion = await admin.put(prefix + "/api/settings/users/role", json={
+                "user_id": first["id"], "revision": 0, "role": "admin",
+            })
+            assert promotion.status_code == 200, promotion.text
+            assert (await alice.get(prefix + "/api/me")).json()["user"]["role"] == "admin"
+            assert (await alice.post(prefix + "/api/logout")).status_code == 200
+            assert (await alice.get(path)).status_code == 401
+    finally:
+        await runtime.close()
+        await coordinator.close()

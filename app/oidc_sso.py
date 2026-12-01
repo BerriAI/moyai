@@ -1,4 +1,4 @@
-"""Shared Google/Okta authorization-code flow and explicit account linking."""
+"""Shared Google, Okta and Microsoft Entra authorization-code flow and explicit account linking."""
 
 import asyncio
 import base64
@@ -8,6 +8,7 @@ import re
 import secrets
 import time
 from urllib.parse import quote_plus, urlencode, urlsplit
+from uuid import UUID
 
 import httpx
 import jwt
@@ -44,11 +45,12 @@ class OIDCSignIn:
 
     @property
     def issuer(self):
-        return GOOGLE_ISSUER if self.provider == "google" else self.settings.okta_issuer
+        return GOOGLE_ISSUER if self.provider == "google" else getattr(self.settings, self.provider + "_issuer")
 
     @property
     def client_id(self):
-        return getattr(self.settings, self.provider + "_client_id")
+        value = getattr(self.settings, self.provider + "_client_id")
+        return value.lower() if self.provider == "entra" else value
 
     @property
     def client_secret(self):
@@ -79,7 +81,10 @@ class OIDCSignIn:
             if not isinstance(metadata, dict) or metadata.get("issuer") != self.issuer:
                 raise ValueError("Unexpected issuer")
             origin = urlsplit(self.issuer)
-            for field in ("authorization_endpoint", "token_endpoint", "jwks_uri", "userinfo_endpoint"):
+            endpoints = ["authorization_endpoint", "token_endpoint", "jwks_uri"]
+            if self.provider == "okta":
+                endpoints.append("userinfo_endpoint")
+            for field in endpoints:
                 if not isinstance(metadata.get(field), str):
                     raise ValueError("Missing endpoint")
                 endpoint = urlsplit(metadata[field])
@@ -88,7 +93,8 @@ class OIDCSignIn:
                     raise ValueError("Unexpected endpoint")
             if "RS256" not in metadata.get("id_token_signing_alg_values_supported", []):
                 raise ValueError("RS256 ID tokens required")
-            if "client_secret_basic" not in metadata.get("token_endpoint_auth_methods_supported", []):
+            auth_method = "client_secret_post" if self.provider == "entra" else "client_secret_basic"
+            if auth_method not in metadata.get("token_endpoint_auth_methods_supported", []):
                 raise ValueError("A confidential web client is required")
             self.metadata, self.metadata_expire = metadata, time.monotonic() + 3600
             return metadata
@@ -107,7 +113,9 @@ class OIDCSignIn:
                 self.keys = {item["kid"]: jwt.PyJWK.from_dict(item).key for item in document["keys"]
                              if isinstance(item, dict) and isinstance(item.get("kid"), str)
                              and item.get("kty") == "RSA" and item.get("alg", "RS256") == "RS256"
-                             and item.get("use", "sig") == "sig"}
+                             and item.get("use", "sig") == "sig"
+                             and (self.provider != "entra" or item.get("issuer", self.issuer).replace(
+                                 "{tenantid}", self.settings.entra_tenant_id.lower()) == self.issuer)}
                 self.keys_expire, self.last_key_fetch = now + 3600, now
             if kid not in self.keys:
                 raise ValueError("Unknown signing key")
@@ -131,6 +139,17 @@ class OIDCSignIn:
             raise ValueError("Invalid authorized party")
         if isinstance(claims["aud"], list) and len(claims["aud"]) > 1 and "azp" not in claims:
             raise ValueError("Missing authorized party")
+        if self.provider == "entra":
+            tenant = self.settings.entra_tenant_id.lower()
+            oid = claims.get("oid")
+            if (claims.get("ver") != "2.0" or claims.get("tid") != tenant
+                    or not isinstance(oid, str) or str(UUID(oid)) != oid.lower()):
+                raise ValueError("Unexpected Microsoft directory identity")
+            email = claims.get("email")
+            if not isinstance(email, str) or len(email) > 254 or not re.fullmatch(r"[^\s@]+@[^\s@]+", email):
+                email = ""
+            return {"issuer": self.issuer, "tid": tenant, "oid": oid.lower(), "sub": claims["sub"],
+                    "email": email.lower(), "name": str(claims.get("name") or email or "Microsoft user")[:160]}
         return self.profile(claims, claims["sub"]) if self.provider == "google" else claims
 
     def profile(self, profile, subject):
@@ -157,7 +176,7 @@ class OIDCSignIn:
         metadata = await self.discovery()
         data = {"grant_type": "authorization_code", "code": code, "redirect_uri": self.callback, "code_verifier": verifier}
         auth = None
-        if self.provider == "google":
+        if self.provider in {"google", "entra"}:
             data.update(client_id=self.client_id, client_secret=self.client_secret)
         else:
             auth = httpx.BasicAuth(quote_plus(self.client_id), quote_plus(self.client_secret))
@@ -168,7 +187,7 @@ class OIDCSignIn:
             if not isinstance(tokens, dict):
                 raise ValueError("Invalid token response")
             claims = await self.verify(tokens.get("id_token"), nonce)
-            if self.provider == "google":
+            if self.provider in {"google", "entra"}:
                 return claims
             access_token = tokens.get("access_token")
             if not isinstance(access_token, str) or not access_token or len(access_token) > 16000:
@@ -196,8 +215,8 @@ class OIDCSignIn:
     async def link_actor(self, request, authorize, *, starting=False):
         self.security.require(request, mutation=starting)
         info = self.security.session_info(request)
-        if not info or info['method'] not in {'google', 'okta'}:
-            raise HTTPException(403, "Sign in with your existing Google or Okta account before linking.")
+        if not info or info['method'] not in {'google', 'okta', 'entra'}:
+            raise HTTPException(403, "Sign in with your existing organization account before linking.")
         # A shared password or a stale stolen session is not proof of ownership.
         self.security.require_recent_sign_in(request, max_age=300 if starting else 900)
         try:
@@ -246,7 +265,7 @@ class OIDCSignIn:
                 domains = sorted(self.settings.google_domains())
                 params.update(prompt='select_account', hd=domains[0] if len(domains) == 1 else '*')
             if body.link:
-                params['prompt'] = 'login' if self.provider == 'okta' else 'select_account'
+                params['prompt'] = 'login' if self.provider in {'okta', 'entra'} else 'select_account'
             response.set_cookie(self.cookie_name, browser, max_age=600, httponly=True,
                                 secure=not self.security.local, samesite="lax", path=self.cookie_path)
             return SignInRedirect(url=metadata["authorization_endpoint"] + "?" + urlencode(params))
@@ -281,7 +300,7 @@ class OIDCSignIn:
                 return redirect('link_required')
             except (httpx.HTTPError, jwt.PyJWTError, HTTPException, ValueError, KeyError, TypeError):
                 return redirect('failed')
-            role = await database(self.security.google_role, identity['email'])
+            role = "member" if self.provider == "entra" else await database(self.security.google_role, identity["email"])
             response = redirect('linked') if link_info else RedirectResponse(app_path(self.settings.public_url, return_path), status_code=303)
             response.delete_cookie(self.cookie_name, path=self.cookie_path)
             self.security.new_session(response, role, identity=identity, method=self.provider, oidc_bound=True)

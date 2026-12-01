@@ -33,13 +33,19 @@ def eligible_binding(settings, binding):
 
 
 def active_user(user):
-    return user and user['kind'] in PROVIDERS and not any(
+    return user and user['kind'] in (*PROVIDERS, 'entra') and not any(
         user.get(k) for k in ('disabled', 'disabled_at', 'deleted_at', 'revoked_at')
     ) and all(user.get(k, True) in (True, 1) for k in ('enabled', 'is_active'))
 
 
 def resolve_in(conn, provider, identity, *, require_binding=False):
     """Read-only resolution. Legacy cookies may use their original account only."""
+    if provider == 'entra':
+        row = conn.execute('SELECT u.* FROM entra_identities e JOIN users u ON u.id=e.user_id '
+                           'WHERE e.issuer=? AND e.object_id=?', (identity['issuer'], identity['oid'])).fetchone()
+        if not row or not active_user(dict(row)):
+            raise ValueError('The Microsoft account is disabled or its sign-in binding is unavailable.')
+        return row['id']
     key = identity_key(provider, identity)
     email = identity['email'].strip().lower()
     binding = conn.execute('SELECT * FROM oidc_identities WHERE provider=? AND issuer=? AND subject=?', key).fetchone()
@@ -48,7 +54,7 @@ def resolve_in(conn, provider, identity, *, require_binding=False):
     user_id = binding['user_id'] if binding else legacy_user_id(provider, identity)
     user = conn.execute('SELECT * FROM users WHERE id=?', (user_id,)).fetchone()
     user = dict(user) if user else None
-    if not active_user(user) or user['email'] != email or (binding and binding['email'] != email):
+    if not active_user(user) or (user['kind'] != 'entra' and user['email'] != email) or (binding and binding['email'] != email):
         raise ValueError('Sign-in identity changed; account review is required.')
     if not binding:
         if user['kind'] != provider or conn.execute(
@@ -59,11 +65,42 @@ def resolve_in(conn, provider, identity, *, require_binding=False):
     return user_id
 
 
+def enroll_entra(conn, identity, stamp, target):
+    issuer, oid = identity['issuer'], identity['oid']
+    email, name = identity['email'], identity['name']
+    binding = conn.execute('SELECT user_id FROM entra_identities WHERE issuer=? AND object_id=?', (issuer, oid)).fetchone()
+    if binding:
+        user_id = resolve_in(conn, 'entra', identity)
+        if target and target != user_id:
+            raise IdentityLinkRequired('This Microsoft identity already belongs to another account.')
+    else:
+        matches = conn.execute("SELECT id FROM users WHERE lower(email)=? AND kind IN ('google','okta','cloudflare')",
+                               (email,)).fetchall() if email else []
+        if any(row['id'] != target for row in matches):
+            raise IdentityLinkRequired('Sign in with your existing method and link Microsoft in Settings.')
+        user_id = target or f"entra:{identity['tid']}:{oid}"
+        if conn.execute('SELECT 1 FROM entra_identities WHERE issuer=? AND user_id=?', (issuer, user_id)).fetchone():
+            raise IdentityLinkRequired('A Microsoft identity is already linked to this account.')
+        if not target:
+            if conn.execute('SELECT 1 FROM users WHERE id=?', (user_id,)).fetchone():
+                raise IdentityLinkRequired('A previous Microsoft account binding requires review.')
+            conn.execute("INSERT INTO users(id,kind,email,name,created_at,updated_at) VALUES(?,'entra',?,?,?,?)",
+                         (user_id, email, name, stamp, stamp))
+        conn.execute('INSERT INTO entra_identities(issuer,object_id,user_id) VALUES(?,?,?)', (issuer, oid, user_id))
+        if target:
+            conn.execute('INSERT INTO identity_audit(actor_id,source_id,target_id,created_at) VALUES(?,?,?,?)',
+                         (target, f"entra:{identity['tid']}:{oid}", target, stamp))
+    conn.execute("UPDATE users SET email=?,name=?,updated_at=? WHERE id=? AND kind='entra'", (email, name, stamp, user_id))
+    return user_id
+
+
 def enroll_in(conn, provider, identity, stamp, *, link_info=None):
+    target = resolve_in(conn, link_info['method'], link_info['identity'], require_binding=link_info.get('oidc_bound', False)) if link_info else None
+    if provider == 'entra':
+        return enroll_entra(conn, identity, stamp, target)
     key = identity_key(provider, identity)
     email = identity['email'].strip().lower()
     binding = conn.execute('SELECT * FROM oidc_identities WHERE provider=? AND issuer=? AND subject=?', key).fetchone()
-    target = resolve_in(conn, link_info['method'], link_info['identity'], require_binding=link_info.get('oidc_bound', False)) if link_info else None
     if binding:
         user_id = resolve_in(conn, provider, identity)
         if target and user_id != target:
@@ -71,10 +108,10 @@ def enroll_in(conn, provider, identity, stamp, *, link_info=None):
     else:
         original = legacy_user_id(provider, identity)
         existing = conn.execute('SELECT * FROM users WHERE id=?', (original,)).fetchone()
-        matches = conn.execute("SELECT id FROM users WHERE lower(email)=? AND kind IN ('google','okta','cloudflare')", (email,)).fetchall()
+        matches = conn.execute("SELECT id FROM users WHERE lower(email)=? AND kind IN ('google','okta','cloudflare','entra')", (email,)).fetchall()
         if target:
             owner = conn.execute('SELECT * FROM users WHERE id=?', (target,)).fetchone()
-            if owner['email'] != email or any(row['id'] != target for row in matches) or (existing and original != target):
+            if (owner['kind'] != 'entra' and owner['email'] != email) or any(row['id'] != target for row in matches) or (existing and original != target):
                 raise IdentityLinkRequired('Email or account conflict requires administrator review.')
             user_id = target
         elif existing:
