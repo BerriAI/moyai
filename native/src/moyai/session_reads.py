@@ -193,7 +193,7 @@ class SessionReads:
                     ))
                 if deadline is not None:
                     result["question_deadline"] = json.loads(runtime.security.unseal(deadline.content))["deadline"]
-            elif runtime.product_secrets is not None and user.role == "admin":
+            elif runtime.product_secrets is not None and user.role == "admin" and result["session"].get("chat_role") != "viewer":
                 # Organization access assistance does not confer permission to
                 # answer another requester's questions or approve their tools.
                 requests = await runtime.product_secrets.execution.pending(request.state.product_principal, session_id)

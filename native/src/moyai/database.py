@@ -1178,7 +1178,7 @@ class Database:
             if isinstance(error, HTTPException) and error.status_code != 409:
                 raise
             async with self.sessions() as db:
-                await self.allowed_session(db, session_id, actor)
+                await self.allowed_session(db, session_id, actor, access="contributor")
                 existing = await db.scalar(select(Turn).where(
                     Turn.session_id == session_id, Turn.actor_id == actor.id, Turn.request_key == request_key
                 ))

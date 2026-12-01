@@ -8,7 +8,10 @@ from uuid import uuid4
 import httpx
 import psycopg
 import pytest
+import pytest_asyncio
 from app.schema_migrations import migrate
+from pydantic_ai import Conversation, ConversationTypeAdapter, DeferredToolRequests
+from pydantic_ai.messages import ModelResponse, ToolCallPart
 from pydantic_ai.models.test import TestModel as LocalTestModel
 from test_product_deployment import configured
 from test_product_deployment import environment as deployment_environment
@@ -52,8 +55,8 @@ async def login(state, browser, prefix, name, email=None, *, oid=None):
     return me.json()["user"]
 
 
-@pytest.mark.parametrize("prefix", ["", "/team"])
-async def test_product_entra_registration_roles_private_chats_and_logout(isolated_postgres, entra_provider, prefix):
+@pytest_asyncio.fixture
+async def product_app(isolated_postgres, entra_provider, prefix):
     st = entra_provider
     env = {**isolated_postgres, "MOYAI_PUBLIC_URL": "https://moyai.example.test" + prefix,
            "ENTRA_TENANT_ID": st.settings.entra_tenant_id, "ENTRA_CLIENT_ID": st.settings.entra_client_id,
@@ -74,86 +77,159 @@ async def test_product_entra_registration_roles_private_chats_and_logout(isolate
         origin = "https://moyai.example.test"
         def browser():
             return st.http_client(transport=transport, base_url=origin, headers={"Origin": origin})
-        async with browser() as unassigned:
-            start = await unassigned.post(prefix + "/api/auth/entra/start", json={})
-            challenge = parse_qs(urlsplit(start.json()["url"]).query)
-            denied = await unassigned.get(prefix + "/auth/entra/callback", params={
-                "state": challenge["state"][0], "error": "access_denied",
-            })
-            assert denied.status_code == 303 and "signin=cancelled" in denied.headers["location"]
-            assert (await unassigned.get(prefix + "/api/me")).status_code == 401
-            assert not any(req.url.path.endswith("/token") for req in st.requests)
-        async with browser() as alice, browser() as bob, browser() as admin:
-            assert (await alice.get(prefix + "/api/auth/config")).json()["entra_enabled"]
-            first = await login(st, alice, prefix, "Alice")
-            second = await login(st, bob, prefix, "Bob", "bob@example.test")
-            assert first["id"] != second["id"] and first["individual"] and second["individual"]
-            private = await alice.post(prefix + "/api/sessions", json={"visibility": "private"})
-            assert private.status_code < 300, private.text
-            path = prefix + "/api/sessions/" + private.json()["id"]
-            assert (await alice.get(path)).status_code == 200
-            assert (await bob.get(path)).status_code == 404
-            restricted = await alice.post(prefix + "/api/sessions", json={"visibility": "restricted", "title": "Release review"})
-            assert restricted.status_code < 300, restricted.text
-            shared = prefix + "/api/sessions/" + restricted.json()["id"]
-            assert (await bob.get(shared)).status_code == 404
-            found = await alice.get(shared + "/sharing/people", params={"q": "bob@example.test"})
-            assert found.status_code == 200, found.text
-            candidate, = found.json()
-            assert (candidate["id"], candidate["username"]) == (second["id"], "bob@example.test")
-            invited = await alice.put(shared + "/sharing", json={
-                "user_id": candidate["id"], "revision": candidate["revision"], "role": "contributor",
-            })
-            assert invited.status_code == 200, invited.text
-            payloads = [{"prompt": "Prepare a sketch", "request_key": "same-request"},
-                        {"prompt": "Review the sketch", "request_key": "same-request"}]
-            responses = await asyncio.gather(alice.post(shared + "/messages", json=payloads[0]),
-                                             bob.post(shared + "/messages", json=payloads[1]))
-            assert all(r.status_code == 202 for r in responses), [r.text for r in responses]
-            who = {r.json()["actor_id"]: r.json()["id"] for r in responses}
-            assert set(who) == {first["id"], second["id"]}
-            assert (await bob.post(shared + "/messages", json=payloads[1])).json()["id"] == who[second["id"]]
-            await runtime.database.engine.dispose()
-            detail = await bob.get(shared, params={"resolve": "true", "include_messages": "true"})
-            assert detail.status_code == 200, detail.text
-            result = detail.json()
-            assert result["session"]["chat_role"] == "contributor"
-            assert result["reference"]["visibility"] == "restricted"
-            assert {(m["author_name"], m["author_id"]) for m in result["messages"]} == {
-                ("Alice", first["id"]), ("Bob", second["id"]),
-            }
-            renamed = await login(st, bob, prefix, "Robert", oid=st.claims["oid"])
-            assert renamed["id"] == second["id"]
-            search = prefix + "/api/history/search"
-            history = await bob.get(search, params={"q": "Release review"})
-            match, = history.json()["sessions"]
-            assert (match["id"], match["visibility"], match["capabilities"]["continue"]) == (
-                restricted.json()["id"], "restricted", True,
-            )
-            async with browser() as replacement:
-                reassigned = await login(st, replacement, prefix, "New employee", "bob@example.test")
-                assert reassigned["id"] != second["id"]
-                assert (await replacement.get(shared)).status_code == 404
-                assert (await replacement.get(search, params={"q": "Release review"})).json()["sessions"] == []
-            assert (await alice.put(shared + "/sharing", json={
-                "user_id": second["id"], "revision": 1, "role": "viewer",
-            })).status_code == 200
-            assert (await bob.post(shared + "/messages", json=payloads[1])).status_code == 403
-            assert (await bob.get(shared)).json()["session"]["chat_role"] == "viewer"
-            assert (await alice.put(shared + "/sharing", json={
-                "user_id": second["id"], "revision": 2, "role": None,
-            })).status_code == 200
-            assert (await bob.get(shared)).status_code == 404
-            accepted = await admin.post(prefix + "/api/login", json={"password": env["WORKSPACE_PASSWORD"]})
-            assert accepted.status_code == 200, accepted.text
-            admin.headers["X-CSRF-Token"] = accepted.json()["csrf"]
-            promotion = await admin.put(prefix + "/api/settings/users/role", json={
-                "user_id": first["id"], "revision": 0, "role": "admin",
-            })
-            assert promotion.status_code == 200, promotion.text
-            assert (await alice.get(prefix + "/api/me")).json()["user"]["role"] == "admin"
-            assert (await alice.post(prefix + "/api/logout")).status_code == 200
-            assert (await alice.get(path)).status_code == 401
+        yield runtime, browser, env
     finally:
         await runtime.close()
         await coordinator.close()
+
+
+@pytest.mark.parametrize("prefix", ["", "/team"])
+async def test_product_entra_registration_roles_private_chats_and_logout(product_app, entra_provider, prefix):
+    runtime, browser, env = product_app
+    st = entra_provider
+    async with browser() as unassigned:
+        start = await unassigned.post(prefix + "/api/auth/entra/start", json={})
+        challenge = parse_qs(urlsplit(start.json()["url"]).query)
+        denied = await unassigned.get(prefix + "/auth/entra/callback", params={
+            "state": challenge["state"][0], "error": "access_denied",
+        })
+        assert denied.status_code == 303 and "signin=cancelled" in denied.headers["location"]
+        assert (await unassigned.get(prefix + "/api/me")).status_code == 401
+        assert not any(req.url.path.endswith("/token") for req in st.requests)
+    async with browser() as alice, browser() as bob, browser() as admin:
+        assert (await alice.get(prefix + "/api/auth/config")).json()["entra_enabled"]
+        first = await login(st, alice, prefix, "Alice")
+        second = await login(st, bob, prefix, "Bob", "bob@example.test")
+        assert first["id"] != second["id"] and first["individual"] and second["individual"]
+        private = await alice.post(prefix + "/api/sessions", json={"visibility": "private"})
+        assert private.status_code < 300, private.text
+        path = prefix + "/api/sessions/" + private.json()["id"]
+        assert (await alice.get(path)).status_code == 200
+        assert (await bob.get(path)).status_code == 404
+        restricted = await alice.post(prefix + "/api/sessions", json={"visibility": "restricted", "title": "Release review"})
+        assert restricted.status_code < 300, restricted.text
+        shared = prefix + "/api/sessions/" + restricted.json()["id"]
+        assert (await bob.get(shared)).status_code == 404
+        found = await alice.get(shared + "/sharing/people", params={"q": "bob@example.test"})
+        assert found.status_code == 200, found.text
+        candidate, = found.json()
+        assert (candidate["id"], candidate["username"]) == (second["id"], "bob@example.test")
+        invited = await alice.put(shared + "/sharing", json={
+            "user_id": candidate["id"], "revision": candidate["revision"], "role": "contributor",
+        })
+        assert invited.status_code == 200, invited.text
+        payloads = [{"prompt": "Prepare a sketch", "request_key": "same-request"},
+                    {"prompt": "Review the sketch", "request_key": "same-request"}]
+        responses = await asyncio.gather(alice.post(shared + "/messages", json=payloads[0]),
+                                         bob.post(shared + "/messages", json=payloads[1]))
+        assert all(r.status_code == 202 for r in responses), [r.text for r in responses]
+        who = {r.json()["actor_id"]: r.json()["id"] for r in responses}
+        assert set(who) == {first["id"], second["id"]}
+        assert (await bob.post(shared + "/messages", json=payloads[1])).json()["id"] == who[second["id"]]
+        await runtime.database.engine.dispose()
+        detail = await bob.get(shared, params={"resolve": "true", "include_messages": "true"})
+        assert detail.status_code == 200, detail.text
+        result = detail.json()
+        assert result["session"]["chat_role"] == "contributor"
+        assert result["reference"]["visibility"] == "restricted"
+        assert {(m["author_name"], m["author_id"]) for m in result["messages"]} == {
+            ("Alice", first["id"]), ("Bob", second["id"]),
+        }
+        renamed = await login(st, bob, prefix, "Robert", oid=st.claims["oid"])
+        assert renamed["id"] == second["id"]
+        search = prefix + "/api/history/search"
+        history = await bob.get(search, params={"q": "Release review"})
+        match, = history.json()["sessions"]
+        assert (match["id"], match["visibility"], match["capabilities"]["continue"]) == (
+            restricted.json()["id"], "restricted", True,
+        )
+        async with browser() as replacement:
+            reassigned = await login(st, replacement, prefix, "New employee", "bob@example.test")
+            assert reassigned["id"] != second["id"]
+            assert (await replacement.get(shared)).status_code == 404
+            assert (await replacement.get(search, params={"q": "Release review"})).json()["sessions"] == []
+        assert (await alice.put(shared + "/sharing", json={
+            "user_id": second["id"], "revision": 1, "role": "viewer",
+        })).status_code == 200
+        assert (await bob.post(shared + "/messages", json=payloads[1])).status_code == 403
+        assert (await bob.get(shared)).json()["session"]["chat_role"] == "viewer"
+        assert (await alice.put(shared + "/sharing", json={
+            "user_id": second["id"], "revision": 2, "role": None,
+        })).status_code == 200
+        assert (await bob.get(shared)).status_code == 404
+        accepted = await admin.post(prefix + "/api/login", json={"password": env["WORKSPACE_PASSWORD"]})
+        assert accepted.status_code == 200, accepted.text
+        admin.headers["X-CSRF-Token"] = accepted.json()["csrf"]
+        promotion = await admin.put(prefix + "/api/settings/users/role", json={
+            "user_id": first["id"], "revision": 0, "role": "admin",
+        })
+        assert promotion.status_code == 200, promotion.text
+        assert (await alice.get(prefix + "/api/me")).json()["user"]["role"] == "admin"
+        assert (await alice.post(prefix + "/api/logout")).status_code == 200
+        assert (await alice.get(path)).status_code == 401
+
+
+@pytest_asyncio.fixture
+async def running_worker(product_app):
+    _, _, env = product_app
+    worker_config = configured({**env, "MOYAI_RUNTIME_ROLE": "worker"})
+    worker = Runtime(Settings(_env_file=None), product_config=worker_config)
+    try:
+        await worker.start(models={worker.settings.default_model: LocalTestModel()})
+        await worker.product_drain.register_worker()
+        await worker.product_drain.request(paused=False, expected_generation=0, request_key="start-worker")
+        yield worker
+    finally:
+        await worker.close()
+
+
+@pytest.mark.parametrize("prefix", ["/team"])
+async def test_only_the_requesting_contributor_can_answer_a_shared_approval(product_app, running_worker, entra_provider, prefix):
+    _, browser, env = product_app
+    worker = running_worker
+    async with browser() as owner, browser() as writer, browser() as peer, browser() as viewer:
+        await login(entra_provider, owner, prefix, "Owner")
+        chat = await owner.post(prefix + "/api/sessions", json={"visibility": "restricted"})
+        assert chat.status_code < 300
+        path = prefix + "/api/sessions/" + chat.json()["id"]
+        for client, name, role in ((writer, "Writer", "contributor"), (peer, "Peer", "contributor"),
+                                   (viewer, "Viewer", "viewer")):
+            person = await login(entra_provider, client, prefix, name)
+            grant = await owner.put(path + "/sharing", json={"user_id": person["id"], "revision": 0, "role": role})
+            assert grant.status_code == 200
+        # A workspace administrator who is a viewer here still gets the read-only chat.
+        async with browser() as admin:
+            bootstrap = await admin.post(prefix + "/api/login", json={"password": env["WORKSPACE_PASSWORD"]})
+            admin.headers["X-CSRF-Token"] = bootstrap.json()["csrf"]
+            viewer_id = (await viewer.get(prefix + "/api/me")).json()["user"]["id"]
+            promoted = await admin.put(prefix + "/api/settings/users/role", json={
+                "user_id": viewer_id, "role": "admin", "revision": 0,
+            })
+            assert promoted.status_code == 200
+        assert (await viewer.get(prefix + "/api/me")).json()["user"]["role"] == "admin"
+        submitted = await writer.post(path + "/messages", json={"prompt": "Review a change", "request_key": "review"})
+        assert submitted.status_code == 202
+        turn = await worker.database.claim_next()
+        assert turn and turn.id == submitted.json()["id"]
+        run = await worker.admission.prepare(turn.id)
+        call = ToolCallPart("write_file", {"path": "review.txt", "content": "Reviewed"}, tool_call_id="write")
+        pending = Conversation(conversation_id=run.scope.conversation_id, messages=[ModelResponse(parts=[call])],
+                               deferred_tool_requests=DeferredToolRequests(approvals=[call]))
+        assert await worker.database.save_result(run.scope, conversation=ConversationTypeAdapter.dump_json(pending).decode(),
+                                                  output="", workspace=None, usage={}, deferred=True)
+        body = {"turn_id": turn.id, "request_key": "approval", "approvals": {"write": True}}
+        for other in (owner, peer, viewer):
+            detail = await other.get(path)
+            assert detail.status_code == 200 and detail.json()["can_answer"] is False
+            assert (await other.post(path + "/answers", json=body)).status_code == 403
+        view = (await writer.get(path)).json()
+        assert view["can_answer"] and view["pending"]["approvals"][0]["tool_call_id"] == "write"
+        answered = await writer.post(path + "/answers", json=body)
+        assert answered.status_code == 202, answered.text
+        retry = await writer.post(path + "/answers", json=body)
+        assert retry.status_code == 202 and retry.json()["id"] == answered.json()["id"]
+        changed = await writer.post(path + "/answers", json={**body, "approvals": {"write": False}})
+        assert changed.status_code == 409
+        resumed = await worker.database.claim_next()
+        assert resumed and resumed.id == answered.json()["id"]
+        assert (await worker.admission.prepare(resumed.id)).deferred_results
