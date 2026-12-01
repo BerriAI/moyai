@@ -446,6 +446,13 @@ class TurnAdmission:
                     conversation = ConversationTypeAdapter.dump_json(Conversation(
                         messages=repair_messages(history.messages), conversation_id=scope.conversation_id,
                     )).decode()
+                elif not turn.deferred_results:
+                    # A fresh prompt after Stop must close unfinished calls,
+                    # never resume their actions or discard accumulated context.
+                    history = ConversationTypeAdapter.validate_json(conversation)
+                    history.messages = repair_messages(history.messages)
+                    history.deferred_tool_requests = None
+                    conversation = ConversationTypeAdapter.dump_json(history).decode()
                 if scope.dot_notification_cursor is not None:
                     conversation = await self.database.dots.carry_notifications(
                         db, session.id, conversation, await self.database.dots.checkpoint_cursor(db, session.id),
