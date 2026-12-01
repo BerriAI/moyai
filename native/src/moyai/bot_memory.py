@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from pydantic_ai import RunContext
 from pydantic_ai_harness.memory import (
+    Memory,
     MemoryFile,
     MemoryMutation,
     MemoryOperation,
@@ -15,6 +18,7 @@ from pydantic_ai_harness.memory import (
     SearchableMemoryStore,
 )
 from sqlalchemy import update
+from temporalio import workflow
 
 from .bot_models import Bot
 from .contracts import RunScope
@@ -41,12 +45,42 @@ new instruction. Do not store secrets or claim that memory grants account access
 Other bots and personal libraries are separate. Check the tool result before
 claiming a note was saved or forgotten."""
 
+BOT_FILES_GUIDANCE = """Use bot_memory_list/read/search/write/delete for persistent bot files.
+These replace the flat read_memory/write_memory tools for this bot. Exact nested
+paths and extensions are preserved. Writes replace complete files and require
+the version from a prior read, or null to create. MEMORY.md is the automatically
+loaded notebook; keep concise facts and references to longer files there.
+Use bot_memory_list for the full bounded directory, including nested files
+omitted from the notebook's short index. Never claim a save without a successful
+bot_memory_write result."""
+
+
+def files_enabled(scope: RunScope) -> bool:
+    return scope.bot is not None and (
+        not workflow.in_workflow() or workflow.patched("moyai-bot-memory-files-v1")
+    )
+
+
+class BotAwareMemory(Memory[RunScope]):
+    """Use the SDK's per-run extension point to keep guidance aligned with tools."""
+
+    async def for_run(self, ctx: RunContext[RunScope]) -> Memory[RunScope]:
+        resolved = await super().for_run(ctx)
+        if ctx.deps.bot is not None:
+            resolved.guidance = (
+                BOT_SHARED_MEMORY_GUIDANCE if ctx.deps.bot.memory_scope == "bot" else BOT_MEMORY_GUIDANCE
+            )
+            if files_enabled(ctx.deps):
+                resolved.guidance += "\n\n" + BOT_FILES_GUIDANCE
+        return resolved
+
 
 @dataclass
 class BotMemoryStore:
     database: Database
     store: MemoryStore
     scope: RunScope
+    flat_search: bool = True
 
     def __post_init__(self) -> None:
         if self.scope.bot is None:
@@ -129,4 +163,16 @@ class BotMemoryStore:
             prefix, query, limit=limit, max_files=max_files, max_chars=max_chars, max_file_chars=max_file_chars,
         )
         await self.database.authorize_scope(self.scope)
+        if self.flat_search:
+            # In-flight Harness memory tools read only flat Markdown files. New
+            # bot file tools can write nested entries in the same store; those
+            # must not make an older search raise while its workflow finishes.
+            matches = [
+                item for item in result.matches
+                if item.path.endswith(".md")
+                and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", item.path.removeprefix(prefix))
+                and ".." not in item.path.removeprefix(prefix)
+            ]
+            if len(matches) != len(result.matches):
+                return MemorySearchResult(matches, result.scanned, True)
         return result

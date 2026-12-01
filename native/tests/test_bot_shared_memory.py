@@ -14,7 +14,7 @@ from test_delegated_sessions import finish
 
 from moyai.bot_contracts import BotConnectionRevoke, BotControl
 from moyai.bot_execution_models import BotTurnAuthority
-from moyai.bot_memory import BOT_SHARED_MEMORY_GUIDANCE, BotMemoryStore
+from moyai.bot_memory import BOT_FILES_GUIDANCE, BOT_SHARED_MEMORY_GUIDANCE, BotMemoryStore
 from moyai.bot_memory_library import BotMemoryLibrary
 from moyai.bot_models import BotSharedMemory
 from moyai.delegation import DelegationService
@@ -119,4 +119,4 @@ async def test_creation_retry_keeps_one_policy_and_shared_guidance_matches_runti
     _, prepared = await active_bot(runtime, actor, settings.bot.id)
     capability = memory_capability(runtime, native_store=runtime.stores.memory)
     ctx = RunContext(deps=prepared.scope, model=TestModel(), usage=RunUsage(), run_id=prepared.scope.root_run_id)
-    assert (await capability.for_run(ctx)).guidance == BOT_SHARED_MEMORY_GUIDANCE
+    assert (await capability.for_run(ctx)).guidance == BOT_SHARED_MEMORY_GUIDANCE + "\n\n" + BOT_FILES_GUIDANCE
