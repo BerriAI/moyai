@@ -120,9 +120,11 @@ class BotPeerTools(AbstractCapability[RunScope]):
             source chat for ordinary questions or existing action approvals.
             Credential and browser-login requests still need secure target
             access and cannot be completed through that panel. Never answer or
-            approve on the human's behalf. A response continues the target task;
-            use this tool again when asked for its result. Completed output is
-            accepted native output; unaccepted results are withheld.
+            approve on the human's behalf. A response continues the target task.
+            This tool only accepts assignments sent in this source turn. For
+            an assignment from an earlier source turn, use bot_peer_sessions
+            and bot_peer_read to retrieve its conversation instead. Completed
+            output is accepted native output; unaccepted results are withheld.
             """
             self.require(ctx)
             clock = workflow.time if workflow.in_workflow() else time.monotonic
