@@ -43,6 +43,8 @@ DOT_CONTROL_OPERATIONS = (
 )
 BOT_INBOX_CONTROL_ROUTING_VERSION = "moyai-bot-inbox-control-capacity-v1"
 BOT_INBOX_CONTROL_OPERATIONS = ("__capability__moyai_bot_inbox__available",)
+BOT_TEMPLATE_CONTROL_ROUTING_VERSION = "moyai-bot-template-control-capacity-v1"
+BOT_TEMPLATE_CONTROL_OPERATIONS = ("__capability__moyai_bot_templates__draft",)
 WORKER_SHUTDOWN_VERSION = "moyai-worker-shared-drain-v1"
 DELEGATION_RETRY_VERSION = "moyai-delegation-receipt-retries-v1"
 ActivityPool = Literal["model", "tools", "control"]
@@ -82,8 +84,9 @@ def activity_pool(name: str, args: Sequence[object] = ()) -> ActivityPool:
             "__event_stream_handler", "__get_tools", "__get_instructions", "__validate_args",
             # Introduced with its own capability patch; no old routing exists.
             "__capability__moyai_product_automations_v1__monitor_available",
+            "__capability__moyai_session_context__render_local",
             *CHAT_CONTROL_OPERATIONS, *DOT_CONTROL_OPERATIONS, *PREPARATION_CONTROL_OPERATIONS,
-            *BOT_INBOX_CONTROL_OPERATIONS,
+            *BOT_INBOX_CONTROL_OPERATIONS, *BOT_TEMPLATE_CONTROL_OPERATIONS,
         )) or any(
             marker in name for marker in (
                 "__capability__step_persistence__", "__capability__moyai_effects__",
@@ -141,6 +144,11 @@ class CapacityOutbound(WorkflowOutboundInterceptor):
                 # Tool availability is local admission work, needed even by
                 # ordinary chats. Retain the tool queue in prior inbox histories.
                 pool = "control" if workflow.patched(BOT_INBOX_CONTROL_ROUTING_VERSION) else "tools"
+            if input.activity.endswith(BOT_TEMPLATE_CONTROL_OPERATIONS):
+                # This reads the saved template context before model requests;
+                # it does not draft with a model or save a template. Older
+                # histories retain their recorded tool queue on replay.
+                pool = "control" if workflow.patched(BOT_TEMPLATE_CONTROL_ROUTING_VERSION) else "tools"
             input = replace(input, task_queue=f"{queue}-{pool}")
         if (
             input.activity in {

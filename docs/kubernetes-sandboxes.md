@@ -7,9 +7,10 @@ This does not provision or upgrade an EKS cluster.
 
 ## Prerequisites
 
-- EKS 1.36 or later, EKS Auto Mode with `computeConfig.sandboxConfig.enabled=true`,
-  and a working `isolated-sandbox` RuntimeClass. Standard managed/self-managed node
-  groups and Fargate are not supported by this provider's production configuration.
+- EKS 1.36 or later with Auto Mode and a working `isolated-sandbox` RuntimeClass.
+  Auto Mode supplies the sandbox runtime on supported versions; there is no
+  `computeConfig.sandboxConfig` switch. This provider's qualification targets Auto
+  Mode; other EKS compute types require separate qualification.
 - Eligible Auto Mode instance capacity, AWS quotas, subnet IPs and a network route
   from trusted application workers to sandbox Pod IPs on TCP 8443. EKS provisions
   capacity independently of Helm. The chart does not promise unlimited capacity.
@@ -35,15 +36,19 @@ AWS references (checked November 30, 2026):
 [cluster setup](https://docs.aws.amazon.com/eks/latest/userguide/agents-cluster-setup.html),
 [sandbox limitations](https://docs.aws.amazon.com/eks/latest/userguide/sandboxing-limitations.html),
 [resource overhead](https://docs.aws.amazon.com/eks/latest/userguide/sandboxing-features.html).
-The inspected product-dev cluster was 1.34.12 with no RuntimeClasses; it needs a
-separately approved upgrade/enablement before this provider can run there.
 
 ## Build and install from this revision
 
-Build the application and workspace from the same source revision. The existing
-release workflow publishes the application and chart; the workspace build is
-currently an explicit operator step. No prepublished workspace digest is assumed.
-Use an ECR/GHCR repository your sandbox nodes can pull without guest credentials.
+Build the application and workspace from the same source revision. The
+`Kubernetes workspace` workflow checks the workspace on pull requests and publishes
+AMD64 and ARM64 images from `main` to
+`ghcr.io/berriai/moyai:kubernetes-workspace-sha-<full-source-sha>`.
+Use the digest and platform-specific digests from its `kubernetes-workspace-release`
+artifact. Publication is usable only after the anonymous pull check passes.
+Pin the digest, never the tag, in Helm. Preserve the published images for recovery.
+
+For a private registry, or before a revision has passed publication, build it
+explicitly in a repository your sandbox nodes can pull without guest credentials:
 
 ```sh
 uv sync --frozen
@@ -85,11 +90,48 @@ The default namespace is `<release>-moyai-sandboxes`. Set `namespace` to adopt a
 purpose-built namespace and `createNamespace: false` if it already exists. Use a
 unique, stable installation ID and checkpoint prefix. Secrets stay in the
 existing `runtimeSecret`/`databaseSecret`; do not put keys in Helm values.
-This version supports the chart's `singlePod` application mode only. It rejects
-`externalFleets`, mutable workspace tags, shared application/sandbox namespaces,
+The chart rejects mutable workspace tags, shared application/sandbox namespaces,
 unsupported sizes and old Kubernetes versions before rendering resources.
 An existing populated installation still requires its documented maintenance
 upgrade; `helm upgrade` alone is not an application data migration.
+
+## Existing external fleets
+
+Keep `application.mode: externalFleets` and the existing `application.fleetIngress`.
+Set `kubernetesSandbox.externalFleet` to the exact `moyai.ai/fleet` label and
+`serviceAccount.name` to the fleet's existing application account (with
+`serviceAccount.create: false`). Helm provisions sandbox resources and allows
+TCP 8443 only from that fleet's API, broker, coordinator and worker Pods in the
+application namespace. It does not replace, restart or reconfigure those roles.
+
+The fleet controller must copy the generated sandbox settings into its reviewed
+immutable configuration and add this volume to its application Pod templates:
+
+```yaml
+volumes:
+  - name: kubernetes-api
+    projected:
+      defaultMode: 0440
+      sources:
+        - serviceAccountToken:
+            path: token
+            expirationSeconds: 3600
+        - configMap:
+            name: kube-root-ca.crt
+            items:
+              - key: ca.crt
+                path: ca.crt
+```
+
+Mount it read-only at `/var/run/secrets/moyai-kubernetes` in the application
+container. Keep `automountServiceAccountToken: false`; init containers and sandbox
+guests do not need this mount. Omit `audience` so Kubernetes selects its API
+audience. The application rereads the token file on requests, allowing rotation.
+Retain the existing storage/provider credentials and origins. Qualify the exact
+image, configuration, service account, namespace, network policy and checkpoint
+store before activating a new generation through the fleet's release procedure.
+Do not patch a serving generation in place. Preserve its original configuration
+and provider credentials for recovery and older sessions.
 
 ## Capacity and recovery
 
