@@ -31,6 +31,15 @@ class Bot(Base):
     updated_at: Mapped[str] = mapped_column(String(40), default=now, index=True)
 
 
+class BotSharedMemory(Base):
+    """Opt-in at creation, never a backfill of pre-existing private audiences."""
+
+    __tablename__ = "moyai_bot_shared_memory"
+
+    bot_id: Mapped[str] = mapped_column(ForeignKey("moyai_bots.id"), primary_key=True)
+    created_at: Mapped[str] = mapped_column(String(40), default=now)
+
+
 class BotMembership(Base):
     __tablename__ = "moyai_bot_memberships"
 

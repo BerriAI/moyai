@@ -3,12 +3,15 @@
 import hashlib
 import json
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from .product_identity import ProductGrant
 
 if TYPE_CHECKING:
     from .contracts import Grant
+
+
+BotMemoryScope = Literal["audience", "bot"]
 
 
 @dataclass(frozen=True)
@@ -46,8 +49,12 @@ def bot_grants_key(
     return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 
 
-def bot_memory_namespace(bot_id: str, audience: str, grants_key: str) -> str:
+def bot_memory_namespace(
+    bot_id: str, audience: str, grants_key: str, memory_scope: BotMemoryScope = "audience",
+) -> str:
     identity = hashlib.sha256(bot_id.encode()).hexdigest()
+    if memory_scope == "bot":
+        return f"bots/{identity}/shared-v1"
     audience_key = hashlib.sha256(audience.encode()).hexdigest()
     return f"bots/{identity}/{audience_key}/{grants_key}"
 
@@ -87,3 +94,5 @@ class BotExecutionAuthority:
     child_model: str | None = None
     peers: list[BotPeerAuthority] = field(default_factory=list)
     peer: BotPeerSource | None = None
+    # Frozen at admission; missing on historical receipts preserves isolation.
+    memory_scope: BotMemoryScope = "audience"

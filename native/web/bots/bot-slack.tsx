@@ -58,6 +58,7 @@ export function BotSlackPage({ bot, onChanged, onAccessLost }: {
   const canConfigure = active && slack.can_configure
   return <div className="bot-slack">
     <p className="bot-slack-intro">Give {bot.name} its own Slack identity for direct messages and channel mentions.</p>
+    <p className="bot-hint">People allowed to message this bot can ask about its saved knowledge. Review its Memory before enabling Slack access.</p>
     <BotSlackCallbackNotice />
     <ReadNotice error={read.error} retry={read.refresh} />
     {!slack.setup_available && <p role="status">Slack setup needs a public HTTPS address for this Moyai installation. Ask your administrator to configure it, then refresh this page.</p>}

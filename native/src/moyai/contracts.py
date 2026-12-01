@@ -116,7 +116,7 @@ class RunScope:
     @property
     def memory_namespace(self) -> str:
         if self.bot is not None:
-            return bot_memory_namespace(self.bot.bot_id, self.bot.audience, self.grants_key)
+            return bot_memory_namespace(self.bot.bot_id, self.bot.audience, self.grants_key, self.bot.memory_scope)
         # Harness memory paths require bounded ASCII segments. Preserve existing
         # native UUID namespaces; canonical product IDs can contain ":"/Unicode.
         actor_segment = self.actor_id if re.fullmatch(

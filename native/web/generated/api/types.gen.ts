@@ -3389,6 +3389,10 @@ export type BotMemoryFiles = {
      */
     can_delete: boolean;
     /**
+     * Memory Scope
+     */
+    memory_scope: 'audience' | 'bot';
+    /**
      * Paths
      */
     paths: Array<string>;

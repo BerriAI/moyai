@@ -53,10 +53,12 @@ and changed arguments. Administration takes bot locks in stable ID order.
 The source actor lock serializes concurrent peer inputs. Schema v49 registers the
 same table in the explicit migrations and frozen online expansion plan.
 
-Peer references participate in the existing context and memory namespace key.
-Changing them stops implicit reuse of context captured under old access. The
-human memory browser uses the same key. Bots without peer grants retain their
-previous namespace unchanged.
+Peer references participate in the conversation context key. Changing them stops
+implicit reuse of conversation context captured under old access. Bots created
+before schema v52 also use those references in their memory namespace. New bots
+retain their explicitly saved, bot-owned knowledge across access changes; see
+[shared memory](bot-shared-memory.md). Saved knowledge never authorizes a new
+peer or provider call.
 
 ## SDK tools and limits
 

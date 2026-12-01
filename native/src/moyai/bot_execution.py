@@ -16,7 +16,7 @@ from pydantic import TypeAdapter
 from sqlalchemy import and_, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from .bot_authority import BotExecutionAuthority, BotPeerSource, BotSlackSource
+from .bot_authority import BotExecutionAuthority, BotMemoryScope, BotPeerSource, BotSlackSource
 from .bot_contracts import BotChatHistory, BotChatRecord, BotConversation
 from .bot_execution_models import (
     BotInputReceipt,
@@ -25,7 +25,7 @@ from .bot_execution_models import (
     BotSession,
     BotTurnAuthority,
 )
-from .bot_models import Bot
+from .bot_models import Bot, BotSharedMemory
 from .bot_resource_models import BotConnectionGrant
 from .contracts import ExecutionContext, Grant, NewMessage, RunScope
 from .models import Session, Turn, User, new_id
@@ -50,6 +50,9 @@ class AdmittedBotInput:
 class BotExecution:
     def __init__(self, database: Database):
         self.database = database
+
+    async def memory_scope(self, db: AsyncSession, bot_id: str) -> BotMemoryScope:
+        return "bot" if await db.get(BotSharedMemory, bot_id, populate_existing=True) else "audience"
 
     async def models(self, db: AsyncSession, state: BotRuntimeState) -> tuple[str, str | None]:
         defaults = await db.get(BotModelDefaults, state.bot_id, populate_existing=True)
@@ -336,6 +339,7 @@ class BotExecution:
             payer_product_grant=await self.payer(db, state), resources=resources,
             audience=link.audience, slack=slack, child_model=child_model or coordinator_model,
             peers=await self.database.bot_peers.capture(db, bot.id, audience=link.audience), peer=peer,
+            memory_scope=await self.memory_scope(db, bot.id),
         )
         instructions = json.dumps({
             "name": bot.name, "purpose": bot.description,
@@ -534,6 +538,8 @@ class BotExecution:
             or (ownership.role == "coordinator" and state.session_id != turn.session_id)
         ):
             raise PermissionError("The bot's access or lifecycle changed.")
+        if saved.memory_scope != await self.memory_scope(db, bot.id):
+            raise PermissionError("The bot's admitted memory scope changed.")
         if saved.peer is not None:
             from .bot_peer_execution import authorize_source
             await authorize_source(self.database, db, turn.actor_id, saved, peer_ancestors | {turn.id})

@@ -25,7 +25,7 @@ from .bot_contracts import (
     BotSummary,
 )
 from .bot_execution_models import BotModelDefaults, BotRuntimeState
-from .bot_models import Bot, BotChange, BotMembership
+from .bot_models import Bot, BotChange, BotMembership, BotSharedMemory
 from .models import User, new_id, now
 
 if TYPE_CHECKING:
@@ -152,6 +152,7 @@ class Bots:
             )
             db.add(bot)
             await db.flush()
+            db.add(BotSharedMemory(bot_id=bot.id))
             await self.database.bot_execution.initialize(db, actor, bot)
             self._change(db, actor, bot, "create", body.model_dump_json(exclude={"request_key"}))
             return await self._settings(db, actor, bot)

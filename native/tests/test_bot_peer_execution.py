@@ -180,10 +180,10 @@ async def test_peer_context_and_human_memory_library_use_the_same_namespace(runt
     assert listing.paths == ["PEERS.md"]
     assert (await library.read(actor, source.id, "PEERS.md", listing.scope_id)).content
     await runtime.database.bot_peers.revoke(actor, source.id, added.id, added.revision)
-    assert (await library.listing(actor, source.id)).paths == []
-    with pytest.raises(HTTPException) as stale:
-        await library.read(actor, source.id, "PEERS.md", listing.scope_id)
-    assert stale.value.status_code == 409
+    assert await library.listing(actor, source.id) == listing
+    assert (await library.read(actor, source.id, "PEERS.md", listing.scope_id)).content
+    with pytest.raises(PermissionError):
+        await store.read(store.prefix + "PEERS.md", max_chars=100)
 
 
 async def test_result_follows_approval_continuations_but_not_later_human_work(runtime, actor):

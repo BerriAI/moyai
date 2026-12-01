@@ -68,6 +68,7 @@ BOT_ACCESS_REQUEST_VERSION = "2026-11-30-bot-access-requests-v48"
 BOT_PEER_VERSION = "2026-11-30-bot-peers-v49"
 BOT_PEER_REQUEST_VERSION = "2026-11-30-bot-peer-requests-v50"
 BOT_TEMPLATE_VERSION = "2026-11-30-bot-templates-v51"
+BOT_SHARED_MEMORY_VERSION = "2026-12-01-bot-shared-memory-v52"
 LEDGER = "moyai_native_online_migrations"
 ADDED = frozenset({"moyai_goals", "moyai_goal_turns", "moyai_goal_receipts"})
 PARENTS = ("moyai_sessions", "moyai_turns", "moyai_users")
@@ -776,6 +777,15 @@ def _bot_template_tables(metadata: MetaData, schema: str) -> None:
     )
 
 
+def _bot_shared_memory_tables(metadata: MetaData, schema: str) -> None:
+    Table(
+        "moyai_bot_shared_memory", metadata,
+        Column("bot_id", String(36), ForeignKey(f"{schema}.moyai_bots.id"), primary_key=True),
+        Column("created_at", String(40), nullable=False),
+        schema=schema,
+    )
+
+
 EXPANSIONS = (
     Expansion(FROM_VERSION, TO_VERSION, ADDED, (), _goal_tables),
     Expansion(TO_VERSION, AUTOMATION_CHAT_VERSION, frozenset({"moyai_product_automation_turns"}), (),
@@ -842,6 +852,8 @@ EXPANSIONS = (
               frozenset({"moyai_bot_peer_requests"}), (), _bot_peer_request_tables),
     Expansion(BOT_PEER_REQUEST_VERSION, BOT_TEMPLATE_VERSION,
               frozenset({"moyai_bot_templates", "moyai_bot_template_changes"}), (), _bot_template_tables),
+    Expansion(BOT_TEMPLATE_VERSION, BOT_SHARED_MEMORY_VERSION,
+              frozenset({"moyai_bot_shared_memory"}), (), _bot_shared_memory_tables),
 )
 
 

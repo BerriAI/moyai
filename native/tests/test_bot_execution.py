@@ -215,7 +215,7 @@ async def active_bot(runtime, actor, bot_id, key="active"):
     return turn, await runtime.admission.prepare(turn.id)
 
 
-async def test_history_shared_across_senders_but_not_reintroduced_after_resource_revocation(runtime, actor):
+async def test_history_is_not_reintroduced_after_resource_revocation_while_saved_bot_memory_persists(runtime, actor):
     bot = (await create(runtime, actor)).bot
     member = await person(runtime)
     source = await connection(runtime, actor)
@@ -237,7 +237,7 @@ async def test_history_shared_across_senders_but_not_reintroduced_after_resource
     await runtime.database.bot_resources.revoke(actor, bot.id, resource.id, BotConnectionRevoke(revision=1))
     _, third = await active_bot(runtime, member, bot.id, key="revoked")
     assert third.scope.grants == [] and third.conversation is None
-    assert third.scope.memory_namespace != second.scope.memory_namespace
+    assert third.scope.memory_namespace == second.scope.memory_namespace
 
 
 async def test_bot_approval_preserves_snapshot_and_cannot_restore_revoked_access(runtime, actor):
