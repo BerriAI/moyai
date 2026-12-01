@@ -7,14 +7,20 @@ import ipaddress
 import socket
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal, Self
 from urllib.parse import urlsplit
 
 import httpx2
+from anyio import BrokenResourceError, ClosedResourceError, EndOfStream
 from fastmcp.client.transports import StreamableHttpTransport
 from mcp.types import Tool as MCPTool
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic_ai import RunContext
+from pydantic_ai.exceptions import ToolFailed
 from pydantic_ai.mcp import MCPToolset
+from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai.toolsets.abstract import ToolsetTool
+from pydantic_ai.toolsets.wrapper import WrapperToolset
 
 from .contracts import RunScope
 
@@ -143,6 +149,97 @@ class BoundedMCPToolset(MCPToolset[RunScope]):
     async def list_tools(self) -> list[MCPTool]:
         async with asyncio.timeout(30):
             return await super().list_tools()
+
+
+def _unavailable(error: BaseException) -> bool:
+    """Recognize remote availability failures without hiding authority or code errors."""
+    if isinstance(error, BaseExceptionGroup):
+        return all(_unavailable(item) for item in error.exceptions)
+    if type(error) is RuntimeError and str(error).startswith("Client failed to connect:"):
+        return error.__cause__ is not None and _unavailable(error.__cause__)
+    return isinstance(error, (
+        httpx2.TransportError, httpx2.HTTPStatusError, TimeoutError,
+        BrokenResourceError, ClosedResourceError, EndOfStream,
+    ))
+
+
+def unavailable_mcp_tools(
+    identity: str, prefix: str, authorize: Callable[[], Awaitable[None]],
+) -> FunctionToolset[RunScope]:
+    """Host-owned, non-deferred status; never re-probe during durable dispatch."""
+    tools: FunctionToolset[RunScope] = FunctionToolset()
+
+    @tools.tool_plain(
+        name=f"{prefix}_connection_unavailable",
+        metadata={"moyai_mcp_unavailable": identity, "annotations": {"readOnlyHint": True}},
+    )
+    async def connection_unavailable() -> str:
+        """This MCP source could not connect or finish tool discovery for this turn.
+
+        Its tools are unavailable. Report this limitation; do not claim fresh
+        results or a successful empty response. Permitted saved evidence can be
+        used only as historical context. A later turn can discover the source
+        again after it recovers. This status does not retry the connection.
+        """
+        await authorize()
+        return (
+            "MCP source unavailable: connection or tool discovery failed for this turn. "
+            "No fresh source result was obtained. Use permitted saved evidence only as historical "
+            "context and disclose the limitation. This status did not retry the connection."
+        )
+
+    return tools
+
+
+@dataclass
+class AvailableMCPToolset(WrapperToolset[RunScope]):
+    """Isolate one optional source, outside its provider policy/approval wrappers."""
+
+    unavailable_tools: FunctionToolset[RunScope]
+    entered: bool = False
+    failed: bool = False
+
+    async def __aenter__(self) -> Self:
+        try:
+            await self.wrapped.__aenter__()
+            self.entered = True
+        except Exception as error:
+            if not _unavailable(error):
+                raise
+            self.failed = True
+        return self
+
+    async def __aexit__(self, *args: object) -> bool | None:
+        # The SDK cleans a failed initialization itself; only exit successful entries.
+        if self.entered:
+            return await self.wrapped.__aexit__(*args)
+        return None
+
+    async def get_tools(self, ctx: RunContext[RunScope]) -> dict[str, ToolsetTool[RunScope]]:
+        if not self.failed:
+            try:
+                return await self.wrapped.get_tools(ctx)
+            except Exception as error:
+                if not _unavailable(error):
+                    raise
+                self.failed = True
+        return await self.unavailable_tools.get_tools(ctx)
+
+    async def call_tool(
+        self, name: str, tool_args: dict[str, Any], ctx: RunContext[RunScope], tool: ToolsetTool[RunScope],
+    ) -> Any:
+        if self.failed:
+            return await self.unavailable_tools.call_tool(name, tool_args, ctx, tool)
+        try:
+            return await self.wrapped.call_tool(name, tool_args, ctx, tool)
+        except Exception as error:
+            if not _unavailable(error):
+                raise
+            raise ToolFailed(
+                "The MCP connection became unavailable during this operation. Its remote outcome is unknown. "
+                "No automatic retry was performed. Check saved activity and provider state before retrying "
+                "a possible write; do not claim success or a successful empty response."
+            ) from None
 
 
 def remote_mcp_toolset(
