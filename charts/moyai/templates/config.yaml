@@ -1,8 +1,11 @@
 {{- $name := include "moyai.name" . -}}
 {{- $path := include "moyai.path" . -}}
 {{- if .Values.kubernetesSandbox.enabled -}}
-{{- if ne .Values.application.mode "singlePod" -}}
-{{- fail "kubernetesSandbox currently requires application.mode=singlePod; external fleets need explicitly provisioned worker credentials" -}}
+{{- if and (eq .Values.application.mode "externalFleets") (not .Values.kubernetesSandbox.externalFleet) -}}
+{{- fail "externalFleets requires kubernetesSandbox.externalFleet matching the qualified fleet's moyai.ai/fleet label; its controller must provision the projected API token" -}}
+{{- end -}}
+{{- if and (eq .Values.application.mode "singlePod") .Values.kubernetesSandbox.externalFleet -}}
+{{- fail "kubernetesSandbox.externalFleet is only valid with application.mode=externalFleets" -}}
 {{- end -}}
 {{- if not (semverCompare ">=1.36.0-0" .Capabilities.KubeVersion.Version) -}}
 {{- fail "EKS native sandboxes require Kubernetes 1.36 or newer" -}}

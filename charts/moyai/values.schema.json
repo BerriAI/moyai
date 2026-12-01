@@ -108,6 +108,10 @@
         "createNamespace": {
           "type": "boolean"
         },
+        "externalFleet": {
+          "type": "string",
+          "pattern": "^$|^[a-z][a-z0-9_-]{0,63}$"
+        },
         "image": {
           "type": "string"
         },
