@@ -17,7 +17,7 @@ from test_sidebar import member_client
 from test_skill_invocations import save_skill
 
 from moyai.live_stream import authorized_events
-from moyai.models import Connection, Turn, new_id
+from moyai.models import ChatMembership, Connection, Turn, new_id
 from moyai.runtime import Runtime
 from moyai.settings import Settings
 from moyai.stream_authority import authorize_stream_viewer
@@ -262,3 +262,26 @@ async def test_restricted_chat_continues_a_file_across_workers(file_runtime):
             (alice.id, "Create the initial draft"), (chat["owner_id"], "Finish the existing draft"),
         ]
         assert [m["content"] for m in messages if m["role"] == "assistant"] == ["Draft saved.", "Review saved."]
+
+
+async def test_contributor_turn_keeps_and_loses_workspace_authority(runtime):
+    from moyai.workspace_recovery import locked_scope
+
+    async with sign_in(runtime) as owner, member_client(runtime) as (writer, alice):
+        chat = (await owner.post("/api/sessions", json={"visibility": "restricted"})).json()
+        path = "/api/sessions/" + chat["id"]
+        await grant(owner, path, alice, "contributor")
+        response = await writer.post(path + "/messages", json={"prompt": "Write a file", "request_key": "write"})
+        assert response.status_code == 202
+        claimed = await runtime.database.claim_next()
+        run = await runtime.admission.prepare(claimed.id)
+        async with runtime.database.sessions.begin() as db:
+            status = (await db.get(Turn, claimed.id)).status
+            session, turn = await locked_scope(runtime.database, db, run.scope, status=status)
+            assert session.id == chat["id"] and turn.actor_id == alice.id
+        async with runtime.database.sessions.begin() as db:
+            member = await db.get(ChatMembership, (chat["id"], alice.id))
+            member.revision += 1
+        async with runtime.database.sessions.begin() as db:
+            with pytest.raises(PermissionError):
+                await locked_scope(runtime.database, db, run.scope, status=status)

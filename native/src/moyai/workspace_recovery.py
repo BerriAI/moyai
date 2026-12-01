@@ -15,6 +15,7 @@ import modal
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 from sqlalchemy import select, update
 
+from .chat_sharing import requester_lost_access
 from .continuations.product_continuation_errors import preparation_blocked
 from .contracts import PreparedTurn, RunScope
 from .models import ComputerLease, ComputerOperation, Effect, Event, Session, Turn, User
@@ -98,7 +99,7 @@ async def locked_scope(
     if (
         turn.status != session.status or session.visibility != scope.visibility
         or session.surface != scope.surface
-        or (bot is None and session.visibility == "private" and session.owner_id != scope.actor_id)
+        or (bot is None and await requester_lost_access(db, session, turn))
     ):
         raise PermissionError("The workspace authority changed.")
     current = await database.scope_grants(db, scope, session)

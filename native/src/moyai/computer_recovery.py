@@ -21,6 +21,7 @@ from pydantic_ai_harness import ModalSandbox
 from sqlalchemy import delete, select, update
 from temporalio.exceptions import ApplicationError
 
+from .chat_sharing import requester_lost_access
 from .computer import DESKTOP_VERSION, ComputerControlResult, authorize, guest_request
 from .continuations.product_continuation_errors import PREPARATION_BLOCKED_TYPE, public_preparation_message
 from .contracts import PreparedTurn, RunScope
@@ -75,7 +76,7 @@ async def locked_computer(
     if (
         turn.status != turn_status or current.visibility != scope.visibility or current.surface != scope.surface
         or current.workspace_scope != scope.workspace_key
-        or (current.visibility == "private" and current.owner_id != scope.actor_id)
+        or await requester_lost_access(db, current, turn)
     ):
         raise PermissionError("The computer's authority changed.")
     grants = await database.scope_grants(db, scope, current)
