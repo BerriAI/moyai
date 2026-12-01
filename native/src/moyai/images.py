@@ -164,7 +164,7 @@ def routes(runtime: Runtime, actor) -> APIRouter:
             if row is None:
                 raise HTTPException(404, "File not found.")
             if row.session_id:
-                await runtime.database.allowed_session(db, row.session_id, user)
+                await runtime.database.allowed_session(db, row.session_id, user, access="viewer")
             elif row.owner_id != user.id:
                 raise HTTPException(404, "File not found.")
         raw = await runtime.objects.get(row.digest)
@@ -176,7 +176,7 @@ def routes(runtime: Runtime, actor) -> APIRouter:
             if current_image is None:
                 raise HTTPException(404, "File not found.")
             if current_image.session_id:
-                await runtime.database.allowed_session(db, current_image.session_id, user)
+                await runtime.database.allowed_session(db, current_image.session_id, user, access="viewer")
             elif current_image.owner_id != user.id:
                 raise HTTPException(404, "File not found.")
         inline = row.media_type in MEDIA_TYPES.values()

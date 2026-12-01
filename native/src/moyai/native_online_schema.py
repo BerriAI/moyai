@@ -69,6 +69,7 @@ BOT_PEER_VERSION = "2026-11-30-bot-peers-v49"
 BOT_PEER_REQUEST_VERSION = "2026-11-30-bot-peer-requests-v50"
 BOT_TEMPLATE_VERSION = "2026-11-30-bot-templates-v51"
 BOT_SHARED_MEMORY_VERSION = "2026-12-01-bot-shared-memory-v52"
+CHAT_SHARING_VERSION = "2026-12-01-chat-sharing-v59"
 BOT_SHARED_COORDINATOR_VERSION = "2026-12-01-bot-shared-coordinator-v53"
 BOT_SLACK_POLICY_VERSION = "2026-12-01-bot-slack-policy-v54"
 BOT_AUTOMATION_POLICY_VERSION = "2026-12-01-bot-automation-policy-v55"
@@ -792,6 +793,16 @@ def _bot_shared_memory_tables(metadata: MetaData, schema: str) -> None:
     )
 
 
+def _chat_sharing_tables(metadata: MetaData, schema: str) -> None:
+    Table("moyai_chat_memberships", metadata,
+          Column("session_id", String(36), ForeignKey(f"{schema}.moyai_sessions.id"), primary_key=True),
+          Column("user_id", String(512), ForeignKey(f"{schema}.moyai_users.id"), primary_key=True, index=True),
+          Column("role", String(20), nullable=False), Column("revision", Integer, nullable=False), schema=schema)
+    Table("moyai_chat_turn_memberships", metadata,
+          Column("turn_id", String(36), ForeignKey(f"{schema}.moyai_turns.id"), primary_key=True),
+          Column("revision", Integer, nullable=False), schema=schema)
+
+
 def _bot_shared_coordinator_tables(metadata: MetaData, schema: str) -> None:
     Table(
         "moyai_bot_shared_coordinators", metadata,
@@ -1031,6 +1042,8 @@ EXPANSIONS = (
     }), (), _bot_promise_tables),
     Expansion(BOT_PROMISE_VERSION, BOT_TASK_ASSIGNEE_VERSION,
               frozenset({"moyai_bot_task_assignees"}), (), _bot_task_assignee_tables),
+    Expansion(BOT_TASK_ASSIGNEE_VERSION, CHAT_SHARING_VERSION,
+              frozenset({"moyai_chat_memberships", "moyai_chat_turn_memberships"}), (), _chat_sharing_tables),
 )
 
 

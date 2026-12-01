@@ -9,8 +9,8 @@ import hashlib
 import re
 
 CORE_IDENTITY = "pydantic-v1"
-# Bot inbox adds a replay-gated SDK tool and its durable notice receipts.
-NATIVE_PROTOCOL_REVISION = 25
+# Restricted web chats require workers to recheck immutable membership receipts.
+NATIVE_PROTOCOL_REVISION = 26
 FRAMEWORK_VERSIONS = {
     "pydantic-ai": "2.55.0",
     "pydantic-ai-harness": "0.55.0",

@@ -55,7 +55,7 @@ class SessionReads:
             raise HTTPException(401, "Your session expired.")
         if runtime.product_identity is not None:
             await runtime.product_identity.require_request_current(request)
-        await runtime.database.session(user, session_id)
+        await runtime.database.session(user, session_id, access="viewer")
 
     async def detail(
         self, session_id: str, request: Request, user: User, *, resolve: bool = False,
@@ -72,7 +72,7 @@ class SessionReads:
             ))["session"]
         await runtime.database.prefetch_session_audiences(user, [session_id])
         async with runtime.database.sessions() as db:
-            row = await runtime.database.allowed_session(db, session_id, user, metadata_only=True)
+            row = await runtime.database.allowed_session(db, session_id, user, metadata_only=True, access="viewer")
             # Only a waiting conversation needs its private checkpoint to render
             # pending questions. Ordinary reads must not transfer megabytes of it.
             if row.status == "waiting":
@@ -106,6 +106,10 @@ class SessionReads:
                      "is_self": owners[turn.actor_id]} for turn in turns
                 ],
             }
+            if row.surface == "restricted_web":
+                from .chat_sharing import require
+                member = await require(db, row, user.id, "viewer")
+                result["session"]["chat_role"] = member.role if member else "owner"
             if row.surface == "bot":
                 result["bot"] = await runtime.database.bot_execution.conversation(db, user, session_id)
             if include_messages:
@@ -171,7 +175,7 @@ class SessionReads:
         if row.status == "waiting" and row.conversation and active_turn is not None:
             # Requester-link checks take their own transaction. Do not hold a
             # native connection while awaiting them (including one-slot pools).
-            result["can_answer"] = await can_answer(runtime, user, active_turn)
+            result["can_answer"] = result["session"].get("chat_role") != "viewer" and await can_answer(runtime, user, active_turn)
             if result["can_answer"]:
                 conversation = ConversationTypeAdapter.validate_json(runtime.security.unseal(row.conversation))
                 result["pending"] = TypeAdapter(Any).dump_python(conversation.deferred_tool_requests, mode="json")
@@ -189,7 +193,7 @@ class SessionReads:
                     ))
                 if deadline is not None:
                     result["question_deadline"] = json.loads(runtime.security.unseal(deadline.content))["deadline"]
-            elif runtime.product_secrets is not None and user.role == "admin":
+            elif runtime.product_secrets is not None and user.role == "admin" and result["session"].get("chat_role") != "viewer":
                 # Organization access assistance does not confer permission to
                 # answer another requester's questions or approve their tools.
                 requests = await runtime.product_secrets.execution.pending(request.state.product_principal, session_id)
@@ -211,7 +215,7 @@ class SessionReads:
         runtime = self.runtime
         from .progress import turn_progress
 
-        await runtime.database.session(user, session_id)
+        await runtime.database.session(user, session_id, access="viewer")
         async with runtime.database.sessions() as db:
             turn = await db.get(Turn, turn_id)
             if turn is None or turn.session_id != session_id:
@@ -228,7 +232,7 @@ class SessionReads:
         agent_id: str | None = None,
     ) -> WorkActionDetail:
         runtime = self.runtime
-        await runtime.database.session(user, session_id)
+        await runtime.database.session(user, session_id, access="viewer")
         async with runtime.database.sessions() as db:
             turn = await db.get(Turn, turn_id)
             if turn is None or turn.session_id != session_id:
@@ -248,7 +252,7 @@ class SessionReads:
         self, session_id: str, turn_id: str, request: Request, user: User,
     ) -> TurnFailureDetails:
         runtime = self.runtime
-        await runtime.database.session(user, session_id)
+        await runtime.database.session(user, session_id, access="viewer")
         async with runtime.database.sessions() as db:
             turn = await db.get(Turn, turn_id)
             if turn is None or turn.session_id != session_id or not turn.error:
@@ -263,7 +267,7 @@ class SessionReads:
         runtime = self.runtime
         from .progress import turn_activity
 
-        await runtime.database.session(user, session_id)
+        await runtime.database.session(user, session_id, access="viewer")
         async with runtime.database.sessions() as db:
             turn = await db.scalar(select(Turn).where(
                 Turn.session_id == session_id,

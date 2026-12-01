@@ -219,12 +219,12 @@ def routes(runtime: Runtime, actor) -> APIRouter:
         current = await runtime.database.user(user.id)
         if current.auth_version != user.auth_version:
             raise HTTPException(401, "Your session expired.")
-        await runtime.database.session(user, session_id, metadata_only=True)
+        await runtime.database.session(user, session_id, metadata_only=True, access="viewer")
 
     @router.get("/api/sessions/{session_id}/workspace", operation_id="getWorkspace")
     async def overview(session_id: str, user: User = Depends(actor)) -> SessionWorkspace:
         async with runtime.database.sessions() as db:
-            session = await runtime.database.allowed_session(db, session_id, user, metadata_only=True)
+            session = await runtime.database.allowed_session(db, session_id, user, metadata_only=True, access="viewer")
             turn_columns = load_only(Turn.id, Turn.actor_id, Turn.status, raiseload=True)
             turns = list(await db.scalars(select(Turn).where(
                 Turn.session_id == session_id, Turn.preparation.is_not(None),

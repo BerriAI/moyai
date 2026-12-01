@@ -119,6 +119,8 @@ class RunScope:
 
     @property
     def memory_namespace(self) -> str:
+        if self.surface == "restricted_web":
+            return f"restricted/{self.session_id}"
         if self.bot is not None:
             return bot_memory_namespace(self.bot.bot_id, self.bot.audience, self.grants_key, self.bot.memory_scope)
         # Harness memory paths require bounded ASCII segments. Preserve existing
@@ -132,6 +134,8 @@ class RunScope:
 
     @property
     def workspace_key(self) -> str:
+        if self.surface == "restricted_web":
+            return hashlib.sha256(json.dumps(["restricted", self.session_id, self.grants_key]).encode()).hexdigest()
         if self.bot is not None:
             if self.bot.conversation_scope == "bot":
                 return hashlib.sha256(json.dumps(["bot-shared-v1", self.bot.bot_id]).encode()).hexdigest()
@@ -213,7 +217,7 @@ class CompletedTurn:
 
 class NewSession(BaseModel):
     title: str = Field(default="New conversation", max_length=300)
-    visibility: Literal["private", "shared"] = "shared"
+    visibility: Literal["private", "shared", "restricted"] = "shared"
     model: str | None = None
 
 

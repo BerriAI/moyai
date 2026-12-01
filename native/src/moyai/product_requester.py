@@ -46,7 +46,7 @@ async def answer_actor(runtime: Any, user: User, turn: Turn) -> User:
         saved = await db.get(Turn, turn.id)
         if saved is None or saved.session_id != turn.session_id:
             raise HTTPException(404, "The requesting task is unavailable.")
-        await runtime.database.allowed_session(db, saved.session_id, user)
+        await runtime.database.allowed_session(db, saved.session_id, user, access="contributor")
         return await original_requester(runtime.database, db, user, saved)
 
 

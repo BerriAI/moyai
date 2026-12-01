@@ -2,6 +2,14 @@
 
 [Install Moyai](../README.md#run-locally) · [Documentation](README.md)
 
+## Share a chat with named people
+
+Open a web chat you own and choose **Share → Create restricted chat**. Moyai opens an empty conversation. In that conversation, choose **Share**, search for a teammate who has signed in, and add them as a **Viewer** or **Contributor**. Copy the chat link to send it to them. Opening the link requires an account on the member list.
+
+Viewers can read the conversation, live progress, and its saved files, including material created before the invitation. Contributors can also send prompts and attach input. Each prompt shows its author. Expand **Execution details** on a message to see its requester, payer and selected accounts. Contributors can edit or cancel their own queued messages and answer their own approval requests. The owner manages membership and can stop the chat.
+
+Contributors work from the public transcript and the chat’s computer, using the same permitted account selection for that computer. Personal connections and private-chat context stay with their owners. To change someone's access, open **Share** and change their role or remove them. Changing contributor access stops their queued work and fences running work at the next authorization check. Removing a reader also closes their live stream. Downloads and external actions completed before removal stay in effect.
+
 ## Resize the session sidebar
 
 On desktop, drag the right edge of the left session sidebar to change its width.

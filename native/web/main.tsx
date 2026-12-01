@@ -1,4 +1,4 @@
-import { appPath, internalPath } from "./api"
+import { ApiError, appPath, internalPath } from "./api"
 import { SlackMessage } from "./messages/slack-content"
 import React, { useCallback, useEffect, useId, useLayoutEffect, useReducer, useRef, useState } from "react"
 import { createRoot } from "react-dom/client"
@@ -12,6 +12,7 @@ import { SkillMessage } from "./messages/skill-content"
 import { SkillMarkdown, SkillMarkdownProvider } from "./messages/skill-markdown"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import "@/theme.css"
+import { ShareChat } from "./navigation/share-chat"
 import "./style.css"
 import "./product-shell.css"
 import { csrfToken, setCsrf } from "./api"
@@ -136,7 +137,7 @@ function App() {
   const sessionUpdates = useSessionUpdates(scopeKey)
   const {
     sessions, folders, connections, view: listView, state: inventoryState, error: refreshError,
-    refresh, loadMore, changeView, optimisticSession, dismissError: dismissRefreshError,
+    refresh, forgetSession, loadMore, changeView, optimisticSession, dismissError: dismissRefreshError,
   } = useSessionInventory(me, sessionUpdates)
   const routeScope = `${scopeKey}:${routeRevision}`, routeKey = `${routeScope}:${selected}`
   const originalId = historical ? decodeRoute(selected.slice(4)) : ""
@@ -166,11 +167,12 @@ function App() {
     }).catch(reason => {
       if (!controller.signal.aborted && currentRoute() === selected) {
         setCurrentSession(null); setInitialConversation(null); setContinued(null)
+        if (reason instanceof ApiError && [403, 404].includes(reason.status)) forgetSession(selected)
         setNativeRoute({ key, error: reason instanceof Error ? reason.message : "The conversation could not be authorized." })
       }
     })
     return () => controller.abort()
-  }, [me?.product_mode, selected, settingsOpen, historical, routeKey, routeScope])
+  }, [me?.product_mode, selected, settingsOpen, historical, routeKey, routeScope, forgetSession])
   function openHistorySession(reference: SessionReference) {
     if (reference.source !== "native") { openSessionReference(reference); return }
     if (!historical || currentRoute() !== selected) return
@@ -274,14 +276,14 @@ function App() {
       {botsOpen
         ? <React.Suspense fallback={<div className="center muted">Opening bots…</div>}><BotsPage key={routeScope} route={selected} userId={me.user.id}
           renderConversation={id => <Conversation key={`${routeScope}:${id}`} id={id} me={me} connections={connections} connectionVersion={connectionVersion}
-            refreshList={refresh} workspaceRequest={workspaceRequest?.sessionId === id ? workspaceRequest : null}
+            refreshList={refresh} forgetSession={forgetSession} workspaceRequest={workspaceRequest?.sessionId === id ? workspaceRequest : null}
             pullRequests={prStates[id] ?? []} onPRUpdated={() => setPrRefresh(value => value + 1)} authorityKey={routeScope} onSession={setCurrentSession} />} /></React.Suspense>
         : settingsOpen
         ? <React.Suspense fallback={<div className="center muted">Opening settings…</div>}><SettingsPage onStartPrivateChat={() => { newSession(); setStartPrivate(true) }} user={me.user} productMode={me.product_mode} page={selected.split("/")[1] || "overview"} onNavigate={page => { location.hash = `settings/${page}` }} onBack={() => { location.hash = lastConversation.current }} sidebarCollapsed={sidebarHidden} onToggleSidebar={toggleSidebar} onPreferences={preferences => setMe(current => current?.user.id === me.user.id && current.csrf === me.csrf ? { ...current, preferences } : current)} /></React.Suspense>
         : historical && !nativeSelected
         ? <React.Suspense fallback={<div className="center muted">Opening saved history…</div>}><ProductHistory key={`${routeScope}:${selected}`} sessionId={originalId} scopeKey={routeScope} onOpenSession={openHistorySession} onStartNewNative={newSession} /></React.Suspense>
         : nativeSelected
-        ? <Conversation key={`${scopeKey}:${nativeSelected}`} id={nativeSelected} me={me} connections={connections} connectionVersion={connectionVersion} refreshList={refresh} workspaceRequest={workspaceRequest?.sessionId === nativeSelected ? workspaceRequest : null} pullRequests={prStates[nativeSelected] ?? []} onPRUpdated={() => setPrRefresh(value => value + 1)}
+        ? <Conversation key={`${scopeKey}:${nativeSelected}`} id={nativeSelected} me={me} connections={connections} connectionVersion={connectionVersion} refreshList={refresh} forgetSession={forgetSession} workspaceRequest={workspaceRequest?.sessionId === nativeSelected ? workspaceRequest : null} pullRequests={prStates[nativeSelected] ?? []} onPRUpdated={() => setPrRefresh(value => value + 1)}
           originalSessionId={originalId || undefined} authorityKey={routeScope}
           dot={personalDot.dot?.session_id === nativeSelected ? personalDot.dot : undefined}
           resolved={nativeRoute?.key === routeKey ? nativeRoute.view : undefined}
@@ -379,7 +381,7 @@ function Login({ onLogin }: { onLogin: (me: Me) => void }) {
   </section></main>
 }
 
-function Conversation({ id, me, connections, connectionVersion, refreshList, workspaceRequest, pullRequests, onPRUpdated, sideMode = false, visible = true, onTitle, onSession, onOpenFile, onOpenAction, initial, resolved, originalSessionId, authorityKey, dot }: { id: string; me: Me; connections: Connection[]; connectionVersion: string; refreshList: () => Promise<void>; workspaceRequest: WorkspaceRequest | null; pullRequests: PullRequestStatus[]; onPRUpdated: () => void; sideMode?: boolean; visible?: boolean; onTitle?: (title: string) => void; onSession?: (session: Session | null) => void; onOpenFile?: OpenFile; onOpenAction?: (action: ActionSelection) => void; initial?: NewConversation; resolved?: View; originalSessionId?: string; authorityKey?: string; dot?: DotView }) {
+function Conversation({ id, me, connections, connectionVersion, refreshList, forgetSession, workspaceRequest, pullRequests, onPRUpdated, sideMode = false, visible = true, onTitle, onSession, onOpenFile, onOpenAction, initial, resolved, originalSessionId, authorityKey, dot }: { id: string; me: Me; connections: Connection[]; connectionVersion: string; refreshList: () => Promise<void>; forgetSession: (id: string) => void; workspaceRequest: WorkspaceRequest | null; pullRequests: PullRequestStatus[]; onPRUpdated: () => void; sideMode?: boolean; visible?: boolean; onTitle?: (title: string) => void; onSession?: (session: Session | null) => void; onOpenFile?: OpenFile; onOpenAction?: (action: ActionSelection) => void; initial?: NewConversation; resolved?: View; originalSessionId?: string; authorityKey?: string; dot?: DotView }) {
   const [panelState, dispatchPanel] = useReducer((state: typeof emptyPanelState, action: PanelAction | { type: "reset" }) => action.type === "reset" ? emptyPanelState : panelReducer(state, action), emptyPanelState)
   const sessionActions = useSessionActions()
   const sessionUpdates = sessionActions.updates
@@ -387,7 +389,7 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
     ? panelState.tabs.find(tab => tab.id === panelState.activeId)?.kind : undefined
   const conversation = useConversationLifecycle({ id, visible, initial, resolved, sessionUpdates, auxiliaryPanel,
     onRead: next => {
-      if (!next) { clearComposer(); onSession?.(null); return }
+      if (!next) { clearComposer(); forgetSession(id); onSession?.(null); return }
       // Initialize only once: polling and late read receipts cannot replace a draft's choices.
       if (!composerInitialized.current) {
         setModel(next.session.model)
@@ -407,7 +409,8 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
   const isBot = view?.session.surface === "bot"
   const botConversation = view?.bot
   const bot = botConversation?.bot
-  const sendBlocked = Boolean(isBot && !botConversation?.can_send)
+  const readOnlyChat = view?.session.chat_role === "viewer"
+  const sendBlocked = Boolean(readOnlyChat || (isBot && !botConversation?.can_send))
   const [traceBusy, setTraceBusy] = useState(false)
   const [traceError, setTraceError] = useState("")
   const [draft, setDraft] = useState("")
@@ -611,6 +614,9 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
     const input = promptOverride ?? (editing ? editText : draft)
     const prompt = !editing && goalMode && input.trim() ? `/goal --budget none ${input}` : input
     const auth = csrfToken(), current = conversation.checkpoint()
+    if (!editing && view?.session.chat_role && goalCommandAction(prompt)) {
+      setError("Goals are unavailable in restricted chats."); return
+    }
     if (!isBot && !editing && prompt.trim() === "/goal") {
       setGoalMode(true); setDraft(""); setComposerFocus(value => value + 1); return
     }
@@ -799,7 +805,11 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
                 {message.legacy_review_required && <p>Open this older message in Slack to review its files and text.</p>}
                 {message.attachment_status?.filter(file => file.error || file.preview_error).map((file, index) => <p role="status" key={file.file_id ?? index}>{file.name || "Slack attachment"}: {file.error ? "File unavailable. Open the message in Slack to retry or share it again." : "Preview unavailable. The original file is attached."}</p>)}
               </div>
-              {message.role === "user" && message.sent_as_goal && <GoalMessageLabel />}
+              {session.chat_role && message.role === "user" && turn && <details><summary>Execution details</summary>
+                  <p>Requester and payer: {message.author_name || turn.actor_id}</p>
+                  <p>Connected accounts: {turn.connections.length ? turn.connections.join(", ") : "None"}</p>
+                </details>}
+                {message.role === "user" && message.sent_as_goal && <GoalMessageLabel />}
             </article>{segment && renderProgress(segment)}</React.Fragment>
           })}
           {unanchored.get(null)?.map(renderProgress)}
@@ -820,6 +830,7 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
         </div>
         <form className="composer-wrap" onSubmit={e => { e.preventDefault(); void send() }}>
           {sending && <p className="composer-hint" role="status">Sending…</p>}
+          {readOnlyChat && <p className="composer-hint" role="status">You have viewer access to this chat.</p>}
           {isBot && <p className="composer-hint" role="status">{sendBlocked
             ? bot?.state === "paused" ? "This bot is paused. Resume it in Bot settings to send a message."
               : bot?.state === "archived" ? "This bot is archived. Its conversation remains available to people with access."
@@ -842,7 +853,7 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
           {session.status === "waiting" && view.can_answer && !answeringQuestion && !requestAnswered && <p className="notice">Resolve the requests above to continue. New messages will be queued.</p>}
           {queued.length > 0 && <div className="queued-messages" aria-label="Queued messages">{queued.map(message => <div className="queued-message" key={message.id}>
             <span><small>Queued after the current task</small><span>{message.content ? message.source === "slack" ? <SlackMessage content={message.content} mentions={message.slack_mentions} /> : <SkillMessage content={message.content} /> : "File message"}</span></span>
-            {!isBot && <><Button type="button" size="sm" variant="ghost" disabled={busy || Boolean(editing)} onClick={() => void sendNow(message.turn_id)}>Send now</Button>
+            {!isBot && !readOnlyChat && <><Button type="button" size="sm" variant="ghost" disabled={busy || Boolean(editing)} onClick={() => void sendNow(message.turn_id)}>Send now</Button>
             <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={() => { setEditing(message); setEditText(message.content); requestAnimationFrame(() => composerInput.current?.focus()) }}>Edit</Button>
             <Button type="button" size="icon-sm" variant="ghost" aria-label="Cancel queued message" disabled={busy} onClick={() => void runConversationAction(
               () => cancelQueuedTurn({ path: { turn_id: message.turn_id } }),
@@ -858,7 +869,7 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
           <div className="composer">
             <div className="composer-entry">
               <AttachmentPreviews files={editing ? editing.attachments ?? [] : pictures.files} remove={editing || busy ? undefined : pictures.remove} retry={editing || busy ? undefined : pictures.retry} draft />
-              <SkillComposer ref={composerInput} focusRequest={composerFocus} suggestions={!isBot} onGoalSelect={editing || isBot ? undefined : () => { setGoalMode(true); setDraft("") }} value={editing ? editText : draft} onChange={editing ? setEditText : setDraft} onSend={prompt => void send(prompt)} shared={session.visibility !== "private"} sessionId={id} disabled={busy || sendBlocked} placeholder={goalMode && !editing ? view.goal ? "Describe a goal to replace the current one…" : "Describe a goal to keep pursuing…" : answeringQuestion ? "Type your answer to the pending question…" : bot ? `Message ${bot.name}…` : "Ask Moyai to help with your work…"} onPaste={editing || sendBlocked ? undefined : pictures.paste} />
+              <SkillComposer ref={composerInput} focusRequest={composerFocus} suggestions={!isBot} allowGoals={!session.chat_role} onGoalSelect={editing || isBot || session.chat_role ? undefined : () => { setGoalMode(true); setDraft("") }} value={editing ? editText : draft} onChange={editing ? setEditText : setDraft} onSend={prompt => void send(prompt)} shared={session.visibility !== "private"} sessionId={id} disabled={busy || sendBlocked} placeholder={goalMode && !editing ? view.goal ? "Describe a goal to replace the current one…" : "Describe a goal to keep pursuing…" : answeringQuestion ? "Type your answer to the pending question…" : bot ? `Message ${bot.name}…` : "Ask Moyai to help with your work…"} onPaste={editing || sendBlocked ? undefined : pictures.paste} />
               <div className="send-actions">
                 <Button type="submit" size={editing ? "sm" : "icon"} aria-label={editing ? "Save queued message" : answeringQuestion ? "Answer question" : "Send message"} disabled={(editing ? !editText.trim() : !draft.trim() && (goalMode || !pictures.files.length)) || busy || sendBlocked || (!editing && (pictures.uploading || pictures.hasErrors || accountBlocked))}>{editing ? <><Check className="composer-save-icon" /><span className="composer-optional-label">Save message</span></> : <Send size={16} />}</Button>
               </div>
@@ -866,7 +877,7 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
             <div className="composer-actions">
               <AttachButton add={pictures.add} disabled={Boolean(editing) || busy || sendBlocked} compact />
               {!editing && goalMode && <GoalChip disabled={busy} replacing={Boolean(view.goal)} onRemove={() => { setGoalMode(false); setComposerFocus(value => value + 1) }} />}
-              {(session.active_turn || view.goal?.status === "active") && <Button type="button" variant="outline" aria-label="Stop task" onClick={() => void runConversationAction(() => stopSession({ path: { session_id: id } }))}><Square size={13} /><span className="composer-optional-label">Stop</span></Button>}
+              {(!session.chat_role || session.chat_role === "owner") && (session.active_turn || view.goal?.status === "active") && <Button type="button" variant="outline" aria-label="Stop task" onClick={() => void runConversationAction(() => stopSession({ path: { session_id: id } }))}><Square size={13} /><span className="composer-optional-label">Stop</span></Button>}
               {!isBot && <Choice value={model} onChange={setModel} label="Model" options={me.models.map(item => ({ value: item, label: item }))} />}
             </div>
           </div>
@@ -912,9 +923,13 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
         </h1>
           <span className={`status ${displayStatus}`}>{displayStatus === "waiting" ? "Needs input" : displayStatus}</span>
           {bot ? <span className="privacy-icon" title="Only people with permission to use this bot can read its chat." aria-label={bot.shared ? "Shared bot" : "Private bot"}>{bot.shared ? <Users size={13} /> : <LockKeyhole size={13} />}</span>
-            : <span className="privacy-icon" title={session.surface === "slack" ? "Replies are delivered to Slack" : session.visibility === "private" ? "Private conversation" : "Shared conversation"} aria-label={session.surface === "slack" ? "Slack conversation" : `${session.visibility} conversation`}>{session.visibility === "private" ? <LockKeyhole size={13} /> : <Users size={13} />}</span>}
+            : <span className="privacy-icon" title={session.surface === "slack" ? "Replies are delivered to Slack" : session.visibility === "restricted" ? "Shared with named people" : session.visibility === "private" ? "Private conversation" : "Shared conversation"} aria-label={session.surface === "slack" ? "Slack conversation" : `${session.visibility} conversation`}>{session.visibility === "private" ? <LockKeyhole size={13} /> : <Users size={13} />}</span>}
         </div>
         <div className="header-controls">
+          {session.surface === "web" && me.user.individual !== false && (session.can_manage || session.visibility === "restricted") &&
+            <ShareChat key={session.id} sessionId={session.id} restricted={session.visibility === "restricted"} onCreated={next => {
+              void refreshList(); location.hash = next
+            }} />}
           {bot && <Button asChild variant="ghost" size="icon-sm"><a href={`#bots/${bot.id}/work`} aria-label="Bot work" title="Bot work"><ListTodo size={16} /></a></Button>}
           {bot && <><Button asChild variant="ghost" size="icon-sm"><a href={`#bots/${bot.id}/inbox`} aria-label="Needs you" title="Needs you"><Inbox size={16} /></a></Button>
             <Button asChild variant="ghost" size="icon-sm"><a href={`#bots/${bot.id}/general`} aria-label="Bot settings" title="Bot settings"><Settings size={16} /></a></Button></>}
@@ -966,7 +981,7 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
         </>
         if (tab.kind === "plan") return <>{panelError && <p className="error" role="alert">{panelError}</p>}{!plan.length && <div className="panel-empty"><Check /><p>{panelLoading ? "Loading plan…" : "Moyai’s task plan will appear here."}</p></div>}{plan.map(task => <div className="plan-row" key={task.id}><span className={`plan-mark ${task.status}`}>{task.status === "completed" ? "✓" : "○"}</span><div>{task.content}<small>{task.status.replaceAll("_", " ")}</small></div></div>)}</>
         if (tab.kind === "side-chat") return tab.sessionId
-          ? <Conversation key={`${me.user.id}:${tab.sessionId}`} id={tab.sessionId} me={me} connections={connections} connectionVersion={connectionVersion} refreshList={refreshList} workspaceRequest={null} pullRequests={[]} onPRUpdated={onPRUpdated} sideMode visible={activeTab} onOpenFile={openOutput} onOpenAction={openAction} onTitle={title => dispatchPanel({ type: "rename", id: tab.id, title })} />
+          ? <Conversation key={`${me.user.id}:${tab.sessionId}`} id={tab.sessionId} me={me} connections={connections} connectionVersion={connectionVersion} refreshList={refreshList} forgetSession={forgetSession} workspaceRequest={null} pullRequests={[]} onPRUpdated={onPRUpdated} sideMode visible={activeTab} onOpenFile={openOutput} onOpenAction={openAction} onTitle={title => dispatchPanel({ type: "rename", id: tab.id, title })} />
           : <SideChatPicker parentId={id} defaultModel={me.default_model} individual={me.user.individual !== false} onCreated={refreshList} onSelect={selected => dispatchPanel({ type: "replace", id: tab.id, tab: { id: `side-chat:${selected.id}`, kind: "side-chat", sessionId: selected.id, title: selected.title } })} />
         return null
       }}</PanelTabs>

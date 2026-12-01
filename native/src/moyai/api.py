@@ -413,6 +413,8 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
         app.include_router(gmail_watch_routes(runtime.product_automations))
     from .product_routes import routes as product_routes
     app.include_router(product_routes(runtime, actor))
+    from .chat_sharing import routes as chat_sharing_routes
+    app.include_router(chat_sharing_routes(runtime, actor))
     app.include_router(settings_routes(runtime, actor))
     from .personal_oauth import routes as personal_oauth_routes
     app.include_router(personal_oauth_routes(runtime, actor))
@@ -429,7 +431,7 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
         if session_id is not None:
             await runtime.database.prefetch_session_audiences(user, [session_id])
             async with runtime.database.sessions() as db:
-                session = await runtime.database.allowed_session(db, session_id, user)
+                session = await runtime.database.allowed_session(db, session_id, user, access="viewer")
                 context = await runtime.database.execution_context(db, session)
                 if context.surface != "web":
                     return InvocableSkillPage(skills=[], has_more=False, next_offset=None)
@@ -701,7 +703,7 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
                 # Archive and goal suspension commit together before dispatch can claim work.
                 await runtime.database.goals.lock(db, user, session_id)
             await lock_sidebar(db, user.id)
-            row = await runtime.database.allowed_session(db, session_id, user)
+            row = await runtime.database.allowed_session(db, session_id, user, access="viewer")
             if body.title is not None or body.archived is not None:
                 if not await runtime.database.same_person(db, user, row.owner_id):
                     raise HTTPException(403, "Only the owner can change this conversation.")
@@ -770,6 +772,10 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
         from .skill_invocations import has_invocations
         async with runtime.database.sessions() as db:
             await runtime.database.bot_execution.ordinary(db, session_id)
+            if is_goal_command(body.prompt):
+                chat = await runtime.database.allowed_session(db, session_id, user, access="contributor")
+                if chat.surface == "restricted_web":
+                    raise HTTPException(409, "Goals are unavailable in restricted chats.")
         if is_goal_command(body.prompt):
             result = await runtime.database.goals.command(user, session_id, body)
             async with runtime.database.sessions() as db:
@@ -781,14 +787,14 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
             return (GoalStartedResult if "id" in result else GoalCommandResult).model_validate(result)
         if body.reply_to is not None:
             async with runtime.database.sessions() as db:
-                await runtime.database.allowed_session(db, session_id, user)
+                await runtime.database.allowed_session(db, session_id, user, access="contributor")
                 pending = await db.get(Turn, body.reply_to)
                 if pending is None or pending.session_id != session_id:
                     raise HTTPException(409, "That question is no longer available.")
             user = await answer_actor(runtime, user, pending)
         elif has_invocations(body.prompt):
             async with runtime.database.sessions() as db:
-                session = await runtime.database.allowed_session(db, session_id, user)
+                session = await runtime.database.allowed_session(db, session_id, user, access="contributor")
             body = body.model_copy(update={"prompt": await runtime.skill_invocations.normalize(body.prompt, user, session)})
         return TurnView.model_validate(turn_view(await runtime.admission.submit(
             user, session_id, body, received_at=request.state.moyai_received_at, dot_accounts=True,
@@ -801,7 +807,7 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
             if turn is None or not await runtime.database.same_person(db, user, turn.actor_id):
                 raise HTTPException(404, "Message not found.")
             await runtime.database.bot_execution.ordinary(db, turn.session_id)
-            session = await runtime.database.allowed_session(db, turn.session_id, user)
+            session = await runtime.database.allowed_session(db, turn.session_id, user, access="contributor")
             await runtime.database.swarms.editable_input(db, turn)
             await runtime.database.responsibilities.editable_input(db, turn)
             prompt = await runtime.skill_invocations.normalize(body.prompt, user, session)
@@ -869,7 +875,7 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
             turn = await db.get(Turn, turn_id)
             if turn is None or not await runtime.database.same_person(db, user, turn.actor_id):
                 raise HTTPException(404, "Message not found.")
-            await runtime.database.allowed_session(db, turn.session_id, user)
+            await runtime.database.allowed_session(db, turn.session_id, user, access="contributor")
             await runtime.database.swarms.editable_input(db, turn)
             changed = await db.scalar(update(Turn).where(
                 Turn.id == turn.id, Turn.status == "queued"
@@ -890,7 +896,7 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
         session_id: str, body: ApprovalReply, request: Request, user: User = Depends(actor),
     ) -> TurnView:
         async with runtime.database.sessions() as db:
-            await runtime.database.allowed_session(db, session_id, user)
+            await runtime.database.allowed_session(db, session_id, user, access="contributor")
             turn = await db.get(Turn, body.turn_id)
             if not turn or turn.session_id != session_id or not turn.conversation:
                 raise HTTPException(409, "This conversation is not waiting for an answer.")
@@ -931,7 +937,7 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
         request: Request, session_id: str, turn_id: str, offset: int = 0,
         user: User = Depends(actor),
     ):
-        await runtime.database.session(user, session_id)
+        await runtime.database.session(user, session_id, access="viewer")
         async with runtime.database.sessions() as db:
             turn = await db.get(Turn, turn_id)
             if turn is None or turn.session_id != session_id:
@@ -1006,7 +1012,7 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
         if session_id is not None:
             await runtime.database.prefetch_session_audiences(user, [session_id])
             async with runtime.database.sessions() as db:
-                session = await runtime.database.allowed_session(db, session_id, user)
+                session = await runtime.database.allowed_session(db, session_id, user, access="viewer")
                 context = await runtime.database.execution_context(db, session)
                 shared, surface = context.visibility == "shared", context.surface
         if runtime.product_connections is not None:
@@ -1235,7 +1241,7 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
     @app.get("/api/sessions/{session_id}/files", operation_id="listSessionFiles")
     async def files(session_id: str, user: User = Depends(actor)) -> list[SessionFile]:
         async with runtime.database.sessions() as db:
-            await runtime.database.allowed_session(db, session_id, user)
+            await runtime.database.allowed_session(db, session_id, user, access="viewer")
             rows = await db.scalars(select(Artifact).where(Artifact.session_id == session_id))
             return [SessionFile(
                 id=row.id, name=row.name, media_type=row.media_type,
@@ -1244,7 +1250,7 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
 
     @app.get("/api/sessions/{session_id}/plan", operation_id="getSessionPlan")
     async def plan(session_id: str, user: User = Depends(actor)) -> list[PlanStep]:
-        await runtime.database.session(user, session_id)
+        await runtime.database.session(user, session_id, access="viewer")
         return [
             PlanStep.model_validate(item.model_dump(mode="json"))
             for item in await runtime.stores.plan(session_id).get_items()
@@ -1253,7 +1259,7 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
     @app.get("/api/sessions/{session_id}/effects", operation_id="listSessionEffects")
     async def effects(session_id: str, user: User = Depends(actor)) -> list[PendingEffect]:
         async with runtime.database.sessions() as db:
-            await runtime.database.allowed_session(db, session_id, user)
+            await runtime.database.allowed_session(db, session_id, user, access="viewer")
             rows = await db.scalars(select(Effect).where(
                 Effect.session_id == session_id,
                 Effect.state == "pending",
@@ -1277,7 +1283,7 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
             row = await db.get(Effect, effect_id)
             if row is None or not await runtime.database.same_person(db, user, row.actor_id):
                 raise HTTPException(404, "Action not found.")
-            session = await runtime.database.allowed_session(db, row.session_id, user)
+            session = await runtime.database.allowed_session(db, row.session_id, user, access="contributor")
             if session.active_turn:
                 raise HTTPException(409, "Stop or finish the active task before reconciling its actions.")
             if row.state != "pending":
@@ -1305,12 +1311,12 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
             row = await db.get(Artifact, artifact_id)
             if row is None:
                 raise HTTPException(404, "File not found.")
-            await runtime.database.allowed_session(db, row.session_id, user)
+            await runtime.database.allowed_session(db, row.session_id, user, access="viewer")
         content = await runtime.objects.get(row.digest)
         current = await runtime.database.user(user.id)
         if current.auth_version != user.auth_version:
             raise HTTPException(401, "Your session expired.")
-        await runtime.database.session(user, row.session_id)
+        await runtime.database.session(user, row.session_id, access="viewer")
         return Response(
             content, media_type="application/octet-stream",
             headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(Path(row.name).name)}"},

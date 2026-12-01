@@ -882,3 +882,45 @@ async def test_admitted_native_billing_joins_canonical_actor_and_exact_source_re
     assert str(charge.amount) == row.cost_usd
     assert len(charge.observations) == 2
     assert {item.source.engine for item in charge.observations} == {"legacy", "native"}
+
+
+async def test_restricted_contributor_computer_and_inference_use_the_saved_membership(inference):
+    from moyai.computer_recovery import locked_computer
+    from moyai.contracts import NewMessage, NewSession
+    from moyai.models import ChatMembership
+    from moyai.workspace_recovery import locked_scope
+
+    ctx = inference
+    database = ctx.product.database
+    async with ctx.product.source.begin() as db:
+        await db.execute(text("INSERT INTO moyai.users(id,kind,email,name,created_at,updated_at) "
+                              "VALUES ('google:writer','google','writer@example.test','Writer','c','u')"))
+    principal = await ctx.product.adapter.current("google:writer")
+    chat = await database.create_session(ctx.product.actor, NewSession(visibility="restricted"))
+    async with database.sessions.begin() as db:
+        writer = await ctx.product.adapter.project_native_user(db, principal)
+        db.add(ChatMembership(session_id=chat.id, user_id=writer.id, role="contributor", revision=1))
+    submitted = await database.admission.submit(writer, chat.id, NewMessage(prompt="Review the file", request_key="writer"))
+    assert (await database.claim_next()).id == submitted.id
+    ctx.scope = (await database.admission.prepare(submitted.id)).scope
+    await database.save_workspace_reference(ctx.scope, {"provider": "modal", "id": "test-workspace"})
+    async with database.sessions.begin() as db:
+        current, turn = await locked_scope(database, db, ctx.scope, status="running")
+        _, computer_turn = await locked_computer(database, db, ctx.scope, current, turn.status)
+        assert computer_turn.actor_id == writer.id
+    assert (await perform(ctx, logical="allowed")).status_code == 200
+    receipt, = await requests(ctx)
+    assert receipt.actor_id == ctx.scope.payer_id == writer.id
+    assert receipt.turn_id == submitted.id and receipt.status == "completed"
+    # Change only the membership receipt so the independent execution checks must
+    # observe it even when the session and turn still look runnable.
+    async with database.sessions.begin() as db:
+        member = await db.get(ChatMembership, (chat.id, writer.id))
+        member.revision += 1
+    async with database.sessions.begin() as db:
+        current = await db.get(Session, chat.id)
+        with pytest.raises(PermissionError):
+            await locked_computer(database, db, ctx.scope, current, "running")
+    with pytest.raises(InferenceAdmissionError):
+        await perform(ctx, logical="stale")
+    assert len(ctx.calls) == 1 and len(await requests(ctx)) == 1
