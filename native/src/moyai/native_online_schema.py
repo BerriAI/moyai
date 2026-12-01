@@ -69,6 +69,7 @@ BOT_PEER_VERSION = "2026-11-30-bot-peers-v49"
 BOT_PEER_REQUEST_VERSION = "2026-11-30-bot-peer-requests-v50"
 BOT_TEMPLATE_VERSION = "2026-11-30-bot-templates-v51"
 BOT_SHARED_MEMORY_VERSION = "2026-12-01-bot-shared-memory-v52"
+BOT_SHARED_COORDINATOR_VERSION = "2026-12-01-bot-shared-coordinator-v53"
 LEDGER = "moyai_native_online_migrations"
 ADDED = frozenset({"moyai_goals", "moyai_goal_turns", "moyai_goal_receipts"})
 PARENTS = ("moyai_sessions", "moyai_turns", "moyai_users")
@@ -786,6 +787,34 @@ def _bot_shared_memory_tables(metadata: MetaData, schema: str) -> None:
     )
 
 
+def _bot_shared_coordinator_tables(metadata: MetaData, schema: str) -> None:
+    Table(
+        "moyai_bot_shared_coordinators", metadata,
+        Column("bot_id", String(36), ForeignKey(f"{schema}.moyai_bots.id"), primary_key=True),
+        Column("created_at", String(40), nullable=False), schema=schema,
+    )
+    Table(
+        "moyai_bot_slack_subscriptions", metadata,
+        Column("id", String(36), primary_key=True),
+        Column("installation_id", String(36), ForeignKey(f"{schema}.moyai_bot_slack_apps.id"), nullable=False, index=True),
+        Column("generation", Integer, nullable=False),
+        Column("app_id", String(100), nullable=False),
+        Column("team_id", String(100), nullable=False),
+        Column("channel_id", String(100), nullable=False),
+        Column("thread_ts", String(50), nullable=False),
+        Column("created_at", String(40), nullable=False),
+        UniqueConstraint(
+            "installation_id", "generation", "channel_id", "thread_ts", name="bot_slack_subscription_identity",
+        ), schema=schema,
+    )
+    Table(
+        "moyai_bot_slack_turn_routes", metadata,
+        Column("turn_id", String(36), ForeignKey(f"{schema}.moyai_turns.id"), primary_key=True),
+        Column("subscription_id", String(36), ForeignKey(f"{schema}.moyai_bot_slack_subscriptions.id"), nullable=False, index=True),
+        schema=schema,
+    )
+
+
 EXPANSIONS = (
     Expansion(FROM_VERSION, TO_VERSION, ADDED, (), _goal_tables),
     Expansion(TO_VERSION, AUTOMATION_CHAT_VERSION, frozenset({"moyai_product_automation_turns"}), (),
@@ -854,6 +883,9 @@ EXPANSIONS = (
               frozenset({"moyai_bot_templates", "moyai_bot_template_changes"}), (), _bot_template_tables),
     Expansion(BOT_TEMPLATE_VERSION, BOT_SHARED_MEMORY_VERSION,
               frozenset({"moyai_bot_shared_memory"}), (), _bot_shared_memory_tables),
+    Expansion(BOT_SHARED_MEMORY_VERSION, BOT_SHARED_COORDINATOR_VERSION, frozenset({
+        "moyai_bot_shared_coordinators", "moyai_bot_slack_subscriptions", "moyai_bot_slack_turn_routes",
+    }), (), _bot_shared_coordinator_tables),
 )
 
 

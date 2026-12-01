@@ -96,7 +96,8 @@ BOT_PEER_SCHEMA_VERSION = "2026-11-30-bot-peers-v49"
 BOT_PEER_REQUEST_SCHEMA_VERSION = "2026-11-30-bot-peer-requests-v50"
 BOT_TEMPLATE_SCHEMA_VERSION = "2026-11-30-bot-templates-v51"
 BOT_SHARED_MEMORY_SCHEMA_VERSION = "2026-12-01-bot-shared-memory-v52"
-PRODUCT_SCHEMA_VERSION = BOT_SHARED_MEMORY_SCHEMA_VERSION
+BOT_SHARED_COORDINATOR_SCHEMA_VERSION = "2026-12-01-bot-shared-coordinator-v53"
+PRODUCT_SCHEMA_VERSION = BOT_SHARED_COORDINATOR_SCHEMA_VERSION
 RECEIPTS = "moyai_app_schema_versions"
 GRANT_TABLE = "moyai_product_turn_authority"
 GRANT_TRIGGER = "moyai_product_grant_immutable"
@@ -217,6 +218,9 @@ MIGRATIONS = (
     (BOT_PEER_REQUEST_SCHEMA_VERSION, frozenset({"moyai_bot_peer_requests"})),
     (BOT_TEMPLATE_SCHEMA_VERSION, frozenset({"moyai_bot_templates", "moyai_bot_template_changes"})),
     (BOT_SHARED_MEMORY_SCHEMA_VERSION, frozenset({"moyai_bot_shared_memory"})),
+    (BOT_SHARED_COORDINATOR_SCHEMA_VERSION, frozenset({
+        "moyai_bot_shared_coordinators", "moyai_bot_slack_subscriptions", "moyai_bot_slack_turn_routes",
+    })),
 )
 
 # Existing tables can gain reviewed plain nullable columns without changing

@@ -15,11 +15,11 @@ from app.db import Store
 from app.identities import PROFILE_REFRESH_SECONDS, profile_fields, record_profile_in
 from fastapi import HTTPException
 from slack_sdk.errors import SlackApiError
-from sqlalchemy import select, text
+from sqlalchemy import text
 
 from .background_stop import finish
 from .bot_models import Bot
-from .bot_slack_models import BotSlackApp, BotSlackThread
+from .bot_slack_models import BotSlackApp
 from .models import SlackInbox
 
 if TYPE_CHECKING:
@@ -79,11 +79,7 @@ class BotSlackProfiles:
                 return
             self.database.bot_slack_inputs.channel(app, message)
             bot = await db.get(Bot, saved.bot_id)
-            thread = await db.scalar(select(BotSlackThread.id).where(
-                BotSlackThread.installation_id == app.id, BotSlackThread.generation == app.generation,
-                BotSlackThread.channel_id == message.origin["channel_id"],
-                BotSlackThread.thread_ts == message.origin["thread_ts"],
-            ))
+            thread = await self.database.bot_slack_inputs.thread(db, app, message)
             if bot is None or bot.state != "active" or not host.accepts(message.source, subscribed=thread is not None):
                 return
             source_id = f"slack:{message.origin['team_id']}:{message.origin['user_id']}"

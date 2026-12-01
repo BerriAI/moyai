@@ -22,7 +22,7 @@ from .bot_authority import BotExecutionAuthority, BotSlackSource
 from .bot_execution_models import BotInputReceipt, BotRuntimeState, BotSession
 from .bot_models import Bot
 from .bot_slack_identity import BotSlackIdentity, BotSlackSender
-from .bot_slack_models import BotSlackApp, BotSlackThread
+from .bot_slack_models import BotSlackApp, BotSlackSubscription, BotSlackThread, BotSlackTurnRoute
 from .contracts import NewMessage
 from .inbound_events import InboundEvent
 from .models import Session, SlackInbox, Turn, User, new_id
@@ -70,7 +70,7 @@ class VerifiedBotSlackInput:
     actor: User
     sender: BotSlackSender
     message: SlackMessage
-    thread: BotSlackThread | None
+    thread: BotSlackThread | BotSlackSubscription | None
 
 
 def audience(installation_id: str, generation: int, team: str, channel: str) -> str:
@@ -145,6 +145,53 @@ class BotSlackInputs:
             [body.model_dump(mode="json"), body.source], sort_keys=True,
         ).encode())
 
+    async def thread(
+        self, db: AsyncSession, app: BotSlackApp, message: SlackMessage,
+    ) -> BotSlackThread | BotSlackSubscription | None:
+        model = (
+            BotSlackSubscription
+            if await self.database.bot_execution.conversation_scope(db, app.bot_id) == "bot"
+            else BotSlackThread
+        )
+        return await db.scalar(select(model).where(
+            model.installation_id == app.id, model.generation == app.generation,
+            model.channel_id == message.origin["channel_id"], model.thread_ts == message.origin["thread_ts"],
+        ))
+
+    async def control_target(
+        self, db: AsyncSession, thread: BotSlackThread | BotSlackSubscription,
+    ) -> tuple[Session, str | None]:
+        """Find this source's root, never a later web or different Slack turn."""
+        if isinstance(thread, BotSlackThread):
+            session_id = thread.session_id
+            latest = None
+        else:
+            latest = await db.scalar(select(Turn).join(
+                BotSlackTurnRoute, BotSlackTurnRoute.turn_id == Turn.id,
+            ).join(BotSession, BotSession.session_id == Turn.session_id).where(
+                BotSlackTurnRoute.subscription_id == thread.id, BotSession.role == "coordinator",
+            ).order_by(Turn.created_at.desc(), Turn.id.desc()).limit(1))
+            if latest is None:
+                raise HTTPException(409, "This Slack thread has no task to control.")
+            session_id = latest.session_id
+        await db.execute(update(Session).where(
+            Session.id == session_id,
+        ).values(revision=Session.revision + 1))
+        session = await db.get(Session, session_id, populate_existing=True)
+        if session is None:
+            raise HTTPException(404, "The Slack task is unavailable.")
+        target = latest.id if latest is not None else session.active_turn or await db.scalar(select(Turn.id).where(
+            Turn.session_id == session.id,
+        ).order_by(Turn.created_at.desc(), Turn.id.desc()).limit(1))
+        return session, target
+
+    async def root_session_id(self, db: AsyncSession, authority: BotExecutionAuthority) -> str:
+        thread, _ = await self.origin(db, authority)
+        if isinstance(thread, BotSlackThread):
+            return thread.session_id
+        assert authority.slack is not None and authority.slack.session_id is not None
+        return authority.slack.session_id
+
     async def inspect(
         self, db: AsyncSession, inbox: SlackInbox, *, lock: bool = False,
     ) -> VerifiedBotSlackInput | None:
@@ -163,11 +210,7 @@ class BotSlackInputs:
         self.channel(app, message)
         if bot.state != "active":
             raise PermissionError("The bot is not active.")
-        thread = await db.scalar(select(BotSlackThread).where(
-            BotSlackThread.installation_id == app.id, BotSlackThread.generation == app.generation,
-            BotSlackThread.channel_id == message.origin["channel_id"],
-            BotSlackThread.thread_ts == message.origin["thread_ts"],
-        ))
+        thread = await self.thread(db, app, message)
         if not host.accepts(message.source, subscribed=thread is not None):
             return None
         return VerifiedBotSlackInput(app, bot, actor, sender, message, thread)
@@ -211,7 +254,20 @@ class BotSlackInputs:
                 raise PermissionError("The creator must authorize this bot's billing before Slack work starts.")
             await self.database.bot_execution.payer(db, state)
             audience_id = audience(app.id, app.generation, message.origin["team_id"], message.origin["channel_id"])
-            if thread is None:
+            shared = await self.database.bot_execution.conversation_scope(db, bot.id) == "bot"
+            if shared:
+                session = await self.database.bot_execution.coordinator(db, actor, bot)
+                if thread is None:
+                    thread = BotSlackSubscription(
+                        installation_id=app.id, generation=app.generation, app_id=app.app_id,
+                        team_id=message.origin["team_id"], channel_id=message.origin["channel_id"],
+                        thread_ts=message.origin["thread_ts"],
+                    )
+                    db.add(thread)
+                    await db.flush()
+                if not isinstance(thread, BotSlackSubscription):
+                    raise PermissionError("The Slack conversation policy changed.")
+            elif thread is None:
                 session = Session(
                     id=new_id(), owner_id=bot.owner_id, title=f"{bot.name} · Slack",
                     visibility="private", surface="bot", model=state.model,
@@ -230,6 +286,8 @@ class BotSlackInputs:
                 ))
                 await db.flush()
             else:
+                if not isinstance(thread, BotSlackThread):
+                    raise PermissionError("The Slack conversation policy changed.")
                 session = await db.get(Session, thread.session_id, populate_existing=True)
                 link = await db.get(BotSession, thread.session_id, populate_existing=True)
                 if (
@@ -244,6 +302,7 @@ class BotSlackInputs:
                 installation_generation=app.generation, app_id=app.app_id, team_id=thread.team_id,
                 channel_id=thread.channel_id, thread_ts=thread.thread_ts,
                 message_ts=message.origin["message_ts"], user_id=message.origin["user_id"], sender_link=sender.link,
+                session_id=session.id if shared else None,
             )
             admitted = await self.database.bot_execution.capture(
                 db, actor, bot, session, body, source="slack", fingerprint=fingerprint, slack=source,
@@ -255,12 +314,15 @@ class BotSlackInputs:
             inbox.status = "bot_admitted"
             return turn
 
-    async def origin(self, db: AsyncSession, authority: BotExecutionAuthority) -> tuple[BotSlackThread, SlackMessage]:
+    async def origin(
+        self, db: AsyncSession, authority: BotExecutionAuthority,
+    ) -> tuple[BotSlackThread | BotSlackSubscription, SlackMessage]:
         source = authority.slack
         if source is None:
             raise PermissionError("The bot has no Slack source authority.")
         app = await db.get(BotSlackApp, authority.bot_id, populate_existing=True)
-        thread = await db.get(BotSlackThread, source.thread_id, populate_existing=True)
+        model = BotSlackSubscription if authority.conversation_scope == "bot" else BotSlackThread
+        thread = await db.get(model, source.thread_id, populate_existing=True)
         inbox = await db.get(SlackInbox, source.inbox_id, populate_existing=True)
         if app is None or thread is None or inbox is None or inbox.status != "bot_admitted":
             raise PermissionError("The bot's original Slack source is unavailable.")
@@ -277,6 +339,12 @@ class BotSlackInputs:
             ))
         ):
             raise PermissionError("The bot's Slack message provenance cannot be replaced.")
+        if isinstance(thread, BotSlackSubscription):
+            root = await db.get(BotSession, source.session_id) if source.session_id else None
+            if root is None or root.bot_id != authority.bot_id or root.role != "coordinator" or root.audience != "web":
+                raise PermissionError("The shared Slack source requires its original coordinator.")
+        elif source.session_id is not None:
+            raise PermissionError("An isolated Slack thread cannot acquire shared coordinator provenance.")
         self.channel(app, message)
         return thread, message
 
@@ -284,10 +352,18 @@ class BotSlackInputs:
         self, db: AsyncSession, turn: Turn, link: BotSession, authority: BotExecutionAuthority, receipt: BotInputReceipt,
     ) -> None:
         thread, message = await self.origin(db, authority)
-        if link.role != "slack" or thread.session_id != turn.session_id or receipt.parent_turn_id is not None:
-            raise PermissionError("A Slack input requires its original bot thread.")
         source = authority.slack
         assert source is not None
+        if isinstance(thread, BotSlackSubscription):
+            route = await db.get(BotSlackTurnRoute, turn.id)
+            valid = (
+                link.role == "coordinator" and source.session_id == turn.session_id
+                and route is not None and route.subscription_id == thread.id
+            )
+        else:
+            valid = link.role == "slack" and thread.session_id == turn.session_id
+        if not valid or receipt.parent_turn_id is not None:
+            raise PermissionError("A Slack input requires its original bot thread.")
         inbox = await db.get(SlackInbox, source.inbox_id)
         assert inbox is not None
         body = message_body(

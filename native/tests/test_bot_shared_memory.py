@@ -38,7 +38,7 @@ async def test_grant_changes_preserve_memory_and_receipts_but_revoke_old_provide
     _, second = await active_bot(runtime, actor, bot.id, key="after-revoke")
     fresh = BotMemoryStore(runtime.database, runtime.stores.memory, second.scope)
     assert second.scope.grants == []
-    assert first.scope.conversation_id != second.scope.conversation_id
+    assert first.scope.conversation_id == second.scope.conversation_id
     assert first.scope.memory_namespace == second.scope.memory_namespace
     assert (await fresh.read(fresh.prefix + "MEMORY.md", max_chars=100)).content == "Review is Friday."
     assert (await fresh.get_operation(operation)).version == saved.version

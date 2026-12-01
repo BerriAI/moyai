@@ -106,7 +106,7 @@ class BotSlackRuntime:
                     or_(
                         Turn.status.not_in(TERMINAL_TURNS),
                         and_(
-                            BotSession.role == "slack", Turn.status.in_(["completed", "failed", "stopped"]),
+                            BotSession.role.in_(["slack", "coordinator"]), Turn.status.in_(["completed", "failed", "stopped"]),
                             ~select(Event.id).where(
                                 Event.identity == (PREFIX + Turn.id + ":" + Turn.status + ":staged"),
                             ).exists(),

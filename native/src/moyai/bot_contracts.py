@@ -67,6 +67,7 @@ class BotSummary(BotOutput):
     can_archive: bool
     can_manage_usage: bool = False
     can_delete: bool = False
+    conversation_scope: Literal["audience", "bot"] = "audience"
     shared: bool
     created_at: str
     updated_at: str
