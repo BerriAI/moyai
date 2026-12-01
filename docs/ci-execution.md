@@ -13,12 +13,6 @@ PostgreSQL service. `pytest-split` assigns every collected test to one group;
 they remain part of the suite. Every shard uses the same checkout, lockfile,
 timing file and splitting settings. Timing data affects assignment only.
 
-Each test job has a 45-minute deadline. Run `46580651900` completed eight
-shards with 26–28 minutes of test work, while four remaining shards reached
-the previous 30-minute deadline even on rerun. The allowance keeps the full
-schema qualification and leaves time for setup, teardown and report upload.
-Refresh timing hints from a complete successful run before changing assignment.
-
 Each shard stops on its first failure and publishes its JUnit report. Other
 shards continue, so their independent results remain available. The stable
 `runtime` check succeeds only when quality checks and all shards succeed;
