@@ -15,11 +15,11 @@ from app.db import Store
 from app.identities import PROFILE_REFRESH_SECONDS, profile_fields, record_profile_in
 from fastapi import HTTPException
 from slack_sdk.errors import SlackApiError
-from sqlalchemy import text
+from sqlalchemy import select, text
 
 from .background_stop import finish
 from .bot_models import Bot
-from .bot_slack_models import BotSlackApp
+from .bot_slack_models import BotSlackApp, BotSlackThread
 from .models import SlackInbox
 
 if TYPE_CHECKING:
@@ -74,20 +74,29 @@ class BotSlackProfiles:
             app = await db.get(BotSlackApp, saved.bot_id)
             if app is None:
                 raise PermissionError("The bot Slack installation is unavailable.")
-            _, message = self.database.bot_slack_inputs.message(saved, app)
+            host, message = self.database.bot_slack_inputs.message(saved, app)
             if message is None:
                 return
             self.database.bot_slack_inputs.channel(app, message)
+            bot = await db.get(Bot, saved.bot_id)
+            thread = await db.scalar(select(BotSlackThread.id).where(
+                BotSlackThread.installation_id == app.id, BotSlackThread.generation == app.generation,
+                BotSlackThread.channel_id == message.origin["channel_id"],
+                BotSlackThread.thread_ts == message.origin["thread_ts"],
+            ))
+            if bot is None or bot.state != "active" or not host.accepts(message.source, subscribed=thread is not None):
+                return
             source_id = f"slack:{message.origin['team_id']}:{message.origin['user_id']}"
             row = (await db.execute(text(
                 f"SELECT * FROM {identity._table('users')} WHERE id=:id AND kind='slack'",
             ), {"id": source_id})).mappings().first()
-            if row is None:
-                raise HTTPException(403, "Link this Slack identity to an individual Moyai sign-in first.")
             before = (datetime.now(UTC) - timedelta(seconds=PROFILE_REFRESH_SECONDS)).isoformat()
-            if not force and row.get("profile_next_check", 0) > time.time() and row.get("profile_checked_at", "") > before:
+            if (
+                row is not None and not force
+                and row.get("profile_next_check", 0) > time.time() and row.get("profile_checked_at", "") > before
+            ):
                 return
-            previous = dict(row)
+            previous = dict(row) if row is not None else None
 
         async def credentials():
             async with self.database.sessions.begin() as db:
@@ -118,13 +127,14 @@ class BotSlackProfiles:
             result = error.response
         except (ClientError, TimeoutError, OSError):
             raise HTTPException(503, "Slack profile verification is temporarily unavailable.") from None
+        fallback_name = previous["name"] if previous else f"Slack {message.origin['user_id']}"
         try:
             email, eligible, name = profile_fields(
                 result, message.origin["team_id"], message.origin["user_id"],
-                identity.settings.identity_domains(), previous["name"],
+                identity.settings.identity_domains(), fallback_name,
             )
         except (ValueError, TypeError, AttributeError):
-            email, eligible, name = previous["email"], False, previous["name"]
+            email, eligible, name = previous["email"] if previous else "", False, fallback_name
 
         async with self.database.sessions.begin() as db:
             # The same writer gate used by admission and canonical profile writes
@@ -141,7 +151,26 @@ class BotSlackProfiles:
             existing = (await db.execute(text(
                 f"SELECT * FROM {identity._table('users')} WHERE id=:id AND kind='slack'",
             ), {"id": source_id})).mappings().first()
-            if existing is None or existing["created_at"] != previous["created_at"]:
+            if previous is None:
+                if existing is not None:
+                    # Another source observation won. Never overwrite an
+                    # identity/link that this lookup did not observe.
+                    return
+                if not eligible:
+                    raise HTTPException(403, "An eligible, verified Slack profile is required.")
+
+                def register(session):
+                    # Creates only a Slack source, never a sign-in or a grant.
+                    # The canonical writer below can match an existing
+                    # individual by verified email; bot ACLs still admit work.
+                    Store.slack_identity_in(
+                        ProfileConnection(session, identity), message.origin["team_id"], message.origin["user_id"],
+                    )
+                await db.run_sync(register)
+                existing = (await db.execute(text(
+                    f"SELECT * FROM {identity._table('users')} WHERE id=:id AND kind='slack'",
+                ), {"id": source_id})).mappings().one()
+            elif existing is None or existing["created_at"] != previous["created_at"]:
                 raise PermissionError("The original Slack identity was removed during verification.")
             if existing.get("profile_checked_at", "") > checked:
                 return  # A newer lookup won; stale observations cannot overwrite it.

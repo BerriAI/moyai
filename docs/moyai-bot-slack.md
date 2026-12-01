@@ -1,29 +1,17 @@
 # Per-bot Slack apps
 
-Implementation in progress, November 30, 2026. Builds on the bot execution
-layer in PR #771.
+Each bot has its own encrypted Slack app configuration, browser-bound OAuth
+consent, SDK installation and token rotation, selected channels, signed webhook
+verification, attributed admission, source-bound controls and durable replies.
+The settings page uses shared Radix/shadcn controls and generated API contracts.
+The current sender policy is **People with access**. Organization-wide,
+workspace-only and external Slack audiences remain separate parity work.
 
-The local branch has encrypted app configuration, browser-bound OAuth consent,
-SDK installation/token rotation, channel-selection APIs, signed webhook
-verification, attributed admission, source-bound controls and a durable reply
-adapter. The API contracts are generated. No real Slack workspace has been
-connected. Version 41 adds installation-owned threads and explicit Slack consent
-on account grants; execution protocol 18 retains signed Slack source authority.
-Version 42 adds input retry schedules and a queryable turn-source index for
-profile refresh and fair reply staging. Main owns v36, so the bot expansions
-follow it at v37–v42. The complete PostgreSQL migration suites passed
-110 checks with one skip.
-Released historical expansion definitions remain unchanged.
-The settings page uses the shared Radix/shadcn controls and generated client for
-app credentials, OAuth, channel selection, event instructions and disconnection.
-Browser checks cover failure recovery, secret clearing, stale revisions, permission
-loss, pagination, focus and 1440/768/320px layouts in both themes.
-
-The new admission adapter uses the existing `SlackHost` normalization and native
+The admission adapter uses the existing `SlackHost` normalization and native
 turn runtime. Each channel/DM has separate bot memory; each thread has a distinct
 conversation. Web bot sharing cannot reveal those conversations or their children.
-Canonical identity checks require a fresh eligible Slack profile, an exact existing
-link and current individual authorization. Connection grants remain web-only unless
+Canonical identity checks require a fresh eligible Slack profile, an exact
+link to an existing individual and current individual authorization. Connection grants remain web-only unless
 their giver explicitly allows Slack use.
 
 The reply adapter reuses `Delivery`, `DeliverySchedule`, `Event`, AgentChat
@@ -42,6 +30,14 @@ email-conflict and account-linking policy under the existing writer gate.
 Refreshing a healthy profile preserves running authority; changed or ineligible
 profiles fence it. Provider outages do not overwrite the last verified observation.
 Installation generation is rechecked after network reads.
+A first DM, mention or subscribed thread reply can register a Slack source using
+the app's verified `users.info` response. The canonical email matcher can link it
+to an existing individual sign-in. This creates no individual account, browser
+session or bot membership. Unknown people remain unable to start work; known
+people still require **Can use**. Ineligible profiles, unaddressed channel
+messages and disconnected installations cannot register a new source. A lookup
+cannot overwrite a source created concurrently or recreate one removed while
+that lookup was in flight.
 
 Attachments reuse the existing verified Slack downloader, inspection cache,
 encrypted object storage, image previews and native attachment-copy tool. The
@@ -69,8 +65,8 @@ Publication projects the signed sender through the canonical identity adapter
 before checking session access, so a valid command acknowledgement retains fresh
 product authorization without borrowing a browser sign-in.
 
-The dispatcher is now wired into the existing coordinator ownership lifetime
-and the standalone/local-rehearsal lifespan in this local branch. Its input,
+The dispatcher uses the existing coordinator ownership lifetime
+and the standalone/local-rehearsal lifespan. Its input,
 profile and delivery loops retain retry schedules across restarts and drain
 in-flight sends before returning ownership. Profile maintenance follows the
 original admitted source through child work and deferred resumes. A temporary
@@ -81,11 +77,7 @@ not itself grant authority.
 
 Unsupported commands fail explicitly rather than becoming ordinary model tasks.
 Bot inbox entries use `bot_pending`;
-ordinary Slack pumps also exclude bot-marked deliveries. This remains local work
-in progress, not an available Slack bot experience or a feature-parity claim.
-There is no separate Slack PR or live installation proof yet. The authorized
-vault was checked: no dedicated Slack app credentials were found in the relevant
-Slack/Moyai searches. A real, authorized test installation is still required.
+ordinary Slack pumps also exclude bot-marked deliveries.
 
 ## Supported installation
 
@@ -121,8 +113,10 @@ The four steps remain:
    require `/invite`. A successful API response or verified membership establishes
    readiness; merely saving selected channel IDs does not.
 4. **Share access.** The first supported sender policy is “People with access.”
-   Reuse the bot's independent use permission and existing verified Slack/Moyai
-   identity links. Broader organization/workspace/external sender policies need
+   Reuse the bot's independent use permission and verified Slack/Moyai
+   identity links. A first addressed message can establish the link by matching
+   a fresh eligible Slack profile to an existing individual sign-in.
+   Broader organization/workspace/external sender policies need
    their own admitted authority and must not imply web-history permission.
 
 A public HTTPS callback is an installation prerequisite. Local application
@@ -137,15 +131,15 @@ encrypted SDK installation records, token rotation, and disconnection. It uses
 Slack SDK installation and token-rotation types instead of another token format
 or refresh algorithm. It does not grant account tools to the bot.
 
-Use additive tables for bot app configuration, pending OAuth state, thread
-ownership, and admitted Slack input provenance. Register the next native schema
-version and its frozen online expansion; preserve v36–v39 identities.
+Additive tables hold bot app configuration, pending OAuth state, thread
+ownership and admitted Slack input provenance. Any future schema change must
+register both the native migration and its frozen online expansion.
 
 The transport's routing key includes installation ID, Slack app ID, workspace
 ID, channel ID, and thread timestamp. The current `SlackThread` table has
 uniqueness on only team/channel/thread and `SlackApp` is limited to dev/dot.
 Neither can safely represent two bot apps in the same thread as it stands.
-Prefer a bot-owned thread table over weakening the existing dev/dot invariants.
+A bot-owned thread table preserves the existing dev/dot invariants.
 
 Reuse the existing durable `SlackInbox`, `Delivery`, and delivery scheduling
 records with an explicit installation discriminator. Existing dev/dot pumps
@@ -164,8 +158,9 @@ envelope: one message can arrive as both `message` and `app_mention`.
 Keep the existing `BotExecution` and `TurnAdmission`. A Slack adapter supplies
 verified provenance, never a creator-authored substitute message.
 
-The initial access-only policy resolves the sender through an existing verified
-individual identity link. Record both the transport identity and the admitted
+The access-only policy resolves the sender through a verified link to an existing
+individual. Registering a provider source never substitutes for that individual
+or its bot permissions. Record both the transport identity and the admitted
 person. Recheck the original link, sender authority, bot use permission,
 installation generation, channel policy, payer, and resource grants during
 execution and publication. Changing a link cannot transfer an admitted turn to
