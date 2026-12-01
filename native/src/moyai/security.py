@@ -9,7 +9,7 @@ import secrets
 from typing import Any
 
 from cryptography.fernet import Fernet
-from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
+from itsdangerous import BadSignature, Serializer, SignatureExpired, URLSafeTimedSerializer
 
 
 def password_hash(password: str) -> str:
@@ -35,6 +35,12 @@ class Security:
     def __init__(self, key: bytes):
         self.cipher = Fernet(key)
         self.signer = URLSafeTimedSerializer(key, salt="moyai-session-v1")
+        # Uncompressed, self-contained snapshots: verify before parsing, with
+        # no expiration or stored bearer credential. Separate from sign-in.
+        self.template_links = Serializer(
+            key, salt="moyai-bot-template-v1", signer_kwargs={"digest_method": hashlib.sha256},
+            serializer_kwargs={"ensure_ascii": False, "separators": (",", ":")},
+        )
         self.object_key = hmac.digest(key, b"moyai-object-identity-v1", "sha256")
 
     def object_id(self, data: bytes) -> str:

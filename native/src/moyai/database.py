@@ -141,6 +141,8 @@ class Database:
         self.dots = Dots(self)
         from .bots import Bots
         self.bots = Bots(self)
+        from .bot_templates import BotTemplates
+        self.bot_templates = BotTemplates(self)
         from .bot_resources import BotResources
         self.bot_resources = BotResources(self)
         from .bot_peers import BotPeers

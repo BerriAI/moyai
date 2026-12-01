@@ -94,7 +94,8 @@ DOT_GMAIL_WATCH_SCHEMA_VERSION = "2026-11-30-dot-gmail-watch-v47"
 BOT_ACCESS_REQUEST_SCHEMA_VERSION = "2026-11-30-bot-access-requests-v48"
 BOT_PEER_SCHEMA_VERSION = "2026-11-30-bot-peers-v49"
 BOT_PEER_REQUEST_SCHEMA_VERSION = "2026-11-30-bot-peer-requests-v50"
-PRODUCT_SCHEMA_VERSION = BOT_PEER_REQUEST_SCHEMA_VERSION
+BOT_TEMPLATE_SCHEMA_VERSION = "2026-11-30-bot-templates-v51"
+PRODUCT_SCHEMA_VERSION = BOT_TEMPLATE_SCHEMA_VERSION
 RECEIPTS = "moyai_app_schema_versions"
 GRANT_TABLE = "moyai_product_turn_authority"
 GRANT_TRIGGER = "moyai_product_grant_immutable"
@@ -213,6 +214,7 @@ MIGRATIONS = (
     (BOT_ACCESS_REQUEST_SCHEMA_VERSION, frozenset({"moyai_bot_access_requests"})),
     (BOT_PEER_SCHEMA_VERSION, frozenset({"moyai_bot_peer_grants"})),
     (BOT_PEER_REQUEST_SCHEMA_VERSION, frozenset({"moyai_bot_peer_requests"})),
+    (BOT_TEMPLATE_SCHEMA_VERSION, frozenset({"moyai_bot_templates", "moyai_bot_template_changes"})),
 )
 
 # Existing tables can gain reviewed plain nullable columns without changing
@@ -318,6 +320,7 @@ def application_metadata(schema: str, *, version: str = PRODUCT_SCHEMA_VERSION) 
         "bot_usage",
         "bot_resource_models",
         "bot_peer_models",
+        "bot_template_models",
         "bot_execution_models",
         "bot_slack_models",
     ):

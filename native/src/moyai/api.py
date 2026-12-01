@@ -441,6 +441,7 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
     @app.middleware("http")
     async def security_headers(request: Request, call_next):
         from .bot_slack_routes import public_landing as bot_slack_landing
+        from .bot_template_routes import public_landing as bot_template_landing
         from .personal_oauth import landing, personal_callback, public_oauth_landing
 
         if not hasattr(request.state, "moyai_received_at"):
@@ -455,6 +456,7 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
             and not request.url.path.startswith(("/hooks/", "/broker/native/"))
             and not public_oauth_landing(request)
             and not bot_slack_landing(request)
+            and not bot_template_landing(request)
         ):
             from .product_access import access_session
             try:

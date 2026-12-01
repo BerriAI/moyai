@@ -50,6 +50,7 @@ from .bot_inbox_tools import BotInboxTools
 from .bot_instructions import BotInstructions
 from .bot_memory import BotMemoryStore
 from .bot_peer_tools import BotPeerTools
+from .bot_template_tools import BotTemplateTools
 from .browser import browser_capability
 from .browser_login import BrowserLogin
 from .bundled_skills import bundled_skill_catalog
@@ -469,6 +470,7 @@ def make_agent(
                 "schedule_to_close_timeout": timedelta(minutes=3),
                 "retry_policy": RetryPolicy(maximum_attempts=3, initial_interval=timedelta(seconds=1)),
             }),
+            BotTemplateTools(database),
             durability,
         ],
     )
