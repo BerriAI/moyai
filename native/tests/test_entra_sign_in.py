@@ -56,9 +56,9 @@ async def login(state, browser, prefix, name, email=None, *, oid=None):
 
 
 @pytest_asyncio.fixture
-async def product_app(isolated_postgres, entra_provider, prefix):
+async def product_app(isolated_postgres, entra_provider, prefix, request):
     st = entra_provider
-    env = {**isolated_postgres, "MOYAI_PUBLIC_URL": "https://moyai.example.test" + prefix,
+    env = {**isolated_postgres, **getattr(request, "param", {}), "MOYAI_PUBLIC_URL": "https://moyai.example.test" + prefix,
            "ENTRA_TENANT_ID": st.settings.entra_tenant_id, "ENTRA_CLIENT_ID": st.settings.entra_client_id,
            "ENTRA_CLIENT_SECRET": st.settings.entra_client_secret, "WORKSPACE_PASSWORD": "synthetic-bootstrap-password"}
     config = configured(env)
@@ -81,6 +81,36 @@ async def product_app(isolated_postgres, entra_provider, prefix):
     finally:
         await runtime.close()
         await coordinator.close()
+
+
+@pytest.mark.parametrize("product_app", [{
+    "GOOGLE_CLIENT_ID": "fixture-client", "GOOGLE_CLIENT_SECRET": "fixture-secret",
+    "GOOGLE_ALLOWED_DOMAINS": "example.test", "GOOGLE_ADMIN_EMAILS": "admin@example.test",
+}], indirect=True)
+@pytest.mark.parametrize("prefix", ["/team"])
+async def test_chat_picker_searches_verified_email_and_disambiguates_display_names(product_app, entra_provider, prefix):
+    _, browser, env = product_app
+    email = "alex@example.test"
+    async with browser() as owner, browser() as microsoft, browser() as google:
+        await login(entra_provider, owner, prefix, "Owner")
+        person = await login(entra_provider, microsoft, prefix, email, email)
+        start = await google.post(prefix + "/api/auth/google/start", json={})
+        assert start.status_code == 200
+        challenge = parse_qs(urlsplit(start.json()["url"]).query)
+        entra_provider.claims.update(iss="https://accounts.google.com", aud=env["GOOGLE_CLIENT_ID"], sub="fixture-alex",
+                                     email=email, email_verified=True, hd="example.test", name="Alex", nonce=challenge["nonce"][0])
+        callback = await google.get(prefix + "/auth/google/callback", params={"state": challenge["state"][0], "code": "fixture-code"})
+        assert callback.status_code == 303 and "signin=" not in callback.headers["location"]
+        account = (await google.get(prefix + "/api/me")).json()["user"]["id"]
+        assert account == "google:fixture-alex"
+        chat = await owner.post(prefix + "/api/sessions", json={"visibility": "restricted"})
+        people = prefix + "/api/sessions/" + chat.json()["id"] + "/sharing/people"
+        matches = (await owner.get(people, params={"q": "alex"})).json()
+        assert {m["id"] for m in matches} == {person["id"], account}
+        exact, = (await owner.get(people, params={"q": email})).json()
+        assert (exact["id"], exact["username"]) == (account, email)
+        stable, = (await owner.get(people, params={"q": person["id"]})).json()
+        assert (stable["id"], stable["username"]) == (person["id"], person["id"])
 
 
 @pytest.mark.parametrize("prefix", ["", "/team"])
@@ -106,14 +136,25 @@ async def test_product_entra_registration_roles_private_chats_and_logout(product
         path = prefix + "/api/sessions/" + private.json()["id"]
         assert (await alice.get(path)).status_code == 200
         assert (await bob.get(path)).status_code == 404
+        slack = await bob.get(prefix + "/api/connections/slack/personal")
+        assert slack.status_code == 200 and slack.json()["available"] and not slack.json()["connected"]
+        spend = await bob.get(prefix + "/api/spend")
+        assert spend.status_code == 200 and spend.json()["scope"] == "personal"
+        assert (await bob.get(prefix + "/api/admin/spend")).status_code == 403
+        own = await bob.put(prefix + "/api/settings/memory", json={"content": "Bob's project preferences"})
+        assert own.status_code == 200, own.text
+        assert (await alice.get(prefix + "/api/settings/memory", params={"namespace": own.json()["namespace"]})).status_code == 404
         restricted = await alice.post(prefix + "/api/sessions", json={"visibility": "restricted", "title": "Release review"})
         assert restricted.status_code < 300, restricted.text
         shared = prefix + "/api/sessions/" + restricted.json()["id"]
         assert (await bob.get(shared)).status_code == 404
-        found = await alice.get(shared + "/sharing/people", params={"q": "bob@example.test"})
+        people = shared + "/sharing/people"
+        assert (await alice.get(people, params={"q": "bob@example.test"})).json() == []
+        found = await alice.get(people, params={"q": "Bob"})
         assert found.status_code == 200, found.text
         candidate, = found.json()
-        assert (candidate["id"], candidate["username"]) == (second["id"], "bob@example.test")
+        assert (candidate["id"], candidate["username"]) == (second["id"], second["id"])
+        assert (await alice.get(people, params={"q": second["id"]})).json() == [candidate]
         invited = await alice.put(shared + "/sharing", json={
             "user_id": candidate["id"], "revision": candidate["revision"], "role": "contributor",
         })
@@ -137,6 +178,9 @@ async def test_product_entra_registration_roles_private_chats_and_logout(product
         }
         renamed = await login(st, bob, prefix, "Robert", oid=st.claims["oid"])
         assert renamed["id"] == second["id"]
+        current, = (await alice.get(people, params={"q": "Robert"})).json()
+        assert (current["name"], current["id"]) == ("Robert", second["id"])
+        assert (await alice.get(people, params={"q": "Bob"})).json() == []
         search = prefix + "/api/history/search"
         history = await bob.get(search, params={"q": "Release review"})
         match, = history.json()["sessions"]
@@ -165,6 +209,11 @@ async def test_product_entra_registration_roles_private_chats_and_logout(product
         })
         assert promotion.status_code == 200, promotion.text
         assert (await alice.get(prefix + "/api/me")).json()["user"]["role"] == "admin"
+        assert (await alice.put(prefix + "/api/settings/users/role", json={
+            "user_id": second["id"], "revision": 0, "role": "admin",
+        })).status_code == 200
+        directory = (await alice.get(prefix + "/api/settings/users")).json()
+        assert (directory["activity"][0]["actor"], directory["activity"][0]["email"]) == ("Alice", "Robert")
         assert (await alice.post(prefix + "/api/logout")).status_code == 200
         assert (await alice.get(path)).status_code == 401
 

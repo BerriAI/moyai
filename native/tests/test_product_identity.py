@@ -1045,7 +1045,9 @@ async def test_entra_browser_login_rename_roles_linking_and_local_disable(entra_
     from urllib.parse import parse_qs, urlencode
 
     import httpx
+    from app.db import now
     from app.oidc_identity import IdentityLinkRequired
+    from app.requester_identity import same_requester
     from app.user_roles import RoleChange
     from fastapi import FastAPI
 
@@ -1074,11 +1076,34 @@ async def test_entra_browser_login_rename_roles_linking_and_local_disable(entra_
 
             state.claims["email"] = "old@example.test"
             original = await login()
-            assert original.individual and original.role == "member"
+            assert original.individual and original.role == "member" and original.email == ""
+            google = {"sub": "existing-google", "email": "linked@example.test", "name": "Existing", "domain": "example.test"}
+            owner = state.store.oidc_identity("google", google)
+            # Older development builds persisted profile email. Even before the next login,
+            # verified-email lookup and Slack equivalence must use the verified owner only.
+            state.store.execute("UPDATE users SET email=? WHERE id=?", (google["email"], original.id))
+            with state.store.connect() as conn:
+                slack = state.store.slack_identity_in(conn, "TTEST", "UTEST")
+                conn.execute("UPDATE users SET email=?,profile_eligible=1,profile_checked_at=? WHERE id=?",
+                             (google["email"], now(), slack))
+            assert not same_requester(state.store, original.id, slack)
+            assert same_requester(state.store, owner, slack)
+            async with AsyncSession(source) as db:
+                found = await adapter.individual_recipient(db, email=google["email"])
+                assert found and found.id == owner
+                profiles = await adapter.account_profiles(db, [original.id, owner])
+                assert profiles[original.id].email == "" and profiles[owner].email == google["email"]
             state.roles.change(RoleChange(user_id=original.id, role="admin", revision=0), {"method": "password", "role": "admin"})
-            state.claims.update(email="renamed@example.test", name="Renamed")
+            state.claims.update(email=google["email"], name="Renamed")
             renamed = await login()
             assert (renamed.id, renamed.name, renamed.role) == (original.id, "Renamed", "admin")
+            assert renamed.email == ""
+            assert state.store.rows("SELECT email FROM users WHERE id=?", (original.id,)) == [{"email": ""}]
+            async with AsyncSession(source) as db:
+                found = await adapter.individual_recipient(db, email=google["email"])
+                assert found and found.id == owner
+            audit = state.roles.directory()["activity"][0]
+            assert (audit["email"], audit["actor"]) == ("Renamed", "Shared password admin")
             del state.claims["email"]
             absent = await login()
             assert (absent.id, absent.role, absent.email) == (original.id, "admin", "")
@@ -1090,8 +1115,6 @@ async def test_entra_browser_login_rename_roles_linking_and_local_disable(entra_
             with pytest.raises(HTTPException):
                 await adapter.authenticate(request(browser.cookies["workspace_session"]))
 
-            google = {"sub": "existing-google", "email": "linked@example.test", "name": "Existing", "domain": "example.test"}
-            owner = state.store.oidc_identity("google", google)
             state.claims.update(oid=str(uuid4()), email=google["email"])
             identity = await state.flow.exchange("code", "verifier", state.claims["nonce"])
             with pytest.raises(IdentityLinkRequired):
@@ -1102,3 +1125,24 @@ async def test_entra_browser_login_rename_roles_linking_and_local_disable(entra_
             assert all(req.url.host != "graph.microsoft.com" for req in state.requests)
     finally:
         await source.dispose()
+
+
+def test_personal_slack_requires_an_active_microsoft_binding(entra_provider):
+    from app.connector_errors import ConnectorError
+    from app.personal_slack import PersonalSlack
+
+    state = entra_provider
+    identity = {**state.claims, "issuer": state.settings.entra_issuer, "email": ""}
+    owner = state.store.oidc_identity("entra", identity)
+    personal = PersonalSlack(state.store, state.flow.security, state.settings, None)
+    assert personal.owner(owner) == owner
+    personal.settings = state.settings.model_copy(update={"entra_tenant_id": str(uuid4())})
+    assert personal.owner(owner) is None
+    personal.save(owner, {"scope": "test"}, "Test connection", personal.revision(owner))
+    with pytest.raises(ConnectorError, match="Sign in again"):
+        personal.owner(owner)
+    personal.settings = state.settings
+    state.store.execute("ALTER TABLE users ADD COLUMN disabled INTEGER DEFAULT 0")
+    state.store.execute("UPDATE users SET disabled=1 WHERE id=?", (owner,))
+    with pytest.raises(ConnectorError, match="Sign in again"):
+        personal.owner(owner)

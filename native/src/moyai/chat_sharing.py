@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import and_, select, update
+from sqlalchemy import and_, column, select, table, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .models import ChatMembership, ChatTurnMembership, Session, Turn, User, now
@@ -105,12 +105,20 @@ def routes(runtime: Runtime, actor) -> APIRouter:
     async def people(session_id: str, q: str = Query(min_length=1, max_length=200), user: User = Depends(actor)) -> list[ChatCandidate]:
         async with runtime.database.sessions() as db:
             await chat_for(db, session_id, user, "owner")
-            match = User.display_name.icontains(q, autoescape=True) | User.username.icontains(q, autoescape=True)
+            query = q.strip()
+            if not query:
+                return []
             identity = runtime.product_identity
-            if identity is not None and "@" in q:
-                recipient = await identity.individual_recipient(db, email=q.strip())
+            match = User.id == query
+            if identity is None:
+                match |= User.display_name.icontains(query, autoescape=True) | User.username.icontains(query, autoescape=True)
+            elif "@" in query:
+                recipient = await identity.individual_recipient(db, email=query)
                 if recipient is not None:
                     match |= User.id == recipient.id
+            else:
+                directory = table("users", column("id"), column("name"), schema=identity.schema)
+                match |= User.id.in_(select(directory.c.id).where(directory.c.name.icontains(query, autoescape=True)))
             rows = (await db.execute(select(User, ChatMembership.revision).outerjoin(
                 ChatMembership, and_(ChatMembership.session_id == session_id, ChatMembership.user_id == User.id),
             ).where(User.enabled.is_(True), User.id != user.id, ~User.id.startswith("slack:"),

@@ -51,18 +51,21 @@ class UserRoles:
             return self.bound_role_in(conn, info)
 
     def bound_role_in(self, conn, info):
+        return self.bound_role_and_actor_in(conn, info)[0]
+
+    def bound_role_and_actor_in(self, conn, info):
         from .oidc_identity import resolve_in
         user_id = resolve_in(conn, info['method'], info['identity'], require_binding=True)
         user = conn.execute('SELECT kind,email FROM users WHERE id=?', (user_id,)).fetchone()
         if user['kind'] == 'entra':
             row = conn.execute('SELECT role FROM account_roles WHERE user_id=?', (user_id,)).fetchone()
-            return row['role'] if row else 'member'
-        return self.role_in(conn, user['email']) if self.eligible(user['email']) else 'member'
+            return (row['role'] if row else 'member'), user_id
+        return (self.role_in(conn, user['email']) if self.eligible(user['email']) else 'member'), user['email']
 
     def entra_people(self, conn):
         if not self.settings.entra_enabled() or self.settings.cloudflare_access_login:
             return []
-        return conn.execute("SELECT u.id AS user_id,u.email,u.name,u.updated_at AS last_seen,"
+        return conn.execute("SELECT u.id AS user_id,'' AS email,u.name,u.updated_at AS last_seen,"
                             "COALESCE(r.role,'member') AS role,COALESCE(r.revision,0) AS revision "
                             "FROM users u JOIN entra_identities e ON e.user_id=u.id "
                             "LEFT JOIN account_roles r ON r.user_id=u.id WHERE u.kind='entra' AND e.issuer=?",
@@ -96,9 +99,15 @@ class UserRoles:
             for email, person in people.items():
                 assignment = assignments.get(email, {})
                 person.update(role=self.role_in(conn, email), revision=assignment.get('revision', 0))
+            audit_names = {}
             for row in self.entra_people(conn):
+                if row['name']:
+                    audit_names[row['user_id']] = row['name']
                 people[row['user_id']] = {**dict(row), 'has_signed_in': True}
             audit = [dict(row) for row in conn.execute('SELECT email,previous_role,role,actor,created_at FROM user_role_audit ORDER BY id DESC LIMIT 30')]
+            for entry in audit:
+                for key in ('actor', 'email'):
+                    entry[key] = audit_names.get(entry[key], entry[key])
         return {'users': sorted(people.values(), key=lambda row: (row['role'] != 'admin', row['email'])),
                 'activity': audit, 'domains': sorted(self.settings.identity_domains())}
 
@@ -113,13 +122,11 @@ class UserRoles:
             conn.begin_write()
             if actor.get('oidc_bound') and self.settings.entra_enabled():
                 try:
-                    current_role = self.bound_role_in(conn, actor)
+                    current_role, actor_label = self.bound_role_and_actor_in(conn, actor)
                 except ValueError:
                     current_role = None
                 if current_role != 'admin':
                     raise HTTPException(403, 'An organization administrator must perform this action.')
-                from .oidc_identity import resolve_in
-                actor_label = resolve_in(conn, actor['method'], actor['identity'], require_binding=True)
             elif actor.get('method') in {'google', 'cloudflare', 'okta'}:
                 actor_email = actor['identity']['email'].strip().lower()
                 if not self.eligible(actor_email) or self.role_in(conn, actor_email) != 'admin':

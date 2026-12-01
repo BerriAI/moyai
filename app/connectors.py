@@ -394,7 +394,7 @@ class Connectors:
             COALESCE(linked.kind,u.kind) AS kind FROM users u
             LEFT JOIN users linked ON linked.id=u.linked_user_id WHERE u.id=?""", (user_id,))
         if not rows or rows[0]['kind'] not in {'google', 'cloudflare', 'okta'} or not rows[0]['email']:
-            raise ConnectorError('Sign in with Google or link your Slack identity before using My Linear tickets.', dispatched=False)
+            raise ConnectorError('My Linear tickets requires a verified work email from Google, Okta, Cloudflare Access, or a linked Slack identity.', dispatched=False)
         if rows[0]['email'].rpartition('@')[2] not in self.settings.identity_domains():
             raise ConnectorError('Your work email is no longer allowed in this workspace.', dispatched=False)
         if not self.allowed('linear_my_issues'):

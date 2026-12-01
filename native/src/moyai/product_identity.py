@@ -259,6 +259,7 @@ class ProductIdentityAdapter:
         revision = 0
         binding = None
         if kind == "entra":
+            email = ""
             if self.settings.cloudflare_access_login or not self.settings.entra_enabled():
                 raise HTTPException(401, "Microsoft sign-in is unavailable.")
             record = (await db.execute(text(
@@ -333,7 +334,7 @@ class ProductIdentityAdapter:
         if role not in {"admin", "member"} or not enabled:
             raise HTTPException(401, "The product account is disabled or invalid.")
         authority = {
-            "id": user_id, "kind": kind, "method": method, "email": "" if kind == "entra" else email, "role": role,
+            "id": user_id, "kind": kind, "method": method, "email": email, "role": role,
             "account_created_at": row["created_at"],
             "role_revision": revision, "native_auth_version": controls[1],
             "source_versions": {key: row[key] for key in ("auth_version", "session_version") if key in row},
@@ -407,7 +408,7 @@ class ProductIdentityAdapter:
         if email is not None:
             matches = (await db.execute(text(
                 f"SELECT id FROM {self._table('users')} "
-                "WHERE lower(email)=:email AND kind IN ('google','cloudflare','okta','entra') LIMIT 2"
+                "WHERE lower(email)=:email AND kind IN ('google','cloudflare','okta') LIMIT 2"
             ), {"email": email.strip().lower()})).scalars().all()
             if len(matches) != 1:
                 return None
@@ -426,7 +427,7 @@ class ProductIdentityAdapter:
         if not user_ids:
             return {}
         rows = (await db.execute(text(
-            f"SELECT id,name,email FROM {self._table('users')} "
+            f"SELECT id,name,CASE WHEN kind='entra' THEN '' ELSE email END AS email FROM {self._table('users')} "
             "WHERE id IN :ids AND kind IN ('google','cloudflare','okta','entra')"
         ).bindparams(bindparam("ids", expanding=True)), {"ids": user_ids})).mappings()
         return {
