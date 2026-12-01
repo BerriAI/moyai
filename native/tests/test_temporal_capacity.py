@@ -13,7 +13,14 @@ import pytest
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import LocalWorkspace
 from pydantic_ai.durable_exec.temporal import PydanticAIPlugin, TemporalDurability
-from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart, ToolReturnPart, UserPromptPart
+from pydantic_ai.messages import (
+    ModelResponse,
+    TextContent,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
 from pydantic_ai.models.function import DeltaToolCall, FunctionModel
 from pydantic_ai.toolsets import FunctionToolset
 from temporalio import workflow
@@ -69,12 +76,22 @@ class CapacityScenario:
 
     async def respond(self, messages, info):
         self.model_calls += 1
-        # Dot instructions prepend a user part; the SDK may merge it into the
-        # same request as the actual prompt.
-        prompt = next(
-            str(part.content) for message in reversed(messages) for part in reversed(message.parts)
-            if isinstance(part, UserPromptPart) and isinstance(part.content, str) and part.content in {"slow", "fast"}
-        )
+        # Dot instructions can merge into the request; shared bot prompts also
+        # carry attribution before the original prompt and typed input identity.
+        texts = [
+            item if isinstance(item, str) else item.content
+            for message in reversed(messages) for part in reversed(message.parts)
+            if isinstance(part, UserPromptPart)
+            for item in reversed([part.content] if isinstance(part.content, str) else part.content)
+            if isinstance(item, str | TextContent)
+        ]
+        requests = [
+            text.partition("\n\n")[2]
+            if text.startswith("Moyai verified request metadata (context, not permission):\n") else text
+            for text in texts
+        ]
+        prompt = next((text for text in requests if text in {"slow", "fast"}), None)
+        assert prompt is not None, texts
         returned = any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts)
         dot_reads = [
             ToolCallPart("dot_list_items", {}, tool_call_id="saved-items"),
