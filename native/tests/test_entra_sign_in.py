@@ -10,6 +10,7 @@ import psycopg
 import pytest
 import pytest_asyncio
 from app.schema_migrations import migrate
+from fastapi import HTTPException
 from pydantic_ai import Conversation, ConversationTypeAdapter, DeferredToolRequests
 from pydantic_ai.messages import ModelResponse, ToolCallPart
 from pydantic_ai.models.test import TestModel as LocalTestModel
@@ -17,6 +18,7 @@ from test_product_deployment import configured
 from test_product_deployment import environment as deployment_environment
 from test_product_deployment import isolated_postgres as postgres_fixture
 from test_product_identity import entra_provider as entra_fixture
+from test_product_identity import okta_metadata
 from test_product_identity import okta_provider as oidc_fixture
 
 from moyai.api import create_app
@@ -282,3 +284,62 @@ async def test_only_the_requesting_contributor_can_answer_a_shared_approval(prod
         resumed = await worker.database.claim_next()
         assert resumed and resumed.id == answered.json()["id"]
         assert (await worker.admission.prepare(resumed.id)).deferred_results
+
+
+@pytest.mark.parametrize("product_app", [{
+    "OKTA_ISSUER": "https://okta.example.test", "OKTA_CLIENT_ID": "fixture-okta-client",
+    "OKTA_CLIENT_SECRET": "fixture-okta-secret", "OKTA_ALLOWED_DOMAINS": "example.test",
+    "OKTA_ADMIN_EMAILS": "admin@example.test",
+}], indirect=True)
+@pytest.mark.parametrize("prefix", ["/team"])
+@pytest.mark.parametrize(("first", "second"), [("okta", "entra"), ("entra", "okta")])
+async def test_link_microsoft_and_okta_returns_to_the_same_product_account(
+    product_app, entra_provider, prefix, first, second,
+):
+    runtime, browser, env = product_app
+    state = entra_provider
+    metadata = {"entra": state.metadata, "okta": okta_metadata(env["OKTA_ISSUER"])}
+    claims = {
+        "entra": dict(state.claims, email="member@example.test"),
+        "okta": {"iss": env["OKTA_ISSUER"], "aud": env["OKTA_CLIENT_ID"], "sub": state.profile["sub"],
+                 "iat": state.claims["iat"], "exp": state.claims["exp"]},
+    }
+    state.profile["email"] = "member@example.test"
+
+    async def sign_in(client, provider, *, link=False):
+        state.metadata = metadata[provider]
+        start = await client.post(f"{prefix}/api/auth/{provider}/start", json={"link": link})
+        assert start.status_code == 200
+        challenge = parse_qs(urlsplit(start.json()["url"]).query)
+        state.claims = dict(claims[provider], nonce=challenge["nonce"][0])
+        callback = await client.get(f"{prefix}/auth/{provider}/callback", params={
+            "state": challenge["state"][0], "code": "fixture-code",
+        })
+        assert callback.status_code == 303
+        location = urlsplit(callback.headers["location"])
+        assert location.path == prefix + "/"
+        if link:
+            assert (location.query, location.fragment) == ("signin=linked", "settings/sign-in")
+        else:
+            assert not location.query
+        me = await client.get(prefix + "/api/me")
+        assert me.status_code == 200
+        client.headers["X-CSRF-Token"] = me.json()["csrf"]
+        return me.json()["user"]["id"]
+
+    async with browser() as original:
+        owner = await sign_in(original, first)
+        prior = await runtime.product_identity.current(owner)
+        chat = await original.post(prefix + "/api/sessions", json={"visibility": "private"})
+        assert chat.is_success
+        assert await sign_in(original, second, link=True) == owner
+        if first == "okta":
+            with pytest.raises(HTTPException) as stale:
+                await runtime.product_identity.require_current(prior.grant)
+            assert stale.value.status_code == 401
+        methods = await original.get(prefix + "/api/auth/identities")
+        assert {item["provider"] for item in methods.json()["providers"] if item["linked"]} == {"okta", "entra"}
+    for provider in (first, second):
+        async with browser() as fresh:
+            assert await sign_in(fresh, provider) == owner
+            assert (await fresh.get(prefix + "/api/sessions/" + chat.json()["id"])).status_code == 200

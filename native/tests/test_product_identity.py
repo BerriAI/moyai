@@ -608,6 +608,16 @@ async def test_postgres_admission_serializes_with_canonical_role_writes_and_reje
 
 
 # OIDC-provider doubles are protocol regressions, not live Okta E2E proof.
+def okta_metadata(issuer):
+    return {"issuer": issuer,
+        "authorization_endpoint": issuer + "/oauth2/v1/authorize",
+        "token_endpoint": issuer + "/oauth2/v1/token",
+        "userinfo_endpoint": issuer + "/oauth2/v1/userinfo",
+        "jwks_uri": issuer + "/oauth2/v1/keys",
+        "id_token_signing_alg_values_supported": ["RS256"],
+        "token_endpoint_auth_methods_supported": ["client_secret_basic"]}
+
+
 @pytest.fixture
 def okta_provider(tmp_path, monkeypatch):
     import json
@@ -621,13 +631,7 @@ def okta_provider(tmp_path, monkeypatch):
         okta_allowed_domains="example.test", okta_admin_emails="admin@example.test")
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     jwk = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(key.public_key())) | {"kid": "current", "alg": "RS256", "use": "sig"}
-    metadata = {"issuer": settings.okta_issuer,
-        "authorization_endpoint": settings.okta_issuer + "/oauth2/v1/authorize",
-        "token_endpoint": settings.okta_issuer + "/oauth2/v1/token",
-        "userinfo_endpoint": settings.okta_issuer + "/oauth2/v1/userinfo",
-        "jwks_uri": settings.okta_issuer + "/oauth2/v1/keys",
-        "id_token_signing_alg_values_supported": ["RS256"],
-        "token_endpoint_auth_methods_supported": ["client_secret_basic"]}
+    metadata = okta_metadata(settings.okta_issuer)
     claims = {"iss": settings.okta_issuer, "aud": "okta-client", "sub": "employee-1",
               "iat": int(time.time()), "exp": int(time.time()) + 300, "nonce": "nonce"}
     state = SimpleNamespace(settings=settings, key=key, jwk=jwk, metadata=metadata, claims=claims,

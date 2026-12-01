@@ -21,7 +21,8 @@ for (const width of [320, 768, 1440]) {
       return route.fulfill({ json: { url: fixture.base + "/test-authorization" } });
     });
     await page.route("**/test-authorization", route => route.fulfill({ body: "Test Microsoft authorization" }));
-    await page.goto(fixture.base, { waitUntil: "domcontentloaded" });
+    await page.goto(fixture.base + "/?signin=cancelled", { waitUntil: "domcontentloaded" });
+    await page.getByRole("status").filter({ hasText: "Sign-in was cancelled." }).waitFor({ timeout: 5000 });
     const microsoft = page.getByRole("button", { name: "Sign in with Microsoft" });
     await microsoft.click();
     await page.waitForURL("**/test-authorization");
