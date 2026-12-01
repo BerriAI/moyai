@@ -392,15 +392,23 @@ The Docker Node stage runs `npm ci` and `npm run build:native`. The runtime imag
 contains generated assets and the shared, locked Python environment, without
 Node or `node_modules`.
 
-The release workflow promotes the existing AMD64/ARM64 image for the release's
-exact commit and attaches a digest-pinned installation bundle. Before publishing
-a GitHub release, wait for that commit's `Docker startup` main-push run to finish
-successfully, including quickstart image publication. The release checks both
-architecture revision labels and anonymous access, then copies the complete
-image index (including attestations) without rebuilding it. A missing image,
-failed or unfinished Docker run, or conflicting release image tag stops publication.
-That workflow does not
-deploy Moyai or migrate a customer's data. A [Helm chart](../../charts/moyai/README.md) is published alongside the image; AWS provisioning remains external.
+Release publishing lives in the private `BerriAI/moyai-releaser` repository.
+This public repository builds and smoke-tests source; it has no image, chart or
+GitHub release publishing jobs. Maintainers release an explicit commit on
+`BerriAI/moyai` main after its Docker and Kubernetes workspace checks succeed.
+
+The private releaser promotes the existing AMD64/ARM64 image for that exact
+commit and creates a digest-pinned installation bundle. It verifies both
+architecture revision labels, publisher provenance and anonymous access, then
+copies the complete image index (including attestations) without rebuilding it.
+A missing image, unsuccessful source or publisher check, or conflicting release
+tag stops publication. A maintainer copies the finished release assets to this
+repository's public GitHub release. Creating a public release alone does not
+publish new images.
+
+Publishing does not deploy Moyai or migrate a customer's data. A
+[Helm chart](../../charts/moyai/README.md) accompanies the image; AWS provisioning
+remains external.
 
 ## Publish the quickstart image
 
@@ -409,22 +417,21 @@ the `moyai dev` command. It keeps SQLite, encrypted objects and a Temporal
 development server in the local data volume. This local trial is separate from
 the production installation bundle above.
 
-The **Docker startup** workflow first runs its real-container startup,
-authentication and persistence checks. A successful run on `main` then publishes
-`ghcr.io/berriai/moyai:quickstart-sha-<full-git-sha>` for AMD64 and ARM64. It advances
-the `quickstart` tag only if that revision is still the current main commit.
-Pull requests never publish images. Maintainers can also run this workflow
-manually on `main`.
+The public **Docker startup** workflow runs real-container startup,
+authentication and persistence checks without publishing. The private
+releaser's **Publish images** workflow checks for a qualified main revision
+every 30 minutes when enabled, or can be run manually by a maintainer.
+It builds and smoke-tests AMD64 and ARM64 images without registry write access;
+a separate job publishes the tested archives to
+`ghcr.io/berriai/moyai:quickstart-sha-<full-git-sha>`.
+It advances `quickstart` only if that revision is still current main.
+Pull requests and dry runs never publish.
 
-The workflow uses GitHub's scoped `GITHUB_TOKEN` with `packages: write`; customers
-should not need a GitHub token to pull the image. For the first publication:
-
-1. Merge the workflow and let the Docker startup check and image build finish.
-2. In the BerriAI `moyai` container package settings, set package visibility to
-   **public** and ensure this repository has Actions access to the package.
-   New GHCR packages may initially be private.
-3. Rerun the publication job if its anonymous-access check failed while the
-   package was private.
+The private repository uses its own scoped `GITHUB_TOKEN`; the public
+repository needs no release credential or cross-repository dispatch token.
+The existing `moyai` package remains public, so customers do not need GitHub
+credentials. Maintainers configure package Actions access for the private
+releaser before enabling publication.
 
 Publication is not ready for the public quickstart until the final check confirms
 anonymous access to both CPU architectures. Until then, use the README's local

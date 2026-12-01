@@ -1,7 +1,7 @@
 name: Helm chart
 on:
   pull_request:
-    paths: ['charts/**', 'scripts/build_helm_bundle.py', 'charts/tests/**', '.github/workflows/helm.yml', '.github/workflows/docker-release.yml', 'native/src/moyai/kubernetes_runtime.py']
+    paths: ['charts/**', 'scripts/build_helm_bundle.py', 'charts/tests/**', '.github/workflows/helm.yml', 'native/src/moyai/kubernetes_runtime.py']
   push:
     branches: [main]
     paths: ['charts/**', 'scripts/build_helm_bundle.py', 'charts/tests/**', '.github/workflows/helm.yml']
