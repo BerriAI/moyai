@@ -12,7 +12,7 @@ async function open(t, route = "bots/bot-one/general", width = 1440, theme = "da
   fixture.reset();
   const state = {
     secrets: [], secretsAvailable: true, secretWrites: [],
-    automations: [], automationWrites: [], automationStatus: 200,
+    automations: [], automationWrites: [], automationStatus: 200, autoApprove: false, policyWrites: [],
     usage: { limit_usd: "5", state: "available", limit_supported: true, start_at: "2026-11-01T00:00:00Z", resets_at: "2026-12-01T00:00:00Z",
       timezone: "UTC", currency: "USD", total: { requests: 12, priced_requests: 11, cost_usd_exact: "1.250000001", pricing_status: "partial" },
       in_flight_requests: 1, unsettled_requests: 0, daily: [], models: [], },
@@ -34,7 +34,8 @@ async function open(t, route = "bots/bot-one/general", width = 1440, theme = "da
     },
     grants: [],
     slack: { configured: false, connected: false, app_id: null, team_id: null, team_name: null, bot_user_id: null,
-      selected_channels: [], setup_available: true, sender_policy: "people_with_access", provisioning: "manifest_oauth" },
+      selected_channels: [], setup_available: true, sender_policy: "people_with_access",
+      organization_policy_available: true, provisioning: "manifest_oauth" },
     channelPages: { "": { items: [
       { id: "CPUBLIC01", name: "releases", private: false, joined: false, selected: false },
       { id: "GPRIVATE1", name: "private-review", private: true, joined: false, selected: false },
@@ -203,6 +204,17 @@ async function open(t, route = "bots/bot-one/general", width = 1440, theme = "da
         truncated: false, can_delete: state.bot.permissions.can_configure,
       });
     }
+    if (url.pathname.endsWith("/automation-policy")) {
+      if (!state.bot.permissions.can_configure) return json({ detail: "Configure access required." }, 403);
+      if (method === "PUT") {
+        const edit = request.request().postDataJSON();
+        state.policyWrites.push(edit);
+        if (edit.revision !== state.bot.revision) return json({ detail: "This bot changed. Refresh it before saving." }, 409);
+        state.autoApprove = edit.auto_approve;
+        state.bot.revision += 1;
+      }
+      return json({ bot_id: state.bot.id, revision: state.bot.revision, auto_approve: state.autoApprove });
+    }
     if (url.pathname.endsWith("/models")) {
       if (method === "PUT") {
         const edit = request.request().postDataJSON();
@@ -230,6 +242,7 @@ async function open(t, route = "bots/bot-one/general", width = 1440, theme = "da
         if (url.pathname.endsWith("/oauth")) return json({ url: "https://slack.com/oauth/v2/authorize?client_id=123.456&state=example" });
         if (url.pathname.endsWith("/app")) state.slack = { ...state.slack, configured: true, app_id: edit.app_id };
         if (url.pathname.endsWith("/channels")) state.slack.selected_channels = edit.channel_ids;
+        if (url.pathname.endsWith("/policy")) state.slack.sender_policy = edit.sender_policy;
         if (url.pathname.endsWith("/disconnect")) state.slack = { ...state.slack, connected: false, selected_channels: [], team_id: null, team_name: null, bot_user_id: null };
         state.bot.revision += 1;
       }
@@ -937,6 +950,59 @@ test("Slack disconnect explains local removal and requires the explicit action",
   assert.deepEqual(state.writes, [{ revision: 1 }]);
 });
 
+for (const [width, theme] of [[1440, "dark"], [768, "light"], [320, "dark"]]) {
+  test(`Slack message access requires shared-context consent at ${width}px ${theme}`, async t => {
+    const { page, state } = await open(t, "bots/bot-one/slack", width, theme);
+    await page.getByRole("button", { name: "Change message access" }).click();
+    const dialog = page.getByRole("dialog", { name: "Who can message this bot" });
+    const choice = dialog.getByRole("combobox", { name: "Message access" });
+    await choice.click();
+    await page.getByRole("option", { name: "Organization members", exact: true }).click();
+    await dialog.getByText(/Slack access does not grant web history/).waitFor();
+    const save = dialog.getByRole("button", { name: "Save message access" });
+    assert.equal(await save.isEnabled(), false);
+    await dialog.getByRole("checkbox", { name: /I understand/ }).check();
+    state.slackWriteError = true;
+    await save.click();
+    await dialog.getByRole("alert").waitFor();
+    assert.equal(await dialog.getByRole("checkbox").isChecked(), true);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    state.slackWriteError = false;
+    await save.click();
+    await dialog.waitFor({ state: "hidden" });
+    assert.deepEqual(state.writes.at(-1), {
+      revision: 1, sender_policy: "organization_members", acknowledge_shared_context: true,
+    });
+    assert.equal(state.bot.shared, false);
+    await page.getByText("Organization members", { exact: true }).waitFor();
+    await page.getByRole("button", { name: "Change message access" }).click();
+    await choice.click();
+    await page.getByRole("option", { name: "People with access", exact: true }).click();
+    await save.click();
+    await dialog.waitFor({ state: "hidden" });
+    assert.equal(state.slack.sender_policy, "people_with_access");
+  });
+}
+
+test("Slack policy disables unavailable organization access and fences stale settings and permission loss", async t => {
+  const { page, state } = await open(t, "bots/bot-one/slack");
+  state.slack.organization_policy_available = false;
+  await refresh(page);
+  await page.getByRole("button", { name: "Change message access" }).click();
+  const dialog = page.getByRole("dialog", { name: "Who can message this bot" });
+  await dialog.getByRole("combobox", { name: "Message access" }).click();
+  assert.equal(await page.getByRole("option", { name: "Organization members" }).isEnabled(), false);
+  await page.keyboard.press("Escape");
+  state.bot.revision += 1;
+  await refresh(page);
+  await dialog.getByRole("alert").filter({ hasText: "changed while" }).waitFor();
+  assert.equal(await dialog.getByRole("button", { name: "Save message access" }).isEnabled(), false);
+  state.bot.permissions.can_configure = false;
+  await refresh(page);
+  await dialog.waitFor({ state: "hidden" });
+  assert.equal(state.writes.length, 0);
+});
+
 test("bot models save independently with keyboard selection and preserve stale drafts", async t => {
   const { page, state } = await open(t, "bots/bot-one/models");
   const coordinator = page.getByRole("combobox", { name: "Coordinator model", exact: true });
@@ -1218,6 +1284,41 @@ async function populateAutomation(page, state) {
   await page.getByRole("button", { name: "Manage Release check" }).click();
   await page.getByRole("dialog").getByRole("heading", { name: "Release check" }).waitFor();
 }
+
+test("bot automation policy saves only an explicit choice and recovers a stale revision", async t => {
+  const { page, state } = await open(t, "bots/bot-one/automations");
+  const toggle = page.getByRole("switch", { name: "Auto-approve automations" });
+  await toggle.waitFor();
+  assert.equal(await toggle.isChecked(), false);
+  assert.deepEqual(state.policyWrites, []);
+  await toggle.focus(); await page.keyboard.press("Space");
+  await page.getByText("Auto-approve enabled.", { exact: true }).waitFor();
+  await page.waitForFunction(() => document.querySelector('[role="switch"]')?.getAttribute("aria-checked") === "true");
+  assert.deepEqual(state.policyWrites, [{ revision: 1, auto_approve: true }]);
+  state.bot.revision += 1;
+  await toggle.click();
+  await page.getByRole("button", { name: "Reload policy" }).waitFor();
+  assert.equal(state.autoApprove, true);
+  await Promise.all([
+    page.waitForResponse(response => response.url().endsWith("/automation-policy") && response.request().method() === "GET"),
+    page.getByRole("button", { name: "Reload policy" }).click(),
+  ]);
+  await toggle.click();
+  await page.getByText("Approval required for new chat changes.", { exact: true }).waitFor();
+  assert.equal(state.autoApprove, false);
+  assert.deepEqual(state.policyWrites.map(row => row.revision), [1, 2, 3]);
+});
+
+test("bot automation policy clears its control after configure access is revoked", async t => {
+  const { page, state } = await open(t, "bots/bot-one/automations");
+  const toggle = page.getByRole("switch", { name: "Auto-approve automations" });
+  await toggle.waitFor();
+  state.bot.permissions.can_configure = false;
+  await toggle.click();
+  await page.getByText("Your access changed. Refresh to check your permissions.").first().waitFor();
+  assert.equal(await toggle.count(), 0);
+  assert.equal(state.autoApprove, false);
+});
 
 test("bot automations create a paused definition using bot authority and shared calendar fields", async t => {
   const { page, state } = await open(t, "bots/bot-one/automations");
