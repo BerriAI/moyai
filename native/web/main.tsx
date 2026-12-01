@@ -327,7 +327,8 @@ function navigateAuth(value: string, sameOrigin = false) {
 }
 function Login({ onLogin }: { onLogin: (me: Me) => void }) {
   const [config, setConfig] = useState<AuthConfig | null>(null)
-  const [error, setError] = useState(new URLSearchParams(location.search).get("signin") === "link_required"
+  const signInResult = new URLSearchParams(location.search).get("signin")
+  const [error, setError] = useState(signInResult === "link_required"
     ? "This email already has a Moyai account. Sign in with your existing method, then open Settings → Sign-in to link another provider." : "")
   const [busy, setBusy] = useState(false)
   const [retry, setRetry] = useState(0)
@@ -338,6 +339,7 @@ function Login({ onLogin }: { onLogin: (me: Me) => void }) {
   }, [retry])
   return <main className="center"><section className="login" aria-labelledby="login-title">
     <h1 id="login-title">Welcome to Moyai</h1><p className="muted">Sign in to your workspace.</p>
+    {!busy && !error && signInResult === "cancelled" && <p role="status">Sign-in was cancelled. You can try again.</p>}
     {!config && !error && <p role="status">Loading sign-in options…</p>}
     {config?.google_enabled && <Button variant="outline" disabled={busy} onClick={async () => {
       setBusy(true); setError("")

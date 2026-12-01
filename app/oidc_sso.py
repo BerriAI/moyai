@@ -296,6 +296,12 @@ class OIDCSignIn:
                 if link_info is not None:
                     await self.link_actor(request, authorize)
                 await database(self.store.oidc_identity, self.provider, identity, link_info=link_info)
+                if link_info is not None and authorize is not None:
+                    # The new binding changes the product grant. Reauthenticate the original
+                    # session so the response middleware checks the same account after linking.
+                    principal = await authorize(request)
+                    if principal.id != row['link_user_id']:
+                        return redirect('failed')
             except IdentityLinkRequired:
                 return redirect('link_required')
             except (httpx.HTTPError, jwt.PyJWTError, HTTPException, ValueError, KeyError, TypeError):
