@@ -27,10 +27,14 @@ async def test_bot_configuration_and_memory_survive_sender_change_and_workflow_r
         if "FOLLOW_UP" in content:
             assert "The release mascot is a silver otter." in content
             return ModelResponse(parts=[TextPart("The bot remembered its release mascot.")])
-        if not any(isinstance(part, ToolReturnPart) and part.tool_name == "write_memory"
+        assert "bot_memory_write" in {tool.name for tool in info.function_tools}
+        assert "write_memory" not in {tool.name for tool in info.function_tools}
+        if not any(isinstance(part, ToolReturnPart) and part.tool_name == "bot_memory_write"
                    for message in messages for part in message.parts):
             return ModelResponse(parts=[ToolCallPart(
-                "write_memory", {"content": "The release mascot is a silver otter."}, tool_call_id="remember",
+                "bot_memory_write", {
+                    "path": "MEMORY.md", "content": "The release mascot is a silver otter.", "expected_version": None,
+                }, tool_call_id="remember",
             )])
         return ModelResponse(parts=[TextPart("The bot saved its note.")])
 

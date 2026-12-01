@@ -31,7 +31,6 @@ from pydantic_ai.workspaces import WorkspaceRef
 from pydantic_ai_harness import (
     AskUser,
     ConversationSearch,
-    Memory,
     ModalSandbox,
     Planning,
     Skills,
@@ -48,7 +47,8 @@ from . import private_instructions
 from .artifacts import artifact_capability
 from .bot_inbox_tools import BotInboxTools
 from .bot_instructions import BotInstructions
-from .bot_memory import BotMemoryStore
+from .bot_memory import BotAwareMemory, BotMemoryStore
+from .bot_memory_files import BotMemoryFiles
 from .bot_peer_tools import BotPeerTools
 from .bot_template_tools import BotTemplateTools
 from .browser import browser_capability
@@ -87,7 +87,8 @@ PACKAGE_ROOT = Path(__file__).resolve().parent / "resources"
 if not PACKAGE_ROOT.is_dir():
     PACKAGE_ROOT = Path(__file__).resolve().parents[2]
 READ_TOOLS = ["read_file", "list_files", "grep", "read_memory", "search_memory", "read_plan",
-              "search_conversation_history", "private_history_search", "private_history_read"]
+              "search_conversation_history", "private_history_search", "private_history_read",
+              "bot_memory_list", "bot_memory_read", "bot_memory_search"]
 PLAN_TOOLS = {
     "write_plan", "read_plan", "add_task", "update_task_status", "update_task_statuses",
     "remove_task", "add_subtask", "set_dependency", "get_available_tasks",
@@ -455,11 +456,12 @@ def make_agent(
                 if skills_directory == "/opt/moyai/skills" else None,
             ),
             settings_capability(database),
-            memory or Memory(
+            memory or BotAwareMemory(
                 store_resolver=lambda ctx: BotMemoryStore(database, stores.memory, ctx.deps)
                 if ctx.deps.bot is not None else stores.memory,
                 namespace=lambda ctx: ctx.deps.memory_namespace, injection_errors="raise",
             ),
+            BotMemoryFiles(database, stores),
             StepPersistence(store=stores.steps, capture_frontier=True),
             DurableConversationSearch(SnapshotHistorySource(stores.steps), scope="conversation"),
             PrivateHistoryRecall(database),

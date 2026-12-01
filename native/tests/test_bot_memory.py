@@ -9,7 +9,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.memory import MemoryOperation
 from test_bot_authority import scope
 
-from moyai.bot_memory import BOT_MEMORY_GUIDANCE, BotMemoryStore
+from moyai.bot_memory import BOT_FILES_GUIDANCE, BOT_MEMORY_GUIDANCE, BotMemoryStore
 from moyai.product_memory_store import memory_capability
 
 
@@ -90,7 +90,7 @@ async def test_product_memory_uses_sdk_bot_store_without_loading_the_senders_lib
     store, namespace = resolved.resolve_scope(ctx)
     assert isinstance(store, BotMemoryStore)
     assert namespace + "/" == store.prefix
-    assert resolved.guidance == BOT_MEMORY_GUIDANCE
+    assert resolved.guidance == BOT_MEMORY_GUIDANCE + "\n\n" + BOT_FILES_GUIDANCE
     assert resolved.get_toolset() is registered
     await store.write(store.prefix + "MEMORY.md", "Bot-only fact.", expected_version=None)
     main, _paths, _truncated, _error = await resolved._load_snapshot(ctx)

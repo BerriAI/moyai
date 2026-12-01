@@ -36,7 +36,7 @@ from pydantic_ai_harness.memory._toolset import injection_listing_limit
 from sqlalchemy import and_, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from .bot_memory import BOT_MEMORY_GUIDANCE, BOT_SHARED_MEMORY_GUIDANCE, BotMemoryStore
+from .bot_memory import BotAwareMemory, BotMemoryStore
 from .contracts import RunScope
 from .message_sources import memory_text, memory_texts, valid_memory_sources
 from .models import Message, Session, Turn, User, now
@@ -668,16 +668,8 @@ class ProductMemoryStore:
         return MemoryMutation(None, False, True)
 
 
-class ProductMemory(Memory[RunScope]):
+class ProductMemory(BotAwareMemory):
     """Keep Harness's operation identity/result while batching canonical reads."""
-
-    async def for_run(self, ctx: RunContext[RunScope]) -> Memory[RunScope]:
-        resolved = await super().for_run(ctx)
-        if ctx.deps.bot is not None:
-            resolved.guidance = (
-                BOT_SHARED_MEMORY_GUIDANCE if ctx.deps.bot.memory_scope == "bot" else BOT_MEMORY_GUIDANCE
-            )
-        return resolved
 
     @durable_operation("load_snapshot")
     async def _load_snapshot(
