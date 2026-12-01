@@ -17,6 +17,7 @@ from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart, ToolRetu
 from pydantic_ai.models.function import DeltaToolCall, FunctionModel
 from pydantic_ai.toolsets import FunctionToolset
 from temporalio import workflow
+from temporalio.api.enums.v1 import PendingActivityState
 from temporalio.client import Client
 from temporalio.common import RetryPolicy
 from temporalio.runtime import Runtime as TemporalRuntime
@@ -39,6 +40,8 @@ from moyai.worker import make_worker
 from moyai.worker_capacity import (
     BOT_INBOX_CONTROL_OPERATIONS,
     BOT_INBOX_CONTROL_ROUTING_VERSION,
+    BOT_TEMPLATE_CONTROL_OPERATIONS,
+    BOT_TEMPLATE_CONTROL_ROUTING_VERSION,
     CHAT_CONTROL_OPERATIONS,
     CHAT_CONTROL_ROUTING_VERSION,
     DOT_CONTROL_OPERATIONS,
@@ -80,7 +83,7 @@ class CapacityScenario:
                     *dot_reads,
                     ToolCallPart("shell", {
                         "command": "touch capacity-started; while [ ! -f capacity-release ]; do sleep .05; done",
-                        "timeout": 25,
+                        "timeout": 60,
                     }, tool_call_id="one-wait"),
                 ])
             return ModelResponse(parts=[ToolCallPart("wait_tool", {}, tool_call_id="one-wait")])
@@ -207,7 +210,10 @@ async def test_blocked_tool_cannot_consume_model_or_control_capacity_and_new_his
                     TurnWorkflow.run, fast.id, id=fast.workflow_id, task_queue=runtime.settings.temporal_queue,
                 )
                 try:
-                    result = await asyncio.wait_for(fast_handle.result(), 10)
+                    # Replaying every task without a workflow cache can exceed
+                    # ten seconds on CI. Assert the held tool is still running
+                    # below so this deadline is not the isolation guarantee.
+                    result = await asyncio.wait_for(fast_handle.result(), 30)
                 except TimeoutError as error:
                     pending = await fast_handle.fetch_history()
                     scheduled = [
@@ -218,6 +224,13 @@ async def test_blocked_tool_cannot_consume_model_or_control_capacity_and_new_his
                     raise AssertionError(f"Fast turn blocked after scheduling: {scheduled}") from error
                 assert result["status"] == "completed"
                 assert not scenario.release_tool.is_set()
+                pending = (await slow_handle.describe()).raw_description.pending_activities
+                toolset = "shell" if default_capabilities else "capacity"
+                assert any(
+                    item.activity_type.name == f"agent__moyai__toolset__{toolset}__call_tool"
+                    and item.state == PendingActivityState.PENDING_ACTIVITY_STATE_STARTED
+                    for item in pending
+                )
                 if default_capabilities:
                     fast_history = await fast_handle.fetch_history()
                     scheduled = {
@@ -236,6 +249,7 @@ async def test_blocked_tool_cannot_consume_model_or_control_capacity_and_new_his
                         "agent__moyai__toolset__planning__call_tool",
                         "agent__moyai__capability__moyai_dot_controls__available",
                         "agent__moyai__capability__moyai_bot_inbox__available",
+                        "agent__moyai__capability__moyai_bot_templates__draft",
                     ):
                         assert scheduled[name] == runtime.settings.temporal_queue + "-control"
                     if default_capabilities == "bot":
@@ -245,6 +259,7 @@ async def test_blocked_tool_cannot_consume_model_or_control_capacity_and_new_his
                         assert scheduled["agent__moyai__toolset__moyai_dot_controls__call_tool"] == runtime.settings.temporal_queue + "-control"
                     assert routed_marker(fast_history, DOT_CONTROL_ROUTING_VERSION)
                     assert routed_marker(fast_history, BOT_INBOX_CONTROL_ROUTING_VERSION)
+                    assert routed_marker(fast_history, BOT_TEMPLATE_CONTROL_ROUTING_VERSION)
             finally:
                 scenario.release()
             assert (await asyncio.wait_for(slow_handle.result(), 15))["status"] == "completed"
@@ -327,9 +342,12 @@ async def test_blocked_gmail_probe_uses_tool_capacity_without_blocking_chat_and_
 
 
 def test_workspace_receipt_and_no_computer_settlement_use_control_capacity():
-    for operation in (*PREPARATION_CONTROL_OPERATIONS, *BOT_INBOX_CONTROL_OPERATIONS):
+    for operation in (
+        *PREPARATION_CONTROL_OPERATIONS, *BOT_INBOX_CONTROL_OPERATIONS, *BOT_TEMPLATE_CONTROL_OPERATIONS,
+    ):
         assert activity_pool("agent__moyai" + operation) == "control"
     assert activity_pool("agent__moyai__toolset__moyai_bot_inbox__call_tool") == "tools"
+    assert activity_pool("agent__moyai__toolset__moyai_bot_templates__call_tool") == "tools"
     assert activity_pool("agent__moyai__capability__moyai_private_instructions__load") == "control"
     assert activity_pool("agent__moyai__capability__moyai_commentary__save") == "control"
     assert activity_pool("agent__moyai__toolset__planning__call_tool") == "control"
@@ -413,6 +431,7 @@ async def test_histories_with_either_prior_dot_availability_patch_replay(runtime
     (("__capability__moyai_dot_instructions__load",), True, True),
     (DOT_CONTROL_OPERATIONS, True, False),
     (BOT_INBOX_CONTROL_OPERATIONS, True, True),
+    (BOT_TEMPLATE_CONTROL_OPERATIONS, True, True),
 ])
 async def test_existing_split_chat_control_history_replays_before_and_after_completion(
     runtime, actor, monkeypatch, operations, has_control_marker, has_dot_marker,
@@ -463,6 +482,9 @@ async def test_existing_split_chat_control_history_replays_before_and_after_comp
             assert routed_marker(history, DOT_CONTROL_ROUTING_VERSION) is has_dot_marker
             assert routed_marker(history, BOT_INBOX_CONTROL_ROUTING_VERSION) is (
                 operations != BOT_INBOX_CONTROL_OPERATIONS
+            )
+            assert routed_marker(history, BOT_TEMPLATE_CONTROL_ROUTING_VERSION) is (
+                operations != BOT_TEMPLATE_CONTROL_OPERATIONS
             )
         calls = scenario.model_calls
         await Replayer(
