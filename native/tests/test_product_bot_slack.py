@@ -11,14 +11,15 @@ import test_product_authority as authority
 from fastapi import HTTPException
 from pydantic_ai import Conversation, ConversationTypeAdapter, DeferredToolRequests
 from pydantic_ai.messages import ToolCallPart
-from sqlalchemy import select, text, update
+from sqlalchemy import delete, select, text, update
 from test_bot_execution import authorize
 from test_bot_slack_inputs import intake, message
 from test_bot_slack_installations import installed, slack_sdk
 from test_delegated_sessions import finish
 
+from moyai.bot_models import BotSharedCoordinator
 from moyai.bot_slack_delivery import BotSlackDelivery
-from moyai.bot_slack_models import BotSlackThread
+from moyai.bot_slack_models import BotSlackSubscription, BotSlackThread, BotSlackTurnRoute
 from moyai.delegation import DelegationService
 from moyai.models import Delivery, ProductTurnAuthority, Turn, User
 
@@ -144,8 +145,12 @@ async def test_refreshing_same_healthy_slack_profile_preserves_original_authorit
     assert after == before
 
 
-async def test_postgres_concurrent_envelopes_keep_one_attributed_native_turn(linked_bot):
+@pytest.mark.parametrize("legacy", [True, False])
+async def test_postgres_concurrent_envelopes_keep_one_attributed_native_turn(linked_bot, legacy):
     ctx = linked_bot
+    if legacy:
+        async with ctx.product.database.sessions.begin() as db:
+            await db.execute(delete(BotSharedCoordinator).where(BotSharedCoordinator.bot_id == ctx.bot.bot_id))
     first = await intake(ctx.product.database, ctx.bot.bot_id, message(kind="message", channel="DIRECT01"))
     second = await intake(ctx.product.database, ctx.bot.bot_id, message(
         kind="message", channel="DIRECT01", event_id="EvSECOND",
@@ -156,7 +161,9 @@ async def test_postgres_concurrent_envelopes_keep_one_attributed_native_turn(lin
     assert len({turn.id for turn in results}) == 1
     async with ctx.product.database.sessions() as db:
         assert len(list(await db.scalars(select(Turn)))) == 1
-        assert len(list(await db.scalars(select(BotSlackThread)))) == 1
+        model = BotSlackThread if legacy else BotSlackSubscription
+        assert len(list(await db.scalars(select(model)))) == 1
+        assert len(list(await db.scalars(select(BotSlackTurnRoute)))) == (0 if legacy else 1)
 
 
 @pytest.mark.parametrize("change", ["unchanged", "canonical_role", "source_profile"])
