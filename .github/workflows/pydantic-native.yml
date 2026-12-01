@@ -48,11 +48,10 @@ jobs:
   tests:
     name: Native tests (${{ matrix.shard }}/12)
     runs-on: ubuntu-latest
-    # Each shard has its own runner and Postgres service. Keep the cold-run
-    # allowance while measuring shard balance with durations and JUnit reports.
-    # Eight shards now reach the limit during schema qualification or upload.
-    # Twelve retain the full suite and leave room for cold runners and teardown.
-    timeout-minutes: 30
+    # Each shard has its own runner and Postgres service. Expanded schema checks
+    # now take completed shards 26–28 minutes; four still hit 30 on a rerun.
+    # Keep every case and allow cold runners, remaining checks and report upload.
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:

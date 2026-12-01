@@ -96,3 +96,46 @@ def test_disabled_backend_keeps_existing_installations_free_of_sandbox_permissio
                    for obj in objects)
     config = named(objects, "ConfigMap", "test-moyai-config")["data"]
     assert "KUBERNETES_SANDBOX_IMAGE" not in config
+
+
+def test_external_fleet_preserves_ingress_and_binds_only_the_named_trusted_fleet():
+    objects = sandboxes(
+        "--set", "application.mode=externalFleets",
+        "--set", "application.fleetIngress=stable-ingress",
+        "--set", "kubernetesSandbox.externalFleet=qualified-fleet",
+        "--set", "serviceAccount.create=false",
+        "--set", "serviceAccount.name=fleet-runtime",
+    )
+    assert not any(o["kind"] == "Deployment" and o["metadata"]["name"] == "sandbox-moyai" for o in objects)
+    assert not any(o["kind"] == "ServiceAccount" for o in objects)
+    service = named(objects, "Service", "sandbox-moyai")
+    assert service["spec"]["selector"] == {"moyai.ai/ingress": "stable-ingress"}
+    allowed, = named(objects, "NetworkPolicy", "sandbox-moyai-computers")["spec"]["ingress"][0]["from"]
+    assert allowed == {
+        "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "default"}},
+        "podSelector": {
+            "matchLabels": {"moyai.ai/fleet": "qualified-fleet"},
+            "matchExpressions": [{"key": "moyai.ai/role", "operator": "In",
+                                  "values": ["api", "broker", "coordinator", "worker"]}],
+        },
+    }
+    for kind, name in (
+        ("RoleBinding", "sandbox-moyai-computers"),
+        ("ClusterRoleBinding", "default-sandbox-moyai-sandbox-runtime"),
+    ):
+        assert named(objects, kind, name)["subjects"] == [
+            {"kind": "ServiceAccount", "name": "fleet-runtime", "namespace": "default"},
+        ]
+    assert named(objects, "ConfigMap", "sandbox-moyai-config")["data"]["SANDBOX_PROVIDER"] == "kubernetes"
+
+
+@pytest.mark.parametrize("fleet", ["", "UpperCase", "a/b", "a" * 65])
+def test_external_fleet_cannot_render_with_an_ambiguous_identity(fleet):
+    with pytest.raises(subprocess.CalledProcessError):
+        sandboxes("--set", "application.mode=externalFleets", "--set", "application.fleetIngress=stable-ingress",
+                  "--set-string", "kubernetesSandbox.externalFleet=" + fleet)
+
+
+def test_single_pod_cannot_select_an_unrelated_fleet_for_sandbox_network_access():
+    with pytest.raises(subprocess.CalledProcessError):
+        sandboxes("--set", "kubernetesSandbox.externalFleet=unrelated")

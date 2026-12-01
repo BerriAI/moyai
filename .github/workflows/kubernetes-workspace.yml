@@ -1,0 +1,75 @@
+name: Kubernetes workspace
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  workspace:
+    uses: ./.github/workflows/kubernetes-workspace-build.yml
+    permissions:
+      contents: read
+    with:
+      publish: false
+  publish-platforms:
+    needs: workspace
+    if: github.repository == 'BerriAI/moyai' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    uses: ./.github/workflows/kubernetes-workspace-build.yml
+    permissions:
+      contents: read
+      packages: write
+    with:
+      publish: true
+  publish:
+    needs: publish-platforms
+    if: github.repository == 'BerriAI/moyai' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: docker/setup-buildx-action@v3.12.0
+      - uses: actions/download-artifact@v4.3.0
+        with:
+          pattern: kubernetes-workspace-platform-*
+          path: /tmp/platforms
+          merge-multiple: true
+      - uses: docker/login-action@v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish and verify the immutable multi-platform index
+        run: |
+          python - <<'PY'
+          import hashlib, json, os, subprocess, urllib.request
+          from pathlib import Path
+          platforms = [json.loads(Path("/tmp/platforms", arch + ".json").read_text()) for arch in ("amd64", "arm64")]
+          assert all(p["source_sha"] == os.environ["GITHUB_SHA"] and p["smoke"] == "passed" for p in platforms)
+          tag = "ghcr.io/berriai/moyai:kubernetes-workspace-sha-" + os.environ["GITHUB_SHA"]
+          subprocess.run(["docker", "buildx", "imagetools", "create", "--tag", tag, *[p["image"] for p in platforms]], check=True)
+          with urllib.request.urlopen("https://ghcr.io/token?service=ghcr.io&scope=repository:berriai/moyai:pull", timeout=30) as response:
+              token = json.load(response)["token"]
+          req = urllib.request.Request("https://ghcr.io/v2/berriai/moyai/manifests/" + tag.split(":")[1], headers={
+              "Authorization": "Bearer " + token, "Accept": "application/vnd.oci.image.index.v1+json",
+          })
+          with urllib.request.urlopen(req, timeout=30) as response:
+              anonymous = response.read()
+              digest = response.headers["Docker-Content-Digest"]
+          assert "sha256:" + hashlib.sha256(anonymous).hexdigest() == digest
+          manifests = json.loads(anonymous)["manifests"]
+          assert {(m["platform"]["os"], m["platform"]["architecture"]) for m in manifests} == {("linux", "amd64"), ("linux", "arm64")}
+          assert {m["digest"] for m in manifests} == {p["image"].split("@")[1] for p in platforms}
+          Path("/tmp/release").mkdir()
+          receipt = {"source_sha": os.environ["GITHUB_SHA"], "image": "ghcr.io/berriai/moyai@" + digest,
+                     "platforms": platforms, "anonymous_pull": "passed"}
+          Path("/tmp/release/workspace.json").write_text(json.dumps(receipt, indent=2) + "\n")
+          print(json.dumps(receipt))
+          PY
+      - uses: actions/upload-artifact@v4.6.2
+        with:
+          name: kubernetes-workspace-release
+          path: /tmp/release

@@ -46,6 +46,10 @@ kubernetesSandbox:
   # Empty selects <release>-moyai-sandboxes.
   namespace: ""
   createNamespace: true
+  # Required in externalFleets mode: exact moyai.ai/fleet label of trusted roles.
+  # Their controller must mount the projected token described in the sandbox guide.
+  # serviceAccount.name must match the fleet's existing application account.
+  externalFleet: ""
   # Full workspace image reference including @sha256:... (not the Moyai app image).
   image: ""
   architecture: amd64

@@ -87,9 +87,18 @@ spec:
         - namespaceSelector:
             matchLabels: {kubernetes.io/metadata.name: {{ .Release.Namespace | quote }}}
           podSelector:
+            {{- if eq .Values.application.mode "externalFleets" }}
+            matchLabels:
+              moyai.ai/fleet: {{ .Values.kubernetesSandbox.externalFleet | quote }}
+            matchExpressions:
+              - key: moyai.ai/role
+                operator: In
+                values: [api, broker, coordinator, worker]
+            {{- else }}
             matchLabels:
               app.kubernetes.io/instance: {{ .Release.Name | quote }}
               app.kubernetes.io/component: moyai
+            {{- end }}
       ports: [{protocol: TCP, port: 8443}]
   egress:
     - to:

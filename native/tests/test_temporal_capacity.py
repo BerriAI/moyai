@@ -29,6 +29,10 @@ from test_dot_sync import later, seeded
 from moyai.activities import ACTIVITIES
 from moyai.agent import HarnessActivityContext, make_agent
 from moyai.bot_contracts import BotCreate
+from moyai.context import SessionContext
+from moyai.context.github import GitHubRepositories
+from moyai.context.session import LOCAL_CONTEXT_VERSION
+from moyai.context.slack import SlackThread
 from moyai.contracts import NewMessage, NewSession, RunScope
 from moyai.execution import ExecutionAuthority
 from moyai.preferences.settings_runtime import SETTINGS_ACTIVITIES, SETTINGS_WORKFLOWS
@@ -39,6 +43,8 @@ from moyai.worker import make_worker
 from moyai.worker_capacity import (
     BOT_INBOX_CONTROL_OPERATIONS,
     BOT_INBOX_CONTROL_ROUTING_VERSION,
+    BOT_TEMPLATE_CONTROL_OPERATIONS,
+    BOT_TEMPLATE_CONTROL_ROUTING_VERSION,
     CHAT_CONTROL_OPERATIONS,
     CHAT_CONTROL_ROUTING_VERSION,
     DOT_CONTROL_OPERATIONS,
@@ -126,6 +132,10 @@ class CapacityScenario:
             runtime.agent, runtime.durability = make_agent(
                 runtime.settings, runtime.database, runtime.stores, runtime.objects,
                 models=runtime.models, workspace=LocalWorkspace(self.computer),
+                product_capabilities=[SessionContext(sources=[
+                    GitHubRepositories(AsyncMock(side_effect=AssertionError("No repository is selected."))),
+                    SlackThread(AsyncMock(side_effect=AssertionError("This is not a Slack turn."))),
+                ])],
             )
             return
         runtime.durability = TemporalDurability(
@@ -236,8 +246,12 @@ async def test_blocked_tool_cannot_consume_model_or_control_capacity_and_new_his
                         "agent__moyai__toolset__planning__call_tool",
                         "agent__moyai__capability__moyai_dot_controls__available",
                         "agent__moyai__capability__moyai_bot_inbox__available",
+                        "agent__moyai__capability__moyai_bot_templates__draft",
+                        "agent__moyai__capability__moyai_session_context__render_local",
                     ):
                         assert scheduled[name] == runtime.settings.temporal_queue + "-control"
+                    assert routed_marker(fast_history, BOT_TEMPLATE_CONTROL_ROUTING_VERSION)
+                    assert routed_marker(fast_history, LOCAL_CONTEXT_VERSION)
                     if default_capabilities == "bot":
                         assert scheduled["agent__moyai__capability__moyai_bot_instructions__load"] == runtime.settings.temporal_queue + "-control"
                         assert routed_marker(fast_history, PREPARATION_CONTROL_ROUTING_VERSION)
@@ -327,9 +341,14 @@ async def test_blocked_gmail_probe_uses_tool_capacity_without_blocking_chat_and_
 
 
 def test_workspace_receipt_and_no_computer_settlement_use_control_capacity():
-    for operation in (*PREPARATION_CONTROL_OPERATIONS, *BOT_INBOX_CONTROL_OPERATIONS):
+    for operation in (
+        *PREPARATION_CONTROL_OPERATIONS, *BOT_INBOX_CONTROL_OPERATIONS, *BOT_TEMPLATE_CONTROL_OPERATIONS,
+    ):
         assert activity_pool("agent__moyai" + operation) == "control"
     assert activity_pool("agent__moyai__toolset__moyai_bot_inbox__call_tool") == "tools"
+    assert activity_pool("agent__moyai__toolset__moyai_bot_templates__call_tool") == "tools"
+    assert activity_pool("agent__moyai__capability__moyai_session_context__render") == "tools"
+    assert activity_pool("agent__moyai__capability__moyai_session_context__render_local") == "control"
     assert activity_pool("agent__moyai__capability__moyai_private_instructions__load") == "control"
     assert activity_pool("agent__moyai__capability__moyai_commentary__save") == "control"
     assert activity_pool("agent__moyai__toolset__planning__call_tool") == "control"
@@ -413,6 +432,7 @@ async def test_histories_with_either_prior_dot_availability_patch_replay(runtime
     (("__capability__moyai_dot_instructions__load",), True, True),
     (DOT_CONTROL_OPERATIONS, True, False),
     (BOT_INBOX_CONTROL_OPERATIONS, True, True),
+    (BOT_TEMPLATE_CONTROL_OPERATIONS, True, True),
 ])
 async def test_existing_split_chat_control_history_replays_before_and_after_completion(
     runtime, actor, monkeypatch, operations, has_control_marker, has_dot_marker,
@@ -464,11 +484,56 @@ async def test_existing_split_chat_control_history_replays_before_and_after_comp
             assert routed_marker(history, BOT_INBOX_CONTROL_ROUTING_VERSION) is (
                 operations != BOT_INBOX_CONTROL_OPERATIONS
             )
+            assert routed_marker(history, BOT_TEMPLATE_CONTROL_ROUTING_VERSION) is (
+                operations != BOT_TEMPLATE_CONTROL_OPERATIONS
+            )
         calls = scenario.model_calls
         await Replayer(
             workflows=[TurnWorkflow], plugins=[PydanticAIPlugin()], data_converter=converter,
             interceptors=[ActivityCapacity()],
         ).replay_workflow(completed)
+        assert scenario.model_calls == calls
+
+
+async def test_existing_session_context_history_replays_before_and_after_completion(runtime, actor, monkeypatch):
+    scenario = CapacityScenario()
+    scenario.install(runtime, default_capabilities=True)
+    runtime.settings.temporal_workflow_cache_size = 0
+    turn = await queued(runtime, actor, "slow", dot=True)
+    converter = encrypted_converter(runtime.security, runtime.objects)
+    async with await WorkflowEnvironment.start_local(
+        plugins=[PydanticAIPlugin()], data_converter=converter,
+    ) as environment:
+        runtime.client = environment.client
+        with monkeypatch.context() as prior:
+            # The previous capability always called the original render activity.
+            prior.setattr(SessionContext, "get_instructions", lambda self: self.render_sources)
+            async with make_worker(runtime):
+                handle = await runtime.client.start_workflow(
+                    TurnWorkflow.run, turn.id, id=turn.workflow_id, task_queue=runtime.settings.temporal_queue,
+                )
+                try:
+                    await asyncio.wait_for(scenario.wait_started(), 15)
+                    pending = await handle.fetch_history()
+                finally:
+                    scenario.release()
+                assert (await asyncio.wait_for(handle.result(), 15))["status"] == "completed"
+                completed = await handle.fetch_history()
+        calls = scenario.model_calls
+        for history in (pending, completed):
+            assert not routed_marker(history, LOCAL_CONTEXT_VERSION)
+            assert any(
+                event.HasField("activity_task_scheduled_event_attributes")
+                and event.activity_task_scheduled_event_attributes.activity_type.name.endswith(
+                    "__moyai_session_context__render",
+                )
+                and event.activity_task_scheduled_event_attributes.task_queue.name.endswith("-tools")
+                for event in history.events
+            )
+            await Replayer(
+                workflows=[TurnWorkflow], plugins=[PydanticAIPlugin()], data_converter=converter,
+                interceptors=[ActivityCapacity()],
+            ).replay_workflow(history)
         assert scenario.model_calls == calls
 
 
