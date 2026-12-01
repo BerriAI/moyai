@@ -1,4 +1,4 @@
-import { appPath } from "./api"
+import { appPath, internalPath } from "./api"
 import { SlackMessage } from "./messages/slack-content"
 import React, { useCallback, useEffect, useId, useLayoutEffect, useReducer, useRef, useState } from "react"
 import { createRoot } from "react-dom/client"
@@ -63,6 +63,7 @@ import { DotFollowing, DotWelcome, usePersonalDot } from "./messages/personal-do
 import type { DotView } from "./generated/api"
 
 const ComputerPanel = React.lazy(() => import("./workspace/computer").then(module => ({ default: module.ComputerPanel })))
+const PublicTemplateLanding = React.lazy(() => import("./bots/bot-template-public").then(module => ({ default: module.PublicTemplateLanding })))
 const SettingsPage = React.lazy(() => import("./settings/settings").then(module => ({ default: module.SettingsPage })))
 const BotsPage = React.lazy(() => import("./bots/bots").then(module => ({ default: module.BotsPage })))
 const ProductHistory = React.lazy(() => import("./history/product-history").then(module => ({ default: module.ProductHistory })))
@@ -1012,4 +1013,6 @@ function ActivityRow({ item }: { item: ActivityEvent }) {
 
 
 initializeAppearance()
-createRoot(document.getElementById("root")!).render(<App />)
+createRoot(document.getElementById("root")!).render(internalPath(location.pathname) === "/bot-template"
+  ? <React.Suspense fallback={<div className="center" role="status">Opening template…</div>}><PublicTemplateLanding /></React.Suspense>
+  : <App />)

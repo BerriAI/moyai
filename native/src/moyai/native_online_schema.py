@@ -67,6 +67,7 @@ DOT_GMAIL_WATCH_VERSION = "2026-11-30-dot-gmail-watch-v47"
 BOT_ACCESS_REQUEST_VERSION = "2026-11-30-bot-access-requests-v48"
 BOT_PEER_VERSION = "2026-11-30-bot-peers-v49"
 BOT_PEER_REQUEST_VERSION = "2026-11-30-bot-peer-requests-v50"
+BOT_TEMPLATE_VERSION = "2026-11-30-bot-templates-v51"
 LEDGER = "moyai_native_online_migrations"
 ADDED = frozenset({"moyai_goals", "moyai_goal_turns", "moyai_goal_receipts"})
 PARENTS = ("moyai_sessions", "moyai_turns", "moyai_users")
@@ -747,6 +748,34 @@ def _bot_peer_request_tables(metadata: MetaData, schema: str) -> None:
     )
 
 
+def _bot_template_tables(metadata: MetaData, schema: str) -> None:
+    Table(
+        "moyai_bot_templates", metadata,
+        Column("id", String(36), primary_key=True),
+        Column("owner_id", String(512), ForeignKey(f"{schema}.moyai_users.id"), nullable=False, index=True),
+        Column("source_bot_id", String(36), ForeignKey(f"{schema}.moyai_bots.id"), nullable=False, index=True),
+        Column("turn_id", String(36), ForeignKey(f"{schema}.moyai_turns.id"), nullable=False, unique=True),
+        Column("request_key", String(100), nullable=False),
+        Column("request_fingerprint", String(64), nullable=False),
+        Column("visibility", String(20), nullable=False, index=True),
+        Column("content", Text, nullable=True),
+        Column("generated_fingerprint", String(64), nullable=True),
+        Column("revision", Integer, nullable=False),
+        Column("created_at", String(40), nullable=False),
+        Column("updated_at", String(40), nullable=False, index=True),
+        UniqueConstraint("owner_id", "request_key", name="bot_template_request_identity"), schema=schema,
+    )
+    Table(
+        "moyai_bot_template_changes", metadata,
+        Column("template_id", String(36), ForeignKey(f"{schema}.moyai_bot_templates.id"), primary_key=True),
+        Column("revision", Integer, primary_key=True, autoincrement=False),
+        Column("actor_id", String(512), ForeignKey(f"{schema}.moyai_users.id"), nullable=False),
+        Column("action", String(30), nullable=False),
+        Column("detail", Text, nullable=False),
+        Column("created_at", String(40), nullable=False), schema=schema,
+    )
+
+
 EXPANSIONS = (
     Expansion(FROM_VERSION, TO_VERSION, ADDED, (), _goal_tables),
     Expansion(TO_VERSION, AUTOMATION_CHAT_VERSION, frozenset({"moyai_product_automation_turns"}), (),
@@ -811,6 +840,8 @@ EXPANSIONS = (
               frozenset({"moyai_bot_peer_grants"}), (), _bot_peer_tables),
     Expansion(BOT_PEER_VERSION, BOT_PEER_REQUEST_VERSION,
               frozenset({"moyai_bot_peer_requests"}), (), _bot_peer_request_tables),
+    Expansion(BOT_PEER_REQUEST_VERSION, BOT_TEMPLATE_VERSION,
+              frozenset({"moyai_bot_templates", "moyai_bot_template_changes"}), (), _bot_template_tables),
 )
 
 

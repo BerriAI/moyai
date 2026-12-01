@@ -28,6 +28,8 @@ import { BotWorkOverview } from "./bot-work-overview"
 import { BotDeleteButton } from "./bot-delete"
 import { CreateBotDialog } from "./bot-create"
 import { BotTemplates } from "./bot-templates"
+import { DraftBotTemplate, SavedBotTemplate } from "./bot-template-share"
+import { PublicBotTemplate, templateToken } from "./bot-template-public"
 import { BotInboxPage } from "./bot-inbox"
 import { BotAccessNotification, BotAccessRequestPage, BotAccessRequestsPage, BotAccessReviewList } from "./bot-access-requests"
 import slackLogo from "../assets/slack-logo.svg"
@@ -46,7 +48,12 @@ export function BotsPage({ route, userId, renderConversation }: { route: string;
   if (route.split("?")[0] === "bots/requests") return <BotAccessRequestsPage userId={userId} />
   if (route.split("?")[0] === "bots/work") return <BotWorkOverview route={route} />
   if (route.split("?")[0] === "bots/inbox") return <BotInboxPage route={route} />
-  if (route.split("/")[1] === "templates") return <BotTemplates key={route} templateId={route.split("/")[2]} />
+  if (route.split("/")[1] === "templates") {
+    const [, , kind, id] = route.split("/")
+    if (kind === "library" && id) return <SavedBotTemplate key={route} templateId={id} />
+    if (kind === "public") return <PublicBotTemplate key={route} token={templateToken(id ?? "")} authenticated />
+    return <BotTemplates key={route} templateId={kind} />
+  }
   const [, botId, page = "chat"] = route.split("?")[0].split("/")
   return botId
     ? <BotPage key={botId} botId={botId} page={page} route={route} userId={userId} renderConversation={renderConversation} />
@@ -195,7 +202,7 @@ function BotPage({ botId, page, route, userId, renderConversation }: { botId: st
             : bot.permissions.can_share
               ? <BotSharingPage key={`${botId}:sharing`} bot={bot} userId={userId} onChanged={read.refresh} onAccessLost={read.clear} />
               : <p role="alert">You do not have permission to manage this bot’s sharing.</p>}</>
-        : <BotGeneral key={`${botId}:general`} bot={bot} onChanged={read.refresh} onAccessLost={read.clear} />}
+        : <BotGeneral key={`${botId}:general`} bot={bot} userId={userId} onChanged={read.refresh} onAccessLost={read.clear} />}
     </div></div>
   </section>
 }
@@ -279,12 +286,13 @@ function BotConnectionForm({ access, onSaved, onClose, onAccessLost }: {
   </form>
 }
 
-function BotGeneral({ bot, onChanged, onAccessLost }: { bot: BotSummary; onChanged: () => void; onAccessLost: () => void }) {
+function BotGeneral({ bot, userId, onChanged, onAccessLost }: { bot: BotSummary; userId: string; onChanged: () => void; onAccessLost: () => void }) {
   return <>
     <div className="bot-hero"><BotAvatar avatar={bot.avatar} /><h2>{bot.name}</h2><p>{bot.description}</p></div>
     <div className="bot-overview-row"><Users size={18} /><span>{bot.shared ? "Shared with other people" : "Private to the creator"}</span>
       {bot.permissions.can_share && <Button variant="ghost" onClick={() => openBot(bot.id, "sharing")}>Manage sharing<ChevronRight /></Button>}</div>
     {bot.permissions.can_configure && <BotGeneralEditor bot={bot} onChanged={onChanged} onAccessLost={onAccessLost} />}
+    {bot.owner_id === userId && <DraftBotTemplate bot={bot} onAccessLost={onAccessLost} />}
     <BotDeleteButton bot={bot} onChanged={onChanged} onAccessLost={onAccessLost} />
   </>
 }

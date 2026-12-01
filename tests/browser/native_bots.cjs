@@ -57,6 +57,7 @@ async function open(t, route = "bots/bot-one/general", width = 1440, theme = "da
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));
   t.after(() => assert.deepEqual(errors, []));
+  await page.route(/\/api\/bot-templates(?:\?|$)/, request => request.fulfill({ json: { items: [], next_before: null } }));
   await page.route(/\/api\/bot-work(?:\?|$)/, async request => {
     const url = new URL(request.request().url());
     state.overviewRequests.push(Object.fromEntries(url.searchParams));

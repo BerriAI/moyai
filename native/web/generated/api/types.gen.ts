@@ -4296,6 +4296,278 @@ export type BotSummary = {
 };
 
 /**
+ * BotTemplateChanged
+ */
+export type BotTemplateChanged = {
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Revision
+     */
+    revision: number;
+    /**
+     * Visibility
+     */
+    visibility: 'private' | 'organization' | 'deleted';
+};
+
+/**
+ * BotTemplateContent
+ */
+export type BotTemplateContent = {
+    /**
+     * Avatar
+     */
+    avatar: 'moyai' | 'spark' | 'code' | 'compass';
+    /**
+     * Description
+     */
+    description: string;
+    /**
+     * Instructions
+     */
+    instructions: string;
+    /**
+     * Name
+     */
+    name: string;
+};
+
+/**
+ * BotTemplateControl
+ */
+export type BotTemplateControl = {
+    /**
+     * Acknowledge Content
+     */
+    acknowledge_content?: boolean;
+    /**
+     * Action
+     */
+    action: 'share' | 'unshare' | 'delete';
+    /**
+     * Revision
+     */
+    revision: number;
+};
+
+/**
+ * BotTemplateEdit
+ */
+export type BotTemplateEdit = {
+    /**
+     * Avatar
+     */
+    avatar?: 'moyai' | 'spark' | 'code' | 'compass';
+    /**
+     * Description
+     */
+    description: string;
+    /**
+     * Instructions
+     */
+    instructions: string;
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * Revision
+     */
+    revision: number;
+};
+
+/**
+ * BotTemplateLink
+ */
+export type BotTemplateLink = {
+    /**
+     * Author Name
+     */
+    author_name: string;
+    /**
+     * Token
+     */
+    token: string;
+};
+
+/**
+ * BotTemplateLinkCopy
+ */
+export type BotTemplateLinkCopy = {
+    /**
+     * Avatar
+     */
+    avatar?: 'moyai' | 'spark' | 'code' | 'compass';
+    /**
+     * Description
+     */
+    description?: string;
+    /**
+     * Instructions
+     */
+    instructions?: string;
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * Request Key
+     */
+    request_key: string;
+    /**
+     * Token
+     */
+    token: string;
+};
+
+/**
+ * BotTemplateLinkCreate
+ */
+export type BotTemplateLinkCreate = {
+    /**
+     * Acknowledge Public
+     */
+    acknowledge_public?: boolean;
+    /**
+     * Revision
+     */
+    revision: number;
+};
+
+/**
+ * BotTemplateLinkRead
+ */
+export type BotTemplateLinkRead = {
+    /**
+     * Token
+     */
+    token: string;
+};
+
+/**
+ * BotTemplatePage
+ */
+export type BotTemplatePage = {
+    /**
+     * Items
+     */
+    items: Array<BotTemplateView>;
+    /**
+     * Next Before
+     */
+    next_before: string | null;
+};
+
+/**
+ * BotTemplateRename
+ */
+export type BotTemplateRename = {
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * Revision
+     */
+    revision: number;
+};
+
+/**
+ * BotTemplateSnapshot
+ */
+export type BotTemplateSnapshot = {
+    /**
+     * Author Name
+     */
+    author_name: string;
+    content: BotTemplateContent;
+    /**
+     * Created At
+     */
+    created_at: string;
+    /**
+     * Version
+     */
+    version: 1;
+};
+
+/**
+ * BotTemplateStart
+ */
+export type BotTemplateStart = {
+    /**
+     * Request Key
+     */
+    request_key: string;
+    /**
+     * Revision
+     */
+    revision: number;
+};
+
+/**
+ * BotTemplateView
+ */
+export type BotTemplateView = {
+    /**
+     * Author Name
+     */
+    author_name: string;
+    /**
+     * Can Delete
+     */
+    can_delete: boolean;
+    /**
+     * Can Edit
+     */
+    can_edit: boolean;
+    /**
+     * Can Publish
+     */
+    can_publish: boolean;
+    /**
+     * Can Rename
+     */
+    can_rename: boolean;
+    content: BotTemplateContent | null;
+    /**
+     * Created At
+     */
+    created_at: string;
+    /**
+     * Draft Status
+     */
+    draft_status: 'drafting' | 'ready' | 'needs_attention';
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Publication Blocked
+     */
+    publication_blocked: string | null;
+    /**
+     * Revision
+     */
+    revision: number;
+    /**
+     * Source Bot Id
+     */
+    source_bot_id: string | null;
+    /**
+     * Updated At
+     */
+    updated_at: string;
+    /**
+     * Visibility
+     */
+    visibility: 'private' | 'organization';
+};
+
+/**
  * BotUsage
  */
 export type BotUsage = {
@@ -14859,6 +15131,219 @@ export type ListBotPeerAccessRequestsResponses = {
 
 export type ListBotPeerAccessRequestsResponse = ListBotPeerAccessRequestsResponses[keyof ListBotPeerAccessRequestsResponses];
 
+export type ListBotTemplatesData = {
+    body?: never;
+    path?: never;
+    query?: {
+        /**
+         * View
+         */
+        view?: 'all' | 'mine' | 'organization';
+        /**
+         * Before
+         */
+        before?: string | null;
+        /**
+         * Limit
+         */
+        limit?: number;
+    };
+    url: '/api/bot-templates';
+};
+
+export type ListBotTemplatesErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ListBotTemplatesError = ListBotTemplatesErrors[keyof ListBotTemplatesErrors];
+
+export type ListBotTemplatesResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotTemplatePage;
+};
+
+export type ListBotTemplatesResponse = ListBotTemplatesResponses[keyof ListBotTemplatesResponses];
+
+export type CopyPublicBotTemplateData = {
+    body: BotTemplateLinkCopy;
+    path?: never;
+    query?: never;
+    url: '/api/bot-templates/copy-public';
+};
+
+export type CopyPublicBotTemplateErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type CopyPublicBotTemplateError = CopyPublicBotTemplateErrors[keyof CopyPublicBotTemplateErrors];
+
+export type CopyPublicBotTemplateResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotSettings;
+};
+
+export type CopyPublicBotTemplateResponse = CopyPublicBotTemplateResponses[keyof CopyPublicBotTemplateResponses];
+
+export type GetBotTemplateData = {
+    body?: never;
+    path: {
+        /**
+         * Template Id
+         */
+        template_id: string;
+    };
+    query?: never;
+    url: '/api/bot-templates/{template_id}';
+};
+
+export type GetBotTemplateErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type GetBotTemplateError = GetBotTemplateErrors[keyof GetBotTemplateErrors];
+
+export type GetBotTemplateResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotTemplateView;
+};
+
+export type GetBotTemplateResponse = GetBotTemplateResponses[keyof GetBotTemplateResponses];
+
+export type EditBotTemplateData = {
+    body: BotTemplateEdit;
+    path: {
+        /**
+         * Template Id
+         */
+        template_id: string;
+    };
+    query?: never;
+    url: '/api/bot-templates/{template_id}';
+};
+
+export type EditBotTemplateErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type EditBotTemplateError = EditBotTemplateErrors[keyof EditBotTemplateErrors];
+
+export type EditBotTemplateResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotTemplateView;
+};
+
+export type EditBotTemplateResponse = EditBotTemplateResponses[keyof EditBotTemplateResponses];
+
+export type ControlBotTemplateData = {
+    body: BotTemplateControl;
+    path: {
+        /**
+         * Template Id
+         */
+        template_id: string;
+    };
+    query?: never;
+    url: '/api/bot-templates/{template_id}/control';
+};
+
+export type ControlBotTemplateErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ControlBotTemplateError = ControlBotTemplateErrors[keyof ControlBotTemplateErrors];
+
+export type ControlBotTemplateResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotTemplateChanged;
+};
+
+export type ControlBotTemplateResponse = ControlBotTemplateResponses[keyof ControlBotTemplateResponses];
+
+export type RenameBotTemplateData = {
+    body: BotTemplateRename;
+    path: {
+        /**
+         * Template Id
+         */
+        template_id: string;
+    };
+    query?: never;
+    url: '/api/bot-templates/{template_id}/name';
+};
+
+export type RenameBotTemplateErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type RenameBotTemplateError = RenameBotTemplateErrors[keyof RenameBotTemplateErrors];
+
+export type RenameBotTemplateResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotTemplateView;
+};
+
+export type RenameBotTemplateResponse = RenameBotTemplateResponses[keyof RenameBotTemplateResponses];
+
+export type PublishBotTemplateLinkData = {
+    body: BotTemplateLinkCreate;
+    path: {
+        /**
+         * Template Id
+         */
+        template_id: string;
+    };
+    query?: never;
+    url: '/api/bot-templates/{template_id}/public-link';
+};
+
+export type PublishBotTemplateLinkErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type PublishBotTemplateLinkError = PublishBotTemplateLinkErrors[keyof PublishBotTemplateLinkErrors];
+
+export type PublishBotTemplateLinkResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotTemplateLink;
+};
+
+export type PublishBotTemplateLinkResponse = PublishBotTemplateLinkResponses[keyof PublishBotTemplateLinkResponses];
+
 export type ListBotOverviewData = {
     body?: never;
     path?: never;
@@ -16422,6 +16907,36 @@ export type GetBotSlackSetupResponses = {
 };
 
 export type GetBotSlackSetupResponse = GetBotSlackSetupResponses[keyof GetBotSlackSetupResponses];
+
+export type DraftBotTemplateData = {
+    body: BotTemplateStart;
+    path: {
+        /**
+         * Bot Id
+         */
+        bot_id: string;
+    };
+    query?: never;
+    url: '/api/bots/{bot_id}/template-drafts';
+};
+
+export type DraftBotTemplateErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type DraftBotTemplateError = DraftBotTemplateErrors[keyof DraftBotTemplateErrors];
+
+export type DraftBotTemplateResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotTemplateView;
+};
+
+export type DraftBotTemplateResponse = DraftBotTemplateResponses[keyof DraftBotTemplateResponses];
 
 export type GetBotUsageData = {
     body?: never;
@@ -19117,6 +19632,31 @@ export type FileApiProductSkillsSkillIdFilesPathGetResponses = {
      */
     200: unknown;
 };
+
+export type PreviewBotTemplateLinkData = {
+    body: BotTemplateLinkRead;
+    path?: never;
+    query?: never;
+    url: '/api/public/bot-template-preview';
+};
+
+export type PreviewBotTemplateLinkErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type PreviewBotTemplateLinkError = PreviewBotTemplateLinkErrors[keyof PreviewBotTemplateLinkErrors];
+
+export type PreviewBotTemplateLinkResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotTemplateSnapshot;
+};
+
+export type PreviewBotTemplateLinkResponse = PreviewBotTemplateLinkResponses[keyof PreviewBotTemplateLinkResponses];
 
 export type ListPullRequestStatusesData = {
     body: PullRequestStatusRequest;
