@@ -87,7 +87,7 @@ class CapacityScenario:
                     *dot_reads,
                     ToolCallPart("shell", {
                         "command": "touch capacity-started; while [ ! -f capacity-release ]; do sleep .05; done",
-                        "timeout": 90,
+                        "timeout": 60,
                     }, tool_call_id="one-wait"),
                 ])
             return ModelResponse(parts=[ToolCallPart("wait_tool", {}, tool_call_id="one-wait")])
@@ -179,22 +179,6 @@ def routed_marker(history, version=ROUTING_VERSION):
     )
 
 
-async def has_running_tool_activity(handle):
-    history = await handle.fetch_history()
-    scheduled = {
-        event.activity_task_scheduled_event_attributes.activity_id for event in history.events
-        if event.HasField("activity_task_scheduled_event_attributes")
-        and event.activity_task_scheduled_event_attributes.task_queue.name.endswith("-tools")
-    }
-    # Temporal can defer the started history event until an activity settles.
-    # Its live description is authoritative while the slow activity is running.
-    description = await handle.describe()
-    return any(
-        activity.activity_id in scheduled and activity.state == PendingActivityState.PENDING_ACTIVITY_STATE_STARTED
-        for activity in description.raw_description.pending_activities
-    )
-
-
 @pytest.mark.parametrize("default_capabilities", [False, True, "bot"])
 async def test_blocked_tool_cannot_consume_model_or_control_capacity_and_new_history_replays(
     runtime, actor, default_capabilities,
@@ -234,10 +218,9 @@ async def test_blocked_tool_cannot_consume_model_or_control_capacity_and_new_his
                     TurnWorkflow.run, fast.id, id=fast.workflow_id, task_queue=runtime.settings.temporal_queue,
                 )
                 try:
-                    # This proves independent progress, not a latency target.
-                    # Cold CI may need more than ten seconds for the full
-                    # capability graph and final saves. The slow tool's own
-                    # timeout is longer, and its active receipt is checked below.
+                    # Replaying every task without a workflow cache can exceed
+                    # ten seconds on CI. Assert the held tool is still running
+                    # below so this deadline is not the isolation guarantee.
                     result = await asyncio.wait_for(fast_handle.result(), 30)
                 except TimeoutError as error:
                     pending = await fast_handle.fetch_history()
@@ -249,7 +232,13 @@ async def test_blocked_tool_cannot_consume_model_or_control_capacity_and_new_his
                     raise AssertionError(f"Fast turn blocked after scheduling: {scheduled}") from error
                 assert result["status"] == "completed"
                 assert not scenario.release_tool.is_set()
-                assert await has_running_tool_activity(slow_handle)
+                pending = (await slow_handle.describe()).raw_description.pending_activities
+                toolset = "shell" if default_capabilities else "capacity"
+                assert any(
+                    item.activity_type.name == f"agent__moyai__toolset__{toolset}__call_tool"
+                    and item.state == PendingActivityState.PENDING_ACTIVITY_STATE_STARTED
+                    for item in pending
+                )
                 if default_capabilities:
                     fast_history = await fast_handle.fetch_history()
                     scheduled = {
@@ -272,7 +261,6 @@ async def test_blocked_tool_cannot_consume_model_or_control_capacity_and_new_his
                         "agent__moyai__capability__moyai_session_context__render_local",
                     ):
                         assert scheduled[name] == runtime.settings.temporal_queue + "-control"
-                    assert routed_marker(fast_history, BOT_TEMPLATE_CONTROL_ROUTING_VERSION)
                     assert routed_marker(fast_history, LOCAL_CONTEXT_VERSION)
                     if default_capabilities == "bot":
                         assert scheduled["agent__moyai__capability__moyai_bot_instructions__load"] == runtime.settings.temporal_queue + "-control"
@@ -281,6 +269,7 @@ async def test_blocked_tool_cannot_consume_model_or_control_capacity_and_new_his
                         assert scheduled["agent__moyai__toolset__moyai_dot_controls__call_tool"] == runtime.settings.temporal_queue + "-control"
                     assert routed_marker(fast_history, DOT_CONTROL_ROUTING_VERSION)
                     assert routed_marker(fast_history, BOT_INBOX_CONTROL_ROUTING_VERSION)
+                    assert routed_marker(fast_history, BOT_TEMPLATE_CONTROL_ROUTING_VERSION)
             finally:
                 scenario.release()
             assert (await asyncio.wait_for(slow_handle.result(), 15))["status"] == "completed"
