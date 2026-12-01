@@ -18,7 +18,7 @@ from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from .bot_authority import BotExecutionAuthority, BotSlackSource
+from .bot_authority import BotExecutionAuthority, BotSlackPolicyAuthority, BotSlackSource
 from .bot_execution_models import BotInputReceipt, BotRuntimeState, BotSession
 from .bot_models import Bot
 from .bot_slack_identity import BotSlackIdentity, BotSlackSender
@@ -71,6 +71,7 @@ class VerifiedBotSlackInput:
     sender: BotSlackSender
     message: SlackMessage
     thread: BotSlackThread | BotSlackSubscription | None
+    policy: BotSlackPolicyAuthority
 
 
 def audience(installation_id: str, generation: int, team: str, channel: str) -> str:
@@ -203,7 +204,7 @@ class BotSlackInputs:
             return None
         sender = await self.identities.resolve(db, message.origin["team_id"], message.origin["user_id"])
         actor = await self.identities.actor(db, sender)
-        bot = await self.database.bots.require(db, actor, saved.bot_id, "use", lock=lock)
+        bot, policy = await self.database.bot_slack.policies.admit(db, actor, saved.bot_id, lock=lock)
         app = await self.database.bot_slack._app(db, saved.bot_id, lock=lock)
         host, message = self.message(saved, app)
         assert message is not None
@@ -213,7 +214,7 @@ class BotSlackInputs:
         thread = await self.thread(db, app, message)
         if not host.accepts(message.source, subscribed=thread is not None):
             return None
-        return VerifiedBotSlackInput(app, bot, actor, sender, message, thread)
+        return VerifiedBotSlackInput(app, bot, actor, sender, message, thread, policy)
 
     async def admit(self, inbox_id: str) -> Turn | None:
         """Consume one durable input; competing/retried envelopes share one turn."""
@@ -303,6 +304,7 @@ class BotSlackInputs:
                 channel_id=thread.channel_id, thread_ts=thread.thread_ts,
                 message_ts=message.origin["message_ts"], user_id=message.origin["user_id"], sender_link=sender.link,
                 session_id=session.id if shared else None,
+                policy=verified.policy,
             )
             admitted = await self.database.bot_execution.capture(
                 db, actor, bot, session, body, source="slack", fingerprint=fingerprint, slack=source,
@@ -310,8 +312,10 @@ class BotSlackInputs:
             if attachments is not None:
                 from .slack_input_files import SlackInputFiles
                 await SlackInputFiles.bind(db, actor.id, session.id, attachments.uploads)
-            turn = await self.database.admission.submit(actor, session.id, body, db=db, bot_input=admitted)
+            # The pending source capability is checked inside native admission.
+            # This state and the new turn commit together or roll back together.
             inbox.status = "bot_admitted"
+            turn = await self.database.admission.submit(actor, session.id, body, db=db, bot_input=admitted)
             return turn
 
     async def origin(
@@ -382,3 +386,4 @@ class BotSlackInputs:
         sender = await self.identities.resolve(db, source.team_id, source.user_id)
         if sender.user_id != actor.id or sender.link != source.sender_link:
             raise PermissionError("The Slack sender's original individual relationship changed.")
+        await self.database.bot_slack.policies.authorize(db, authority.bot_id, actor, source.policy)

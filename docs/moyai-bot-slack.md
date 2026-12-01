@@ -4,12 +4,16 @@ Each bot has its own encrypted Slack app configuration, browser-bound OAuth
 consent, SDK installation and token rotation, selected channels, signed webhook
 verification, attributed admission, source-bound controls and durable replies.
 The settings page uses shared Radix/shadcn controls and generated API contracts.
-The current sender policy is **People with access**. Organization-wide,
-workspace-only and external Slack audiences remain separate parity work.
+The default sender policy is **People with access**. An explicit
+[Organization members policy](bot-slack-sender-policy.md) admits verified
+organization individuals without granting web access. Workspace-only and
+external Slack audiences remain separate parity work.
 
 The admission adapter uses the existing `SlackHost` normalization and native
-turn runtime. Each channel/DM has separate bot memory; each thread has a distinct
-conversation. Web bot sharing cannot reveal those conversations or their children.
+turn runtime. New bots use a [shared coordinator](bot-shared-coordinator.md)
+and bot-owned memory across admitted sources. Historical bots retain their
+separate audience memory and thread conversations; no automatic migration
+combines their context.
 Canonical identity checks require a fresh eligible Slack profile, an exact
 link to an existing individual and current individual authorization. Connection grants remain web-only unless
 their giver explicitly allows Slack use.
@@ -34,7 +38,8 @@ A first DM, mention or subscribed thread reply can register a Slack source using
 the app's verified `users.info` response. The canonical email matcher can link it
 to an existing individual sign-in. This creates no individual account, browser
 session or bot membership. Unknown people remain unable to start work; known
-people still require **Can use**. Ineligible profiles, unaddressed channel
+people still require **Can use** under the default policy. Organization access
+uses its separately configured sender policy. Ineligible profiles, unaddressed channel
 messages and disconnected installations cannot register a new source. A lookup
 cannot overwrite a source created concurrently or recreate one removed while
 that lookup was in flight.
@@ -112,12 +117,13 @@ The four steps remain:
    selected public channel is an explicit configuration action. Private channels
    require `/invite`. A successful API response or verified membership establishes
    readiness; merely saving selected channel IDs does not.
-4. **Share access.** The first supported sender policy is “People with access.”
+4. **Share access.** The default sender policy is “People with access.”
    Reuse the bot's independent use permission and verified Slack/Moyai
    identity links. A first addressed message can establish the link by matching
    a fresh eligible Slack profile to an existing individual sign-in.
-   Broader organization/workspace/external sender policies need
-   their own admitted authority and must not imply web-history permission.
+   The optional organization policy uses its own versioned admitted authority.
+   Neither policy implies web-history permission. Workspace-only and external
+   senders remain unsupported.
 
 A public HTTPS callback is an installation prerequisite. Local application
 testing can use the already authorized authenticated test tunnel. Installing an
@@ -166,17 +172,15 @@ installation generation, channel policy, payer, and resource grants during
 execution and publication. Changing a link cannot transfer an admitted turn to
 another person.
 
-Each Slack thread receives a bot-owned conversation and an audience namespace
-that includes its installation and channel. The bot's web coordinator remains
-separate. Child sessions inherit the parent's exact audience and grants.
-Private web memory or another channel's memory cannot become Slack context.
-Adding a Slack message to a global web chat and then posting its unrestricted
-answer to the source channel would violate this rule.
+Historical isolated bots retain a conversation and audience namespace for each
+Slack thread. New shared bots retain original source authority while using one
+coordinator and memory store. Allowed senders can ask about that shared context.
+Child sessions inherit the parent's exact audience and grants. Account access
+and reply destinations remain source-specific under either conversation policy.
 
 Do not relax `Database.allowed_session` or ordinary `Bots.require` for Slack-only
-senders. Broader sender policies require a typed source-authority path through
-admission, execution, delegation, and publication. They remain unavailable until
-that whole path is implemented and verified.
+senders. The organization policy uses typed source authority through admission,
+execution, delegation and publication; it does not relax web authorization.
 
 ## Delivery and lifecycle
 
@@ -185,6 +189,11 @@ source thread. Reuse existing message formatting, delivery receipts, and
 uncertain-send rules. Slack SDK retries are disabled for writes whose
 acknowledgement may be lost. A timed-out send is reconciled against provider
 metadata; absence from one thread page does not authorize posting again.
+
+[Explicit outbound messages](bot-slack-messages.md) use the same ledger and SDK
+for human-authorized DMs or selected-channel posts from the bot's own app.
+Their frozen recipient receipts are separate from automatic source-thread
+replies. Web and scheduled results are not automatically broadcast.
 
 Pause blocks new work. Revoked use, changed linkage, disconnected installation,
 changed source policy, and bot archive suppress known-unsent deliveries and

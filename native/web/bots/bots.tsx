@@ -25,6 +25,7 @@ import { BotHistoryPage } from "./bot-history"
 import { BotAutomationsPage } from "./bot-automations"
 import { BotWorkPage } from "./bot-work"
 import { BotWorkOverview } from "./bot-work-overview"
+import { BotTaskBoardPage, BotTaskBoardsPage, BotTaskSharing } from "./bot-tasks"
 import { BotDeleteButton } from "./bot-delete"
 import { CreateBotDialog } from "./bot-create"
 import { BotTemplates } from "./bot-templates"
@@ -47,6 +48,7 @@ function BotAvatar({ avatar }: { avatar: BotSummary["avatar"] }) {
 export function BotsPage({ route, userId, renderConversation }: { route: string; userId: string; renderConversation: (id: string) => ReactNode }) {
   if (route.split("?")[0] === "bots/requests") return <BotAccessRequestsPage userId={userId} />
   if (route.split("?")[0] === "bots/work") return <BotWorkOverview route={route} />
+  if (route.split("?")[0] === "bots/tasks") return <BotTaskBoardsPage key={userId} />
   if (route.split("?")[0] === "bots/inbox") return <BotInboxPage route={route} />
   if (route.split("/")[1] === "templates") {
     const [, , kind, id] = route.split("/")
@@ -55,6 +57,7 @@ export function BotsPage({ route, userId, renderConversation }: { route: string;
     return <BotTemplates key={route} templateId={kind} />
   }
   const [, botId, page = "chat"] = route.split("?")[0].split("/")
+  if (botId && page === "tasks") return <BotTaskBoardPage key={`${userId}:${botId}`} botId={botId} route={route} />
   return botId
     ? <BotPage key={botId} botId={botId} page={page} route={route} userId={userId} renderConversation={renderConversation} />
     : <BotInventory userId={userId} />
@@ -72,6 +75,7 @@ function BotInventory({ userId }: { userId: string }) {
     <header className="bots-heading"><div><h1 ref={heading} tabIndex={-1}>Bots</h1><p>Give each bot a purpose, instructions, and its own access.</p></div>
       <div className="bot-actions"><Button variant="outline" asChild><a href="#bots/templates"><FileText />Templates</a></Button>
         <Button variant="outline" asChild><a href="#bots/work"><ListTodo />All bot work</a></Button>
+        <Button variant="outline" asChild><a href="#bots/tasks"><ListTodo />Task boards</a></Button>
         <Button variant="outline" asChild><a href="#bots/inbox"><Inbox />Needs you</a></Button>
         <CreateBotDialog><Button><Plus />Create bot</Button></CreateBotDialog></div></header>
     <BotSlackCallbackNotice />
@@ -142,6 +146,7 @@ function BotPage({ botId, page, route, userId, renderConversation }: { botId: st
         <nav className="ns-navigation open" aria-label="Bot settings">
           {bot.permissions.can_use && <a href={`#bots/${botId}/chat`}><MessageSquare size={17} />Chat</a>}
           {bot.permissions.can_use && <a href={`#bots/${botId}/work`} aria-current={page === "work" ? "page" : undefined}><ListTodo size={17} />Work</a>}
+          {bot.permissions.can_use && <a href={`#bots/${botId}/tasks`}><ListTodo size={17} />Tasks</a>}
           {bot.permissions.can_use && <a href={`#bots/${botId}/inbox`} aria-current={page === "inbox" ? "page" : undefined}><Inbox size={17} />Needs you</a>}
           <a href={`#bots/${botId}/general`} aria-current={!sharingPage && !["slack", "models", "memory", "history", "work", "automations", "usage", "secrets", "inbox"].includes(page) ? "page" : undefined}><Settings2 size={17} />General</a>
           {bot.permissions.can_configure && <a href={`#bots/${botId}/automations`} aria-current={page === "automations" ? "page" : undefined}><CalendarClock size={17} />Automations</a>}
@@ -384,6 +389,7 @@ function BotSharingPage({ bot, userId, onChanged, onAccessLost }: { bot: BotSumm
       {!member.creator && member.user_id !== userId && <div className="bot-actions"><Button variant="ghost" size="sm" onClick={event => { editingTrigger.current = event.currentTarget; setEditing(member) }}>Edit</Button><Button variant="ghost" size="sm" onClick={() => setRemoving(member)}>Remove</Button></div>}
     </div>)}</div>
     <div className="bot-sharing-note"><h2>What sharing includes</h2>{sharing.exposure.map(line => <p key={line}>{line}</p>)}</div>
+    <BotTaskSharing botId={bot.id} changed={refresh} accessLost={onAccessLost} />
     <BotAccessReviewList botId={bot.id} userId={userId} onChanged={refresh} onAccessLost={onAccessLost} />
     <BotPeerReviewList botId={bot.id} userId={userId} onChanged={refresh} onAccessLost={onAccessLost} />
     <BotPeersPanel bot={bot} incoming onChanged={refresh} onAccessLost={onAccessLost} />

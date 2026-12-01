@@ -70,6 +70,11 @@ BOT_PEER_REQUEST_VERSION = "2026-11-30-bot-peer-requests-v50"
 BOT_TEMPLATE_VERSION = "2026-11-30-bot-templates-v51"
 BOT_SHARED_MEMORY_VERSION = "2026-12-01-bot-shared-memory-v52"
 BOT_SHARED_COORDINATOR_VERSION = "2026-12-01-bot-shared-coordinator-v53"
+BOT_SLACK_POLICY_VERSION = "2026-12-01-bot-slack-policy-v54"
+BOT_AUTOMATION_POLICY_VERSION = "2026-12-01-bot-automation-policy-v55"
+BOT_TASK_VERSION = "2026-12-01-bot-tasks-v56"
+BOT_PROMISE_VERSION = "2026-12-01-bot-promises-v57"
+BOT_TASK_ASSIGNEE_VERSION = "2026-12-01-bot-task-assignees-v58"
 LEDGER = "moyai_native_online_migrations"
 ADDED = frozenset({"moyai_goals", "moyai_goal_turns", "moyai_goal_receipts"})
 PARENTS = ("moyai_sessions", "moyai_turns", "moyai_users")
@@ -815,6 +820,134 @@ def _bot_shared_coordinator_tables(metadata: MetaData, schema: str) -> None:
     )
 
 
+def _bot_slack_policy_tables(metadata: MetaData, schema: str) -> None:
+    Table(
+        "moyai_bot_slack_policies", metadata,
+        Column("bot_id", String(36), ForeignKey(f"{schema}.moyai_bots.id"), primary_key=True),
+        Column("sender_policy", String(30), nullable=False),
+        Column("revision", Integer, nullable=False),
+        Column("updated_at", String(40), nullable=False), schema=schema,
+    )
+
+
+def _bot_automation_policy_tables(metadata: MetaData, schema: str) -> None:
+    Table(
+        "moyai_bot_automation_policies", metadata,
+        Column("bot_id", String(36), ForeignKey(f"{schema}.moyai_bots.id"), primary_key=True),
+        Column("auto_approve", Boolean, nullable=False), schema=schema,
+    )
+
+
+def _bot_task_tables(metadata: MetaData, schema: str) -> None:
+    Table(
+        "moyai_bot_task_boards", metadata,
+        Column("bot_id", String(36), ForeignKey(f"{schema}.moyai_bots.id"), primary_key=True),
+        Column("visibility", String(20), nullable=False),
+        Column("next_number", Integer, nullable=False), schema=schema,
+    )
+    Table(
+        "moyai_bot_tasks", metadata,
+        Column("id", String(36), primary_key=True),
+        Column("bot_id", String(36), ForeignKey(f"{schema}.moyai_bot_task_boards.bot_id"), nullable=False, index=True),
+        Column("number", Integer, nullable=False),
+        Column("title", String(200), nullable=False),
+        Column("description", Text, nullable=False),
+        Column("status", String(20), nullable=False),
+        Column("priority", String(20), nullable=False),
+        Column("folder", String(100), nullable=False),
+        Column("tags", Text, nullable=False),
+        Column("version", Integer, nullable=False),
+        Column("deleted", Boolean, nullable=False),
+        Column("claimed_session_id", String(36), ForeignKey(f"{schema}.moyai_sessions.id"), nullable=True),
+        Column("created_by", String(512), ForeignKey(f"{schema}.moyai_users.id"), nullable=False),
+        Column("created_at", String(40), nullable=False),
+        Column("updated_at", String(40), nullable=False),
+        UniqueConstraint("bot_id", "number", name="bot_task_number"), schema=schema,
+    )
+    Table(
+        "moyai_bot_task_dependencies", metadata,
+        Column("task_id", String(36), ForeignKey(f"{schema}.moyai_bot_tasks.id"), primary_key=True),
+        Column("depends_on_id", String(36), ForeignKey(f"{schema}.moyai_bot_tasks.id"), primary_key=True), schema=schema,
+    )
+    Table(
+        "moyai_bot_task_changes", metadata,
+        Column("id", String(36), primary_key=True),
+        Column("bot_id", String(36), ForeignKey(f"{schema}.moyai_bot_task_boards.bot_id"), nullable=False, index=True),
+        Column("task_id", String(36), ForeignKey(f"{schema}.moyai_bot_tasks.id"), nullable=False, index=True),
+        Column("version", Integer, nullable=False),
+        Column("actor_id", String(512), ForeignKey(f"{schema}.moyai_users.id"), nullable=False),
+        Column("operation_key", String(64), nullable=False),
+        Column("fingerprint", String(64), nullable=False),
+        Column("action", String(20), nullable=False),
+        Column("source_session_id", String(36), ForeignKey(f"{schema}.moyai_sessions.id"), nullable=True),
+        Column("detail", Text, nullable=False),
+        Column("created_at", String(40), nullable=False),
+        UniqueConstraint("bot_id", "actor_id", "operation_key", name="bot_task_operation"),
+        UniqueConstraint("task_id", "version", name="bot_task_change_version"), schema=schema,
+    )
+
+
+def _bot_promise_tables(metadata: MetaData, schema: str) -> None:
+    Table(
+        "moyai_bot_promises", metadata,
+        Column("id", String(36), primary_key=True),
+        Column("bot_id", String(36), ForeignKey(f"{schema}.moyai_bots.id"), nullable=False, index=True),
+        Column("task_id", String(36), ForeignKey(f"{schema}.moyai_bot_tasks.id"), nullable=False, index=True),
+        Column("outcome", Text, nullable=False),
+        Column("owed_to", Text, nullable=False),
+        Column("due_at", String(40), nullable=False),
+        Column("state", String(20), nullable=False),
+        Column("note", Text, nullable=False),
+        Column("redates", Integer, nullable=False),
+        Column("version", Integer, nullable=False),
+        Column("schedule_revision", Integer, nullable=False),
+        Column("sync_revision", Integer, nullable=False),
+        Column("synced_revision", Integer, nullable=False),
+        Column("created_by", String(512), ForeignKey(f"{schema}.moyai_users.id"), nullable=False),
+        Column("source_turn_id", String(36), ForeignKey(f"{schema}.moyai_turns.id"), nullable=False),
+        Column("authority", Text, nullable=False),
+        Column("last_wake_status", String(30), nullable=True),
+        Column("created_at", String(40), nullable=False),
+        Column("updated_at", String(40), nullable=False), schema=schema,
+    )
+    Table(
+        "moyai_bot_promise_changes", metadata,
+        Column("id", String(36), primary_key=True),
+        Column("bot_id", String(36), ForeignKey(f"{schema}.moyai_bots.id"), nullable=False, index=True),
+        Column("promise_id", String(36), ForeignKey(f"{schema}.moyai_bot_promises.id"), nullable=False, index=True),
+        Column("actor_id", String(512), ForeignKey(f"{schema}.moyai_users.id"), nullable=False),
+        Column("operation_key", String(64), nullable=False),
+        Column("fingerprint", String(64), nullable=False),
+        Column("version", Integer, nullable=False),
+        Column("action", String(20), nullable=False),
+        Column("detail", Text, nullable=False),
+        Column("created_at", String(40), nullable=False),
+        UniqueConstraint("bot_id", "actor_id", "operation_key", name="bot_promise_operation"),
+        UniqueConstraint("promise_id", "version", name="bot_promise_change_version"), schema=schema,
+    )
+    Table(
+        "moyai_bot_promise_wakes", metadata,
+        Column("id", String(36), primary_key=True),
+        Column("promise_id", String(36), ForeignKey(f"{schema}.moyai_bot_promises.id"), nullable=False, index=True),
+        Column("occurrence", String(100), nullable=False),
+        Column("schedule_revision", Integer, nullable=False),
+        Column("reason", String(20), nullable=False),
+        Column("status", String(20), nullable=False),
+        Column("turn_id", String(36), ForeignKey(f"{schema}.moyai_turns.id"), nullable=True, unique=True),
+        Column("created_at", String(40), nullable=False),
+        UniqueConstraint("promise_id", "occurrence", name="bot_promise_occurrence"), schema=schema,
+    )
+
+
+def _bot_task_assignee_tables(metadata: MetaData, schema: str) -> None:
+    Table(
+        "moyai_bot_task_assignees", metadata,
+        Column("task_id", String(36), ForeignKey(f"{schema}.moyai_bot_tasks.id"), primary_key=True),
+        Column("user_id", String(512), ForeignKey(f"{schema}.moyai_users.id"), nullable=False, index=True),
+        schema=schema,
+    )
+
+
 EXPANSIONS = (
     Expansion(FROM_VERSION, TO_VERSION, ADDED, (), _goal_tables),
     Expansion(TO_VERSION, AUTOMATION_CHAT_VERSION, frozenset({"moyai_product_automation_turns"}), (),
@@ -886,6 +1019,18 @@ EXPANSIONS = (
     Expansion(BOT_SHARED_MEMORY_VERSION, BOT_SHARED_COORDINATOR_VERSION, frozenset({
         "moyai_bot_shared_coordinators", "moyai_bot_slack_subscriptions", "moyai_bot_slack_turn_routes",
     }), (), _bot_shared_coordinator_tables),
+    Expansion(BOT_SHARED_COORDINATOR_VERSION, BOT_SLACK_POLICY_VERSION,
+              frozenset({"moyai_bot_slack_policies"}), (), _bot_slack_policy_tables),
+    Expansion(BOT_SLACK_POLICY_VERSION, BOT_AUTOMATION_POLICY_VERSION,
+              frozenset({"moyai_bot_automation_policies"}), (), _bot_automation_policy_tables),
+    Expansion(BOT_AUTOMATION_POLICY_VERSION, BOT_TASK_VERSION, frozenset({
+        "moyai_bot_task_boards", "moyai_bot_tasks", "moyai_bot_task_dependencies", "moyai_bot_task_changes",
+    }), (), _bot_task_tables),
+    Expansion(BOT_TASK_VERSION, BOT_PROMISE_VERSION, frozenset({
+        "moyai_bot_promises", "moyai_bot_promise_changes", "moyai_bot_promise_wakes",
+    }), (), _bot_promise_tables),
+    Expansion(BOT_PROMISE_VERSION, BOT_TASK_ASSIGNEE_VERSION,
+              frozenset({"moyai_bot_task_assignees"}), (), _bot_task_assignee_tables),
 )
 
 

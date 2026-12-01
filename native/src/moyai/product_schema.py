@@ -97,7 +97,12 @@ BOT_PEER_REQUEST_SCHEMA_VERSION = "2026-11-30-bot-peer-requests-v50"
 BOT_TEMPLATE_SCHEMA_VERSION = "2026-11-30-bot-templates-v51"
 BOT_SHARED_MEMORY_SCHEMA_VERSION = "2026-12-01-bot-shared-memory-v52"
 BOT_SHARED_COORDINATOR_SCHEMA_VERSION = "2026-12-01-bot-shared-coordinator-v53"
-PRODUCT_SCHEMA_VERSION = BOT_SHARED_COORDINATOR_SCHEMA_VERSION
+BOT_SLACK_POLICY_SCHEMA_VERSION = "2026-12-01-bot-slack-policy-v54"
+BOT_AUTOMATION_POLICY_SCHEMA_VERSION = "2026-12-01-bot-automation-policy-v55"
+BOT_TASK_SCHEMA_VERSION = "2026-12-01-bot-tasks-v56"
+BOT_PROMISE_SCHEMA_VERSION = "2026-12-01-bot-promises-v57"
+BOT_TASK_ASSIGNEE_SCHEMA_VERSION = "2026-12-01-bot-task-assignees-v58"
+PRODUCT_SCHEMA_VERSION = BOT_TASK_ASSIGNEE_SCHEMA_VERSION
 RECEIPTS = "moyai_app_schema_versions"
 GRANT_TABLE = "moyai_product_turn_authority"
 GRANT_TRIGGER = "moyai_product_grant_immutable"
@@ -221,6 +226,15 @@ MIGRATIONS = (
     (BOT_SHARED_COORDINATOR_SCHEMA_VERSION, frozenset({
         "moyai_bot_shared_coordinators", "moyai_bot_slack_subscriptions", "moyai_bot_slack_turn_routes",
     })),
+    (BOT_SLACK_POLICY_SCHEMA_VERSION, frozenset({"moyai_bot_slack_policies"})),
+    (BOT_AUTOMATION_POLICY_SCHEMA_VERSION, frozenset({"moyai_bot_automation_policies"})),
+    (BOT_TASK_SCHEMA_VERSION, frozenset({
+        "moyai_bot_task_boards", "moyai_bot_tasks", "moyai_bot_task_dependencies", "moyai_bot_task_changes",
+    })),
+    (BOT_PROMISE_SCHEMA_VERSION, frozenset({
+        "moyai_bot_promises", "moyai_bot_promise_changes", "moyai_bot_promise_wakes",
+    })),
+    (BOT_TASK_ASSIGNEE_SCHEMA_VERSION, frozenset({"moyai_bot_task_assignees"})),
 )
 
 # Existing tables can gain reviewed plain nullable columns without changing
@@ -323,6 +337,8 @@ def application_metadata(schema: str, *, version: str = PRODUCT_SCHEMA_VERSION) 
         "responsibility_models",
         "dot_models",
         "bot_models",
+        "bot_task_models",
+        "bot_promise_models",
         "bot_usage",
         "bot_resource_models",
         "bot_peer_models",

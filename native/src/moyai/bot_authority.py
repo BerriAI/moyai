@@ -13,6 +13,13 @@ if TYPE_CHECKING:
 
 BotMemoryScope = Literal["audience", "bot"]
 BotConversationScope = Literal["audience", "bot"]
+BotSlackSenderPolicy = Literal["people_with_access", "organization_members"]
+
+
+@dataclass(frozen=True)
+class BotSlackPolicyAuthority:
+    sender_policy: BotSlackSenderPolicy = "people_with_access"
+    revision: int = 0
 
 
 @dataclass(frozen=True)
@@ -78,6 +85,14 @@ class BotSlackSource:
     # Shared subscriptions have no session binding. Freeze the original root,
     # including for children that outlive a coordinator replacement.
     session_id: str | None = None
+    policy: BotSlackPolicyAuthority = field(default_factory=BotSlackPolicyAuthority)
+
+
+@dataclass(frozen=True)
+class BotPromiseSource:
+    promise_id: str
+    wake_id: str
+    schedule_revision: int
 
 
 @dataclass(frozen=True)
@@ -101,6 +116,7 @@ class BotExecutionAuthority:
     # Frozen at admission; missing on historical receipts preserves isolation.
     memory_scope: BotMemoryScope = "audience"
     conversation_scope: BotConversationScope = "audience"
+    promise: BotPromiseSource | None = None
 
     @property
     def session_audience(self) -> str:
@@ -125,4 +141,7 @@ def bot_request_context(
             "source_bot_id": authority.peer.source_bot_id,
             "source_turn_id": authority.peer.source_turn_id,
         } if authority.peer else {}),
+        **({"promise": {
+            "id": authority.promise.promise_id, "wake_id": authority.promise.wake_id,
+        }} if authority.promise else {}),
     }

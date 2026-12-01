@@ -8,7 +8,7 @@ payer identities and admits work through BotExecution, never personal accounts.
 from __future__ import annotations
 
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from app.automation_definitions import Definition
 from fastapi import HTTPException
@@ -17,7 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..bot_contracts import BotPermission
 from ..bot_execution_models import BotInputReceipt, BotRuntimeState, BotSession, BotTurnAuthority
-from ..bot_models import Bot, BotChange
+from ..bot_models import Bot, BotAutomationPolicy, BotChange
 from ..contracts import NewMessage, RunScope
 from ..models import Session, Turn, User
 from ..product_identity import ProductGrant, ProductPrincipal
@@ -41,17 +41,39 @@ class BotAutomations:
         cast(Any, actor).product_grant = principal.grant
         return await self.database.bots.require(db, actor, bot_id, permission, lock=lock)
 
-    async def tool_source(self, db: AsyncSession, scope: RunScope, principal: ProductPrincipal) -> None:
-        """Only the direct web coordinator's current human may manage schedules."""
-        if scope.bot is None or scope.bot.audience != "web" or scope.bot.slack is not None:
-            raise HTTPException(403, "Manage this bot's schedules in its web conversation.")
+    async def tool_source(
+        self, db: AsyncSession, scope: RunScope, principal: ProductPrincipal,
+    ) -> Literal["human", "scheduled"]:
+        """Resolve a direct configurer or a policy-enabled scheduled coordinator."""
+        if scope.bot is None or scope.bot.peer is not None:
+            raise HTTPException(403, "Bot schedules require a direct human request.")
+        if scope.bot.slack is not None:
+            root_id = await self.database.bot_slack_inputs.root_session_id(db, scope.bot)
+            if root_id != scope.session_id:
+                raise HTTPException(403, "Managed children cannot change bot schedules.")
+            roles = {"coordinator", "slack"}
+        elif scope.bot.audience == "web":
+            roles = {"coordinator"}
+        else:
+            raise HTTPException(403, "Bot schedules require web or verified Slack source authority.")
         link = await db.get(BotSession, scope.session_id, populate_existing=True)
         if (
-            link is None or link.bot_id != scope.bot.bot_id or link.role != "coordinator"
-            or link.audience != "web" or await self.database.human_origin(db, scope) is None
+            link is None or link.bot_id != scope.bot.bot_id or link.role not in roles
+            or link.audience != scope.bot.session_audience
         ):
-            raise HTTPException(403, "Bot schedule changes require a direct human request in the coordinator.")
+            raise HTTPException(403, "Bot schedule changes require the original human request.")
         await self.require(db, principal, scope.bot.bot_id, "configure", lock=True)
+        if await self.database.human_origin(db, scope) is not None:
+            return "human"
+        if scope.bot.slack is not None or not await self.auto_approve(db, scope.bot.bot_id):
+            raise HTTPException(403, "Scheduled bot management requires auto-approve automations.")
+        # The service verifies the canonical scheduled occurrence separately;
+        # an automation-looking prompt or request key cannot establish it.
+        return "scheduled"
+
+    async def auto_approve(self, db: AsyncSession, bot_id: str) -> bool:
+        row = await db.get(BotAutomationPolicy, bot_id, populate_existing=True)
+        return bool(row and row.auto_approve)
 
     async def approved_turn(self, scope: RunScope, requested_turn: str) -> bool:
         """Accept an SDK-approved call only from this input's persisted resume chain."""

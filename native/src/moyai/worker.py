@@ -20,6 +20,7 @@ from temporalio.worker import (
 
 from .activities import ACTIVITIES
 from .agent_messages import MailDispatch, dispatch_mail
+from .bot_promise_workflow import BotPromiseWorkflow, dispatch_promises, promise_step
 from .dispatch_wakeups import DispatchWakeups
 from .execution import ExecutionAuthority
 from .models import Turn
@@ -89,7 +90,7 @@ def make_worker(runtime: Runtime) -> WorkerPools:
         agent_plugins.append(AgentPlugin(learning.agent))
         identity += WORKER_MARKER
     drain = getattr(runtime, "product_drain", None)
-    activities = [*ACTIVITIES, drain_checkpoint, responsibility_step, *SETTINGS_ACTIVITIES, *product_activities, *SWARM_ACTIVITIES]
+    activities = [*ACTIVITIES, drain_checkpoint, responsibility_step, promise_step, *SETTINGS_ACTIVITIES, *product_activities, *SWARM_ACTIVITIES]
     activity_pools = ("control", "model", "tools")
     # WorkerPools starts all poller shutdowns concurrently, so each active
     # operation gets the shared process budget without multiplying that budget.
@@ -109,7 +110,7 @@ def make_worker(runtime: Runtime) -> WorkerPools:
         runtime.client,
         identity=identity,
         task_queue=runtime.settings.temporal_queue,
-        workflows=[TurnWorkflow, SwarmWorkflow, ResponsibilityWorkflow, *SETTINGS_WORKFLOWS, *product_workflows],
+        workflows=[TurnWorkflow, SwarmWorkflow, ResponsibilityWorkflow, BotPromiseWorkflow, *SETTINGS_WORKFLOWS, *product_workflows],
         activities=activities,
         interceptors=interceptors,
         max_concurrent_activities=runtime.settings.temporal_worker_activities,
@@ -256,6 +257,13 @@ async def dispatch_once(runtime: Runtime, state: DispatchState | None = None) ->
                 await runtime.product_automations.dispatch_pending(limit=5)
         except TimeoutError:
             logger.warning("Automation synchronization remains pending.")
+    try:
+        async with asyncio.timeout(2):
+            await dispatch_promises(runtime)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.warning("Promise synchronization remains pending.", exc_info=True)
     review = getattr(runtime, "product_memory_review", None)
     if review is not None:
         try:

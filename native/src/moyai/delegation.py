@@ -39,6 +39,7 @@ from temporalio import workflow
 
 from .agent_messages import VERSION as MESSAGES_VERSION
 from .agent_messages import AgentMessages, receipts, watch
+from .bot_task_contracts import BotTaskAssignment
 from .contracts import NewMessage, RunScope
 from .delegation_authority import DelegatedAuthority
 from .delegation_models import DelegatedSession, DelegatedTurn
@@ -190,11 +191,16 @@ class DelegationService:
     async def start(
         self, scope: RunScope, call_id: str, task: str, *, input_id: str | None = None,
         messages: list[ModelMessage] | None = None,
+        assignment: BotTaskAssignment | None = None,
     ) -> dict[str, Any]:
         from .workspace import AGENT_NAMES
 
         database = self.database
         fingerprint = hashlib.sha256(task.encode()).hexdigest()
+        if assignment is not None:
+            fingerprint = hashlib.sha256(json.dumps({
+                "task": task, "assignment": assignment.model_dump(mode="json"),
+            }, sort_keys=True).encode()).hexdigest()
         async with database._admission_session(None) as db:
             actor = await db.get(User, scope.actor_id)
             parent_turn = await db.get(Turn, scope.turn_id)
@@ -275,6 +281,10 @@ class DelegationService:
             )
             db.add(child)
             await db.flush()
+            if assignment is not None:
+                task += await database.bot_tasks.dispatch(
+                    db, scope, assignment, child_id=child.id, call_id=call_id, input_id=input_id,
+                )
             uploads = list(await db.scalars(select(TurnImage.upload_id).where(
                 TurnImage.turn_id == scope.turn_id,
             ).order_by(TurnImage.position)))

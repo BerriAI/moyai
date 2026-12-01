@@ -49,6 +49,15 @@ class BotSharedCoordinator(Base):
     created_at: Mapped[str] = mapped_column(String(40), default=now)
 
 
+class BotAutomationPolicy(Base):
+    """Explicit bot-owned delegation; a missing row retains exact-call approval."""
+
+    __tablename__ = "moyai_bot_automation_policies"
+
+    bot_id: Mapped[str] = mapped_column(ForeignKey("moyai_bots.id"), primary_key=True)
+    auto_approve: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
 class BotMembership(Base):
     __tablename__ = "moyai_bot_memberships"
 

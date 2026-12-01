@@ -160,6 +160,8 @@ class BotDeletionService:
             await db.execute(delete(BotModelBudget).where(BotModelBudget.bot_id == bot_id))
             await db.execute(delete(BotInboxNotice).where(BotInboxNotice.bot_id == bot_id))
             await db.execute(delete(BotInboxPreference).where(BotInboxPreference.bot_id == bot_id))
+            await self.database.bot_tasks.erase(db, bot_id)
+            await self.database.bot_promises.erase(db, bot_id)
             # Retain opaque requester receipts so deletion cannot become an
             # existence oracle; erase reasons along with the bot's private data.
             await db.execute(update(BotAccessRequest).where(

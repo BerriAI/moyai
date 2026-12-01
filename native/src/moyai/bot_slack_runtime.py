@@ -21,7 +21,7 @@ from .background_stop import finish, pause
 from .bot_execution import AUTHORITY
 from .bot_execution_models import BotSession, BotTurnAuthority
 from .bot_slack_controls import BotSlackControls
-from .bot_slack_delivery import PREFIX, BotSlackDelivery, BotSlackDestination
+from .bot_slack_delivery import PREFIX, BotSlackDelivery, parse_destination
 from .bot_slack_files import BotSlackFiles
 from .bot_slack_models import BotSlackInboxSchedule, BotSlackTurnSource
 from .bot_slack_profiles import BotSlackProfiles
@@ -197,7 +197,7 @@ class BotSlackRuntime:
             async with self.database.sessions.begin() as db:
                 await self.delivery.schedule(db, delivery.id, RETRY_SECONDS if delivery.status == "sending" else 2)
             try:
-                target = BotSlackDestination.model_validate_json(delivery.destination)
+                target = parse_destination(delivery.destination)
                 channel = (target.installation_id, target.generation, target.channel)
                 if channel in seen:
                     continue
