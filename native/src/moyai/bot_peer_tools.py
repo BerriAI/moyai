@@ -66,8 +66,8 @@ class BotPeerTools(AbstractCapability[RunScope]):
             """List bots explicitly granted to this bot for web work.
 
             These grants permit reading conversations and sending assignments.
-            They do not grant settings changes, approvals, or the initiating
-            person's direct access to another bot.
+            They do not let the model approve actions, change settings, or give
+            the initiating person direct access to another bot.
             """
             self.require(ctx)
             return await self.available(ctx.deps)
@@ -115,11 +115,16 @@ class BotPeerTools(AbstractCapability[RunScope]):
         ) -> BotPeerResult:
             """Wait for this task's peer message; zero checks once.
 
-            A timeout leaves the recipient working. Waiting requires the original
-            requester to handle its question or approval through the target's
-            existing controls, which require direct target access. Explain that
-            limitation if they have only mediated access. Never approve on their behalf. Completed output
-            is accepted native output; unaccepted results are withheld.
+            A timeout leaves the recipient working. For a waiting web task,
+            direct the original human to Replies from connected bots in the
+            source chat for ordinary questions or existing action approvals.
+            Credential and browser-login requests still need secure target
+            access and cannot be completed through that panel. Never answer or
+            approve on the human's behalf. A response continues the target task.
+            This tool only accepts assignments sent in this source turn. For
+            an assignment from an earlier source turn, use bot_peer_sessions
+            and bot_peer_read to retrieve its conversation instead. Completed
+            output is accepted native output; unaccepted results are withheld.
             """
             self.require(ctx)
             clock = workflow.time if workflow.in_workflow() else time.monotonic

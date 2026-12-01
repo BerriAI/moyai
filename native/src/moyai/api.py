@@ -22,7 +22,6 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, SecretStr, TypeAdapter, field_validator, model_validator
 from pydantic_ai import ConversationTypeAdapter, DeferredToolResults
 from pydantic_ai.run import AgentRunResultEvent
-from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse, ask_user_result
 from sqlalchemy import func, select, update
 from temporalio.service import RPCError
 
@@ -67,6 +66,7 @@ from .computer import routes as computer_routes
 from .connection_policy import ConnectionPolicy
 from .contracts import ApprovalReply, EffectResolution, NewMessage, NewSession, QueuedEdit, SessionEdit
 from .debug_trace import debug_trace
+from .deferred_answers import answer_results
 from .failed_action_attempts import failed_action_attempt
 from .file_preview import routes as file_preview_routes
 from .gateway_config import GatewayConfig, GatewayDefaults, GatewayDiscovery
@@ -374,6 +374,8 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
     app.include_router(dot_routes(runtime, actor))
     from .bot_routes import routes as bot_routes
     app.include_router(bot_routes(runtime, actor))
+    from .bot_peer_responses import routes as bot_peer_response_routes
+    app.include_router(bot_peer_response_routes(runtime, actor))
     from .bot_slack_routes import routes as bot_slack_routes
     app.include_router(bot_slack_routes(runtime, actor))
     app.include_router(workspace_routes(runtime, actor))
@@ -910,22 +912,7 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
                     calls[identity] = await login_result(
                         db, session_id, (pending.metadata or {}).get(identity) or {}, outcome, turn_id=turn.id,
                     )
-            for identity, value in body.answers.items():
-                call = questions.get(identity)
-                if call is None or call.tool_name != "ask_user_question":
-                    raise HTTPException(422, "Unknown question.")
-                try:
-                    calls[identity] = ask_user_result(
-                        AskUserRequest.from_tool_call(call), TypeAdapter(AskUserResponse).validate_python(value)
-                    )
-                except ValueError as error:
-                    raise HTTPException(422, "Provide a valid response to each question.") from error
-            try:
-                results = pending.build_results(approvals={**approvals, **body.approvals}, calls=calls)
-                if pending.remaining(results) is not None:
-                    raise ValueError("Deferred requests are incomplete.")
-            except (ValueError, KeyError) as error:
-                raise HTTPException(422, "Complete every current question, approval, and secure access request.") from error
+            results = answer_results(pending, body, calls=calls, approvals=approvals)
         resumed = await runtime.database.resume(
             resumed_actor, session_id, turn.id, body.request_key,
             TypeAdapter(DeferredToolResults).dump_python(results, mode="json"),
