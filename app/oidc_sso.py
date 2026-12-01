@@ -149,7 +149,7 @@ class OIDCSignIn:
             if not isinstance(email, str) or len(email) > 254 or not re.fullmatch(r"[^\s@]+@[^\s@]+", email):
                 email = ""
             return {"issuer": self.issuer, "tid": tenant, "oid": oid.lower(), "sub": claims["sub"],
-                    "email": email.lower(), "name": str(claims.get("name") or email or "Microsoft user")[:160]}
+                    "email": email.lower(), "name": str(claims.get("name") or "Microsoft user")[:160]}
         return self.profile(claims, claims["sub"]) if self.provider == "google" else claims
 
     def profile(self, profile, subject):

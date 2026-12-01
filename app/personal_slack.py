@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from .connection_attention_models import ConnectionAttentionView
 from .connector_errors import ConnectorError
 from .db import database
+from .oidc_identity import active_user
 from .security import digest
 
 LIMITATION = 'Personal Slack reads require your private web chat. Start a private chat, or disconnect personal Slack in Settings > Personal Slack to use organization access.'
@@ -80,13 +81,20 @@ class PersonalSlack:
                 raise ConnectorError('Sign in again with your individual work account.')
             return None
         user = rows[0]
-        if user['kind'] in {'google', 'cloudflare', 'okta'}:
-            if (not self.settings.person_login_enabled()
-                    or user['email'].rpartition('@')[2] not in self.settings.identity_domains()):
-                if self.configured(user['id']):
-                    raise ConnectorError('Sign in again with your individual work account.')
-                return None
-            return user['id']
+        if user['kind'] in {'google', 'cloudflare', 'okta', 'entra'}:
+            if user['kind'] == 'entra':
+                allowed = (self.settings.entra_enabled() and not self.settings.cloudflare_access_login
+                           and active_user(user) and self.store.rows(
+                               'SELECT user_id FROM entra_identities WHERE issuer=? AND user_id=?',
+                               (self.settings.entra_issuer, actor)))
+            else:
+                allowed = (self.settings.person_login_enabled()
+                           and user['email'].rpartition('@')[2] in self.settings.identity_domains())
+            if allowed:
+                return user['id']
+            if self.configured(actor):
+                raise ConnectorError('Sign in again with your individual work account.')
+            return None
         if user['kind'] == 'slack':
             match = self.same_requester or getattr(self.connectors.slack_identities, 'same_requester', None)
             individuals = self.store.rows("SELECT id,email FROM users WHERE kind IN ('google','cloudflare','okta')")

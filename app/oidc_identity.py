@@ -84,13 +84,14 @@ def enroll_entra(conn, identity, stamp, target):
         if not target:
             if conn.execute('SELECT 1 FROM users WHERE id=?', (user_id,)).fetchone():
                 raise IdentityLinkRequired('A previous Microsoft account binding requires review.')
-            conn.execute("INSERT INTO users(id,kind,email,name,created_at,updated_at) VALUES(?,'entra',?,?,?,?)",
-                         (user_id, email, name, stamp, stamp))
+            conn.execute("INSERT INTO users(id,kind,email,name,created_at,updated_at) VALUES(?,'entra','',?,?,?)",
+                         (user_id, name, stamp, stamp))
         conn.execute('INSERT INTO entra_identities(issuer,object_id,user_id) VALUES(?,?,?)', (issuer, oid, user_id))
         if target:
             conn.execute('INSERT INTO identity_audit(actor_id,source_id,target_id,created_at) VALUES(?,?,?,?)',
                          (target, f"entra:{identity['tid']}:{oid}", target, stamp))
-    conn.execute("UPDATE users SET email=?,name=?,updated_at=? WHERE id=? AND kind='entra'", (email, name, stamp, user_id))
+    # The Microsoft email claim is mutable profile data. Canonical email is used for verified directory lookups.
+    conn.execute("UPDATE users SET email='',name=?,updated_at=? WHERE id=? AND kind='entra'", (name, stamp, user_id))
     return user_id
 
 
@@ -108,7 +109,7 @@ def enroll_in(conn, provider, identity, stamp, *, link_info=None):
     else:
         original = legacy_user_id(provider, identity)
         existing = conn.execute('SELECT * FROM users WHERE id=?', (original,)).fetchone()
-        matches = conn.execute("SELECT id FROM users WHERE lower(email)=? AND kind IN ('google','okta','cloudflare','entra')", (email,)).fetchall()
+        matches = conn.execute("SELECT id FROM users WHERE lower(email)=? AND kind IN ('google','okta','cloudflare')", (email,)).fetchall()
         if target:
             owner = conn.execute('SELECT * FROM users WHERE id=?', (target,)).fetchone()
             if (owner['kind'] != 'entra' and owner['email'] != email) or any(row['id'] != target for row in matches) or (existing and original != target):

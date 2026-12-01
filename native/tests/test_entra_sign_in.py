@@ -93,6 +93,14 @@ async def test_product_entra_registration_roles_private_chats_and_logout(isolate
             path = prefix + "/api/sessions/" + private.json()["id"]
             assert (await alice.get(path)).status_code == 200
             assert (await bob.get(path)).status_code == 404
+            slack = await bob.get(prefix + "/api/connections/slack/personal")
+            assert slack.status_code == 200 and slack.json()["available"] and not slack.json()["connected"]
+            spend = await bob.get(prefix + "/api/spend")
+            assert spend.status_code == 200 and spend.json()["scope"] == "personal"
+            assert (await bob.get(prefix + "/api/admin/spend")).status_code == 403
+            own = await bob.put(prefix + "/api/settings/memory", json={"content": "Bob's project preferences"})
+            assert own.status_code == 200, own.text
+            assert (await alice.get(prefix + "/api/settings/memory", params={"namespace": own.json()["namespace"]})).status_code == 404
             accepted = await admin.post(prefix + "/api/login", json={"password": env["WORKSPACE_PASSWORD"]})
             assert accepted.status_code == 200, accepted.text
             admin.headers["X-CSRF-Token"] = accepted.json()["csrf"]
@@ -101,6 +109,11 @@ async def test_product_entra_registration_roles_private_chats_and_logout(isolate
             })
             assert promotion.status_code == 200, promotion.text
             assert (await alice.get(prefix + "/api/me")).json()["user"]["role"] == "admin"
+            assert (await alice.put(prefix + "/api/settings/users/role", json={
+                "user_id": second["id"], "revision": 0, "role": "admin",
+            })).status_code == 200
+            directory = (await alice.get(prefix + "/api/settings/users")).json()
+            assert (directory["activity"][0]["actor"], directory["activity"][0]["email"]) == ("Alice", "Bob")
             assert (await alice.post(prefix + "/api/logout")).status_code == 200
             assert (await alice.get(path)).status_code == 401
     finally:
