@@ -7951,7 +7951,7 @@ export type HistorySession = {
     /**
      * Visibility
      */
-    visibility: 'private' | 'shared';
+    visibility: 'private' | 'shared' | 'restricted';
     /**
      * Workspace
      */
@@ -13871,7 +13871,7 @@ export type SourcedHistorySession = {
     /**
      * Visibility
      */
-    visibility: 'private' | 'shared';
+    visibility: 'private' | 'shared' | 'restricted';
     /**
      * Workspace
      */

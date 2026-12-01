@@ -52,7 +52,8 @@ for (const width of [320, 768, 1440]) {
     const dialog = page.getByRole("dialog", { name: "Share chat" });
     await dialog.getByLabel("Find a teammate").fill("Alex");
     await dialog.getByRole("button", { name: "Add as contributor" }).click();
-    await dialog.getByLabel("Access for Alex").selectOption("viewer");
+    await dialog.getByRole("combobox", { name: "Access for Alex" }).click();
+    await page.getByRole("option", { name: "Viewer", exact: true }).click();
     await dialog.getByRole("button", { name: "Remove Alex" }).click();
     await dialog.getByRole("button", { name: "Remove Alex" }).waitFor({ state: "detached" });
     assert.deepEqual(writes.map(({ role, revision }) => [role, revision]), [["contributor", 0], ["viewer", 1], [null, 2]]);

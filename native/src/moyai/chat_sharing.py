@@ -77,7 +77,7 @@ async def sharing(runtime: Runtime, db: AsyncSession, chat: Session, actor: User
                              .where(ChatMembership.session_id == chat.id, ChatMembership.role != "removed")
                              .order_by(User.display_name, User.id))).all()
     for user, member in rows:
-        members.append(ChatMember(**person(user), role=member.role, revision=member.revision))
+        members.append(ChatMember.model_validate({**person(user), "role": member.role, "revision": member.revision}))
     if runtime.product_identity is not None:
         profiles = await runtime.product_identity.account_profiles(db, [m.id for m in members])
         for member in members:

@@ -2,6 +2,7 @@ import { useEffect, useState } from "react"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { createSession, findChatPeople, getChatSharing, setChatMember, type ChatCandidate, type ChatSharing, type ChatMemberEdit } from "../generated/api"
 
 export function ShareChat({ sessionId, restricted, onCreated }: {
@@ -45,9 +46,9 @@ export function ShareChat({ sessionId, restricted, onCreated }: {
   }
   return <>
     <Button variant="outline" size="sm" onClick={() => setOpen(true)}>Share</Button>
-    <Dialog open={open} onOpenChange={setOpen}><DialogContent>
+    <Dialog open={open} onOpenChange={setOpen}><DialogContent className="chat-sharing-dialog">
       <DialogHeader><DialogTitle>{restricted ? "Share chat" : "Start a restricted chat"}</DialogTitle>
-        <DialogDescription>{restricted ? "Invited people can read this chat’s existing messages, activity, and files. Contributors can submit work using their permitted shared resources. Usage is attributed to the person submitting each turn." : "Create an empty chat for named teammates. The current conversation and files stay here."}</DialogDescription>
+        <DialogDescription>{restricted ? "People you invite can read earlier messages, activity, and files. Contributors can send prompts using shared accounts they can access. Usage is charged to the sender." : "Create an empty chat for named teammates. The current conversation and files stay here."}</DialogDescription>
       </DialogHeader>
       {!restricted && <Button disabled={busy} onClick={async () => {
         setBusy(true); setError("")
@@ -55,17 +56,20 @@ export function ShareChat({ sessionId, restricted, onCreated }: {
         catch (reason) { setError(String(reason)) } finally { setBusy(false) }
       }}>Create restricted chat</Button>}
       {sharing && <>
-        <ul>{sharing.members.map(m => <li key={m.id}>
-          <strong>{m.name}</strong> <span>{m.username}</span>{" "}
+        <ul className="chat-sharing-members">{sharing.members.map(m => <li key={m.id}>
+          <div className="chat-sharing-person"><strong>{m.name}</strong><small>{m.username}</small></div>
           {sharing.role === "owner" && m.role !== "owner" ? <>
-            <select aria-label={"Access for " + m.name} value={m.role} disabled={busy} onChange={e => void update({
-              user_id: m.id, revision: m.revision, role: e.currentTarget.value === "viewer" ? "viewer" : "contributor",
-            })}><option value="viewer">Viewer</option><option value="contributor">Contributor</option></select>
-            <Button variant="ghost" size="sm" disabled={busy} onClick={() => void update({ user_id: m.id, revision: m.revision, role: null })}>Remove {m.name}</Button>
+            <Select value={m.role} disabled={busy} onValueChange={value => void update({
+              user_id: m.id, revision: m.revision, role: value === "viewer" ? "viewer" : "contributor",
+            })}>
+              <SelectTrigger aria-label={"Access for " + m.name}><SelectValue /></SelectTrigger>
+              <SelectContent><SelectItem value="viewer">Viewer</SelectItem><SelectItem value="contributor">Contributor</SelectItem></SelectContent>
+            </Select>
+            <Button variant="ghost" size="sm" disabled={busy} aria-label={"Remove " + m.name} onClick={() => void update({ user_id: m.id, revision: m.revision, role: null })}>Remove</Button>
           </> : <span>{m.role}</span>}
         </li>)}</ul>
         {sharing.role === "owner" && <><label>Find a teammate<Input value={query} onChange={e => setQuery(e.target.value)} /></label>
-          {people.filter(p => !sharing.members.some(m => m.id === p.id)).map(p => <div key={p.id}>
+          {people.filter(p => !sharing.members.some(m => m.id === p.id)).map(p => <div className="chat-sharing-candidate" key={p.id}>
             <span>{p.name} · {p.username}</span>{" "}
             {(["viewer", "contributor"] as const).map(role => <Button key={role} variant="outline" size="sm" disabled={busy}
               onClick={() => void update({ user_id: p.id, revision: p.revision, role })}>Add as {role}</Button>)}

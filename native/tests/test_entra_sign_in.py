@@ -28,13 +28,13 @@ okta_provider = oidc_fixture
 entra_provider = entra_fixture
 
 
-async def login(state, browser, prefix, name, email=None):
+async def login(state, browser, prefix, name, email=None, *, oid=None):
     start = await browser.post(prefix + "/api/auth/entra/start", json={})
     assert start.status_code == 200, start.text
     challenge = parse_qs(urlsplit(start.json()["url"]).query)
     assert challenge["redirect_uri"] == [str(browser.base_url).rstrip("/") + prefix + "/auth/entra/callback"]
     assert challenge["code_challenge_method"] == ["S256"]
-    state.claims.update(oid=str(uuid4()), sub=str(uuid4()), name=name, nonce=challenge["nonce"][0])
+    state.claims.update(oid=oid or str(uuid4()), sub=str(uuid4()), name=name, nonce=challenge["nonce"][0])
     if email:
         state.claims["email"] = email
     else:
@@ -93,6 +93,57 @@ async def test_product_entra_registration_roles_private_chats_and_logout(isolate
             path = prefix + "/api/sessions/" + private.json()["id"]
             assert (await alice.get(path)).status_code == 200
             assert (await bob.get(path)).status_code == 404
+            restricted = await alice.post(prefix + "/api/sessions", json={"visibility": "restricted", "title": "Release review"})
+            assert restricted.status_code < 300, restricted.text
+            shared = prefix + "/api/sessions/" + restricted.json()["id"]
+            assert (await bob.get(shared)).status_code == 404
+            found = await alice.get(shared + "/sharing/people", params={"q": "bob@example.test"})
+            assert found.status_code == 200, found.text
+            candidate, = found.json()
+            assert (candidate["id"], candidate["username"]) == (second["id"], "bob@example.test")
+            invited = await alice.put(shared + "/sharing", json={
+                "user_id": candidate["id"], "revision": candidate["revision"], "role": "contributor",
+            })
+            assert invited.status_code == 200, invited.text
+            payloads = [{"prompt": "Prepare a sketch", "request_key": "same-request"},
+                        {"prompt": "Review the sketch", "request_key": "same-request"}]
+            responses = await asyncio.gather(alice.post(shared + "/messages", json=payloads[0]),
+                                             bob.post(shared + "/messages", json=payloads[1]))
+            assert all(r.status_code == 202 for r in responses), [r.text for r in responses]
+            who = {r.json()["actor_id"]: r.json()["id"] for r in responses}
+            assert set(who) == {first["id"], second["id"]}
+            assert (await bob.post(shared + "/messages", json=payloads[1])).json()["id"] == who[second["id"]]
+            await runtime.database.engine.dispose()
+            detail = await bob.get(shared, params={"resolve": "true", "include_messages": "true"})
+            assert detail.status_code == 200, detail.text
+            result = detail.json()
+            assert result["session"]["chat_role"] == "contributor"
+            assert result["reference"]["visibility"] == "restricted"
+            assert {(m["author_name"], m["author_id"]) for m in result["messages"]} == {
+                ("Alice", first["id"]), ("Bob", second["id"]),
+            }
+            renamed = await login(st, bob, prefix, "Robert", oid=st.claims["oid"])
+            assert renamed["id"] == second["id"]
+            search = prefix + "/api/history/search"
+            history = await bob.get(search, params={"q": "Release review"})
+            match, = history.json()["sessions"]
+            assert (match["id"], match["visibility"], match["capabilities"]["continue"]) == (
+                restricted.json()["id"], "restricted", True,
+            )
+            async with browser() as replacement:
+                reassigned = await login(st, replacement, prefix, "New employee", "bob@example.test")
+                assert reassigned["id"] != second["id"]
+                assert (await replacement.get(shared)).status_code == 404
+                assert (await replacement.get(search, params={"q": "Release review"})).json()["sessions"] == []
+            assert (await alice.put(shared + "/sharing", json={
+                "user_id": second["id"], "revision": 1, "role": "viewer",
+            })).status_code == 200
+            assert (await bob.post(shared + "/messages", json=payloads[1])).status_code == 403
+            assert (await bob.get(shared)).json()["session"]["chat_role"] == "viewer"
+            assert (await alice.put(shared + "/sharing", json={
+                "user_id": second["id"], "revision": 2, "role": None,
+            })).status_code == 200
+            assert (await bob.get(shared)).status_code == 404
             accepted = await admin.post(prefix + "/api/login", json={"password": env["WORKSPACE_PASSWORD"]})
             assert accepted.status_code == 200, accepted.text
             admin.headers["X-CSRF-Token"] = accepted.json()["csrf"]

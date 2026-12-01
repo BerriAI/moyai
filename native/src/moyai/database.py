@@ -656,7 +656,7 @@ class Database:
     async def execution_context(self, db: AsyncSession, session: Session, *, turn_id: str | None = None) -> ExecutionContext:
         from .bot_execution_models import BotSession
         if session.surface == chat_sharing.SURFACE:
-            return ExecutionContext("shared", chat_sharing.SURFACE)
+            return ExecutionContext("shared", "web")
         if session.surface == "bot":
             bot = await db.get(BotSession, session.id, populate_existing=True)
             if bot is None or session.visibility != "private":

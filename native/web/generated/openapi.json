@@ -13936,7 +13936,8 @@
           "visibility": {
             "enum": [
               "private",
-              "shared"
+              "shared",
+              "restricted"
             ],
             "title": "Visibility",
             "type": "string"
@@ -24394,7 +24395,8 @@
           "visibility": {
             "enum": [
               "private",
-              "shared"
+              "shared",
+              "restricted"
             ],
             "title": "Visibility",
             "type": "string"

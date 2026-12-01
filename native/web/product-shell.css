@@ -13,3 +13,11 @@
 @media (max-width: 600px) {
   .login-password input { font-size: 16px; }
 }
+
+
+.chat-sharing-dialog { max-height: calc(100dvh - 2rem); overflow: auto; }
+.chat-sharing-members { display: grid; gap: .5rem; padding: 0; list-style: none; }
+.chat-sharing-members li, .chat-sharing-candidate { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem; }
+.chat-sharing-person { display: grid; flex: 1 1 9rem; min-width: 0; }
+.chat-sharing-person small { color: var(--muted-foreground); }
+.chat-sharing-person, .chat-sharing-candidate { overflow-wrap: anywhere; }

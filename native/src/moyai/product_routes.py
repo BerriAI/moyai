@@ -24,7 +24,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import aliased
 
 from .delegation_models import DelegatedSession
-from .models import Message, Session, SessionPreference, SessionRead, Turn, User
+from .models import ChatMembership, Message, Session, SessionPreference, SessionRead, Turn, User
 from .product_files import routes as file_routes
 from .product_history import (
     MAX_MESSAGE_CHARS,
@@ -199,8 +199,8 @@ class ProductReadService:
         return or_(ownership if private else false(), and_(child, or_(ownership, linked)))
 
     def visible(self, reader: Reader, *, deleted: bool = False, include_bots: bool = False):
-        from .responsibilities import ordinary_session
         from .chat_sharing import SURFACE, membership_filter
+        from .responsibilities import ordinary_session
         access = or_(self.private_candidate(reader), Session.visibility == "shared",
                      (Session.surface == SURFACE) & membership_filter(reader.user.id))
         # Bot history lives in Bots. An explicit detail read may be a shared
@@ -242,10 +242,13 @@ class ProductReadService:
             Session.status, Session.active_turn, Session.archived, Session.deleted, Session.created_at,
             Session.updated_at, SessionPreference.pinned, SessionPreference.folder,
             SessionRead.unread.label("marked_unread"), unread.label("new_messages"),
+            ChatMembership.role.label("member_role"),
             owned.label("created_by_me"),
             and_(~owned, participated).label("participated"),
             parent.id.label("parent_session_id"),
         ).outerjoin(SessionPreference, preference).outerjoin(SessionRead, read).outerjoin(
+            ChatMembership, and_(ChatMembership.session_id == Session.id, ChatMembership.user_id == reader.user.id),
+        ).outerjoin(
             DelegatedSession, DelegatedSession.session_id == Session.id,
         ).outerjoin(parent, and_(
             parent.id == DelegatedSession.parent_session_id, parent.deleted.is_(False), parent_access,
@@ -303,6 +306,7 @@ class ProductReadService:
         view = dict(row)
         marked = view.pop("marked_unread")
         new_messages = view.pop("new_messages")
+        member_role = view.pop("member_role")
         view.setdefault("parent_session_id", None)
         view.update({
             "source_format": "moyai-native-v1", "execution_engine": "pydantic-v1",
@@ -317,7 +321,9 @@ class ProductReadService:
         })
         if view["surface"] == "restricted_web":
             view.update(surface="web", visibility="restricted")
-            view["capabilities"]["rename"] = bool(view["created_by_me"])
+            owner = bool(view["created_by_me"]) and not view["deleted"]
+            view["capabilities"]["rename"] = owner
+            view["capabilities"]["continue"] = owner or (member_role == "contributor" and not view["deleted"])
         return sourced(view, "native")
 
     async def native_recheck(

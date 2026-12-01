@@ -358,7 +358,7 @@ class TurnAdmission:
                 swarm_name=member.name if member else None,
                 delegation_depth=delegation.depth if delegation else 0,
                 delegation_generated=generated_delegation is not None,
-                execution_context=context if bot or delegation or context.surface in {"automation", chat_sharing.SURFACE} else None,
+                execution_context=context if bot or delegation or context.surface == "automation" or session.surface == chat_sharing.SURFACE else None,
                 bot=bot[0] if bot is not None else None,
             )
             goal = await self.database.goals.authorize(db, turn)
