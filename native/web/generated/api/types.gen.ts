@@ -13605,6 +13605,12 @@ export type TimingInput = {
      */
     cron?: string;
     /**
+     * End At
+     *
+     * Optional last scheduled admission, as an exact instant with a timezone. Already admitted work continues.
+     */
+    end_at?: string | null;
+    /**
      * Frequency
      */
     frequency?: 'hourly' | 'daily' | 'weekdays' | 'weekly' | 'cron' | 'once';
@@ -13612,6 +13618,12 @@ export type TimingInput = {
      * Run At
      */
     run_at?: string | null;
+    /**
+     * Start At
+     *
+     * Optional earliest scheduled admission, as an exact instant with a timezone.
+     */
+    start_at?: string | null;
     /**
      * Time
      */
@@ -13635,6 +13647,12 @@ export type TimingOutput = {
      */
     cron: string;
     /**
+     * End At
+     *
+     * Optional last scheduled admission, as an exact instant with a timezone. Already admitted work continues.
+     */
+    end_at: string | null;
+    /**
      * Frequency
      */
     frequency: 'hourly' | 'daily' | 'weekdays' | 'weekly' | 'cron' | 'once';
@@ -13642,6 +13660,12 @@ export type TimingOutput = {
      * Run At
      */
     run_at: string | null;
+    /**
+     * Start At
+     *
+     * Optional earliest scheduled admission, as an exact instant with a timezone.
+     */
+    start_at: string | null;
     /**
      * Time
      */

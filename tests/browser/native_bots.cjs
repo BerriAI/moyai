@@ -1212,6 +1212,8 @@ test("bot automations create a paused definition using bot authority and shared 
   const dialog = page.getByRole("dialog");
   await dialog.getByLabel("Name", { exact: true }).fill("Weekday release check");
   await dialog.getByLabel("Instructions", { exact: true }).fill("Summarize release readiness.");
+  await dialog.getByLabel("Start date and time (UTC, optional)", { exact: true }).fill("2026-12-02T17:17");
+  await dialog.getByLabel("End date and time (UTC, optional)", { exact: true }).fill("2026-12-04T02:17");
   assert.equal(await dialog.getByText("Connected accounts", { exact: true }).count(), 0);
   await dialog.getByRole("button", { name: "Save paused" }).click();
   await dialog.waitFor({ state: "hidden" });
@@ -1219,7 +1221,13 @@ test("bot automations create a paused definition using bot authority and shared 
   const def = state.automationWrites[0].body.definition;
   assert.equal(def.bot_id, "bot-one"); assert.equal(def.visibility, "private"); assert.equal(def.model, "");
   assert.equal(def.session_id, null); assert.deepEqual(def.connection_ids, []);
+  assert.equal(def.triggers[0].schedule.start_at, "2026-12-02T17:17:00.000Z");
+  assert.equal(def.triggers[0].schedule.end_at, "2026-12-04T02:17:00.000Z");
   await page.getByRole("heading", { name: "Weekday release check" }).waitFor();
+  await page.getByRole("button", { name: "Manage Weekday release check" }).click();
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  assert.equal(await dialog.getByLabel("Start date and time (UTC, optional)", { exact: true }).inputValue(), "2026-12-02T17:17");
+  assert.equal(await dialog.getByLabel("End date and time (UTC, optional)", { exact: true }).inputValue(), "2026-12-04T02:17");
 });
 
 test("bot automations support enable, pause, edit and confirmed remove with revisions", async t => {

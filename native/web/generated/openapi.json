@@ -23859,6 +23859,19 @@
             "title": "Cron",
             "type": "string"
           },
+          "end_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional last scheduled admission, as an exact instant with a timezone. Already admitted work continues.",
+            "title": "End At"
+          },
           "frequency": {
             "default": "weekdays",
             "enum": [
@@ -23883,6 +23896,19 @@
               }
             ],
             "title": "Run At"
+          },
+          "start_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional earliest scheduled admission, as an exact instant with a timezone.",
+            "title": "Start At"
           },
           "time": {
             "default": "09:00",
@@ -23916,6 +23942,19 @@
             "title": "Cron",
             "type": "string"
           },
+          "end_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional last scheduled admission, as an exact instant with a timezone. Already admitted work continues.",
+            "title": "End At"
+          },
           "frequency": {
             "default": "weekdays",
             "enum": [
@@ -23940,6 +23979,19 @@
               }
             ],
             "title": "Run At"
+          },
+          "start_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional earliest scheduled admission, as an exact instant with a timezone.",
+            "title": "Start At"
           },
           "time": {
             "default": "09:00",
@@ -23967,7 +24019,9 @@
           "weekday",
           "timezone",
           "cron",
-          "run_at"
+          "run_at",
+          "start_at",
+          "end_at"
         ],
         "title": "Timing",
         "type": "object"

@@ -40,6 +40,11 @@ SCHEDULES = {
 @pytest.mark.parametrize("name", SCHEMAS)
 def test_json_schema_matches_original_public_contract(name):
     schema = getattr(definitions, name).model_json_schema()
+    timing = schema if name == "Timing" else schema.get("$defs", {}).get("Timing")
+    if timing is not None:
+        for field in ("start_at", "end_at"):
+            assert timing["properties"].pop(field)["default"] is None
+            assert field not in timing.get("required", [])
     # The separately authorized native-session trigger extension changes only
     # this bound; every other part of the extracted contract stays identical.
     event = schema.get("$defs", {}).get("EventTrigger")
@@ -104,6 +109,48 @@ def test_temporal_schedule_conversion_matches_original(frequency):
     })
     rendered = json.dumps(asdict(timing.spec()), sort_keys=True, default=str)
     assert hashlib.sha256(rendered.encode()).hexdigest() == SCHEDULES[frequency]
+
+
+@pytest.mark.parametrize("bounds", [
+    {"start_at": "2026-12-01T09:00:00"},
+    {"end_at": "2026-12-03T18:00:00"},
+    {"start_at": "2026-12-03T18:00:00Z", "end_at": "2026-12-03T18:00:00Z"},
+    {"start_at": "2026-12-04T18:00:00Z", "end_at": "2026-12-03T18:00:00Z"},
+    {"frequency": "once", "run_at": "2026-12-01T09:00:00Z", "start_at": "2026-12-02T09:00:00Z"},
+])
+def test_schedule_windows_reject_ambiguous_or_impossible_instants(bounds):
+    with pytest.raises(ValidationError):
+        definitions.Timing.model_validate(bounds)
+
+
+@pytest.mark.parametrize("frequency", SCHEDULES)
+def test_schedule_windows_preserve_timezone_instants_in_temporal(frequency):
+    from datetime import UTC, datetime, timedelta
+
+    timing = definitions.Timing.model_validate({
+        "frequency": frequency, "cron": "17 9-18 * * *", "run_at": "2026-11-01T01:30:00-08:00",
+        "timezone": "America/Los_Angeles",
+        "start_at": "2026-11-01T01:30:00-07:00", "end_at": "2026-11-01T01:30:00-08:00",
+    })
+    spec = timing.spec()
+    assert spec.start_at == datetime(2026, 11, 1, 8, 30, tzinfo=UTC)
+    assert spec.end_at == datetime(2026, 11, 1, 9, 30, tzinfo=UTC)
+    assert timing.within_window(spec.start_at) and timing.within_window(spec.end_at)
+    assert not timing.within_window(spec.start_at - timedelta(microseconds=1))
+    assert not timing.within_window(spec.end_at + timedelta(microseconds=1))
+
+
+def test_absent_schedule_windows_preserve_persisted_definition_digest():
+    from moyai.automations.product_automations import definition_digest, definition_payload
+
+    definition = definitions.Definition(name="Existing schedule", prompt="Read the queue")
+    # Frozen from main 592b3904, before Timing knew about schedule bounds.
+    old_digest = "170061811f356e329a541f0883fadf2efcc7b1d0f7cfc81c003ea0cbb1608f22"
+    timing = definition_payload(definition)["triggers"][0]["schedule"]
+    assert "start_at" not in timing and "end_at" not in timing
+    assert definition_digest(definition) == old_digest
+    definition.triggers[0].schedule.end_at = definitions.Timing(end_at="2027-01-01T00:00:00Z").end_at
+    assert definition_digest(definition) != old_digest
 
 
 def test_legacy_draft_upgrade_keeps_defaults_and_shared_definition_semantics():

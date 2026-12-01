@@ -7,15 +7,16 @@ import os
 
 import pytest
 import test_product_automations as fixtures
-from app.automation_definitions import Claim
+from app.automation_definitions import Claim, Timing
 from fastapi import HTTPException
 from pydantic_ai.exceptions import ToolFailed
 from pydantic_ai.tools import ToolDefinition
 from sqlalchemy import update
 
 from moyai.automations.product_automation_models import ProductAutomationBinding as Binding
+from moyai.automations.product_automation_models import ProductAutomationOperation as Operation
 from moyai.automations.product_automation_tools import GrantRequest, ScopedUpdate
-from moyai.automations.product_automations import AUTOMATION_MUTATIONS
+from moyai.automations.product_automations import AUTOMATION_MUTATIONS, _digest
 from moyai.effects import requires_receipt
 from moyai.models import Effect, Session, Turn
 
@@ -99,6 +100,36 @@ async def test_human_turn_grant_allows_delegated_narrow_edits_then_expires_on_tu
         await db.execute(update(Turn).where(Turn.id == run_ctx.deps.turn_id).values(status="completed"))
     with pytest.raises((HTTPException, PermissionError)):
         await ctx.service.access.read(run_ctx.deps)
+
+
+async def test_pre_window_schedule_edit_receipt_replays_without_changing_revision(automations):
+    ctx = automations
+    row, binding = await fixtures.activate(ctx, self_management={"schedule": True})
+    run_ctx = await automation_context(ctx, row, binding)
+    request = ScopedUpdate(
+        automation_id=row["id"], revision=2, request_key="pre-window-edit", turn_id=run_ctx.deps.turn_id,
+        schedules={"default": Timing(frequency="daily", time="13:07")},
+    )
+    first = await invoke(ctx, run_ctx, "automation_self_update", request)
+    # A receipt committed by the old release, whose Timing had exactly these six fields.
+    old_request = request.model_dump(mode="json")
+    old_request["schedules"] = {"default": {
+        "frequency": "daily", "time": "13:07", "weekday": 1,
+        "timezone": "America/Los_Angeles", "cron": "", "run_at": None,
+    }}
+    async with ctx.product.database.sessions.begin() as db:
+        receipt = await db.get(Operation, (
+            ctx.grant.user_id, f"session:{run_ctx.deps.session_id}", request.request_key,
+        ))
+        receipt.fingerprint = _digest({"action": "self_update", "request": old_request})
+    run_ctx.tool_call_id = "replay-pre-window-edit"
+    assert await invoke(ctx, run_ctx, "automation_self_update", request) == first
+    assert (await ctx.service.preview(ctx.grant, row["id"]))["revision"] == 3
+    # Reusing the same request identity with a real bound must not recover that receipt.
+    request.schedules["default"].end_at = Timing(end_at="2099-01-01T00:00:00Z").end_at
+    run_ctx.tool_call_id = "changed-window-edit"
+    with pytest.raises(ToolFailed, match="refused before dispatch"):
+        await invoke(ctx, run_ctx, "automation_self_update", request)
 
 
 @pytest.mark.parametrize("continued", [False, True])
