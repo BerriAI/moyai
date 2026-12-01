@@ -62,6 +62,32 @@ class BotSlackInboxSchedule(Base):
     next_attempt: Mapped[str] = mapped_column(String(40), default="", index=True)
 
 
+class BotSlackSubscription(Base):
+    """Slack reply/subscription identity, independent of the coordinator session."""
+
+    __tablename__ = "moyai_bot_slack_subscriptions"
+    __table_args__ = (UniqueConstraint(
+        "installation_id", "generation", "channel_id", "thread_ts", name="bot_slack_subscription_identity",
+    ),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    installation_id: Mapped[str] = mapped_column(ForeignKey("moyai_bot_slack_apps.id"), index=True)
+    generation: Mapped[int] = mapped_column(Integer)
+    app_id: Mapped[str] = mapped_column(String(100))
+    team_id: Mapped[str] = mapped_column(String(100))
+    channel_id: Mapped[str] = mapped_column(String(100))
+    thread_ts: Mapped[str] = mapped_column(String(50))
+    created_at: Mapped[str] = mapped_column(String(40), default=now)
+
+
+class BotSlackTurnRoute(Base):
+    """Queryable shared-thread routing; sealed authority is checked before use."""
+
+    __tablename__ = "moyai_bot_slack_turn_routes"
+    turn_id: Mapped[str] = mapped_column(ForeignKey("moyai_turns.id"), primary_key=True)
+    subscription_id: Mapped[str] = mapped_column(ForeignKey("moyai_bot_slack_subscriptions.id"), index=True)
+
+
 class BotSlackTurnSource(Base):
     """Queryable source for maintenance; sealed authority remains authoritative."""
 

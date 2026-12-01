@@ -58,6 +58,7 @@ export function BotSlackPage({ bot, onChanged, onAccessLost }: {
   const canConfigure = active && slack.can_configure
   return <div className="bot-slack">
     <p className="bot-slack-intro">Give {bot.name} its own Slack identity for direct messages and channel mentions.</p>
+    {bot.conversation_scope === "bot" && <p className="bot-hint">Web chat, Slack and scheduled work share this bot’s conversation and working files. People allowed to use it can ask about that shared context. Replies stay in the Slack thread that started the task.</p>}
     <p className="bot-hint">People allowed to message this bot can ask about its saved knowledge. Review its Memory before enabling Slack access.</p>
     <BotSlackCallbackNotice />
     <ReadNotice error={read.error} retry={read.refresh} />

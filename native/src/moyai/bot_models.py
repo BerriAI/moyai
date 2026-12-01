@@ -40,6 +40,15 @@ class BotSharedMemory(Base):
     created_at: Mapped[str] = mapped_column(String(40), default=now)
 
 
+class BotSharedCoordinator(Base):
+    """New-bot conversation policy; historical private transcripts stay separate."""
+
+    __tablename__ = "moyai_bot_shared_coordinators"
+
+    bot_id: Mapped[str] = mapped_column(ForeignKey("moyai_bots.id"), primary_key=True)
+    created_at: Mapped[str] = mapped_column(String(40), default=now)
+
+
 class BotMembership(Base):
     __tablename__ = "moyai_bot_memberships"
 

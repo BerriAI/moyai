@@ -118,8 +118,8 @@ class BotSlackDelivery:
             ).join(BotSlackTurnSource, BotSlackTurnSource.turn_id == Turn.id).where(
                 BotSlackTurnSource.stage_next_attempt <= now(),
                 or_(
-                    BotSession.role == "slack",
-                    and_(BotSession.role == "child", BotSession.audience != "web", Turn.status == "waiting"),
+                    BotSession.role.in_(["slack", "coordinator"]),
+                    and_(BotSession.role == "child", Turn.status == "waiting"),
                 ),
                 Turn.status.in_(["completed", "failed", "stopped", "waiting"]),
                 ~select(Event.id).where(
@@ -247,13 +247,13 @@ class BotSlackDelivery:
             raise PermissionError("The bot's original reply destination cannot be replaced.")
         source = authorized[0].slack
         assert source is not None
-        thread, _ = await self.database.bot_slack_inputs.origin(db, authorized[0])
-        if thread.session_id != turn.session_id:
-            root = await db.get(Session, thread.session_id, populate_existing=True)
+        root_id = await self.database.bot_slack_inputs.root_session_id(db, authorized[0])
+        if root_id != turn.session_id:
+            root = await db.get(Session, root_id, populate_existing=True)
             child = await db.get(BotSession, turn.session_id)
             if (
                 destination.kind == "result" or child is None or child.role != "child"
-                or child.audience != authorized[0].audience
+                or child.audience != authorized[0].session_audience
                 or root is None or root.deleted or root.archived
                 or (root.status == "stopped" and not (reconcile or stopped_root_control))
             ):

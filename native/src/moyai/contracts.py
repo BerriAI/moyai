@@ -104,6 +104,10 @@ class RunScope:
     @property
     def conversation_id(self) -> str:
         if self.bot is not None:
+            if self.bot.conversation_scope == "bot":
+                return hashlib.sha256(json.dumps([
+                    "bot-shared-v1", self.bot.bot_id, self.session_id, self.model,
+                ]).encode()).hexdigest()
             return hashlib.sha256(json.dumps([
                 "bot", self.bot.bot_id, self.bot.audience, self.session_id, self.model, self.grants_key,
             ]).encode()).hexdigest()
@@ -129,6 +133,8 @@ class RunScope:
     @property
     def workspace_key(self) -> str:
         if self.bot is not None:
+            if self.bot.conversation_scope == "bot":
+                return hashlib.sha256(json.dumps(["bot-shared-v1", self.bot.bot_id]).encode()).hexdigest()
             return hashlib.sha256(json.dumps([
                 "bot", self.bot.bot_id, self.bot.audience, self.grants_key,
             ]).encode()).hexdigest()

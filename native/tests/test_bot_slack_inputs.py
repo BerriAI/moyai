@@ -19,7 +19,7 @@ from moyai.bot_contracts import BotControl, BotMemberEdit, BotMemberRemove, BotM
 from moyai.bot_execution_models import BotInputReceipt, BotSession
 from moyai.bot_memory import BotMemoryStore
 from moyai.bot_memory_library import BotMemoryLibrary
-from moyai.bot_models import BotSharedMemory
+from moyai.bot_models import BotSharedCoordinator, BotSharedMemory
 from moyai.bot_resource_models import BotConnectionGrant
 from moyai.bot_slack_contracts import BotSlackAction, BotSlackChannelSelection
 from moyai.bot_slack_events import BotSlackEvents
@@ -54,6 +54,8 @@ async def bot_slack(runtime, actor, slack_sdk):
     runtime.settings.slack_team_id = "TLOCAL01"
     async with runtime.database.sessions.begin() as db:
         await db.execute(update(User).where(User.id == actor.id).values(slack_user_id="UOWNER01"))
+        # Keep the historical isolated-thread contract under regression coverage.
+        await db.execute(delete(BotSharedCoordinator).where(BotSharedCoordinator.bot_id == view.bot_id))
     return await runtime.database.bot_slack.select_channels(actor, view.bot_id, BotSlackChannelSelection(
         revision=view.revision, channel_ids=["CPUBLIC1"],
     ))

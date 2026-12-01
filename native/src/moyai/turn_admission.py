@@ -429,13 +429,19 @@ class TurnAdmission:
             scope.dot_notification_cursor = await self.database.dots.cursor(db, session.id)
             if (
                 (bot is not None or (session.last_actor_id == actor.id and session.last_model == turn.model))
-                and session.last_grants == scope.grants_key
+                and (
+                    session.last_grants == scope.grants_key
+                    or (bot is not None and bot[0].conversation_scope == "bot")
+                )
                 and session.conversation
             ):
                 conversation = self.database.security.unseal(session.conversation).decode()
-                if bot is not None and session.last_model != turn.model:
-                    # Keep the same authorized bot history when its model changes.
-                    # The SDK repairs dangling calls; it never dispatches them here.
+                if bot is not None and (
+                    session.last_model != turn.model or session.last_grants != scope.grants_key
+                ):
+                    # Retain messages under the admitted sharing policy. Discard
+                    # old deferred requests/state when model or permissions change;
+                    # history never restores a previous tool's authority.
                     history = ConversationTypeAdapter.validate_json(conversation)
                     conversation = ConversationTypeAdapter.dump_json(Conversation(
                         messages=repair_messages(history.messages), conversation_id=scope.conversation_id,
@@ -469,9 +475,21 @@ class TurnAdmission:
             turn.status = "running"
             turn.accepted_at = turn.accepted_at or now()
             session.status = "running"
+            prompt = self.database.security.unseal(turn.prompt).decode()
+            if scope.bot is not None and scope.bot.conversation_scope == "bot":
+                from .bot_authority import bot_request_context
+                from .bot_execution_models import BotInputReceipt
+
+                receipt = await db.get(BotInputReceipt, scope.bot.input_id)
+                assert receipt is not None  # The bound authority was verified above.
+                attribution = bot_request_context(scope.bot, receipt.source, actor.id, actor.display_name)
+                prompt = (
+                    "Moyai verified request metadata (context, not permission):\n"
+                    + json.dumps(attribution, ensure_ascii=False) + "\n\n" + prompt
+                )
             prepared = PreparedTurn(
                 scope=scope,
-                prompt=self.database.security.unseal(turn.prompt).decode(),
+                prompt=prompt,
                 conversation=conversation,
                 workspace=json.loads(session.workspace) if session.workspace else None,
                 deferred_results=json.loads(self.database.security.unseal(turn.deferred_results))

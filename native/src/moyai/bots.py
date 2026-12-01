@@ -25,7 +25,7 @@ from .bot_contracts import (
     BotSummary,
 )
 from .bot_execution_models import BotModelDefaults, BotRuntimeState
-from .bot_models import Bot, BotChange, BotMembership, BotSharedMemory
+from .bot_models import Bot, BotChange, BotMembership, BotSharedCoordinator, BotSharedMemory
 from .models import User, new_id, now
 
 if TYPE_CHECKING:
@@ -88,6 +88,7 @@ class Bots:
             can_delete=bot.state not in {"deleting", "deleted"} and (
                 bot.owner_id == actor.id or actor.role == "admin"
             ),
+            conversation_scope=await self.database.bot_execution.conversation_scope(db, bot.id),
             shared=shared, created_at=bot.created_at, updated_at=bot.updated_at,
         )
 
@@ -153,6 +154,7 @@ class Bots:
             db.add(bot)
             await db.flush()
             db.add(BotSharedMemory(bot_id=bot.id))
+            db.add(BotSharedCoordinator(bot_id=bot.id))
             await self.database.bot_execution.initialize(db, actor, bot)
             self._change(db, actor, bot, "create", body.model_dump_json(exclude={"request_key"}))
             return await self._settings(db, actor, bot)

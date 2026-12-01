@@ -12,6 +12,7 @@ if TYPE_CHECKING:
 
 
 BotMemoryScope = Literal["audience", "bot"]
+BotConversationScope = Literal["audience", "bot"]
 
 
 @dataclass(frozen=True)
@@ -74,6 +75,9 @@ class BotSlackSource:
     message_ts: str
     user_id: str
     sender_link: str
+    # Shared subscriptions have no session binding. Freeze the original root,
+    # including for children that outlive a coordinator replacement.
+    session_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -96,3 +100,29 @@ class BotExecutionAuthority:
     peer: BotPeerSource | None = None
     # Frozen at admission; missing on historical receipts preserves isolation.
     memory_scope: BotMemoryScope = "audience"
+    conversation_scope: BotConversationScope = "audience"
+
+    @property
+    def session_audience(self) -> str:
+        """Session ownership and source permissions are different boundaries."""
+        return "web" if self.conversation_scope == "bot" else self.audience
+
+
+def bot_request_context(
+    authority: BotExecutionAuthority, source: str, sender_id: str, sender_name: str,
+) -> dict[str, str | dict[str, str]]:
+    """Server attribution for both the current request and retained model history."""
+    return {
+        "sender_id": sender_id, "sender_name": sender_name,
+        "source": source, "audience": authority.audience,
+        "conversation_scope": authority.conversation_scope,
+        **({"slack": {
+            "team_id": authority.slack.team_id, "channel_id": authority.slack.channel_id,
+            "thread_ts": authority.slack.thread_ts, "message_ts": authority.slack.message_ts,
+            "user_id": authority.slack.user_id,
+        }} if authority.slack else {}),
+        **({
+            "source_bot_id": authority.peer.source_bot_id,
+            "source_turn_id": authority.peer.source_turn_id,
+        } if authority.peer else {}),
+    }

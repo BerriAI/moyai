@@ -7641,6 +7641,15 @@
             "title": "Can Manage Usage",
             "type": "boolean"
           },
+          "conversation_scope": {
+            "default": "audience",
+            "enum": [
+              "audience",
+              "bot"
+            ],
+            "title": "Conversation Scope",
+            "type": "string"
+          },
           "created_at": {
             "title": "Created At",
             "type": "string"
@@ -7700,6 +7709,7 @@
           "can_archive",
           "can_manage_usage",
           "can_delete",
+          "conversation_scope",
           "shared",
           "created_at",
           "updated_at"

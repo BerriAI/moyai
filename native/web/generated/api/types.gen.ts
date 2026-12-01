@@ -4261,6 +4261,10 @@ export type BotSummary = {
      */
     can_manage_usage: boolean;
     /**
+     * Conversation Scope
+     */
+    conversation_scope: 'audience' | 'bot';
+    /**
      * Created At
      */
     created_at: string;

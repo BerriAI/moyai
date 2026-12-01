@@ -8,7 +8,7 @@ import pytest
 from fastapi import HTTPException
 from pydantic_ai import Conversation, ConversationTypeAdapter
 from pydantic_ai.messages import ModelResponse, TextPart
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 from test_bot_resources import access, connection
 from test_bots import create, edit_body, person
 from test_delegated_sessions import finish
@@ -22,6 +22,7 @@ from moyai.bot_contracts import (
 )
 from moyai.bot_execution_models import BotInputReceipt, BotRuntimeState, BotSession, BotTurnAuthority
 from moyai.bot_instructions import BotInstructions
+from moyai.bot_models import BotSharedCoordinator
 from moyai.contracts import ExecutionContext, NewMessage, RunScope
 from moyai.delegation import DelegationService
 from moyai.inbound_events import InboundEvent
@@ -217,6 +218,8 @@ async def active_bot(runtime, actor, bot_id, key="active"):
 
 async def test_history_is_not_reintroduced_after_resource_revocation_while_saved_bot_memory_persists(runtime, actor):
     bot = (await create(runtime, actor)).bot
+    async with runtime.database.sessions.begin() as db:
+        await db.execute(delete(BotSharedCoordinator).where(BotSharedCoordinator.bot_id == bot.id))
     member = await person(runtime)
     source = await connection(runtime, actor)
     resource = await runtime.database.bot_resources.add(actor, bot.id, access(source))
