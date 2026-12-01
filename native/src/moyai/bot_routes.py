@@ -49,6 +49,14 @@ from .bot_inbox import BotInboxService
 from .bot_inbox_contracts import BotInbox, BotInboxChanged, BotInboxEdit, InboxView
 from .bot_memory_library import BotMemoryLibrary
 from .bot_peer_contracts import BotPeer, BotPeerAdd, BotPeerRemove, BotPeerRemoved, BotPeersView
+from .bot_peer_request_contracts import (
+    BotPeerRequestDecided,
+    BotPeerRequestDecision,
+    BotPeerRequestEdit,
+    BotPeerRequestReviews,
+    BotPeerRequestsSent,
+    BotPeerRequestStatus,
+)
 from .bot_usage import BotBudgetEdit, BotUsage, BotUsageService
 from .bot_work import list_overview, list_work
 from .contracts import NewMessage
@@ -66,6 +74,52 @@ def routes(runtime, actor) -> APIRouter:
     usage = BotUsageService(runtime.database)
     inbox = BotInboxService(runtime)
     access = BotAccessRequestsService(runtime.database)
+
+    @router.get("/api/bot-peer-access-requests", operation_id="listBotPeerAccessRequests")
+    async def peer_requests_for_creator(
+        response: Response, before: str | None = Query(default=None, min_length=1, max_length=100),
+        limit: int = Query(default=50, ge=1, le=100), user: User = Depends(actor),
+    ) -> BotPeerRequestReviews:
+        response.headers["Cache-Control"] = "no-store"
+        return await runtime.database.bot_peer_requests.reviews(user, before=before, limit=limit)
+
+    @router.get("/api/bots/{bot_id}/peer-access-requests", operation_id="getBotPeerAccessRequests")
+    async def peer_requests_for_target(
+        bot_id: UUID, response: Response, before: str | None = Query(default=None, min_length=1, max_length=100),
+        limit: int = Query(default=50, ge=1, le=100), user: User = Depends(actor),
+    ) -> BotPeerRequestReviews:
+        response.headers["Cache-Control"] = "no-store"
+        return await runtime.database.bot_peer_requests.reviews(user, target_id=str(bot_id), before=before, limit=limit)
+
+    @router.put("/api/bots/{bot_id}/peer-access-requests/{request_id}", operation_id="decideBotPeerAccessRequest")
+    async def decide_peer_request(
+        bot_id: UUID, request_id: UUID, body: BotPeerRequestDecision, response: Response,
+        user: User = Depends(actor),
+    ) -> BotPeerRequestDecided:
+        response.headers["Cache-Control"] = "no-store"
+        return await runtime.database.bot_peer_requests.decide(user, str(bot_id), str(request_id), body)
+
+    @router.get("/api/bots/{bot_id}/peer-requests", operation_id="listSentBotPeerRequests")
+    async def sent_peer_requests(
+        bot_id: UUID, response: Response, before: str | None = Query(default=None, min_length=1, max_length=100),
+        limit: int = Query(default=50, ge=1, le=100), user: User = Depends(actor),
+    ) -> BotPeerRequestsSent:
+        response.headers["Cache-Control"] = "no-store"
+        return await runtime.database.bot_peer_requests.sent(user, str(bot_id), before=before, limit=limit)
+
+    @router.get("/api/bots/{bot_id}/peer-requests/{target_id}", operation_id="getBotPeerRequest")
+    async def peer_request_status(
+        bot_id: UUID, target_id: UUID, response: Response, user: User = Depends(actor),
+    ) -> BotPeerRequestStatus:
+        response.headers["Cache-Control"] = "no-store"
+        return await runtime.database.bot_peer_requests.status(user, str(bot_id), str(target_id))
+
+    @router.put("/api/bots/{bot_id}/peer-requests/{target_id}", operation_id="updateBotPeerRequest")
+    async def edit_peer_request(
+        bot_id: UUID, target_id: UUID, body: BotPeerRequestEdit, response: Response, user: User = Depends(actor),
+    ) -> BotPeerRequestStatus:
+        response.headers["Cache-Control"] = "no-store"
+        return await runtime.database.bot_peer_requests.edit(user, str(bot_id), str(target_id), body)
 
     @router.get("/api/bots/{bot_id}/peers", operation_id="listBotPeers")
     async def peers(

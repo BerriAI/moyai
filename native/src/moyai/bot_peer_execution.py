@@ -27,6 +27,7 @@ from .bot_peer_contracts import (
     BotPeerSubmitted,
 )
 from .bot_peer_models import BotPeerGrant
+from .bot_peer_request_contracts import BotPeerRequestCommand, BotPeerRequestStatus
 from .contracts import NewMessage, RunScope
 from .message_sources import public_messages
 from .models import Message, MessageSource, Session, Turn, User
@@ -113,6 +114,21 @@ class BotPeerExecution:
             return [BotPeerAvailable.model_validate({
                 "id": bot.id, "name": bot.name, "description": bot.description, "state": bot.state,
             }) for bot in rows]
+
+    async def request_status(self, scope: RunScope, target_id: str) -> BotPeerRequestStatus:
+        async with self.database.sessions.begin() as db:
+            source, actor = await self._source(db, scope)
+            await self.database.bots.require(db, actor, source.id, "configure")
+            return await self.database.bot_peer_requests._status(db, source.id, target_id)
+
+    async def request_edit(self, scope: RunScope, body: BotPeerRequestCommand) -> BotPeerRequestStatus:
+        async with self.database.sessions.begin() as db:
+            source, actor = await self._source(db, scope)
+            result = await self.database.bot_peer_requests.edit_in(db, actor, source.id, str(body.target_bot_id), body)
+            # Recheck under the source lock before committing. Request changes
+            # advance its administration revision, never execution authority.
+            await self._source(db, scope)
+            return result
 
     async def sessions(
         self, scope: RunScope, target_id: str, *, before: str | None = None, limit: int = 30,

@@ -7,6 +7,7 @@ before reading or admitting a target input.
 
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING
 
 from fastapi import HTTPException
@@ -17,7 +18,7 @@ from sqlalchemy.orm import aliased
 from .bot_authority import BotPeerAuthority
 from .bot_models import Bot
 from .bot_peer_contracts import BotPeer, BotPeerAdd, BotPeerChoice, BotPeerRemoved, BotPeersView
-from .bot_peer_models import BotPeerGrant
+from .bot_peer_models import BotPeerGrant, BotPeerRequest
 from .models import User, now
 
 if TYPE_CHECKING:
@@ -139,7 +140,10 @@ class BotPeers:
                 raise HTTPException(404, "Choose another bot you created.")
             return await self._grant(db, actor, source, target, body)
 
-    async def _grant(self, db: AsyncSession, actor: User, source: Bot, target: Bot, body: BotPeerAdd) -> BotPeer:
+    async def _grant(
+        self, db: AsyncSession, actor: User, source: Bot, target: Bot, body: BotPeerAdd,
+        *, request_id: str | None = None,
+    ) -> BotPeer:
         if source.state not in {"active", "paused"} or target.state not in {"active", "paused"}:
             raise HTTPException(409, "Unarchive both bots before granting access.")
         if not body.acknowledge_audience:
@@ -165,7 +169,7 @@ class BotPeers:
         else:
             row.revoked, row.revision, row.granted_by, row.updated_at = False, row.revision + 1, actor.id, now()
         await db.flush()
-        detail = body.model_dump_json()
+        detail = json.dumps({**body.model_dump(mode="json"), "request_id": request_id}) if request_id else body.model_dump_json()
         self.database.bots._change(db, actor, source, "grant_peer_access", detail)
         self.database.bots._change(db, actor, target, "grant_peer_audience", detail)
         return await self._view(db, row, actor)
@@ -197,3 +201,9 @@ class BotPeers:
             or_(BotPeerGrant.source_bot_id == bot_id, BotPeerGrant.target_bot_id == bot_id),
             BotPeerGrant.revoked.is_(False),
         ).values(revoked=True, revision=BotPeerGrant.revision + 1, updated_at=now()))
+        await db.execute(update(BotPeerRequest).where(
+            or_(BotPeerRequest.source_bot_id == bot_id, BotPeerRequest.target_bot_id == bot_id),
+        ).values(
+            state="cancelled", reason=self.database.security.seal(""), fingerprint="",
+            revision=BotPeerRequest.revision + 1, updated_at=now(),
+        ))

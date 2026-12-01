@@ -26,6 +26,7 @@ async function open(t, { reviewer = false, inventory = false, width = 1440, them
   await page.route(/\/api\/bot-access-requests(?:\?|$)/, route => route.fulfill({ json: { items: state.items, next_cursor: null, total: state.items.length } }));
   await page.route(/\/api\/bots(?:\/|$|\?)/, async route => {
     const req = route.request(), path = new URL(req.url()).pathname;
+    if (path.endsWith("/peer-access-requests")) return route.fulfill({ json: { items: [], next_cursor: null, total: 0 } });
     if (path.endsWith("/peers")) return route.fulfill({ json: { bot_id: bot.id, revision: bot.revision, outgoing: [], incoming: [], choices: [], choices_truncated: false, can_add: false } });
     if (path.endsWith("/access-request")) {
       if (req.method() === "PUT") {
