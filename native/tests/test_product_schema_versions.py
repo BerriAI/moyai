@@ -24,6 +24,7 @@ from moyai.product_schema import (
     BOT_PEER_SCHEMA_VERSION,
     BOT_RESOURCE_SCHEMA_VERSION,
     BOT_SCHEMA_VERSION,
+    BOT_SHARED_MEMORY_SCHEMA_VERSION,
     BOT_SLACK_EXECUTION_SCHEMA_VERSION,
     BOT_SLACK_RUNTIME_SCHEMA_VERSION,
     BOT_SLACK_SCHEMA_VERSION,
@@ -209,6 +210,7 @@ async def test_additive_versions_preserve_every_earlier_receipt(product_database
         DOT_CALENDAR_WATCH_SCHEMA_VERSION, DOT_GMAIL_WATCH_SCHEMA_VERSION,
         BOT_ACCESS_REQUEST_SCHEMA_VERSION, BOT_PEER_SCHEMA_VERSION, BOT_PEER_REQUEST_SCHEMA_VERSION,
         BOT_TEMPLATE_SCHEMA_VERSION,
+        BOT_SHARED_MEMORY_SCHEMA_VERSION,
     ):
         await migrate_product_schema(product.source, schema=product.schema, source_schema="moyai", version=version)
         current = await receipts(product)

@@ -148,6 +148,7 @@ class BotModelsEdit(BotInput):
 
 class BotMemoryFiles(BotOutput):
     scope_id: str
+    memory_scope: Literal["audience", "bot"]
     paths: list[str]
     truncated: bool
     can_delete: bool

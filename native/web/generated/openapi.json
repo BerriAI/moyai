@@ -6211,6 +6211,14 @@
             "title": "Can Delete",
             "type": "boolean"
           },
+          "memory_scope": {
+            "enum": [
+              "audience",
+              "bot"
+            ],
+            "title": "Memory Scope",
+            "type": "string"
+          },
           "paths": {
             "items": {
               "type": "string"
@@ -6229,6 +6237,7 @@
         },
         "required": [
           "scope_id",
+          "memory_scope",
           "paths",
           "truncated",
           "can_delete"

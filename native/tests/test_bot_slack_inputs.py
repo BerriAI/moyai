@@ -7,7 +7,7 @@ from dataclasses import replace
 import pytest
 import pytest_asyncio
 from fastapi import HTTPException
-from sqlalchemy import func, select, update
+from sqlalchemy import delete, func, select, update
 from test_bot_execution import authorize, share
 from test_bot_resources import access, connection
 from test_bot_slack_events import event, signed
@@ -18,6 +18,8 @@ from test_delegated_sessions import finish
 from moyai.bot_contracts import BotControl, BotMemberEdit, BotMemberRemove, BotModelsEdit, BotPermissions
 from moyai.bot_execution_models import BotInputReceipt, BotSession
 from moyai.bot_memory import BotMemoryStore
+from moyai.bot_memory_library import BotMemoryLibrary
+from moyai.bot_models import BotSharedMemory
 from moyai.bot_resource_models import BotConnectionGrant
 from moyai.bot_slack_contracts import BotSlackAction, BotSlackChannelSelection
 from moyai.bot_slack_events import BotSlackEvents
@@ -261,13 +263,17 @@ async def test_two_apps_cannot_share_the_same_slack_conversation_or_memory(runti
     assert (await authorize(runtime, first_turn))[0].audience != (await authorize(runtime, second_turn))[0].audience
 
 
-async def test_real_bot_memory_is_shared_within_channel_but_isolated_from_web_and_other_dms(runtime, actor, bot_slack):
+@pytest.mark.parametrize("legacy", [True, False])
+async def test_bot_memory_sharing_uses_creation_policy_across_admitted_slack_and_web(runtime, actor, bot_slack, legacy):
+    if legacy:
+        async with runtime.database.sessions.begin() as db:
+            await db.execute(delete(BotSharedMemory).where(BotSharedMemory.bot_id == bot_slack.bot_id))
     turn = await send(runtime, bot_slack, message(kind="message", channel="DIRECT01"))
     assert (await runtime.database.claim_next()).id == turn.id
     first = await runtime.admission.prepare(turn.id)
     memory = BotMemoryStore(runtime.database, runtime.stores.memory, first.scope)
-    await memory.write(memory.prefix + "MEMORY.md", "This DM alone has the release key.", expected_version=None)
-    await finish(runtime, first, "Saved this DM's note.")
+    await memory.write(memory.prefix + "MEMORY.md", "Release review is Friday.", expected_version=None)
+    await finish(runtime, first, "Saved the release note.")
     for channel in ("DIRECT01", "DIRECT02", None):
         follow = await send(runtime, bot_slack, message(
             kind="message", channel=channel, stamp="1795900001.000001", event_id="Ev" + channel,
@@ -278,13 +284,15 @@ async def test_real_bot_memory_is_shared_within_channel_but_isolated_from_web_an
         prepared = await runtime.admission.prepare(follow.id)
         other = BotMemoryStore(runtime.database, runtime.stores.memory, prepared.scope)
         note = await other.read(other.prefix + "MEMORY.md", max_chars=200)
-        if channel == "DIRECT01":
-            assert note.content == "This DM alone has the release key."
+        if not legacy or channel == "DIRECT01":
+            assert note.content == "Release review is Friday."
         else:
             assert note is None
             with pytest.raises(PermissionError):
                 await other.read(memory.prefix + "MEMORY.md", max_chars=200)
         await finish(runtime, prepared, "Checked this audience's memory.")
+    listing = await BotMemoryLibrary(runtime.database, runtime.stores).listing(actor, bot_slack.bot_id)
+    assert listing.paths == ([] if legacy else ["MEMORY.md"])
 
 
 async def test_removed_shared_sender_cannot_continue_a_subscribed_slack_thread(runtime, actor, bot_slack):

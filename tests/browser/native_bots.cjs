@@ -23,6 +23,7 @@ async function open(t, route = "bots/bot-one/general", width = 1440, theme = "da
       { session_id: "child-chat", title: "Choose release color", role: "child", status: "waiting", created_at: "2026-11-29T12:00:00Z", updated_at: "2026-11-30T12:00:00Z" },
     ], next_cursor: null },
     memoryScope: "a".repeat(64),
+    memoryPolicy: "bot",
     history: { items: [
       { session_id: "new-chat", title: "Release helper", created_at: "2026-11-30T12:00:00Z", current: true },
       { session_id: "old-chat", title: "Release helper", created_at: "2026-11-28T12:00:00Z", current: false },
@@ -198,7 +199,7 @@ async function open(t, route = "bots/bot-one/general", width = 1440, theme = "da
         return json(result, file ? 200 : 404);
       }
       return json({
-        scope_id: state.memoryScope, paths: Object.keys(state.memories).filter(name => name.startsWith(url.searchParams.get("prefix") || "")),
+        scope_id: state.memoryScope, memory_scope: state.memoryPolicy, paths: Object.keys(state.memories).filter(name => name.startsWith(url.searchParams.get("prefix") || "")),
         truncated: false, can_delete: state.bot.permissions.can_configure,
       });
     }
@@ -967,6 +968,7 @@ test("bot models save independently with keyboard selection and preserve stale d
 
 test("bot memory filters, reads inert content, cancels and deletes the reviewed version", async t => {
   const { page, state } = await open(t, "bots/bot-one/memory");
+  await page.getByText(/Saved notes shared across this bot/).waitFor();
   await page.getByRole("button", { name: "MEMORY.md", exact: true }).click();
   const contents = page.getByLabel("Contents of MEMORY.md");
   await contents.waitFor();
@@ -992,6 +994,14 @@ test("bot memory filters, reads inert content, cancels and deletes the reviewed 
   await page.getByRole("heading", { name: "No matching files" }).waitFor();
   await page.getByRole("button", { name: "Clear filter" }).click();
   await page.getByRole("button", { name: "projects/release.md", exact: true }).waitFor();
+});
+
+test("older bots describe audience memory without implying a migration", async t => {
+  const { page, state } = await open(t, "bots/bot-one/memory");
+  state.memoryPolicy = "audience";
+  await refresh(page);
+  await page.getByText(/This older bot keeps separate memories/).waitFor();
+  assert.equal(await page.getByText(/Saved notes shared across this bot/).count(), 0);
 });
 
 test("bot memory rejects stale deletion and clears protected content when scope changes", async t => {

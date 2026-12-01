@@ -4,7 +4,7 @@ from dataclasses import replace
 
 import pytest
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from test_bot_execution import active_bot
 from test_bot_resources import access, connection
 from test_bots import create, person
@@ -19,11 +19,14 @@ from moyai.bot_contracts import (
 )
 from moyai.bot_memory import BotMemoryStore
 from moyai.bot_memory_library import CONTENT_LIMIT, FILE_LIMIT, BotMemoryLibrary
-from moyai.bot_models import BotChange
+from moyai.bot_models import BotChange, BotSharedMemory
 
 
-async def setup(runtime, actor):
+async def setup(runtime, actor, *, legacy=False):
     bot = (await create(runtime, actor)).bot
+    if legacy:
+        async with runtime.database.sessions.begin() as db:
+            await db.execute(delete(BotSharedMemory).where(BotSharedMemory.bot_id == bot.id))
     _, prepared = await active_bot(runtime, actor, bot.id)
     store = BotMemoryStore(runtime.database, runtime.stores.memory, prepared.scope)
     await store.write(store.prefix + "MEMORY.md", "Release notes belong to the bot.", expected_version=None)
@@ -36,14 +39,15 @@ async def deletion(library, actor, bot_id, *, path="MEMORY.md", key="delete"):
     return BotMemoryDelete(scope_id=file.scope_id, path=file.path, version=file.version, request_key=key)
 
 
-async def test_library_reads_runtime_files_and_keeps_bot_personal_and_slack_scopes_separate(runtime, actor):
-    bot, prepared, library = await setup(runtime, actor)
+async def test_legacy_library_keeps_bot_personal_and_slack_scopes_separate(runtime, actor):
+    bot, prepared, library = await setup(runtime, actor, legacy=True)
     personal = replace(prepared.scope, bot=None)
     slack = replace(prepared.scope, bot=replace(prepared.scope.bot, audience="slack:private-channel"))
     for scope in (personal, slack):
         await runtime.stores.memory.write(scope.memory_namespace + "/main/private.md", "Private", expected_version=None)
     other = (await create(runtime, actor, key="other")).bot
     listing = await library.listing(actor, bot.id)
+    assert listing.memory_scope == "audience"
     assert listing.paths == ["MEMORY.md"] and listing.can_delete and not listing.truncated
     file = await library.read(actor, bot.id, "MEMORY.md", listing.scope_id)
     assert file.content == "Release notes belong to the bot." and not file.truncated
@@ -119,8 +123,9 @@ async def test_receipt_recovers_when_native_audit_transaction_fails(runtime, act
     assert (await library.delete(actor, bot.id, body)).replayed
 
 
-async def test_memory_survives_pause_and_old_grants_cannot_be_read_or_deleted(runtime, actor):
-    bot, _, library = await setup(runtime, actor)
+@pytest.mark.parametrize("legacy", [True, False])
+async def test_memory_after_pause_and_account_changes_respects_the_bots_original_policy(runtime, actor, legacy):
+    bot, prepared, library = await setup(runtime, actor, legacy=legacy)
     before = await library.listing(actor, bot.id)
     await runtime.database.bots.control(actor, bot.id, BotControl(revision=1, action="pause"))
     assert await library.listing(actor, bot.id) == before
@@ -128,10 +133,20 @@ async def test_memory_survives_pause_and_old_grants_cannot_be_read_or_deleted(ru
     source = await connection(runtime, actor)
     grant = await runtime.database.bot_resources.add(actor, bot.id, access(source).model_copy(update={"revision": 3}))
     granted = await library.listing(actor, bot.id)
-    assert granted.scope_id != before.scope_id and granted.paths == []
-    with pytest.raises(HTTPException) as old:
-        await library.read(actor, bot.id, "MEMORY.md", before.scope_id)
-    assert old.value.status_code == 409
+    if legacy:
+        assert granted.scope_id != before.scope_id and granted.paths == []
+        with pytest.raises(HTTPException) as old:
+            await library.read(actor, bot.id, "MEMORY.md", before.scope_id)
+        assert old.value.status_code == 409
+    else:
+        assert granted.memory_scope == "bot"
+        assert granted == before
+        assert (await library.read(actor, bot.id, "MEMORY.md", before.scope_id)).content
+    # Stable saved knowledge does not keep a revoked execution alive.
+    with pytest.raises(PermissionError):
+        await BotMemoryStore(runtime.database, runtime.stores.memory, prepared.scope).read(
+            prepared.scope.memory_namespace + "/main/MEMORY.md", max_chars=100,
+        )
     await runtime.database.bot_resources.revoke(actor, bot.id, grant.id, BotConnectionRevoke(revision=grant.revision))
     assert (await library.listing(actor, bot.id)).scope_id == before.scope_id
 
