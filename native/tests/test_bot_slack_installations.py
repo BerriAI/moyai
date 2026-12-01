@@ -28,9 +28,11 @@ async def slack_sdk(runtime, monkeypatch):
     state = SimpleNamespace(
         calls=[], oauth_overrides={}, auth_overrides={}, error=None, error_headers={},
         rotation_entered=asyncio.Event(), rotation_release=asyncio.Event(), hold_rotation=False,
-        messages=[], post_mode="confirmed", post_entered=asyncio.Event(), post_release=asyncio.Event(),
+        messages=[], post_mode="confirmed", post_overrides={},
+        post_entered=asyncio.Event(), post_release=asyncio.Event(),
         profile_overrides={}, profile_entered=asyncio.Event(), profile_release=asyncio.Event(), hold_profile=False,
         file_bytes=b"Verified local release notes.\n", file_overrides={}, file_error=None, downloads=0,
+        lookup_by_email={"admin@example.test": "UOWNER01"},
         channels={
             "CPUBLIC1": {"id": "CPUBLIC1", "name": "release-test", "is_member": False, "is_private": False},
             "GPRIVATE1": {"id": "GPRIVATE1", "name": "private-test", "is_member": False, "is_private": True},
@@ -73,6 +75,11 @@ async def slack_sdk(runtime, monkeypatch):
                 "profile": {"email": "admin@example.test", "real_name": "Verified sender"},
                 **state.profile_overrides,
             }})
+        if method == "users.lookupByEmail":
+            user = state.lookup_by_email.get(body["email"])
+            return web.json_response(
+                {"ok": True, "user": {"id": user}} if user else {"ok": False, "error": "users_not_found"},
+            )
         if method == "files.info":
             if state.file_error:
                 return web.json_response({"ok": False, "error": state.file_error})
@@ -85,7 +92,10 @@ async def slack_sdk(runtime, monkeypatch):
             state.downloads += 1
             return web.Response(body=state.file_bytes, content_type="application/octet-stream")
         if method == "conversations.list":
-            return web.json_response({"ok": True, "channels": list(state.channels.values()),
+            channels = list(state.channels.values())
+            if body.get("types") == "im":
+                channels = [channel for channel in channels if channel.get("is_im")]
+            return web.json_response({"ok": True, "channels": channels,
                                       "response_metadata": {"next_cursor": ""}})
         if method == "conversations.info":
             return web.json_response({"ok": True, "channel": state.channels[body["channel"]]})
@@ -100,17 +110,28 @@ async def slack_sdk(runtime, monkeypatch):
                 return web.json_response({"ok": False, "error": "not_in_channel"})
             if state.post_mode == "hold":
                 await state.post_release.wait()
+            if body["channel"].startswith(("U", "W")):
+                user = body["channel"]
+                channel = "D" + user[1:]
+                state.channels[channel] = {"id": channel, "user": user, "is_im": True}
+                body = {**body, "channel": channel}
             message = {
                 **body, "ts": f"1795900001.{len(state.messages) + 1:06d}", "user": "UBOT001", "app_id": "ATEST001",
             }
             state.messages.append(message)
             if state.post_mode == "lost":
                 request.transport.close()
-            return web.json_response({"ok": True, "channel": body["channel"], "ts": message["ts"], "message": message})
+            return web.json_response({
+                "ok": True, "channel": body["channel"], "ts": message["ts"], "message": message, **state.post_overrides,
+            })
         if method == "conversations.replies":
             return web.json_response({"ok": True, "messages": [
                 message for message in state.messages
-                if message["channel"] == body["channel"] and message["thread_ts"] == body["ts"]
+                if message["channel"] == body["channel"] and message.get("thread_ts") == body["ts"]
+            ], "response_metadata": {"next_cursor": ""}})
+        if method == "conversations.history":
+            return web.json_response({"ok": True, "messages": [
+                message for message in state.messages if message["channel"] == body["channel"]
             ], "response_metadata": {"next_cursor": ""}})
         raise AssertionError(method)
 
