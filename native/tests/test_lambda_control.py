@@ -143,3 +143,27 @@ async def test_new_computers_suspend_on_idle_without_extending_total_lifetime(mo
         "autoResumeEnabled": True, "maxIdleDurationSeconds": expected[0], "suspendedDurationSeconds": 28800,
     }
     assert request["maximumDurationInSeconds"] == expected[1]
+
+
+async def test_transport_port_follows_pinned_image_across_configuration_changes():
+    control = LambdaControl(settings(lambda_image="new-default", lambda_image_version="2.0"))
+    control.aws = AsyncMock(side_effect=[{"hooks": {"port": 80}}, {"hooks": {"port": 8080}}])
+    original = {"imageArn": "original-root-image", "imageVersion": "1.0"}
+    nonroot = {"imageArn": "new-default", "imageVersion": "2.0"}
+    assert await control.image_port(original) == 80
+    assert await control.image_port(nonroot) == 8080
+    assert await control.image_port(original) == 80
+    assert control.aws.await_count == 2
+    assert control.aws.await_args_list[0].kwargs == {
+        "imageIdentifier": "original-root-image", "imageVersion": "1.0",
+    }
+
+
+@pytest.mark.parametrize("port", [None, True, "8080", 0, 65536])
+async def test_invalid_image_transport_cannot_request_a_proxy_token(port):
+    control = LambdaControl(settings())
+    control.aws = AsyncMock(return_value={"hooks": {"port": port}})
+    vm = LambdaVM(control, {"microvmId": "test", "imageArn": "pinned", "imageVersion": "1.0"})
+    with pytest.raises(ValueError, match="transport port"):
+        await vm.request("/health", {})
+    assert control.aws.await_count == 1

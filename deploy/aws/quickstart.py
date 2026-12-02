@@ -14,7 +14,6 @@ import subprocess
 import sys
 import tarfile
 import time
-import zipfile
 from pathlib import Path
 
 import boto3
@@ -26,6 +25,7 @@ sys.path.insert(0, str(ROOT / "native/src"))
 sys.path.insert(0, str(ROOT))
 from scripts.build_docker_bundle import FILES
 from scripts.lambda_image import image_request, package
+from scripts.workspace_image import DEFAULT_IMAGE, WorkspaceImage
 
 
 def load_module():
@@ -75,34 +75,35 @@ def initialize_secret(session, config: dict, supplied: Path | None) -> None:
     print("Runtime credentials stored in Secrets Manager. Retrieve WORKSPACE_PASSWORD there; it is never printed.")
 
 
-def guest_archive(destination: Path) -> str:
-    """Reuse the canonical packager, normalizing ZIP timestamps for stable retries."""
-    raw = destination.with_suffix(".raw.zip")
-    package(raw)
-    with zipfile.ZipFile(raw) as source, zipfile.ZipFile(destination, "w", compression=zipfile.ZIP_DEFLATED) as output:
-        for name in sorted(source.namelist()):
-            info = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
-            info.compress_type = zipfile.ZIP_DEFLATED
-            output.writestr(info, source.read(name))
-    raw.unlink()
-    return hashlib.sha256(destination.read_bytes()).hexdigest()
+def guest_archive(destination: Path, image: WorkspaceImage = DEFAULT_IMAGE) -> str:
+    return package(destination, image)
 
 
 def build_image(session, config: dict, directory: Path) -> dict:
     s3 = session.client("s3")
     client = session.client("lambda-microvms")
     archive = directory / "guest.zip"
-    digest = guest_archive(archive)
+    image = WorkspaceImage(
+        distribution=config.get("workspace_distribution", "debian"),
+        user=config.get("workspace_user", "root"),
+    )
+    architecture = config.get("workspace_architecture", "arm64")
+    digest = guest_archive(archive, image)
     key = f"moyai-image-builds/{digest}.zip"
     uri = f"s3://{config['bucket']}/{key}"
     receipt_key = "deployments/guest-image.json"
     receipt = json_object(s3, config["bucket"], receipt_key)
     if receipt and receipt["sha256"] != digest:
         raise ValueError("The pinned guest source changed. Build a new named image deliberately; existing checkpoints still need their original version.")
+    if receipt and receipt.get("architecture", "arm64") != architecture:
+        raise ValueError("The pinned guest architecture changed. Build a new named image deliberately.")
     if receipt is None:
         upload(s3, config["bucket"], key, archive.read_bytes())
-        request = image_request(config["region"], config["name"] + "-workspace", config["bucket"], key, config["image_build_role_arn"])
-        request["clientToken"] = digest
+        request = image_request(
+            config["region"], config["name"] + "-workspace", config["bucket"], key, config["image_build_role_arn"],
+            architecture=architecture, image=image,
+        )
+        request["clientToken"] = hashlib.sha256((digest + architecture).encode()).hexdigest()
         try:
             result = client.create_microvm_image(**request)
         except client.exceptions.ConflictException:
@@ -110,7 +111,12 @@ def build_image(session, config: dict, directory: Path) -> dict:
             result = client.get_microvm_image_version(imageIdentifier=config["image_arn"], imageVersion="1.0")
         if result.get("codeArtifact", {}).get("uri") != uri:
             raise ValueError("Existing image does not match this checkout's guest artifact")
-        receipt = {"image_arn": result["imageArn"], "image_version": result["imageVersion"], "sha256": digest}
+        if result.get("cpuConfigurations") != request["cpuConfigurations"]:
+            raise ValueError("Existing image does not match the requested workspace architecture")
+        receipt = {
+            "image_arn": result["imageArn"], "image_version": result["imageVersion"],
+            "sha256": digest, "architecture": architecture,
+        }
         upload(s3, config["bucket"], receipt_key, json.dumps(receipt).encode())
     for _ in range(240):
         result = client.get_microvm_image_version(imageIdentifier=receipt["image_arn"], imageVersion=receipt["image_version"])

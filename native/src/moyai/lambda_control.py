@@ -39,6 +39,7 @@ class LambdaControl:
         self.settings = settings
         # Credential resolution is deferred until the first operation.
         self._session: Any = None
+        self._image_ports: dict[tuple[str, str], int] = {}
 
     async def aws(self, service: str, method: str, **kwargs: Any) -> Any:
         def call():
@@ -110,6 +111,20 @@ class LambdaControl:
             raise ValueError("Workspace belongs to another AWS region")
         vm = await self.aws("lambda-microvms", "get_microvm", microvmIdentifier=vm_id)
         return LambdaVM(self, vm)
+
+    async def image_port(self, vm: dict[str, Any]) -> int:
+        """Transport belongs to the pinned image, including restored old images."""
+        identity = (vm["imageArn"], vm["imageVersion"])
+        if identity not in self._image_ports:
+            image = await self.aws(
+                "lambda-microvms", "get_microvm_image_version",
+                imageIdentifier=identity[0], imageVersion=identity[1],
+            )
+            port = image.get("hooks", {}).get("port")
+            if type(port) is not int or not 1 <= port <= 65535:
+                raise ValueError("Lambda image must declare its workspace transport port in hooks.port")
+            self._image_ports[identity] = port
+        return self._image_ports[identity]
 
     async def create(
         self, name: str, *, checkpoint: str | None = None, created: Callable[[LambdaVM], None] | None = None,
@@ -240,11 +255,12 @@ class LambdaVM:
             return
 
     async def request(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
+        port = await self.control.image_port(self.vm)
         async with self.auth_lock:
             if time.time() >= self.auth_until:
                 result = await self.control.aws(
                     "lambda-microvms", "create_microvm_auth_token", microvmIdentifier=self.vm["microvmId"],
-                    expirationInMinutes=15, allowedPorts=[{"port": 80}],
+                    expirationInMinutes=15, allowedPorts=[{"port": port}],
                 )
                 self.auth = result["authToken"]["X-aws-proxy-auth"]
                 self.auth_until = time.time() + 720
@@ -264,7 +280,7 @@ class LambdaVM:
                 try:
                     async with client.stream(
                         "POST", "https://" + url.netloc + path, json=body,
-                        headers={"X-aws-proxy-auth": self.auth, "X-aws-proxy-port": "80"},
+                        headers={"X-aws-proxy-auth": self.auth, "X-aws-proxy-port": str(port)},
                     ) as response:
                         if response.status_code in {429, 500, 502, 503, 504}:
                             raise ObservationError(f"Lambda endpoint HTTP {response.status_code}")

@@ -22,12 +22,36 @@ Build from the current checkout:
 uv run python scripts/lambda_image.py --create \
   --region us-east-1 --bucket YOUR_PRIVATE_BUCKET \
   --name moyai-native-workspace \
+  --architecture amd64 --distribution ubuntu --user nonroot \
   --build-role-arn arn:aws:iam::123456789012:role/MicrovmBuildRole
 ```
 
-Without `--create`, this only packages the guest. The package selects ARM64 and
-at least 8 GiB memory. The image includes the native coding/browser tools, Skills
-and desktop scripts. Wait for `GetMicrovmImageVersion` to report `SUCCESSFUL` and
+Without `--create`, this only packages the guest. `--architecture` accepts `arm64`
+(AWS `ARM_64`, the default) or `amd64` (AWS `X86_64`). Builds request AWS managed
+base-image version 4 (x86 requires version 3 or later) in the selected account/region;
+architecture belongs to each immutable image version, independently of the
+Moyai application host. Both choices request at least 8 GiB memory.
+
+New CLI builds default to digest-pinned Ubuntu 24.04 and `--user nonroot`.
+Use `--user root` when the task needs `apt-get` or system-wide installations.
+`--distribution debian` remains available. Both distributions use the same
+Dockerfile, pinned Node installer, browser tools, Skills and checkpoint code;
+the Kubernetes packager also consumes that shared build context.
+
+Non-root images run **both the command transport and commands** as UID/GID 10001,
+without sudo, with Linux `no_new_privs` enabled. They can install user/project
+packages and persist `/workspace` and `/home/moyai`; system files and temporary
+files outside those directories are not checkpointed. Root images preserve
+the existing whole-filesystem checkpoint behavior, including system packages.
+Root is confined to the MicroVM and does not request `additionalOsCapabilities=ALL`.
+The worker discovers port 80 (root) or 8080 (non-root) from the pinned image's hooks,
+including when resuming an older session.
+
+Permission mode is fixed in the image, not a model-controlled command setting.
+Build/select a different named image for another mode. Existing sessions and
+checkpoints keep their original image and permissions; an application upgrade
+does not convert them. Deploy this application revision before selecting new
+non-root images. Wait for `GetMicrovmImageVersion` to report `SUCCESSFUL` and
 configure the explicit version:
 
 ```dotenv
