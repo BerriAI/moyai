@@ -24,7 +24,10 @@ from pathlib import Path
 WIDTH, HEIGHT = 1280, 800
 DISPLAY = ":99"
 STATE = Path("/tmp/moyai-native-desktop")
-DBUS_SOCKET = STATE / "dbus"
+# Native apps launched independently must use the same bus as this helper.
+DBUS_SOCKET = Path(os.environ.get(
+    "DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/moyai-dbus",
+).removeprefix("unix:path="))
 ENV = {**os.environ, "DISPLAY": DISPLAY, "DBUS_SESSION_BUS_ADDRESS": f"unix:path={DBUS_SOCKET}",
        "XDG_RUNTIME_DIR": "/tmp/moyai-xdg", "NO_AT_BRIDGE": "0", "GTK_A11Y": "always"}
 KEYS = {
