@@ -12,6 +12,8 @@ import pytest
 import pytest_asyncio
 import test_google_attention as enrollment
 import test_product_automation_events as event_fixtures
+from pydantic_ai import Conversation, ConversationTypeAdapter
+from pydantic_ai.messages import ModelRequest, ToolReturnPart
 from sqlalchemy import func, select, text
 from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Replayer, Worker
@@ -26,6 +28,7 @@ from moyai.automations.product_automations import (
     Save,
 )
 from moyai.database import grant_fingerprint
+from moyai.dot_contracts import DotJudgment, DotResearch
 from moyai.dot_discovery import account_key
 from moyai.dot_models import DotAttentionTurn, DotDiscoveryTurn
 from moyai.models import Connection, Message, Session, Turn, User
@@ -97,7 +100,7 @@ async def test_concurrent_hints_coalesce_without_extending_debounce(attention_ev
 
 
 @pytest.mark.parametrize("provider", ["google_calendar", "gmail"])
-async def test_hint_admits_only_changed_account_in_private_discovery_and_deduplicates(attention_events, provider):
+async def test_hint_starts_with_changed_account_and_can_research_all_approved_accounts(attention_events, provider):
     ctx = attention_events
     if provider == "gmail":
         async with ctx.product.database.sessions() as db:
@@ -115,9 +118,10 @@ async def test_hint_admits_only_changed_account_in_private_discovery_and_dedupli
         attention = await db.get(DotAttentionTurn, turn.id)
         assert session.visibility == "private" and session.surface == "automation"
         assert session.id != ctx.definition["session_id"] and session.owner_id == ctx.product.user_id
-        assert json.loads(turn.connections) == [ctx.account.id]
+        assert sorted(json.loads(turn.connections)) == sorted(ctx.definition["connection_ids"])
         assert attention.destination_session_id == ctx.definition["session_id"]
-        assert attention.grants_key == grant_fingerprint([ctx.account])
+        grants = await ctx.product.database.dots.grants(db, ctx.product.user_id, ctx.definition["connection_ids"])
+        assert attention.grants_key == grant_fingerprint(grants)
         assert await db.get(DotDiscoveryTurn, turn.id) is not None
         message = await db.scalar(select(Message).where(Message.turn_id == turn.id))
         assert ctx.product.database.security.unseal(message.content).decode() == ctx.definition["prompt"]
@@ -125,7 +129,8 @@ async def test_hint_admits_only_changed_account_in_private_discovery_and_dedupli
     await ctx.product.database.claim_batch(20)
     prepared = await ctx.product.database.admission.prepare(first["turn_id"])
     assert prepared.scope.discovery and prepared.scope.attention
-    assert [grant.id for grant in prepared.scope.grants] == [ctx.account.id]
+    assert sorted(grant.id for grant in prepared.scope.grants) == sorted(ctx.definition["connection_ids"])
+    assert prepared.scope.discovery_scan_accounts == [ctx.account.id]
     assert (await event_fixtures.pending(ctx))[0]["context"] == "{}"
 
 
@@ -143,6 +148,69 @@ async def test_different_accounts_keep_separate_pending_checks(attention_events)
     rows = await event_fixtures.pending(ctx)
     assert len(rows) == 2
     assert {json.loads(row["context"])["connection_id"] for row in rows} == {ctx.account.id, gmail.id}
+
+
+async def test_combined_finding_tracks_supporting_versions_and_revoked_accounts(attention_events):
+    ctx = attention_events
+    notifications = []
+    for version, reverse in (("email-one", False), ("email-one", True), ("email-two", False)):
+        await deliver(ctx)
+        key = await latest(ctx)
+        await ready(ctx)
+        receipt = await ctx.events.admit(key)
+        await ctx.product.database.claim_batch(20)
+        prepared = await ctx.product.database.admission.prepare(receipt["turn_id"])
+        evidence, parts = [], []
+        for grant in sorted(prepared.scope.grants, key=lambda grant: grant.kind, reverse=True):
+            source_version = "calendar-one" if grant.kind == "google_calendar" else version
+            quote = "Regeneron requested migration details"
+            evidence.append({
+                "connection_id": grant.id, "source": grant.id + "-item",
+                "source_version": source_version, "quote": quote,
+            })
+            name = "event" if grant.kind == "google_calendar" else "message"
+            parts.append(ToolReturnPart(
+                tool_name=f"{grant.kind}_{grant.id[:8]}_{name}", tool_call_id=grant.id,
+                content={"dot_scan": True, "scanned": True, "limited": False, "error": False,
+                         "records": [{"id": grant.id + "-item", "version": source_version, "content": quote}]},
+            ))
+            if grant.kind == "gmail":
+                evidence.append({
+                    "connection_id": grant.id, "source": grant.id + "-earlier-message",
+                    "source_version": "earlier-message-one", "quote": "The migration walkthrough was promised",
+                })
+                parts[-1].content["records"].append({
+                    "id": grant.id + "-earlier-message", "version": "earlier-message-one",
+                    "content": "The migration walkthrough was promised",
+                })
+        if reverse:
+            evidence[1:] = reversed(evidence[1:])
+        report = DotResearch.model_validate({
+            "coverage": "complete", "observations": [{
+                "title": "Regeneron meeting preparation", "summary": quote, "evidence": evidence,
+            }],
+        })
+        conversation = ConversationTypeAdapter.dump_json(Conversation(messages=[ModelRequest(parts=parts)])).decode()
+        await ctx.product.database.dots.discovery.judgment_input(prepared.scope, report.model_dump_json(), conversation)
+        decision = DotJudgment.model_validate({
+            "items": [{"observation": 0, "state": "open"}], "notify_observation": 0,
+            "message": "The email requests migration details for the upcoming meeting.",
+        })
+        assert await ctx.product.database.save_result(
+            prepared.scope, output=decision.model_dump_json(), conversation=conversation, workspace=None, usage={},
+        )
+        await ctx.product.database.settle(prepared.scope.turn_id)
+        async with ctx.product.database.sessions() as db:
+            notifications.append(await db.scalar(select(func.count()).select_from(Message).where(
+                Message.session_id == ctx.definition["session_id"], Message.role == "assistant",
+            )))
+    assert notifications == [1, 1, 2]
+    service = ctx.product.database.dots.discovery
+    items = (await service.list(ctx.product.actor)).items
+    assert len(items) == 1 and items[0].connection_id == ctx.calendar["connection_id"]
+    async with ctx.product.database.sessions.begin() as db:
+        (await db.get(Connection, ctx.gmail["connection_id"])).enabled = False
+    assert not (await service.list(ctx.product.actor)).items
 
 
 async def test_hint_after_admission_waits_during_active_turn_then_survives(attention_events):

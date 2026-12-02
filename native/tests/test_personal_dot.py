@@ -25,7 +25,10 @@ from moyai.models import Connection, Message, Session, Turn, User
 from moyai.workspace_recovery import WorkspaceCheckpoint, checkpoint, validate_checkpoint
 
 
-async def observer(runtime, actor, destination=None, connection=None, automation=None, *, discovery=False):
+async def observer(
+    runtime, actor, destination=None, connection=None, automation=None, *,
+    discovery=False, shared_context=False, sources=None,
+):
     database = runtime.database
     destination = destination or await database.dots.open(actor)
     async with database.sessions.begin() as db:
@@ -67,6 +70,8 @@ async def observer(runtime, actor, destination=None, connection=None, automation
             db, turn, automation_id=automation.id, generation=1,
             destination=destination, grants_key=grant_fingerprint(grants),
             discovery=discovery,
+            scan_accounts=[connection.id] if shared_context else None,
+            sources=sources,
         )
     await database.claim_batch(20)
     prepared = await database.admission.prepare(turn.id)

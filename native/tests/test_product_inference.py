@@ -180,7 +180,7 @@ async def test_billing_identity_comes_from_canonical_actor_not_client_headers(in
 
 
 @pytest.mark.parametrize("agent_name", [
-    "moyai", "moyai_responsibility", "moyai_dot_attention", "moyai_dot_research", "moyai_dot_judgment",
+    "moyai", "moyai_responsibility", "moyai_dot_attention", "moyai_dot_research", "moyai_dot_judgment", "moyai_dot_context",
 ])
 async def test_workflow_retry_with_new_run_id_cannot_repeat_paid_activity(inference, monkeypatch, agent_name):
     info = SimpleNamespace(

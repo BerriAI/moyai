@@ -744,15 +744,14 @@ class ProductAutomationService:
         self, db: AsyncSession, binding: Binding, definition: Definition,
         connections: list[str], workspace: dict,
     ) -> tuple[list[str], dict]:
-        """Select one bounded cohort while the existing admission writer is held.
+        """Select a bounded initial scan without narrowing approved context.
 
         Only committed scheduled/manual admissions consume a cohort. Account
-        hints select one account independently and never advance pool rotation.
+        hints start with their changed account and never advance pool rotation.
         The receipt retains the selection across retries, failures and restarts.
         """
-        if definition.attention_mode != "discovery" or len(connections) <= DISCOVERY_BATCH_SIZE:
+        if definition.attention_mode != "discovery":
             return connections, workspace
-        from ..database import grant_fingerprint
         from .product_automation_attention_events import PROVIDER as ATTENTION_HINT_PROVIDER
 
         admitted = await db.scalar(select(func.count()).select_from(Occurrence).where(
@@ -763,8 +762,7 @@ class ProductAutomationService:
         batches = (len(pool) + DISCOVERY_BATCH_SIZE - 1) // DISCOVERY_BATCH_SIZE
         start = (int(admitted or 0) % batches) * DISCOVERY_BATCH_SIZE
         selected = pool[start:start + DISCOVERY_BATCH_SIZE]
-        grants = await self.database.dots.grants(db, binding.owner_id, selected)
-        return selected, {**workspace, "grants_key": grant_fingerprint(grants)}
+        return connections, {**workspace, "scan_accounts": selected}
 
     @staticmethod
     def _binding_view(binding: Binding | None) -> dict[str, Any] | None:
@@ -1542,6 +1540,7 @@ class ProductAutomationService:
                 db, turn, automation_id=binding.id, generation=binding.generation,
                 destination=definition.session_id, grants_key=workspace["grants_key"],
                 discovery=definition.attention_mode == "discovery",
+                scan_accounts=workspace.get("scan_accounts"),
                 sources=[
                     source.model_dump() for source in definition.attention_sources
                     if source.connection_id in connections

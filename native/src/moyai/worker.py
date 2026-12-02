@@ -42,7 +42,7 @@ def make_worker(runtime: Runtime) -> WorkerPools:
     configure(runtime)
     TurnWorkflow.__pydantic_ai_agents__ = [
         runtime.agent, runtime.responsibility_agent, runtime.attention_agent,
-        runtime.discovery_agent, runtime.dot_judgment_agent,
+        runtime.discovery_agent, runtime.dot_judgment_agent, runtime.dot_context_agent,
     ]
     product_workflows = []
     product_activities = []
@@ -56,7 +56,7 @@ def make_worker(runtime: Runtime) -> WorkerPools:
     interceptors: list[Interceptor] = [ExecutionAuthority(runtime.database), ActivityCapacity()]
     agent_plugins = [AgentPlugin(agent) for agent in (
         runtime.agent, runtime.responsibility_agent, runtime.attention_agent,
-        runtime.discovery_agent, runtime.dot_judgment_agent,
+        runtime.discovery_agent, runtime.dot_judgment_agent, runtime.dot_context_agent,
     )]
     identity = settings_worker_identity()
     review = getattr(runtime, "product_memory_review", None)

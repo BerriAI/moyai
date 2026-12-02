@@ -53,7 +53,7 @@ with workflow.unsafe.imports_passed_through():
     from .contracts import CompletedTurn, PreparedTurn, RunScope, SteeringInput
     from .deployment_handoff import VERSION as DEPLOYMENT_HANDOFF_VERSION
     from .deployment_handoff import DeploymentHandoff
-    from .dot_contracts import DotDecision, DotJudgment, DotResearch
+    from .dot_contracts import DotAssessment, DotDecision, DotJudgment, DotResearch
     from .dot_sync import VERSION as DOT_SYNC_VERSION
     from .dot_sync import SyncInput
     from .failure_diagnostics import FAILURE_VERSION, capture_failure
@@ -80,6 +80,7 @@ PREPARE_VERSION = "moyai-turn-preparation-timeout-v1"
 DOT_CALENDAR_SYNC_VERSION = "moyai-dot-calendar-inputs-v1"
 DOT_GMAIL_WATCH_VERSION = "moyai-dot-gmail-watch-v1"
 DOT_CALENDAR_WATCH_VERSION = "moyai-dot-calendar-watches-v1"
+DOT_CONTEXT_VERSION = "moyai-dot-shared-context-v1"
 PREPARE = {
     **CONTROL,
     "start_to_close_timeout": timedelta(minutes=20),
@@ -116,7 +117,7 @@ class TurnWorkflow(PydanticAIWorkflow):
             prior_state=handoff.stream_state if handoff else None,
             drain_timeout=timedelta(seconds=1),
         )
-        self.agent_run: AgentRun[RunScope, str | DeferredToolRequests | ResponsibilityDecision | DotDecision | DotResearch] | None = None
+        self.agent_run: AgentRun[RunScope, str | DeferredToolRequests | ResponsibilityDecision | DotDecision | DotResearch | DotAssessment] | None = None
         self.scope: RunScope | None = None
         self.pending_agent_mail: list[int] = list(handoff.pending_agent_mail) if handoff else []
         self.enqueued_agent_mail: set[int] = set()
@@ -370,6 +371,33 @@ class TurnWorkflow(PydanticAIWorkflow):
         )
         self.pending_steering.remove(turn_id)
 
+    async def discovery_result(
+        self, scope: RunScope, output: DotResearch | DotAssessment, conversation: Conversation,
+    ) -> tuple[DotJudgment, Conversation]:
+        report = output.research if isinstance(output, DotAssessment) else output
+        prompt = await workflow.execute_activity(
+            "moyai_dot_judgment_input_v1",
+            args=[scope, report.model_dump_json(), ConversationTypeAdapter.dump_json(conversation).decode()],
+            result_type=str, **CONTROL,
+        )
+        if isinstance(output, DotAssessment):
+            return output.judgment, conversation
+        # Preserve the activity names, arguments and SDK run identity in older
+        # two-phase histories. New private investigations finish in one agent.
+        runtime = current()
+        judgment_scope = replace(scope, attention_judgment=True)
+        result = await runtime.dot_judgment_agent.run(
+            prompt, deps=judgment_scope, run_id=judgment_scope.root_run_id,
+            model=runtime.models[scope.model],
+            usage_limits=UsageLimits(
+                request_limit=4, tool_calls_limit=4, input_tokens_limit=60_000, output_tokens_limit=8000,
+            ),
+        )
+        final_conversation = result.conversation
+        final_conversation.messages[:0] = conversation.messages
+        final_conversation.usage.incr(conversation.usage)
+        return result.output, final_conversation
+
     @workflow.run
     async def run(self, turn_id: str, handoff: HistoryHandoff | None = None) -> dict:
         prepared: PreparedTurn | None = None
@@ -456,7 +484,12 @@ class TurnWorkflow(PydanticAIWorkflow):
             ) if history_handoff else None
             runtime = current()
             reviewer = prepared.scope.responsibility_id is not None
+            shared_context = (
+                prepared.scope.discovery and prepared.scope.discovery_scan_accounts is not None
+                and workflow.patched(DOT_CONTEXT_VERSION)
+            )
             agent = (
+                runtime.dot_context_agent if shared_context else
                 runtime.discovery_agent if prepared.scope.discovery else
                 runtime.attention_agent if prepared.scope.attention else
                 runtime.responsibility_agent if reviewer else runtime.agent
@@ -648,31 +681,12 @@ class TurnWorkflow(PydanticAIWorkflow):
             assert result is not None
             final_conversation = result.conversation
             final_usage = asdict(result.usage)
+            assessment_judgment = None
             if prepared.scope.discovery:
-                assert isinstance(result.output, DotResearch)
-                research_conversation = result.conversation
-                judgment_prompt = await workflow.execute_activity(
-                    "moyai_dot_judgment_input_v1",
-                    args=[
-                        prepared.scope, result.output.model_dump_json(),
-                        ConversationTypeAdapter.dump_json(research_conversation).decode(),
-                    ],
-                    result_type=str, **CONTROL,
+                assert isinstance(result.output, (DotResearch, DotAssessment))
+                assessment_judgment, final_conversation = await self.discovery_result(
+                    prepared.scope, result.output, final_conversation,
                 )
-                judgment_scope = replace(prepared.scope, attention_judgment=True)
-                # SDK composition: no external tools in this private phase.
-                # Each phase's activities retain their own replay identities.
-                result = await runtime.dot_judgment_agent.run(
-                    judgment_prompt, deps=judgment_scope, run_id=judgment_scope.root_run_id,
-                    model=runtime.models[prepared.scope.model],
-                    usage_limits=UsageLimits(
-                        request_limit=4, tool_calls_limit=4, input_tokens_limit=60_000,
-                        output_tokens_limit=8000,
-                    ),
-                )
-                final_conversation = result.conversation
-                final_conversation.messages[:0] = research_conversation.messages
-                final_conversation.usage.incr(research_conversation.usage)
                 final_usage = asdict(final_conversation.usage)
             self.finished = True
             await workflow.wait_condition(lambda: workflow.all_handlers_finished())
@@ -686,7 +700,8 @@ class TurnWorkflow(PydanticAIWorkflow):
                 CompletedTurn(
                     scope=prepared.scope,
                     conversation=ConversationTypeAdapter.dump_json(final_conversation).decode(),
-                    output=(result.output.model_dump_json() if isinstance(result.output, (ResponsibilityDecision, DotDecision, DotJudgment)) else
+                    output=(assessment_judgment.model_dump_json() if assessment_judgment is not None else
+                            result.output.model_dump_json() if isinstance(result.output, (ResponsibilityDecision, DotDecision, DotJudgment)) else
                             "" if waiting else str(result.output)),
                     workspace=reference,
                     usage=final_usage,
@@ -859,8 +874,8 @@ class TurnWorkflow(PydanticAIWorkflow):
 
     @staticmethod
     def checkpoint(
-        prepared: PreparedTurn, run: AgentRun[RunScope, str | DeferredToolRequests | ResponsibilityDecision | DotDecision | DotResearch],
-        node: ModelRequestNode[RunScope, str | DeferredToolRequests | ResponsibilityDecision | DotDecision | DotResearch],
+        prepared: PreparedTurn, run: AgentRun[RunScope, str | DeferredToolRequests | ResponsibilityDecision | DotDecision | DotResearch | DotAssessment],
+        node: ModelRequestNode[RunScope, str | DeferredToolRequests | ResponsibilityDecision | DotDecision | DotResearch | DotAssessment],
     ) -> AgentCheckpoint:
         # The next request holds the normalized results of the settled batch;
         # it has not been appended to all_messages() yet.

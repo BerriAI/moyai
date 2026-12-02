@@ -187,7 +187,9 @@ async def prepare(
     if not scope.discovery:
         raise PermissionError("Google attention inputs require an admitted discovery turn.")
     eligible = [
-        grant for grant in scope.grants if grant.policy.get("oauth") is True and (
+        grant for grant in scope.grants
+        if (scope.discovery_scan_accounts is None or grant.id in scope.discovery_scan_accounts)
+        and grant.policy.get("oauth") is True and (
             grant.kind == "gmail" and {"search", "message"} <= set(attention_reads(grant))
             or include_calendar and grant.kind == "google_calendar"
             and {"calendars", "events"} <= set(attention_reads(grant))

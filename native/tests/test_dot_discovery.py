@@ -69,6 +69,49 @@ async def test_research_never_receives_private_context_but_judgment_does(runtime
     assert snapshot.priorities == "Check the review deadline."
 
 
+async def test_private_investigation_receives_priorities_chat_and_searchable_findings(runtime, actor):
+    from moyai.dot_context import DotContext
+
+    destination, connection, automation, prepared = await observer(runtime, actor, discovery=True)
+    _, conversation = await research(runtime, prepared, title="Regeneron requested a migration walkthrough")
+    await publish(runtime, prepared, conversation, notify=False)
+    await runtime.database.admission.submit(actor, destination, NewMessage(
+        prompt="Focus on the Regeneron meeting and promises in our email thread.", request_key=uuid4().hex,
+    ))
+    _, _, _, current = await observer(
+        runtime, actor, destination, connection, automation, discovery=True, shared_context=True,
+    )
+    context = json.loads(current.prompt)
+    assert context["priorities"] == "Check the review deadline."
+    assert any("Regeneron meeting" in item["text"] for item in context["conversation"])
+    assert context["known_items"][0]["title"] == "Regeneron requested a migration walkthrough"
+    recalled = await DotContext(runtime.database).search(current.scope, "Regeneron walkthrough")
+    assert [item.id for item in recalled.items] == [context["known_items"][0]["id"]]
+    async with runtime.database.sessions.begin() as db:
+        (await db.get(Connection, connection.id)).enabled = False
+    with pytest.raises((HTTPException, PermissionError)):
+        await DotContext(runtime.database).search(current.scope, "Regeneron")
+
+
+async def test_context_recall_respects_current_repository_restrictions(runtime, actor):
+    from moyai.dot_context import DotContext
+
+    destination, connection, automation, prepared = await observer(runtime, actor, discovery=True)
+    _, conversation = await research(
+        runtime, prepared, title="Private unrelated project", source="https://github.com/BerriAI/another/issues/1",
+    )
+    await publish(runtime, prepared, conversation, notify=False)
+    async with runtime.database.sessions.begin() as db:
+        row = await db.get(Connection, connection.id)
+        row.policy = json.dumps({"allowed_tools": ["list_issues"], "mcp": {"url": GITHUB_MCP}})
+    _, _, _, current = await observer(
+        runtime, actor, destination, connection, automation, discovery=True, shared_context=True,
+        sources=[{"connection_id": connection.id, "source": "https://github.com/BerriAI/moyai"}],
+    )
+    assert not json.loads(current.prompt)["known_items"]
+    assert not (await DotContext(runtime.database).search(current.scope, "Private unrelated")).items
+
+
 @pytest.mark.parametrize("state", ["dismissed", "resolved", "snoozed"])
 async def test_owner_controls_survive_new_versions_and_new_schedule(runtime, actor, state):
     destination, connection, _, prepared = await observer(runtime, actor, discovery=True)
@@ -666,7 +709,8 @@ async def test_github_closure_uses_all_versions_and_rejects_stale_or_conflicting
 
 
 @pytest.mark.parametrize("sequential_reads", [0, 11])
-async def test_two_phase_workflow_uses_real_temporal_and_distinct_runs(runtime, actor, monkeypatch, sequential_reads):
+@pytest.mark.parametrize("shared_context", [False, True])
+async def test_discovery_workflows_execute_and_replay(runtime, actor, monkeypatch, sequential_reads, shared_context):
     from pydantic_ai.durable_exec.temporal import PydanticAIPlugin
     from pydantic_ai.toolsets import FunctionToolset
     from temporalio.testing import WorkflowEnvironment
@@ -677,7 +721,9 @@ async def test_two_phase_workflow_uses_real_temporal_and_distinct_runs(runtime, 
     from moyai.worker_capacity import ActivityCapacity
     from moyai.workflow import TurnWorkflow
 
-    destination, connection, _, prepared = await observer(runtime, actor, discovery=True)
+    destination, connection, _, prepared = await observer(
+        runtime, actor, discovery=True, shared_context=shared_context,
+    )
     async with runtime.database.sessions.begin() as db:
         row = await db.get(Connection, connection.id)
         row.policy = json.dumps({"allowed_tools": ["read_item"], "mcp": {"url": "https://example.test/mcp"}})
@@ -690,8 +736,9 @@ async def test_two_phase_workflow_uses_real_temporal_and_distinct_runs(runtime, 
     phases = []
     def response(messages, info):
         schema = info.model_request_parameters.output_object.json_schema
-        research_phase = "observations" in schema["properties"]
-        phases.append("research" if research_phase else "judgment")
+        context_phase = "research" in schema["properties"]
+        research_phase = context_phase or "observations" in schema["properties"]
+        phases.append("context" if context_phase else "research" if research_phase else "judgment")
         if research_phase and sequential_reads and info.function_tools:
             name = f"mcp_{connection.id[:8]}_read_item"
             if name not in {tool.name for tool in info.function_tools}:
@@ -702,9 +749,10 @@ async def test_two_phase_workflow_uses_real_temporal_and_distinct_runs(runtime, 
             )
             if reads < sequential_reads:
                 return ModelResponse(parts=[ToolCallPart(name, {}, f"read-{reads}")])
+        report = {"coverage": "complete", "observations": []}
+        judgment = {"items": [], "notify_observation": None, "message": ""}
         return ModelResponse(parts=[TextPart(json.dumps(
-            {"coverage": "complete", "observations": []} if research_phase else
-            {"items": [], "notify_observation": None, "message": ""},
+            {"research": report, "judgment": judgment} if context_phase else report if research_phase else judgment,
         ))])
     runtime.models["test"].function = response
     async with await WorkflowEnvironment.start_local(
@@ -722,7 +770,10 @@ async def test_two_phase_workflow_uses_real_temporal_and_distinct_runs(runtime, 
                 data_converter=encrypted_converter(runtime.security, runtime.objects),
                 interceptors=[ActivityCapacity()],
             ).replay_workflow(await handle.fetch_history())
-    assert phases == ["research"] * (9 if sequential_reads else 1) + ["judgment"]
+    assert phases == (
+        ["context"] * (9 if sequential_reads else 1) if shared_context
+        else ["research"] * (9 if sequential_reads else 1) + ["judgment"]
+    )
     async with runtime.database.sessions() as db:
         assert (await db.get(DotAttentionTurn, prepared.scope.turn_id)).outcome == ("partial" if sequential_reads else "blocked")
         assert (await db.get(Session, destination)).conversation is None

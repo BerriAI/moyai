@@ -38,6 +38,7 @@ class AuthorizedActivity(ActivityInboundInterceptor):
         if name.startswith((
             "agent__moyai__", "agent__moyai_responsibility__", "agent__moyai_dot_attention__",
             "agent__moyai_dot_research__", "agent__moyai_dot_judgment__",
+            "agent__moyai_dot_context__",
         )) and not evidence:
             scope = next((arg for arg in input.args if isinstance(arg, RunScope)), None)
             if scope is None:

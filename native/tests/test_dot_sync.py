@@ -257,7 +257,7 @@ async def test_host_evidence_is_validated_from_saved_plan_not_model_claims(runti
     monkeypatch.setattr(
         dot_discovery_agent, "connection_tools", lambda *_, **__: Toolset(FunctionToolset(id="empty-provider")),
     )
-    researcher, _ = dot_discovery_agent.make_discovery_agents(runtime.database, runtime.models)
+    researcher, _, _ = dot_discovery_agent.make_discovery_agents(runtime.database, runtime.models)
     result = await researcher.run(plan.prompt, deps=prepared.scope, model=runtime.models["test"])
     assert result.output.observations[0].evidence[0].source == "abc123"
 
