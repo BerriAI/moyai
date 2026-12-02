@@ -24,7 +24,11 @@ from pathlib import Path
 WIDTH, HEIGHT = 1280, 800
 DISPLAY = ":99"
 STATE = Path("/tmp/moyai-native-desktop")
-ENV = {**os.environ, "DISPLAY": DISPLAY, "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/moyai-dbus",
+# Native apps launched independently must use the same bus as this helper.
+DBUS_SOCKET = Path(os.environ.get(
+    "DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/moyai-dbus",
+).removeprefix("unix:path="))
+ENV = {**os.environ, "DISPLAY": DISPLAY, "DBUS_SESSION_BUS_ADDRESS": f"unix:path={DBUS_SOCKET}",
        "XDG_RUNTIME_DIR": "/tmp/moyai-xdg", "NO_AT_BRIDGE": "0", "GTK_A11Y": "always"}
 KEYS = {
     "Enter": "Return", "Tab": "Tab", "Escape": "Escape", "Backspace": "BackSpace",
@@ -238,10 +242,10 @@ def start(deadline):
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
                 probe.settimeout(1)
-                probe.connect("/run/moyai-dbus")
+                probe.connect(str(DBUS_SOCKET))
         except (FileNotFoundError, ConnectionRefusedError):
             # A filesystem checkpoint can retain the socket after its daemon dies.
-            Path("/run/moyai-dbus").unlink(missing_ok=True)
+            DBUS_SOCKET.unlink(missing_ok=True)
             subprocess.run(["dbus-daemon", "--session", "--address=" + ENV["DBUS_SESSION_BUS_ADDRESS"],
                             "--fork", "--nopidfile"], env=ENV, check=True, timeout=remaining(deadline, 10))
     ensure_process("openbox", "openbox", "--sm-disable")

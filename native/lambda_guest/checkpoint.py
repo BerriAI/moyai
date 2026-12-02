@@ -22,6 +22,9 @@ EXCLUDED = ('proc', 'sys', 'dev', 'run', 'var/lib/moyai-runtime', 'opt/moyai-lam
 RUNTIME = Path('/var/lib/moyai-runtime')
 BASELINE = Path('/opt/moyai-lambda/base.json')
 RACY_WINDOW_NS = 1_000_000_000
+# The non-root image persists only its writable workspace and home. Root images
+# retain the original whole-filesystem delta, including system package installs.
+SCOPES = ()
 
 
 def content_stamp(info):
@@ -95,7 +98,15 @@ def inventory(root=Path('/')):
             names.append(name)
             if stat.S_ISDIR(mode):
                 walk(path)
-    walk(root)
+    if SCOPES:
+        for name in SCOPES:
+            path = root / name
+            if path.is_symlink() or not path.is_dir():
+                raise ValueError("Checkpoint scope must be an existing directory")
+            names.append(name)
+            walk(path)
+    else:
+        walk(root)
     return names
 
 
@@ -326,7 +337,8 @@ def pack(destination, *, root=Path('/'), baseline_path=BASELINE, max_bytes,
 
 
 def valid_name(name):
-    return bool(name and not name.startswith('/') and '..' not in name.split('/') and not excluded(name))
+    return bool(name and not name.startswith('/') and '..' not in name.split('/') and not excluded(name)
+                and (not SCOPES or any(name == scope or name.startswith(scope + '/') for scope in SCOPES)))
 
 
 def restore(archive, *, root=Path('/'), expected_sha256):

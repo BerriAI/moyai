@@ -22,6 +22,38 @@ checkpoint = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(checkpoint)
 
 
+def test_nonroot_checkpoint_captures_home_and_workspace_without_reading_system_files(tmp_path, monkeypatch):
+    root = tmp_path / "image"
+    for name in ("home/moyai", "workspace", "root", "etc"):
+        (root / name).mkdir(parents=True)
+    (root / "etc/package-db").write_text("system state")
+    monkeypatch.setattr(checkpoint, "SCOPES", ("home/moyai", "workspace"))
+    baseline = tmp_path / "baseline.json"
+    checkpoint.baseline(root, baseline)
+    (root / "home/moyai/package").write_text("user installation")
+    (root / "workspace/result").write_text("saved result")
+    (root / "root/secret").write_text("not user workspace data")
+    _, _, names = pack(tmp_path, root, baseline, checkpoint.ContentCache())
+    assert "root/home/moyai/package" in names
+    assert "root/workspace/result" in names
+    assert not any(name.startswith(("root/root/", "root/etc/")) for name in names)
+    assert not checkpoint.valid_name("etc/passwd")
+    assert not checkpoint.valid_name("home/moyai/../../root/secret")
+    assert checkpoint.valid_name("home/moyai/.local/package")
+
+
+def test_nonroot_restore_rejects_system_file_before_running_tar(tmp_path, monkeypatch):
+    monkeypatch.setattr(checkpoint, "SCOPES", ("home/moyai", "workspace"))
+    archive = tmp_path / "malicious.tar.gz"
+    with tarfile.open(archive, "w:gz") as output:
+        manifest = json.dumps({"version": 1, "deleted": ["etc/passwd"]}).encode()
+        info = tarfile.TarInfo("manifest.json")
+        info.size = len(manifest)
+        output.addfile(info, io.BytesIO(manifest))
+    with pytest.raises(ValueError, match="Invalid deletion"):
+        checkpoint.restore(archive, root=tmp_path, expected_sha256=checkpoint.digest(archive).hexdigest())
+
+
 @pytest.fixture
 def image(tmp_path):
     root = tmp_path / "image"

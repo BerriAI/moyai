@@ -154,7 +154,8 @@ def perform(path, body):
                     if JOBS[job_id]["state"] == "running":
                         JOBS[job_id]["progress"] = value
             result = checkpoint.pack(
-                directory / "archive.tar.gz", max_bytes=MAX_ARCHIVE, content_cache=CACHE, progress=progress,
+                directory / "archive.tar.gz", baseline_path=checkpoint.BASELINE,
+                max_bytes=MAX_ARCHIVE, content_cache=CACHE, progress=progress,
             )
         elif path == "/upload":
             archive = ROOT / "operations" / identity(body["checkpoint"]) / "archive.tar.gz"
@@ -370,12 +371,30 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(409, {"error": "Workspace operation failed"})
 
 
-if __name__ == "__main__":
+def prepare():
+    """Enforce the image's Unix identity before accepting any workspace work."""
+    image = json.loads(Path("/etc/moyai-workspace.json").read_text())
+    if os.geteuid() != image["uid"]:
+        raise RuntimeError("Workspace process user does not match its pinned image")
     if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0):
         raise OSError(ctypes.get_errno(), "Could not own guest processes")
+    if image["uid"] != 0:
+        if ctypes.CDLL(None, use_errno=True).prctl(38, 1, 0, 0, 0):
+            raise OSError(ctypes.get_errno(), "Could not disable privilege escalation")
+        checkpoint.SCOPES = ("home/moyai", "workspace")
+        checkpoint.BASELINE = ROOT / "base.json"
+        os.environ.update(HOME="/home/moyai", USER="moyai", LOGNAME="moyai")
+    ROOT.mkdir(parents=True, exist_ok=True, mode=0o700)
     if not checkpoint.BASELINE.exists():
         if BOOTSTRAPPED:
             raise RuntimeError("Immutable image baseline missing")
-        checkpoint.baseline()
-    ROOT.mkdir(parents=True, exist_ok=True, mode=0o700)
-    ThreadingHTTPServer(("0.0.0.0", 80), Handler).serve_forever()
+        checkpoint.baseline(target=checkpoint.BASELINE)
+
+
+def main():
+    prepare()
+    ThreadingHTTPServer(("0.0.0.0", int(os.environ.get("MOYAI_GUEST_PORT", "80"))), Handler).serve_forever()
+
+
+if __name__ == "__main__":
+    main()

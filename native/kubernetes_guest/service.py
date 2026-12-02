@@ -3,7 +3,6 @@
 The common command/checkpoint implementation remains the same as Lambda's.
 This process runs only inside the untrusted computer, never on the Moyai host.
 """
-import ctypes
 import hmac
 import os
 import ssl
@@ -61,11 +60,7 @@ if __name__ == "__main__":
         raise RuntimeError("Transport credentials belong to another Pod; restore the accepted checkpoint.")
     if not 1 <= IDLE_SECONDS <= 86400:
         raise ValueError("Invalid guest idle timeout")
-    if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0):
-        raise OSError(ctypes.get_errno(), "Could not own guest processes")
-    if not guest.checkpoint.BASELINE.exists():
-        guest.checkpoint.baseline()
-    guest.ROOT.mkdir(parents=True, exist_ok=True, mode=0o700)
+    guest.prepare()
     guest.BOOTSTRAPPED = True
     LAST_ACTIVITY = time.monotonic()
     server = ThreadingHTTPServer(("0.0.0.0", 8443), Handler)
