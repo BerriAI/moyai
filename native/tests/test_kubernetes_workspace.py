@@ -3,6 +3,7 @@ import asyncio
 import base64
 import json
 from copy import deepcopy
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -95,10 +96,13 @@ def test_workspace_package_uses_the_authenticated_kubernetes_entrypoint(tmp_path
 
     package(tmp_path)
     dockerfile = (tmp_path / "Dockerfile").read_text()
-    assert 'CMD ["python", "/opt/moyai-kubernetes/service.py"]' in dockerfile
-    assert 'EXPOSE 8443' in dockerfile
+    assert 'CMD ["python", "/opt/moyai-lambda/transport.py"]' in dockerfile
+    assert 'ARG GUEST_PORT=8443' in dockerfile
+    assert 'EXPOSE ${GUEST_PORT}' in dockerfile
     assert 'CMD ["python", "/opt/moyai-lambda/service.py"]' not in dockerfile
-    assert (tmp_path / "service-kubernetes.py").is_file()
+    assert (tmp_path / "transport.py").read_bytes() == (
+        Path(__file__).parents[1] / "kubernetes_guest/service.py"
+    ).read_bytes()
     assert (tmp_path / "checkpoint.py").is_file()
     assert (tmp_path / "browser_guest.py").is_file()
 
