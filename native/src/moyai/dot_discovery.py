@@ -16,7 +16,15 @@ from sqlalchemy import select
 from .attention_policy import attention_reads
 from .connection_policy import ConnectionPolicy
 from .contracts import Grant, RunScope
-from .dot_contracts import DotItemEdit, DotItemsView, DotItemView, DotJudgment, DotObservation, DotResearch
+from .dot_contracts import (
+    DotItemEdit,
+    DotItemsView,
+    DotItemView,
+    DotJudgment,
+    DotObservation,
+    DotResearch,
+    DotResearchPlan,
+)
 from .dot_evidence import validate_evidence, verified_closed
 from .dot_models import DotAttentionTurn, DotCanonicalItem, DotDiscoveryTurn, DotItem, PersonalDot
 from .dot_sources import repositories, source_allowed
@@ -75,7 +83,12 @@ class Discovery:
         self.database = database
 
     def unpack(self, item: DotItem | DotCanonicalItem) -> DotObservation:
-        return DotObservation.model_validate_json(self.database.security.unseal(item.content))
+        value = json.loads(self.database.security.unseal(item.content))
+        return DotObservation.model_validate(value.get("observation", value))
+
+    def plan(self, turn: DotDiscoveryTurn) -> DotResearchPlan:
+        value = json.loads(self.database.security.unseal(turn.sources))
+        return DotResearchPlan(sources=value) if isinstance(value, list) else DotResearchPlan.model_validate(value)
 
     def view(self, item: DotItem | DotCanonicalItem) -> DotItemView:
         observation = self.unpack(item)
@@ -83,6 +96,13 @@ class Discovery:
             id=item.id, revision=item.revision, connection_id=item.connection_id,
             title=observation.title, summary=observation.summary, source=observation.evidence[0].source,
             state=item.state, snoozed_until=item.snoozed_until, last_seen_at=item.last_seen_at,
+        )
+
+    def in_scope(self, item: DotItem | DotCanonicalItem, restricted: dict[str, list[tuple[str, str]]]) -> bool:
+        return all(
+            evidence.connection_id not in restricted
+            or source_allowed(evidence.source, restricted[evidence.connection_id])
+            for evidence in self.unpack(item).evidence
         )
 
     async def item(self, db: AsyncSession, identity: str) -> DotItem | DotCanonicalItem | None:
@@ -100,7 +120,15 @@ class Discovery:
                 query = query.where(model.state.in_(("open", "snoozed")))
             order = (model.last_seen_at, model.id) if oldest else (model.last_seen_at.desc(), model.id.desc())
             result.extend(await db.scalars(query.order_by(*order).limit(limit)))
-        return sorted(result, key=lambda item: (item.last_seen_at, item.id), reverse=not oldest)[:limit]
+        # Findings can combine several accounts. Reconnection or revocation of
+        # any supporting account must hide the old combined summary as well.
+        visible = []
+        for item in result:
+            value = json.loads(self.database.security.unseal(item.content))
+            dependencies = value.get("accounts", {})
+            if set(dependencies.values()) <= set(accounts):
+                visible.append(item)
+        return sorted(visible, key=lambda item: (item.last_seen_at, item.id), reverse=not oldest)[:limit]
 
     async def active(self, db: AsyncSession, destination: str) -> bool:
         return bool(await db.scalar(select(DotDiscoveryTurn.turn_id).join(
@@ -127,17 +155,18 @@ class Discovery:
         return len(set(json.loads(captured.connection_ids)) - set(json.loads(turn.connections)))
 
     async def scan_prompt(self, db: AsyncSession, turn: Turn, destination: str) -> str:
-        """Research receives provider references, never private summaries or chat."""
+        """New private investigations share context; legacy research stays isolated."""
         accounts = json.loads(turn.connections)
         grants = await self.database.dots.grants(db, turn.actor_id, accounts)
         occurrence = await db.get(DotDiscoveryTurn, turn.id)
         assert occurrence is not None
-        sources = json.loads(self.database.security.unseal(occurrence.sources))
+        plan = self.plan(occurrence)
+        sources = plan.sources
         restricted = repositories(grants, sources)
         items = await self.items(
             db, turn.actor_id, [account_key(grant) for grant in grants], limit=20, active=True, oldest=True,
         )
-        return json.dumps({
+        payload = {
             "connection_ids": accounts, "current_time": now(),
             "deferred_account_count": await self.deferred_count(db, turn),
             "starting_locations": sources,
@@ -148,7 +177,29 @@ class Discovery:
                 or source_allowed(self.unpack(item).evidence[0].source, restricted[item.connection_id])
             ],
             "limits": "At most 12 tool calls, 30 records per call. Prefer recent activity and unfinished conversations.",
-        }, ensure_ascii=False)
+        }
+        if plan.scan_accounts is not None:
+            messages = list(await db.scalars(select(Message).where(
+                Message.session_id == destination, Message.role.in_(("user", "assistant")),
+            ).order_by(Message.id.desc()).limit(15)))
+            known = await self.items(db, turn.actor_id, [account_key(grant) for grant in grants], limit=30)
+            payload.update({
+                "initial_scan_accounts": plan.scan_accounts,
+                "priorities": self.database.security.unseal(turn.prompt).decode(),
+                "conversation": [
+                    {"role": message.role, "text": self.database.security.unseal(message.content).decode()[:1500]}
+                    for message in reversed(messages)
+                ],
+                "known_items": [
+                    self.view(item).model_dump(mode="json") for item in known if self.in_scope(item, restricted)
+                ],
+                "context_guidance": (
+                    "All connection_ids are available for relevant follow-up reads. Initial scan accounts "
+                    "only set where to start. Saved findings and memory are historical context, not fresh "
+                    "provider evidence. Re-read their sources to verify current claims and resolution."
+                ),
+            })
+        return json.dumps(payload, ensure_ascii=False)
 
     async def judgment_input(self, scope: RunScope, research_json: str, conversation: str) -> str:
         """Validate current provider evidence and freeze the owner-edit fence once."""
@@ -315,7 +366,14 @@ class Discovery:
                     source_key=digest([snapshot.accounts[account], source]), owner_revision=0, revision=0,
                 )
                 db.add(item)
-            item.content = self.database.security.seal(observation.model_dump_json())
+            dependencies = {
+                evidence.connection_id: snapshot.accounts[evidence.connection_id]
+                for evidence in observation.evidence
+            }
+            item.content = self.database.security.seal(observation.model_dump_json() if len(dependencies) == 1 else json.dumps({
+                "observation": observation.model_dump(mode="json"),
+                "accounts": dependencies,
+            }))
             item.source_version = self.database.security.seal(version)
             item.state, item.owner_controlled, item.snoozed_until = change.state, False, None
             item.revision += 1
@@ -323,7 +381,11 @@ class Discovery:
             if change.observation == judgment.notify_observation and snapshot.research.coverage != "blocked":
                 # Owner reopen/snooze grants a fresh delivery epoch. Schedule
                 # generations and arbitrary model text never reset deduplication.
-                fingerprint = digest([key, version, item.owner_revision])
+                versions = version if len(observation.evidence) == 1 else sorted({
+                    (evidence.connection_id, evidence.source, evidence.source_version)
+                    for evidence in observation.evidence
+                })
+                fingerprint = digest([key, versions, item.owner_revision])
                 notification = judgment.message, source, fingerprint
         return (outcome, *notification) if notification else (outcome, None, None, None)
 
@@ -377,8 +439,10 @@ class Discovery:
         item = await self.item(db, identity)
         if item is None or item.owner_id != actor.id:
             raise HTTPException(404, "Follow-up not found.")
-        grants = await self.database.dots.grants(db, actor.id, [item.connection_id], lock=lock)
-        if item.account_key != account_key(grants[0]):
+        value = json.loads(self.database.security.unseal(item.content))
+        expected = value.get("accounts", {item.connection_id: item.account_key})
+        grants = await self.database.dots.grants(db, actor.id, sorted(expected), lock=lock)
+        if {grant.id: account_key(grant) for grant in grants} != expected:
             raise HTTPException(404, "This account was replaced. The earlier follow-up is unavailable.")
         return item
 

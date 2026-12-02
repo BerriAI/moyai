@@ -83,7 +83,7 @@ async def prepare(ctx, receipt):
 
 @pytest.mark.parametrize("count", [5, 9])
 @pytest.mark.parametrize("mode", ["scheduled", "manual"])
-async def test_more_than_four_accounts_remain_active_and_rotate_persisted_batches(connected, remote_reads, count, mode):
+async def test_all_accounts_remain_available_while_initial_scans_rotate(connected, remote_reads, count, mode):
     ctx = connected
     pool = await enroll(ctx, count)
     _, _, before, context = await enrollment.saved(ctx)
@@ -92,15 +92,16 @@ async def test_more_than_four_accounts_remain_active_and_rotate_persisted_batche
     for index in range(2 * len(chunks)):
         receipt = await admit(ctx, mode, index)
         prepared = await prepare(ctx, receipt)
-        selected = sorted(grant.id for grant in prepared.scope.grants)
+        assert sorted(grant.id for grant in prepared.scope.grants) == pool
+        selected = prepared.scope.discovery_scan_accounts
         assert selected == chunks[index % len(chunks)]
         assert len(selected) <= 4
         async with ctx.product.database.sessions() as db:
             turn = await db.get(Turn, receipt["turn_id"])
             attention = await db.get(DotAttentionTurn, turn.id)
-            assert json.loads(turn.connections) == selected
+            assert json.loads(turn.connections) == pool
             assert attention.grants_key == grant_fingerprint(prepared.scope.grants)
-            assert attention.grants_key != json.loads(context.workspace_context)["grants_key"]
+            assert attention.grants_key == json.loads(context.workspace_context)["grants_key"]
         observed.extend(selected)
         # A failed admitted attempt must not monopolize the first batch.
         await ctx.product.database.fail(receipt["turn_id"], "Synthetic failed check")
@@ -133,13 +134,14 @@ async def test_account_hints_do_not_advance_regular_rotation(connected, remote_r
     for index in range(4):
         receipt = await admit(ctx, mode, index)
         prepared = await prepare(ctx, receipt)
-        selected = sorted(item.id for item in prepared.scope.grants)
+        assert sorted(item.id for item in prepared.scope.grants) == pool
+        selected = prepared.scope.discovery_scan_accounts
         assert selected == chunks[index % len(chunks)]
         observed.extend(selected)
         await ctx.product.database.fail(receipt["turn_id"], "Synthetic completed regular check")
         if index == 3:
             break
-        # A real host hint creates its own single-account turn and receipt.
+        # A real host hint starts at one account with full context available.
         # Interleave one between checks: counting it would repeat the first cohort.
         async with ctx.product.database.sessions.begin() as db:
             await ctx.service._writer(db)
@@ -155,7 +157,8 @@ async def test_account_hints_do_not_advance_regular_rotation(connected, remote_r
             ), {"key": key, "stamp": (datetime.now(UTC) - timedelta(seconds=31)).isoformat()})
         hint = await ctx.events.admit(key)
         hinted = await prepare(ctx, hint)
-        assert [item.id for item in hinted.scope.grants] == [grant.id]
+        assert sorted(item.id for item in hinted.scope.grants) == pool
+        assert hinted.scope.discovery_scan_accounts == [grant.id]
         await ctx.product.database.fail(hint["turn_id"], "Synthetic completed account check")
     assert all(observed.count(identity) == 2 for identity in pool)
 
@@ -175,7 +178,8 @@ async def test_duplicate_admission_and_service_restart_preserve_selection(connec
     first, retry = await asyncio.gather(invoke(), invoke())
     assert retry == first
     prepared = await prepare(ctx, first)
-    assert sorted(grant.id for grant in prepared.scope.grants) == pool[:4]
+    assert sorted(grant.id for grant in prepared.scope.grants) == pool
+    assert prepared.scope.discovery_scan_accounts == pool[:4]
     await ctx.product.database.fail(first["turn_id"], "Synthetic failed attempt")
     old = ctx.service
     ctx.service = ProductAutomationService(
@@ -184,7 +188,8 @@ async def test_duplicate_admission_and_service_restart_preserve_selection(connec
     assert await invoke() == first
     second = await admit(ctx, mode, 2)
     prepared = await prepare(ctx, second)
-    assert [grant.id for grant in prepared.scope.grants] == pool[4:]
+    assert prepared.scope.discovery_scan_accounts == pool[4:]
+    assert sorted(grant.id for grant in prepared.scope.grants) == pool
     async with ctx.product.database.sessions() as db:
         assert await db.scalar(select(func.count()).select_from(Occurrence)) == 2
 
@@ -195,14 +200,14 @@ async def test_overlap_and_expired_skips_do_not_consume_batches(connected, remot
     expired = await ctx.service.admit(*await scheduled_args(ctx, stamp=datetime.now(UTC) - timedelta(minutes=16)))
     assert expired["status"] == "skipped"
     first = await admit(ctx, "scheduled", 0)
-    assert sorted(grant.id for grant in (await prepare(ctx, first)).scope.grants) == pool[:4]
+    assert (await prepare(ctx, first)).scope.discovery_scan_accounts == pool[:4]
     skipped_args = await scheduled_args(ctx)
     skipped = await ctx.service.admit(*skipped_args)
     assert skipped["status"] == "skipped"
     await ctx.product.database.fail(first["turn_id"], "Synthetic failed check")
     assert await ctx.service.admit(*skipped_args) == skipped
     second = await admit(ctx, "scheduled", 1)
-    assert sorted(grant.id for grant in (await prepare(ctx, second)).scope.grants) == pool[4:8]
+    assert (await prepare(ctx, second)).scope.discovery_scan_accounts == pool[4:8]
 
 
 async def test_competing_occurrences_admit_only_one_batch(connected, remote_reads):
@@ -214,10 +219,10 @@ async def test_competing_occurrences_admit_only_one_batch(connected, remote_read
     )
     assert sorted(receipt["status"] for receipt in receipts) == ["admitted", "skipped"]
     admitted = next(receipt for receipt in receipts if receipt["status"] == "admitted")
-    assert sorted(grant.id for grant in (await prepare(ctx, admitted)).scope.grants) == pool[:4]
+    assert (await prepare(ctx, admitted)).scope.discovery_scan_accounts == pool[:4]
     await ctx.product.database.fail(admitted["turn_id"], "Synthetic failed batch")
     second = await prepare(ctx, await admit(ctx, "scheduled", 2))
-    assert [grant.id for grant in second.scope.grants] == pool[4:]
+    assert second.scope.discovery_scan_accounts == pool[4:]
 
 
 async def test_failed_admission_transaction_does_not_consume_a_batch(connected, remote_reads, monkeypatch):
@@ -238,7 +243,7 @@ async def test_failed_admission_transaction_does_not_consume_a_batch(connected, 
         assert await db.scalar(select(func.count()).select_from(Occurrence)) == 0
         assert await db.scalar(select(func.count()).select_from(DotAttentionTurn)) == 0
     receipt = await ctx.service.admit(*args)
-    assert sorted(grant.id for grant in (await prepare(ctx, receipt)).scope.grants) == pool[:4]
+    assert (await prepare(ctx, receipt)).scope.discovery_scan_accounts == pool[:4]
 
 
 @pytest.mark.parametrize("change", ["disabled", "revision"])
@@ -247,7 +252,8 @@ async def test_deferred_native_grant_changes_revoke_running_batch(connected, rem
     pool = await enroll(ctx, 5)
     prepared = await prepare(ctx, await admit(ctx, "scheduled", 0))
     deferred = pool[-1]
-    assert deferred not in {grant.id for grant in prepared.scope.grants}
+    assert deferred not in prepared.scope.discovery_scan_accounts
+    assert deferred in {grant.id for grant in prepared.scope.grants}
     # A real authority change without the enrollment callback must still fence
     # the old run through the full immutable context, not just selected grants.
     async with ctx.product.database.sessions.begin() as db:
@@ -298,10 +304,11 @@ async def test_deferred_slack_opt_out_fences_old_batch_and_keeps_remaining_accou
     row, _, _, _ = await enrollment.saved(ctx)
     await ctx.service.reconcile(row["id"])
     prepared = await prepare(ctx, await admit(ctx, "scheduled", 0))
-    if slack.id in {grant.id for grant in prepared.scope.grants}:
+    if slack.id in prepared.scope.discovery_scan_accounts:
         await ctx.product.database.fail(prepared.scope.turn_id, "Synthetic prior batch")
         prepared = await prepare(ctx, await admit(ctx, "scheduled", 1))
-    assert slack.id not in {grant.id for grant in prepared.scope.grants}
+    assert slack.id not in prepared.scope.discovery_scan_accounts
+    assert slack.id in {grant.id for grant in prepared.scope.grants}
     disabled = await ctx.client.patch(f"/api/connections/{slack.id}/attention", json={
         "revision": slack.revision, "use_proactively": False,
         "consent_revision": enabled.json()["attention"]["consent_revision"],
@@ -322,14 +329,15 @@ async def test_deferred_accounts_prevent_complete_coverage(connected, remote_rea
     await enroll(ctx, 5)
     prepared = await prepare(ctx, await admit(ctx, "scheduled", 0))
     prompt = json.loads(prepared.prompt)
-    assert prompt["deferred_account_count"] == 1
+    assert prompt["deferred_account_count"] == 0
+    assert len(prompt["initial_scan_accounts"]) == 4
     conversation = ConversationTypeAdapter.dump_json(Conversation(messages=[
         ModelRequest(parts=[
             ToolReturnPart(
                 tool_name=f"mcp_{grant.id[:8]}_read_item", tool_call_id=grant.id,
                 content={"dot_scan": True, "scanned": True, "limited": False, "error": False, "records": []},
             )
-            for grant in prepared.scope.grants
+            for grant in prepared.scope.grants if grant.id in prepared.scope.discovery_scan_accounts
         ]),
     ])).decode()
     snapshot = DiscoverySnapshot.model_validate_json(await ctx.product.database.dots.discovery.judgment_input(
@@ -353,13 +361,13 @@ async def test_restricted_starting_locations_follow_the_selected_batch(connected
         revision=changed["revision"], request_key="enable-restricted-source",
     ))
     await ctx.service.reconcile(row["id"])
-    for index, expected in enumerate(([], sources)):
+    for index in range(2):
         receipt = await admit(ctx, "scheduled", index)
         prepared = await prepare(ctx, receipt)
         async with ctx.product.database.sessions() as db:
             discovery = await db.get(DotDiscoveryTurn, receipt["turn_id"])
-            assert json.loads(ctx.product.database.security.unseal(discovery.sources)) == expected
-        assert json.loads(prepared.prompt)["starting_locations"] == expected
+            assert ctx.product.database.dots.discovery.plan(discovery).sources == sources
+        assert json.loads(prepared.prompt)["starting_locations"] == sources
         await ctx.product.database.fail(receipt["turn_id"], "Synthetic completed batch")
 
 

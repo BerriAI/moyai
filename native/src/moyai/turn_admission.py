@@ -376,9 +376,9 @@ class TurnAdmission:
                 discovery = await db.get(DotDiscoveryTurn, turn.id)
                 scope.discovery = discovery is not None
                 if discovery is not None:
-                    scope.discovery_repositories = repositories(
-                        grants, json.loads(self.database.security.unseal(discovery.sources)),
-                    )
+                    plan = self.database.dots.discovery.plan(discovery)
+                    scope.discovery_repositories = repositories(grants, plan.sources)
+                    scope.discovery_scan_accounts = plan.scan_accounts
             if scope.delegation_generated and delegation is not None:
                 inherited = (await saved_authority(self.database, db, delegation)).grants
                 if inherited != grants:
@@ -405,6 +405,7 @@ class TurnAdmission:
                 if (
                     prepared.scope.attention != scope.attention or prepared.scope.discovery != scope.discovery
                     or prepared.scope.discovery_repositories != scope.discovery_repositories
+                    or prepared.scope.discovery_scan_accounts != scope.discovery_scan_accounts
                 ):
                     raise PermissionError("The prepared attention authority changed.")
                 return prepared

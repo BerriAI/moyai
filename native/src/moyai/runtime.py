@@ -245,7 +245,7 @@ class Runtime:
                 discovery_memory = memory_capability(
                     self.product_memory, native_store=self.stores.memory, read_only=True,
                 )
-            self.discovery_agent, self.dot_judgment_agent = make_discovery_agents(
+            self.discovery_agent, self.dot_judgment_agent, self.dot_context_agent = make_discovery_agents(
                 self.database, self.models, memory=discovery_memory,
                 instrumentation=self.tracing.instrumentation if self.tracing else None,
             )

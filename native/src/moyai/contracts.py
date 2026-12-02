@@ -71,6 +71,9 @@ class RunScope:
     discovery: bool = False
     attention_judgment: bool = False
     discovery_repositories: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
+    # Initial scan focus is separate from the full owner-approved read authority.
+    # None preserves the historical two-phase attention workflow.
+    discovery_scan_accounts: list[str] | None = None
     # Host-read scalar evidence for the SDK's deterministic output validator.
     # Publication independently revalidates against the encrypted occurrence.
     discovery_records: dict[str, list[dict[str, str | int | bool]]] = field(default_factory=dict)
