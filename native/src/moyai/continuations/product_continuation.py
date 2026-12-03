@@ -59,6 +59,11 @@ async def prepare_product_turn(
     runtime: Runtime, prepared: PreparedTurn, *, recover_workspace: bool = False,
 ) -> PreparedTurn:
     """Existing native prepare activity owns the single pre-model transition."""
+    if runtime.settings.connected_gateway:
+        async with runtime.database.sessions() as db:
+            if await db.get(ProductContinuation, prepared.scope.session_id) is not None:
+                raise PermissionError("Legacy history cannot be imported into a Gateway context.")
+        return prepared
     continuation = getattr(runtime, "product_continuations", None)
     workspace = getattr(runtime, "product_workspace", None)
     if continuation is None or workspace is None:

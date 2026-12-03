@@ -239,6 +239,7 @@ def start_product(
     server = uvicorn.Server(uvicorn.Config(
         app, host=host, port=port, workers=1,
         proxy_headers=False, timeout_graceful_shutdown=_settings(config).http_shutdown_seconds,
+        access_log=not _settings(config).connected_gateway,
     ))
     lifecycle = getattr(app.state, "product_lifecycle", None)
     if lifecycle is not None:

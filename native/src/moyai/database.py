@@ -102,6 +102,8 @@ class Database:
         from .performance import DispatchRecorder
         self.dispatch_timings = DispatchRecorder(self)
         self.product_identity: ProductIdentityAdapter | None = None
+        from .connected_apps.service import ConnectedService
+        self.connected: ConnectedService | None = None
         self.slack_access: Any = None
         self.slack_dot_installation: Callable[[AsyncSession], Awaitable[dict[str, Any]]] | None = None
         self.slack_prefetch: Any = None
@@ -247,7 +249,21 @@ class Database:
             raise PermissionError("This task has no admitted product authority; submit a new authorized request.")
         from .slack_web import check_turn
         await check_turn(self, db, turn)
-        return ProductGrant(binding.actor_id, binding.authority_version)
+        connected = None
+        if self.settings.connected_gateway:
+            from uuid import UUID
+
+            from .connected_apps.contracts import Binding
+            from .connected_apps.models import GatewayTurnBinding
+
+            saved = await db.get(GatewayTurnBinding, turn.id)
+            if saved is None:
+                raise PermissionError("This task has no original Gateway login binding.")
+            connected = Binding(
+                session_id=UUID(saved.login_id), grant_id=UUID(saved.grant_id),
+                context_id=saved.context_id, revision=saved.revision,
+            )
+        return ProductGrant(binding.actor_id, binding.authority_version, connected)
 
     async def _check_product_turn(
         self, db: AsyncSession, turn: Turn, expected: ProductGrant | None,
@@ -278,6 +294,13 @@ class Database:
             db.add(ProductTurnAuthority(
                 turn_id=turn.id, actor_id=grant.user_id, authority_version=grant.authority_version,
             ))
+            if grant.connected is not None:
+                from .connected_apps.models import GatewayTurnBinding
+                db.add(GatewayTurnBinding(
+                    turn_id=turn.id, login_id=str(grant.connected.session_id),
+                    grant_id=str(grant.connected.grant_id), context_id=grant.connected.context_id,
+                    revision=grant.connected.revision,
+                ))
 
     async def user(self, user_id: str) -> User:
         async with self.sessions() as db:
@@ -342,6 +365,7 @@ class Database:
         session = await db.get(Session, session_id, options=SESSION_METADATA if metadata_only else ())
         if session is None or session.deleted:
             raise HTTPException(404, "Conversation not found.")
+        await self.connected_context(db, session, actor)
         await self.responsibilities.read_authority(db, actor, session)
         if session.surface == "bot" and turn is not None:
             # Runtime callers supply the persisted input, never an arbitrary
@@ -407,7 +431,11 @@ class Database:
         self, actor: User, body: NewSession, *, db: AsyncSession | None = None,
     ) -> Session:
         model = body.model or self.settings.default_model
-        if model not in self.settings.models:
+        if self.settings.connected_gateway:
+            if body.visibility != "private":
+                raise HTTPException(403, "Connected Gateway conversations must be private.")
+            await self.connected_model(actor, model, discover=db is None)
+        elif model not in self.settings.models:
             raise HTTPException(422, "Choose an enabled model.")
         async with self._admission_session(db) as transaction:
             grant = await self._actor_product_grant(transaction, actor)
@@ -421,7 +449,65 @@ class Database:
                 surface=chat_sharing.SURFACE if body.visibility == "restricted" else "web",
             )
             transaction.add(session)
+            if self.settings.connected_gateway:
+                from .connected_apps.models import GatewayConversationContext
+                if grant is None or grant.connected is None:
+                    raise HTTPException(401, "Sign in through the Gateway to create a conversation.")
+                await transaction.flush()
+                transaction.add(GatewayConversationContext(
+                    session_id=session.id, context_id=grant.connected.context_id,
+                ))
         return session
+
+    async def connected_model(self, actor: User, model: str, *, discover: bool) -> None:
+        from pydantic_ai.exceptions import UserError
+
+        from .connected_apps.inference import require_alias
+        from .connected_apps.service import ModelCatalog
+        grant = getattr(actor, "product_grant", None)
+        if self.connected is None or grant is None or grant.connected is None:
+            raise HTTPException(401, "Sign in through the Gateway before starting work.")
+        try:
+            require_alias(model)
+        except UserError:
+            raise HTTPException(422, "Select an available Gateway model.") from None
+        if discover:
+            models = ModelCatalog.model_validate(await self.connected.call("models", {}, grant=grant))
+            if model not in models.models:
+                raise HTTPException(403, "This model is no longer available in the selected Gateway context.")
+
+    async def connected_context(self, db: AsyncSession, session: Session, actor: User) -> None:
+        if not self.settings.connected_gateway:
+            return
+        from .connected_apps.models import GatewayConversationContext
+        grant = getattr(actor, "product_grant", None)
+        saved = await db.get(GatewayConversationContext, session.id)
+        if (
+            grant is None or grant.connected is None or saved is None
+            or saved.context_id != grant.connected.context_id or session.owner_id != actor.id
+            or session.visibility != "private" or session.surface != "web"
+        ):
+            raise HTTPException(404, "Conversation not found in this Gateway context.")
+
+    async def bind_connected_upload(self, db: AsyncSession, upload_id: str, actor: User) -> None:
+        if not self.settings.connected_gateway:
+            return
+        from .connected_apps.models import GatewayUploadContext
+
+        grant = await self._actor_product_grant(db, actor)
+        if grant is None or grant.connected is None:
+            raise HTTPException(401, "Sign in through the Gateway before uploading a file.")
+        db.add(GatewayUploadContext(upload_id=upload_id, context_id=grant.connected.context_id))
+
+    async def connected_upload(self, db: AsyncSession, upload_id: str, actor: User) -> None:
+        if not self.settings.connected_gateway:
+            return
+        from .connected_apps.models import GatewayUploadContext
+
+        grant = await self._actor_product_grant(db, actor)
+        saved = await db.get(GatewayUploadContext, upload_id)
+        if grant is None or grant.connected is None or saved is None or saved.context_id != grant.connected.context_id:
+            raise HTTPException(404, "File not found in this Gateway context.")
 
     async def list_sessions(self, actor: User, *, archived: bool = False, deleted: bool = False) -> list[Session]:
         from .responsibilities import ordinary_session
@@ -433,6 +519,15 @@ class Database:
                 or_(Session.owner_id == actor.id, Session.visibility == "shared",
                     (Session.surface == chat_sharing.SURFACE) & chat_sharing.membership_filter(actor.id)),
             ).order_by(Session.updated_at.desc()).limit(100)
+            if self.settings.connected_gateway:
+                from .connected_apps.models import GatewayConversationContext
+                grant = getattr(actor, "product_grant", None)
+                if grant is None or grant.connected is None:
+                    return []
+                query = query.where(select(GatewayConversationContext.session_id).where(
+                    GatewayConversationContext.session_id == Session.id,
+                    GatewayConversationContext.context_id == grant.connected.context_id,
+                ).exists())
             if not deleted:
                 query = query.where(
                     Session.archived.is_(archived),
@@ -449,6 +544,7 @@ class Database:
             for session in await db.scalars(query.where(Session.id.in_(ids))):
                 try:
                     if deleted:
+                        await self.connected_context(db, session, actor)
                         if not await self.same_person(db, actor, session.owner_id):
                             continue
                         await self.check_source_audience(db, session, actor)
@@ -633,6 +729,7 @@ class Database:
                 row is None or not row.enabled or (not row.shared and row.owner_id != owner)
                 or (kinds is not None and row.kind not in kinds)
                 or (row.kind == "litellm" and (row.shared or row.owner_id != actor_id))
+                or (row.kind == "litellm" and self.settings.connected_gateway)
             ):
                 raise HTTPException(403, "A selected connection is no longer available.")
             slack_github = surface == "slack" and row.kind == "github" and policy.get("oauth") and owner
@@ -899,6 +996,14 @@ class Database:
             async with self.sessions() as transaction:
                 return await self.authorize_scope(scope, input_id=input_id, db=transaction)
         else:
+            if self.settings.connected_gateway and (
+                scope.product_grant is None or scope.product_grant.connected is None
+                or scope.visibility != "private" or scope.surface != "web"
+                or scope.bot is not None or scope.swarm_id is not None
+                or scope.attention or scope.discovery
+                or scope.goal_generation is not None
+            ):
+                raise PermissionError("Connected work requires its original private web session.")
             actor = await db.get(User, scope.actor_id)
             turn = await db.get(Turn, scope.turn_id)
             if actor is None or not actor.enabled or turn is None:

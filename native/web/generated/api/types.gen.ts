@@ -5,6 +5,28 @@ export type ClientOptions = {
 };
 
 /**
+ * AgentCard
+ */
+export type AgentCard = {
+    /**
+     * Agent Id
+     */
+    agent_id: string;
+    /**
+     * Description
+     */
+    description: string;
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * Skills
+     */
+    skills: Array<AgentSkill>;
+};
+
+/**
  * AgentFinishedEvent
  */
 export type AgentFinishedEvent = {
@@ -16,6 +38,24 @@ export type AgentFinishedEvent = {
      * Type
      */
     type: 'agent_finished';
+};
+
+/**
+ * AgentSkill
+ */
+export type AgentSkill = {
+    /**
+     * Description
+     */
+    description: string;
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Name
+     */
+    name: string;
 };
 
 /**
@@ -1468,6 +1508,14 @@ export type AuthConfig = {
      * Entra Enabled
      */
     entra_enabled: boolean;
+    /**
+     * Gateway Enabled
+     */
+    gateway_enabled: boolean;
+    /**
+     * Gateway Pairing Required
+     */
+    gateway_pairing_required: boolean;
     /**
      * Google Enabled
      */
@@ -5339,6 +5387,76 @@ export type CalendarHintReceipt = {
 };
 
 /**
+ * Capability
+ */
+export type Capability = {
+    /**
+     * Authorization Endpoint
+     */
+    authorization_endpoint: string;
+    /**
+     * Code Challenge Methods Supported
+     */
+    code_challenge_methods_supported: Array<'S256'>;
+    /**
+     * Dpop Signing Alg Values Supported
+     */
+    dpop_signing_alg_values_supported: Array<'ES256'>;
+    /**
+     * Gateway Instance Id
+     */
+    gateway_instance_id: string;
+    /**
+     * Identity Endpoint
+     */
+    identity_endpoint: string;
+    /**
+     * Issuer
+     */
+    issuer: string;
+    /**
+     * Pairing Verification Endpoint
+     */
+    pairing_verification_endpoint: string;
+    /**
+     * Protocol Version
+     */
+    protocol_version: 1;
+    /**
+     * Qualification
+     */
+    qualification: boolean;
+    /**
+     * Resource
+     */
+    resource: string;
+    /**
+     * Resource Routes
+     */
+    resource_routes: Array<ResourceRoute>;
+    /**
+     * Revocation Endpoint
+     */
+    revocation_endpoint: string;
+    /**
+     * Scopes Supported
+     */
+    scopes_supported: Array<string>;
+    /**
+     * Token Endpoint
+     */
+    token_endpoint: string;
+    /**
+     * Token Endpoint Auth Methods Supported
+     */
+    token_endpoint_auth_methods_supported: Array<'private_key_jwt'>;
+    /**
+     * Token Endpoint Auth Signing Alg Values Supported
+     */
+    token_endpoint_auth_signing_alg_values_supported: Array<'ES256'>;
+};
+
+/**
  * CapabilityUpdateEvent
  */
 export type CapabilityUpdateEvent = {
@@ -7044,6 +7162,40 @@ export type GatewayDiscoveryOutput = {
 };
 
 /**
+ * GatewaySessionView
+ */
+export type GatewaySessionView = {
+    /**
+     * Base Url
+     */
+    base_url: string;
+    /**
+     * Catalog Notice
+     */
+    catalog_notice: string | null;
+    /**
+     * Context Id
+     */
+    context_id: string | null;
+    /**
+     * Context Kind
+     */
+    context_kind: 'team' | 'personal' | null;
+    /**
+     * Paired
+     */
+    paired: boolean;
+    /**
+     * Signed In
+     */
+    signed_in: boolean;
+    /**
+     * Team Id
+     */
+    team_id: string | null;
+};
+
+/**
  * GatewaySkill
  */
 export type GatewaySkillInput = {
@@ -8264,6 +8416,16 @@ export type Login = {
 };
 
 /**
+ * LoginRedirect
+ */
+export type LoginRedirect = {
+    /**
+     * Authorize Url
+     */
+    authorize_url: string;
+};
+
+/**
  * LoginResult
  */
 export type LoginResult = {
@@ -8286,6 +8448,10 @@ export type LoginResult = {
  */
 export type LogoutResult = {
     /**
+     * Gateway Revocation Pending
+     */
+    gateway_revocation_pending: boolean;
+    /**
      * Logout Url
      */
     logout_url: string | null;
@@ -8293,6 +8459,34 @@ export type LogoutResult = {
      * Signed Out
      */
     signed_out: boolean;
+};
+
+/**
+ * MCPDefinition
+ */
+export type McpDefinition = {
+    /**
+     * Description
+     */
+    description: string;
+    /**
+     * Input Schema
+     */
+    input_schema: {
+        [key: string]: unknown;
+    };
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * Read Only
+     */
+    read_only: boolean;
+    /**
+     * Server Id
+     */
+    server_id: string;
 };
 
 /**
@@ -8307,6 +8501,7 @@ export type Me = {
      * Default Model
      */
     default_model: string;
+    gateway?: GatewaySessionView | null;
     /**
      * Models
      */
@@ -8789,6 +8984,21 @@ export type OrganizationConnectionTool = {
      * Write
      */
     write: boolean;
+};
+
+/**
+ * Pairing
+ */
+export type Pairing = {
+    /**
+     * Client Id
+     */
+    client_id: string;
+    connected_apps: Capability;
+    /**
+     * Installation Id
+     */
+    installation_id: string;
 };
 
 /**
@@ -10960,6 +11170,28 @@ export type ProductUserRoleResult = {
 };
 
 /**
+ * PublicKey
+ */
+export type PublicKey = {
+    /**
+     * Crv
+     */
+    crv: 'P-256';
+    /**
+     * Kty
+     */
+    kty: 'EC';
+    /**
+     * X
+     */
+    x: string;
+    /**
+     * Y
+     */
+    y: string;
+};
+
+/**
  * PullRequestAuthor
  */
 export type PullRequestAuthor = {
@@ -11799,6 +12031,34 @@ export type ReadThrough = {
 };
 
 /**
+ * RegistrationBundle
+ */
+export type RegistrationBundle = {
+    /**
+     * Client Auth Jkt
+     */
+    client_auth_jkt: string;
+    client_auth_jwk: PublicKey;
+    /**
+     * Dpop Jkt
+     */
+    dpop_jkt: string;
+    dpop_jwk: PublicKey;
+    /**
+     * Installation Id
+     */
+    installation_id: string;
+    /**
+     * Protocol Version
+     */
+    protocol_version: 1;
+    /**
+     * Redirect Uri
+     */
+    redirect_uri: string;
+};
+
+/**
  * RemoteMCPConfig
  */
 export type RemoteMcpConfigInput = {
@@ -11858,6 +12118,46 @@ export type Resolve = {
      * Secret Id
      */
     secret_id?: string;
+};
+
+/**
+ * ResourceCatalog
+ */
+export type ResourceCatalog = {
+    /**
+     * Agents
+     */
+    agents: Array<AgentCard>;
+    /**
+     * Notices
+     */
+    notices: Array<string>;
+    /**
+     * Tools
+     */
+    tools: Array<McpDefinition>;
+};
+
+/**
+ * ResourceRoute
+ */
+export type ResourceRoute = {
+    /**
+     * Method
+     */
+    method: 'GET' | 'POST';
+    /**
+     * Path
+     */
+    path: string;
+    /**
+     * Rpc Method
+     */
+    rpc_method: 'message/send' | null;
+    /**
+     * Scope
+     */
+    scope: string;
 };
 
 /**
@@ -13876,6 +14176,20 @@ export type SourcedHistorySession = {
      * Workspace
      */
     workspace: null;
+};
+
+/**
+ * StartLogin
+ */
+export type StartLogin = {
+    /**
+     * Return Path
+     */
+    return_path?: string;
+    /**
+     * Switch Team
+     */
+    switch_team?: boolean;
 };
 
 /**
@@ -19343,6 +19657,54 @@ export type GetGatewayDefaultsResponses = {
 
 export type GetGatewayDefaultsResponse = GetGatewayDefaultsResponses[keyof GetGatewayDefaultsResponses];
 
+export type PairGatewayData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/gateway/pair';
+};
+
+export type PairGatewayResponses = {
+    /**
+     * Successful Response
+     */
+    200: Pairing;
+};
+
+export type PairGatewayResponse = PairGatewayResponses[keyof PairGatewayResponses];
+
+export type GetGatewayRegistrationData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/gateway/registration';
+};
+
+export type GetGatewayRegistrationResponses = {
+    /**
+     * Successful Response
+     */
+    200: RegistrationBundle;
+};
+
+export type GetGatewayRegistrationResponse = GetGatewayRegistrationResponses[keyof GetGatewayRegistrationResponses];
+
+export type GetGatewayResourcesData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/gateway/resources';
+};
+
+export type GetGatewayResourcesResponses = {
+    /**
+     * Successful Response
+     */
+    200: ResourceCatalog;
+};
+
+export type GetGatewayResourcesResponse = GetGatewayResourcesResponses[keyof GetGatewayResourcesResponses];
+
 export type SearchHistoryData = {
     body?: never;
     path?: never;
@@ -23754,6 +24116,31 @@ export type RegistrationAuthGithubRegisterGetResponses = {
      */
     200: unknown;
 };
+
+export type StartGatewayLoginData = {
+    body: StartLogin;
+    path?: never;
+    query?: never;
+    url: '/auth/litellm/start';
+};
+
+export type StartGatewayLoginErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type StartGatewayLoginError = StartGatewayLoginErrors[keyof StartGatewayLoginErrors];
+
+export type StartGatewayLoginResponses = {
+    /**
+     * Successful Response
+     */
+    200: LoginRedirect;
+};
+
+export type StartGatewayLoginResponse = StartGatewayLoginResponses[keyof StartGatewayLoginResponses];
 
 export type InferBrokerNativeV1RoutePostData = {
     body?: never;

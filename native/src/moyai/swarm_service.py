@@ -192,11 +192,15 @@ class SwarmService:
             original = await db.get(Upload, upload_id)
             if original is None or original.owner_id != actor.id:
                 raise HTTPException(404, "A mission attachment is unavailable.")
+            await self.database.connected_upload(db, upload_id, actor)
             copy = Upload(
                 id=new_id(), owner_id=actor.id, session_id=session_id, name=original.name,
                 media_type=original.media_type, digest=original.digest, size=original.size,
             )
             db.add(copy)
+            if self.database.settings.connected_gateway:
+                await db.flush()
+                await self.database.bind_connected_upload(db, copy.id, actor)
             copies.append(copy.id)
         await db.flush()
         return copies

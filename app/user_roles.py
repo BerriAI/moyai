@@ -1,5 +1,6 @@
 """Administrator-managed organization roles, separate from spend identities."""
 import re
+import time
 from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Request
@@ -71,6 +72,33 @@ class UserRoles:
                             "LEFT JOIN account_roles r ON r.user_id=u.id WHERE u.kind='entra' AND e.issuer=?",
                             (self.settings.entra_issuer,)).fetchall()
 
+    def account_people(self, conn):
+        people = list(self.entra_people(conn))
+        if self.settings.connected_gateway:
+            people.extend(conn.execute(
+                "SELECT u.id AS user_id,'' AS email,u.name,u.updated_at AS last_seen,"
+                "COALESCE(r.role,'member') AS role,COALESCE(r.revision,0) AS revision "
+                "FROM users u JOIN gateway_identities g ON g.user_id=u.id "
+                "LEFT JOIN account_roles r ON r.user_id=u.id WHERE u.kind='gateway'",
+            ).fetchall())
+        return people
+
+    def gateway_actor(self, conn, actor):
+        """Recheck the server session and account role inside the writer lock."""
+        if not self.settings.connected_gateway:
+            raise HTTPException(403, 'Gateway account administration is unavailable.')
+        row = conn.execute(
+            "SELECT s.user_id,COALESCE(r.role,'member') AS role FROM gateway_login_sessions s "
+            "JOIN users u ON u.id=s.user_id AND u.kind='gateway' "
+            "JOIN gateway_identities g ON g.user_id=u.id AND g.gateway_instance_id=s.gateway_instance_id "
+            "AND g.subject=s.subject LEFT JOIN account_roles r ON r.user_id=u.id "
+            "WHERE s.id=? AND s.user_id=? AND s.revoked_at IS NULL AND s.expires_at>?",
+            (actor.get('sid'), actor.get('user_id'), int(time.time())),
+        ).fetchone()
+        if row is None or row['role'] != 'admin':
+            raise HTTPException(403, 'A current Gateway account with the Moyai administrator role is required.')
+        return row['user_id']
+
     def admins_in(self, conn):
         admins = set(self.settings.identity_admins())
         for row in conn.execute('SELECT email,role FROM user_roles'):
@@ -78,7 +106,7 @@ class UserRoles:
                 admins.add(row['email'])
             else:
                 admins.discard(row['email'])
-        return {email for email in admins if self.eligible(email)} | {row["user_id"] for row in self.entra_people(conn) if row["role"] == "admin"}
+        return {email for email in admins if self.eligible(email)} | {row["user_id"] for row in self.account_people(conn) if row["role"] == "admin"}
 
     def directory(self):
         with self.store.connect() as conn:
@@ -100,7 +128,7 @@ class UserRoles:
                 assignment = assignments.get(email, {})
                 person.update(role=self.role_in(conn, email), revision=assignment.get('revision', 0))
             audit_names = {}
-            for row in self.entra_people(conn):
+            for row in self.account_people(conn):
                 if row['name']:
                     audit_names[row['user_id']] = row['name']
                 people[row['user_id']] = {**dict(row), 'has_signed_in': True}
@@ -120,7 +148,9 @@ class UserRoles:
             # Serialize authorization, the last-admin check, and the write. Two
             # concurrent demotions must never remove both remaining admins.
             conn.begin_write()
-            if actor.get('oidc_bound') and self.settings.entra_enabled():
+            if actor.get('method') == 'gateway':
+                actor_label = self.gateway_actor(conn, actor)
+            elif actor.get('oidc_bound') and self.settings.entra_enabled():
                 try:
                     current_role, actor_label = self.bound_role_and_actor_in(conn, actor)
                 except ValueError:
@@ -137,7 +167,7 @@ class UserRoles:
                     raise HTTPException(403, 'An organization administrator must perform this action.')
                 actor_label = 'Local preview admin' if actor['method'] == 'local' else 'Shared password admin'
             if body.user_id is not None:
-                person = next((r for r in self.entra_people(conn) if r['user_id'] == body.user_id), None)
+                person = next((r for r in self.account_people(conn) if r['user_id'] == body.user_id), None)
                 if not person:
                     raise HTTPException(404, 'The directory account is unavailable.')
                 if body.revision != person['revision']:

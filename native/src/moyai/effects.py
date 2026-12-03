@@ -50,6 +50,8 @@ class PendingEffectError(PermissionError):
 
 
 def requires_receipt(tool: ToolDefinition) -> bool:
+    if tool.name.startswith("gateway_mcp_") or tool.name == "gateway_agent_send":
+        return True
     if tool.name in SKILL_EFFECTS:
         return not workflow.in_workflow() or workflow.patched("moyai-skill-receipts-v1")
     if tool.name == "credentials_run":
@@ -126,6 +128,9 @@ class EffectReceipts(AbstractCapability[RunScope]):
         await self.database.authorize_scope(scope)
         serialized = json.dumps(args, sort_keys=True, default=str)
         fingerprint = hashlib.sha256(f"{name}:{serialized}".encode()).hexdigest()
+        if name.startswith("gateway_mcp_") or name == "gateway_agent_send":
+            from .connected_apps.resources import effect_fingerprint
+            fingerprint = effect_fingerprint(scope, name, args)
         try:
             async with self.database.sessions.begin() as db:
                 previous = await db.get(Effect, identity)

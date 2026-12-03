@@ -1,0 +1,107 @@
+"""Resource adapter invariants; synthetic responses are unit evidence only."""
+
+from dataclasses import replace
+from types import SimpleNamespace
+from uuid import uuid4
+
+import httpx2 as httpx
+import pytest
+from fastapi import HTTPException
+
+from moyai.connected_apps.contracts import Binding
+from moyai.connected_apps.resources import GatewayResources, MCPDefinition, ResourceExecution
+from moyai.effects import EffectReceipts
+from moyai.preferences.general_preferences import (
+    general_preferences,
+    instruction_owner,
+    save_scoped_preferences,
+    scoped_preferences,
+)
+from moyai.private_instructions import preferences_for_user
+from moyai.product_grant import ProductGrant
+
+
+async def test_gateway_effect_reservation_allows_only_one_physical_attempt(runtime, active, monkeypatch):
+    _, _, prepared = active
+    binding = Binding(session_id=uuid4(), grant_id=uuid4(), context_id="a" * 64, revision=1)
+    scope = replace(prepared.scope, product_grant=ProductGrant(prepared.scope.actor_id, "authority", binding))
+    tool = MCPDefinition(server_id="server", name="write", input_schema={"type": "object"}, read_only=False)
+    resources = GatewayResources(SimpleNamespace(runtime=runtime))
+    sent = []
+
+    async def tools(_binding):
+        return [tool]
+
+    async def request(_binding, method, path, **kwargs):
+        assert kwargs["scope"] == scope
+        sent.append((method, path, kwargs["body"]))
+        # A lost reply must leave the permanent dispatch reservation intact.
+        raise httpx.ReadError("Synthetic lost acknowledgement")
+
+    monkeypatch.setattr(resources, "tools", tools)
+    monkeypatch.setattr(resources, "request", request)
+    call = ResourceExecution(
+        scope=scope, tool_name=tool.tool_name, effect_id="e" * 64,
+        arguments={"value": "test"}, definition=tool.fingerprint,
+    )
+    with pytest.raises(HTTPException) as absent:
+        await resources.execute(call)
+    assert absent.value.status_code == 409 and sent == []
+    await EffectReceipts(runtime.database).reserve(scope, call.effect_id, tool.tool_name, call.arguments)
+    with pytest.raises(httpx.ReadError):
+        await resources.execute(call)
+    with pytest.raises(HTTPException) as repeated:
+        await resources.execute(call)
+    assert repeated.value.status_code == 409 and len(sent) == 1
+
+
+async def test_changed_tool_definition_cannot_reuse_an_approval(runtime, active, monkeypatch):
+    _, _, prepared = active
+    binding = Binding(session_id=uuid4(), grant_id=uuid4(), context_id="b" * 64, revision=1)
+    scope = replace(prepared.scope, product_grant=ProductGrant(prepared.scope.actor_id, "authority", binding))
+    original = MCPDefinition(server_id="server", name="read", input_schema={"type": "object"}, read_only=True)
+    changed = original.model_copy(update={"read_only": False})
+    resources = GatewayResources(SimpleNamespace(runtime=runtime))
+
+    async def tools(_binding):
+        return [changed]
+
+    monkeypatch.setattr(resources, "tools", tools)
+    call = ResourceExecution(
+        scope=scope, tool_name=original.tool_name, effect_id="f" * 64,
+        arguments={}, definition=original.fingerprint,
+    )
+    await EffectReceipts(runtime.database).reserve(scope, call.effect_id, call.tool_name, call.arguments)
+    with pytest.raises(HTTPException) as denied:
+        await resources.execute(call)
+    assert denied.value.status_code == 409
+
+
+async def test_preferences_do_not_follow_a_user_into_another_gateway_context(runtime, actor):
+    from moyai.models import User
+
+    first, second = "a" * 64, "b" * 64
+    document = {"private_instructions": {
+        "revision": 1,
+        "sealed": runtime.security.seal({
+            "owner_id": instruction_owner(actor.id, first), "text": "Private instructions for team A.",
+        }),
+    }, "general": {"connection_ids": ["team-a-account"]}}
+    raw = save_scoped_preferences("{}", document, first)
+    # Copying ciphertext is insufficient to move the protected context.
+    copied = save_scoped_preferences(raw, document, second)
+    assert general_preferences(
+        scoped_preferences(copied, second), security=runtime.security,
+        owner_id=instruction_owner(actor.id, second),
+    )["personal_instructions"] == ""
+    async with runtime.database.sessions.begin() as db:
+        (await db.get(User, actor.id)).preferences = raw
+    runtime.settings.gateway_connection_mode = "connected"
+    binding = Binding(session_id=uuid4(), grant_id=uuid4(), context_id=first, revision=1)
+    actor.product_grant = ProductGrant(actor.id, "authority", binding)
+    first_view = await preferences_for_user(runtime.database, actor)
+    assert first_view.personal_instructions == "Private instructions for team A."
+    assert first_view.connection_ids == ["team-a-account"]
+    actor.product_grant = ProductGrant(actor.id, "authority", binding.model_copy(update={"context_id": second}))
+    second_view = await preferences_for_user(runtime.database, actor)
+    assert second_view.personal_instructions == "" and second_view.connection_ids is None

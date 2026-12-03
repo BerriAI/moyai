@@ -19,6 +19,7 @@ from psycopg import sql
 from psycopg.pq import TransactionStatus
 from psycopg.types.json import Jsonb
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     Column,
     ForeignKey,
@@ -70,6 +71,7 @@ BOT_PEER_REQUEST_VERSION = "2026-11-30-bot-peer-requests-v50"
 BOT_TEMPLATE_VERSION = "2026-11-30-bot-templates-v51"
 BOT_SHARED_MEMORY_VERSION = "2026-12-01-bot-shared-memory-v52"
 CHAT_SHARING_VERSION = "2026-12-01-chat-sharing-v59"
+CONNECTED_APP_VERSION = "2026-12-02-connected-apps-v60"
 BOT_SHARED_COORDINATOR_VERSION = "2026-12-01-bot-shared-coordinator-v53"
 BOT_SLACK_POLICY_VERSION = "2026-12-01-bot-slack-policy-v54"
 BOT_AUTOMATION_POLICY_VERSION = "2026-12-01-bot-automation-policy-v55"
@@ -793,6 +795,48 @@ def _bot_shared_memory_tables(metadata: MetaData, schema: str) -> None:
     )
 
 
+def _connected_app_tables(metadata: MetaData, schema: str) -> None:
+    # Frozen v60 shape. Do not import runtime models into an online expansion.
+    Table("moyai_gateway_pairings", metadata,
+          Column("installation_id", String(36), primary_key=True),
+          Column("contract", Text, nullable=False),
+          Column("client_auth_jkt", String(43), nullable=False),
+          Column("dpop_jkt", String(43), nullable=False),
+          Column("revision", Integer, nullable=False), schema=schema)
+    Table("moyai_gateway_credentials", metadata,
+          Column("id", String(36), primary_key=True),
+          Column("installation_id", String(36), ForeignKey(f"{schema}.moyai_gateway_pairings.installation_id"),
+                 nullable=False),
+          Column("status", String(20), nullable=False, index=True),
+          Column("revision", Integer, nullable=False),
+          Column("pending_until", BigInteger, nullable=False),
+          Column("identity", Text, nullable=False),
+          Column("access_ciphertext", Text, nullable=False),
+          Column("refresh_ciphertext", Text, nullable=False),
+          Column("scopes", Text, nullable=False),
+          Column("access_expires_at", BigInteger, nullable=False),
+          Column("grant_expires_at", BigInteger, nullable=False),
+          Column("lease_owner", String(36), nullable=False),
+          Column("lease_until", BigInteger, nullable=False),
+          Column("revoke_after", BigInteger, nullable=False, index=True),
+          Column("revoke_attempts", Integer, nullable=False), schema=schema)
+    Table("moyai_gateway_turn_bindings", metadata,
+          Column("turn_id", String(36), ForeignKey(f"{schema}.moyai_turns.id"), primary_key=True),
+          Column("login_id", String(36), ForeignKey(f"{schema}.moyai_gateway_credentials.id"), nullable=False),
+          Column("grant_id", String(36), nullable=False),
+          Column("context_id", String(64), nullable=False),
+          Column("revision", Integer, nullable=False), schema=schema)
+    Table("moyai_gateway_conversation_contexts", metadata,
+          Column("session_id", String(36), ForeignKey(f"{schema}.moyai_sessions.id"), primary_key=True),
+          Column("context_id", String(64), nullable=False, index=True), schema=schema)
+    Table("moyai_gateway_skill_uses", metadata,
+          Column("session_id", String(36), ForeignKey(f"{schema}.moyai_sessions.id"), primary_key=True),
+          Column("name", String(64), primary_key=True), schema=schema)
+    Table("moyai_gateway_upload_contexts", metadata,
+          Column("upload_id", String(36), ForeignKey(f"{schema}.moyai_uploads.id"), primary_key=True),
+          Column("context_id", String(64), nullable=False), schema=schema)
+
+
 def _chat_sharing_tables(metadata: MetaData, schema: str) -> None:
     Table("moyai_chat_memberships", metadata,
           Column("session_id", String(36), ForeignKey(f"{schema}.moyai_sessions.id"), primary_key=True),
@@ -1044,6 +1088,11 @@ EXPANSIONS = (
               frozenset({"moyai_bot_task_assignees"}), (), _bot_task_assignee_tables),
     Expansion(BOT_TASK_ASSIGNEE_VERSION, CHAT_SHARING_VERSION,
               frozenset({"moyai_chat_memberships", "moyai_chat_turn_memberships"}), (), _chat_sharing_tables),
+    Expansion(CHAT_SHARING_VERSION, CONNECTED_APP_VERSION, frozenset({
+        "moyai_gateway_pairings", "moyai_gateway_credentials",
+        "moyai_gateway_turn_bindings", "moyai_gateway_conversation_contexts",
+        "moyai_gateway_skill_uses", "moyai_gateway_upload_contexts",
+    }), (), _connected_app_tables),
 )
 
 
@@ -1102,7 +1151,7 @@ def _table_shape(table: Table, *, without: frozenset[str] = frozenset()) -> tupl
 def _plain_column(column: Column) -> None:
     require(column.server_default is None and column.server_onupdate is None
             and column.computed is None and column.identity is None and not column.constraints
-            and type(column.type) in {String, Text, Integer, Boolean}
+            and type(column.type) in {String, Text, Integer, BigInteger, Boolean}
             and not column.type._variant_mapping and not getattr(column.type, "collation", None),
             "column_not_online")
 

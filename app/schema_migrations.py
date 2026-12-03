@@ -11,7 +11,7 @@ from contextlib import contextmanager
 
 from .database import DatabaseError, identifier
 
-SCHEMA_REVISION = 24
+SCHEMA_REVISION = 25
 # Physical additive expansions can keep this contract after a reviewed online
 # manifest step. Incompatible changes advance it and require maintenance.
 SCHEMA_COMPATIBILITY_REVISION = 20
@@ -26,7 +26,7 @@ COMPONENTS = (
     'coordinator_handoff',
     'broker_ownership', 'performance',
     'session_journal', 'goals', 'slack_sources', 'published_artifacts', 'computer_operations', 'broker_payloads',
-    'session_events', 'slack_notifications',
+    'session_events', 'slack_notifications', 'gateway_login',
 )
 
 

@@ -150,6 +150,7 @@ def routes(runtime: Runtime, actor) -> APIRouter:
             row = Upload(owner_id=user.id, name=name, digest=digest, media_type=media_type, size=len(raw))
             db.add(row)
             await db.flush()
+            await runtime.database.bind_connected_upload(db, row.id, user)
             return UploadedFile(id=row.id, name=row.name, media_type=row.media_type, size=row.size)
 
     @router.get("/api/uploads/{upload_id}")
@@ -163,6 +164,7 @@ def routes(runtime: Runtime, actor) -> APIRouter:
             row = await db.get(Upload, upload_id)
             if row is None:
                 raise HTTPException(404, "File not found.")
+            await runtime.database.connected_upload(db, upload_id, user)
             if row.session_id:
                 await runtime.database.allowed_session(db, row.session_id, user, access="viewer")
             elif row.owner_id != user.id:
@@ -175,6 +177,7 @@ def routes(runtime: Runtime, actor) -> APIRouter:
             current_image = await db.get(Upload, upload_id)
             if current_image is None:
                 raise HTTPException(404, "File not found.")
+            await runtime.database.connected_upload(db, upload_id, user)
             if current_image.session_id:
                 await runtime.database.allowed_session(db, current_image.session_id, user, access="viewer")
             elif current_image.owner_id != user.id:

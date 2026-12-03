@@ -26,15 +26,15 @@ export function homeSubmission(prompt: string, model: string, privateSession: bo
   return { body, visibility, signature: JSON.stringify([visibility, body]) }
 }
 
-export function Home({ models, defaultModel, initiallyPrivate = false, individual = true, productMode = "standalone", connectionVersion = "", preferences, recentSessions, recentLoading, onSearchSessions, onCreated, onStarted }: {
-  models: string[]; defaultModel: string; initiallyPrivate?: boolean; individual?: boolean; productMode?: "standalone" | "existing"; connectionVersion?: string; preferences?: GeneralPreferences
+export function Home({ models, defaultModel, initiallyPrivate = false, privateOnly = false, individual = true, productMode = "standalone", connectionVersion = "", preferences, recentSessions, recentLoading, onSearchSessions, onCreated, onStarted }: {
+  models: string[]; defaultModel: string; initiallyPrivate?: boolean; privateOnly?: boolean; individual?: boolean; productMode?: "standalone" | "existing"; connectionVersion?: string; preferences?: GeneralPreferences
   recentSessions: { key: string; title: Session["title"]; href: string }[]; recentLoading: boolean; onSearchSessions: () => void
   onCreated: () => Promise<void>; onStarted: (conversation: NewConversation) => void
 }) {
   const [draft, setDraft] = useState("")
   const [model, setModel] = useState(defaultModel)
   const [privateSession, setPrivateSession] = useState(initiallyPrivate)
-  const isPrivate = individual && privateSession
+  const isPrivate = individual && (privateOnly || privateSession)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
   const [goalMode, setGoalMode] = useState(false)
@@ -82,6 +82,7 @@ export function Home({ models, defaultModel, initiallyPrivate = false, individua
     const action = goalCommandAction(prompt)
     if (action && action !== "set") throw new Error("Open an existing conversation to change its goal.")
     if (submitting.current) throw new Error("A message is already being sent.")
+    if (!models.includes(model)) throw new Error("Select an available model before sending.")
     if (pictures.uploading) throw new Error("Wait for the attached files to finish uploading, then retry.")
     if (pictures.hasErrors) throw new Error("Retry or remove the failed attachments before sending.")
     if (!accountsReady) throw new Error(catalog.error
@@ -132,19 +133,19 @@ export function Home({ models, defaultModel, initiallyPrivate = false, individua
         </div>}
         <div className="composer home-composer">
           <AttachmentPreviews files={pictures.files} remove={busy ? undefined : pictures.remove} retry={busy ? undefined : pictures.retry} draft />
-          <div className="home-editor-input"><SkillComposer focusRequest={composerFocus} value={draft} onChange={setDraft} onSend={prompt => void send(prompt)} onGoalSelect={() => { setGoalMode(true); setDraft("") }} shared={!isPrivate} disabled={busy} placeholder={goalMode ? "Describe a goal to keep pursuing…" : "Describe a change, paste an error, or ask a question…"} onPaste={pictures.paste} /></div>
+          <div className="home-editor-input"><SkillComposer allowGoals={!privateOnly} focusRequest={composerFocus} value={draft} onChange={setDraft} onSend={prompt => void send(prompt)} onGoalSelect={privateOnly ? undefined : () => { setGoalMode(true); setDraft("") }} shared={!isPrivate} disabled={busy} placeholder={goalMode ? "Describe a goal to keep pursuing…" : "Describe a change, paste an error, or ask a question…"} onPaste={pictures.paste} /></div>
           <div className="composer-actions">
             <div className="home-composer-tools">
               <AttachButton add={pictures.add} disabled={busy} compact />
-              <Button type="button" variant="ghost" size="sm" className="home-privacy-toggle" aria-label="Private session" aria-pressed={isPrivate} disabled={!individual || busy}
-                title={!individual ? "Private sessions require an individual sign-in." : isPrivate ? "Private · Only you. Click to share with your workspace." : "Public · Shared with your workspace. Click to make private."}
-                onClick={() => { setSkippedScope(""); setPrivateSession(value => !value) }}>
+              <Button type="button" variant="ghost" size="sm" className="home-privacy-toggle" aria-label="Private session" aria-pressed={isPrivate} disabled={privateOnly || !individual || busy}
+                title={privateOnly ? "Gateway conversations are private to this team context." : !individual ? "Private sessions require an individual sign-in." : isPrivate ? "Private · Only you. Click to share with your workspace." : "Public · Shared with your workspace. Click to make private."}
+                onClick={() => { if (!privateOnly) { setSkippedScope(""); setPrivateSession(value => !value) } }}>
                 {isPrivate ? <LockKeyhole /> : <Globe />}{isPrivate ? "Private" : "Public"}
               </Button>
               {goalMode && <GoalChip disabled={busy} onRemove={() => { setGoalMode(false); setComposerFocus(value => value + 1) }} />}
             </div>
-            <div className="send-actions"><Select value={model} onValueChange={setModel}><SelectTrigger aria-label="Model"><SelectValue /></SelectTrigger><SelectContent>{models.map(value => <SelectItem value={value} key={value}>{value.replace(/^openai\//, "")}</SelectItem>)}</SelectContent></Select>
-              <Button type="submit" size="icon" aria-label="Send message" disabled={busy || pictures.uploading || pictures.hasErrors || !accountsReady || (!draft.trim() && (goalMode || !pictures.files.length))}><Send /></Button>
+            <div className="send-actions"><Select value={model} onValueChange={setModel}><SelectTrigger aria-label="Model"><SelectValue placeholder="Select a model" /></SelectTrigger><SelectContent>{models.map(value => <SelectItem value={value} key={value}>{value.replace(/^openai\//, "")}</SelectItem>)}</SelectContent></Select>
+              <Button type="submit" size="icon" aria-label="Send message" disabled={!models.includes(model) || busy || pictures.uploading || pictures.hasErrors || !accountsReady || (!draft.trim() && (goalMode || !pictures.files.length))}><Send /></Button>
             </div>
           </div>
         </div>

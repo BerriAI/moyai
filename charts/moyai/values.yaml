@@ -39,6 +39,18 @@ databaseSecret: moyai-database
 # config.CLOUDFLARE_ACCESS_UI_MODE: private-network (requires the matching app release).
 # Keep both Access audiences and broker credentials; the broker remains JWT-protected.
 config: {}
+gatewayConnection:
+  mode: legacy
+  # Browser and broker use the same HTTPS name, with an optional base path.
+  baseUrl: ""
+  # Set after a Gateway administrator approves the public registration bundle.
+  clientId: ""
+  allowPersonalContext: false
+  keySource: persistentFile
+  # Existing Secret with keys.json. No key material belongs in Helm values.
+  existingSecret: ""
+  # Optional public trust bundle ConfigMap with ca.crt.
+  caBundleConfigMap: ""
 serviceAccount:
   create: true
   name: ""

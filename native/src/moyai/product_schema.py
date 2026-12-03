@@ -103,7 +103,8 @@ BOT_TASK_SCHEMA_VERSION = "2026-12-01-bot-tasks-v56"
 BOT_PROMISE_SCHEMA_VERSION = "2026-12-01-bot-promises-v57"
 BOT_TASK_ASSIGNEE_SCHEMA_VERSION = "2026-12-01-bot-task-assignees-v58"
 CHAT_SHARING_SCHEMA_VERSION = "2026-12-01-chat-sharing-v59"
-PRODUCT_SCHEMA_VERSION = CHAT_SHARING_SCHEMA_VERSION
+CONNECTED_APP_SCHEMA_VERSION = "2026-12-02-connected-apps-v60"
+PRODUCT_SCHEMA_VERSION = CONNECTED_APP_SCHEMA_VERSION
 RECEIPTS = "moyai_app_schema_versions"
 GRANT_TABLE = "moyai_product_turn_authority"
 GRANT_TRIGGER = "moyai_product_grant_immutable"
@@ -237,6 +238,11 @@ MIGRATIONS = (
     })),
     (BOT_TASK_ASSIGNEE_SCHEMA_VERSION, frozenset({"moyai_bot_task_assignees"})),
     (CHAT_SHARING_SCHEMA_VERSION, frozenset({"moyai_chat_memberships", "moyai_chat_turn_memberships"})),
+    (CONNECTED_APP_SCHEMA_VERSION, frozenset({
+        "moyai_gateway_pairings", "moyai_gateway_credentials",
+        "moyai_gateway_turn_bindings", "moyai_gateway_conversation_contexts",
+        "moyai_gateway_skill_uses", "moyai_gateway_upload_contexts",
+    })),
 )
 
 # Existing tables can gain reviewed plain nullable columns without changing
@@ -347,6 +353,7 @@ def application_metadata(schema: str, *, version: str = PRODUCT_SCHEMA_VERSION) 
         "bot_template_models",
         "bot_execution_models",
         "bot_slack_models",
+        "connected_apps.models",
     ):
         import_module(f"{__package__}.{module}")
     included = frozenset().union(*(item[1] for item in MIGRATIONS[:versions.index(version) + 1]))

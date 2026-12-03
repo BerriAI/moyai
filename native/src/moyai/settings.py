@@ -12,12 +12,13 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
 
+from app.connected_apps_config import ConnectedAppSettings
 from app.kubernetes_sandbox_config import KubernetesSandboxConfig
 from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import SettingsConfigDict
 
 
-class Settings(KubernetesSandboxConfig):
+class Settings(KubernetesSandboxConfig, ConnectedAppSettings):
     model_config = SettingsConfigDict(
         env_file=".env", extra="ignore", populate_by_name=True, hide_input_in_errors=True,
     )
@@ -319,6 +320,11 @@ class Settings(KubernetesSandboxConfig):
             self.lambda_region, self.lambda_image, self.lambda_image_version, self.lambda_checkpoint_bucket,
         )):
             raise ValueError("Lambda requires LAMBDA_REGION, LAMBDA_IMAGE, LAMBDA_IMAGE_VERSION and LAMBDA_CHECKPOINT_BUCKET.")
+        if self.connected_gateway:
+            if self.product_mode != "existing" or self.gateway_key.get_secret_value():
+                raise ValueError("Connected mode requires canonical product authority and no shared Gateway key.")
+            # Infrastructure is still validated; the user selects a model after login.
+            return
         if not self.gateway_url.strip():
             raise ValueError("Set LITELLM_API_BASE before starting an execution worker.")
         if not self.gateway_key.get_secret_value() and not (

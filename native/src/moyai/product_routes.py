@@ -39,7 +39,7 @@ from .product_history import (
     prepare_history_query,
 )
 from .product_history import routes as legacy_routes
-from .product_identity import ProductAuthorityBusy
+from .product_identity import ProductAuthorityBusy, ProductGrant
 from .swarm_models import SwarmMember
 
 if TYPE_CHECKING:
@@ -154,6 +154,9 @@ class ProductReadService:
             self.history.identity if self.history is not None else None
         )
         self.continuations = getattr(runtime, "product_continuations", None)
+        self.connected = getattr(runtime.settings, "connected_gateway", False)
+        if self.connected:
+            self.history = self.files = self.continuations = None
 
     async def authenticate(self, request: Request, user: User) -> Reader:
         principal = await self.identity.authenticate(request) if self.identity else None
@@ -208,6 +211,18 @@ class ProductReadService:
         if include_bots and not deleted:
             access = or_(access, Session.surface == "bot")
         clauses = [Session.deleted.is_(deleted), access, ordinary_session()]
+        if self.connected:
+            from .connected_apps.models import GatewayConversationContext
+            grant = getattr(reader.user, "product_grant", None)
+            if not isinstance(grant, ProductGrant) or grant.connected is None:
+                return false()
+            clauses.extend([
+                Session.owner_id == reader.user.id, Session.visibility == "private", Session.surface == "web",
+                select(GatewayConversationContext.session_id).where(
+                    GatewayConversationContext.session_id == Session.id,
+                    GatewayConversationContext.context_id == grant.connected.context_id,
+                ).exists(),
+            ])
         if not include_bots:
             clauses.append(Session.surface != "bot")
         if not deleted:
@@ -542,7 +557,12 @@ class ProductReadService:
         reader: Reader, source: Sources, query: str, archived: bool, deleted: bool,
         scope: NavigationScope = "all",
     ) -> str:
-        return hashlib.sha256(json.dumps([reader.user.id, source, query, archived, deleted, scope]).encode()).hexdigest()
+        grant = getattr(reader.user, "product_grant", None)
+        context = grant.connected.context_id if isinstance(grant, ProductGrant) and grant.connected else None
+        values = [reader.user.id, source, query, archived, deleted, scope]
+        if context is not None:
+            values.append(context)
+        return hashlib.sha256(json.dumps(values).encode()).hexdigest()
 
     @staticmethod
     def offsets(cursor: str | None, scope: str) -> dict[str, int]:

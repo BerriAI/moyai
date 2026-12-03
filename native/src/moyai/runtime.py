@@ -87,6 +87,9 @@ class Runtime:
         self.product_workspace: ProductWorkspaceCompatibility | None = None
         self.product_continuations: ProductContinuationService | None = None
         self.product_drain: ProductDrainService | None = None
+        from .connected_apps.service import ConnectedService
+        self.connected = ConnectedService(self) if settings.connected_gateway else None
+        self.database.connected = self.connected
         if self.product is not None:
             from .automations.product_automations import ProductAutomationService
             from .billing.product_billing_routes import ProductBillingService
@@ -104,18 +107,19 @@ class Runtime:
             self.product_continuations = ProductContinuationService(self, workspace=self.product_workspace)
             self.product_inference = ProductInferenceService.from_runtime(self)
             self.database.product_inference = self.product_inference
-            self.product.identity.slack_authority = ProductSlackAuthority(self.product.identity)
-            self.product_slack = ProductSlack(self)
-            self.product_memory = ProductMemoryService(self.database, self.product.identity)
-            self.product_skill_catalog = ProductSkillCatalog(self.product.identity)
-            from .product_skill_learning import SkillLearningService
-            self.product_skill_learning = SkillLearningService(self)
-            self.database.product_skill_learning = self.product_skill_learning
-            if self.product_inference is not None:
-                self.product_inference.skill_learning = self.product_skill_learning
+            if not settings.connected_gateway:
+                self.product.identity.slack_authority = ProductSlackAuthority(self.product.identity)
+                self.product_slack = ProductSlack(self)
+                self.product_memory = ProductMemoryService(self.database, self.product.identity)
+                self.product_skill_catalog = ProductSkillCatalog(self.product.identity)
+                from .product_skill_learning import SkillLearningService
+                self.product_skill_learning = SkillLearningService(self)
+                self.database.product_skill_learning = self.product_skill_learning
+                if self.product_inference is not None:
+                    self.product_inference.skill_learning = self.product_skill_learning
             self.product_secrets = ProductSecrets(self)
             self.product_billing = ProductBillingService.from_runtime(self)
-            self.product_automations = ProductAutomationService.from_runtime(self)
+            self.product_automations = None if settings.connected_gateway else ProductAutomationService.from_runtime(self)
             self.product_automation_events = self.product_automations.events if self.product_automations else None
             if self.product_config is not None and self.product_config.role != "standalone":
                 from .product_drain import ProductDrainService
@@ -129,10 +133,11 @@ class Runtime:
         self.skill_invocations = SkillInvocations(self)
         self.work_progress = WorkProgress(self)
         self.slack_activity = SlackActivityService(self)
-        self.bot_slack = BotSlackRuntime(self)
+        self.bot_slack = None if settings.connected_gateway else BotSlackRuntime(self)
         self.agent: Agent[RunScope, str | DeferredToolRequests]
         self.durability: TemporalDurability[RunScope]
         self.models: dict[str, Model] = {}
+        self.connected_models = None
         self._models_owned = False
         self.tracing: LensTracing | None = None
 
@@ -174,13 +179,24 @@ class Runtime:
                 async with self.database.sessions() as db:
                     if await db.get(ProductDrainState, 1) is None:
                         raise ProductDrainError("The maintenance bootstrap receipt is missing.")
+            if self.connected is not None:
+                await self.connected.start()
             if self.product_inference is not None:
                 await self.product_inference.start(
                     recovery=bool(self.product_config and self.product_config.role == "standalone"),
                 )
-            self.models = models or inference_models(self.settings)
+            if self.settings.connected_gateway:
+                from .connected_apps.inference import UNSELECTED, ConnectedModels
+                self.connected_models = ConnectedModels(self.settings)
+                self.models = {UNSELECTED: self.connected_models.default}
+            else:
+                self.models = models or inference_models(self.settings)
             self._models_owned = not models
             product_capabilities: list[AbstractCapability[RunScope]] = []
+            if self.connected_models is not None:
+                product_capabilities.append(self.connected_models.capability)
+                from .connected_apps.tools import capability as gateway_capability
+                product_capabilities.append(gateway_capability(self.database))
             if self.product_skill_learning is not None:
                 self.product_skill_learning.configure(self.models)
             memory = None
@@ -234,25 +250,26 @@ class Runtime:
                 instrumentation=self.tracing.instrumentation if self.tracing else None,
                 dot_automations=self.product_automations,
             )
-            from .responsibility_agent import make_responsibility_agent
-            self.responsibility_agent = make_responsibility_agent(
-                self.database, self.models, instrumentation=self.tracing.instrumentation if self.tracing else None,
-            )
-            from .dot_agent import make_attention_agent
-            self.attention_agent = make_attention_agent(
-                self.database, self.models, instrumentation=self.tracing.instrumentation if self.tracing else None,
-            )
-            from .dot_discovery_agent import make_discovery_agents
-            discovery_memory = None
-            if self.product_memory is not None:
-                from .product_memory_store import memory_capability
-                discovery_memory = memory_capability(
-                    self.product_memory, native_store=self.stores.memory, read_only=True,
+            if not self.settings.connected_gateway:
+                from .responsibility_agent import make_responsibility_agent
+                self.responsibility_agent = make_responsibility_agent(
+                    self.database, self.models, instrumentation=self.tracing.instrumentation if self.tracing else None,
                 )
-            self.discovery_agent, self.dot_judgment_agent, self.dot_context_agent = make_discovery_agents(
-                self.database, self.models, memory=discovery_memory,
-                instrumentation=self.tracing.instrumentation if self.tracing else None,
-            )
+                from .dot_agent import make_attention_agent
+                self.attention_agent = make_attention_agent(
+                    self.database, self.models, instrumentation=self.tracing.instrumentation if self.tracing else None,
+                )
+                from .dot_discovery_agent import make_discovery_agents
+                discovery_memory = None
+                if self.product_memory is not None:
+                    from .product_memory_store import memory_capability
+                    discovery_memory = memory_capability(
+                        self.product_memory, native_store=self.stores.memory, read_only=True,
+                    )
+                self.discovery_agent, self.dot_judgment_agent, self.dot_context_agent = make_discovery_agents(
+                    self.database, self.models, memory=discovery_memory,
+                    instrumentation=self.tracing.instrumentation if self.tracing else None,
+                )
         except BaseException:
             await self.close()
             raise
@@ -312,6 +329,10 @@ class Runtime:
         try:
             if self.product_inference is not None:
                 await self.product_inference.close()
+            if self.connected is not None:
+                await self.connected.close()
+            if self.connected_models is not None:
+                await self.connected_models.close()
         finally:
             try:
                 if self._models_owned:

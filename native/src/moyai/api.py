@@ -251,6 +251,32 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
             headers={"Retry-After": "1", "Cache-Control": "no-store"},
         )
 
+    from .connected_apps.protocol import GatewayDenied, GatewayUnavailable
+    from .connected_apps.repository import GrantRevoked
+
+    @app.exception_handler(GatewayUnavailable)
+    async def gateway_unavailable(_request: Request, _error: GatewayUnavailable):
+        return JSONResponse(
+            status_code=503, content={"detail": "The Gateway is unavailable. Try again shortly."},
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.exception_handler(GatewayDenied)
+    async def gateway_denied(_request: Request, error: GatewayDenied):
+        status = error.status if error.status in {401, 403, 429} else 502
+        return JSONResponse(
+            status_code=status,
+            content={"detail": "Gateway access was denied. Refresh access or sign in again."},
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.exception_handler(GrantRevoked)
+    async def gateway_session_ended(_request: Request, _error: GrantRevoked):
+        return JSONResponse(
+            status_code=401, content={"detail": "Your Gateway login ended. Sign in again."},
+            headers={"Cache-Control": "no-store"},
+        )
+
     async def actor(request: Request) -> User:
         if runtime.product_identity is not None:
             principal = await runtime.product_identity.authenticate(
@@ -384,6 +410,10 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
     if runtime.product is not None:
         from .product_auth import routes as product_auth_routes
         app.include_router(product_auth_routes(runtime, actor))
+    if runtime.product is not None:
+        from .connected_apps.routes import routes as connected_routes
+        from .connected_apps.service import ConnectedService
+        app.include_router(connected_routes(runtime.connected or ConnectedService(runtime)))
     if runtime.product_connections is not None:
         from .product_connections import routes as product_connection_routes
         app.include_router(product_connection_routes(runtime.product_connections, runtime=runtime))
@@ -446,6 +476,13 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
         from .bot_template_routes import public_landing as bot_template_landing
         from .personal_oauth import landing, personal_callback, public_oauth_landing
 
+        if runtime.connected is not None:
+            from .connected_apps.policy import unavailable_path
+            if unavailable_path(request.url.path):
+                return JSONResponse(
+                    {"detail": "This feature is unavailable with Gateway login. Use a private web conversation."},
+                    status_code=403, headers={"Cache-Control": "no-store"},
+                )
         if not hasattr(request.state, "moyai_received_at"):
             request.state.moyai_received_at = now()
         if request.method not in {"GET", "HEAD", "OPTIONS"} and not request.url.path.startswith("/hooks/"):
@@ -550,16 +587,26 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
         return LoginResult(csrf=csrf)
 
     @app.post("/api/logout", operation_id="logout")
-    async def logout(response: Response, user: User = Depends(actor)) -> LogoutResult:
+    async def logout(request: Request, response: Response, user: User = Depends(actor)) -> LogoutResult:
+        pending = False
+        if runtime.connected is not None:
+            grant = cast(Any, user).product_grant
+            await runtime.connected.logout(grant)
+            pending = grant.connected is not None
+            # This successful mutation intentionally ends its own authority.
+            # Keep the deletion cookie instead of replacing it at the response
+            # revalidation fence with a session-expired error.
+            request.state.product_identity_grant = None
         response.delete_cookie(runtime.product.security.session_cookie if runtime.product is not None else session_cookie,
                                path=base_path(runtime.settings.public_url) or "/")
         if runtime.product is not None and runtime.product.settings.cloudflare_access_login:
             return LogoutResult(signed_out=True, logout_url="/cdn-cgi/access/logout")
-        return LogoutResult(signed_out=True)
+        return LogoutResult(signed_out=True, gateway_revocation_pending=pending)
 
     @app.get("/api/auth/config", operation_id="getAuthConfig")
     async def auth_config() -> AuthConfig:
         product = runtime.product
+        paired = await runtime.connected.pairing() if runtime.connected is not None else None
         return AuthConfig(
             mode="existing" if product is not None else "standalone",
             password_enabled=bool(
@@ -573,6 +620,8 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
             okta_enabled=bool(product and product.settings.okta_enabled()
                               and not product.settings.cloudflare_access_login),
             access_enabled=bool(product and product.settings.cloudflare_access_login),
+            gateway_enabled=paired is not None,
+            gateway_pairing_required=runtime.connected is not None and paired is None,
         )
 
     @app.get("/api/me", operation_id="getMe")
@@ -585,15 +634,33 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
             if identity is None:
                 raise HTTPException(401, "Your session expired.")
             csrf = identity["csrf"]
+        models = runtime.settings.models
+        gateway = None
+        if runtime.connected is not None:
+            from .connected_apps.service import ModelCatalog
+            gateway = await runtime.connected.session_view(principal.grant if principal else None)
+            models = []
+            if principal is not None and principal.connected is not None:
+                try:
+                    models = ModelCatalog.model_validate(await runtime.connected.call(
+                        "models", {}, grant=principal.grant,
+                    )).models
+                except (GatewayDenied, GatewayUnavailable):
+                    gateway = gateway.model_copy(update={
+                        "catalog_notice": "Models could not be loaded. Refresh Gateway access or contact your administrator.",
+                    })
+                assert runtime.product_identity is not None
+                await runtime.product_identity.require_current(principal)
         return Me(
             user=MeUser(
                 id=user.id, name=user.display_name, role=user.role,
                 individual=principal.individual if principal is not None else True,
             ),
-            csrf=csrf, models=runtime.settings.models,
-            default_model=runtime.settings.default_model,
+            csrf=csrf, models=models,
+            default_model="" if runtime.connected is not None else runtime.settings.default_model,
             preferences=await preferences_for_user(runtime.database, user),
             product_mode="existing" if runtime.product_identity is not None else "standalone",
+            gateway=gateway,
         )
 
     @app.get("/api/sessions", operation_id="listSessions")

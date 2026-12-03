@@ -24,6 +24,13 @@ kubernetes_api_url kubernetes_checkpoint_prefix kubernetes_local_development
 """
 KUBERNETES_REFERENCES = "kubernetes_token_file kubernetes_ca_file"
 
+CONNECTED_PUBLIC = """
+gateway_connection_mode gateway_connection_base_url gateway_connection_client_id
+gateway_connection_allow_personal gateway_connection_key_source
+gateway_connection_qualification
+"""
+CONNECTED_REFERENCES = "gateway_connection_key_file gateway_connection_ca_bundle"
+
 PRODUCT_CREDENTIALS = """
 moyai_native_encryption_key moyai_database_url object_storage_access_key_id
 object_storage_secret_access_key object_storage_session_token
@@ -179,14 +186,14 @@ def build_projection() -> dict:
     fields = []
     for consumer, model, groups in (
         ("product", ProductSettings, {
-            "public": KUBERNETES_PUBLIC + PRODUCT_PUBLIC,
+            "public": KUBERNETES_PUBLIC + CONNECTED_PUBLIC + PRODUCT_PUBLIC,
             "credential": PRODUCT_CREDENTIALS,
-            "reference": KUBERNETES_REFERENCES + " " + PRODUCT_REFERENCES,
+            "reference": KUBERNETES_REFERENCES + " " + CONNECTED_REFERENCES + " " + PRODUCT_REFERENCES,
         }),
         ("native", NativeSettings, {
-            "public": KUBERNETES_PUBLIC + NATIVE_PUBLIC,
+            "public": KUBERNETES_PUBLIC + CONNECTED_PUBLIC + NATIVE_PUBLIC,
             "credential": NATIVE_CREDENTIALS,
-            "reference": KUBERNETES_REFERENCES + " " + NATIVE_REFERENCES,
+            "reference": KUBERNETES_REFERENCES + " " + CONNECTED_REFERENCES + " " + NATIVE_REFERENCES,
         }),
     ):
         classified = {}

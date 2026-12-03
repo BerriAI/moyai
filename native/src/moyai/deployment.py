@@ -80,6 +80,15 @@ async def initialize_locked(environment: dict[str, str], state: dict | None, val
     await deployment_checks.check(values, installation=context)
     write_state(environment, state)
     try:
+        if state.get("gateway_installation_id"):
+            from pathlib import Path
+            from uuid import UUID
+
+            from .connected_apps.keys import InstallationKeys
+            if values.get("MOYAI_GATEWAY_CONNECTION_KEY_SOURCE", "persistentFile") == "persistentFile":
+                InstallationKeys.create(
+                    Path(values["DATA_DIR"]) / "gateway" / "keys.json", UUID(state["gateway_installation_id"]),
+                )
         await verify_identity(values, state)
         async with deployment_bootstrap.provision_scope(values, fresh=True, installation=context) as schemas:
             state.update(phase="initialized", schemas=schemas)

@@ -34,8 +34,11 @@ from ..security import password_hash
 from .general_preferences import (
     GeneralPreferences,
     general_preferences,
+    instruction_owner,
     instruction_revision,
     preference_document,
+    save_scoped_preferences,
+    scoped_preferences,
 )
 from .settings_models import SettingAutomation, SettingAutomationRun, SettingSecret, SettingSkill
 from .settings_runtime import automation_readiness, reconcile_schedule
@@ -350,24 +353,30 @@ def routes(runtime: Any, actor: Any) -> APIRouter:
 
     @router.patch("/general", operation_id="updateSettingsGeneral")
     async def update_general(body: GeneralPreferences, user: User = Depends(actor)) -> GeneralPreferences:
+        grant = getattr(user, "product_grant", None)
+        context = grant.connected.context_id if grant is not None and grant.connected is not None else None
+        if runtime.database.settings.connected_gateway and context is None:
+            raise HTTPException(403, "Sign in through the Gateway before saving personal preferences.")
         async with runtime.database.sessions.begin() as db:
             allowed = await individual(runtime.database, db, user)
             await lock_actor(db, user)
             row = await db.get(User, user.id)
-            document = preference_document(row.preferences)
+            stored = scoped_preferences(row.preferences, context)
+            document = preference_document(stored)
+            owner_id = instruction_owner(row.id, context)
             patch = body.model_dump(exclude_unset=True)
             if "personal_instructions" in patch:
                 if not allowed:
                     raise HTTPException(403, "Personal instructions require an individual sign-in.")
                 if "personal_instructions_revision" not in patch:
                     raise HTTPException(422, "Include the saved personal instructions revision.")
-                revision = instruction_revision(row.preferences)
+                revision = instruction_revision(stored)
                 if body.personal_instructions_revision != revision:
                     raise HTTPException(409, "Personal instructions changed elsewhere. Reload saved instructions before saving.")
                 text = body.personal_instructions.strip()
                 document["private_instructions"] = {
                     "revision": revision + 1,
-                    "sealed": runtime.security.seal({"owner_id": row.id, "text": text}) if text else "",
+                    "sealed": runtime.security.seal({"owner_id": owner_id, "text": text}) if text else "",
                 }
             elif "personal_instructions_revision" in patch:
                 raise HTTPException(422, "A revision requires personal instructions.")
@@ -378,10 +387,10 @@ def routes(runtime: Any, actor: Any) -> APIRouter:
                 **(current if isinstance(current, dict) else {}),
                 **patch,
             }
-            row.preferences = json.dumps(document)
+            row.preferences = save_scoped_preferences(row.preferences, document, context)
             return GeneralPreferences.model_validate(general_preferences(
-                row.preferences, security=runtime.security if allowed else None,
-                owner_id=row.id if allowed else None,
+                json.dumps(document), security=runtime.security if allowed else None,
+                owner_id=owner_id if allowed else None,
             ))
 
     def capabilities(user: User) -> dict[str, Any]:

@@ -9,6 +9,7 @@ from uuid import UUID
 
 import httpx
 import psycopg
+from app.connected_apps_config import connected_environment
 from app.kubernetes_sandbox_config import kubernetes_environment
 from botocore.exceptions import BotoCoreError, ClientError
 from cryptography.fernet import InvalidToken
@@ -34,8 +35,10 @@ if TYPE_CHECKING:
 def settings(values: Mapping[str, str]) -> Settings:
     return cast(Settings, cast(type[BaseSettings], Settings)(
         _env_file=None,
+        **connected_environment(dict(values)),
         product_mode=values["MOYAI_PRODUCT_MODE"],
         data_dir=values["DATA_DIR"],
+        public_url=values["MOYAI_PUBLIC_URL"],
         database_url=values["MOYAI_DATABASE_URL"],
         database_schema=values["MOYAI_NATIVE_DATABASE_SCHEMA"],
         native_schema_mode="verify",
@@ -151,20 +154,11 @@ async def check(
             report[component] = "namespace_verified"
             if providers:
                 component = "gateway"
-                async with httpx.AsyncClient(timeout=15) as client:
-                    response = await client.get(
-                        configured.gateway_url.rstrip("/") + "/models",
-                        headers={"Authorization": "Bearer " + values["LITELLM_API_KEY"]},
-                    )
-                    response.raise_for_status()
-                    catalog = response.json()
-                    if not isinstance(catalog, dict) or not isinstance(catalog.get("data"), list):
-                        raise InstallationError("The gateway did not return an OpenAI-compatible model catalog.")
-                    if not any(
-                        isinstance(item, dict) and item.get("id") == values["AGENT_MODEL"] for item in catalog["data"]
-                    ):
-                        raise InstallationError("The selected model is not available to the supplied key.")
-                report[component] = "model_listed"
+                if configured.connected_gateway:
+                    report[component] = "pairing_required"
+                else:
+                    await _check_legacy_gateway(configured, values)
+                    report[component] = "model_listed"
                 if configured.sandbox_provider == "kubernetes":
                     from .kubernetes_control import KubernetesControl
                     component = "kubernetes"
@@ -190,10 +184,22 @@ async def check(
         return report
     except InstallationError:
         raise
-    except (
-        OSError, ValueError, RuntimeError, KeyError, psycopg.Error, BotoCoreError, ClientError,
-        InvalidToken, httpx.HTTPError, RPCError, GRPCError, ModalError,
-    ):
-        raise InstallationError(
-            f"The {component} check failed; verify its endpoint, credentials, permissions, and network access."
-        ) from None
+    except (OSError, ValueError, RuntimeError, TimeoutError, psycopg.Error, httpx.HTTPError,
+            BotoCoreError, ClientError, ModalError, GRPCError, RPCError, InvalidToken):
+        raise InstallationError(f"The {component} connection check failed.") from None
+
+
+async def _check_legacy_gateway(configured: Settings, values: Mapping[str, str]) -> None:
+    async with httpx.AsyncClient(timeout=15) as client:
+        response = await client.get(
+            configured.gateway_url.rstrip("/") + "/models",
+            headers={"Authorization": "Bearer " + values["LITELLM_API_KEY"]},
+        )
+        response.raise_for_status()
+        catalog = response.json()
+        if not isinstance(catalog, dict) or not isinstance(catalog.get("data"), list):
+            raise InstallationError("The gateway did not return an OpenAI-compatible model catalog.")
+        if not any(
+            isinstance(item, dict) and item.get("id") == values["AGENT_MODEL"] for item in catalog["data"]
+        ):
+            raise InstallationError("The selected model is not available to the supplied key.")

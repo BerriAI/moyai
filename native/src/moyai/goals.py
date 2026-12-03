@@ -147,6 +147,8 @@ class Goals:
             ).values(settled=True))
 
     async def command(self, actor: User, session_id: str, body: NewMessage) -> dict[str, Any]:
+        if self.database.settings.connected_gateway:
+            raise HTTPException(403, "Unattended goals are unavailable with Gateway login.")
         action, objective, budget = parse_command(body.prompt)
         if body.reply_to or (body.attachments and action != "set"):
             raise HTTPException(422, "Attach files when starting a goal; send goal controls separately from files and question answers.")

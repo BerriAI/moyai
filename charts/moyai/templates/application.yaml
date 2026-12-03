@@ -22,6 +22,9 @@ spec:
     spec:
       {{- include "moyai.applicationPodSettings" . | nindent 6 }}
       initContainers:
+        {{- if and (eq .Values.gatewayConnection.mode "connected") .Values.gatewayConnection.existingSecret }}
+        {{- include "moyai.gatewayKeyInit" . | nindent 8 }}
+        {{- end }}
         - name: permissions
           image: {{ include "moyai.image" . }}
           command: [/app/.venv/bin/python, -c]

@@ -32,6 +32,28 @@ def preference_document(raw: str) -> dict:
     return value if isinstance(value, dict) else {}
 
 
+def scoped_preferences(raw: str, context_id: str | None) -> str:
+    """A new Gateway context starts empty; it never inherits another context."""
+    if context_id is None:
+        return raw
+    contexts = preference_document(raw).get("gateway_contexts", {})
+    value = contexts.get(context_id, {}) if isinstance(contexts, dict) else {}
+    return json.dumps(value if isinstance(value, dict) else {})
+
+
+def save_scoped_preferences(raw: str, document: dict, context_id: str | None) -> str:
+    if context_id is None:
+        return json.dumps(document)
+    root = preference_document(raw)
+    contexts = root.get("gateway_contexts", {})
+    root["gateway_contexts"] = {**(contexts if isinstance(contexts, dict) else {}), context_id: document}
+    return json.dumps(root)
+
+
+def instruction_owner(user_id: str, context_id: str | None) -> str:
+    return user_id if context_id is None else f"gateway-context:{context_id}:{user_id}"
+
+
 def instruction_record(raw: str) -> dict:
     value = preference_document(raw).get("private_instructions", {})
     return value if isinstance(value, dict) else {}

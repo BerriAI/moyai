@@ -159,6 +159,8 @@ class ProductConfig:
             "temporal_queue": self.native_task_queue,
         }
         if source := self._source:
+            from app.connected_apps_config import ConnectedAppSettings
+            result.update({name: getattr(source, name) for name in ConnectedAppSettings.model_fields})
             result.update(
                 data_dir=source.data_dir / "pydantic",
                 temporal_address=source.temporal_address,
@@ -178,8 +180,8 @@ class ProductConfig:
                 gateway_url=source.litellm_api_base,
                 gateway_key=SecretStr(source.litellm_api_key),
                 customer_org_alias=source.moyai_customer_org_alias,
-                default_model=source.resolve_model(),
-                model_catalog=",".join(dict.fromkeys(
+                default_model="moyai-connected/unselected" if source.connected_gateway else source.resolve_model(),
+                model_catalog="" if source.connected_gateway else ",".join(dict.fromkeys(
                     source.resolve_model(value) for value in source.allowed_models()
                 )),
                 artifact_bucket=source.object_storage_bucket,

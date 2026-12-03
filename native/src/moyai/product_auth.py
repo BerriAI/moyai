@@ -165,6 +165,10 @@ def routes(runtime: Runtime, actor) -> APIRouter:
         # Reuse the product's optimistic revision, last-admin protection, audit,
         # and writer lock. The handler rechecks the actor inside that transaction.
         info = product.security.session_info(request)
+        principal = await product.identity.authenticate(request, mutation=True, admin=True)
+        grant = principal.grant
+        if grant is not None and grant.connected is not None:
+            info = {"method": "gateway", "sid": str(grant.connected.session_id), "user_id": user.id}
         result = await asyncio.to_thread(
             product.roles.change, RoleChange(**body.model_dump()), info,
         )

@@ -98,6 +98,11 @@ class RunScope:
 
     @property
     def grants_key(self) -> str:
+        if self.product_grant is not None and self.product_grant.connected is not None:
+            return hashlib.sha256(json.dumps([
+                "gateway-context-v1", self.product_grant.connected.context_id,
+                sorted((grant.id, grant.revision) for grant in self.grants),
+            ]).encode()).hexdigest()
         if self.bot is not None:
             return bot_grants_key(self.grants, self.bot.resources, self.bot.peers)
         return hashlib.sha256(json.dumps(
@@ -122,6 +127,8 @@ class RunScope:
 
     @property
     def memory_namespace(self) -> str:
+        if self.product_grant is not None and self.product_grant.connected is not None:
+            return f"gateway/{self.product_grant.connected.context_id}/{self.grants_key}"
         if self.surface == "restricted_web":
             return f"restricted/{self.session_id}"
         if self.bot is not None:
@@ -137,6 +144,10 @@ class RunScope:
 
     @property
     def workspace_key(self) -> str:
+        if self.product_grant is not None and self.product_grant.connected is not None:
+            return hashlib.sha256(json.dumps([
+                "gateway-context-v1", self.product_grant.connected.context_id, self.actor_id, self.grants_key,
+            ]).encode()).hexdigest()
         if self.surface == "restricted_web":
             return hashlib.sha256(json.dumps(["restricted", self.session_id, self.grants_key]).encode()).hexdigest()
         if self.bot is not None:

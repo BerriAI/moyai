@@ -632,18 +632,21 @@ async def unified(product, tmp_path):
     runtime = SimpleNamespace(
         database=SimpleNamespace(sessions=sessions, user=current_user, slack_mentions=None), security=security,
         product_identity=product.identity, product_history=product.history, product_files=product.files,
+        settings=SimpleNamespace(connected_gateway=False),
     )
     from types import MethodType
 
     from moyai.database import Database
 
     runtime.database.security = security
+    runtime.database.settings = runtime.settings
     runtime.database.product_identity = None
     runtime.database.product_authority_enabled = False
     runtime.database.dots = Dots(runtime.database)
     runtime.database.responsibilities = Responsibilities(runtime.database)
     for method in (
         "allowed_session", "execution_session", "check_source_audience", "same_person", "prefetch_session_audiences",
+        "connected_context",
     ):
         setattr(runtime.database, method, MethodType(getattr(Database, method), runtime.database))
 
@@ -935,7 +938,10 @@ async def test_native_search_budget_is_reported_not_complete(unified, monkeypatc
 
 
 async def test_standalone_search_no_product_adapter_required(unified):
-    runtime = SimpleNamespace(database=unified.runtime.database, security=unified.runtime.security)
+    runtime = SimpleNamespace(
+        database=unified.runtime.database, security=unified.runtime.security,
+        settings=unified.runtime.settings,
+    )
     app = FastAPI()
     app.include_router(unified_routes(runtime, unified.actor))
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:

@@ -40,10 +40,11 @@ def make_worker(runtime: Runtime) -> WorkerPools:
     if runtime.client is None:
         raise RuntimeError("Connect to Temporal before creating the worker.")
     configure(runtime)
-    TurnWorkflow.__pydantic_ai_agents__ = [
+    agents = [runtime.agent] if runtime.settings.connected_gateway else [
         runtime.agent, runtime.responsibility_agent, runtime.attention_agent,
         runtime.discovery_agent, runtime.dot_judgment_agent, runtime.dot_context_agent,
     ]
+    TurnWorkflow.__pydantic_ai_agents__ = agents
     product_workflows = []
     product_activities = []
     if runtime.product_automations is not None:
@@ -54,10 +55,7 @@ def make_worker(runtime: Runtime) -> WorkerPools:
         product_workflows.extend(PRODUCT_AUTOMATION_WORKFLOWS)
         product_activities.extend(PRODUCT_AUTOMATION_ACTIVITIES)
     interceptors: list[Interceptor] = [ExecutionAuthority(runtime.database), ActivityCapacity()]
-    agent_plugins = [AgentPlugin(agent) for agent in (
-        runtime.agent, runtime.responsibility_agent, runtime.attention_agent,
-        runtime.discovery_agent, runtime.dot_judgment_agent, runtime.dot_context_agent,
-    )]
+    agent_plugins = [AgentPlugin(agent) for agent in agents]
     identity = settings_worker_identity()
     review = getattr(runtime, "product_memory_review", None)
     if review is not None:
@@ -90,7 +88,10 @@ def make_worker(runtime: Runtime) -> WorkerPools:
         agent_plugins.append(AgentPlugin(learning.agent))
         identity += WORKER_MARKER
     drain = getattr(runtime, "product_drain", None)
-    activities = [*ACTIVITIES, drain_checkpoint, responsibility_step, promise_step, *SETTINGS_ACTIVITIES, *product_activities, *SWARM_ACTIVITIES]
+    activities = [*ACTIVITIES, drain_checkpoint] if runtime.settings.connected_gateway else [
+        *ACTIVITIES, drain_checkpoint, responsibility_step, promise_step,
+        *SETTINGS_ACTIVITIES, *product_activities, *SWARM_ACTIVITIES,
+    ]
     activity_pools = ("control", "model", "tools")
     # WorkerPools starts all poller shutdowns concurrently, so each active
     # operation gets the shared process budget without multiplying that budget.
@@ -110,7 +111,10 @@ def make_worker(runtime: Runtime) -> WorkerPools:
         runtime.client,
         identity=identity,
         task_queue=runtime.settings.temporal_queue,
-        workflows=[TurnWorkflow, SwarmWorkflow, ResponsibilityWorkflow, BotPromiseWorkflow, *SETTINGS_WORKFLOWS, *product_workflows],
+        workflows=[TurnWorkflow] if runtime.settings.connected_gateway else [
+            TurnWorkflow, SwarmWorkflow, ResponsibilityWorkflow, BotPromiseWorkflow,
+            *SETTINGS_WORKFLOWS, *product_workflows,
+        ],
         activities=activities,
         interceptors=interceptors,
         max_concurrent_activities=runtime.settings.temporal_worker_activities,
@@ -153,7 +157,8 @@ async def dispatch_once(runtime: Runtime, state: DispatchState | None = None) ->
     batch_size = runtime.settings.temporal_dispatch_batch_size
     try:
         async with asyncio.timeout(2):
-            await runtime.database.goals.reconcile()
+            if not runtime.settings.connected_gateway:
+                await runtime.database.goals.reconcile()
     except asyncio.CancelledError:
         raise
     except Exception:
@@ -227,6 +232,8 @@ async def dispatch_once(runtime: Runtime, state: DispatchState | None = None) ->
             if error.status == RPCStatusCode.NOT_FOUND:
                 # A Stop admitted before workflow creation never needs to start the run.
                 await runtime.database.stopped(turn.id)
+    if runtime.settings.connected_gateway:
+        return dispatched
     try:
         async with asyncio.timeout(3):
             await dispatch_mail(runtime, state.mail)

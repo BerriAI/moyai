@@ -47,6 +47,10 @@ spec:
     spec:
       {{- include "moyai.applicationPodSettings" . | nindent 6 }}
       restartPolicy: Never
+      {{- if and (eq .Values.gatewayConnection.mode "connected") .Values.gatewayConnection.existingSecret }}
+      initContainers:
+        {{- include "moyai.gatewayKeyInit" . | nindent 8 }}
+      {{- end }}
       containers:
         - name: maintenance
           command: {{ $command | toJson }}

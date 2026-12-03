@@ -143,23 +143,28 @@ class ProductRoleLifecycle:
 
     async def start_broker(self) -> None:
         from app.broker_ownership import BrokerMaintenance, BrokerRequests, BrokerWork
-        from app.spend import Spend
-
-        from .product_connections import CommittedSourceWrites
-
         product, inference = self.runtime.product, self.runtime.product_inference
         assert product is not None
-        if inference is None or inference.remote or inference.recovery is None:
+        if inference is None or inference.remote or not inference.started or inference.slots is None:
             raise RuntimeError("The broker requires its admitted inference service.")
         # These canonical constructors may read PostgreSQL. Never run them on
         # the event loop, and do not construct a legacy execution manager.
         work = await source_io(BrokerWork, product.store)
-        spend = await source_io(
-            Spend, product.store, product.settings, product.security, CommittedSourceWrites(),
-        )
-        maintenance = BrokerMaintenance(
-            product.store, None, ReceiptMaintenance(spend.recovery, inference.recovery),
-        )
+        receipts = ReceiptMaintenance()
+        if not self.runtime.settings.connected_gateway:
+            from app.spend import Spend
+
+            from .product_connections import CommittedSourceWrites
+
+            if inference.recovery is None:
+                raise RuntimeError("The legacy broker requires its receipt recovery service.")
+            spend = await source_io(
+                Spend, product.store, product.settings, product.security, CommittedSourceWrites(),
+            )
+            receipts = ReceiptMaintenance(spend.recovery, inference.recovery)
+        # Connected requests settle from their own response receipts. Starting
+        # legacy recovery here would require a shared Gateway key.
+        maintenance = BrokerMaintenance(product.store, None, receipts)
         self.broker = BrokerRequests(work, inference.slots, maintenance)
         await self.broker.start()
 
@@ -278,7 +283,10 @@ class ProductRoleMiddleware:
         allowed = health or (
             life.role == "api" and not path.startswith(("/broker/", "/hooks/"))
             or life.role == "coordinator" and path.startswith("/hooks/")
-            or life.role == "broker" and path.startswith("/broker/native/")
+            or life.role == "broker" and (
+                path.startswith("/broker/native/")
+                or life.runtime.settings.connected_gateway and path.startswith("/broker/connected/")
+            )
         )
         if not allowed or not life.healthy:
             if scope["type"] == "websocket":

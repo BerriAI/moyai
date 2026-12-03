@@ -25,7 +25,13 @@ from .delegation_models import DelegatedSession
 from .dot_models import DotSlackConversation
 from .goal_models import GoalTurn
 from .models import Session, SlackThread, Turn, User
-from .preferences.general_preferences import GeneralPreferences, general_preferences, read_instructions
+from .preferences.general_preferences import (
+    GeneralPreferences,
+    general_preferences,
+    instruction_owner,
+    read_instructions,
+    scoped_preferences,
+)
 from .product_identity import ProductGrant
 from .swarm_models import SwarmMember, SwarmTurn
 
@@ -42,11 +48,15 @@ async def individual(
 
 
 async def preferences_for_user(database: Database, user: User) -> GeneralPreferences:
+    grant = getattr(user, "product_grant", None)
+    context = grant.connected.context_id if grant is not None and grant.connected is not None else None
+    if database.settings.connected_gateway and context is None:
+        return GeneralPreferences()
     async with database.sessions.begin() as db:
         row = await db.get(User, user.id)
         if row is None or not row.enabled or row.auth_version != user.auth_version:
             raise HTTPException(401, "This account is no longer authorized.")
-        stored, owner_id = row.preferences, row.id
+        stored, owner_id = scoped_preferences(row.preferences, context), instruction_owner(row.id, context)
     allowed = True
     if database.product_identity is not None:
         # Release the native connection before revalidation (including
@@ -114,7 +124,13 @@ class PrivateInstructions(AbstractCapability[RunScope]):
                 Session.active_turn == scope.turn_id, Session.status == "running",
                 Turn.id == scope.turn_id, Turn.actor_id == scope.actor_id, Turn.status == "running",
             ))).scalar_one_or_none()
-            return read_instructions(current, self.database.security, scope.actor_id) if current else ""
+            context = scope.product_grant.connected.context_id if (
+                scope.product_grant is not None and scope.product_grant.connected is not None
+            ) else None
+            return read_instructions(
+                scoped_preferences(current, context), self.database.security,
+                instruction_owner(scope.actor_id, context),
+            ) if current else ""
 
     async def before_model_request(
         self, ctx: RunContext[RunScope], request_context: ModelRequestContext,

@@ -138,6 +138,8 @@ class ProductInferenceRecovery:
     async def process(self, client: httpx.AsyncClient, row: ProductInferenceRequest) -> None:
         from app.spend_recovery import MAX_RECEIPT_BYTES, REQUEST_TIMEOUT, ReceiptError, receipt
 
+        if self.service.settings.connected_gateway:
+            return
         if row.cost_usd is not None or row.status == "not_dispatched" or not self.matches(row):
             return
         settings = self.service.settings

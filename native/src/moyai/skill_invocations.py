@@ -9,12 +9,13 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from fastapi import HTTPException
 from sqlalchemy import or_, select
 
-from .contracts import ExecutionContext, RunScope
+from .contracts import ExecutionContext, Grant, RunScope
 from .models import MessageSource, Turn, User
 from .preferences.settings_models import SettingSkill
 from .product_identity import ProductGrant
@@ -23,7 +24,7 @@ from .skill_mentions import display_text, marker, mentions
 if TYPE_CHECKING:
     from .runtime import Runtime
 
-TOKEN = re.compile(r"/((?:(?:personal|org|shared|bundled|gateway-[0-9a-f-]{36}):)?[A-Za-z0-9][A-Za-z0-9_.-]{0,99})(?=\s|$)")
+TOKEN = re.compile(r"/((?:(?:personal|org|shared|bundled|litellm|gateway-[0-9a-f-]{36}):)?[A-Za-z0-9][A-Za-z0-9_.-]{0,99})(?=\s|$)")
 MAX_SKILLS = 8
 MAX_CONTEXT = 500_000
 
@@ -35,7 +36,7 @@ class SlashReference:
     reference: str
 
 
-SLASH = re.compile(r"/((?:(?:personal|org|shared|bundled|gateway-[0-9a-f-]{36}):)?[A-Za-z0-9][A-Za-z0-9_-]{0,99})(?=$|[\s,!?;:)]|\.(?=\s|$))")
+SLASH = re.compile(r"/((?:(?:personal|org|shared|bundled|litellm|gateway-[0-9a-f-]{36}):)?[A-Za-z0-9][A-Za-z0-9_-]{0,99})(?=$|[\s,!?;:)]|\.(?=\s|$))")
 INTENT = re.compile(r"\b(?:use|invoke|run|apply|load)\s+(?:(?:the\s+)?skill\s+)?$", re.IGNORECASE)
 NEGATED_INTENT = re.compile(
     r"\b(?:don't|don’t|do\s+not|never|not)\s+(?:use|invoke|run|apply|load)\s+(?:(?:the\s+)?skill\s+)?$",
@@ -157,6 +158,21 @@ class SkillInvocations:
     def __init__(self, runtime: Runtime):
         self.runtime = runtime
 
+    async def revalidate_gateway_skills(self, scope: RunScope) -> None:
+        service = self.runtime.connected
+        if service is None:
+            return
+        from .connected_apps.models import GatewaySkillUse
+        async with self.runtime.database.sessions() as db:
+            names = list(await db.scalars(select(GatewaySkillUse.name).where(
+                GatewaySkillUse.session_id == scope.session_id,
+            )))
+        if len(names) > 100:
+            raise HTTPException(409, "This conversation has too many retained skills. Start a fresh conversation.")
+        for name in names:
+            await service.call("skill_info", {"name": name}, grant=scope.product_grant)
+        await self.runtime.database.authorize_scope(scope)
+
     async def native_rows(self, actor_id: str, shared: bool) -> list[dict[str, Any]]:
         from .preferences.settings_api import bundled_skills
 
@@ -164,6 +180,8 @@ class SkillInvocations:
             {**row, "reference": f"bundled:{row['name']}", "icon": "sparkles"}
             for row in bundled_skills()
         ]
+        if self.runtime.settings.connected_gateway:
+            return rows
         async with self.runtime.database.sessions() as db:
             visible = SettingSkill.scope_key == "shared"
             if not shared:
@@ -180,6 +198,20 @@ class SkillInvocations:
         return rows
 
     async def listing(self, user: User, *, shared: bool, offset: int, limit: int) -> dict[str, Any]:
+        if self.runtime.connected is not None:
+            from .gateway_config import GatewaySkillPage
+            grant = getattr(user, "product_grant", None)
+            if shared or grant is None or grant.connected is None:
+                return {"skills": [], "has_more": False, "next_offset": None}
+            page = GatewaySkillPage.model_validate(await self.runtime.connected.call(
+                "skills", {"offset": offset}, grant=grant,
+            ))
+            rows = [{
+                "id": "litellm:" + skill.name, "name": skill.name, "description": skill.description,
+                "scope": "LiteLLM Gateway", "reference": "litellm:" + skill.name, "icon": "sparkles",
+            } for skill in page.skills[:limit]]
+            next_offset = offset + len(rows) if len(page.skills) > limit else page.next_offset
+            return {"skills": rows, "has_more": next_offset is not None, "next_offset": next_offset}
         from .connection_policy import ConnectionPolicy
         from .gateway import gateway_rows
         catalog = self.runtime.product_skill_catalog
@@ -240,7 +272,28 @@ class SkillInvocations:
         native = await self.native_rows(actor_id, shared) if catalog is None else []
         selected: dict[str, dict[str, Any]] = {}
         for name in names:
-            if name.startswith("gateway-") and ":" in name:
+            if name.startswith("litellm:"):
+                from .connected_apps.resources import SkillPackage
+                from .gateway_config import GatewaySkill
+                service = self.runtime.connected
+                if service is None or grant is None or grant.connected is None or shared:
+                    raise HTTPException(403, "This skill requires a private connected Gateway login.")
+                skill_name = name.split(":", 1)[1]
+                files = {}
+                if load_gateway:
+                    package = SkillPackage.model_validate(await service.call("skill", {"name": skill_name}, grant=grant))
+                    metadata, files = package.skill, dict(package.files)
+                else:
+                    metadata = GatewaySkill.model_validate(await service.call(
+                        "skill_info", {"name": skill_name}, grant=grant,
+                    ))
+                row = {
+                    "reference": name, "name": metadata.name, "icon": "sparkles",
+                    "instructions": files.pop("SKILL.md", ""), "supporting_files": files,
+                }
+            elif name.startswith("gateway-") and ":" in name:
+                if self.runtime.connected is not None:
+                    raise HTTPException(403, "Use the skills from the current Gateway login.")
                 from .connection_policy import ConnectionPolicy
                 from .gateway import gateway_client
                 connection_id, skill_name = name.removeprefix("gateway-").split(":", 1)
@@ -255,25 +308,19 @@ class SkillInvocations:
                 if metadata is None:
                     raise HTTPException(404, "This hub skill is unavailable. Refresh the gateway connection.")
 
-                async def authorize(connection_id=connection_id, admitted=admitted) -> None:
-                    if grant is not None and self.runtime.product_identity is not None:
-                        await self.runtime.product_identity.require_current(grant)
-                    async with self.runtime.database.sessions() as db:
-                        fresh = await self.runtime.database.native_grants(
-                            db, actor_id, [connection_id], shared_session=shared, kinds=frozenset({"litellm"}),
-                        )
-                    if fresh != [admitted]:
-                        raise HTTPException(409, "The gateway changed. Select the skill again.")
+                authorize_legacy_skill = partial(
+                    self.authorize_legacy_skill, actor_id, connection_id, admitted, grant, shared,
+                )
 
                 files: dict[str, str] = {}
                 if load_gateway:
                     try:
-                        metadata, files = await gateway_client(self.runtime.database, admitted, authorize).skill(skill_name)
+                        metadata, files = await gateway_client(self.runtime.database, admitted, authorize_legacy_skill).skill(skill_name)
                     except HTTPException:
                         raise
                     except Exception:  # noqa: BLE001 - provider errors may echo credentials
                         raise HTTPException(502, "Could not download this skill from the connected gateway.") from None
-                await authorize()
+                await authorize_legacy_skill()
                 row = {
                     "reference": name, "name": metadata.name, "icon": "sparkles",
                     "instructions": files.pop("SKILL.md", ""), "supporting_files": files,
@@ -301,6 +348,18 @@ class SkillInvocations:
                 row = {**row, "instructions": content, "supporting_files": {}}
             selected[row["reference"]] = row
         return list(selected.values()), display_text(remaining)
+
+    async def authorize_legacy_skill(
+        self, actor_id: str, connection_id: str, admitted: Grant, grant: ProductGrant | None, shared: bool,
+    ) -> None:
+        if grant is not None and self.runtime.product_identity is not None:
+            await self.runtime.product_identity.require_current(grant)
+        async with self.runtime.database.sessions() as db:
+            fresh = await self.runtime.database.native_grants(
+                db, actor_id, [connection_id], shared_session=shared, kinds=frozenset({"litellm"}),
+            )
+        if fresh != [admitted]:
+            raise HTTPException(409, "The gateway changed. Select the skill again.")
 
     async def normalize_slack(self, prompt: str, user: User, session: Any) -> str:
         """Resolve only the signed message's authored text, before adding thread/files."""
@@ -379,6 +438,17 @@ class SkillInvocations:
             prompt, actor_id=scope.actor_id, visibility=scope.authority.visibility, surface=scope.authority.surface,
             grant=scope.product_grant, selected_names=selected_names,
         )
+        if self.runtime.connected is not None:
+            from sqlalchemy.dialects.postgresql import insert
+
+            from .connected_apps.models import GatewaySkillUse
+            async with self.runtime.database.sessions.begin() as db:
+                await self.runtime.database.authorize_scope(scope, db=db)
+                for row in selected:
+                    if row["reference"].startswith("litellm:"):
+                        await db.execute(insert(GatewaySkillUse).values(
+                            session_id=scope.session_id, name=row["name"],
+                        ).on_conflict_do_nothing())
         context = json.dumps([{
             "reference": row["reference"], "instructions": row["instructions"],
             "supporting_files": row["supporting_files"],

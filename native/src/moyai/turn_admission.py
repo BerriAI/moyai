@@ -48,6 +48,14 @@ class TurnAdmission:
         bot_input: AdmittedBotInput | None = None,
     ) -> Turn:
         admitted_at = now()
+        if self.database.settings.connected_gateway:
+            if swarm_generated or automation_generated or responsibility_generated or bot_input is not None:
+                raise HTTPException(403, "This unattended or shared surface is unavailable in connected mode.")
+            if db is None:
+                async with self.database.sessions() as lookup:
+                    session = await self.database.allowed_session(lookup, session_id, actor, metadata_only=True)
+                    selected = body.model or session.model
+                await self.database.connected_model(actor, selected, discover=True)
         body.validate_event(actor.id)
         # Preserve transport receipts admitted before clarification replies
         # acquired an explicit target.
@@ -161,7 +169,9 @@ class TurnAdmission:
                     await self.database._check_product_turn(transaction, existing, product_grant)
                 return existing
             model = bot_input.model if bot_input is not None else body.model or session.model
-            if model not in self.database.settings.models:
+            if self.database.settings.connected_gateway:
+                await self.database.connected_model(actor, model, discover=False)
+            elif model not in self.database.settings.models:
                 raise HTTPException(422, "Choose an enabled model.")
             context = delegated_authority.context if delegated_authority else await self.database.execution_context(transaction, session)
             if automation_generated and bot_input is None:
@@ -278,6 +288,7 @@ class TurnAdmission:
             if not automation_generated and not responsibility_generated and bot_input is None:
                 await self.database.goals.bind(transaction, turn)
             for position, image_id in enumerate(body.attachments):
+                await self.database.connected_upload(transaction, image_id, actor)
                 # Reserve the upload's destination atomically before publishing
                 # it into a conversation, including concurrent first attachment.
                 image = await transaction.scalar(update(Upload).where(

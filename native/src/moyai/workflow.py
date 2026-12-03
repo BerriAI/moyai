@@ -520,7 +520,7 @@ class TurnWorkflow(PydanticAIWorkflow):
                     None if resumed else prompt_content(prepared.prompt, prepared.images),
                     conversation=conversation,
                     run_id=prepared.scope.root_run_id,
-                    model=runtime.models[prepared.scope.model],
+                    model=prepared.scope.model if runtime.settings.connected_gateway else runtime.models[prepared.scope.model],
                     deps=prepared.scope,
                     deferred_tool_results=deferred_results,
                     workspace=workspace,

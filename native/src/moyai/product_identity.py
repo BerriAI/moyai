@@ -69,7 +69,9 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
+from .connected_apps.contracts import Binding
 from .models import User
+from .product_grant import ProductGrant
 
 if TYPE_CHECKING:
     from app.config import Settings as ProductSettings
@@ -77,12 +79,6 @@ if TYPE_CHECKING:
 
 class ProductAuthorityBusy(SQLAlchemyError):
     """A transient gate wait, never an authorization denial or permission change."""
-
-
-@dataclass(frozen=True)
-class ProductGrant:
-    user_id: str
-    authority_version: str
 
 
 @dataclass(frozen=True)
@@ -110,14 +106,15 @@ class ProductPrincipal:
     account_created_at: str = field(default="", repr=False)
     native_auth_version: int = field(default=1, repr=False)
     role_revision: int = field(default=0, repr=False)
+    connected: Binding | None = None
 
     @property
     def individual(self) -> bool:
-        return self.kind in {"google", "cloudflare", "okta", "entra"} and self.method in {"google", "cloudflare", "okta", "oidc"}
+        return self.kind in {"google", "cloudflare", "okta", "entra", "gateway"} and self.method in {"google", "cloudflare", "okta", "oidc", "gateway"}
 
     @property
     def grant(self) -> ProductGrant:
-        return ProductGrant(self.id, self.authority_version)
+        return ProductGrant(self.id, self.authority_version, self.connected)
 
 
 class SlackAuthority(Protocol):
@@ -238,7 +235,9 @@ class ProductIdentityAdapter:
         async with self._reader(self.native_engine) as session:
             return await read(session)
 
-    async def _current(self, db: AsyncSession, user_id: str, controls: tuple[bool, int]) -> ProductPrincipal:
+    async def _current(
+        self, db: AsyncSession, user_id: str, controls: tuple[bool, int], connected: Binding | None = None,
+    ) -> ProductPrincipal:
         row = (await db.execute(
             text(f"SELECT * FROM {self._table('users')} WHERE id=:id"), {"id": user_id},
         )).mappings().first()
@@ -258,7 +257,21 @@ class ProductIdentityAdapter:
             return await self.slack_authority.current(db, dict(row), (enabled, controls[1]))
         revision = 0
         binding = None
-        if kind == "entra":
+        if kind == "gateway":
+            from .connected_apps.sessions import SessionAuthority
+            if not self.settings.connected_gateway or connected is None or self.schema is None:
+                raise HTTPException(401, "A current Gateway login is required.")
+            try:
+                await SessionAuthority(self.schema).check(db, connected, user_id=user_id)
+            except PermissionError:
+                raise HTTPException(401, "This Gateway login ended. Sign in again.") from None
+            method, email = "gateway", ""
+            binding = connected.model_dump(mode="json")
+            assignment = (await db.execute(text(
+                f"SELECT role,revision FROM {self._table('account_roles')} WHERE user_id=:id"
+            ), {"id": user_id})).first()
+            role, revision = assignment if assignment else ("member", 0)
+        elif kind == "entra":
             email = ""
             if self.settings.cloudflare_access_login or not self.settings.entra_enabled():
                 raise HTTPException(401, "Microsoft sign-in is unavailable.")
@@ -368,13 +381,14 @@ class ProductIdentityAdapter:
             role=role, enabled=True, authority_version=version, linked_user_id=row.get("linked_user_id"),
             account_created_at=row["created_at"], native_auth_version=controls[1],
             role_revision=revision,
+            connected=connected,
         )
 
-    async def current(self, user_id: str) -> ProductPrincipal:
+    async def current(self, user_id: str, connected: Binding | None = None) -> ProductPrincipal:
         try:
             controls = await self._native_controls(user_id)
             async with self._reader(self.source_engine) as db:
-                return await self._current(db, user_id, controls)
+                return await self._current(db, user_id, controls, connected)
         except SQLAlchemyError:
             raise HTTPException(503, "Current product authority is unavailable.") from None
 
@@ -389,7 +403,7 @@ class ProductIdentityAdapter:
 
     async def require_current(self, grant: ProductGrant | ProductPrincipal | None) -> ProductPrincipal:
         grant = self._grant(grant)
-        principal = await self.current(grant.user_id)
+        principal = await self.current(grant.user_id, grant.connected)
         if not hmac.compare_digest(principal.authority_version, grant.authority_version):
             raise HTTPException(401, "Product authority changed; fresh authorization is required.")
         return principal
@@ -505,6 +519,43 @@ class ProductIdentityAdapter:
                 raise HTTPException(503, "Access verification is temporarily unavailable.") from None
             except (PyJWTError, ValueError, TypeError):
                 raise HTTPException(401, "A valid product Access assertion is required.") from None
+
+        if self.settings.connected_gateway:
+            try:
+                info = self.legacy_security.signer.loads(
+                    request.cookies.get(self.session_cookie, ""), max_age=43200,
+                )
+            except (BadSignature, SignatureExpired):
+                info = None
+            if isinstance(info, dict) and info.get("method") == "gateway":
+                from uuid import UUID
+
+                from .connected_apps.sessions import SessionAuthority
+
+                if self.settings.cloudflare_access_login or self.schema is None:
+                    raise HTTPException(401, "Gateway sign-in is unavailable.")
+                try:
+                    login_id, user_id = UUID(info["sid"]), info["user_id"]
+                    if not isinstance(user_id, str):
+                        raise TypeError
+                    async with self._reader(self.source_engine) as db:
+                        connected = await SessionAuthority(self.schema).binding(
+                            db, login_id, user_id=user_id,
+                        )
+                except (ValueError, TypeError, KeyError, PermissionError):
+                    raise HTTPException(401, "This Gateway login ended. Sign in again.") from None
+                if mutation:
+                    self.legacy_security.check_origin(request)
+                    if not hmac.compare_digest(
+                        request.headers.get("x-csrf-token", ""), self.legacy_security.csrf(str(login_id)),
+                    ):
+                        raise HTTPException(403, "Refresh the page before making changes.")
+                principal = await self.current(user_id, connected)
+                if admin and principal.role != "admin":
+                    raise HTTPException(403, "An organization administrator must perform this action.")
+                request.state.product_identity_grant = principal.grant
+                return replace(principal, csrf_token=self.legacy_security.csrf(str(login_id)))
+
         if self.settings.cloudflare_access_login:
             try:
                 info = self.legacy_security.signer.loads(
@@ -568,7 +619,7 @@ class ProductIdentityAdapter:
     ) -> ProductPrincipal:
         grant = self._grant(grant)
         await self.admission_gate(db)
-        principal = await self._current(db, grant.user_id, await self._native_controls(grant.user_id, db))
+        principal = await self._current(db, grant.user_id, await self._native_controls(grant.user_id, db), grant.connected)
         if not hmac.compare_digest(principal.authority_version, grant.authority_version):
             raise HTTPException(401, "Product authority changed before admission.")
         return principal

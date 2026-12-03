@@ -158,7 +158,9 @@ async def gateway_rows(database: Database, actor_id: str, *, shared: bool = Fals
         ).order_by(Connection.id)))
 
 
-def gateway_client(database: Database, grant: Grant, authorize=None) -> GatewayClient:
+def gateway_client(
+    database: Database, grant: Grant, authorize: Callable[[], Awaitable[None]] | None = None,
+) -> GatewayClient:
     policy = ConnectionPolicy.model_validate(grant.policy)
     if policy.gateway is None:
         raise PermissionError("This connection has no gateway.")

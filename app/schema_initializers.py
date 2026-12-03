@@ -6,7 +6,8 @@ Historical tables and receipts remain available after retiring their old runtime
 import json
 
 from .automation_sources import sources
-from .database_schema import SQLITE_OCCUPIED_SESSION as OCCUPIED_SESSION, POSTGRES_OCCUPIED_SESSION
+from .database_schema import POSTGRES_OCCUPIED_SESSION
+from .database_schema import SQLITE_OCCUPIED_SESSION as OCCUPIED_SESSION
 
 
 def now():
@@ -27,7 +28,11 @@ def initialize_session_privacy(store):
     with store.connect() as conn:
         if 'private_owner_id' not in conn.column_names('runs'):
             conn.execute("ALTER TABLE runs ADD COLUMN private_owner_id TEXT NOT NULL DEFAULT ''")
-        from .database_schema import PRIVATE_TRIGGERS, PRIVATE_FUNCTION, PRIVATE_POSTGRES
+        from .database_schema import (
+            PRIVATE_FUNCTION,
+            PRIVATE_POSTGRES,
+            PRIVATE_TRIGGERS,
+        )
         if store.database:
             conn.execute(PRIVATE_FUNCTION)
             conn.execute(PRIVATE_POSTGRES)
@@ -787,6 +792,42 @@ def initialize_slack_notifications(store):
         conn.execute('INSERT INTO slack_notification_state VALUES(1,?) ON CONFLICT(id) DO NOTHING', (now(),))
         from .session_events import SessionEvents
         SessionEvents.subscribe_in(conn, 'slack_notifications')
+
+
+def initialize_gateway_login(store):
+    with store.connect() as conn:
+        conn.executescript("""
+            CREATE TABLE IF NOT EXISTS gateway_identities (
+                gateway_instance_id TEXT NOT NULL,
+                subject TEXT NOT NULL,
+                user_id TEXT NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE,
+                PRIMARY KEY(gateway_instance_id,subject)
+            );
+            CREATE TABLE IF NOT EXISTS gateway_login_transactions (
+                state_hash TEXT PRIMARY KEY,
+                browser_hash TEXT NOT NULL,
+                verifier_ciphertext TEXT NOT NULL,
+                return_path TEXT NOT NULL,
+                expires_at INTEGER NOT NULL,
+                expected_user_id TEXT,
+                previous_session_id TEXT
+            );
+            CREATE INDEX IF NOT EXISTS gateway_login_expiry
+                ON gateway_login_transactions(expires_at);
+            CREATE TABLE IF NOT EXISTS gateway_login_sessions (
+                id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                gateway_instance_id TEXT NOT NULL,
+                subject TEXT NOT NULL,
+                grant_id TEXT NOT NULL,
+                context_id TEXT NOT NULL,
+                expires_at INTEGER NOT NULL,
+                revision INTEGER NOT NULL,
+                revoked_at INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS gateway_login_user
+                ON gateway_login_sessions(user_id);
+        """)
 
 
 def initialize_trace_outbox(store, table):

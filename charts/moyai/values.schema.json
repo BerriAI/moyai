@@ -2,6 +2,20 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "type": "object",
   "properties": {
+    "gatewayConnection": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode", "baseUrl", "clientId", "allowPersonalContext", "keySource", "existingSecret", "caBundleConfigMap"],
+      "properties": {
+        "mode": {"enum": ["legacy", "connected"]},
+        "baseUrl": {"type": "string", "maxLength": 2048},
+        "clientId": {"type": "string", "pattern": "^$|^llmca_client_[A-Za-z0-9_-]{43}$"},
+        "allowPersonalContext": {"type": "boolean"},
+        "keySource": {"enum": ["persistentFile", "existingSecret"]},
+        "existingSecret": {"type": "string", "pattern": "^$|^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$", "maxLength": 253},
+        "caBundleConfigMap": {"type": "string", "pattern": "^$|^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$", "maxLength": 253}
+      }
+    },
     "maintenance": {
       "type": "object",
       "additionalProperties": false,

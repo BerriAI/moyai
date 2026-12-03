@@ -26,6 +26,7 @@ class InstallationContext:
     image_revision: str
     phase: str
     temporal_namespace_id: UUID | None = None
+    gateway_installation_id: UUID | None = None
     upgrade_phase: str | None = None
     upgrade_source: str | None = None
     upgrade_target: str | None = None
@@ -52,6 +53,7 @@ class InstallationContext:
         return cls(
             scope=state["scope"], revision=state["revision"], image_revision=revision,
             phase=state["phase"], temporal_namespace_id=identity,
+            gateway_installation_id=UUID(state["gateway_installation_id"]) if state.get("gateway_installation_id") else None,
             upgrade_phase=upgrade.get("phase"), upgrade_source=upgrade.get("source"),
             upgrade_target=upgrade.get("target"), activation_pending=state.get("activation_pending", False),
             _resume_command=json.dumps(command, sort_keys=True) if command is not None else None,

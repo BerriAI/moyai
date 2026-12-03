@@ -22,7 +22,8 @@ def lifecycle(role, *, owner=None):
         store=SimpleNamespace(database=SimpleNamespace(owner_pid=123, check_owner=check)),
         settings=SimpleNamespace(moyai_build_sha="synthetic-build"),
     )
-    runtime = SimpleNamespace(product=product, product_config=SimpleNamespace(role=role))
+    runtime = SimpleNamespace(product=product, product_config=SimpleNamespace(role=role),
+                              settings=SimpleNamespace(connected_gateway=False))
     life = ProductRoleLifecycle(runtime)
     life.ready = True
     return life
@@ -212,3 +213,19 @@ async def test_worker_health_waits_for_native_polling_and_times_out_cleanly(monk
             await task
         assert not ready.is_set() and not life.ready and life.watch_task is None
     assert closed == [True]
+
+
+async def test_connected_operations_reach_only_the_healthy_connected_broker():
+    for role, connected, expected in (("api", True, 404), ("broker", False, 404), ("broker", True, 200)):
+        app, life = FastAPI(), lifecycle(role)
+        life.runtime.settings.connected_gateway = connected
+        if role == "broker":
+            life.broker = SimpleNamespace(draining=False, tasks=set(), check=lambda: None)
+        app.add_middleware(ProductRoleMiddleware, lifecycle=life)
+        @app.post("/broker/connected/models")
+        async def endpoint():
+            return {"reached_broker": True}
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+            assert (await client.post("/broker/connected/models")).status_code == expected
+            life.ready = False
+            assert (await client.post("/broker/connected/models")).status_code == 503

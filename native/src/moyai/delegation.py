@@ -281,6 +281,18 @@ class DelegationService:
             )
             db.add(child)
             await db.flush()
+            if database.settings.connected_gateway:
+                from .connected_apps.models import GatewayConversationContext, GatewaySkillUse
+                if scope.product_grant is None or scope.product_grant.connected is None:
+                    raise PermissionError("Delegation requires the original Gateway context.")
+                db.add(GatewayConversationContext(
+                    session_id=child.id, context_id=scope.product_grant.connected.context_id,
+                ))
+                for skill_name in await db.scalars(select(GatewaySkillUse.name).where(
+                    GatewaySkillUse.session_id == parent.id,
+                )):
+                    db.add(GatewaySkillUse(session_id=child.id, name=skill_name))
+                await db.flush()
             if assignment is not None:
                 task += await database.bot_tasks.dispatch(
                     db, scope, assignment, child_id=child.id, call_id=call_id, input_id=input_id,

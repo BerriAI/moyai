@@ -5,8 +5,9 @@ from typing import Literal
 from urllib.parse import urlsplit
 
 from pydantic import AliasChoices, Field, field_validator, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import SettingsConfigDict
 
+from .connected_apps_config import ConnectedAppSettings
 from .context_budget import ModelContextLimits
 from .model_selection import ASTRA, ASTRA_ULTRAFAST
 
@@ -24,8 +25,23 @@ MODEL_CATALOG: dict[str, str] = {
 from .kubernetes_sandbox_config import KubernetesSandboxConfig
 
 
-class Settings(KubernetesSandboxConfig):
+class Settings(KubernetesSandboxConfig, ConnectedAppSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore", hide_input_in_errors=True)
+
+    @model_validator(mode="after")
+    def connected_runtime(self) -> "Settings":
+        if self.connected_gateway:
+            if self.litellm_api_key or self.cloudflare_access_login:
+                raise ValueError("Connected mode requires Gateway login and no shared model API key.")
+            expected = self.gateway_connection_base_url.rstrip("/") + "/v1"
+            if self.litellm_api_base and self.litellm_api_base.rstrip("/") != expected:
+                raise ValueError("The model endpoint must match the connected Gateway.")
+            self.litellm_api_base = expected
+            self.agent_model = "moyai-connected/unselected"
+            self.memory_review_enabled = False
+            self.skill_learning_enabled = False
+            self.audio_transcription_model = ""
+        return self
 
     @classmethod
     def settings_customise_sources(cls, settings_cls, init_settings, env_settings, dotenv_settings, file_secret_settings):
@@ -195,7 +211,7 @@ class Settings(KubernetesSandboxConfig):
                 'WORKSPACE_ACCESS_CLIENT_SECRET': self.cloudflare_access_client_secret}
 
     def person_login_enabled(self) -> bool:
-        return self.google_enabled() or self.okta_enabled() or self.entra_enabled() or self.cloudflare_access_login
+        return self.connected_gateway or self.google_enabled() or self.okta_enabled() or self.entra_enabled() or self.cloudflare_access_login
 
     workspace_password: str = ""
     workspace_member_password: str = ""

@@ -1,6 +1,44 @@
 {
   "components": {
     "schemas": {
+      "AgentCard": {
+        "additionalProperties": false,
+        "properties": {
+          "agent_id": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Agent Id",
+            "type": "string"
+          },
+          "description": {
+            "default": "",
+            "maxLength": 16000,
+            "title": "Description",
+            "type": "string"
+          },
+          "name": {
+            "maxLength": 200,
+            "title": "Name",
+            "type": "string"
+          },
+          "skills": {
+            "items": {
+              "$ref": "#/components/schemas/AgentSkill"
+            },
+            "maxItems": 100,
+            "title": "Skills",
+            "type": "array"
+          }
+        },
+        "required": [
+          "agent_id",
+          "name",
+          "description",
+          "skills"
+        ],
+        "title": "AgentCard",
+        "type": "object"
+      },
       "AgentFinishedEvent": {
         "properties": {
           "run_id": {
@@ -18,6 +56,36 @@
           "run_id"
         ],
         "title": "AgentFinishedEvent",
+        "type": "object"
+      },
+      "AgentSkill": {
+        "additionalProperties": false,
+        "properties": {
+          "description": {
+            "default": "",
+            "maxLength": 16000,
+            "title": "Description",
+            "type": "string"
+          },
+          "id": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Id",
+            "type": "string"
+          },
+          "name": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "description"
+        ],
+        "title": "AgentSkill",
         "type": "object"
       },
       "AnalyticsCapabilities": {
@@ -2625,6 +2693,16 @@
             "title": "Entra Enabled",
             "type": "boolean"
           },
+          "gateway_enabled": {
+            "default": false,
+            "title": "Gateway Enabled",
+            "type": "boolean"
+          },
+          "gateway_pairing_required": {
+            "default": false,
+            "title": "Gateway Pairing Required",
+            "type": "boolean"
+          },
           "google_enabled": {
             "title": "Google Enabled",
             "type": "boolean"
@@ -2652,7 +2730,9 @@
           "google_enabled",
           "entra_enabled",
           "okta_enabled",
-          "access_enabled"
+          "access_enabled",
+          "gateway_enabled",
+          "gateway_pairing_required"
         ],
         "title": "AuthConfig",
         "type": "object"
@@ -9571,6 +9651,120 @@
         "title": "CalendarHintReceipt",
         "type": "object"
       },
+      "Capability": {
+        "additionalProperties": false,
+        "properties": {
+          "authorization_endpoint": {
+            "title": "Authorization Endpoint",
+            "type": "string"
+          },
+          "code_challenge_methods_supported": {
+            "items": {
+              "const": "S256",
+              "type": "string"
+            },
+            "title": "Code Challenge Methods Supported",
+            "type": "array"
+          },
+          "dpop_signing_alg_values_supported": {
+            "items": {
+              "const": "ES256",
+              "type": "string"
+            },
+            "title": "Dpop Signing Alg Values Supported",
+            "type": "array"
+          },
+          "gateway_instance_id": {
+            "format": "uuid",
+            "title": "Gateway Instance Id",
+            "type": "string"
+          },
+          "identity_endpoint": {
+            "title": "Identity Endpoint",
+            "type": "string"
+          },
+          "issuer": {
+            "title": "Issuer",
+            "type": "string"
+          },
+          "pairing_verification_endpoint": {
+            "title": "Pairing Verification Endpoint",
+            "type": "string"
+          },
+          "protocol_version": {
+            "const": 1,
+            "title": "Protocol Version",
+            "type": "integer"
+          },
+          "qualification": {
+            "default": false,
+            "title": "Qualification",
+            "type": "boolean"
+          },
+          "resource": {
+            "title": "Resource",
+            "type": "string"
+          },
+          "resource_routes": {
+            "items": {
+              "$ref": "#/components/schemas/ResourceRoute"
+            },
+            "title": "Resource Routes",
+            "type": "array"
+          },
+          "revocation_endpoint": {
+            "title": "Revocation Endpoint",
+            "type": "string"
+          },
+          "scopes_supported": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Scopes Supported",
+            "type": "array"
+          },
+          "token_endpoint": {
+            "title": "Token Endpoint",
+            "type": "string"
+          },
+          "token_endpoint_auth_methods_supported": {
+            "items": {
+              "const": "private_key_jwt",
+              "type": "string"
+            },
+            "title": "Token Endpoint Auth Methods Supported",
+            "type": "array"
+          },
+          "token_endpoint_auth_signing_alg_values_supported": {
+            "items": {
+              "const": "ES256",
+              "type": "string"
+            },
+            "title": "Token Endpoint Auth Signing Alg Values Supported",
+            "type": "array"
+          }
+        },
+        "required": [
+          "protocol_version",
+          "qualification",
+          "issuer",
+          "resource",
+          "gateway_instance_id",
+          "authorization_endpoint",
+          "token_endpoint",
+          "revocation_endpoint",
+          "pairing_verification_endpoint",
+          "identity_endpoint",
+          "code_challenge_methods_supported",
+          "token_endpoint_auth_methods_supported",
+          "token_endpoint_auth_signing_alg_values_supported",
+          "dpop_signing_alg_values_supported",
+          "scopes_supported",
+          "resource_routes"
+        ],
+        "title": "Capability",
+        "type": "object"
+      },
       "CapabilityUpdateEvent": {
         "properties": {
           "data": {
@@ -12487,6 +12681,82 @@
         "title": "GatewayDiscovery",
         "type": "object"
       },
+      "GatewaySessionView": {
+        "additionalProperties": false,
+        "properties": {
+          "base_url": {
+            "title": "Base Url",
+            "type": "string"
+          },
+          "catalog_notice": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Catalog Notice"
+          },
+          "context_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Context Id"
+          },
+          "context_kind": {
+            "anyOf": [
+              {
+                "enum": [
+                  "team",
+                  "personal"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Context Kind"
+          },
+          "paired": {
+            "title": "Paired",
+            "type": "boolean"
+          },
+          "signed_in": {
+            "title": "Signed In",
+            "type": "boolean"
+          },
+          "team_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Team Id"
+          }
+        },
+        "required": [
+          "paired",
+          "signed_in",
+          "base_url",
+          "context_id",
+          "context_kind",
+          "team_id",
+          "catalog_notice"
+        ],
+        "title": "GatewaySessionView",
+        "type": "object"
+      },
       "GatewaySkill-Input": {
         "properties": {
           "description": {
@@ -14555,6 +14825,20 @@
         "title": "Login",
         "type": "object"
       },
+      "LoginRedirect": {
+        "additionalProperties": false,
+        "properties": {
+          "authorize_url": {
+            "title": "Authorize Url",
+            "type": "string"
+          }
+        },
+        "required": [
+          "authorize_url"
+        ],
+        "title": "LoginRedirect",
+        "type": "object"
+      },
       "LoginResult": {
         "properties": {
           "authenticated": {
@@ -14598,6 +14882,11 @@
       },
       "LogoutResult": {
         "properties": {
+          "gateway_revocation_pending": {
+            "default": false,
+            "title": "Gateway Revocation Pending",
+            "type": "boolean"
+          },
           "logout_url": {
             "anyOf": [
               {
@@ -14616,9 +14905,51 @@
         },
         "required": [
           "signed_out",
-          "logout_url"
+          "logout_url",
+          "gateway_revocation_pending"
         ],
         "title": "LogoutResult",
+        "type": "object"
+      },
+      "MCPDefinition": {
+        "additionalProperties": false,
+        "properties": {
+          "description": {
+            "default": "",
+            "maxLength": 16000,
+            "title": "Description",
+            "type": "string"
+          },
+          "input_schema": {
+            "additionalProperties": true,
+            "title": "Input Schema",
+            "type": "object"
+          },
+          "name": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          },
+          "read_only": {
+            "title": "Read Only",
+            "type": "boolean"
+          },
+          "server_id": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Server Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "server_id",
+          "name",
+          "description",
+          "input_schema",
+          "read_only"
+        ],
+        "title": "MCPDefinition",
         "type": "object"
       },
       "Me": {
@@ -14630,6 +14961,16 @@
           "default_model": {
             "title": "Default Model",
             "type": "string"
+          },
+          "gateway": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GatewaySessionView"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "models": {
             "items": {
@@ -15502,6 +15843,31 @@
           "description"
         ],
         "title": "OrganizationConnectionTool",
+        "type": "object"
+      },
+      "Pairing": {
+        "additionalProperties": false,
+        "properties": {
+          "client_id": {
+            "pattern": "^llmca_client_[A-Za-z0-9_-]{43}$",
+            "title": "Client Id",
+            "type": "string"
+          },
+          "connected_apps": {
+            "$ref": "#/components/schemas/Capability"
+          },
+          "installation_id": {
+            "format": "uuid",
+            "title": "Installation Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "client_id",
+          "installation_id",
+          "connected_apps"
+        ],
+        "title": "Pairing",
         "type": "object"
       },
       "PendingEffect": {
@@ -19112,6 +19478,41 @@
         "title": "ProductUserRoleResult",
         "type": "object"
       },
+      "PublicKey": {
+        "additionalProperties": false,
+        "properties": {
+          "crv": {
+            "const": "P-256",
+            "default": "P-256",
+            "title": "Crv",
+            "type": "string"
+          },
+          "kty": {
+            "const": "EC",
+            "default": "EC",
+            "title": "Kty",
+            "type": "string"
+          },
+          "x": {
+            "pattern": "^[A-Za-z0-9_-]{43}$",
+            "title": "X",
+            "type": "string"
+          },
+          "y": {
+            "pattern": "^[A-Za-z0-9_-]{43}$",
+            "title": "Y",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kty",
+          "crv",
+          "x",
+          "y"
+        ],
+        "title": "PublicKey",
+        "type": "object"
+      },
       "PullRequestAuthor": {
         "properties": {
           "bot": {
@@ -20879,6 +21280,53 @@
         "title": "ReadThrough",
         "type": "object"
       },
+      "RegistrationBundle": {
+        "additionalProperties": false,
+        "properties": {
+          "client_auth_jkt": {
+            "pattern": "^[A-Za-z0-9_-]{43}$",
+            "title": "Client Auth Jkt",
+            "type": "string"
+          },
+          "client_auth_jwk": {
+            "$ref": "#/components/schemas/PublicKey"
+          },
+          "dpop_jkt": {
+            "pattern": "^[A-Za-z0-9_-]{43}$",
+            "title": "Dpop Jkt",
+            "type": "string"
+          },
+          "dpop_jwk": {
+            "$ref": "#/components/schemas/PublicKey"
+          },
+          "installation_id": {
+            "format": "uuid",
+            "title": "Installation Id",
+            "type": "string"
+          },
+          "protocol_version": {
+            "const": 1,
+            "default": 1,
+            "title": "Protocol Version",
+            "type": "integer"
+          },
+          "redirect_uri": {
+            "title": "Redirect Uri",
+            "type": "string"
+          }
+        },
+        "required": [
+          "protocol_version",
+          "installation_id",
+          "redirect_uri",
+          "client_auth_jwk",
+          "client_auth_jkt",
+          "dpop_jwk",
+          "dpop_jkt"
+        ],
+        "title": "RegistrationBundle",
+        "type": "object"
+      },
       "RemoteMCPConfig-Input": {
         "additionalProperties": false,
         "properties": {
@@ -21006,6 +21454,83 @@
           }
         },
         "title": "Resolve",
+        "type": "object"
+      },
+      "ResourceCatalog": {
+        "additionalProperties": false,
+        "properties": {
+          "agents": {
+            "items": {
+              "$ref": "#/components/schemas/AgentCard"
+            },
+            "maxItems": 1000,
+            "title": "Agents",
+            "type": "array"
+          },
+          "notices": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 10,
+            "title": "Notices",
+            "type": "array"
+          },
+          "tools": {
+            "items": {
+              "$ref": "#/components/schemas/MCPDefinition"
+            },
+            "maxItems": 1000,
+            "title": "Tools",
+            "type": "array"
+          }
+        },
+        "required": [
+          "tools",
+          "agents",
+          "notices"
+        ],
+        "title": "ResourceCatalog",
+        "type": "object"
+      },
+      "ResourceRoute": {
+        "additionalProperties": false,
+        "properties": {
+          "method": {
+            "enum": [
+              "GET",
+              "POST"
+            ],
+            "title": "Method",
+            "type": "string"
+          },
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "rpc_method": {
+            "anyOf": [
+              {
+                "const": "message/send",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rpc Method"
+          },
+          "scope": {
+            "title": "Scope",
+            "type": "string"
+          }
+        },
+        "required": [
+          "method",
+          "path",
+          "scope",
+          "rpc_method"
+        ],
+        "title": "ResourceRoute",
         "type": "object"
       },
       "ResponseStartEvent": {
@@ -24436,6 +24961,25 @@
           "key"
         ],
         "title": "SourcedHistorySession",
+        "type": "object"
+      },
+      "StartLogin": {
+        "additionalProperties": false,
+        "properties": {
+          "return_path": {
+            "default": "/",
+            "maxLength": 2048,
+            "minLength": 1,
+            "title": "Return Path",
+            "type": "string"
+          },
+          "switch_team": {
+            "default": false,
+            "title": "Switch Team",
+            "type": "boolean"
+          }
+        },
+        "title": "StartLogin",
         "type": "object"
       },
       "SubagentDetail": {
@@ -32601,6 +33145,60 @@
         "summary": "Gateway Defaults"
       }
     },
+    "/api/gateway/pair": {
+      "post": {
+        "operationId": "pairGateway",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Pairing"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Pair"
+      }
+    },
+    "/api/gateway/registration": {
+      "get": {
+        "operationId": "getGatewayRegistration",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RegistrationBundle"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Registration"
+      }
+    },
+    "/api/gateway/resources": {
+      "get": {
+        "operationId": "getGatewayResources",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResourceCatalog"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Resources"
+      }
+    },
     "/api/history/search": {
       "get": {
         "operationId": "searchHistory",
@@ -39785,6 +40383,44 @@
           }
         },
         "summary": "Registration"
+      }
+    },
+    "/auth/litellm/start": {
+      "post": {
+        "operationId": "startGatewayLogin",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StartLogin"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LoginRedirect"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Start"
       }
     },
     "/broker/native/v1/{route}": {

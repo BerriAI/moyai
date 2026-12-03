@@ -14,6 +14,7 @@ from pydantic_ai.messages import ToolCallPart
 from pydantic_ai_harness.ask_user import AskUserRequest
 
 from .bot_contracts import BotConversation
+from .connected_apps.contracts import GatewaySessionView
 from .connection_attention_models import ConnectionAttentionView
 from .gateway_config import GatewayConfig, GatewayDiscovery
 from .mcp_remote import RemoteMCPConfig
@@ -38,6 +39,7 @@ class Me(BaseModel):
     default_model: str
     preferences: GeneralPreferences
     product_mode: Literal["existing", "standalone"]
+    gateway: GatewaySessionView | None = None
 
 
 class ApiView(BaseModel):
@@ -59,6 +61,8 @@ class AuthConfig(ApiView):
     entra_enabled: bool = False
     okta_enabled: bool
     access_enabled: bool
+    gateway_enabled: bool = False
+    gateway_pairing_required: bool = False
 
 
 class LoginResult(ApiView):
@@ -71,6 +75,7 @@ class LoginResult(ApiView):
 class LogoutResult(ApiView):
     signed_out: bool
     logout_url: str | None = None
+    gateway_revocation_pending: bool = False
 
 
 class InvocableSkill(ApiView):

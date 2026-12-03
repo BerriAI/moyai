@@ -49,6 +49,12 @@ env:
 {{- define "moyai.mounts" -}}
 volumeMounts:
   - {name: state, mountPath: /data}
+  {{- if and (eq .root.Values.gatewayConnection.mode "connected") .root.Values.gatewayConnection.existingSecret }}
+  - {name: gateway-keys, mountPath: /var/run/moyai-gateway, readOnly: true}
+  {{- end }}
+  {{- if and (eq .root.Values.gatewayConnection.mode "connected") .root.Values.gatewayConnection.caBundleConfigMap }}
+  - {name: gateway-ca, mountPath: /var/run/moyai-gateway-ca, readOnly: true}
+  {{- end }}
   {{- if not .operation }}
   - {name: ingress, mountPath: /data/ingress}
   {{- end }}
@@ -57,6 +63,21 @@ volumeMounts:
   {{- end }}
 {{- end -}}
 {{- define "moyai.applicationVolumes" -}}
+{{- if and (eq .root.Values.gatewayConnection.mode "connected") .root.Values.gatewayConnection.existingSecret }}
+- name: gateway-key-source
+  secret:
+    secretName: {{ .root.Values.gatewayConnection.existingSecret | quote }}
+    defaultMode: 256
+    items: [{key: keys.json, path: keys.json}]
+- name: gateway-keys
+  emptyDir: {medium: Memory}
+{{- end }}
+{{- if and (eq .root.Values.gatewayConnection.mode "connected") .root.Values.gatewayConnection.caBundleConfigMap }}
+- name: gateway-ca
+  configMap:
+    name: {{ .root.Values.gatewayConnection.caBundleConfigMap | quote }}
+    items: [{key: ca.crt, path: ca.crt}]
+{{- end }}
 {{- if and .root.Values.kubernetesSandbox.enabled (or (not .operation) (eq .operation "recover-setup")) }}
 - name: kubernetes-api
   projected:

@@ -162,10 +162,17 @@ class ProductInferenceService:
             return
         self.slots = PostgresModelSlots(self.settings.max_concurrent_model_requests, self.store.database)
         await asyncio.to_thread(self.slots.check)
-        self.recovery = ProductInferenceRecovery(self)
-        self.upstream = BrokerUpstream(self.slots.capacity)
+        transport = None
+        if self.settings.connected_gateway:
+            from .connected_apps.inference import ConnectedInferenceTransport
+            if self.database.connected is None:
+                raise InferenceAdmissionError("Connected Gateway authority is unavailable.")
+            transport = ConnectedInferenceTransport(self.database.connected)
+        else:
+            self.recovery = ProductInferenceRecovery(self)
+        self.upstream = BrokerUpstream(self.slots.capacity, transport=transport)
         self.started = True
-        if recovery:
+        if recovery and self.recovery is not None:
             self.recovery.start()
 
     async def close(self) -> None:
@@ -202,7 +209,7 @@ class ProductInferenceService:
         if (
             (target.scheme, target.host, target.port) != (expected.scheme, expected.host, expected.port)
             or target.path not in routes or target.query
-            or (not self.remote and (
+            or (not self.remote and not self.settings.connected_gateway and (
                 not self.settings.litellm_api_key
                 or not hmac.compare_digest(
                     request.headers.get("authorization", ""),
@@ -217,7 +224,29 @@ class ProductInferenceService:
             selected = body.get("model") if isinstance(body, dict) else None
         except (ValueError, RecursionError, httpx.RequestNotRead):
             raise InferenceAdmissionError("The native inference request is invalid.") from None
-        if not isinstance(selected, str) or selected != capture.values["model"] or selected not in allowed:
+        if not isinstance(selected, str) or selected != capture.values["model"]:
+            raise InferenceAdmissionError("The requested inference model is not currently allowed.")
+        if self.settings.connected_gateway:
+            from pydantic_ai.exceptions import UserError
+
+            from .connected_apps.inference import require_alias
+            scope = capture.activity.scope
+            if (
+                scope.product_grant is None or scope.product_grant.connected is None
+                or scope.visibility != "private" or scope.surface != "web"
+                or scope.bot is not None or scope.swarm_id is not None
+            ):
+                raise InferenceAdmissionError("Connected inference requires its original private web login.")
+            try:
+                require_alias(selected)
+            except UserError:
+                raise InferenceAdmissionError("Select a Gateway model before inference.") from None
+            binding = scope.product_grant.connected
+            return (
+                self.scope()[0],
+                hashlib.sha256(f"connected-v1:{binding.grant_id}:{binding.context_id}".encode()).hexdigest(),
+            )
+        if selected not in allowed:
             raise InferenceAdmissionError("The requested inference model is not currently allowed.")
         if capture.activity.scope.surface in {"memory_review", "skill_learning"} and (body.get("tools") or body.get("stream")):
             raise InferenceAdmissionError("Background review accepts only tool-free, non-streaming model requests.")
@@ -312,7 +341,8 @@ class ProductInferenceService:
                     authority_version=payer_grant.authority_version,
                     model=capture.values["model"], gateway_scope=gateway, key_hash=key_hash,
                     status="dispatching", created_at=capture.values["created_at"],
-                    next_attempt_at=(datetime.now(UTC) + timedelta(seconds=60)).isoformat(),
+                    next_attempt_at=None if self.settings.connected_gateway else
+                        (datetime.now(UTC) + timedelta(seconds=60)).isoformat(),
                     owner_pid=owner_pid, owner_started=owner_started,
                 ))
                 db.add(InferenceUsage(**capture.values))

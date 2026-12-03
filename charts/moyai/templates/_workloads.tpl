@@ -48,6 +48,7 @@
 {{- end -}}
 
 {{- define "moyai.validateValues" -}}
+{{- include "moyai.validateGateway" . -}}
 {{- range $workload := list "application" "temporal" "postgresql" -}}
   {{- $_ := include "moyai.extraLabels" (dict "root" $ "workload" $workload) -}}
   {{- $_ := include "moyai.podPlacement" (dict "root" $ "workload" $workload) -}}

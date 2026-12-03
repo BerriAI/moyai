@@ -14,6 +14,7 @@ from collections.abc import Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
+from uuid import UUID, uuid4
 
 from cryptography.fernet import Fernet
 
@@ -204,9 +205,22 @@ def configuration(environment: Mapping[str, str], state: dict | None, *, role: s
         _ = address.port
     except ValueError:
         raise InstallationError("MOYAI_DATABASE_URL must select a PostgreSQL database.") from None
-    for field in (
+    connected = values.get("MOYAI_GATEWAY_CONNECTION_MODE", "legacy") == "connected"
+    if connected:
+        from .connected_apps.contracts import canonical_base
+        if topology != "split":
+            raise InstallationError("Connected Gateway mode requires the canonical singlePod installation.")
+        try:
+            gateway_base = canonical_base(_required(values, "MOYAI_GATEWAY_CONNECTION_BASE_URL"))
+        except ValueError:
+            raise InstallationError("Configure a canonical HTTPS Gateway URL.") from None
+        if values.get("LITELLM_API_KEY"):
+            raise InstallationError("Connected mode must not configure a shared LITELLM_API_KEY.")
+        values.update(LITELLM_API_BASE=gateway_base + "/v1", LITELLM_API_KEY="", AGENT_MODEL="moyai-connected/unselected")
+        authority.update(LITELLM_API_BASE=values["LITELLM_API_BASE"], LITELLM_API_KEY="", AGENT_MODEL=values["AGENT_MODEL"])
+    for field in (("OBJECT_STORAGE_BUCKET",) if connected else (
         "OBJECT_STORAGE_BUCKET", "LITELLM_API_BASE", "LITELLM_API_KEY", "AGENT_MODEL",
-    ):
+    )):
         _required(values, field)
     provider = values.get("SANDBOX_PROVIDER", "modal")
     if provider == "modal":
@@ -270,6 +284,8 @@ def configuration(environment: Mapping[str, str], state: dict | None, *, role: s
         "temporal_address": values["TEMPORAL_ADDRESS"], "temporal_namespace": namespace,
         "public_url": public_url,
     }
+    if connected:
+        scope["gateway_connection"] = values["MOYAI_GATEWAY_CONNECTION_BASE_URL"]
     digest = hashlib.sha256(json.dumps(scope, sort_keys=True).encode()).hexdigest()
     if state is not None:
         if state["scope"] != digest:
@@ -280,6 +296,10 @@ def configuration(environment: Mapping[str, str], state: dict | None, *, role: s
                 raise InstallationError(f"{field} differs from the persisted installation key; restore the original value.")
         values.update(state["secrets"])
         authority.update(state["secrets"])
+        if connected and "gateway_installation_id" not in state:
+            raise InstallationError("Connected mode requires an explicitly initialized Gateway installation identity.")
+        if not connected and state.get("gateway_installation_id"):
+            raise InstallationError("Drain and migrate the connected installation before changing authentication mode.")
     authority.update(
         MOYAI_CORE="pydantic",
         MOYAI_PRODUCT_MODE="existing" if topology == "split" else "standalone",
@@ -360,8 +380,21 @@ def new_state(environment: Mapping[str, str], values: Mapping[str, str]) -> dict
         Fernet(generated["ENCRYPTION_KEY"].encode())
     except (ValueError, TypeError):
         raise InstallationError("ENCRYPTION_KEY must be a Fernet key.") from None
-    return {
+    state = {
         "version": 1, "scope": values["MOYAI_INSTALL_SCOPE"], "secrets": generated,
         "phase": "prepared", "revision": values["MOYAI_BUILD_SHA"], "activation_pending": True,
         "standalone_lock_protocol": 1,
     }
+    if values.get("MOYAI_GATEWAY_CONNECTION_MODE") == "connected":
+        if values.get("MOYAI_GATEWAY_CONNECTION_KEY_SOURCE", "persistentFile") == "existingSecret":
+            from .connected_apps.keys import InstallationKeys
+            path = Path(_required(values, "MOYAI_GATEWAY_CONNECTION_KEY_FILE"))
+            try:
+                identity = UUID(read_private_json(path)["installation_id"])
+                InstallationKeys.read(path, identity)
+            except (ValueError, KeyError, OSError):
+                raise InstallationError("The external Gateway keystore is invalid.") from None
+        else:
+            identity = uuid4()
+        state["gateway_installation_id"] = str(identity)
+    return state

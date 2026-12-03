@@ -2,6 +2,15 @@
 {{- $name := include "moyai.name" . -}}
 {{- $fixed := dict "DATA_DIR" "/data" "MOYAI_INSTALL_TOPOLOGY" "split" "MOYAI_CORE" "pydantic" "MOYAI_COLOCATED_ROLES" "true" "MOYAI_INSTALLATION_ID" .Values.installationId "MOYAI_PUBLIC_URL" (trimSuffix "/" .Values.publicUrl) "MOYAI_BROKER_URL" (trimSuffix "/" (default .Values.publicUrl .Values.brokerUrl)) "TEMPORAL_NAMESPACE" .Values.temporal.namespace "MOYAI_TEMPORAL_MODE" (ternary "bundled" "external" .Values.temporal.bundled) "TEMPORAL_TLS" (ternary "false" (toString .Values.temporal.tls) .Values.temporal.bundled) -}}
 {{- $_ := set $fixed "TEMPORAL_ADDRESS" (ternary (printf "%s-temporal:7233" $name) .Values.temporal.address .Values.temporal.bundled) -}}
+{{- $_ := set $fixed "MOYAI_GATEWAY_CONNECTION_MODE" .Values.gatewayConnection.mode -}}
+{{- if eq .Values.gatewayConnection.mode "connected" -}}
+{{- $_ := set $fixed "MOYAI_GATEWAY_CONNECTION_BASE_URL" (trimSuffix "/" .Values.gatewayConnection.baseUrl) -}}
+{{- $_ := set $fixed "MOYAI_GATEWAY_CONNECTION_CLIENT_ID" .Values.gatewayConnection.clientId -}}
+{{- $_ := set $fixed "MOYAI_GATEWAY_CONNECTION_ALLOW_PERSONAL" (toString .Values.gatewayConnection.allowPersonalContext) -}}
+{{- $_ := set $fixed "MOYAI_GATEWAY_CONNECTION_KEY_SOURCE" .Values.gatewayConnection.keySource -}}
+{{- if eq .Values.gatewayConnection.keySource "existingSecret" }}{{ $_ := set $fixed "MOYAI_GATEWAY_CONNECTION_KEY_FILE" "/var/run/moyai-gateway/keys.json" }}{{ end -}}
+{{- if .Values.gatewayConnection.caBundleConfigMap }}{{ $_ := set $fixed "MOYAI_GATEWAY_CONNECTION_CA_BUNDLE" "/var/run/moyai-gateway-ca/ca.crt" }}{{ end -}}
+{{- end -}}
 {{- if .Values.kubernetesSandbox.enabled -}}
 {{- $_ := set $fixed "SANDBOX_PROVIDER" "kubernetes" -}}
 {{- $_ := set $fixed "KUBERNETES_SANDBOX_NAMESPACE" (include "moyai.sandboxNamespace" .) -}}
@@ -47,6 +56,11 @@ http {
     proxy_buffering off;
     proxy_read_timeout 3600s;
     location = /health { proxy_pass http://127.0.0.1:8787/health; }
+    location = {{ $path }}/auth/litellm/callback {
+      access_log off;
+      if (!-f /ingress/ready) { return 503; }
+      proxy_pass http://127.0.0.1:8787;
+    }
     location = {{ $path }}/broker/health { proxy_pass http://127.0.0.1:8789/health; }
     location {{ $path }}/broker/ { proxy_pass http://127.0.0.1:8789; }
     location {{ $path }}/hooks/ {
