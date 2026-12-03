@@ -90,11 +90,49 @@ jobs:
       - run: uv sync --frozen
       # Stop this shard at its first failure so the check becomes red promptly;
       # other shards keep running to preserve independent diagnostic coverage.
-      - run: >-
-          uv run pytest -x -q --tb=short --durations=20
-          --splits 12 --group "$SHARD" --splitting-algorithm least_duration
-          --durations-path .test_durations
-          --junitxml="test-results/native-${SHARD}.xml"
+      - name: Run native shard
+        env:
+          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+          PYTHONUNBUFFERED: '1'
+        run: |
+          mkdir -p test-results
+          timing_work="$RUNNER_TEMP/native-${SHARD}.durations.json"
+          junit="test-results/native-${SHARD}.xml"
+          cp .test_durations "$timing_work"
+          test_command=(
+            timeout --signal=INT --kill-after=60s 40m
+            uv run pytest -x -q --tb=short --durations=20
+            --splits 12 --group "$SHARD" --splitting-algorithm least_duration
+            --durations-path "$timing_work" --store-durations --clean-durations
+            --junitxml="$junit"
+            -o faulthandler_timeout=300 -o faulthandler_exit_on_timeout=false
+          )
+          {
+            git show -s --format='revision=%H%ntree=%T' HEAD
+            sha256sum .test_durations ../uv.lock ../.github/workflows/pydantic-native.yml
+            printf 'run=%s attempt=%s shard=%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$SHARD"
+            printf 'runner=%s/%s image=%s/%s\n' "$RUNNER_OS" "$RUNNER_ARCH" "${ImageOS:-}" "${ImageVersion:-}"
+            uv --version
+            uv run python -c 'import platform; from importlib.metadata import version; print("python=" + platform.python_version()); print("pytest=" + version("pytest")); print("pytest-split=" + version("pytest-split"))'
+            docker inspect --format 'postgres_image={{.Config.Image}} image_id={{.Image}}' "$POSTGRES_CONTAINER"
+            docker exec "$POSTGRES_CONTAINER" psql -U postgres -d postgres -Atc 'SHOW server_version'
+            printf 'command='; printf '%q ' "${test_command[@]}"; printf '\n'
+          } > "test-results/native-${SHARD}.provenance.txt"
+          set +e
+          "${test_command[@]}" 2>&1 | tee "test-results/native-${SHARD}.log"
+          pipeline_status=("${PIPESTATUS[@]}")
+          set -e
+          timing_status=0
+          printf 'pytest=%s\ntee=%s\n' "${pipeline_status[@]}" > "test-results/native-${SHARD}.exit-code.txt" || timing_status=$?
+          # Both reports are written at session finish. Never publish the seed
+          # cache or a truncated report as newly measured shard durations.
+          if [[ -s "$junit" ]] && ! cmp -s .test_durations "$timing_work"; then
+            uv run python -c 'import json, sys, xml.etree.ElementTree as ET; ET.parse(sys.argv[1]); json.load(open(sys.argv[2]))' "$junit" "$timing_work" \
+              && cp "$timing_work" "test-results/native-${SHARD}.durations.json" || timing_status=$?
+          fi
+          (( pipeline_status[0] == 0 )) || exit "${pipeline_status[0]}"
+          (( pipeline_status[1] == 0 )) || exit "${pipeline_status[1]}"
+          exit "$timing_status"
       - name: Save shard results
         if: always()
         uses: actions/upload-artifact@v4.6.2

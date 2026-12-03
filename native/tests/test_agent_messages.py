@@ -26,6 +26,8 @@ from moyai.agent_messages import (
     DELIVERED,
     PENDING,
     SIGNALLED,
+    WATCH,
+    WATCHED,
     AgentMessages,
     MailDispatch,
     dispatch_mail,
@@ -247,6 +249,112 @@ async def test_lost_signal_reply_retries_in_order_without_starving_other_recipie
     assert await mail.read(child_context.scope, sent[0]["message_id"]) is None
     await mail.send(prepared.scope, "capacity-freed", child["session_id"], "Next", parent.id)
     runtime.client = None
+
+
+async def test_dispatch_deadline_preserves_mail_but_reaches_another_recipient(runtime, active, monkeypatch):
+    _, parent, prepared = active
+    mail = AgentMessages(runtime.database)
+    pending = []
+    for label in ("blocked", "independent"):
+        child = await DelegationService(runtime.database).start(prepared.scope, label, "Work")
+        turn = await runtime.database.claim_next()
+        await runtime.admission.prepare(turn.id)
+        pending.append(await mail.send(prepared.scope, label, child["session_id"], label, parent.id))
+    blocked, independent = [item["message_id"] for item in pending]
+    released, cancelled = asyncio.Event(), asyncio.Event()
+    delivered = []
+
+    async def signal(_name, identity):
+        if identity == blocked:
+            try:
+                await released.wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+        delivered.append(identity)
+
+    monkeypatch.setattr(runtime, "client", SimpleNamespace(
+        get_workflow_handle=lambda _: SimpleNamespace(signal=signal),
+    ))
+    state = MailDispatch()
+    # Match the coordinator's real deadline and default (100-row) dispatch page.
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(3):
+            await dispatch_mail(runtime, state)
+    assert cancelled.is_set()
+    try:
+        async with asyncio.timeout(3):
+            await dispatch_mail(runtime, state)
+    except TimeoutError:
+        pass
+    assert delivered == [independent]
+    async with runtime.database.sessions() as db:
+        assert (await db.get(Event, blocked)).kind == PENDING
+        assert (await db.get(Event, independent)).kind == SIGNALLED
+    released.set()
+    for _ in range(3):
+        await dispatch_mail(runtime, state)
+    assert delivered == [independent, blocked]
+
+
+async def test_watch_deadline_cannot_starve_other_watches_or_pending_mail(runtime, active, monkeypatch):
+    from test_delegated_sessions import finish
+
+    _, parent, prepared = active
+    prepared.scope.agent_messages = True
+    service = DelegationService(runtime.database)
+    children, contexts = [], []
+    for label in ("blocked", "completed", "recipient"):
+        children.append(await service.start(prepared.scope, label, "Work"))
+        turn = await runtime.database.claim_next()
+        contexts.append(await runtime.admission.prepare(turn.id))
+    for context in contexts[:2]:
+        await finish(runtime, context, "Saved child result.")
+    independent = await AgentMessages(runtime.database).send(
+        prepared.scope, "guidance", children[2]["session_id"], "Independent guidance", parent.id,
+    )
+    released, cancelled = asyncio.Event(), asyncio.Event()
+    report = DelegationService.report
+
+    async def blocked_report(self, scope, session_id):
+        if session_id == children[0]["session_id"]:
+            try:
+                await released.wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+        return await report(self, scope, session_id)
+
+    monkeypatch.setattr(DelegationService, "report", blocked_report)
+    signal = AsyncMock()
+    monkeypatch.setattr(runtime, "client", SimpleNamespace(
+        get_workflow_handle=lambda _: SimpleNamespace(signal=signal),
+    ))
+    state = MailDispatch()
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(3):
+            await dispatch_mail(runtime, state)
+    assert cancelled.is_set()
+    try:
+        async with asyncio.timeout(3):
+            await dispatch_mail(runtime, state)
+    except TimeoutError:
+        pass
+    signal.assert_awaited_once_with("agent_message", independent["message_id"])
+    async with runtime.database.sessions() as db:
+        watches = list(await db.scalars(select(Event).where(Event.kind.in_((WATCH, WATCHED))).order_by(Event.id)))
+        assert [row.kind for row in watches] == [WATCH, WATCHED, WATCH]
+        completions = list(await db.scalars(select(Event).where(Event.identity.like("agent-completion:%"))))
+        assert len(completions) == 1
+        assert json.loads(runtime.security.unseal(completions[0].content))["sender"] == children[1]["session_id"]
+    released.set()
+    for _ in range(4):
+        await dispatch_mail(runtime, state)
+    async with runtime.database.sessions() as db:
+        completions = list(await db.scalars(select(Event).where(Event.identity.like("agent-completion:%"))))
+        assert len(completions) == 2
+        assert {row.kind for row in completions} == {SIGNALLED}
+    assert signal.await_count == 3  # One guidance message and one completion per finished child.
 
 
 async def test_answer_continuations_receive_pending_mail_in_both_directions(runtime, actor, active):
