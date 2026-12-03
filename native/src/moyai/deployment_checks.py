@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping
-from typing import cast
+from typing import TYPE_CHECKING, cast
+from uuid import UUID
 
 import httpx
 import psycopg
@@ -25,6 +26,9 @@ from .product_config import ProductConfigurationError, load_product_config
 from .security import Security
 from .settings import Settings
 from .storage import ObjectStore
+
+if TYPE_CHECKING:
+    from .installation_context import InstallationContext
 
 
 def settings(values: Mapping[str, str]) -> Settings:
@@ -70,22 +74,51 @@ def settings(values: Mapping[str, str]) -> Settings:
     ))
 
 
-async def temporal(values: Mapping[str, str]) -> Client:
-    client = await Client.connect(
+async def _temporal_client(values: Mapping[str, str]) -> Client:
+    return await Client.connect(
         values["TEMPORAL_ADDRESS"], namespace=values["TEMPORAL_NAMESPACE"],
         tls=values.get("TEMPORAL_TLS", "true").lower() == "true",
         api_key=values.get("TEMPORAL_API_KEY") or None,
     )
-    await client.workflow_service.describe_namespace(DescribeNamespaceRequest(
-        namespace=values["TEMPORAL_NAMESPACE"],
-    ))
-    return client
 
 
-def validate(values: Mapping[str, str]) -> Settings:
+async def describe_temporal_identity(values: Mapping[str, str]) -> UUID:
+    """Fresh enrollment only; a missing namespace is never registered here."""
+    from .temporal_identity import describe_namespace_id
+
+    try:
+        async with asyncio.timeout(30):
+            return await describe_namespace_id(await _temporal_client(values))
+    except (OSError, ValueError, RuntimeError, RPCError):
+        raise InstallationError("Cannot describe the existing Temporal namespace identity.") from None
+
+
+async def temporal(
+    values: Mapping[str, str], *, installation: InstallationContext | None = None,
+) -> Client:
+    from .temporal_identity import verify_namespace_id
+
+    expected = installation.temporal_namespace_id if installation is not None else None
+    if values.get("MOYAI_TEMPORAL_REQUIRE_IDENTITY") == "true" and expected is None:
+        raise InstallationError("This installation requires a recorded Temporal namespace identity.")
+    try:
+        async with asyncio.timeout(30):
+            client = await _temporal_client(values)
+            if expected is not None:
+                await verify_namespace_id(client, expected)
+            else:
+                await client.workflow_service.describe_namespace(
+                    DescribeNamespaceRequest(namespace=values["TEMPORAL_NAMESPACE"]),
+                )
+            return client
+    except (OSError, ValueError, RuntimeError, RPCError):
+        raise InstallationError("Cannot verify the recorded Temporal namespace; keep execution stopped.") from None
+
+
+def validate(values: Mapping[str, str], *, installation: InstallationContext | None = None) -> Settings:
     """Validate configuration without opening service connections."""
     try:
-        load_product_config(values)
+        load_product_config(values, installation=installation)
     except ProductConfigurationError as error:
         raise InstallationError(str(error)) from None
     configured = settings(values)
@@ -93,9 +126,11 @@ def validate(values: Mapping[str, str]) -> Settings:
     return configured
 
 
-async def check(values: Mapping[str, str], *, providers: bool = True) -> dict[str, str]:
+async def check(
+    values: Mapping[str, str], *, providers: bool = True, installation: InstallationContext | None = None,
+) -> dict[str, str]:
     report = {}
-    configured = validate(values)
+    configured = validate(values, installation=installation)
     component = "postgres"
     try:
         async with asyncio.timeout(90):
@@ -112,7 +147,7 @@ async def check(values: Mapping[str, str], *, providers: bool = True) -> dict[st
                 raise InstallationError("The storage round trip returned different bytes.")
             report[component] = "verified"
             component = "temporal"
-            await temporal(values)
+            await temporal(values, installation=installation)
             report[component] = "namespace_verified"
             if providers:
                 component = "gateway"

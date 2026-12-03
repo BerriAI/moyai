@@ -14,6 +14,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, cast
 from urllib.parse import urlsplit
+from uuid import UUID
 
 from app.kubernetes_sandbox_config import KubernetesSandboxConfig
 from cryptography.fernet import Fernet
@@ -22,6 +23,9 @@ from pydantic_settings import BaseSettings, EnvSettingsSource, InitSettingsSourc
 
 if TYPE_CHECKING:
     from app.config import Settings as SourceSettings
+
+    from .installation_context import InstallationContext
+    from .settings import Settings
 
 CORE_IDENTITY = "pydantic-v1"
 NATIVE_KEY_FORMAT = "sha256-text-fernet-v1"
@@ -49,18 +53,17 @@ def _required(env: Mapping[str, str], name: str) -> str:
     return value
 
 
-def _source_settings(environment: Mapping[str, str]) -> SourceSettings:
-    # Use the real product validators and aliases, but neither .env nor ambient
-    # process variables may override the caller's isolated configuration.
-    from app.config import Settings as LegacySettings
-
+def _snapshot_settings(
+    settings_type: type[BaseSettings], environment: Mapping[str, str], overrides: Mapping[str, Any],
+) -> BaseSettings:
+    # Use the real validators and aliases, without .env or ambient variables.
     snapshot = {key.lower(): value for key, value in environment.items()}
 
     class SnapshotSource(EnvSettingsSource):
         def _load_env_vars(self) -> Mapping[str, str | None]:
             return snapshot
 
-    class SnapshotSettings(LegacySettings):
+    class SnapshotSettings(settings_type):
         @classmethod
         def settings_customise_sources(
             cls, settings_cls, init_settings, env_settings, dotenv_settings, file_secret_settings,
@@ -71,7 +74,7 @@ def _source_settings(environment: Mapping[str, str]) -> SourceSettings:
             )
 
     try:
-        return cast("SourceSettings", cast(type[BaseSettings], SnapshotSettings)(_env_file=None))
+        return cast(type[BaseSettings], SnapshotSettings)(_env_file=None, **overrides)
     except (ValueError, TypeError) as error:
         # ValidationError.errors() includes raw inputs; never return or log it.
         names = (
@@ -80,6 +83,12 @@ def _source_settings(environment: Mapping[str, str]) -> SourceSettings:
         )
         suffix = f" ({', '.join(names)})" if names else ""
         raise ProductConfigurationError(f"Existing product configuration is invalid{suffix}.") from None
+
+
+def _source_settings(environment: Mapping[str, str]) -> SourceSettings:
+    from app.config import Settings as LegacySettings
+
+    return cast("SourceSettings", _snapshot_settings(LegacySettings, environment, {}))
 
 
 @dataclass(frozen=True)
@@ -99,10 +108,26 @@ class ProductConfig:
     native_object_format: str
     local_rehearsal: bool
     _source: SourceSettings | None = field(default=None, repr=False, compare=False)
+    installation: InstallationContext | None = None
+    temporal_identity_required: bool = False
+    _environment: tuple[tuple[str, str], ...] = field(default=(), repr=False, compare=False)
+
+    @property
+    def expected_temporal_namespace_id(self) -> UUID | None:
+        identity = self.installation.temporal_namespace_id if self.installation is not None else None
+        if self.temporal_identity_required and identity is None:
+            raise ProductConfigurationError("The installation requires a recorded Temporal namespace identity.")
+        return identity
 
     @property
     def core_identity(self) -> str:
         return CORE_IDENTITY
+
+    def native_settings(self) -> Settings:
+        """Resolve native settings from the same snapshot as product settings."""
+        from .settings import Settings
+
+        return cast("Settings", _snapshot_settings(Settings, dict(self._environment), self.native_overrides()))
 
     def legacy_settings(self) -> SourceSettings:
         """Original product keys, aliases and schema; no legacy runtime import."""
@@ -179,9 +204,25 @@ class ProductConfig:
         return result
 
 
-def load_product_config(environment: Mapping[str, str] | None = None) -> ProductConfig:
+def load_product_config(
+    environment: Mapping[str, str] | None = None, *, installation: InstallationContext | None = None,
+) -> ProductConfig:
     """One execution core; existing identity/storage stays explicit and fails closed."""
+    from .configuration_policy import ConfigurationPolicyError, validate_install_environment
+
     env = dict(os.environ if environment is None else environment)
+    try:
+        validate_install_environment(env)
+    except ConfigurationPolicyError as error:
+        raise ProductConfigurationError(str(error)) from None
+    identity_required = env.get("MOYAI_TEMPORAL_REQUIRE_IDENTITY", "false")
+    if identity_required not in {"true", "false"}:
+        raise ProductConfigurationError("MOYAI_TEMPORAL_REQUIRE_IDENTITY must be true or false.")
+    if installation is not None and (
+        env.get("MOYAI_INSTALL_SCOPE") != installation.scope
+        or env.get("MOYAI_BUILD_SHA") != installation.image_revision
+    ):
+        raise ProductConfigurationError("The configuration does not match its installation context.")
     select_core(env)
     mode = env.get("MOYAI_PRODUCT_MODE", "standalone")
     if mode not in {"standalone", "existing"}:
@@ -226,6 +267,8 @@ def load_product_config(environment: Mapping[str, str] | None = None) -> Product
             native_task_queue=env.get("TEMPORAL_TASK_QUEUE", "moyai-pydantic-v1"),
             native_key_format=NATIVE_KEY_FORMAT, native_object_prefix="moyai",
             native_object_format=NATIVE_OBJECT_FORMAT, local_rehearsal=False,
+            installation=installation, temporal_identity_required=identity_required == "true",
+            _environment=tuple(env.items()),
         )
 
     if role == "standalone" and not local_rehearsal:
@@ -323,6 +366,8 @@ def load_product_config(environment: Mapping[str, str] | None = None) -> Product
         native_task_queue=queue, native_key_format=NATIVE_KEY_FORMAT,
         native_object_prefix=prefix, native_object_format=NATIVE_OBJECT_FORMAT,
         local_rehearsal=local_rehearsal, _source=source,
+        installation=installation, temporal_identity_required=identity_required == "true",
+        _environment=tuple(env.items()),
     )
 
 

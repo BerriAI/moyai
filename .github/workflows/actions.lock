@@ -19,6 +19,7 @@ workflows:
         - 'dtolnay/rust-toolchain@master'
     '.github/workflows/helm.yml':
         - 'actions/checkout@v4.4.0'
+        - 'actions/setup-go@v7.1.0'
         - 'actions/setup-python@v5.6.0'
         - 'azure/setup-helm@v4.3.0'
     '.github/workflows/kubernetes-workspace-build.yml':
@@ -68,6 +69,11 @@ dependencies:
         commit: 'sha1-11d5960a326750d5838078e36cf38b85af677262'
         owner_id: 44036562
         repo_id: 197814629
+    'actions/setup-go@v7.1.0':
+        ref: 'v7.1.0'
+        commit: 'sha1-d8cbb8045d7f43706b9177cceb36c1f91a6644d5'
+        owner_id: 44036562
+        repo_id: 192624594
     'actions/setup-node@v4.4.0':
         ref: 'v4.4.0'
         commit: 'sha1-49933ea5288caeca8642d1e84afbd3f7d6820020'

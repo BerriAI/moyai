@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 
 from sqlalchemy import select
 
@@ -40,14 +41,15 @@ async def repair_page(database, *, apply: bool = False, after: int = 0, limit: i
 
 
 async def run(apply: bool):
-    from .product_config import load_product_config
+    from .installation_context import load_entrypoint_config
+    from .product_start import verify_installation_identity
     from .runtime import Runtime
-    from .settings import Settings
 
-    config = load_product_config()
-    if config is None or config.product_mode != "existing":
+    config = load_entrypoint_config(dict(os.environ), operation="verify")
+    if config.product_mode != "existing":
         raise RuntimeError("Configure the existing product environment before reviewing or applying repairs.")
-    runtime = Runtime(Settings(), product_config=config)
+    await verify_installation_identity(config)
+    runtime = Runtime(config.native_settings(), product_config=config)
     try:
         # Verification only in product mode: provision the versioned schema
         # using the normal release path before running this command.

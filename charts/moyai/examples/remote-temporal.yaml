@@ -1,0 +1,27 @@
+# Overlay for a matching published chart; never deploy the fake ci/ digests.
+installationId: customer
+publicUrl: https://moyai.example.com
+runtimeSecret: moyai-runtime
+databaseSecret: moyai-database
+application:
+  # First install dependencies and provision the namespace, then set false.
+  suspended: true
+postgresql:
+  # The app uses MOYAI_DATABASE_URL from databaseSecret independently of Temporal.
+  enabled: false
+temporal:
+  bundled: true
+  namespace: moyai-customer
+  persistence:
+    host: temporal-db.example.internal
+    port: 5432
+    database: temporal
+    visibilityDatabase: temporal_visibility
+    user: temporal_runtime
+    passwordSecretRef:
+      name: temporal-sql
+      key: password
+    tls:
+      caSecretRef:
+        name: temporal-sql-ca
+        key: ca.crt
