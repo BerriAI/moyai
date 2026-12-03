@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from moyai.coding_image import node_install_script
+from moyai.guest_contracts import GUEST_PROTOCOL
 
 ROOT = Path(__file__).resolve().parents[1]
 BASE_IMAGES = {
@@ -72,7 +73,7 @@ class WorkspaceImage:
         files["Dockerfile"] = source.encode()
         files["workspace.json"] = json.dumps({
             "distribution": self.distribution, "uid": 0 if self.user == "root" else 10001,
-            **({"guest_protocol": 1} if self.guest_agent else {}),
+            **({"guest_protocol": GUEST_PROTOCOL} if self.guest_agent else {}),
         }).encode()
         files["guest-agent/requirements.txt"] = b""
         if self.guest_agent:
