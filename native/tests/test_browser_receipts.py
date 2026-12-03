@@ -423,9 +423,10 @@ async def test_temporal_pending_write_returns_failure_to_agent_and_replays_old_c
         async def reserve(
             self, scope: RunScope, identity: str, name: str, args: dict[str, Any],
             shell_readiness: bool = False,
-        ) -> None:
+            wire_arguments: bool = False,
+        ) -> dict[str, Any] | None:
             try:
-                await super().reserve(scope, identity, name, args, shell_readiness)
+                return await super().reserve(scope, identity, name, args, shell_readiness, wire_arguments)
             except PendingEffectError as error:
                 # The recorded pre-fix activity failure must retain its old
                 # workflow behavior when replayed by the new worker.

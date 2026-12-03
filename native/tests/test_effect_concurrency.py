@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import shutil
+from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -23,6 +24,7 @@ from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai_harness import SubAgents
 from sqlalchemy import select
+from temporalio.api.enums.v1 import PendingActivityState
 from temporalio.client import WorkflowFailureError
 from temporalio.common import RetryPolicy
 from temporalio.testing import WorkflowEnvironment
@@ -30,14 +32,14 @@ from temporalio.worker import Replayer
 
 from moyai.agent import HarnessActivityContext
 from moyai.contracts import NewMessage, NewSession, RunScope
-from moyai.effects import EffectReceipts, PendingEffectError, requires_receipt
+from moyai.effects import EFFECT_RESULTS_VERSION, EffectReceipts, PendingEffectError, requires_receipt
 from moyai.live_events import root_event_stream
 from moyai.models import Effect, User
 from moyai.runtime import Runtime
 from moyai.settings import Settings
 from moyai.storage import encrypted_converter
 from moyai.worker import make_worker
-from moyai.worker_capacity import ActivityCapacity
+from moyai.worker_capacity import ActivityCapacity, WorkerPools
 from moyai.workflow import TurnWorkflow
 
 
@@ -49,13 +51,28 @@ class BeforeSiblingGate(EffectReceipts):
     async def reserve(
         self, scope: RunScope, identity: str, name: str, args: dict[str, Any],
         shell_readiness: bool = False,
-    ) -> None:
+        wire_arguments: bool = False,
+    ) -> dict[str, Any] | None:
         try:
-            await super().reserve(scope, identity, name, args, shell_readiness)
+            return await super().reserve(scope, identity, name, args, shell_readiness, wire_arguments)
         except PendingEffectError as error:
             # Preserve the original activity failure in the legacy replay
             # fixture, before pending reservations became recoverable tool errors.
             raise PermissionError(str(error)) from error
+
+
+class BeforeResultRetention(EffectReceipts):
+    """The earlier tool preparation emits no recovery marker or dispatch claim."""
+
+    async def prepare_tools(self, ctx, tool_defs):
+        return [replace(tool, sequential=True) if requires_receipt(tool) else tool for tool in tool_defs]
+
+    @durable_operation("reserve")
+    async def reserve(
+        self, scope: RunScope, identity: str, name: str, args: dict[str, Any],
+        shell_readiness: bool = False,
+    ) -> None:
+        await super().reserve(scope, identity, name, args, shell_readiness)
 
 
 class ParallelChildren:
@@ -132,7 +149,7 @@ class ParallelChildren:
             self.active_shells -= 1
 
 
-def install_agent(runtime, scenario, *, legacy=False, stream_events=True):
+def install_agent(runtime, scenario, *, legacy=False, stream_events=True, prior_results=False):
     model = FunctionModel(scenario.respond, stream_function=scenario.stream)
     runtime.models = {"test": model}
     runtime.durability = TemporalDurability(
@@ -148,7 +165,7 @@ def install_agent(runtime, scenario, *, legacy=False, stream_events=True):
     runtime.agent = Agent(
         model, name="moyai", deps_type=RunScope,
         capabilities=[
-            (BeforeSiblingGate if legacy else EffectReceipts)(runtime.database),
+            (BeforeSiblingGate if legacy else BeforeResultRetention if prior_results else EffectReceipts)(runtime.database),
             SubAgents(include_self=True),
             runtime.durability,
         ],
@@ -168,10 +185,69 @@ async def test_five_native_children_keep_models_parallel_and_replay(runtime, act
     await qualify_parallel_children(runtime, active, legacy=legacy)
 
 
-async def qualify_parallel_children(runtime, active, *, legacy=False):
+async def test_pre_result_history_replays_without_adding_dispatch_commands(runtime, active):
+    await qualify_parallel_children(runtime, active, prior_results=True)
+
+
+async def test_new_worker_executes_pending_unmarked_activity_without_retroactive_claim(runtime, active):
+    class OneTool(ParallelChildren):
+        async def respond(self, messages, info):
+            if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+                return ModelResponse(parts=[TextPart("Completed.")])
+            return ModelResponse(parts=[ToolCallPart("shell", {"child": 0}, tool_call_id="old-call")])
+
+    session, turn, _ = active
+    scenario = OneTool()
+    scenario.release_shell.set()
+    install_agent(runtime, scenario, prior_results=True)
+    converter = encrypted_converter(runtime.security, runtime.objects)
+    environment = await WorkflowEnvironment.start_local(plugins=[PydanticAIPlugin()], data_converter=converter)
+    async with environment:
+        runtime.client = environment.client
+        old = make_worker(runtime)
+        # The SDK registers workers at construction. Retire the unused tools
+        # worker through its public shutdown/run lifecycle before any turn is
+        # scheduled, so the replacement can register on that queue later.
+        retiring = asyncio.create_task(old.workers[-1].shutdown())
+        await asyncio.sleep(0)
+        await old.workers[-1].run()
+        await retiring
+        # Record the old workflow's tool call while no tools poller exists.
+        async with WorkerPools(old.workers[:-1]):
+            handle = await runtime.client.start_workflow(
+                TurnWorkflow.run, turn.id, id=turn.workflow_id, task_queue=runtime.settings.temporal_queue,
+            )
+            async with asyncio.timeout(30):
+                while True:
+                    pending = (await handle.describe()).raw_description.pending_activities
+                    if any(
+                        item.activity_type.name.endswith("__call_tool")
+                        and item.state == PendingActivityState.PENDING_ACTIVITY_STATE_SCHEDULED
+                        for item in pending
+                    ):
+                        break
+                    await asyncio.sleep(0.05)
+            history = await handle.fetch_history()
+            scheduled = next(
+                event.activity_task_scheduled_event_attributes for event in history.events
+                if event.HasField("activity_task_scheduled_event_attributes")
+                and event.activity_task_scheduled_event_attributes.activity_type.name.endswith("__call_tool")
+            )
+            wire, _ = await runtime.client.data_converter.decode(scheduled.input.payloads)
+            assert not (wire["tool_def"]["metadata"] or {}).get(EFFECT_RESULTS_VERSION)
+            assert not scenario.executed
+        install_agent(runtime, scenario)
+        async with make_worker(runtime):
+            assert (await asyncio.wait_for(handle.result(), 30))["status"] == "completed"
+        receipt, = await effect_rows(runtime, session.id)
+        assert receipt.state == "confirmed" and receipt.dispatch_token is None and receipt.result_object is None
+        assert scenario.executed == [0]
+
+
+async def qualify_parallel_children(runtime, active, *, legacy=False, prior_results=False):
     session, turn, _ = active
     scenario = ParallelChildren()
-    install_agent(runtime, scenario, legacy=legacy)
+    install_agent(runtime, scenario, legacy=legacy, prior_results=prior_results)
     converter = encrypted_converter(runtime.security, runtime.objects)
     environment = await WorkflowEnvironment.start_local(plugins=[PydanticAIPlugin()], data_converter=converter)
     async with environment:
@@ -196,6 +272,10 @@ async def qualify_parallel_children(runtime, active, *, legacy=False):
                 assert sorted(scenario.executed) == list(range(5))
                 assert scenario.peak_shells == 1
                 assert [r.state for r in await effect_rows(runtime, session.id)] == ["confirmed"] * 5
+                if prior_results:
+                    assert all(r.dispatch_token is None for r in await effect_rows(runtime, session.id))
+                else:
+                    assert all(r.dispatch_token and r.result_object for r in await effect_rows(runtime, session.id))
             history = await handle.fetch_history()
             scenario.release_shell.set()
         # New code must replay both new successful and pre-fix failed histories.

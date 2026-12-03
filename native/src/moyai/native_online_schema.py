@@ -70,6 +70,7 @@ BOT_PEER_REQUEST_VERSION = "2026-11-30-bot-peer-requests-v50"
 BOT_TEMPLATE_VERSION = "2026-11-30-bot-templates-v51"
 BOT_SHARED_MEMORY_VERSION = "2026-12-01-bot-shared-memory-v52"
 CHAT_SHARING_VERSION = "2026-12-01-chat-sharing-v59"
+RECOVERY_RESULTS_VERSION = "2026-12-03-recovery-results-v60"
 BOT_SHARED_COORDINATOR_VERSION = "2026-12-01-bot-shared-coordinator-v53"
 BOT_SLACK_POLICY_VERSION = "2026-12-01-bot-slack-policy-v54"
 BOT_AUTOMATION_POLICY_VERSION = "2026-12-01-bot-automation-policy-v55"
@@ -959,6 +960,17 @@ def _bot_task_assignee_tables(metadata: MetaData, schema: str) -> None:
     )
 
 
+def _recovery_result_columns(metadata: MetaData, schema: str) -> None:
+    metadata.tables[f"{schema}.moyai_effects"].append_column(Column("dispatch_token", String(36), nullable=True))
+    metadata.tables[f"{schema}.moyai_effects"].append_column(Column("result_object", String(64), nullable=True))
+    metadata.tables[f"{schema}.moyai_product_inference_requests"].append_column(
+        Column("request_fingerprint", String(64), nullable=True),
+    )
+    metadata.tables[f"{schema}.moyai_product_inference_requests"].append_column(
+        Column("result_object", String(64), nullable=True),
+    )
+
+
 EXPANSIONS = (
     Expansion(FROM_VERSION, TO_VERSION, ADDED, (), _goal_tables),
     Expansion(TO_VERSION, AUTOMATION_CHAT_VERSION, frozenset({"moyai_product_automation_turns"}), (),
@@ -1044,6 +1056,11 @@ EXPANSIONS = (
               frozenset({"moyai_bot_task_assignees"}), (), _bot_task_assignee_tables),
     Expansion(BOT_TASK_ASSIGNEE_VERSION, CHAT_SHARING_VERSION,
               frozenset({"moyai_chat_memberships", "moyai_chat_turn_memberships"}), (), _chat_sharing_tables),
+    Expansion(CHAT_SHARING_VERSION, RECOVERY_RESULTS_VERSION, frozenset(), (
+        ("moyai_effects", "dispatch_token"), ("moyai_effects", "result_object"),
+        ("moyai_product_inference_requests", "request_fingerprint"),
+        ("moyai_product_inference_requests", "result_object"),
+    ), _recovery_result_columns),
 )
 
 

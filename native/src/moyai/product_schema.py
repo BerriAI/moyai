@@ -103,7 +103,8 @@ BOT_TASK_SCHEMA_VERSION = "2026-12-01-bot-tasks-v56"
 BOT_PROMISE_SCHEMA_VERSION = "2026-12-01-bot-promises-v57"
 BOT_TASK_ASSIGNEE_SCHEMA_VERSION = "2026-12-01-bot-task-assignees-v58"
 CHAT_SHARING_SCHEMA_VERSION = "2026-12-01-chat-sharing-v59"
-PRODUCT_SCHEMA_VERSION = CHAT_SHARING_SCHEMA_VERSION
+RECOVERY_RESULTS_SCHEMA_VERSION = "2026-12-03-recovery-results-v60"
+PRODUCT_SCHEMA_VERSION = RECOVERY_RESULTS_SCHEMA_VERSION
 RECEIPTS = "moyai_app_schema_versions"
 GRANT_TABLE = "moyai_product_turn_authority"
 GRANT_TRIGGER = "moyai_product_grant_immutable"
@@ -237,6 +238,7 @@ MIGRATIONS = (
     })),
     (BOT_TASK_ASSIGNEE_SCHEMA_VERSION, frozenset({"moyai_bot_task_assignees"})),
     (CHAT_SHARING_SCHEMA_VERSION, frozenset({"moyai_chat_memberships", "moyai_chat_turn_memberships"})),
+    (RECOVERY_RESULTS_SCHEMA_VERSION, frozenset()),
 )
 
 # Existing tables can gain reviewed plain nullable columns without changing
@@ -244,6 +246,11 @@ MIGRATIONS = (
 # migration version, alongside a frozen online expansion. No entries are
 # needed for columns introduced with their table.
 COLUMN_MIGRATIONS: dict[str, frozenset[tuple[str, str]]] = {
+    RECOVERY_RESULTS_SCHEMA_VERSION: frozenset({
+        ("moyai_effects", "dispatch_token"), ("moyai_effects", "result_object"),
+        ("moyai_product_inference_requests", "request_fingerprint"),
+        ("moyai_product_inference_requests", "result_object"),
+    }),
     DOT_SYNC_PROBE_SCHEMA_VERSION: frozenset({("moyai_dot_discovery_turns", "sync_probe")}),
     BOT_SLACK_EXECUTION_SCHEMA_VERSION: frozenset({("moyai_bot_connection_grants", "slack_allowed")}),
     OAUTH_AUTHORIZATION_SCHEMA_VERSION: frozenset({("moyai_oauth_credentials", "authorization_revision")}),
@@ -260,6 +267,26 @@ COLUMN_MIGRATIONS: dict[str, frozenset[tuple[str, str]]] = {
 
 class ProductSchemaError(RuntimeError):
     pass
+
+
+async def bootstrap_additive_columns(connection: AsyncConnection) -> None:
+    """Apply registered nullable column births under standalone's schema lock.
+
+    Existing-product startup remains verification-only. Its explicit migration
+    and frozen online expansions continue to own production upgrades.
+    """
+    for columns in COLUMN_MIGRATIONS.values():
+        for table_name, column_name in sorted(columns):
+            table = Base.metadata.tables.get(table_name)
+            if table is None:
+                continue  # Standalone does not load every optional product module.
+            existing = await connection.run_sync(
+                lambda conn, name=table_name: {item["name"] for item in inspect(conn).get_columns(name)}
+            )
+            if column_name not in existing:
+                declaration = str(CreateColumn(table.columns[column_name]).compile(dialect=connection.dialect))
+                qualified = connection.dialect.identifier_preparer.format_table(table)
+                await connection.exec_driver_sql(f"ALTER TABLE {qualified} ADD COLUMN {declaration}")
 
 
 def _schema(value: str | None) -> str:

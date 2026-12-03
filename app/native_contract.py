@@ -9,8 +9,8 @@ import hashlib
 import re
 
 CORE_IDENTITY = "pydantic-v1"
-# Restricted web chats require workers to recheck immutable membership receipts.
-NATIVE_PROTOCOL_REVISION = 26
+# Every worker receiving marked tool activities must enforce dispatch claims.
+NATIVE_PROTOCOL_REVISION = 27
 FRAMEWORK_VERSIONS = {
     "pydantic-ai": "2.55.0",
     "pydantic-ai-harness": "0.55.0",
