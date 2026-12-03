@@ -39,6 +39,12 @@ AWS references (checked November 30, 2026):
 
 ## Build and install from this revision
 
+For a versioned release with signed Helm artifacts, prefer the
+[verified-chart installation](../charts/moyai/README.md#install). Its signed EKS
+preset pins the application and workspace images to the same source revision.
+The manual build instructions below are for source qualification or a separately
+managed registry; they do not create a publisher-signed release.
+
 Build the application and workspace from the same source revision. The
 public `Kubernetes workspace` workflow checks the workspace on pull requests
 and `main`, without publishing. The private `BerriAI/moyai-releaser`
@@ -84,7 +90,7 @@ kubernetesSandbox:
 
 ```sh
 kubectl get runtimeclass isolated-sandbox
-helm upgrade --install moyai ./charts/moyai \
+helm install moyai ./charts/moyai \
   --namespace moyai --create-namespace \
   -f installation.yaml -f eks-sandboxes.yaml --wait --timeout 15m
 ```
