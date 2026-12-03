@@ -20,9 +20,11 @@ from temporalio.converter import DataConverter
 from temporalio.exceptions import ApplicationError
 from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Replayer
+from test_bots import create
 from test_bundled_skills_startup import scripted_model
 from test_computer_startup import lazy_local_workspace
 from test_delegation_temporal import dispatching
+from test_temporal_capacity import routed_marker
 
 from moyai.agent import make_agent
 from moyai.contracts import NewMessage
@@ -33,13 +35,14 @@ from moyai.presentation import saved_activity
 from moyai.storage import EncryptedPayloadCodec
 from moyai.worker import make_worker
 from moyai.worker_capacity import ActivityCapacity
-from moyai.workflow import TurnWorkflow
+from moyai.workflow import BOT_CLARIFICATIONS_VERSION, TurnWorkflow
 
 
 @pytest.mark.parametrize("runtime", ["history"], indirect=True)
 @pytest.mark.parametrize("legacy_connector_policy", [False, True])
+@pytest.mark.parametrize("shared_bot", [False, True])
 async def test_rollover_preserves_tool_results_workspace_usage_and_replay(
-    runtime, active, monkeypatch, legacy_connector_policy,
+    runtime, active, actor, monkeypatch, legacy_connector_policy, shared_bot,
 ):
     from moyai import history_handoff, worker
 
@@ -49,7 +52,9 @@ async def test_rollover_preserves_tool_results_workspace_usage_and_replay(
     @activity.defn(name="moyai_save_history_checkpoint_v1")
     async def observe_policy(checkpoint: AgentCheckpoint) -> CheckpointSave:
         nonlocal upgraded
-        policies.append(checkpoint.prepared.scope.connector_effects)
+        policies.append((
+            checkpoint.prepared.scope.connector_effects, checkpoint.prepared.scope.bot_clarifications,
+        ))
         result = await save(checkpoint)
         # Simulate a newer worker being available for the continued execution.
         # Its new patch must not replace a checkpoint's admitted legacy policy.
@@ -60,10 +65,20 @@ async def test_rollover_preserves_tool_results_workspace_usage_and_replay(
         observe_policy if item is save else item for item in worker.ACTIVITIES
     ])
     monkeypatch.setattr(workflow, "patched", lambda key: (
-        False if legacy_connector_policy and not upgraded and key == "moyai-connector-effects-v1"
+        False if legacy_connector_policy and not upgraded and key in {
+            "moyai-connector-effects-v1", BOT_CLARIFICATIONS_VERSION,
+        }
         else original_patched(key)
     ))
     session, turn, _ = active
+    if shared_bot:
+        await runtime.database.stop(actor, session.id)
+        bot = (await create(runtime, actor)).bot
+        turn = await runtime.database.bot_execution.submit(
+            actor, bot.id, NewMessage(prompt="Perform the task.", request_key="history"),
+        )
+        assert (await runtime.database.claim_next()).id == turn.id
+        session = await runtime.database.session(actor, turn.session_id)
     runtime.settings.history_continue_bytes = 16384
     converter = DataConverter(payload_codec=EncryptedPayloadCodec(runtime.security, runtime.objects))
     environment = await WorkflowEnvironment.start_local(plugins=[PydanticAIPlugin()], data_converter=converter)
@@ -106,7 +121,10 @@ async def test_rollover_preserves_tool_results_workspace_usage_and_replay(
                 )
         assert result["status"] == "completed"
         assert len(histories) >= 3
-        assert policies and all(policy is (not legacy_connector_policy) for policy in policies)
+        assert policies and all(policy == (
+            not legacy_connector_policy, shared_bot and not legacy_connector_policy,
+        ) for policy in policies)
+        assert routed_marker(histories[0], BOT_CLARIFICATIONS_VERSION) is (not legacy_connector_policy)
         monkeypatch.setattr(workflow, "patched", original_patched)
         for history in histories:
             await Replayer(

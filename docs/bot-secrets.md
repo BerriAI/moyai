@@ -38,12 +38,16 @@ retain the actual editor, not a synthetic bot user.
 This page manages persistent generic environment keys, one value per key. It
 does not create provider inference keys, AWS SSO profiles or credential files.
 Existing organization credentials keep their normal policies and lifetimes.
-The personal-access flow below is staged locally and disabled by the existing
-clarification feature flag. Without that flow, an unconfigured key is refused
-without creating a personal credential form or asking for its value in chat.
+Fresh shared-bot inputs enable the personal-access and bot-owned change flows
+below through `moyai-bot-clarifications-v1`. Old histories, deferred decisions
+and restored checkpoints retain their originating mode, including `False`.
+An unconfigured key outside the eligible typed flow is refused without asking
+for its value in chat.
 
 The product broker is required. Standalone settings show that requirement and
-do not offer a save operation. Native protocol 23 fences mixed-role execution.
+do not offer a save operation. Current native protocol 28 requires coordinated
+retirement of incompatible API, worker, broker and coordinator owners; see
+[activation and compatibility](moyai-bots-design.md#activation-and-compatibility).
 Live Slack transport must be verified separately from credential authorization.
 
 ## Personal access requests and grants
@@ -69,7 +73,7 @@ Changing the key's owner, identity, format, scope or lifetime requires regrant.
 Revocation, expiry and giver removal deny use. Slack use requires a separately
 recorded audience acknowledgment.
 
-The staged `bot_secret_request_access` SDK output records intent and ends its
+The activated `bot_secret_request_access` SDK output records intent and ends its
 step. A shared bot asks its original individual requester to select their own
 exact key/revision and acknowledge the audience. A creator-private bot can
 select one unambiguous matching creator key automatically after the host proves
@@ -99,7 +103,7 @@ show the current outcome without offering the old action.
 
 ## Bot-owned changes from chat
 
-The staged `bot_secret_change` output proposes adding, replacing or removing a
+The activated `bot_secret_change` output proposes adding, replacing or removing a
 bot-owned key and finishes its coordinator step. A Can-use requester can propose;
 a current Can-configure member reviews the action and audience. Add/replace use
 a password field on the authenticated secure form, never a value in the model
@@ -122,8 +126,20 @@ committed remains saved even when the old task cannot continue. Independent
 children retain their existing Recycle behavior. New key use still goes through
 the existing revision-bound credential handles.
 
-This does not establish full feature parity or release readiness. Canonical SQL
-qualification of the bot-owned flow, old-history/mixed-writer qualification,
-and actual-app/live-provider proof remain. The clarification flag stays off.
-The detailed contract lives in
+The same dispatcher also visits [account consent/removal](bot-account-consent.md)
+using explicit Event-kind filters on the existing routing index. Account
+consent calls `BotResources`; personal-secret access calls `BotSecretGrants`;
+bot-owned changes call `BotSecrets`. Sharing source validation and dispatch does
+not merge their giver/configurer permissions or move credentials into model
+context. There is no new approval engine, ledger or vault.
+
+The final live proof on runtime `6ca6fa03` passed for detached shared questions,
+account consent with a real Cloudflare MCP call, UI account revocation after
+membership loss, and legacy approval continuation across role replacement.
+Those account checks do not qualify personal-secret value handling or bot-owned
+secret changes. Live Slack activation, actual GitHub creation and analytics
+proof, and production cutover/rollback remain unqualified. Controlled tests
+remain supplementary; full parity is not certified.
+The [audit](bots-architecture-audit.md#activation-and-evidence-status) records the
+runtime pin and artifacts. The detailed contract lives in
 [the bot architecture](moyai-bots-design.md#personal-secrets-use-the-existing-credential-broker).

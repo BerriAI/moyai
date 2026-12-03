@@ -24,7 +24,7 @@ CONFIGURATION_TOOLS = frozenset({
     "bot_peer_request_access",
     "bot_peer_propose_request",
     "bot_peer_connect_private",
-    "bot_secret_request_access", "bot_secret_change",
+    "bot_secret_request_access", "bot_secret_change", "bot_connection_request",
     "automation_create", "automation_update", "automation_enable",
     "automation_pause", "automation_retire",
     "automation_propose",

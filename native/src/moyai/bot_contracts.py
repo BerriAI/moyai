@@ -251,6 +251,7 @@ class BotConnectionRevoke(BotInput):
 class BotConnectionAccess(BotOutput):
     id: str
     bot_id: str
+    bot_name: str
     connection_id: str
     name: str
     kind: str

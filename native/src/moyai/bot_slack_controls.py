@@ -52,16 +52,29 @@ def pending_fingerprint(database: Database, turn: Turn) -> str:
 
 def waiting_text(database: Database, turn: Turn) -> str:
     pending = deferred(database, turn)
+    requests = SlackQuestions.requests(pending)
+    headers = [question.header for request in requests for question in request.questions]
+    repeated = len(headers) != len(set(headers))
     lines = ["I need a reply from the person who started this task."]
-    for request in SlackQuestions.requests(pending):
+    for request in requests:
+        if repeated:
+            lines.append(f"\nQuestion group `{request.id}`:")
         for question in request.questions:
             lines += [f"\n{question.header}: {question.question}"]
             lines.extend(f"• {option.label}" for option in question.options)
-    if SlackQuestions.requests(pending):
-        lines += [
-            f"\nReply in this thread: `answer {turn.id} <your answer>`.",
-            "For multiple questions, use a JSON object keyed by question heading.",
-        ]
+    if requests:
+        lines.append(f"\nReply in this thread: `answer {turn.id} <your answer>`.")
+        if repeated:
+            template = {request.id: {question.header: "<answer>" for question in request.questions}
+                        for request in requests}
+            lines += [
+                "Some headings repeat. Use the question group IDs shown above, with heading answers inside each group:",
+                json.dumps(template, ensure_ascii=False),
+            ]
+        else:
+            lines.append("For multiple questions, use a JSON object keyed by question heading.")
+        if any(question.multi_select for request in requests for question in request.questions):
+            lines.append("For multiple choices, use an array of option labels; for a written answer, use a string.")
     for call in pending.approvals:
         lines += [
             f"\nApproval requested: {call.tool_name}",
@@ -150,6 +163,27 @@ class BotSlackControls:
         session = await self.database.execution_session(db, turn.session_id, actor, turn=turn)
         return session, turn, authority, message
 
+    async def _target(
+        self, db: AsyncSession, actor: User, inbox_id: str, command: SlackCommand,
+        thread: BotSlackThread | BotSlackSubscription,
+    ) -> tuple[Session, Turn, BotExecutionAuthority, str]:
+        # Both accepted controls and rejection notices bind to the explicit task.
+        # Only bare status/stop can select the latest task in this thread.
+        root, latest = await self.database.bot_slack_inputs.control_target(db, thread)
+        parts = command.argument.split(maxsplit=1)
+        target = parts[0] if parts else latest if command.name in {"stop", "status"} else None
+        if target is None:
+            raise HTTPException(409, "This Slack thread has no task to control.")
+        session, turn, authority, _ = await self.authorize(db, actor, inbox_id, target)
+        if session.id != root.id:
+            # Root before child matches the delegation/admission lock order.
+            await db.execute(update(Session).where(
+                Session.id == session.id,
+            ).values(revision=Session.revision + 1))
+            await db.refresh(session)
+            await db.refresh(turn)
+        return session, turn, authority, parts[1] if len(parts) == 2 else ""
+
     async def consume(
         self, db: AsyncSession, actor: User, inbox: SlackInbox, app: BotSlackApp,
         message: SlackMessage, thread: BotSlackThread | BotSlackSubscription | None,
@@ -165,6 +199,8 @@ class BotSlackControls:
             raise HTTPException(422, "Use stop or status with at most one exact task ID.")
         if thread is None:
             raise HTTPException(409, "Reply in an existing bot task's Slack thread to control it.")
+        if command.name in {"answer", "approve", "reject"} and len(command.argument.split(maxsplit=1)) != 2:
+            raise HTTPException(422, f"Reply {command.name} followed by the task ID and answer or approval ID.")
         body = message_body(message, actor.id, app.id, app.generation)
         identity = PREFIX + body.request_key
         previous_receipt = await db.scalar(select(Event).where(Event.identity == identity))
@@ -177,28 +213,7 @@ class BotSlackControls:
             return await db.get(Turn, value["resumed_turn_id"]) if value.get("resumed_turn_id") else None
 
         # Serialize against admission, settlement and Stop in the same order.
-        session, latest = await self.database.bot_slack_inputs.control_target(db, thread)
-        argument = ""
-        if command.name in {"answer", "approve", "reject"}:
-            target, _, argument = command.argument.partition(" ")
-            if not target or not argument.strip():
-                raise HTTPException(422, f"Reply {command.name} followed by the task ID and answer or approval ID.")
-        elif command.argument:
-            target = command.argument
-        else:
-            target = latest
-        if target is None:
-            raise HTTPException(409, "This Slack thread has no task to control.")
-        checked_session, turn, authority, _ = await self.authorize(db, actor, inbox.id, target)
-        if checked_session.id != session.id:
-            # authorize() verified an inherited child of this exact source.
-            # Root before child matches the delegation/admission lock order.
-            await db.execute(update(Session).where(
-                Session.id == checked_session.id,
-            ).values(revision=Session.revision + 1))
-            session = await db.get(Session, checked_session.id, populate_existing=True)
-            assert session is not None
-            await db.refresh(turn)
+        session, turn, authority, argument = await self._target(db, actor, inbox.id, command, thread)
         value: dict[str, Any] = {
             "inbox_id": inbox.id, "sender_id": actor.id,
             "fingerprint": self.database.bot_slack_inputs.fingerprint(body),
@@ -297,10 +312,12 @@ class BotSlackControls:
             verified = await self.database.bot_slack_inputs.inspect(db, inbox, lock=True)
             if verified is None or verified.message.command is None or verified.thread is None:
                 return False
-            session, target = await self.database.bot_slack_inputs.control_target(db, verified.thread)
-            if target is None:
+            command = verified.message.command
+            if command.name not in {"stop", "status", "answer", "approve", "reject"}:
                 return False
-            _, turn, authority, _ = await self.authorize(db, verified.actor, inbox.id, target)
+            session, turn, authority, _ = await self._target(
+                db, verified.actor, inbox.id, command, verified.thread,
+            )
             body = message_body(
                 verified.message, verified.actor.id, verified.app.id, verified.app.generation,
             )
@@ -347,7 +364,7 @@ class BotSlackControls:
             value.get("results") != results or value["sender_id"] != actor.id
             or value.get("pending_fingerprint") != pending_fingerprint(self.database, turn)
             or message.command is None or message.command.name not in {"answer", "approve", "reject"}
-            or message.command.argument.partition(" ")[0] != turn.id
+            or message.command.argument.split(maxsplit=1)[:1] != [turn.id]
             or reply != message_body(message, actor.id, source.installation_id, source.installation_generation)
         ):
             raise PermissionError("The Slack resume cannot replace the accepted deferred results or sender.")

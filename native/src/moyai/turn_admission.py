@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from fastapi import HTTPException
@@ -23,6 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from . import chat_sharing
 from .automations.product_automation_models import ProductAutomationTurn
 from .bot_execution import AdmittedBotInput
+from .bot_input_ancestry import input_for_turn
 from .contracts import ExecutionContext, NewMessage, PreparedTurn, RunScope
 from .delegation_authority import DelegatedAuthority, saved_authority
 from .delegation_models import DelegatedSession, DelegatedTurn
@@ -391,6 +393,25 @@ class TurnAdmission:
                     "This computer belongs to a different account context. "
                     "Start a new conversation for the changed account selection."
                 )
+            if turn.deferred_results and scope.bot is not None:
+                _, receipt = await input_for_turn(
+                    db, turn.id, bot_id=scope.bot.bot_id, sender_id=actor.id,
+                )
+                if receipt.source != "approval" or receipt.id != scope.bot.input_id:
+                    raise PermissionError("A bot decision requires its original approval input.")
+                previous, parent_input = await input_for_turn(
+                    db, receipt.parent_turn_id, bot_id=scope.bot.bot_id, sender_id=actor.id,
+                )
+                if previous.preparation is None:
+                    raise PermissionError("The bot decision lost its original preparation.")
+                original = TypeAdapter(PreparedTurn).validate_json(self.database.security.unseal(previous.preparation))
+                if (
+                    original.scope.turn_id != previous.id or original.scope.session_id != turn.session_id
+                    or original.scope.actor_id != actor.id or original.scope.model != previous.model
+                    or original.scope.bot != replace(scope.bot, input_id=parent_input.id)
+                ):
+                    raise PermissionError("The bot decision's prepared ancestry changed.")
+                scope.bot_clarifications = original.scope.bot_clarifications
             if turn.preparation:
                 prepared = TypeAdapter(PreparedTurn).validate_json(self.database.security.unseal(turn.preparation))
                 await self.database.bot_execution.authorize(db, turn, scope=prepared.scope)
@@ -408,6 +429,9 @@ class TurnAdmission:
                     or prepared.scope.discovery_scan_accounts != scope.discovery_scan_accounts
                 ):
                     raise PermissionError("The prepared attention authority changed.")
+                if turn.deferred_results and prepared.scope.bot_clarifications != scope.bot_clarifications:
+                    prepared.scope.bot_clarifications = scope.bot_clarifications
+                    turn.preparation = self.database.security.seal(TypeAdapter(PreparedTurn).dump_json(prepared))
                 return prepared
             if attention is not None:
                 if turn.deferred_results:

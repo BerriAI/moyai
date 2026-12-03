@@ -216,6 +216,11 @@ class BotSlackDelivery:
                     else:
                         continue
                     cards = []
+                    if turn.status == "completed":
+                        request_id = await self.database.bot_connection_decisions.pending_review(db, turn, authority)
+                        url = web_url(self.database.settings.public_url, f"bots/connection-decisions?request={request_id}")
+                        if request_id is not None and url and authority.slack is not None:
+                            cards.append(personal_access_card(url, authority.slack.user_id))
                     if turn.status == "completed" and self.database.bot_secret_grants is not None:
                         request_id = await self.database.bot_secret_grants.requests.pending_review(db, turn, authority)
                         url = web_url(self.database.settings.public_url, f"bots/personal-access?request={request_id}")

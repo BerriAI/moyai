@@ -13,6 +13,7 @@ from sqlalchemy import select
 from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Replayer
 from test_bots import create
+from test_temporal_capacity import routed_marker
 
 from moyai.agent import make_agent
 from moyai.bot_execution_models import BotInputReceipt
@@ -23,11 +24,11 @@ from moyai.models import Event, Turn
 from moyai.storage import encrypted_converter
 from moyai.worker import dispatch_once, make_worker
 from moyai.worker_capacity import ActivityCapacity
-from moyai.workflow import TurnWorkflow
+from moyai.workflow import BOT_CLARIFICATIONS_VERSION, TurnWorkflow
 
 
 @pytest.mark.parametrize("rejected_first", [False, True])
-async def test_output_settlement_fresh_admission_and_both_histories_replay(runtime, actor, monkeypatch, rejected_first):
+async def test_output_settlement_fresh_admission_and_both_histories_replay(runtime, actor, rejected_first):
     source, target = [(await create(runtime, actor, name)).bot for name in ("source", "target")]
     corrected = []
 
@@ -61,15 +62,6 @@ async def test_output_settlement_fresh_admission_and_both_histories_replay(runti
         runtime.settings, runtime.database, runtime.stores, runtime.objects, models=runtime.models,
         workspace=LocalWorkspace(runtime.settings.data_dir.parent / "computer"),
     )
-    original = runtime.admission.prepare
-
-    async def staged(*args, **kwargs):
-        prepared = await original(*args, **kwargs)
-        prepared.scope.bot_clarifications = prepared.scope.bot_coordinator_events = True
-        return prepared
-
-    # Exercise the staged contract without enabling it for production histories.
-    monkeypatch.setattr(runtime.admission, "prepare", staged)
     turn = await runtime.database.bot_execution.submit(actor, source.id, NewMessage(
         prompt="Connect my private specialist and continue.", request_key="connect",
     ))
@@ -95,13 +87,14 @@ async def test_output_settlement_fresh_admission_and_both_histories_replay(runti
                 record = runtime.database.bot_peers.private._load(event)
                 following = await db.get(Turn, record.result.turn_id)
                 receipt = await db.scalar(select(BotInputReceipt).where(BotInputReceipt.turn_id == following.id))
-                assert receipt.parent_turn_id == turn.id
+                assert receipt.source == "peer_connect" and receipt.parent_turn_id == turn.id
                 assert following.connector_budget_root == turn.id
             await dispatch_once(runtime)
             second = environment.client.get_workflow_handle(following.workflow_id)
             assert (await asyncio.wait_for(second.result(), 45))["status"] == "completed"
             histories.append(await second.fetch_history())
         for history in histories:
+            assert routed_marker(history, BOT_CLARIFICATIONS_VERSION)
             await Replayer(
                 workflows=[TurnWorkflow], plugins=[PydanticAIPlugin()], data_converter=converter,
                 interceptors=[ActivityCapacity()],

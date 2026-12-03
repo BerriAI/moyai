@@ -61,6 +61,23 @@ these contracts. Incompatible schema, framework or protocol changes require a
 coordinated maintenance window with all previous runtime owners retired.
 Compatible replacements must preserve the activated contracts and schema receipts.
 
+Native protocol 28 activates independent shared-bot questions and preserves the
+originating decision mode when an SDK approval starts a new workflow. It also
+adds typed account consent/removal intents to the existing configuration
+dispatcher. Protocol-27 workers neither inherit this mode nor dispatch these
+intents. Retire all protocol-27 API, worker, broker and coordinator owners before
+activating protocol 28. The existing cluster and role fingerprints enforce this
+cutover; no new lock, scheduler or schema version is introduced for these decisions.
+
+Old pending approvals keep their original execution mode after the upgrade.
+Temporal patch markers select the new behavior for fresh input; restored
+checkpoints keep the saved mode. This supports an old-to-new handoff, not
+unrestricted rollback. Keep admission paused before returning to protocol 27,
+and use compatible code to settle or cancel protocol-28 pending questions,
+approvals, account decisions and their continuations. Retire their running
+workflows and checkpoints before starting older roles. Preserve all decision
+and consent receipts; do not remove them to bypass compatibility checks.
+
 Native protocol 27 preserves uncertain connector receipts across terminal turns
 and uses `review_required` when late provider evidence invalidates a human review.
 Protocol-26 readers and dispatch checks do not understand those semantics. The

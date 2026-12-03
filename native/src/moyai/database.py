@@ -154,6 +154,8 @@ class Database:
         self.bot_templates = BotTemplates(self)
         from .bot_resources import BotResources
         self.bot_resources = BotResources(self)
+        from .bot_connection_decisions import BotConnectionDecisions
+        self.bot_connection_decisions = BotConnectionDecisions(self)
         from .bot_peers import BotPeers
         self.bot_peers = BotPeers(self)
         from .bot_peer_requests import BotPeerRequests
@@ -705,7 +707,7 @@ class Database:
                 return None
             from .bot_execution_models import BotInputReceipt
             receipt = await db.scalar(select(BotInputReceipt).where(BotInputReceipt.turn_id == current.id))
-            if receipt is not None and receipt.source in {"peer_connect", "secret_grant", "secret_change"}:
+            if receipt is not None and receipt.source in {"peer_connect", "secret_grant", "secret_change", "connection_grant"}:
                 # A host continuation retains its actual human origin. Its
                 # system message must not manufacture a fresh input allowance.
                 await self.bot_execution.saved(db, current)

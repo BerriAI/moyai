@@ -64,6 +64,7 @@ import { BotQuestions } from "./bots/bot-questions"
 import "./bots/bot-questions.css"
 import { ProductCredentialRequest } from "./messages/product-credentials"
 import { BotPersonalAccessRequests } from "./bots/bot-personal-access"
+import { BotConnectionRequests } from "./bots/bot-connection-decisions"
 import { BotSecretChangeRequests } from "./bots/bot-secret-changes"
 import { DotFollowing, DotWelcome, usePersonalDot } from "./messages/personal-dot"
 import type { DotView } from "./generated/api"
@@ -828,6 +829,7 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, for
           {session.status === "waiting" && !view.can_answer && !view.pending && <p className="notice">Waiting for the original requester’s response. New messages will be queued.</p>}
           {isBot && <BotPeerResponses key={`${me.user.id}:${id}`} sessionId={id} />}
           {view.bot?.role === "coordinator" && <BotQuestions key={`${authorityKey}:${connectionVersion}:${me.user.id}:${id}`} sessionId={id} onDone={load} />}
+          {view.bot?.role === "coordinator" && <BotConnectionRequests key={`${authorityKey}:${me.user.id}:${id}:accounts`} sessionId={id} />}
           {me.product_mode === "existing" && view.bot?.role === "coordinator" && <BotPersonalAccessRequests key={`${authorityKey}:${me.user.id}:${id}`} sessionId={id} />}
           {me.product_mode === "existing" && view.bot?.role === "coordinator" && view.bot.bot.permissions.can_configure &&
             <BotSecretChangeRequests key={`${authorityKey}:${me.user.id}:${id}:keys`} botId={view.bot.bot.id} sessionId={id} onChanged={load} />}

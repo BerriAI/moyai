@@ -184,9 +184,13 @@ class BotScheduleProposals:
             # Stop can settle a completed turn's proposal while we wait for
             # the Session fence. Its closure must survive a later new input.
             await db.refresh(event)
-            current = self._load(event)
-            if current.state != "pending":
-                return current
+            value = self._load(event)
+            if value.state != "pending":
+                return value
+            # Bot/Session fences can wait past the saved decision's deadline.
+            # Judge the refreshed proposal only after those waits have ended.
+            if datetime.fromisoformat(value.expires_at) <= datetime.now(UTC):
+                return self._close(event, value, "stale", "This proposal expired. Request a new proposal.")
             # authorize refreshes and locks Bot. Never rely on the earlier
             # unlocked revision if configuration changed while taking fences.
             if bot.revision != value.bot_revision:

@@ -5694,6 +5694,10 @@
             "title": "Bot Id",
             "type": "string"
           },
+          "bot_name": {
+            "title": "Bot Name",
+            "type": "string"
+          },
           "can_revoke": {
             "title": "Can Revoke",
             "type": "boolean"
@@ -5759,6 +5763,7 @@
         "required": [
           "id",
           "bot_id",
+          "bot_name",
           "connection_id",
           "name",
           "kind",
@@ -5838,6 +5843,488 @@
           "connection_revision"
         ],
         "title": "BotConnectionAdd",
+        "type": "object"
+      },
+      "BotConnectionChoice": {
+        "additionalProperties": false,
+        "properties": {
+          "account": {
+            "title": "Account",
+            "type": "string"
+          },
+          "allowed_tools": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Allowed Tools"
+          },
+          "endpoint": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Endpoint"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "github",
+              "gitlab",
+              "linear",
+              "notion",
+              "slack",
+              "mcp",
+              "litellm",
+              "gmail",
+              "google_calendar"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "read_only": {
+            "title": "Read Only",
+            "type": "boolean"
+          },
+          "require_approval": {
+            "title": "Require Approval",
+            "type": "boolean"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "revision",
+          "name",
+          "kind",
+          "account",
+          "endpoint",
+          "read_only",
+          "require_approval",
+          "allowed_tools"
+        ],
+        "title": "BotConnectionChoice",
+        "type": "object"
+      },
+      "BotConnectionDecisionInput": {
+        "additionalProperties": false,
+        "properties": {
+          "decision": {
+            "discriminator": {
+              "mapping": {
+                "decline": "#/components/schemas/BotConnectionDeclineDecision",
+                "grant": "#/components/schemas/BotConnectionGiveDecision",
+                "remove": "#/components/schemas/BotConnectionRemoveDecision"
+              },
+              "propertyName": "action"
+            },
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/BotConnectionGiveDecision"
+              },
+              {
+                "$ref": "#/components/schemas/BotConnectionRemoveDecision"
+              },
+              {
+                "$ref": "#/components/schemas/BotConnectionDeclineDecision"
+              }
+            ],
+            "title": "Decision"
+          }
+        },
+        "required": [
+          "decision"
+        ],
+        "title": "BotConnectionDecisionInput",
+        "type": "object"
+      },
+      "BotConnectionDecisionPage": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/BotConnectionDecisionView"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          }
+        },
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "title": "BotConnectionDecisionPage",
+        "type": "object"
+      },
+      "BotConnectionDecisionView": {
+        "additionalProperties": false,
+        "properties": {
+          "bot_id": {
+            "title": "Bot Id",
+            "type": "string"
+          },
+          "bot_name": {
+            "title": "Bot Name",
+            "type": "string"
+          },
+          "bot_revision": {
+            "title": "Bot Revision",
+            "type": "integer"
+          },
+          "can_decide": {
+            "title": "Can Decide",
+            "type": "boolean"
+          },
+          "choices": {
+            "items": {
+              "$ref": "#/components/schemas/BotConnectionChoice"
+            },
+            "title": "Choices",
+            "type": "array"
+          },
+          "choices_truncated": {
+            "title": "Choices Truncated",
+            "type": "boolean"
+          },
+          "expires_at": {
+            "title": "Expires At",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "integer"
+          },
+          "request": {
+            "discriminator": {
+              "mapping": {
+                "grant": "#/components/schemas/BotConnectionGrantRequest",
+                "remove": "#/components/schemas/BotConnectionRemoveRequest"
+              },
+              "propertyName": "action"
+            },
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/BotConnectionGrantRequest"
+              },
+              {
+                "$ref": "#/components/schemas/BotConnectionRemoveRequest"
+              }
+            ],
+            "title": "Request"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          },
+          "slack_required": {
+            "title": "Slack Required",
+            "type": "boolean"
+          },
+          "state": {
+            "enum": [
+              "pending",
+              "ready",
+              "applied",
+              "declined",
+              "stale"
+            ],
+            "title": "State",
+            "type": "string"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "target": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BotConnectionAccess"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "bot_id",
+          "bot_name",
+          "bot_revision",
+          "revision",
+          "request",
+          "state",
+          "status",
+          "expires_at",
+          "slack_required",
+          "can_decide",
+          "choices",
+          "choices_truncated",
+          "target"
+        ],
+        "title": "BotConnectionDecisionView",
+        "type": "object"
+      },
+      "BotConnectionDeclineDecision": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "const": "decline",
+            "default": "decline",
+            "title": "Action",
+            "type": "string"
+          },
+          "revision": {
+            "minimum": 1.0,
+            "title": "Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "revision"
+        ],
+        "title": "BotConnectionDeclineDecision",
+        "type": "object"
+      },
+      "BotConnectionGiveDecision": {
+        "additionalProperties": false,
+        "properties": {
+          "acknowledge_access": {
+            "default": false,
+            "title": "Acknowledge Access",
+            "type": "boolean"
+          },
+          "action": {
+            "const": "grant",
+            "default": "grant",
+            "title": "Action",
+            "type": "string"
+          },
+          "allowed_tools": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 200,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Allowed Tools"
+          },
+          "bot_revision": {
+            "minimum": 1.0,
+            "title": "Bot Revision",
+            "type": "integer"
+          },
+          "connection_id": {
+            "maxLength": 36,
+            "minLength": 1,
+            "title": "Connection Id",
+            "type": "string"
+          },
+          "connection_revision": {
+            "minimum": 1.0,
+            "title": "Connection Revision",
+            "type": "integer"
+          },
+          "read_only": {
+            "default": true,
+            "title": "Read Only",
+            "type": "boolean"
+          },
+          "require_approval": {
+            "default": true,
+            "title": "Require Approval",
+            "type": "boolean"
+          },
+          "revision": {
+            "minimum": 1.0,
+            "title": "Revision",
+            "type": "integer"
+          },
+          "slack_allowed": {
+            "default": false,
+            "title": "Slack Allowed",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "revision",
+          "connection_id",
+          "connection_revision",
+          "bot_revision"
+        ],
+        "title": "BotConnectionGiveDecision",
+        "type": "object"
+      },
+      "BotConnectionGrantRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "const": "grant",
+            "default": "grant",
+            "title": "Action",
+            "type": "string"
+          },
+          "connection_id": {
+            "anyOf": [
+              {
+                "maxLength": 36,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Connection Id"
+          },
+          "kind": {
+            "enum": [
+              "github",
+              "gitlab",
+              "linear",
+              "notion",
+              "slack",
+              "mcp",
+              "litellm",
+              "gmail",
+              "google_calendar"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "reason": {
+            "maxLength": 2000,
+            "minLength": 1,
+            "title": "Reason",
+            "type": "string"
+          }
+        },
+        "required": [
+          "action",
+          "kind",
+          "reason",
+          "connection_id"
+        ],
+        "title": "BotConnectionGrantRequest",
+        "type": "object"
+      },
+      "BotConnectionRemoveDecision": {
+        "additionalProperties": false,
+        "properties": {
+          "acknowledge_removal": {
+            "title": "Acknowledge Removal",
+            "type": "boolean"
+          },
+          "action": {
+            "const": "remove",
+            "default": "remove",
+            "title": "Action",
+            "type": "string"
+          },
+          "bot_revision": {
+            "minimum": 1.0,
+            "title": "Bot Revision",
+            "type": "integer"
+          },
+          "grant_id": {
+            "maxLength": 36,
+            "minLength": 1,
+            "title": "Grant Id",
+            "type": "string"
+          },
+          "grant_revision": {
+            "minimum": 1.0,
+            "title": "Grant Revision",
+            "type": "integer"
+          },
+          "revision": {
+            "minimum": 1.0,
+            "title": "Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "revision",
+          "bot_revision",
+          "grant_id",
+          "grant_revision",
+          "acknowledge_removal"
+        ],
+        "title": "BotConnectionRemoveDecision",
+        "type": "object"
+      },
+      "BotConnectionRemoveRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "const": "remove",
+            "default": "remove",
+            "title": "Action",
+            "type": "string"
+          },
+          "grant_id": {
+            "maxLength": 36,
+            "minLength": 1,
+            "title": "Grant Id",
+            "type": "string"
+          },
+          "grant_revision": {
+            "minimum": 1.0,
+            "title": "Grant Revision",
+            "type": "integer"
+          },
+          "reason": {
+            "maxLength": 2000,
+            "minLength": 1,
+            "title": "Reason",
+            "type": "string"
+          }
+        },
+        "required": [
+          "action",
+          "grant_id",
+          "grant_revision",
+          "reason"
+        ],
+        "title": "BotConnectionRemoveRequest",
         "type": "object"
       },
       "BotConnectionRemoved": {
@@ -28394,6 +28881,172 @@
           }
         },
         "summary": "Access Notifications"
+      }
+    },
+    "/api/bot-connection-decisions": {
+      "get": {
+        "operationId": "listBotConnectionDecisions",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "before",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Before"
+            }
+          },
+          {
+            "in": "query",
+            "name": "session_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Session Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 20,
+              "maximum": 50,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotConnectionDecisionPage"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Listing"
+      }
+    },
+    "/api/bot-connection-decisions/{request_id}": {
+      "get": {
+        "operationId": "getBotConnectionDecision",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "request_id",
+            "required": true,
+            "schema": {
+              "minimum": 1,
+              "title": "Request Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotConnectionDecisionView"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Review"
+      }
+    },
+    "/api/bot-connection-decisions/{request_id}/decide": {
+      "post": {
+        "operationId": "decideBotConnectionDecision",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "request_id",
+            "required": true,
+            "schema": {
+              "minimum": 1,
+              "title": "Request Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BotConnectionDecisionInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotConnectionDecisionView"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Decide"
       }
     },
     "/api/bot-connections/given": {

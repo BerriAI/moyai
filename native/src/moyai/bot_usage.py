@@ -77,6 +77,10 @@ class BotBudgetReached(PermissionError):
     """Safe for all senders; reveals neither prices nor the creator's limit."""
 
 
+class BotPricesPending(BotBudgetReached):
+    """Final usage receipts are missing; retained inputs can retry after reconciliation."""
+
+
 def month(clock: datetime) -> ReportRange:
     start = clock.astimezone(UTC).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
     end = start.replace(year=start.year + 1, month=1) if start.month == 12 else start.replace(month=start.month + 1)
@@ -229,4 +233,4 @@ class BotUsageService:
         if (spent or Decimal(0)) >= Decimal(budget.limit_usd):
             raise BotBudgetReached("This bot reached its monthly model spending limit. Its creator or an administrator can raise it.")
         if unsettled:
-            raise BotBudgetReached("This bot is waiting for final model prices before it can spend more. Try again after usage is reconciled.")
+            raise BotPricesPending("This bot is waiting for final model prices before it can spend more. Try again after usage is reconciled.")

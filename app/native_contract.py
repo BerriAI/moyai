@@ -9,10 +9,10 @@ import hashlib
 import re
 
 CORE_IDENTITY = "pydantic-v1"
-# Connector receipts preserve uncertainty across terminal turns and reopen human
-# review as review_required after late evidence. Protocol-26 readers/claims ignore
-# that state, so every native role must retire before this contract is activated.
-NATIVE_PROTOCOL_REVISION = 27
+# Shared-bot decisions persist their originating execution mode and account
+# consent creates attributed continuation receipts. Older workers do not inherit
+# that mode or dispatch these intents. Retire every old role before activation.
+NATIVE_PROTOCOL_REVISION = 28
 FRAMEWORK_VERSIONS = {
     "pydantic-ai": "2.55.0",
     "pydantic-ai-harness": "0.55.0",

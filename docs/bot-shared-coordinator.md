@@ -36,6 +36,31 @@ Preparation retains shared messages after an account change, rebuilding the SDK
 conversation without old deferred requests or workflow state. Current grant
 checks remain separate from historical messages.
 
+## Questions and configuration decisions
+
+Fresh shared-bot inputs select `RunScope.bot_clarifications` through
+`moyai-bot-clarifications-v1` in the existing `TurnWorkflow`. A required question
+releases the coordinator after result and workspace settlement. Its encrypted
+Event retains the original requester, question and source authority while other
+senders continue using the shared conversation. A validated answer queues a
+fresh attributed `answer` input against current history, retaining the original
+resource ceiling and connector-budget lineage. It does not restore the older
+conversation snapshot.
+
+Exact-action approvals stay in managed children. Typed schedule/peer proposals,
+personal secret access, bot-owned secret changes and
+[account consent/removal](bot-account-consent.md) use their domain review
+permissions. Configuration consent cannot approve a provider action.
+Output tools for account/secret/private-peer requests end the SDK step normally;
+they do not pin a deferred approval in the coordinator.
+
+Account consent reuses the encrypted Event and existing routing index,
+`BotResources` and `BotConfigurationDispatch`. After accepted source completion
+and settled work, the grant and a fresh input commit together. The input keeps
+the original actor, payer, source and budget while loading current history.
+Removal calls canonical revocation and creates no continuation. These are typed
+domain transactions, not an additional engine, ledger or credential path.
+
 ## Slack routing
 
 `BotSlackSubscription` represents an installed Slack app's channel and thread.
@@ -61,8 +86,28 @@ Schema v53 adds three tables through both the offline migration registry and a
 frozen online expansion. It does not union old transcripts, change historical
 plan identities or backfill existing bots.
 
+The `False` clarification default is retained for old payloads. Marker-absent
+histories retain their original behavior; a legacy SDK approval continuation
+inherits its original mode even in a new workflow, and restored checkpoints keep
+their saved mode. Native protocol 28 requires retirement of incompatible API,
+worker, broker and coordinator owners before cutover. Rollback also requires
+settling/cancelling incompatible pending work and retiring its workflows and
+checkpoints under [the deployment procedure](pydantic-deployment.md).
+
 Regression coverage exercises queue serialization and retries, web/Slack
 history reuse, source-specific account permissions, revocation, independent
 bots, source-bound controls, approval continuation, child ownership after
 restart, and unchanged historical receipt defaults. SDK transport fixtures are
 supplementary; actual baseline/final application proof is required for delivery.
+
+Final live proof on frozen runtime `6ca6fa03` passed: baseline questions held
+the shared session and queued the second sender; the final detached question
+allowed that sender to finish first. The answer used `CURRENT_OTHER_SENDER_742`
+from current history and displayed `Launch color: Blue`. Real account consent
+and UI revocation after membership loss also passed, as did a legacy approval
+continued after replacement of all runtime roles.
+
+The [audit evidence status](bots-architecture-audit.md#activation-and-evidence-status)
+records exact revisions, runtime source equivalence and artifacts. Live Slack
+activation, actual GitHub creation and analytics proof, and production
+cutover/rollback remain unqualified.

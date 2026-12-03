@@ -1,12 +1,13 @@
 """Coordinator decision transactions; supplementary proof, not live-provider E2E."""
 
 import asyncio
+import json
 from dataclasses import replace
 
 import pytest
 from fastapi import HTTPException
 from pydantic import TypeAdapter
-from pydantic_ai import Conversation, ConversationTypeAdapter, DeferredToolRequests
+from pydantic_ai import Conversation, ConversationTypeAdapter, DeferredToolRequests, DeferredToolResults
 from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, ToolCallPart, UserPromptPart
 from sqlalchemy import select, update
 from test_bot_execution import share
@@ -16,8 +17,10 @@ from test_delegated_sessions import finish
 from moyai.bot_clarifications import ANSWERED, CANCELLED, HELD, PENDING, BotClarifications, Clarification
 from moyai.bot_contracts import BotControl
 from moyai.bot_execution_models import BotInputReceipt
-from moyai.contracts import NewMessage, PreparedTurn
-from moyai.models import Event, Message, Session, Turn, User
+from moyai.contracts import ApprovalReply, NewMessage, PreparedTurn
+from moyai.deferred_answers import answer_results
+from moyai.message_sources import memory_text
+from moyai.models import Event, Message, MessageSource, Session, Turn, User
 from moyai.questions import expire_optional_questions, text_results
 
 
@@ -112,6 +115,59 @@ async def test_question_releases_session_and_answer_uses_current_history_and_ori
     async with runtime.database.sessions() as db:
         receipt = await db.get(BotInputReceipt, context.scope.bot.input_id)
         assert receipt.source == "answer" and receipt.parent_turn_id == original.id
+    public = await runtime.database.messages(actor, answer.session_id)
+    assert next(row["content"] for row in public if row["turn_id"] == answer.id) == "Color: Blue"
+
+
+@pytest.mark.parametrize("mode", ["selected", "custom", "multiple", "declined"])
+async def test_answer_transcript_keeps_sdk_details_in_model_input_only(runtime, actor, mode):
+    extra = ToolCallPart("ask_user_question", {"questions": [{
+        "header": "Color", "question": "Which badge colors?", "multi_select": True,
+        "options": [{"label": "Gold"}, {"label": "Green"}],
+    }, {
+        "header": "Reason", "question": "Why these colors?",
+        "options": [{"label": "Brand"}, {"label": "Contrast"}],
+    }]}, tool_call_id="badge") if mode == "multiple" else None
+    _, original, _, pending = await question(runtime, actor, extra=extra)
+    response = (
+        {"cancelled": True} if mode == "declined" else
+        {"answers": [{"header": "Color", "custom_answer": "Blue, with a silver border."}]} if mode == "custom" else
+        {"answers": [{"header": "Color", "selected": ["Blue"]}]}
+    )
+    body = ApprovalReply(turn_id=original.id, request_key="answer", answers={"color": response})
+    if mode == "multiple":
+        body.answers["badge"] = {"answers": [
+            {"header": "Color", "selected": ["Gold", "Green"]},
+            {"header": "Reason", "custom_answer": "Matches the launch.\nKeep the existing design."},
+        ]}
+    results = TypeAdapter(DeferredToolResults).dump_python(answer_results(pending, body), mode="json")
+    answer = await runtime.database.resume(actor, original.session_id, original.id, body.request_key, results)
+    expected = {
+        "selected": "Color: Blue",
+        "custom": "Color: Blue, with a silver border.",
+        "multiple": "Color: Blue\nColor: Gold, Green\nReason: Matches the launch.\nKeep the existing design.",
+        "declined": "Declined to answer.",
+    }[mode]
+    public = await runtime.database.messages(actor, answer.session_id)
+    displayed = next(row for row in public if row["turn_id"] == answer.id)
+    assert displayed["content"] == expected and displayed["role"] == "user"
+    assert displayed["is_self"] and displayed["author_name"] == actor.display_name
+    prompt = runtime.security.unseal(answer.prompt).decode()
+    context = json.loads(prompt.split("\n", 1)[1])
+    assert context["request_turn_id"] == original.id and context["answers"] == results
+    assert [call["tool_call_id"] for call in context["questions"]["calls"]] == [
+        call.tool_call_id for call in pending.calls
+    ]
+    async with runtime.database.sessions() as db:
+        message = await db.scalar(select(Message).where(Message.turn_id == answer.id))
+        source = await db.get(MessageSource, message.identity)
+        assert message.author_id == actor.id and source.kind == "web"
+        assert await memory_text(runtime.database, db, message) == expected
+    assert (await runtime.database.resume(
+        actor, original.session_id, original.id, body.request_key, results,
+    )).id == answer.id
+    assert len([row for row in await runtime.database.messages(actor, answer.session_id)
+                if row["turn_id"] == answer.id]) == 1
 
 
 async def test_duplicate_answers_apply_once_and_changed_or_stale_answers_fail(runtime, actor):
@@ -193,6 +249,70 @@ async def test_legacy_and_mixed_deferred_requests_keep_the_existing_lifetime(run
         assert session.active_turn == original.id and session.status == "waiting"
 
 
+@pytest.mark.parametrize("mode", [None, False, True], ids=["old-payload", "legacy", "activated"])
+@pytest.mark.parametrize("cached", [False, True])
+async def test_approval_preparation_inherits_only_the_verified_original_mode(runtime, actor, mode, cached):
+    _, original, _, _ = await question(
+        runtime, actor, enabled=bool(mode), extra=ToolCallPart("write_file", {}, tool_call_id="approval"),
+    )
+    if mode is None:
+        async with runtime.database.sessions.begin() as db:
+            source = await db.get(Turn, original.id)
+            data = json.loads(runtime.security.unseal(source.preparation))
+            data["scope"].pop("bot_clarifications")
+            source.preparation = runtime.security.seal(data)
+    answer = await runtime.database.resume(
+        actor, original.session_id, original.id, "answer",
+        {"calls": {"color": "Blue"}, "approvals": {"approval": True}},
+    )
+    assert answer.parent_turn is None
+    assert (await runtime.database.claim_next()).id == answer.id
+    if cached:
+        prepared = await runtime.admission.prepare(answer.id)
+        # A previously prepared continuation is still checked against the
+        # immutable source decision, including an old writer's False default.
+        prepared.scope.bot_clarifications = not bool(mode)
+        async with runtime.database.sessions.begin() as db:
+            (await db.get(Turn, answer.id)).preparation = runtime.security.seal(
+                TypeAdapter(PreparedTurn).dump_json(prepared),
+            )
+    result = await runtime.admission.prepare(answer.id)
+    assert result.scope.bot_clarifications is bool(mode)
+    async with runtime.database.sessions() as db:
+        saved = await db.get(Turn, answer.id)
+        assert TypeAdapter(PreparedTurn).validate_json(
+            runtime.security.unseal(saved.preparation),
+        ).scope.bot_clarifications is bool(mode)
+
+
+@pytest.mark.parametrize("corruption", ["parent_receipt", "missing_preparation", "prepared_turn", "prepared_actor"])
+async def test_approval_mode_cannot_be_inherited_from_unverified_ancestry(runtime, actor, corruption):
+    _, original, prepared, _ = await question(
+        runtime, actor, enabled=True, extra=ToolCallPart("write_file", {}, tool_call_id="approval"),
+    )
+    answer = await runtime.database.resume(
+        actor, original.session_id, original.id, "answer",
+        {"calls": {"color": "Blue"}, "approvals": {"approval": True}},
+    )
+    assert (await runtime.database.claim_next()).id == answer.id
+    await runtime.admission.prepare(answer.id)  # Corruption cannot bypass checks via the cache.
+    async with runtime.database.sessions.begin() as db:
+        source = await db.get(Turn, original.id)
+        if corruption == "parent_receipt":
+            (await db.get(BotInputReceipt, prepared.scope.bot.input_id)).turn_id = None
+        elif corruption == "missing_preparation":
+            source.preparation = None
+        else:
+            saved = TypeAdapter(PreparedTurn).validate_json(runtime.security.unseal(source.preparation))
+            if corruption == "prepared_turn":
+                saved.scope.turn_id = answer.id
+            else:
+                saved.scope.actor_id = "another-requester"
+            source.preparation = runtime.security.seal(TypeAdapter(PreparedTurn).dump_json(saved))
+    with pytest.raises(PermissionError, match="ancestry|preparation"):
+        await runtime.admission.prepare(answer.id)
+
+
 @pytest.mark.parametrize("stop", [False, True])
 async def test_checkpoint_must_settle_before_question_releases_the_session(runtime, actor, stop):
     _, original, _, _ = await question(runtime, actor, checkpoint=True)
@@ -249,11 +369,56 @@ async def test_optional_deadline_is_a_new_attributed_input_without_claiming_a_hu
         answer = await db.get(Turn, value.answer_turn_id)
         messages = list(await db.scalars(select(Message).where(Message.turn_id == answer.id)))
         assert len(messages) == 1 and messages[0].role == "system" and messages[0].author_id is None
+        assert runtime.security.unseal(messages[0].content).decode() == "The optional question expired without an answer."
         assert "expired without a human answer" in runtime.security.unseal(answer.prompt).decode()
         assert not answer.deferred_results
     await runtime.database.claim_next()
     context = await runtime.admission.prepare(answer.id)
     assert context.scope.actor_id == actor.id and answer.connector_budget_root == original.id
+
+
+@pytest.mark.parametrize("action", ["answer", "cancel", "stop"])
+async def test_optional_expiration_and_human_resolution_have_one_durable_outcome(runtime, actor, action):
+    from test_questions import expire_deadline
+
+    _, original, _, pending = await question(runtime, actor, optional=True)
+    await expire_deadline(runtime, original)
+
+    async def human():
+        if action == "answer":
+            await runtime.database.resume(
+                actor, original.session_id, original.id, "human-answer", text_results(pending, "Blue"),
+            )
+        elif action == "cancel":
+            async with runtime.database._admission_session(None) as db:
+                await BotClarifications(runtime.database).cancel(db, actor, await db.get(Turn, original.id))
+        else:
+            await runtime.database.stop(actor, original.session_id)
+
+    results = await asyncio.gather(expire_optional_questions(runtime.database), human(), return_exceptions=True)
+    for result in results:
+        if isinstance(result, BaseException):
+            assert isinstance(result, HTTPException) and result.status_code == 409
+    row = await marker(runtime, original)
+    value = Clarification.model_validate_json(runtime.security.unseal(row.content))
+    async with runtime.database.sessions() as db:
+        inputs = list(await db.scalars(select(BotInputReceipt).where(
+            BotInputReceipt.parent_turn_id == original.id, BotInputReceipt.source == "answer",
+        )))
+        if row.kind == ANSWERED:
+            assert len(inputs) == 1 and inputs[0].turn_id == value.answer_turn_id
+            message = await db.scalar(select(Message).where(Message.identity == f"user:{value.answer_turn_id}"))
+            if value.resolution == "expired":
+                assert message.role == "system" and message.author_id is None
+            else:
+                assert action == "answer" and message.role == "user" and message.author_id == actor.id
+        else:
+            assert row.kind == CANCELLED and inputs == [] and value.answer_turn_id is None
+        if action == "stop":
+            session = await db.get(Session, original.session_id)
+            assert session.status == "stopped" and session.active_turn is None
+            if inputs:
+                assert (await db.get(Turn, inputs[0].turn_id)).status == "stopped"
 
 
 async def test_superseding_answer_cannot_reuse_another_pending_question(runtime, actor):

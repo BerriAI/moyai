@@ -73,8 +73,8 @@ class RunScope:
     # Old histories retain the generic parent/child lifetime.
     bot_coordinator_events: bool = False
     bot_progress_coalescing: bool = False
-    # Staged runtime contract; not enabled by workflows until every input
-    # surface supports pending coordinator decisions and their cancellation.
+    # Selected by the workflow for fresh shared-bot input. Deferred decisions
+    # inherit their original mode; old payloads and checkpoints retain False.
     bot_clarifications: bool = False
     goal_generation: int | None = None
     responsibility_id: str | None = None

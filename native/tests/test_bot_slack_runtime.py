@@ -77,11 +77,12 @@ async def test_retry_survives_recreation_and_unavailable_input_does_not_starve_n
 async def test_invalid_command_receives_source_safe_notice_and_unknown_sender_is_silent(
     runtime, bot_slack, slack_sdk,
 ):
-    await waiting(runtime, bot_slack)
-    bad = await intake(runtime.database, bot_slack.bot_id, control("answer bogus Blue"))
+    turn, _ = await waiting(runtime, bot_slack)
+    bad = await intake(runtime.database, bot_slack.bot_id, control(f"answer {turn.id} {{}}"))
     unknown = await intake(runtime.database, bot_slack.bot_id, control(
         "status", 2, user="UUNKNOWN",
     ))
+    unknown_target = await intake(runtime.database, bot_slack.bot_id, control("answer bogus Blue", 3))
     service = BotSlackRuntime(runtime)
     await service.inputs()
     await service.outputs()
@@ -91,7 +92,32 @@ async def test_invalid_command_receives_source_safe_notice_and_unknown_sender_is
     async with runtime.database.sessions() as db:
         assert (await db.get(SlackInbox, bad)).status == "bot_rejected"
         assert (await db.get(SlackInbox, unknown)).status == "bot_rejected"
+        assert (await db.get(SlackInbox, unknown_target)).status == "bot_rejected"
+        receipt, = list(await db.scalars(select(Event).where(Event.kind == "bot_slack_rejected")))
+        assert receipt.turn_id == turn.id
         assert len(list(await db.scalars(select(Turn)))) == 1
+
+
+async def test_invalid_child_command_notice_keeps_exact_child_receipt_and_parent_running(
+    runtime, bot_slack, slack_sdk,
+):
+    root, _, child = await waiting_child(runtime, bot_slack)
+    key = await intake(runtime.database, bot_slack.bot_id, control(f"answer {child.id} {{}}"))
+    service = BotSlackRuntime(runtime)
+    await service.inputs()
+    async with runtime.database.sessions() as db:
+        receipt, = list(await db.scalars(select(Event).where(Event.kind == "bot_slack_rejected")))
+        assert (receipt.turn_id, receipt.session_id) == (child.id, child.session_id)
+        assert (await db.get(SlackInbox, key)).status == "bot_rejected"
+        assert (await db.get(Turn, root.id)).status == "running"
+        assert (await db.get(Turn, child.id)).status == "waiting"
+        assert len(list(await db.scalars(select(Turn)))) == 2
+    await service.outputs()
+    await unthrottle(runtime)
+    await service.outputs()
+    notices = [row for row in slack_sdk.messages if "couldn't apply" in row["text"]]
+    assert len(notices) == 1
+    assert (notices[0]["channel"], notices[0]["thread_ts"]) == ("CPUBLIC1", "1795900000.000001")
 
 
 async def test_active_child_keeps_original_source_scheduled_after_parent_completes(runtime, bot_slack):

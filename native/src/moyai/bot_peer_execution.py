@@ -17,6 +17,7 @@ from .bot_authority import BotExecutionAuthority, BotPeerAuthority, BotPeerSourc
 from .bot_contracts import BotWorkList
 from .bot_execution import AUTHORITY
 from .bot_execution_models import BotInputReceipt, BotSession, BotTurnAuthority
+from .bot_input_ancestry import input_for_turn
 from .bot_models import Bot
 from .bot_peer_contracts import (
     BotPeerAvailable,
@@ -199,7 +200,7 @@ class BotPeerExecution:
     async def result(self, scope: RunScope, target_id: str, turn_id: str) -> BotPeerResult:
         """Read only this source task's admitted input, never a later human turn."""
         async with self.database.sessions.begin() as db:
-            await self._source(db, scope)
+            source, _ = await self._source(db, scope)
             target, _ = await self._target(db, scope, target_id)
             receipt = await db.scalar(select(BotInputReceipt).where(
                 BotInputReceipt.bot_id == target.id, BotInputReceipt.turn_id == turn_id,
@@ -209,16 +210,29 @@ class BotPeerExecution:
             turn = await db.get(Turn, turn_id) if receipt else None
             if turn is None:
                 raise HTTPException(404, "No peer message belongs to this source task.")
-            # Follow only native approval continuations, never a later human
-            # message in the shared coordinator or a generated child task.
+            # Follow attributed decisions only. Validate every intermediate
+            # answer's committed receipt, not just the last turn's authority.
+            seen: set[str] = set()
             for _ in range(100):
+                if turn.id in seen:
+                    raise PermissionError("The peer message's decision ancestry repeats.")
+                seen.add(turn.id)
+                turn, _ = await input_for_turn(db, turn.id, bot_id=target.id, sender_id=scope.actor_id)
+                checked = await self.database.bot_execution.authorize(db, turn)
+                if (
+                    checked is None or checked[0].bot_id != target.id or checked[0].peer is None
+                    or checked[0].peer.source_bot_id != source.id
+                    or checked[0].peer.source_turn_id != scope.turn_id
+                ):
+                    raise PermissionError("The peer result lost its original source authority.")
                 if turn.status != "resumed":
                     break
                 following = await db.scalar(select(Turn).join(
                     BotInputReceipt, BotInputReceipt.turn_id == Turn.id,
                 ).where(
-                    BotInputReceipt.source == "approval", BotInputReceipt.parent_turn_id == turn.id,
-                    BotInputReceipt.bot_id == target.id, Turn.actor_id == scope.actor_id,
+                    BotInputReceipt.source.in_(("approval", "answer")), BotInputReceipt.parent_turn_id == turn.id,
+                    BotInputReceipt.bot_id == target.id, BotInputReceipt.sender_id == scope.actor_id,
+                    Turn.actor_id == scope.actor_id,
                     Turn.session_id == turn.session_id,
                 ))
                 if following is None:
@@ -226,7 +240,6 @@ class BotPeerExecution:
                 turn = following
             else:
                 raise HTTPException(409, "This peer task has too many continuations. Inspect its conversation.")
-            await self.database.bot_execution.authorize(db, turn)
             if turn.status in {"queued", "starting"}:
                 status = "queued"
             elif turn.status in {"running", "saving"}:
