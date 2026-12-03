@@ -265,14 +265,19 @@ class Authority(AbstractCapability[RunScope]):
 
     def get_model_settings(self):
         def for_request(ctx: RunContext[RunScope]) -> OpenAIResponsesModelSettings:
-            return OpenAIResponsesModelSettings(
-                openai_user=ctx.deps.actor_id,
+            settings = OpenAIResponsesModelSettings(
                 extra_body={"metadata": {
                     "moyai_session_id": ctx.deps.session_id,
                     "moyai_turn_id": ctx.deps.turn_id,
                     "moyai_run_id": ctx.run_id,
                 }},
             )
+            # Connected requests derive user identity exclusively from the
+            # original Gateway grant; client-supplied identity is rejected.
+            grant = ctx.deps.product_grant
+            if grant is None or grant.connected is None:
+                settings["openai_user"] = ctx.deps.actor_id
+            return settings
         return for_request
 
     @durable_operation("check")

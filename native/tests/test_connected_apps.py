@@ -572,6 +572,78 @@ async def test_history_search_and_paging_cannot_cross_team_context(runtime, acto
     assert service.history is service.files is service.continuations is None
 
 
+async def test_connected_turn_preparation_allows_native_but_rejects_imported_history(runtime, actor):
+    from moyai.continuations.product_continuation import prepare_product_turn
+    from moyai.continuations.product_continuation_models import ProductContinuation
+    from moyai.contracts import NewMessage, NewSession
+
+    session = await runtime.database.create_session(actor, NewSession(visibility="private"))
+    turn = await runtime.admission.submit(actor, session.id, NewMessage(prompt="Hello", request_key="prepare-connected"))
+    await runtime.database.claim_next()
+    prepared = await runtime.database.admission.prepare(turn.id)
+    runtime.settings.gateway_connection_mode = "connected"
+    assert await prepare_product_turn(runtime, prepared) is prepared
+    async with runtime.database.sessions.begin() as db:
+        db.add(ProductContinuation(
+            source_schema="legacy", source_session_id="a" * 32, native_session_id=session.id,
+            source_owner_id=actor.id, initiated_by=actor.id, source_fingerprint="a" * 64,
+            history="", history_count=0, imported_count=0, workspace="",
+            workspace_fingerprint="b" * 64, first_turn_id=turn.id,
+        ))
+    with pytest.raises(PermissionError, match="Legacy history"):
+        await prepare_product_turn(runtime, prepared)
+
+
+async def test_model_broker_envelope_roundtrips_original_connected_binding(runtime):
+    from types import SimpleNamespace
+
+    from moyai.contracts import RunScope
+    from moyai.inference_usage import InferenceActivity, UsageCapture
+    from moyai.product_grant import ProductGrant
+    from moyai.product_inference_routes import _verify, broker_request
+
+    binding = Binding(session_id=uuid4(), grant_id=uuid4(), context_id="a" * 64, revision=1)
+    scope = RunScope(
+        session_id="chat", turn_id="turn", actor_id="user", model="alias",
+        product_grant=ProductGrant("user", "authority", binding),
+    )
+    service = SimpleNamespace(settings=SimpleNamespace(
+        session_secret="synthetic-broker-secret", litellm_api_base=BASE + "/v1",
+        broker_base_url="https://moyai.example.test/prefix", cloudflare_access_client_id="",
+    ))
+    activity = InferenceActivity(runtime.database, scope, "request/1", logical_identity="request", requests=1)
+    original = httpx.Request("POST", BASE + "/v1/responses", json={"model": "alias", "input": "Hello"})
+    signed = broker_request(service, original, UsageCapture(activity, "f" * 64, original))
+    restored, identity, logical, ordinal, _ = _verify(
+        service, signed.headers["authorization"], "responses", original.content,
+    )
+    assert restored.product_grant.connected == binding
+    assert (identity, logical, ordinal) == ("request/1", "request", 1)
+    assert signed.content == original.content
+
+
+@pytest.mark.parametrize("connected", [False, True])
+def test_model_settings_preserve_correlation_without_overriding_connected_identity(runtime, connected):
+    from types import SimpleNamespace
+
+    from moyai.agent import Authority
+    from moyai.contracts import RunScope
+    from moyai.product_grant import ProductGrant
+
+    binding = Binding(session_id=uuid4(), grant_id=uuid4(), context_id="a" * 64, revision=1) if connected else None
+    scope = RunScope(
+        session_id="chat", turn_id="turn", actor_id="user", model="alias",
+        product_grant=ProductGrant("user", "authority", binding),
+    )
+    settings = Authority(runtime.database).get_model_settings()(SimpleNamespace(deps=scope, run_id="run"))
+    assert ("openai_user" in settings) is not connected
+    if not connected:
+        assert settings["openai_user"] == "user"
+    assert settings["extra_body"] == {"metadata": {
+        "moyai_session_id": "chat", "moyai_turn_id": "turn", "moyai_run_id": "run",
+    }}
+
+
 def test_rotation_candidate_preserves_installation_and_untouched_key(keys, tmp_path):
     from moyai.connected_apps.manage_keys import prepare_rotation
     source = tmp_path.resolve() / "private" / "keys.json"

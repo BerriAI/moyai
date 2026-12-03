@@ -25,6 +25,52 @@ from moyai.worker_capacity import ActivityCapacity
 from moyai.workflow import TurnWorkflow
 
 
+async def test_gateway_catalog_discovery_stays_in_activities_and_replays(runtime, active):
+    from pathlib import Path
+
+    from pydantic_ai.capabilities import LocalWorkspace
+
+    from moyai.agent import make_agent
+    from moyai.connected_apps.tools import capability
+
+    _session, turn, _prepared = active
+    calls = []
+    replaying = False
+
+    async def catalog(operation, payload, *, grant):
+        assert activity.in_activity() and not workflow.in_workflow() and not replaying
+        assert operation == "catalog" and payload == {}
+        calls.append(activity.info().activity_type)
+        return {"tools": [], "agents": [], "notices": []}
+
+    runtime.database.connected = SimpleNamespace(call=catalog)
+    runtime.agent, runtime.durability = make_agent(
+        runtime.settings, runtime.database, runtime.stores, runtime.objects,
+        models=runtime.models,
+        workspace=LocalWorkspace(Path(runtime.settings.data_dir).parent / "computer"),
+        skills_directory="skills", product_capabilities=[capability(runtime.database)],
+    )
+    converter = encrypted_converter(runtime.security, runtime.objects)
+    async with await WorkflowEnvironment.start_local(
+        plugins=[PydanticAIPlugin()], data_converter=converter,
+    ) as environment:
+        runtime.client = environment.client
+        async with make_worker(runtime):
+            handle = await runtime.client.start_workflow(
+                TurnWorkflow.run, turn.id, id=turn.workflow_id, task_queue=runtime.settings.temporal_queue,
+            )
+            assert (await asyncio.wait_for(handle.result(), 60))["status"] == "completed"
+            history = await handle.fetch_history()
+        assert calls and all(name.endswith("__connected_gateway_mcp__get_tools") for name in calls)
+        count = len(calls)
+        replaying = True
+        await Replayer(
+            interceptors=[ActivityCapacity()], workflows=[TurnWorkflow],
+            plugins=[PydanticAIPlugin()], data_converter=converter,
+        ).replay_workflow(history)
+        assert len(calls) == count
+
+
 @pytest.mark.parametrize(("operation", "reject_first"), [
     ("checkout", False), ("create_branch", False), ("create_branch", True),
 ])

@@ -11,7 +11,7 @@ from pydantic_ai import RunContext
 from pydantic_ai.capabilities import Toolset
 from pydantic_ai.exceptions import ToolFailed
 from pydantic_ai.tools import ToolDefinition
-from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, FunctionToolset
+from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, DynamicToolset, FunctionToolset
 from pydantic_ai.toolsets.abstract import ToolsetTool
 from pydantic_core import SchemaValidator, core_schema
 
@@ -138,8 +138,16 @@ def capability(database: Database) -> Toolset[RunScope]:
     async def approval(_ctx: RunContext[RunScope], definitions: list[ToolDefinition]) -> list[ToolDefinition]:
         return [replace(tool, kind="unapproved") if not read_only_tool(tool) else tool for tool in definitions]
 
+    async def resolve(_ctx: RunContext[RunScope]) -> AbstractToolset[RunScope]:
+        return GatewayMCPTools(database)
+
     return Toolset(
-        CombinedToolset([GatewayMCPTools(database), tools])
+        # The SDK runs dynamic discovery and calls in activities. A bare custom
+        # AbstractToolset would execute database/network IO in the workflow.
+        CombinedToolset([
+            DynamicToolset(resolve, id="connected_gateway_mcp", per_run_step=True),
+            tools,
+        ])
         .prepared(approval)
         .approval_required(lambda _ctx, tool, _args: not read_only_tool(tool))
         .defer_loading()

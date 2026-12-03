@@ -58,21 +58,29 @@ async def test_role_routing_and_release_probe_identity(role, allowed, forbidden)
         assert response.headers["x-moyai-core"] == "pydantic-v1"
         assert response.headers["x-moyai-owner"] == "123"
         assert not calls  # Health is not the native UI's catch-all route.
+        broker_probe = await client.get("/broker/health")
+        assert broker_probe.status_code == (200 if role == "broker" else 404)
+        if role == "broker":
+            assert broker_probe.json() == response.json()
+            assert broker_probe.headers["x-moyai-owner"] == response.headers["x-moyai-owner"]
+        assert not calls
         assert (await client.get(forbidden)).status_code == 404
         assert not calls
         if allowed:
             assert (await client.get(allowed)).status_code == 200
         life.ready = False
         assert (await client.get(allowed or "/health")).status_code == 503
+        assert (await client.get("/broker/health")).status_code == 503
 
 
-async def test_lost_owner_cannot_report_ready_or_disclose_connection_errors():
+@pytest.mark.parametrize(("role", "path"), [("api", "/health"), ("broker", "/broker/health")])
+async def test_lost_owner_cannot_report_ready_or_disclose_connection_errors(role, path):
     def lost():
         raise RuntimeError("private-connection-string")
-    app, life = FastAPI(), lifecycle("api", owner=lost)
+    app, life = FastAPI(), lifecycle(role, owner=lost)
     app.add_middleware(ProductRoleMiddleware, lifecycle=life)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
-        response = await client.get("/health")
+        response = await client.get(path)
     assert response.status_code == 503
     assert "private-connection-string" not in response.text
     retired = []

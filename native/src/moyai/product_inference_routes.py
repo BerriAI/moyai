@@ -53,7 +53,7 @@ def broker_request(
     # Connector credentials must not travel in the signed model request.
     scope = replace(activity.scope, grants=[replace(grant, credential="") for grant in activity.scope.grants])
     envelope = _signer(service).dumps({
-        "v": 1, "scope": SCOPE.dump_python(scope), "activity": activity.identity,
+        "v": 1, "scope": SCOPE.dump_python(scope, mode="json"), "activity": activity.identity,
         "logical": activity.logical_identity, "ordinal": activity.requests,
         "foreground": activity.foreground,
         "body": hashlib.sha256(content).hexdigest(), "route": route,

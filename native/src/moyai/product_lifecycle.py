@@ -279,7 +279,9 @@ class ProductRoleMiddleware:
             # This is server state, never a timestamp accepted from a header.
             scope.setdefault("state", {})["moyai_received_at"] = now()
         life, path = self.lifecycle, scope.get("path", "")
-        health = path == "/health"
+        # Deployment activation and the chart probe the externally routed
+        # broker path. It must perform the same owner check as private health.
+        health = path == "/health" or life.role == "broker" and path == "/broker/health"
         allowed = health or (
             life.role == "api" and not path.startswith(("/broker/", "/hooks/"))
             or life.role == "coordinator" and path.startswith("/hooks/")
