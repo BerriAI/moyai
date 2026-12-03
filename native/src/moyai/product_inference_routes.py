@@ -13,16 +13,19 @@ import hashlib
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
+import anyio
 import httpx2
 from fastapi import APIRouter, HTTPException, Request
 from itsdangerous import BadSignature, URLSafeTimedSerializer
 from pydantic import TypeAdapter, ValidationError
+from starlette.background import BackgroundTask
 from starlette.responses import Response, StreamingResponse
 
 from .contracts import RunScope
 from .inference_usage import INFERENCE_ACTIVITY, InferenceActivity
 from .models import Turn, now
 from .product_inference import InferenceAdmissionError, drain
+from .product_inference_results import RESPONSE_HEADERS
 from .tracing import trace_headers
 
 if TYPE_CHECKING:
@@ -149,9 +152,7 @@ async def _maintenance_response(
                 if len(body) + len(chunk) > MAX_MEMORY_REVIEW_RESPONSE_BYTES:
                     raise InferenceAdmissionError("The memory-review response exceeds its bound.")
                 body.extend(chunk)
-            headers = {name: upstream.headers[name] for name in (
-                "content-type", "content-encoding", "x-litellm-call-id", "x-request-id",
-            ) if name in upstream.headers}
+            headers = {name: upstream.headers[name] for name in RESPONSE_HEADERS if name in upstream.headers}
             return Response(bytes(body), status_code=upstream.status_code, headers=headers)
         except asyncio.CancelledError:
             raise
@@ -186,6 +187,90 @@ async def _maintenance_response(
             await asyncio.gather(task, return_exceptions=True)
         await drain(asyncio.create_task(settle()))
         raise
+
+
+async def _foreground_response(
+    service: ProductInferenceService, activity: InferenceActivity, route: str, content: bytes,
+    request: Request,
+) -> Response:
+    """The broker owns admitted work through retention, even if its caller dies."""
+    send, receive = anyio.create_memory_object_stream[bytes](16)
+    headers_ready: asyncio.Future[tuple[int, dict[str, str]]] = asyncio.get_running_loop().create_future()
+
+    async def perform() -> None:
+        token = INFERENCE_ACTIVITY.set(activity)
+        client = upstream = None
+        try:
+            async with send, asyncio.timeout(service.database.settings.model_timeout_seconds):
+                client = service.upstream_client()
+                upstream = await client.send(client.build_request(
+                    "POST", service.settings.litellm_api_base.rstrip("/") + "/" + route,
+                    content=content, headers={
+                        "Authorization": "Bearer " + service.settings.litellm_api_key,
+                        "Content-Type": "application/json", "Accept-Encoding": "identity",
+                        **trace_headers(request.headers),
+                    },
+                ), stream=True)
+                headers_ready.set_result((upstream.status_code, {
+                    name: upstream.headers[name] for name in RESPONSE_HEADERS if name in upstream.headers
+                }))
+                connected = True
+                async for chunk in upstream.aiter_raw():
+                    if connected:
+                        try:
+                            await send.send(chunk)
+                        except (anyio.BrokenResourceError, anyio.ClosedResourceError):
+                            # Finish only this already-admitted request; never
+                            # dispatch follow-up work on behalf of a dead guest.
+                            connected = False
+        except BaseException as error:
+            if not headers_ready.done():
+                denied = activity.admission_error is not None or isinstance(error, InferenceAdmissionError)
+                headers_ready.set_result((
+                    409 if denied else 502, {"x-moyai-inference-denied": "1"} if denied else {},
+                ))
+            elif not isinstance(error, asyncio.CancelledError):
+                raise RuntimeError("The admitted model response was interrupted.") from None
+            if isinstance(error, asyncio.CancelledError):
+                raise
+        finally:
+            async def close() -> None:
+                try:
+                    if upstream is not None:
+                        await upstream.aclose()
+                finally:
+                    if client is not None:
+                        await client.aclose()
+                    await send.aclose()
+            try:
+                await drain(asyncio.create_task(close()))
+            finally:
+                INFERENCE_ACTIVITY.reset(token)
+
+    owner = asyncio.create_task(perform())
+    service.responses.add(owner)
+    # Observe errors even when the HTTP consumer vanished. The live stream
+    # still awaits the task and receives its fixed, safe failure.
+    def finished(task: asyncio.Task[None]) -> None:
+        service.responses.discard(task)
+        if not task.cancelled():
+            task.exception()
+    owner.add_done_callback(finished)
+    try:
+        status, headers = await asyncio.shield(headers_ready)
+    except BaseException:
+        await receive.aclose()
+        raise
+
+    async def stream():
+        async with receive:
+            async for chunk in receive:
+                yield chunk
+            await asyncio.shield(owner)
+
+    return StreamingResponse(
+        stream(), status_code=status, headers=headers, background=BackgroundTask(receive.aclose),
+    )
 
 
 def product_inference_routes(service: ProductInferenceService) -> APIRouter:
@@ -225,48 +310,6 @@ def product_inference_routes(service: ProductInferenceService) -> APIRouter:
         )
         if scope.surface in {"memory_review", "skill_learning"}:
             return await _maintenance_response(service, activity, route, bytes(content))
-        try:
-            client = service.upstream_client()
-        except InferenceAdmissionError:
-            return Response(status_code=409, headers={"x-moyai-inference-denied": "1"})
-        token = INFERENCE_ACTIVITY.set(activity)
-        try:
-            upstream = await client.send(client.build_request(
-                "POST", service.settings.litellm_api_base.rstrip("/") + "/" + route,
-                content=bytes(content), headers={
-                    "Authorization": "Bearer " + service.settings.litellm_api_key,
-                    "Content-Type": "application/json", "Accept-Encoding": "identity",
-                    **trace_headers(request.headers),
-                },
-            ), stream=True)
-        except asyncio.CancelledError:
-            await drain(asyncio.create_task(client.aclose()))
-            raise
-        except Exception:  # noqa: BLE001 - upstream errors can contain credentials; fixed safe response only
-            await client.aclose()
-            if activity.admission_error is not None:
-                return Response(status_code=409, headers={"x-moyai-inference-denied": "1"})
-            return Response(status_code=502)
-        finally:
-            INFERENCE_ACTIVITY.reset(token)
-
-        async def stream():
-            try:
-                async for chunk in upstream.aiter_raw():
-                    yield chunk
-            finally:
-                async def close():
-                    try:
-                        await upstream.aclose()
-                    finally:
-                        await client.aclose()
-                await drain(asyncio.create_task(close()))
-
-        # Preserve provider bytes and encoding, but forward no keys or unneeded
-        # provider headers. The broker already owns the authoritative receipt.
-        headers = {name: upstream.headers[name] for name in (
-            "content-type", "content-encoding", "x-litellm-call-id", "x-request-id",
-        ) if name in upstream.headers}
-        return StreamingResponse(stream(), status_code=upstream.status_code, headers=headers)
+        return await _foreground_response(service, activity, route, bytes(content), request)
 
     return router

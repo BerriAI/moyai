@@ -350,3 +350,5 @@ class Effect(Base):
     resolution: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[str] = mapped_column(String(40), default=now)
     settled_at: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    dispatch_token: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    result_object: Mapped[str | None] = mapped_column(String(64), nullable=True)

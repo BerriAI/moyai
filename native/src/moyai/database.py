@@ -191,6 +191,9 @@ class Database:
             else:
                 await conn.exec_driver_sql("BEGIN IMMEDIATE")
             await conn.run_sync(Base.metadata.create_all)
+            from .product_schema import bootstrap_additive_columns
+
+            await bootstrap_additive_columns(conn)
             # Adopt folder names saved by the original native API. This is
             # additive and runs under the schema lock on both supported DBs.
             existing = select(SessionFolder.id).where(

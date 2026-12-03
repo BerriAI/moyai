@@ -43,6 +43,7 @@ SCOPED_AUTOMATION_EFFECTS = {
 SERVICE_PREFIXES = ("github_", "gitlab_", "linear_", "notion_", "slack_", "mcp_")
 SHELL_RECOVERY_VERSION = "moyai-shell-readiness-v1"
 SHELL_READINESS_SUPPORTED = "moyai_shell_readiness_supported"
+EFFECT_RESULTS_VERSION = "moyai-effect-results-v1"
 
 
 class PendingEffectError(PermissionError):
@@ -66,7 +67,16 @@ def requires_receipt(tool: ToolDefinition) -> bool:
 
 
 def effect_id(ctx: RunContext[RunScope], call: ToolCallPart) -> str:
-    return hashlib.sha256(f"{ctx.deps.turn_id}:{ctx.run_id}:{call.tool_call_id}".encode()).hexdigest()
+    return logical_effect_id(ctx.deps.turn_id, str(ctx.run_id), call.tool_call_id)
+
+
+def logical_effect_id(turn_id: str, run_id: str, tool_call_id: str) -> str:
+    """The trusted coordinator's call identity, preserved across activity attempts."""
+    return hashlib.sha256(f"{turn_id}:{run_id}:{tool_call_id}".encode()).hexdigest()
+
+
+def effect_fingerprint(name: str, args: dict[str, Any]) -> str:
+    return hashlib.sha256(f"{name}:{json.dumps(args, sort_keys=True, default=str)}".encode()).hexdigest()
 
 
 def browser_phase(database: Database, row: Effect) -> str | None:
@@ -125,13 +135,17 @@ class EffectReceipts(AbstractCapability[RunScope]):
     ) -> None:
         await self.database.authorize_scope(scope)
         serialized = json.dumps(args, sort_keys=True, default=str)
-        fingerprint = hashlib.sha256(f"{name}:{serialized}".encode()).hexdigest()
+        fingerprint = effect_fingerprint(name, args)
         try:
             async with self.database.sessions.begin() as db:
                 previous = await db.get(Effect, identity)
                 if previous:
-                    if previous.fingerprint != fingerprint:
-                        raise ValueError("An effect identity cannot change its operation.")
+                    if (
+                        previous.fingerprint != fingerprint or previous.session_id != scope.session_id
+                        or previous.turn_id != scope.turn_id or previous.actor_id != scope.actor_id
+                        or previous.tool_name != name
+                    ):
+                        raise ValueError("An effect identity cannot change its operation or authority.")
                     return
                 if await db.scalar(select(Effect.id).where(
                     Effect.session_id == scope.session_id, Effect.state == "pending"
@@ -186,7 +200,7 @@ class EffectReceipts(AbstractCapability[RunScope]):
     async def prepare_tools(
         self, ctx: RunContext[RunScope], tool_defs: list[ToolDefinition]
     ) -> list[ToolDefinition]:
-        return [
+        tools = [
             replace(
                 tool, sequential=True,
                 metadata={**(tool.metadata or {}), SHELL_RECOVERY_VERSION: True},
@@ -195,6 +209,12 @@ class EffectReceipts(AbstractCapability[RunScope]):
             ) else replace(tool, sequential=True) if requires_receipt(tool) else tool
             for tool in tool_defs
         ]
+        if not workflow.in_workflow() or workflow.patched(EFFECT_RESULTS_VERSION):
+            tools = [
+                replace(tool, metadata={**(tool.metadata or {}), EFFECT_RESULTS_VERSION: True})
+                if requires_receipt(tool) else tool for tool in tools
+            ]
+        return tools
 
     async def wrap_tool_execute(
         self, ctx: RunContext[RunScope], *, call: ToolCallPart,

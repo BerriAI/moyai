@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import shutil
+from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -56,6 +57,13 @@ class BeforeSiblingGate(EffectReceipts):
             # Preserve the original activity failure in the legacy replay
             # fixture, before pending reservations became recoverable tool errors.
             raise PermissionError(str(error)) from error
+
+
+class BeforeResultRetention(EffectReceipts):
+    """The earlier tool preparation emits no recovery marker or dispatch claim."""
+
+    async def prepare_tools(self, ctx, tool_defs):
+        return [replace(tool, sequential=True) if requires_receipt(tool) else tool for tool in tool_defs]
 
 
 class ParallelChildren:
@@ -132,7 +140,7 @@ class ParallelChildren:
             self.active_shells -= 1
 
 
-def install_agent(runtime, scenario, *, legacy=False, stream_events=True):
+def install_agent(runtime, scenario, *, legacy=False, stream_events=True, prior_results=False):
     model = FunctionModel(scenario.respond, stream_function=scenario.stream)
     runtime.models = {"test": model}
     runtime.durability = TemporalDurability(
@@ -148,7 +156,7 @@ def install_agent(runtime, scenario, *, legacy=False, stream_events=True):
     runtime.agent = Agent(
         model, name="moyai", deps_type=RunScope,
         capabilities=[
-            (BeforeSiblingGate if legacy else EffectReceipts)(runtime.database),
+            (BeforeSiblingGate if legacy else BeforeResultRetention if prior_results else EffectReceipts)(runtime.database),
             SubAgents(include_self=True),
             runtime.durability,
         ],
@@ -168,10 +176,14 @@ async def test_five_native_children_keep_models_parallel_and_replay(runtime, act
     await qualify_parallel_children(runtime, active, legacy=legacy)
 
 
-async def qualify_parallel_children(runtime, active, *, legacy=False):
+async def test_pre_result_history_replays_without_adding_dispatch_commands(runtime, active):
+    await qualify_parallel_children(runtime, active, prior_results=True)
+
+
+async def qualify_parallel_children(runtime, active, *, legacy=False, prior_results=False):
     session, turn, _ = active
     scenario = ParallelChildren()
-    install_agent(runtime, scenario, legacy=legacy)
+    install_agent(runtime, scenario, legacy=legacy, prior_results=prior_results)
     converter = encrypted_converter(runtime.security, runtime.objects)
     environment = await WorkflowEnvironment.start_local(plugins=[PydanticAIPlugin()], data_converter=converter)
     async with environment:
@@ -196,6 +208,10 @@ async def qualify_parallel_children(runtime, active, *, legacy=False):
                 assert sorted(scenario.executed) == list(range(5))
                 assert scenario.peak_shells == 1
                 assert [r.state for r in await effect_rows(runtime, session.id)] == ["confirmed"] * 5
+                if prior_results:
+                    assert all(r.dispatch_token is None for r in await effect_rows(runtime, session.id))
+                else:
+                    assert all(r.dispatch_token and r.result_object for r in await effect_rows(runtime, session.id))
             history = await handle.fetch_history()
             scenario.release_shell.set()
         # New code must replay both new successful and pre-fix failed histories.

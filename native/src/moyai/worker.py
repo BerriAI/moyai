@@ -53,7 +53,7 @@ def make_worker(runtime: Runtime) -> WorkerPools:
         )
         product_workflows.extend(PRODUCT_AUTOMATION_WORKFLOWS)
         product_activities.extend(PRODUCT_AUTOMATION_ACTIVITIES)
-    interceptors: list[Interceptor] = [ExecutionAuthority(runtime.database), ActivityCapacity()]
+    interceptors: list[Interceptor] = [ExecutionAuthority(runtime.database, runtime.objects), ActivityCapacity()]
     agent_plugins = [AgentPlugin(agent) for agent in (
         runtime.agent, runtime.responsibility_agent, runtime.attention_agent,
         runtime.discovery_agent, runtime.dot_judgment_agent, runtime.dot_context_agent,
