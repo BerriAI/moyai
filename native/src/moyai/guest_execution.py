@@ -330,7 +330,10 @@ class GuestExecutions:
             # every other SDK field before returning its original bytes.
             accepted_bytes = await objects.get(accepted_reference)
             accepted = MODEL_RESPONSE.validate_json(accepted_bytes)
-            if replace(response, timestamp=accepted.timestamp) != accepted:
+            # Compare the same SDK wire representation on both sides: provider
+            # metadata can contain datetimes that deserialize as JSON strings.
+            candidate = MODEL_RESPONSE.validate_json(encoded)
+            if replace(candidate, timestamp=accepted.timestamp) != accepted:
                 raise GuestOperationConflict()
             encoded = accepted_bytes.decode()
         return GuestModelResult(response=encoded, calls=calls)

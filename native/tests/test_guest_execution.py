@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, ToolCallPart
@@ -97,9 +97,12 @@ async def test_racing_publishers_preserve_one_response_and_its_calls(runtime, ac
     _, scope, _ = await start(runtime, active)
     service = runtime.database.guests
     await service.bind_model(scope, "a" * 64)
-    response = ModelResponse(finish_reason="tool_call", provider_response_id="original-provider-response", parts=[
-        ToolCallPart("delegate_task", {"agent_name": "self", "task": "Help."}, tool_call_id="child"),
-    ])
+    provider_time = datetime(2026, 12, 3, tzinfo=UTC)
+    response = ModelResponse(
+        finish_reason="tool_call", provider_response_id="original-provider-response",
+        provider_details={"timestamp": provider_time}, metadata={"source": "retained"},
+        parts=[ToolCallPart("delegate_task", {"agent_name": "self", "task": "Help."}, tool_call_id="child")],
+    )
     first, second = await asyncio.gather(
         service.publish_model(scope, runtime.objects, response),
         service.publish_model(scope, runtime.objects, replace(
@@ -117,6 +120,8 @@ async def test_racing_publishers_preserve_one_response_and_its_calls(runtime, ac
             ToolCallPart("delegate_task", {"agent_name": "self", "task": "Different task."}, tool_call_id="child"),
         ]),
         replace(response, usage=replace(response.usage, output_tokens=response.usage.output_tokens + 1)),
+        replace(response, provider_details={"timestamp": provider_time + timedelta(seconds=1)}),
+        replace(response, metadata={"source": "changed"}),
     ):
         with pytest.raises(GuestOperationConflict):
             await service.publish_model(scope, runtime.objects, changed)
