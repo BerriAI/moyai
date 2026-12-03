@@ -3056,6 +3056,10 @@ export type BotConnectionAccess = {
      */
     bot_id: string;
     /**
+     * Bot Name
+     */
+    bot_name: string;
+    /**
      * Can Revoke
      */
     can_revoke: boolean;
@@ -3149,6 +3153,275 @@ export type BotConnectionAdd = {
      * Slack Allowed
      */
     slack_allowed?: boolean;
+};
+
+/**
+ * BotConnectionChoice
+ */
+export type BotConnectionChoice = {
+    /**
+     * Account
+     */
+    account: string;
+    /**
+     * Allowed Tools
+     */
+    allowed_tools: Array<string> | null;
+    /**
+     * Endpoint
+     */
+    endpoint: string | null;
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Kind
+     */
+    kind: 'github' | 'gitlab' | 'linear' | 'notion' | 'slack' | 'mcp' | 'litellm' | 'gmail' | 'google_calendar';
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * Read Only
+     */
+    read_only: boolean;
+    /**
+     * Require Approval
+     */
+    require_approval: boolean;
+    /**
+     * Revision
+     */
+    revision: number;
+};
+
+/**
+ * BotConnectionDecisionInput
+ */
+export type BotConnectionDecisionInput = {
+    /**
+     * Decision
+     */
+    decision: ({
+        action: 'grant';
+    } & BotConnectionGiveDecision) | ({
+        action: 'remove';
+    } & BotConnectionRemoveDecision) | ({
+        action: 'decline';
+    } & BotConnectionDeclineDecision);
+};
+
+/**
+ * BotConnectionDecisionPage
+ */
+export type BotConnectionDecisionPage = {
+    /**
+     * Items
+     */
+    items: Array<BotConnectionDecisionView>;
+    /**
+     * Next Cursor
+     */
+    next_cursor: number | null;
+};
+
+/**
+ * BotConnectionDecisionView
+ */
+export type BotConnectionDecisionView = {
+    /**
+     * Bot Id
+     */
+    bot_id: string;
+    /**
+     * Bot Name
+     */
+    bot_name: string;
+    /**
+     * Bot Revision
+     */
+    bot_revision: number;
+    /**
+     * Can Decide
+     */
+    can_decide: boolean;
+    /**
+     * Choices
+     */
+    choices: Array<BotConnectionChoice>;
+    /**
+     * Choices Truncated
+     */
+    choices_truncated: boolean;
+    /**
+     * Expires At
+     */
+    expires_at: string;
+    /**
+     * Id
+     */
+    id: number;
+    /**
+     * Request
+     */
+    request: ({
+        action: 'grant';
+    } & BotConnectionGrantRequest) | ({
+        action: 'remove';
+    } & BotConnectionRemoveRequest);
+    /**
+     * Revision
+     */
+    revision: number;
+    /**
+     * Slack Required
+     */
+    slack_required: boolean;
+    /**
+     * State
+     */
+    state: 'pending' | 'ready' | 'applied' | 'declined' | 'stale';
+    /**
+     * Status
+     */
+    status: string;
+    target: BotConnectionAccess | null;
+};
+
+/**
+ * BotConnectionDeclineDecision
+ */
+export type BotConnectionDeclineDecision = {
+    /**
+     * Action
+     */
+    action?: 'decline';
+    /**
+     * Revision
+     */
+    revision: number;
+};
+
+/**
+ * BotConnectionGiveDecision
+ */
+export type BotConnectionGiveDecision = {
+    /**
+     * Acknowledge Access
+     */
+    acknowledge_access?: boolean;
+    /**
+     * Action
+     */
+    action?: 'grant';
+    /**
+     * Allowed Tools
+     */
+    allowed_tools?: Array<string> | null;
+    /**
+     * Bot Revision
+     */
+    bot_revision: number;
+    /**
+     * Connection Id
+     */
+    connection_id: string;
+    /**
+     * Connection Revision
+     */
+    connection_revision: number;
+    /**
+     * Read Only
+     */
+    read_only?: boolean;
+    /**
+     * Require Approval
+     */
+    require_approval?: boolean;
+    /**
+     * Revision
+     */
+    revision: number;
+    /**
+     * Slack Allowed
+     */
+    slack_allowed?: boolean;
+};
+
+/**
+ * BotConnectionGrantRequest
+ */
+export type BotConnectionGrantRequest = {
+    /**
+     * Action
+     */
+    action: 'grant';
+    /**
+     * Connection Id
+     */
+    connection_id: string | null;
+    /**
+     * Kind
+     */
+    kind: 'github' | 'gitlab' | 'linear' | 'notion' | 'slack' | 'mcp' | 'litellm' | 'gmail' | 'google_calendar';
+    /**
+     * Reason
+     */
+    reason: string;
+};
+
+/**
+ * BotConnectionRemoveDecision
+ */
+export type BotConnectionRemoveDecision = {
+    /**
+     * Acknowledge Removal
+     */
+    acknowledge_removal: boolean;
+    /**
+     * Action
+     */
+    action?: 'remove';
+    /**
+     * Bot Revision
+     */
+    bot_revision: number;
+    /**
+     * Grant Id
+     */
+    grant_id: string;
+    /**
+     * Grant Revision
+     */
+    grant_revision: number;
+    /**
+     * Revision
+     */
+    revision: number;
+};
+
+/**
+ * BotConnectionRemoveRequest
+ */
+export type BotConnectionRemoveRequest = {
+    /**
+     * Action
+     */
+    action: 'remove';
+    /**
+     * Grant Id
+     */
+    grant_id: string;
+    /**
+     * Grant Revision
+     */
+    grant_revision: number;
+    /**
+     * Reason
+     */
+    reason: string;
 };
 
 /**
@@ -16630,6 +16903,104 @@ export type ListBotAccessRequestsResponses = {
 };
 
 export type ListBotAccessRequestsResponse = ListBotAccessRequestsResponses[keyof ListBotAccessRequestsResponses];
+
+export type ListBotConnectionDecisionsData = {
+    body?: never;
+    path?: never;
+    query?: {
+        /**
+         * Before
+         */
+        before?: number | null;
+        /**
+         * Session Id
+         */
+        session_id?: string | null;
+        /**
+         * Limit
+         */
+        limit?: number;
+    };
+    url: '/api/bot-connection-decisions';
+};
+
+export type ListBotConnectionDecisionsErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ListBotConnectionDecisionsError = ListBotConnectionDecisionsErrors[keyof ListBotConnectionDecisionsErrors];
+
+export type ListBotConnectionDecisionsResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotConnectionDecisionPage;
+};
+
+export type ListBotConnectionDecisionsResponse = ListBotConnectionDecisionsResponses[keyof ListBotConnectionDecisionsResponses];
+
+export type GetBotConnectionDecisionData = {
+    body?: never;
+    path: {
+        /**
+         * Request Id
+         */
+        request_id: number;
+    };
+    query?: never;
+    url: '/api/bot-connection-decisions/{request_id}';
+};
+
+export type GetBotConnectionDecisionErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type GetBotConnectionDecisionError = GetBotConnectionDecisionErrors[keyof GetBotConnectionDecisionErrors];
+
+export type GetBotConnectionDecisionResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotConnectionDecisionView;
+};
+
+export type GetBotConnectionDecisionResponse = GetBotConnectionDecisionResponses[keyof GetBotConnectionDecisionResponses];
+
+export type DecideBotConnectionDecisionData = {
+    body: BotConnectionDecisionInput;
+    path: {
+        /**
+         * Request Id
+         */
+        request_id: number;
+    };
+    query?: never;
+    url: '/api/bot-connection-decisions/{request_id}/decide';
+};
+
+export type DecideBotConnectionDecisionErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type DecideBotConnectionDecisionError = DecideBotConnectionDecisionErrors[keyof DecideBotConnectionDecisionErrors];
+
+export type DecideBotConnectionDecisionResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotConnectionDecisionView;
+};
+
+export type DecideBotConnectionDecisionResponse = DecideBotConnectionDecisionResponses[keyof DecideBotConnectionDecisionResponses];
 
 export type ListGivenBotConnectionsData = {
     body?: never;

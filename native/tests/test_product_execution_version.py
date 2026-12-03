@@ -54,16 +54,17 @@ def fingerprints(settings: ProductSettings) -> tuple[str, ...]:
     )
 
 
+@pytest.mark.parametrize("old_revision", [26, 27])
 def test_execution_protocol_changes_all_native_contracts_but_preserves_legacy(
-    environment: dict[str, str], monkeypatch: pytest.MonkeyPatch,
+    environment: dict[str, str], monkeypatch: pytest.MonkeyPatch, old_revision: int,
 ) -> None:
     config = load_product_config(environment)
     assert config is not None
     settings = config.legacy_settings()
     legacy = settings.model_copy(update={"moyai_core": "legacy"})
-    assert native_contract.NATIVE_PROTOCOL_REVISION == 27
+    assert native_contract.NATIVE_PROTOCOL_REVISION == 28
     current, unchanged = fingerprints(settings), fingerprints(legacy)
-    monkeypatch.setattr(native_contract, "NATIVE_PROTOCOL_REVISION", 26)
+    monkeypatch.setattr(native_contract, "NATIVE_PROTOCOL_REVISION", old_revision)
     assert all(new != old for new, old in zip(current, fingerprints(settings), strict=True))
     assert fingerprints(legacy) == unchanged
 
@@ -105,15 +106,16 @@ def published_contract(owner: PostgresDatabase) -> dict[str, list[tuple]]:
 
 
 @pytest.mark.parametrize("role", ["api", "worker", "broker", "coordinator"])
-def test_connector_receipt_protocol_requires_retirement_of_every_old_role(
-    native_runtime_settings: ProductSettings, monkeypatch: pytest.MonkeyPatch, role: str,
+@pytest.mark.parametrize("old_revision", [26, 27])
+def test_native_decision_protocol_requires_retirement_of_every_old_role(
+    native_runtime_settings: ProductSettings, monkeypatch: pytest.MonkeyPatch, role: str, old_revision: int,
 ) -> None:
     """Real owner sessions/locks; only the old source-owned revision is substituted."""
     settings = native_runtime_settings
     mismatch = "Drain and stop other runtime owners" if role == "coordinator" else "requires a compatible protocol"
     with ExitStack() as cleanup:
         with monkeypatch.context() as old_source:
-            old_source.setattr(native_contract, "NATIVE_PROTOCOL_REVISION", 26)
+            old_source.setattr(native_contract, "NATIVE_PROTOCOL_REVISION", old_revision)
             coordinator = cleanup.enter_context(runtime_owner(settings, "coordinator"))
             owner = coordinator if role == "coordinator" else cleanup.enter_context(runtime_owner(settings, role))
             # Leave exactly this old role holding its real shared runtime lock.
@@ -126,7 +128,7 @@ def test_connector_receipt_protocol_requires_retirement_of_every_old_role(
             original = published_contract(owner)
 
         with pytest.raises(DatabaseError, match=mismatch), runtime_owner(settings, role):
-            pytest.fail("Protocol 27 joined a protocol-26 runtime.")
+            pytest.fail(f"Protocol 28 joined a protocol-{old_revision} runtime.")
         with (
             pytest.raises(DatabaseError, match="Drain and stop other runtime owners"),
             runtime_owner(settings, "coordinator"),
@@ -145,9 +147,9 @@ def test_connector_receipt_protocol_requires_retirement_of_every_old_role(
             with runtime_owner(settings, role) as compatible:
                 assert compatible.policy == replacement.policy
             with monkeypatch.context() as old_source:
-                old_source.setattr(native_contract, "NATIVE_PROTOCOL_REVISION", 26)
+                old_source.setattr(native_contract, "NATIVE_PROTOCOL_REVISION", old_revision)
                 with pytest.raises(DatabaseError, match=mismatch), runtime_owner(settings, role):
-                    pytest.fail("Protocol 26 joined a protocol-27 runtime.")
+                    pytest.fail(f"Protocol {old_revision} joined a protocol-28 runtime.")
             assert published_contract(replacement) == upgraded
 
 

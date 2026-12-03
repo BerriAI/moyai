@@ -15,7 +15,7 @@ from fastapi import HTTPException
 from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from .bot_configuration_proposals import source_fence
+from .bot_configuration_proposals import admission_pending, source_fence
 from .bot_contracts import BotOutput
 from .bot_execution import BotInputTransition
 from .bot_execution import authority_digest as digest
@@ -192,6 +192,8 @@ class BotPrivatePeers:
         try:
             return await self._apply(event_id)
         except (PermissionError, HTTPException) as error:
+            if admission_pending(error):
+                return None
             if isinstance(error, HTTPException) and error.status_code >= 500:
                 raise
             # Any partial grant/admission rolled back before closing the intent.

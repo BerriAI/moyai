@@ -13,7 +13,8 @@ from pydantic_ai import Agent, Conversation, DeferredToolRequests, RunContext, R
 from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.toolsets import AbstractToolset
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
+from test_bot_authority_fences_postgres import blocked_by, cancel_remaining
 from test_bot_automation_tools import bot_context, request
 from test_bot_automations import bot_schedule, member
 from test_product_automations import (
@@ -25,6 +26,7 @@ from test_product_automations import (
 )
 
 from moyai.agent import Authority
+from moyai.automations import bot_schedule_proposals
 from moyai.automations.bot_schedule_proposals import (
     MAX_PENDING,
     BotScheduleCreate,
@@ -38,6 +40,7 @@ from moyai.automations.product_automation_tools import capability
 from moyai.automations.product_automations import AutomationDefinition, Mutation
 from moyai.bot_contracts import BotControl, BotCreate
 from moyai.bot_inbox import BotInboxService
+from moyai.bot_models import Bot
 from moyai.bot_tool_placement import BotToolPlacement
 from moyai.contracts import NewMessage, RunScope
 from moyai.effects import EffectReceipts
@@ -216,6 +219,63 @@ async def test_stale_proposals_close_without_mutation(automations, change):
     result = await decide(ctx, bot, receipt.id)
     assert result.state == "stale" and result.reason and result.result is None
     assert not (await ctx.service.listing(ctx.grant, bot_id=bot.id))["automations"]
+
+
+@pytest.mark.parametrize("lock_row", ["bot", "session"])
+@pytest.mark.parametrize("expired", [False, True])
+async def test_schedule_expiry_is_rechecked_after_real_source_fence_wait(
+    automations, monkeypatch, lock_row, expired,
+):
+    ctx = automations
+    bot, prepared, _, receipt = await proposal(ctx)
+    await close_turn(ctx, prepared)
+    database, proposals = ctx.product.database, ctx.service.proposals
+    async with database.sessions() as db:
+        value = proposals._load(await proposals._event(db, bot.id, receipt.id))
+        expiry = datetime.fromisoformat(value.expires_at)
+    clock = [expiry - timedelta(seconds=1)]
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock[0]
+
+    monkeypatch.setattr(bot_schedule_proposals, "datetime", Clock)
+    entered = asyncio.Event()
+    source = proposals._source
+
+    async def observed_source(db, turn):
+        entered.set()
+        await source(db, turn)
+
+    monkeypatch.setattr(proposals, "_source", observed_source)
+    applying = None
+    try:
+        async with database.sessions.begin() as holder:
+            await holder.get(
+                Bot if lock_row == "bot" else Session,
+                bot.id if lock_row == "bot" else prepared.scope.session_id,
+                with_for_update=True,
+            )
+            pid = await holder.scalar(text("SELECT pg_backend_pid()"))
+            applying = asyncio.create_task(decide(ctx, bot, receipt.id))
+            await blocked_by(holder, applying, pid)
+            assert entered.is_set(), "Approval must cross the actual source fence."
+            if expired:
+                clock[0] = expiry
+        result = await asyncio.wait_for(applying, 15)
+    finally:
+        await cancel_remaining(applying)
+    assert result.state == ("stale" if expired else "applied")
+    assert (await decide(ctx, bot, receipt.id)) == result
+    inventory = (await ctx.service.listing(ctx.grant, bot_id=bot.id))["automations"]
+    assert len(inventory) == int(not expired)
+    if expired:
+        assert result.result is None and result.reason == "This proposal expired. Request a new proposal."
+    async with database.sessions() as db:
+        assert await db.scalar(select(func.count()).select_from(Operation).where(
+            Operation.operation_scope == "bot-proposal:" + bot.id,
+        )) == int(not expired)
 
 
 async def test_stop_closes_completed_source_proposals_and_new_input_cannot_revive_them(automations):

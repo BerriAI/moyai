@@ -246,12 +246,17 @@ class AnswerSettlement:
                 record_optional_deadline(self.database, db, turn)
                 from .bot_clarifications import BotClarifications
                 await BotClarifications(self.database).record(db, scope, turn)
-                if scope.background_delegation and turn.preparation:
+                if turn.preparation:
                     prepared = TypeAdapter(PreparedTurn).validate_json(self.database.security.unseal(turn.preparation))
-                    prepared.scope.background_delegation = True
-                    prepared.scope.background_agents = [
-                        child for child in scope.background_agents if child not in completed_agents
-                    ]
+                    # The workflow selects this after preparation. Keep the
+                    # effective contract with the pending SDK decision so a new
+                    # approval workflow cannot upgrade or downgrade its policy.
+                    prepared.scope.bot_clarifications = scope.bot_clarifications
+                    if scope.background_delegation:
+                        prepared.scope.background_delegation = True
+                        prepared.scope.background_agents = [
+                            child for child in scope.background_agents if child not in completed_agents
+                        ]
                     turn.preparation = self.database.security.seal(TypeAdapter(PreparedTurn).dump_json(prepared))
             if checkpointing:
                 if turn.preparation is None or workspace is None:

@@ -9,7 +9,7 @@ from typing import Any
 from fastapi import HTTPException
 from pydantic import TypeAdapter
 from pydantic_ai import ConversationTypeAdapter, DeferredToolResults
-from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse, ask_user_result
+from pydantic_ai_harness.ask_user import AskUserResponse, ask_user_result
 from sqlalchemy import select
 
 from .models import Event, Session, Turn, User
@@ -18,13 +18,10 @@ from .slack_questions import SlackQuestions
 
 
 def question_results(pending, value: str | dict[str, Any]) -> dict[str, Any]:
-    calls = [call for call in pending.calls if call.tool_name == "ask_user_question"]
-    requests = [AskUserRequest.from_tool_call(call) for call in calls]
+    requests = SlackQuestions.requests(pending)
     headers = [question.header for request in requests for question in request.questions]
     if not headers:
         raise HTTPException(409, "There is no ordinary question to answer. Use the secure form for credential requests.")
-    if len(headers) != len(set(headers)):
-        raise HTTPException(422, "These questions repeat a heading; answer them in the Moyai session.")
     if isinstance(value, dict):
         answers = value
     elif len(headers) == 1 and not value.lstrip().startswith("{"):
@@ -33,11 +30,29 @@ def question_results(pending, value: str | dict[str, Any]) -> dict[str, Any]:
         try:
             answers = json.loads(value)
         except (ValueError, TypeError):
-            raise HTTPException(422, "For multiple questions, reply /answer with a JSON object keyed by question heading.") from None
-    if not isinstance(answers, dict) or set(answers) != set(headers):
-        raise HTTPException(422, "Supply one answer for each current question heading.")
+            raise HTTPException(422, "For multiple questions, use a JSON object keyed by heading, "
+                                "or by question group ID when headings repeat.") from None
+    if not isinstance(answers, dict):
+        raise HTTPException(422, "Supply a JSON object of answers to the current questions.")
+    # Heading values are strings or option lists; nested objects unambiguously
+    # select the SDK call-ID form, even when a call ID equals a heading.
+    if any(isinstance(answer, dict) for answer in answers.values()):
+        if set(answers) != {request.id for request in requests}:
+            raise HTTPException(422, "Supply answers for exactly the current question group IDs.")
+        by_call = answers
+    else:
+        if len(headers) != len(set(headers)):
+            raise HTTPException(422, "These headings repeat. Key the JSON object by question group ID, "
+                                "with an object of heading answers for each group.")
+        if set(answers) != set(headers):
+            raise HTTPException(422, "Supply one answer for each current question heading.")
+        by_call = {request.id: {question.header: answers[question.header] for question in request.questions}
+                   for request in requests}
     result = {}
     for request in requests:
+        answers = by_call[request.id]
+        if not isinstance(answers, dict) or set(answers) != {question.header for question in request.questions}:
+            raise HTTPException(422, "Supply one answer for each current heading in each question group.")
         response = []
         for question in request.questions:
             value = answers[question.header]

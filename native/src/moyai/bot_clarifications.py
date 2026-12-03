@@ -2,8 +2,8 @@
 
 The immutable Turn keeps the SDK question contract. An Event records its pending
 decision lifetime; a validated answer is a normal attributed input, never a
-deferred execution of the coordinator's old conversation. Production workflows
-must not enable this until all input surfaces expose and control these items.
+deferred execution of the coordinator's old conversation. The workflow patch
+selects this contract only for fresh shared-bot inputs.
 """
 
 from __future__ import annotations
@@ -17,11 +17,12 @@ from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 from pydantic_ai import ConversationTypeAdapter, DeferredToolResults
 from pydantic_ai.messages import ModelRequest, ToolReturnPart
-from pydantic_ai_harness.ask_user import TIMED_OUT
+from pydantic_ai_harness.ask_user import DECLINED, TIMED_OUT
 from sqlalchemy import select, update
 
+from .bot_execution_models import BotSession
 from .contracts import NewMessage, PreparedTurn, RunScope
-from .models import Event, Session, Turn, User, now
+from .models import Event, Message, MessageSource, Session, Turn, User, now
 from .questions import optional_questions, ordinary_questions, pending_questions
 
 if TYPE_CHECKING:
@@ -64,6 +65,38 @@ class BotClarifications:
         return await db.scalar(select(Event).where(
             Event.identity == identity(turn_id),
         ).execution_options(populate_existing=True))
+
+    async def is_detached(self, db: AsyncSession, turn: Turn) -> bool:
+        """Verify saved question provenance under the caller's bot locks.
+
+        Current authorization cannot make a stale detached question active
+        again. This check never answers, cancels or reauthorizes the question.
+        """
+        if turn.status != "waiting" or not turn.result_accepted or turn.preparation is None:
+            return False
+        session = await db.get(Session, turn.session_id)
+        link = await db.get(BotSession, turn.session_id)
+        if session is None or link is None or link.role != "coordinator" or session.active_turn == turn.id:
+            return False
+        record = await self.item(db, turn.id)
+        if record is None or record.kind != PENDING or record.session_id != session.id or record.turn_id != turn.id:
+            return False
+        prepared = TypeAdapter(PreparedTurn).validate_json(self.database.security.unseal(turn.preparation))
+        scope = prepared.scope
+        # The saved preparation retains the effective clarification contract,
+        # not the workflow's bot_coordinator_events patch flag.
+        if (
+            not scope.bot_clarifications or scope.bot is None or scope.bot.conversation_scope != "bot"
+            or scope.delegation_depth or scope.turn_id != turn.id or scope.session_id != session.id
+            or scope.actor_id != turn.actor_id or scope.model != turn.model
+            or scope.bot != await self.database.bot_execution.saved(db, turn)
+        ):
+            return False
+        value = Clarification.model_validate_json(self.database.security.unseal(record.content))
+        return (
+            value.policy == POLICY and ordinary_questions(pending_questions(self.database, turn))
+            and value.pending_fingerprint == fingerprint(self.database, turn)
+        )
 
     async def record(self, db: AsyncSession, scope: RunScope, turn: Turn) -> None:
         from .delegation import responsive_coordinator
@@ -204,16 +237,26 @@ class BotClarifications:
             actor, session.id, body, db=db, bot_input=admitted, received_at=received_at,
         )
         turn.request_fingerprint = request_fingerprint
+        # Keep the complete continuation in Turn.prompt. Public transcript and
+        # memory readers use Message.content, as they do for signed Slack text.
+        message = await db.scalar(select(Message).where(Message.identity == f"user:{turn.id}"))
+        assert message is not None
         if timed_out:
-            from .models import Message
-            message = await db.scalar(select(Message).where(Message.identity == f"user:{turn.id}"))
-            assert message is not None
             message.role, message.author_id = "system", None
+            text = "The optional question expired without an answer."
+        elif reply is not None:
+            text = reply.authored_text
+        else:
+            lines = []
+            for result in checked.calls.values():
+                if result == DECLINED:
+                    lines.append("Declined to answer.")
+                else:
+                    answers = TypeAdapter(dict[str, list[str]]).validate_python(result)
+                    lines.extend(f"{header}: {', '.join(values)}" for header, values in answers.items())
+            text = "\n".join(lines)
+        message.content = self.database.security.seal(text)
         if reply is not None:
-            from .models import Message, MessageSource
-            message = await db.scalar(select(Message).where(Message.identity == f"user:{turn.id}"))
-            assert message is not None
-            message.content = self.database.security.seal(reply.authored_text)
             source = await db.get(MessageSource, message.identity)
             assert source is not None
             source.kind, source.mirror = reply.source["kind"], reply.source["kind"] == "web"

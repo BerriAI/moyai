@@ -413,12 +413,12 @@ async def test_new_shared_audience_prevents_private_automatic_removal(credential
 async def test_personal_and_bot_owned_intents_share_the_original_input_limit(credentials, monkeypatch):
     from test_bot_secret_requests import request_body
 
-    from moyai import bot_secret_intents
+    from moyai import bot_configuration_proposals
 
     f = credentials
     state = await requested(f)
-    monkeypatch.setattr(bot_secret_intents, "MAX_PER_INPUT", 1)
-    with pytest.raises(HTTPException, match="secret request limit"):
+    monkeypatch.setattr(bot_configuration_proposals, "MAX_PER_INPUT", 1)
+    with pytest.raises(HTTPException, match="configuration request limit"):
         await f.vault.bot_grants.requests.request(f.scope, f.scope.root_run_id, request_body())
     async with f.product.database.sessions() as db:
         assert list(await db.scalars(select(BotSecretRequestIndex.event_id))) == [state.event_id]

@@ -8,9 +8,10 @@ from fastapi import HTTPException
 from pydantic import BaseModel
 from pydantic_ai.capabilities import LocalWorkspace
 from pydantic_ai.durable_exec.temporal import PydanticAIPlugin
-from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart, ToolReturnPart
+from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart, ToolReturnPart, UserPromptPart
 from pydantic_ai.models.function import DeltaToolCall, FunctionModel
 from sqlalchemy import select
+from temporalio import workflow
 from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Replayer
 from test_bot_execution import share
@@ -20,18 +21,27 @@ from test_bots import person
 from test_delegation_temporal import dispatching
 
 from moyai.agent import make_agent
+from moyai.bot_clarifications import PENDING, BotClarifications
 from moyai.bot_contracts import BotCreate
 from moyai.bot_execution_models import BotInputReceipt
 from moyai.bot_peer_responses import BotPeerResponses
 from moyai.contracts import NewMessage
-from moyai.models import Turn
+from moyai.models import Session, Turn
 from moyai.storage import encrypted_converter
 from moyai.worker import make_worker
 from moyai.worker_capacity import ActivityCapacity
-from moyai.workflow import TurnWorkflow
+from moyai.workflow import BOT_CLARIFICATIONS_VERSION, TurnWorkflow
 
 
-async def test_source_human_resumes_waiting_peer_workflow_and_every_history_replays(runtime, actor):
+@pytest.mark.parametrize("detached", [False, True])
+async def test_source_human_resumes_waiting_peer_workflow_and_every_history_replays(
+    runtime, actor, monkeypatch, detached,
+):
+    patched = workflow.patched
+    if not detached:
+        monkeypatch.setattr(workflow, "patched", lambda key: (
+            False if key == BOT_CLARIFICATIONS_VERSION else patched(key)
+        ))
     bots = runtime.database.bots
     source = (await bots.create(actor, BotCreate(
         name="Coordinator", request_key="source", instructions="COORDINATOR_ONLY",
@@ -53,6 +63,15 @@ async def test_source_human_resumes_waiting_peer_workflow_and_every_history_repl
 
     def respond(messages, info):
         if "SPECIALIST_ONLY" in str(messages):
+            clarification = [
+                part.content for message in messages for part in message.parts
+                if isinstance(part, UserPromptPart) and isinstance(part.content, str)
+                and "Answer to a saved coordinator clarification" in part.content
+            ]
+            if clarification:
+                assert detached and "Blue" in clarification[-1]
+                assert "pending_human_answer" in str(messages)
+                return ModelResponse(parts=[TextPart("The original human chose Blue from current history.")])
             answer = returned(messages, "ask_user_question")
             if answer is None:
                 return ModelResponse(parts=[ToolCallPart("ask_user_question", {"questions": [{
@@ -107,6 +126,15 @@ async def test_source_human_resumes_waiting_peer_workflow_and_every_history_repl
                     await asyncio.sleep(0.1)
             assert len(pending.items) == 1 and pending.items[0].pending.questions
             target_id = pending.items[0].turn_id
+            async with runtime.database.sessions() as db:
+                target_turn = await db.get(Turn, target_id)
+                question = await BotClarifications(runtime.database).item(db, target_id)
+                session = await db.get(Session, target_turn.session_id)
+                assert (question is not None and question.kind == PENDING) == detached
+                assert session.active_turn == (None if detached else target_id)
+            # Old waiting inputs keep the original SDK decision lifetime even
+            # after the worker starts recording the clarification patch.
+            monkeypatch.setattr(workflow, "patched", patched)
             resumed = await service.answer(member, root.session_id, reply(target_id))
             async with asyncio.timeout(60):
                 while True:
@@ -124,7 +152,9 @@ async def test_source_human_resumes_waiting_peer_workflow_and_every_history_repl
                 target_turn = await db.get(Turn, target_id)
                 receipt = await db.scalar(select(BotInputReceipt).where(BotInputReceipt.turn_id == resumed.id))
                 assert saved.actor_id == member.id
-                assert receipt.source == "approval" and receipt.parent_turn_id == target_id
+                assert receipt.source == ("answer" if detached else "approval")
+                assert receipt.parent_turn_id == target_id
+                assert saved.connector_budget_root == root.id
                 workflow_ids = [root.workflow_id, target_turn.workflow_id, resumed.workflow_id]
             histories = [
                 await runtime.client.get_workflow_handle(identity).fetch_history()

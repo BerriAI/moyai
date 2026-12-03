@@ -10,19 +10,23 @@ from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart, ToolRetu
 from pydantic_ai.models import Model
 from pydantic_ai.models.function import DeltaToolCall, FunctionModel
 from sqlalchemy import select, update
+from temporalio import workflow
 from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Replayer
 from test_bot_slack_installations import installed, slack_sdk
+from test_temporal_capacity import routed_marker
 
 from moyai.agent import make_agent
+from moyai.bot_execution_models import BotInputReceipt
 from moyai.bot_slack_contracts import BotSlackChannelSelection
+from moyai.bot_slack_outbox import EVENT_KIND
 from moyai.bot_slack_runtime import BotSlackRuntime
 from moyai.contracts import NewMessage
-from moyai.models import Delivery, User
+from moyai.models import Delivery, Event, User
 from moyai.storage import encrypted_converter
 from moyai.worker import dispatch_once, make_worker
 from moyai.worker_capacity import ActivityCapacity
-from moyai.workflow import TurnWorkflow
+from moyai.workflow import BOT_CLARIFICATIONS_VERSION, TurnWorkflow
 
 __all__ = ["slack_sdk"]
 
@@ -32,7 +36,10 @@ __all__ = ["slack_sdk"]
 async def test_bot_message_tool_uses_durable_outbox_and_replays_without_resending(
     runtime, actor, slack_sdk, recipient, placement, monkeypatch,
 ):
+    calls = []
+
     def respond(messages, info):
+        calls.append(messages)
         results = {
             part.tool_name: part.content for message in messages for part in message.parts
             if isinstance(part, ToolReturnPart)
@@ -63,14 +70,6 @@ async def test_bot_message_tool_uses_durable_outbox_and_replays_without_resendin
         runtime.settings, runtime.database, runtime.stores, runtime.objects, models=models,
         workspace=LocalWorkspace(runtime.settings.data_dir.parent / "computer"),
     )
-    original_prepare = runtime.admission.prepare
-
-    async def prepared(turn_id):
-        value = await original_prepare(turn_id)
-        value.scope.bot_clarifications = placement
-        return value
-
-    monkeypatch.setattr(runtime.admission, "prepare", prepared)
     bot = await installed(runtime, actor)
     runtime.settings.slack_team_id = "TLOCAL01"
     async with runtime.database.sessions.begin() as db:
@@ -87,12 +86,20 @@ async def test_bot_message_tool_uses_durable_outbox_and_replays_without_resendin
         plugins=[PydanticAIPlugin()], data_converter=converter,
     ) as environment:
         runtime.client = environment.client
-        async with make_worker(runtime):
-            assert await dispatch_once(runtime) >= 1
-            handle = environment.client.get_workflow_handle(turn.workflow_id)
-            result = await asyncio.wait_for(handle.result(), 60)
-            assert result["status"] == "completed", result
-            history = await handle.fetch_history()
+        original_patched = workflow.patched
+        with monkeypatch.context() as legacy:
+            if not placement:
+                legacy.setattr(workflow, "patched", lambda key: (
+                    False if key == BOT_CLARIFICATIONS_VERSION else original_patched(key)
+                ))
+            async with make_worker(runtime):
+                assert await dispatch_once(runtime) >= 1
+                handle = environment.client.get_workflow_handle(turn.workflow_id)
+                result = await asyncio.wait_for(handle.result(), 60)
+                assert result["status"] == "completed", result
+                history = await handle.fetch_history()
+        assert routed_marker(history, BOT_CLARIFICATIONS_VERSION) is placement
+        assert len(calls) == 3
         assert slack_sdk.messages == []
         await BotSlackRuntime(runtime).outputs()
         assert len(slack_sdk.messages) == 1
@@ -101,9 +108,20 @@ async def test_bot_message_tool_uses_durable_outbox_and_replays_without_resendin
             interceptors=[ActivityCapacity()],
         ).replay_workflow(history)
         await BotSlackRuntime(runtime).outputs()
+        assert len(calls) == 3
         assert len(slack_sdk.messages) == 1
+        assert sum(method == "chat.postMessage" for method, _body in slack_sdk.calls) == 1
+        assert slack_sdk.messages[0]["user"] == "UBOT001"
         async with runtime.database.sessions() as db:
             rows = list(await db.scalars(select(Delivery)))
+            operations = list(await db.scalars(select(Event).where(Event.kind == EVENT_KIND)))
+            receipt = await db.scalar(select(BotInputReceipt).where(BotInputReceipt.turn_id == turn.id))
         assert len(rows) == 1 and rows[0].status == "sent"
+        assert len(operations) == 1 and operations[0].turn_id == turn.id
+        assert receipt is not None and receipt.sender_id == actor.id
+        target = json.loads(rows[0].destination)
+        assert target["bot_id"] == bot.bot_id
+        assert target["channel"] == ("UOWNER01" if recipient == "me" else recipient)
+        assert target["recipient_id"] == (actor.id if recipient == "me" else None)
         if recipient == "CPUBLIC1":
-            assert json.loads(rows[0].destination)["destination_acceptance"]["policy"] == "shared-context-v1"
+            assert target["destination_acceptance"]["policy"] == "shared-context-v1"

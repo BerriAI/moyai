@@ -1,6 +1,6 @@
 # Moyai Bots architecture contract
 
-Reconciled December 2, 2026. This is the canonical product and runtime contract.
+Reconciled December 3, 2026. This is the canonical product and runtime contract.
 Requirements below are release criteria, not a claim that every requirement is
 implemented or qualified. Specialized bot documents describe their modules;
 where older prose conflicts, this contract takes precedence. Git history retains
@@ -314,12 +314,46 @@ hold the existing child/actor/bot admission fences; no timer or model polling
 loop is added. This bounds progress work per child, not total bot work or
 historical receipt storage. Overall admission limits are still required.
 
+### Activation and compatibility
+
+[`workflow.clarification_mode`](../native/src/moyai/workflow.py) enables
+`RunScope.bot_clarifications` for fresh shared-bot inputs through the Temporal
+patch `moyai-bot-clarifications-v1`, together with coordinator events and captured
+`conversation_scope="bot"`. Each tool still checks its own source, role and
+authority.
+
+The `False` field default preserves older payloads. Histories without the patch
+keep their original behavior; SDK approval continuations inherit the originating
+decision mode even though they start a new workflow. Restored checkpoints keep
+their saved mode, including `False`. Ordinary chats, legacy audience-isolated
+bots and managed-child approval lifetimes retain their existing contracts.
+
+Native protocol 28 covers this activation, decision-mode inheritance and typed
+account consent/removal. Retire all previous API, worker, broker and coordinator
+owners before cutover under the existing cluster/role compatibility checks.
+Replay compatibility does not authorize mixed writers or unrestricted rollback.
+Follow [the deployment contract](pydantic-deployment.md) to settle or cancel new
+pending work and retire incompatible workflows/checkpoints before rollback.
+Preserve decision and consent receipts.
+
+Final local actual-app proof passed on frozen runtime commit `6ca6fa03`:
+detached questions allowed a second sender to finish before the answer, which
+used current shared history; exact account consent made one real Cloudflare MCP
+tool call and supported UI revocation after membership loss; and an old pending
+approval completed after all runtime roles were upgraded. This documentation
+follow-up preserves runtime source equivalence with that tested revision.
+Live Slack activation, actual GitHub creation and analytics proof, and production
+cutover/rollback remain unqualified. Controlled SDK/Temporal, PostgreSQL and
+browser checks remain supplementary; full parity criteria still apply.
+See [the audit's evidence status](bots-architecture-audit.md#activation-and-evidence-status).
+
 ### Human decisions must not pin the shared coordinator
 
-Native required questions and exact-action approvals currently retain the
-session's active turn and resume its deferred conversation. Applied directly
-to a shared coordinator, that blocks other senders. The clarification transaction
-is now staged locally, but this remains an unresolved release requirement.
+Activated shared coordinators detach required questions after settlement and
+remain available to other senders. An answer creates a fresh attributed input
+against current shared history. Legacy required questions and exact-action
+approvals still retain the session's active turn and deferred conversation;
+they are not converted into detached questions during upgrade.
 
 Use managed child lifetimes for task execution that can require exact-action
 approval. Keep the action and eligible approver bound to the existing approval
@@ -353,8 +387,8 @@ coordinator approval lifetime. Its Bot-level cards change configuration; its
 coordinator memory and Slack writes fit the existing host-owned services. Enforce
 these distinctions in capabilities and dispatch, not only in agent instructions.
 
-`bot_tool_placement.py` stages this execution policy behind the same disabled
-`bot_clarifications` contract. It uses the SDK's validation/execution hooks and
+`bot_tool_placement.py` applies this execution policy to activated shared
+coordinators. It uses the SDK's validation/execution hooks and
 `handle_deferred_tool_calls`; it does not add another invocation wrapper,
 approval engine or delegation loop. `Authority.wrap_tool_execute` remains the
 single caller of `ToolCaller`.
@@ -368,8 +402,10 @@ then assign the task through ordinary managed-child admission. No child is
 automatically spawned and no approval is inferred from a clarification.
 
 Known configuration approvals return the administration route, never the child
-route. The staged schedule and cross-owner peer proposal paths below cover two
-typed domains; the remaining configuration domains are required before enablement.
+route. Typed paths below cover schedules, cross-owner peer proposals, private
+peer connections, personal secret access, bot-owned secret changes and account
+consent/removal. Remaining configuration domains keep their canonical settings
+paths and remain full-parity work; activation does not invent missing cards.
 An already-authorized configuration operation can still use its canonical
 service, which rechecks current authority. Native memory and Slack outbox writes
 also retain those service checks. In a mixed tool response, a genuine SDK
@@ -389,7 +425,7 @@ not the still-required total input-lineage admission/spending limit.
 `automation_propose` records an exact create/update/enable/pause/retire intent and
 returns a receipt immediately. It uses the current admitted human input and SDK
 tool-call identity, not a model-supplied owner, bot, operation key or approver.
-The staged shared coordinator exposes this tool; ordinary chats, children and
+The activated shared coordinator exposes this tool; ordinary chats, children and
 old activity payloads do not. Existing policy-authorized direct mutations retain
 their existing automation path.
 
@@ -420,7 +456,9 @@ execution authorization or infer consent from a later conversation. Stale and
 expired proposals retain a visible reason. Review reads retire known changed
 revisions/lifecycle/expiry; source authority receives its full check on decision.
 Read projection never acquires a previous sender's identity lock after a bot
-lock.
+lock. Decision application refreshes the proposal and checks expiry after the
+source fence wait, so a proposal that expired while blocked cannot mutate an
+automation.
 
 The initial policy allows ten pending schedule proposals per bot and expires
 them after seven days. These are product defaults to qualify, not universal
@@ -446,10 +484,10 @@ this change does not silently turn it on for private bots. Primary references:
 [Access and security](https://docs.devin.ai/work-with-devin/bots/access-and-security),
 and [PostgreSQL transactions](https://www.postgresql.org/docs/current/tutorial-transactions.html).
 
-This slice remains staged behind the disabled clarification contract. Secrets,
-network/usage and bot-creation proposals remain separate typed administration
-work. Database/SDK and React fixture checks are supplementary;
-actual pinned baseline/final app and provider qualification is still required.
+This typed path is available under the activated contract. Network/usage and
+bot-creation proposals remain separate full-parity work. Database/SDK and React
+fixture checks are supplementary; actual pinned baseline/final app and provider
+qualification is still required.
 
 ### Typed peer proposals and private connections
 
@@ -477,19 +515,20 @@ loss can close it without sending a request. Ten pending proposals and seven
 days are initial product limits. There is no implicit supersession between
 requesters or automatic replay of an expired intent.
 
-`bot_configuration_proposals.py` contains only original-source fencing and
-Session cancellation for the known proposal kinds. It cannot approve, invoke a
-tool or apply a mutation. Domain modules keep their own permissions, schemas
-and transactions. Needs you shares one typed presentation link for schedules
-and peer requests; it cannot settle either record. Only these two known kinds
-use the Can configure projection. A future secret or usage request must use
-its own eligible giver or administrator policy.
+`bot_configuration_proposals.py` shares original-source fencing, bounded request
+admission and Session cancellation for known configuration kinds. It cannot
+approve, invoke a tool or apply a mutation. Domain modules keep their own
+permissions, schemas and transactions. Needs you shares a typed presentation
+link for schedules and peer requests; it cannot settle either record. Personal
+secret/account consent and bot-owned secret changes use their own giver or
+configurer review policy. A shared projection cannot substitute one role for
+another.
 
 Private same-creator connections use a separate policy. Devin's
 documentation permits a private bot to connect to its creator's other private
 bots without confirmation; it does not promise use in the same running model
 call. The existing Your bots UI already permits a creator-owned direct grant.
-The staged chat path now uses Pydantic AI's output-function interface:
+The activated chat path uses Pydantic AI's output-function interface:
 
 1. The creator's current private web coordinator can discover a bounded list
    of owned private bot names. Discovery grants no access to their histories.
@@ -520,8 +559,8 @@ The lookup contains no second intent, authority, state machine or execution
 owner. This uses the existing additive table expansion and keeps every older
 schema receipt unchanged.
 Older workers do not recognize `peer_connect` input or maintain the pending
-lookup. Keep the feature off through the mixed-writer phase; drain old workers
-before enabling it, and drain these inputs before any rollback to older code.
+lookup. The protocol-28 cutover requires coordinated retirement of incompatible
+owners before activation; drain these inputs before any rollback to older code.
 
 `bot_private_audience.py` proves effective audience by traversing incoming
 active peer grants with deduplicated recursion, capped at 100 bots. It discovers
@@ -544,9 +583,9 @@ checked the audience confirmation box. Shared or foreign bots keep the
 explicit confirmation paths. Peer grants create no human membership or
 permission to change the recipient's settings.
 
-This slice has controlled SDK/Temporal replay and PostgreSQL transaction/race
-coverage. It remains behind the disabled `bot_clarifications` contract and is
-not actual-app/live-provider release qualification.
+This slice is available under the activated contract and has controlled
+SDK/Temporal replay and PostgreSQL transaction/race coverage. Those checks do
+not establish actual-app/live-provider release qualification.
 
 Devin reviews `1796190914.286709` and `1796193066.275689` distinguish documented
 behavior from recommendations about source confirmation and continuation.
@@ -557,20 +596,20 @@ The output-function interface is documented in
 Devin confirmed the effective-audience correction in reply to
 `1796196028.287289`; treating Slack channel readers as audience is Moyai's
 explicit policy, not a documented claim about Devin's internals.
-The cross-owner proposal is staged behind the disabled clarification contract.
-The private automatic path is implemented locally; its actual app/provider and
-release qualification remain required.
+Both the cross-owner proposal and private automatic path are implemented under
+the activated contract. Their actual app/provider and release qualification
+remain separate requirements.
 
 Remote MCP elicitation is a separate protocol path. The configured client has
 no elicitation or sampling callback and retains the SDK's immediate unsupported
 response. Server-supplied annotations cannot identify an approved coordinator
 operation or substitute for host-owned input and grant controls.
 
-`bot_clarifications.py` stages the question-only lifetime behind
-`RunScope.bot_clarifications`, which defaults false and is **not enabled by
-production workflows**. It retains the immutable SDK deferred requests on the
-original Turn and uses an encrypted Event for settling/pending/answered/cancelled
-state. Required questions release the coordinator's session claim only after
+`bot_clarifications.py` implements the question-only lifetime selected by
+`moyai-bot-clarifications-v1` for fresh shared-bot inputs. It retains the immutable
+SDK deferred requests on the original Turn and uses an encrypted Event for
+settling/pending/answered/cancelled state. Required questions release the
+coordinator's session claim only after
 result and computer-checkpoint settlement. Shared history records an explicit
 pending-question receipt, never a fabricated human response; its conversation
 identity and accumulated usage are preserved.
@@ -619,17 +658,54 @@ decision state remains independent of those preferences. The work inventory
 counts pending questions without replacing the current session's actual running
 status. These additions need no new queue or table.
 
-These web adapters are staged locally with supplementary API, PostgreSQL and
-React coverage. Execution placement is now staged too; enablement still requires
-typed configuration-decision handling and complete workflow/recovery qualification.
+These web adapters and execution placement are part of the activated path, with
+supplementary API, PostgreSQL, React and workflow/recovery coverage.
 Legacy mixed questions/approvals/secure-input requests retain their existing
-session claim. Opted-in coordinator runs cannot create that mixed deferred state
-through the registered SDK tools. The staged flag is not a substitute for the
-remaining requirements.
+session claim. Activated coordinator runs cannot create that mixed deferred state
+through the registered SDK tools. Activation does not qualify the remaining
+release requirements.
 SDK/Temporal/replay and PostgreSQL tests are supplementary; they do not promote
 the actual-app/live-provider release gates. Older writers do not understand the
-`answer` source or detached questions; include them in the mixed-writer drain gate
-before a workflow patch enables this policy.
+`answer` source or detached questions; protocol 28 requires their retirement
+before the activated code owns admission and execution.
+
+### Typed account consent and removal
+
+[`BotConnectionDecisions`](../native/src/moyai/bot_connection_decisions.py)
+implements `bot_connection_request` as a typed Pydantic AI output tool. It records
+an account-grant or exact grant-removal intent and ends the SDK run normally.
+The coordinator remains available while a person decides. This is configuration
+consent; an external action needing approval still belongs to a managed child.
+
+For a grant, only the original verified individual can select an exact account
+they own and acknowledge the bot's audience. Can use is sufficient; neither
+Can configure nor Can share lets someone consent for another giver. The bot
+creator/payer is not substituted for the requester. A verified Slack sender can
+review their request without web bot membership. A private creator bot may
+select one unambiguous matching creator account only after the existing
+effective-audience proof succeeds. Active grants cannot be silently replaced.
+
+The encrypted Event holds the typed decision; `BotSecretRequestIndex` is the
+existing routing projection, filtered by connection Event kinds. The existing
+`BotConfigurationDispatch` waits for accepted source completion and settled
+work, then `BotResources` commits the grant with a fresh `connection_grant`
+input and transition receipt. Source fences, account revisions, consent,
+authority and expiry are checked after waits. Failure rolls the transaction
+back; retries cannot duplicate the grant or input.
+
+The fresh input preserves the original actor, payer, source/Slack route and
+connector-budget lineage while reading current shared conversation history.
+It does not broaden an old run or approve an external write. Removal uses the
+same canonical revoke operation as settings: the giver, Can configure or
+Can share may revoke an exact grant. It does not wait for live children or
+unresolved effects and queues no continuation. A giver can withdraw through
+Personal access after losing bot membership.
+
+The [account-consent contract](bot-account-consent.md) details permissions,
+nonreplacement, expiry and revocation. UI routes use Pydantic → OpenAPI →
+generated hey-api calls and the shared grant permission/removal controls.
+No new engine, ledger, schema version, credential store or provider dispatch
+path is introduced.
 
 ### Personal secrets use the existing credential broker
 
@@ -695,9 +771,10 @@ consent, resource selection and source restrictions. The fresh input preserves
 the original human and connector-budget lineage, and retains Slack provenance.
 It never expands the old SDK scope.
 
-One `BotConfigurationDispatch` bounded scan visits both existing peer and secret
-request projections in Event ID order. It advances its cursor before awaiting a
-domain operation, so a worker deadline cannot repeatedly starve later requests.
+One `BotConfigurationDispatch` bounded scan visits private-peer, personal-secret,
+bot-owned-secret and account-decision projections in Event ID order. It advances
+its cursor before awaiting a domain operation, so a worker deadline cannot
+repeatedly starve later requests.
 It supplies no permission policy, model loop, queue or scheduler. The existing
 worker and Temporal admission still own execution. Stop/Recycle cancels active
 requests through the existing configuration lifecycle. Bot deletion uses that
@@ -719,12 +796,13 @@ Navigation clicks use signed, installation-bound acknowledgment through shared
 Slack parsing and presentation helpers. They create no inbox item, agent turn
 or approval. Delivery remains in the existing outbox and source-authority policy.
 
-This is still a locally staged product slice. Slack-origin authority, consent
-and navigation have supplementary coverage. The bot-owned chat implementation
-below is staged separately and still needs canonical SQL qualification. The feature flag stays off
-until the remaining decision surfaces and actual workflow/writer compatibility
-are qualified. Browser fixtures and controlled SDK responses do not establish
-actual-app, live-provider or complete Devin parity.
+These personal-access and bot-owned chat paths are available under the activated
+contract. Slack-origin authority, consent and navigation have supplementary
+coverage. The final live account-consent and legacy-upgrade checks passed as
+recorded in the audit. Account consent does not qualify personal-secret value
+handling or bot-owned secret changes. Live Slack activation remains unqualified.
+Browser fixtures and controlled SDK responses do not establish actual-app,
+live-provider or complete Devin parity.
 
 Devin reply `1796200292.731689` supports the Can-use giver distinction. Secret
 rotation behavior is undocumented; following the same key is an explicit Moyai
@@ -736,12 +814,11 @@ Centralized secret handling, least privilege, audit and revocation follow
 These references support individual choices; they are not a certification of
 the entire architecture or evidence that release acceptance gates passed.
 
-### Bot-owned secret requests: next implementation contract
+### Bot-owned secret requests
 
-The chat operation and secure decision surface are now staged locally using
-`BotSecrets` and the canonical credential broker. The focused browser and SDK
-policy checks are supplementary; canonical SQL tests for this slice must run
-after the active schema suite. This is not release qualification.
+The activated chat operation and secure decision surface use `BotSecrets` and
+the canonical credential broker. Canonical SQL, browser and SDK policy checks
+remain supplementary to final actual-app and live-provider qualification.
 
 The authority differs from personal access: a current Can-configure member may
 change a bot-owned key, while only the original giver can consent to sharing
@@ -825,10 +902,10 @@ separate release requirement.
 
 The new `secret_change` input retains original human attribution through
 `BotExecution.continue_after_configuration` and the existing lineage checks.
-Older workers do not understand this input kind. Keep `bot_clarifications` off
-until history/payload compatibility and writer-drain qualification cover it
-alongside `peer_connect` and `secret_grant`; additive schema compatibility alone
-does not qualify that rollout. This slice adds no schema version or dependency.
+Older workers do not understand this input kind. The protocol-28 retirement and
+rollback requirements cover it alongside `answer`, `peer_connect`,
+`secret_grant` and `connection_grant`; additive schema compatibility alone does
+not qualify that rollout. This slice adds no schema version or dependency.
 
 Devin replies `1796278608.160819` and `1796279504.198799` describe the documented
 private-bot chat capability and shared-bot approval requirement, and confirm that
@@ -1009,6 +1086,7 @@ must be separately implemented or qualified before advertising parity.
 - [Slack installation](moyai-bot-slack.md), [senders](bot-slack-sender-policy.md), and [messages](bot-slack-messages.md)
 - [Promises](bot-promises.md), [automations](bot-automation-policy.md), and [usage](bot-model-usage.md)
 - [Memory files](bot-memory-files.md), [task assignees](bot-task-assignees.md), and [deletion](bot-deletion.md)
+- [Account consent](bot-account-consent.md), [secrets](bot-secrets.md), and [peer requests](bot-peer-requests.md)
 - [Temporal retries](https://docs.temporal.io/encyclopedia/retry-policies)
 - [PostgreSQL row locks and deadlocks](https://www.postgresql.org/docs/18/explicit-locking.html#LOCKING-ROWS)
 - [Pydantic AI toolsets](https://ai.pydantic.dev/toolsets/) and [Temporal integration](https://ai.pydantic.dev/durable_execution/temporal/)

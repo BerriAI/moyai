@@ -65,8 +65,10 @@ class TargetPolicy(AbstractCapability[RunScope]):
 ApprovalStage = Literal["static", "validator", "target_policy", "dispatch"]
 
 
-def approval_tools(stage: ApprovalStage, attempts: list[str], name="perform_action") -> FunctionToolset[RunScope]:
-    tools: FunctionToolset[RunScope] = FunctionToolset(id="placement_test")
+def approval_tools(
+    stage: ApprovalStage, attempts: list[str], name="perform_action", *, toolset_id="placement_test",
+) -> FunctionToolset[RunScope]:
+    tools: FunctionToolset[RunScope] = FunctionToolset(id=toolset_id)
 
     async def validate(ctx: RunContext[RunScope]) -> None:
         if stage == "validator" and not ctx.tool_call_approved:

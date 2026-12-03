@@ -45,6 +45,7 @@ from temporalio.common import RetryPolicy
 
 from . import private_instructions
 from .artifacts import artifact_capability
+from .bot_connection_tools import BotConnectionTools
 from .bot_inbox_tools import BotInboxTools
 from .bot_instructions import BotInstructions
 from .bot_memory import BotAwareMemory, BotMemoryStore
@@ -407,6 +408,7 @@ def make_agent(
     )
     authority = Authority(database)
     bot_peers = BotPeerTools(database)
+    bot_connections = BotConnectionTools(database.bot_connection_decisions)
     bot_secrets = BotSecretTools(
         database.bot_secret_grants.requests, database.bot_secrets.changes if database.bot_secrets else None,
     ) if database.bot_secret_grants else None
@@ -414,7 +416,10 @@ def make_agent(
         models[settings.default_model],
         name="moyai",
         deps_type=RunScope,
-        output_type=[str, DeferredToolRequests, bot_peers.private_output, *(bot_secrets.outputs if bot_secrets else [])],
+        output_type=[
+            str, DeferredToolRequests, bot_peers.private_output, bot_connections.output,
+            *(bot_secrets.outputs if bot_secrets else []),
+        ],
         retries=2,
         instructions=(PACKAGE_ROOT / "instructions.md").read_text(),
         metadata=(lambda ctx: {
@@ -431,6 +436,7 @@ def make_agent(
             BotInstructions(database),
             BotInboxTools(database),
             bot_peers,
+            bot_connections,
             *([bot_secrets] if bot_secrets else []),
             BotTaskTools(database),
             BotPromiseTools(database),

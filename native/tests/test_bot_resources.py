@@ -63,7 +63,7 @@ async def test_grants_keep_giver_identity_and_narrow_existing_policy_without_cop
         revision=2, username=other.username, permissions=BotPermissions(can_use=True), acknowledge_history=True,
     ))
     view = await runtime.database.bot_resources.list(other, bot.id)
-    assert view.items[0].giver_id == actor.id and not view.can_add
+    assert view.items == [] and not view.can_add
     result = (await resolved(runtime, bot.id, grant))[0]
     assert result.giver_id == actor.id
     assert result.grant.id == source.id and result.grant.read_only
@@ -112,7 +112,9 @@ async def test_giver_can_revoke_after_losing_bot_access_but_cannot_read_bot(runt
     with pytest.raises(HTTPException) as hidden:
         await runtime.database.bot_resources.list(giver, bot.id)
     assert hidden.value.status_code == 404
-    assert [row.id for row in await runtime.database.bot_resources.given(giver)] == [grant.id]
+    given = await runtime.database.bot_resources.given(giver)
+    assert [row.id for row in given] == [grant.id]
+    assert given[0].bot_name == bot.name
     await runtime.database.bot_resources.revoke(giver, bot.id, grant.id, BotConnectionRevoke(revision=1))
     assert await runtime.database.bot_resources.given(giver) == []
     with pytest.raises(PermissionError, match="revoked"):
@@ -136,7 +138,9 @@ async def test_resource_add_and_revoke_permissions_are_independent(runtime, acto
         with pytest.raises(HTTPException) as denied:
             await runtime.database.bot_resources.add(member, bot.id, access(personal, revision=3))
         assert denied.value.status_code == 403
-    if permission == "share":
+    view = await runtime.database.bot_resources.list(member, bot.id)
+    assert (grant.id in {item.id for item in view.items}) == (permission in {"share", "configure"})
+    if permission in {"share", "configure"}:
         await runtime.database.bot_resources.revoke(member, bot.id, grant.id, BotConnectionRevoke(revision=1))
     else:
         with pytest.raises(HTTPException) as denied:

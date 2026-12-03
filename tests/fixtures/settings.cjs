@@ -80,6 +80,8 @@ async function settingsFixture() {
       if(url.pathname==='/api/bot-access-requests')return json({items:[],next_cursor:null,total:0});
       if(url.pathname==='/api/bot-peer-access-requests')return json({items:[],next_cursor:null,total:0});
       if(url.pathname==='/api/bot-secret-requests'||url.pathname==='/api/bot-secret-grants/given')return json({items:[],next_cursor:null});
+      if(url.pathname==='/api/bot-connection-decisions')return json({items:[],next_cursor:null});
+      if(url.pathname==='/api/bot-connections/given')return json([]);
       if(/^\/api\/bots\/[^/]+\/secret-changes$/.test(url.pathname))return json({items:[],next_cursor:null});
       if(/^\/api\/bots\/[^/]+\/secret-grants$/.test(url.pathname))return json([]);
       if(/^\/api\/bots\/[^/]+\/peer-proposals$/.test(url.pathname))return json({proposals:[],next_before:null});

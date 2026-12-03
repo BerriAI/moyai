@@ -77,6 +77,7 @@ CONTROL = {
     "retry_policy": RetryPolicy(maximum_attempts=3),
 }
 PREPARE_VERSION = "moyai-turn-preparation-timeout-v1"
+BOT_CLARIFICATIONS_VERSION = "moyai-bot-clarifications-v1"
 DOT_CALENDAR_SYNC_VERSION = "moyai-dot-calendar-inputs-v1"
 DOT_GMAIL_WATCH_VERSION = "moyai-dot-gmail-watch-v1"
 DOT_CALENDAR_WATCH_VERSION = "moyai-dot-calendar-watches-v1"
@@ -104,6 +105,18 @@ MAINTENANCE_RESTORE = {
     "schedule_to_close_timeout": timedelta(minutes=30),
     "retry_policy": RetryPolicy(maximum_attempts=1),
 }
+
+
+def clarification_mode(prepared: PreparedTurn) -> bool:
+    activated = workflow.patched(BOT_CLARIFICATIONS_VERSION)
+    # A new SDK continuation is a new workflow, but its pending decision must
+    # keep the originating contract. Only fresh shared-bot input selects a mode.
+    if prepared.deferred_results:
+        return prepared.scope.bot_clarifications
+    return bool(
+        activated and prepared.scope.bot_coordinator_events
+        and prepared.scope.bot is not None and prepared.scope.bot.conversation_scope == "bot"
+    )
 
 
 @workflow.defn(name="MoyaiPydanticTurnV1")
@@ -444,6 +457,7 @@ class TurnWorkflow(PydanticAIWorkflow):
                 prepared.scope.connector_budgets = workflow.patched("moyai-connector-budgets-v1")
                 prepared.scope.bot_coordinator_events = workflow.patched("moyai-bot-coordinator-events-v1")
                 prepared.scope.bot_progress_coalescing = workflow.patched("moyai-bot-progress-coalescing-v1")
+                prepared.scope.bot_clarifications = clarification_mode(prepared)
             if prepared.scope.discovery and resumed is None and workflow.patched(DOT_SYNC_VERSION):
                 sync_activity = "moyai_dot_sync_input_v1"
                 if workflow.patched(DOT_CALENDAR_SYNC_VERSION):

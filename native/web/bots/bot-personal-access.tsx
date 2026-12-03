@@ -10,6 +10,8 @@ import {
   type BotSecretAccess, type BotSecretRequestView,
 } from "../generated/api"
 import { botRequestLink, ReadNotice, ReadState, useBotRead, useBotWrite } from "./bot-state"
+import { GivenBotConnections } from "./bot-connection-grants"
+import { BotConnectionRequests } from "./bot-connection-decisions"
 
 export function BotPersonalAccessPage({ enabled, route }: { enabled: boolean; route: string }) {
   const heading = useRef<HTMLHeadingElement>(null)
@@ -20,6 +22,7 @@ export function BotPersonalAccessPage({ enabled, route }: { enabled: boolean; ro
       <p>Review requests addressed to you and take back access you gave.</p></div>
       <Button variant="outline" asChild><a href={present ? "#bots/personal-access" : "#bots"}>
         {present ? "All personal access" : "All bots"}</a></Button></header>
+    {!present && <><BotConnectionRequests /><GivenBotConnections /></>}
     {enabled ? !present ? <><BotPersonalAccessRequests /><BotPersonalSecretGrants /></>
       : requestId ? <PersonalAccessRequestDetail requestId={requestId} />
       : <p role="alert">This access request link is invalid. Open All personal access to find your requests.</p>

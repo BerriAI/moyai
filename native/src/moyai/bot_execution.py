@@ -80,21 +80,37 @@ class BotExecution:
         self.database = database
 
     async def has_live_work(self, db: AsyncSession, bot_ids: set[str]) -> bool:
-        """Caller holds the affected bot locks; no provider I/O occurs here."""
+        """Caller holds bot locks shared with admission and question settlement.
+
+        A committed detached question retains its waiting Turn for a later
+        answer, including after its authority becomes stale. It is no longer
+        execution, but children, attached decisions and effects still are.
+        """
+        from .bot_clarifications import BotClarifications
+
         sessions = select(BotSession.session_id).where(BotSession.bot_id.in_(bot_ids))
-        return bool(
+        if (
             await db.scalar(select(Turn.id).where(
                 Turn.session_id.in_(sessions),
-                Turn.status.in_(("queued", "steering", "starting", "running", "waiting", "saving")),
+                Turn.status.in_(("queued", "steering", "starting", "running", "saving")),
             ).limit(1))
             or await db.scalar(select(Effect.id).where(
                 Effect.session_id.in_(sessions), unsettled_effect(),
             ).limit(1))
-        )
+        ):
+            return True
+        waiting = await db.scalars(select(Turn).where(
+            Turn.session_id.in_(sessions), Turn.status == "waiting",
+        ))
+        questions = BotClarifications(self.database)
+        for turn in waiting:
+            if not await questions.is_detached(db, turn):
+                return True
+        return False
 
     async def continue_after_configuration(
         self, db: AsyncSession, actor: User, bot: Bot, parent: Turn, body: NewMessage, *,
-        source: Literal["peer_connect", "secret_grant", "secret_change"], fingerprint: str,
+        source: Literal["peer_connect", "secret_grant", "secret_change", "connection_grant"], fingerprint: str,
         slack: BotSlackSource | None = None,
     ) -> tuple[Turn, BotInputTransition]:
         """Publish fresh authority inside the domain's fenced decision transaction.
@@ -283,7 +299,10 @@ class BotExecution:
         if (
             (saved.peer is None) == (saved.slack is None) or receipt is None or receipt.turn_id is not None
             or receipt.sender_id != actor.id or receipt.bot_id != saved.bot_id
-            or receipt.source not in {"peer", "slack", "delegation", "approval", "promise", "agent", "answer", "secret_grant", "secret_change"}
+            or receipt.source not in {
+                "peer", "slack", "delegation", "approval", "promise", "agent", "answer",
+                "secret_grant", "secret_change", "connection_grant",
+            }
             or (receipt.source == "peer" and saved.peer is None)
             or (receipt.source == "slack" and saved.slack is None)
             or (receipt.source == "promise" and saved.promise is None)
@@ -426,7 +445,9 @@ class BotExecution:
 
     async def capture(
         self, db: AsyncSession, actor: User, bot: Bot, session: Session, body: NewMessage, *,
-        source: Literal["web", "slack", "automation", "peer", "promise", "peer_connect", "secret_grant", "secret_change"], fingerprint: str,
+        source: Literal[
+            "web", "slack", "automation", "peer", "promise", "peer_connect", "secret_grant", "secret_change", "connection_grant",
+        ], fingerprint: str,
         slack: BotSlackSource | None = None, peer: BotPeerSource | None = None,
         promise: BotPromiseSource | None = None, ceiling: BotExecutionAuthority | None = None,
     ) -> AdmittedBotInput:
@@ -436,7 +457,7 @@ class BotExecution:
         try:
             await BotUsageService(self.database).check(db, bot.id)
         except BotBudgetReached as error:
-            raise HTTPException(409, str(error)) from None
+            raise HTTPException(409, str(error)) from error
         state = await db.get(BotRuntimeState, bot.id)
         link = await db.get(BotSession, session.id)
         if state is None or link is None or link.bot_id != bot.id or link.generation != state.generation:
@@ -453,7 +474,9 @@ class BotExecution:
             raise PermissionError("Promise input requires its saved source and resource ceiling.")
         if source != "promise" and (promise is not None or ceiling is not None):
             raise PermissionError("Ordinary input cannot replace its admitted resource selection.")
-        slack_source = source == "slack" or (source in {"promise", "secret_grant", "secret_change"} and slack is not None)
+        slack_source = source == "slack" or (
+            source in {"promise", "secret_grant", "secret_change", "connection_grant"} and slack is not None
+        )
         if (
             (not slack_source) != (slack is None) or link.audience != session_audience
             or (not slack_source) != (audience == "web")
@@ -644,6 +667,8 @@ class BotExecution:
             await validate_source(self.database, db, turn, authority, receipt, link)
         elif receipt.source == "peer_connect":
             await self.database.bot_peers.private.saved(db, turn, authority, receipt, link)
+        elif receipt.source == "connection_grant":
+            await self.database.bot_connection_decisions.saved(db, turn, authority, receipt, link)
         elif receipt.source == "secret_change":
             if self.database.bot_secrets is None:
                 raise PermissionError("The bot credential broker is unavailable.")

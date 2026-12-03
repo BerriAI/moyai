@@ -17,6 +17,7 @@ from pydantic import Field, model_validator
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from .bot_configuration_proposals import admission_pending
 from .bot_contracts import BotInput, BotOutput
 from .bot_execution import BotInputTransition
 from .bot_execution import authority_digest as digest
@@ -350,6 +351,8 @@ class BotSecretRequests:
         try:
             return await self._apply(event_id)
         except (PermissionError, HTTPException) as error:
+            if admission_pending(error):
+                return None
             if isinstance(error, HTTPException) and error.status_code >= 500:
                 raise
             # Roll back a partial grant/admission before closing the request.

@@ -15,17 +15,19 @@ from cryptography.fernet import InvalidToken
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import TypeAdapter
 from pydantic_ai import DeferredToolResults
-from sqlalchemy import literal, or_, select, update
+from sqlalchemy import and_, literal, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from .api_views import ApiView, PendingRequests, TurnView, turn_view
 from .bot_authority import BotExecutionAuthority
+from .bot_clarifications import PENDING
+from .bot_clarifications import identity as question_identity
 from .bot_execution_models import BotInputReceipt, BotSession
 from .bot_models import Bot
 from .contracts import ApprovalReply
 from .deferred_answers import answer_results
-from .models import Session, Turn, User
+from .models import Event, Session, Turn, User
 from .product_requester import original_requester
 from .product_slack_controls import deferred
 
@@ -34,6 +36,7 @@ if TYPE_CHECKING:
 
 
 MAX_ANCESTORS = 1024
+ANCESTRY_SOURCES = ("peer", "approval", "delegation", "answer")
 SECURE_INPUT = "This task needs a secure input that cannot be completed through another bot yet."
 
 
@@ -91,8 +94,16 @@ class BotPeerResponses:
                     return turn, actor, checked[0]
                 break
             receipt = await db.scalar(select(BotInputReceipt).where(BotInputReceipt.turn_id == current.id))
-            if receipt is None or receipt.source not in {"peer", "approval", "delegation"}:
+            if receipt is None or receipt.source not in ANCESTRY_SOURCES:
                 break
+            # A descendant's admission does not validate an intermediate
+            # answer's committed clarification receipt. Reuse the native
+            # proof and live authority checks before traversing that link.
+            if (
+                receipt.source == "answer" and current.id != turn.id
+                and await self.database.bot_execution.authorize(db, current) is None
+            ):
+                raise PermissionError("A peer answer requires its original admitted bot authority.")
             crossed_peer |= receipt.source == "peer"
             parent = await db.get(Turn, receipt.parent_turn_id) if receipt.parent_turn_id else None
             if parent is None:
@@ -113,6 +124,11 @@ class BotPeerResponses:
             raise HTTPException(422, "Choose a page size from 1 to 50.")
         async with self.database.sessions.begin() as db:
             await self._source(db, user, source_session_id)
+            decision = aliased(Event)
+            detached = select(decision.id).where(
+                decision.turn_id == Turn.id, decision.session_id == Turn.session_id,
+                decision.identity == question_identity("") + Turn.id, decision.kind == PENDING,
+            ).exists()
             # Start at waiting tasks attributed to this conversation's senders,
             # then walk indexed receipt identities
             # backwards. No transcripts, checkpoints or bot directory are loaded
@@ -122,7 +138,8 @@ class BotPeerResponses:
             ).join(Session, Session.id == Turn.session_id).join(
                 BotSession, BotSession.session_id == Session.id,
             ).where(
-                Turn.status == "waiting", Session.active_turn == Turn.id, Session.status == "waiting",
+                Turn.status == "waiting",
+                or_(and_(Session.active_turn == Turn.id, Session.status == "waiting"), detached),
                 BotSession.audience == "web", Turn.session_id != source_session_id,
                 Turn.actor_id.in_(select(Turn.actor_id).where(Turn.session_id == source_session_id)),
             ).cte("peer_pending_ancestry", recursive=True)
@@ -133,7 +150,7 @@ class BotPeerResponses:
                 ancestor, ancestor.id == ancestry.c.ancestor_id,
             ).where(
                 ancestry.c.depth < MAX_ANCESTORS - 1, ancestor.session_id != source_session_id,
-                BotInputReceipt.source.in_(["peer", "approval", "delegation"]),
+                BotInputReceipt.source.in_(ANCESTRY_SOURCES),
                 BotInputReceipt.parent_turn_id.is_not(None),
             ))
             roots = select(ancestry.c.target_id).join(

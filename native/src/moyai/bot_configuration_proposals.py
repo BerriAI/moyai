@@ -9,11 +9,16 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING
 
-from sqlalchemy import delete, or_, select, update
+from fastapi import HTTPException
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from .bot_contracts import BotOutput
+from .bot_execution_models import BotTurnAuthority
 from .bot_peer_models import BotPrivatePeerPending
 from .bot_resource_models import BotSecretRequestIndex
+from .bot_usage import BotPricesPending
+from .contracts import RunScope
 from .models import Event, Session, Turn, User, now
 
 if TYPE_CHECKING:
@@ -23,7 +28,65 @@ PENDING_KINDS = (
     "bot_schedule_proposal.pending", "bot_peer_proposal.pending", "bot_private_peer.pending",
     "bot_secret_request.pending", "bot_secret_request.ready",
     "bot_secret_change.pending", "bot_secret_change.ready", "bot_secret_change.saved",
+    "bot_connection_decision.pending", "bot_connection_decision.ready",
 )
+
+
+MAX_PER_INPUT = 8
+MAX_PENDING = 50
+
+
+class BotConfigurationIntent(BotOutput):
+    bot_id: str
+    root_turn_id: str
+    parent_authority_digest: str
+
+
+def admission_pending(error: Exception) -> bool:
+    """Only missing final prices defer settlement; domain authority failures remain terminal."""
+    return isinstance(error, BotPricesPending) or (
+        isinstance(error, HTTPException) and isinstance(error.__cause__, BotPricesPending)
+    )
+
+
+def eligible(scope: RunScope, run_id: str | None) -> bool:
+    return bool(
+        scope.bot_clarifications and scope.bot_coordinator_events and scope.bot
+        and scope.bot.conversation_scope == "bot" and scope.bot.peer is None and scope.bot.promise is None
+        and not scope.delegation_depth and not scope.delegation_generated
+        and scope.swarm_id is None and scope.goal_generation is None and run_id == scope.root_run_id
+    )
+
+
+async def source_binding(
+    database: Database, db: AsyncSession, event: Event, value: BotConfigurationIntent,
+) -> tuple[Turn, BotTurnAuthority]:
+    """Verify immutable source bytes; each domain separately authorizes its decision."""
+    from .bot_execution import authority_digest
+
+    turn = await db.get(Turn, event.turn_id)
+    binding = await db.get(BotTurnAuthority, turn.id) if turn else None
+    if (
+        turn is None or binding is None or binding.bot_id != value.bot_id or turn.session_id != event.session_id
+        or authority_digest(database.security.unseal(binding.authority)) != value.parent_authority_digest
+        or (turn.connector_budget_root or turn.id) != value.root_turn_id
+    ):
+        raise PermissionError("The request lost its original input authority.")
+    return turn, binding
+
+
+async def require_capacity(db: AsyncSession, bot_id: str, root: str) -> None:
+    """Caller holds the bot fence; typed configuration domains consume the same limits."""
+    count = await db.scalar(select(func.count()).select_from(BotSecretRequestIndex).join(
+        Event, Event.id == BotSecretRequestIndex.event_id,
+    ).join(Turn, Turn.id == Event.turn_id).where(
+        or_(Turn.id == root, Turn.connector_budget_root == root),
+    ))
+    pending = await db.scalar(select(func.count()).select_from(BotSecretRequestIndex).where(
+        BotSecretRequestIndex.bot_id == bot_id, BotSecretRequestIndex.active.is_(True),
+    ))
+    if (count or 0) >= MAX_PER_INPUT or (pending or 0) >= MAX_PENDING:
+        raise HTTPException(409, "This bot reached its configuration request limit. Review existing requests.")
 
 
 async def source_fence(database: Database, db: AsyncSession, turn: Turn) -> None:
@@ -78,7 +141,7 @@ async def cancel_session(database: Database, db: AsyncSession, session_id: str) 
             state="stale", reason="The source conversation was stopped or recycled. Request a new proposal.",
             resolved_at=now(),
         )
-        if event.kind.startswith(("bot_secret_request.", "bot_secret_change.")):
+        if event.kind.startswith(("bot_secret_request.", "bot_secret_change.", "bot_connection_decision.")):
             value["revision"] += 1
         event.kind = event.kind.rsplit(".", 1)[0] + ".stale"
         event.content = database.security.seal(json.dumps(value))

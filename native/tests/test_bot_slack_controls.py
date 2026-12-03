@@ -61,6 +61,7 @@ async def test_question_reply_resumes_same_authority_and_stays_in_source_thread(
     assert "Which color?" in slack_sdk.messages[0]["text"]
     assert f"answer {turn.id}" in slack_sdk.messages[0]["text"]
     assert "Open session" not in slack_sdk.messages[0]["text"]
+    assert "ask-color" not in slack_sdk.messages[0]["text"]
     resumed = await send(runtime, bot_slack, control(f"answer {turn.id} Blue"))
     assert resumed and resumed.actor_id == actor.id and resumed.session_id == turn.session_id
     assert (await runtime.database.claim_next()).id == resumed.id
@@ -263,7 +264,7 @@ async def test_stopped_parent_suppresses_child_question_and_refuses_child_resume
 
 async def test_invalid_command_notice_uses_original_thread_and_no_model_turn(runtime, bot_slack, slack_sdk):
     turn, _ = await waiting(runtime, bot_slack)
-    key = await intake(runtime.database, bot_slack.bot_id, control("answer bogus Blue"))
+    key = await intake(runtime.database, bot_slack.bot_id, control(f"answer {turn.id} {{}}"))
     with pytest.raises(HTTPException):
         await runtime.database.bot_slack_inputs.admit(key)
     controls = BotSlackControls(runtime.database)
@@ -283,8 +284,8 @@ async def test_invalid_command_notice_cannot_borrow_another_requesters_task(runt
     async with runtime.database.sessions.begin() as db:
         await db.execute(update(User).where(User.id == member.id).values(slack_user_id="UMEMBER1"))
     await share(runtime, actor, await runtime.database.bots.read(actor, bot_slack.bot_id), member)
-    await waiting(runtime, bot_slack)
-    key = await intake(runtime.database, bot_slack.bot_id, control("answer bogus Blue", user="UMEMBER1"))
+    turn, _ = await waiting(runtime, bot_slack)
+    key = await intake(runtime.database, bot_slack.bot_id, control(f"answer {turn.id} {{}}", user="UMEMBER1"))
     with pytest.raises(HTTPException) as denied:
         await BotSlackControls(runtime.database).reject(key)
     assert denied.value.status_code == 403
@@ -293,8 +294,8 @@ async def test_invalid_command_notice_cannot_borrow_another_requesters_task(runt
 
 
 async def test_rejected_command_notice_is_suppressed_after_source_access_changes(runtime, actor, bot_slack, slack_sdk):
-    await waiting(runtime, bot_slack)
-    key = await intake(runtime.database, bot_slack.bot_id, control("answer bogus Blue"))
+    turn, _ = await waiting(runtime, bot_slack)
+    key = await intake(runtime.database, bot_slack.bot_id, control(f"answer {turn.id} {{}}"))
     assert await BotSlackControls(runtime.database).reject(key)
     async with runtime.database.sessions.begin() as db:
         await db.execute(update(User).where(User.id == actor.id).values(auth_version=User.auth_version + 1))

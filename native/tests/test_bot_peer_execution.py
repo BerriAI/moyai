@@ -3,6 +3,7 @@
 import hashlib
 import json
 from itertools import pairwise
+from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
@@ -13,7 +14,9 @@ from test_bot_execution import active_bot, authorize, share
 from test_bot_peers import grant
 from test_bot_resources import access, connection
 from test_bots import create, person
+from test_delegated_sessions import finish
 
+from moyai.bot_clarifications import PENDING, BotClarifications
 from moyai.bot_contracts import BotControl, BotMemberRemove
 from moyai.bot_execution_models import BotInputReceipt
 from moyai.bot_models import Bot
@@ -211,8 +214,6 @@ async def test_peer_context_and_human_memory_library_use_the_same_namespace(runt
 
 
 async def test_result_follows_approval_continuations_but_not_later_human_work(runtime, actor):
-    from test_delegated_sessions import finish
-
     _, target, member, _, _, prepared = await pair(runtime, actor)
     await share(runtime, actor, await runtime.database.bots.read(actor, target.id), member)
     service = BotPeerExecution(runtime.database)
@@ -233,6 +234,100 @@ async def test_result_follows_approval_continuations_but_not_later_human_work(ru
     _, later = await active_bot(runtime, actor, target.id, key="unrelated-human")
     await finish(runtime, later, "An unrelated later result.")
     assert await service.result(prepared.scope, target.id, submitted.turn_id) == report
+
+
+async def answered_peer_result(runtime, actor, *, approval=False):
+    from test_bot_peer_responses import reply, wait_for_human, waiting_peer
+
+    from moyai.bot_peer_responses import BotPeerResponses
+
+    source, target, member, added, parent, prepared, sent, _ = await waiting_peer(runtime, actor, detached=True)
+    responses = BotPeerResponses(runtime.database)
+    first = await responses.answer(member, parent.session_id, reply(sent.turn_id))
+    assert (await runtime.database.claim_next()).id == first.id
+    context = await runtime.admission.prepare(first.id)
+    await wait_for_human(runtime, context, detached=not approval, approval=approval)
+    last = await responses.answer(member, parent.session_id, reply(
+        first.id, key="second-answer", approval=True if approval else None,
+    ))
+    assert (await runtime.database.claim_next()).id == last.id
+    await finish(runtime, await runtime.admission.prepare(last.id), "The linked original result.")
+    return SimpleNamespace(
+        source=source, target=target, member=member, grant=added, parent=parent,
+        scope=prepared.scope, prepared=prepared, sent=sent, first=first, last=last,
+        execution=BotPeerExecution(runtime.database),
+    )
+
+
+@pytest.mark.parametrize("approval", [False, True])
+async def test_result_follows_verified_answers_and_mixed_decisions_not_unrelated_work(runtime, actor, approval):
+    state = await answered_peer_result(runtime, actor, approval=approval)
+    report = await state.execution.result(state.scope, state.target.id, state.sent.turn_id)
+    assert report.status == "completed" and report.output == "The linked original result."
+    assert report.turn_id == state.sent.turn_id and report.session_id == state.sent.session_id
+    assert state.last.connector_budget_root == state.parent.id
+    with pytest.raises(HTTPException) as hidden:
+        await runtime.database.session(state.member, state.sent.session_id)
+    assert hidden.value.status_code == 404
+    later, context = await active_bot(runtime, actor, state.target.id, key="unrelated-human")
+    await finish(runtime, context, "An unrelated result must stay unrelated.")
+    assert await state.execution.result(state.scope, state.target.id, state.sent.turn_id) == report
+    with pytest.raises(HTTPException) as unrelated:
+        await state.execution.result(state.scope, state.target.id, later.id)
+    assert unrelated.value.status_code == 404
+    await finish(runtime, state.prepared, "Original source finished.")
+    _, other = await active_bot(runtime, state.member, state.source.id, key="another-source-task")
+    with pytest.raises(HTTPException) as wrong_source:
+        await state.execution.result(other.scope, state.target.id, state.sent.turn_id)
+    assert wrong_source.value.status_code == 404
+
+
+@pytest.mark.parametrize("corruption", ["decision", "fingerprint", "sender", "bot", "parent"])
+async def test_result_verifies_intermediate_answer_before_exposing_accepted_output(runtime, actor, corruption):
+    state = await answered_peer_result(runtime, actor)
+    async with runtime.database.sessions.begin() as db:
+        receipt = await db.scalar(select(BotInputReceipt).where(BotInputReceipt.turn_id == state.first.id))
+        if corruption == "decision":
+            (await BotClarifications(runtime.database).item(db, state.sent.turn_id)).kind = PENDING
+        elif corruption == "fingerprint":
+            receipt.fingerprint = "not-the-accepted-answer"
+        elif corruption == "sender":
+            receipt.sender_id = actor.id
+        elif corruption == "bot":
+            receipt.bot_id = state.source.id
+        else:
+            receipt.parent_turn_id = state.parent.id
+    with pytest.raises(PermissionError):
+        await state.execution.result(state.scope, state.target.id, state.sent.turn_id)
+
+
+@pytest.mark.parametrize("change", ["grant", "regrant", "membership", "sender", "source_stop", "target_pause"])
+async def test_result_after_detached_answers_rechecks_live_source_and_target_authority(runtime, actor, change):
+    state = await answered_peer_result(runtime, actor)
+    if change in {"grant", "regrant"}:
+        await runtime.database.bot_peers.revoke(
+            actor, state.source.id, state.grant.id, state.grant.revision,
+        )
+        if change == "regrant":
+            await runtime.database.bot_peers.add(actor, state.source.id, grant(
+                await runtime.database.bots.read(actor, state.source.id),
+                await runtime.database.bots.read(actor, state.target.id),
+            ))
+    elif change == "membership":
+        bot = await runtime.database.bots.read(actor, state.source.id)
+        await runtime.database.bots.remove_member(
+            actor, bot.id, BotMemberRemove(revision=bot.revision, user_id=state.member.id),
+        )
+    elif change == "sender":
+        async with runtime.database.sessions.begin() as db:
+            (await db.get(User, state.member.id)).auth_version += 1
+    elif change == "source_stop":
+        await runtime.database.stop(state.member, state.parent.session_id)
+    else:
+        bot = await runtime.database.bots.read(actor, state.target.id)
+        await runtime.database.bots.control(actor, bot.id, BotControl(revision=bot.revision, action="pause"))
+    with pytest.raises((HTTPException, PermissionError)):
+        await state.execution.result(state.scope, state.target.id, state.sent.turn_id)
 
 
 async def test_peer_causal_path_stops_at_eight_distinct_bots(runtime, actor):

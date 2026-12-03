@@ -1,11 +1,12 @@
 """Human peer responses retain native authority without target membership."""
 
 import json
+from dataclasses import replace
 
 import pytest
 from fastapi import HTTPException
 from pydantic_ai import Conversation, ConversationTypeAdapter, DeferredToolRequests
-from pydantic_ai.messages import ToolCallPart
+from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
 from sqlalchemy import select
 from test_application_boundaries import sign_in
 from test_bot_execution import active_bot, share
@@ -14,17 +15,22 @@ from test_bot_peers import grant
 from test_bots import create, person
 from test_delegated_sessions import finish
 
+from moyai import bot_peer_responses
+from moyai.bot_clarifications import ANSWERED, PENDING, BotClarifications
 from moyai.bot_contracts import BotControl, BotMemberRemove
+from moyai.bot_execution_models import BotInputReceipt
 from moyai.bot_peer_contracts import BotPeerInput
 from moyai.bot_peer_execution import BotPeerExecution
 from moyai.bot_peer_responses import BotPeerResponses
-from moyai.contracts import ApprovalReply
+from moyai.contracts import ApprovalReply, NewMessage
 from moyai.delegation import DelegationService
-from moyai.models import Turn, User
+from moyai.models import Session, Turn, User
 from moyai.security import password_hash
 
 
-async def wait_for_human(runtime, prepared, *, secure=False, approval=False):
+async def wait_for_human(runtime, prepared, *, secure=False, approval=False, detached=False):
+    if detached:
+        prepared.scope.bot_coordinator_events = prepared.scope.bot_clarifications = True
     pending = DeferredToolRequests(
         calls=[ToolCallPart(
             "request_browser_login" if secure else "ask_user_question",
@@ -50,8 +56,8 @@ def reply(turn_id, *, key="answer", color="Blue", approval=None):
     )
 
 
-async def waiting_peer(runtime, actor, **options):
-    source, target, member, added, parent, prepared = await pair(runtime, actor)
+async def waiting_peer(runtime, actor, *, resources=False, **options):
+    source, target, member, added, parent, prepared = await pair(runtime, actor, resources=resources)
     submitted = await BotPeerExecution(runtime.database).send(
         prepared.scope, "peer", BotPeerInput(target_bot_id=target.id, message="Check the release."),
     )
@@ -59,6 +65,119 @@ async def waiting_peer(runtime, actor, **options):
     context = await runtime.admission.prepare(submitted.turn_id)
     await wait_for_human(runtime, context, **options)
     return source, target, member, added, parent, prepared, submitted, context
+
+
+async def test_detached_peer_question_answers_as_new_input_without_target_membership(runtime, actor):
+    _, target, member, _, parent, _, submitted, original = await waiting_peer(
+        runtime, actor, detached=True, resources=True,
+    )
+    service = BotPeerResponses(runtime.database)
+    async with runtime.database.sessions() as db:
+        assert (await BotClarifications(runtime.database).item(db, submitted.turn_id)).kind == PENDING
+        assert (await db.get(Session, submitted.session_id)).active_turn is None
+    other = await runtime.database.bot_execution.submit(
+        actor, target.id, NewMessage(prompt="An unrelated task.", request_key="other"),
+    )
+    assert (await runtime.database.claim_next()).id == other.id
+    other_context = await runtime.admission.prepare(other.id)
+    assert [item.turn_id for item in (await service.pending(member, parent.session_id)).items] == [submitted.turn_id]
+    assert (await service.pending(actor, parent.session_id)).items == []
+    answer = await service.answer(member, parent.session_id, reply(submitted.turn_id))
+    assert (await service.answer(member, parent.session_id, reply(submitted.turn_id))).id == answer.id
+    async with runtime.database.sessions() as db:
+        assert (await db.get(Session, submitted.session_id)).active_turn == other.id
+        assert (await db.get(Turn, other.id)).status == "running"
+        assert (await db.get(Turn, submitted.turn_id)).status == "resumed"
+        assert (await BotClarifications(runtime.database).item(db, submitted.turn_id)).kind == ANSWERED
+    assert await runtime.database.save_result(
+        other_context.scope, output="CURRENT_SHARED_HISTORY", usage={}, workspace=None,
+        conversation=ConversationTypeAdapter.dump_json(Conversation(
+            conversation_id=other_context.scope.conversation_id,
+            messages=[ModelResponse(parts=[TextPart("CURRENT_SHARED_HISTORY")])],
+        )).decode(),
+    )
+    await runtime.database.settle(other.id)
+    assert (await runtime.database.claim_next()).id == answer.id
+    resumed = await runtime.admission.prepare(answer.id)
+    assert "CURRENT_SHARED_HISTORY" in resumed.conversation
+    assert "Blue" in resumed.prompt and submitted.turn_id in resumed.prompt
+    assert resumed.deferred_results is None
+    assert resumed.scope.actor_id == member.id != actor.id
+    assert resumed.scope.payer_id == original.scope.payer_id
+    assert resumed.scope.product_grant == original.scope.product_grant
+    assert resumed.scope.grants == original.scope.grants
+    assert len(resumed.scope.grants) == 1
+    assert replace(resumed.scope.bot, input_id=original.scope.bot.input_id) == original.scope.bot
+    assert answer.connector_budget_root == (parent.connector_budget_root or parent.id)
+    await runtime.database.authorize_scope(resumed.scope)
+    for operation in (
+        runtime.database.bots.read(member, target.id),
+        runtime.database.session(member, submitted.session_id),
+        runtime.database.messages(member, submitted.session_id),
+    ):
+        with pytest.raises(HTTPException) as hidden:
+            await operation
+        assert hidden.value.status_code == 404
+
+
+@pytest.mark.parametrize("change", [
+    None, "uncommitted_answer", "fingerprint", "cycle", "bound", "requester", "revoked",
+])
+async def test_answer_descendants_keep_verified_source_ancestry(runtime, actor, monkeypatch, change):
+    source, target, member, added, parent, prepared = await pair(runtime, actor)
+    third = (await create(runtime, actor, "Third")).bot
+    await runtime.database.bot_peers.add(actor, target.id, grant(await runtime.database.bots.read(actor, target.id), third))
+    execution, service = BotPeerExecution(runtime.database), BotPeerResponses(runtime.database)
+    sent = await execution.send(prepared.scope, "first", BotPeerInput(target_bot_id=target.id, message="First."))
+    assert (await runtime.database.claim_next()).id == sent.turn_id
+    await wait_for_human(runtime, await runtime.admission.prepare(sent.turn_id), detached=True)
+    answer = await service.answer(member, parent.session_id, reply(sent.turn_id))
+    assert (await runtime.database.claim_next()).id == answer.id
+    context = await runtime.admission.prepare(answer.id)
+    await DelegationService(runtime.database).start(context.scope, "child", "Ask a question.")
+    child = await runtime.database.claim_next()
+    await wait_for_human(runtime, await runtime.admission.prepare(child.id), approval=True)
+    second = await execution.send(context.scope, "second", BotPeerInput(target_bot_id=third.id, message="Second."))
+    assert (await runtime.database.claim_next()).id == second.turn_id
+    await wait_for_human(runtime, await runtime.admission.prepare(second.turn_id), detached=True)
+    await wait_for_human(runtime, context, detached=True)
+    if change == "revoked":
+        await runtime.database.bot_peers.revoke(actor, source.id, added.id, added.revision)
+    elif change == "bound":
+        monkeypatch.setattr(bot_peer_responses, "MAX_ANCESTORS", 2)
+    elif change:
+        async with runtime.database.sessions.begin() as db:
+            receipt = await db.scalar(select(BotInputReceipt).where(BotInputReceipt.turn_id == answer.id))
+            if change == "uncommitted_answer":
+                (await BotClarifications(runtime.database).item(db, sent.turn_id)).kind = PENDING
+            elif change == "fingerprint":
+                receipt.fingerprint = "not-the-accepted-answer"
+            elif change == "cycle":
+                receipt.parent_turn_id = answer.id
+            else:
+                (await db.get(Turn, answer.id)).actor_id = actor.id
+    page = await service.pending(member, parent.session_id, limit=1)
+    if change is not None:
+        # Rejection also applies to a delegated child: validating the leaf alone
+        # would skip the accepted-answer proof on this intermediate ancestor.
+        assert page.items == []
+        for turn_id in (answer.id, child.id, second.turn_id):
+            with pytest.raises((HTTPException, PermissionError)):
+                await service.answer(member, parent.session_id, reply(
+                    turn_id, key=turn_id, approval=True if turn_id == child.id else None,
+                ))
+        return
+    items = list(page.items)
+    while page.next_before:
+        page = await service.pending(member, parent.session_id, before=page.next_before, limit=1)
+        items.extend(page.items)
+    assert {item.turn_id for item in items} == {answer.id, child.id, second.turn_id}
+    for turn_id in (child.id, second.turn_id, answer.id):
+        result = await service.answer(member, parent.session_id, reply(
+            turn_id, key=turn_id, approval=True if turn_id == child.id else None,
+        ))
+        assert result.actor_id == member.id
+    assert (await service.pending(member, parent.session_id)).items == []
 
 
 @pytest.mark.parametrize("approval", [True, False])
