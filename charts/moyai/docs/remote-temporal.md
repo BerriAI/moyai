@@ -346,6 +346,14 @@ UUID, no owners, and the exact frozen paused drain. It does not call sandbox/mod
 providers or write object-storage probes, and cannot prove every external object
 was restored. Do not replace it with broad dependency `check`.
 
+The guarded verification uses the same 300-second asynchronous deadline as
+schema maintenance. Process startup and imports can add time; this is not a
+five-minute process-exit guarantee. A timeout does not change the receipts or
+resume execution. Keep the application suspended, inspect database/Temporal
+health and available resources, and remove the terminated verification Pod
+before retrying this read-only check. A failed check does not authorize an
+upgrade or restore.
+
 After removing the verification Pod and releasing its volume:
 
 - D+R1: stage the target suspended and run offline `apply-upgrade`, then follow
