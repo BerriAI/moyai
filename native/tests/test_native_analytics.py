@@ -22,9 +22,11 @@ from pydantic_ai.tools import Tool, ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.usage import RunUsage
 from sqlalchemy import func, select
+from temporalio import workflow
 from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Replayer
 from test_native_settings import client_for, member
+from test_temporal_capacity import routed_marker
 
 from moyai.agent import HarnessActivityContext
 from moyai.contracts import Grant, NewMessage, NewSession, RunScope
@@ -509,8 +511,8 @@ async def test_model_filter_is_root_cohort_and_steering_inputs_do_not_invent_mis
 
 
 @pytest.mark.parametrize("old_history", [False, True])
-async def test_confirmed_native_pr_receipt_and_pre_projection_history_replay(runtime, actor, old_history):
-    """Real native workflow, controlled GitHub tool; no external publication."""
+async def test_confirmed_native_pr_receipt_and_pre_projection_history_replay(runtime, actor, monkeypatch, old_history):
+    """Pre-connector native projection histories; no external publication."""
     connection = Connection(
         id=new_id(), owner_id=actor.id, kind="github", name="Controlled GitHub",
         credential=runtime.security.seal("synthetic-only"), read_only=False,
@@ -566,12 +568,29 @@ async def test_confirmed_native_pr_receipt_and_pre_projection_history_replay(run
     environment = await WorkflowEnvironment.start_local(plugins=[PydanticAIPlugin()], data_converter=converter)
     async with environment:
         runtime.client = environment.client
-        async with make_worker(runtime):
-            execution = await runtime.client.start_workflow(
-                TurnWorkflow.run, turn.id, id=turn.workflow_id, task_queue=runtime.settings.temporal_queue,
-            )
-            assert (await asyncio.wait_for(execution.result(), 30))["status"] == "completed"
-            history = await execution.fetch_history()
+        # Both projection eras used hook confirmation, before connector host
+        # receipts existed. Generate a genuinely marker-absent history; do not
+        # change recorded events or disable the patch during current-code replay.
+        original_patched = workflow.patched
+        with monkeypatch.context() as prior:
+            prior.setattr(workflow, "patched", lambda key: (
+                False if key == "moyai-connector-effects-v1" else original_patched(key)
+            ))
+            async with make_worker(runtime):
+                execution = await runtime.client.start_workflow(
+                    TurnWorkflow.run, turn.id, id=turn.workflow_id, task_queue=runtime.settings.temporal_queue,
+                )
+                assert (await asyncio.wait_for(execution.result(), 30))["status"] == "completed"
+                history = await execution.fetch_history()
+        assert not routed_marker(history, "moyai-connector-effects-v1")
+        assert routed_marker(history, "moyai-pr-publications-v1") is (not old_history)
+        activities = [
+            event.activity_task_scheduled_event_attributes.activity_type.name
+            for event in history.events if event.HasField("activity_task_scheduled_event_attributes")
+        ]
+        assert activities.count("agent__moyai__capability__moyai_effects__confirm") == 1
+        assert activities.count("agent__moyai__capability__moyai_effects__record_pr_publication") == int(not old_history)
+        assert calls == 1
         runtime.agent = build(False)
         TurnWorkflow.__pydantic_ai_agents__ = [runtime.agent]
         await Replayer(
@@ -581,4 +600,5 @@ async def test_confirmed_native_pr_receipt_and_pre_projection_history_replay(run
     assert calls == 1
     async with runtime.database.sessions() as db:
         assert await db.scalar(select(func.count()).select_from(PRPublication)) == (0 if old_history else 1)
-        assert (await db.scalar(select(Effect))).state == "confirmed"
+        effect, = list(await db.scalars(select(Effect)))
+        assert effect.state == "confirmed" and effect.reconciliation_required is None

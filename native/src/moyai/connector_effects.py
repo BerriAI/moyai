@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -34,6 +35,7 @@ if TYPE_CHECKING:
 
 CONNECTOR_OUTCOME = "moyai_connector_outcome"
 _CURRENT: ContextVar[ConnectorEffect | None] = ContextVar("connector_effect", default=None)
+logger = logging.getLogger(__name__)
 
 
 @contextmanager
@@ -273,15 +275,16 @@ class ConnectorEffect:
                 "pending", "failed", *REVIEWED_EFFECT_STATES, REVIEW_REQUIRED,
             } or document.get("connector_phase") not in {"dispatched", "unknown", "partial"}:
                 raise PermissionError("The connector receipt was already settled without confirmation.")
+            confirmed_at, arguments = now(), row.arguments
             confirmed = await db.scalar(update(Effect).where(
                 Effect.id == row.id, Effect.state == row.state, Effect.resolution == row.resolution,
             ).values(
-                state="confirmed", settled_at=now(),
+                state="confirmed", settled_at=confirmed_at,
                 resolution=self.database.security.seal({
                     **document, "connector_phase": "confirmed",
                     **({"prior_receipts": [*document.get("prior_receipts", []), document["receipt"]]}
                        if "receipt" in document else {}),
-                    "receipt": {"outcome": "confirmed", "source_id": self.source, "observed_at": now()},
+                    "receipt": {"outcome": "confirmed", "source_id": self.source, "observed_at": confirmed_at},
                     "provider_result": provider_result,
                 }),
             ).returning(Effect.id))
@@ -299,6 +302,22 @@ class ConnectorEffect:
                 ))
                 await db.execute(update(Session).where(Session.id == row.session_id).values(last_grants=None))
         self.confirmed = True
+        from .pr_publications import creation_receipt, persist_publication, scoped_creations
+
+        # Project only after host confirmation commits, even when Stop prevents
+        # delivery of the tool result. This stays inside the existing activity.
+        if self.name in scoped_creations(self.source):
+            try:
+                receipt = creation_receipt(
+                    self.scope, self.name, json.loads(self.database.security.unseal(arguments)),
+                    returned.return_value, confirmed_at,
+                )
+                if receipt is not None:
+                    await persist_publication(self.database, self.scope, self.identity, receipt)
+            except Exception:  # noqa: BLE001 - analytics cannot retry an acknowledged provider write
+                logger.warning(
+                    "Confirmed PR analytics receipt %s was not saved; coverage is incomplete.", self.identity,
+                )
 
     def result(self, result: Any) -> ToolReturn:
         """Attach host evidence through the SDK, retaining the provider's content."""
