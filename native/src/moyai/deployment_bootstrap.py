@@ -13,6 +13,8 @@ from .deployment_checks import settings
 from .deployment_config import InstallationError
 from .postgres import create_engine
 
+SCHEMA_OPERATION_TIMEOUT_SECONDS = 300
+
 
 @asynccontextmanager
 async def installation_lock(values: Mapping[str, str]):
@@ -99,7 +101,7 @@ async def provision_scope(
             return receipt
 
         try:
-            async with asyncio.timeout(300):
+            async with asyncio.timeout(SCHEMA_OPERATION_TIMEOUT_SECONDS):
                 receipt = await blocking_operation(enter)
             config = load_product_config(values, installation=installation)
             assert config is not None

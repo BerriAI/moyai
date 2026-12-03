@@ -268,6 +268,121 @@ async def test_checkpoint_verification_is_read_only_and_does_not_call_providers(
     verify.assert_awaited_once()
 
 
+@pytest.mark.parametrize("recipe", ["source", "target"])
+async def test_checkpoint_uses_the_same_schema_operation_budget_as_provision(
+    install_environment, monkeypatch, recipe,
+):
+    from app import schema_migrations
+
+    from moyai import product_start
+
+    source, drained, _native, path = await frozen_checkpoint(install_environment, monkeypatch)
+    write_state(install_environment, source if recipe == "source" else drained)
+    before = read_private_bytes(state_path(install_environment))
+    deadlines = []
+    timeout = asyncio.timeout
+
+    def record_deadline(seconds):
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        deadline = timeout(seconds)
+        assert started + seconds <= deadline.when() <= loop.time() + seconds
+        deadlines.append(seconds)
+        return deadline
+
+    @contextmanager
+    def migration(*args, **kwargs):
+        yield {"status": "ready"}
+
+    @asynccontextmanager
+    async def stopped(values):
+        yield
+
+    # A distinct budget proves both operations read the shared setting, rather
+    # than coincidentally using the same literal. Neither deadline needs to elapse.
+    assert deployment_bootstrap.SCHEMA_OPERATION_TIMEOUT_SECONDS == 300
+    monkeypatch.setattr(deployment_bootstrap, "SCHEMA_OPERATION_TIMEOUT_SECONDS", 301)
+    monkeypatch.setattr(asyncio, "timeout", record_deadline)
+    monkeypatch.setattr(schema_migrations, "migration_scope", migration)
+    monkeypatch.setattr(product_start, "prepare_native_schema", AsyncMock(return_value={}))
+    values = configuration(install_environment, read_state(install_environment), role="worker")
+    async with deployment_bootstrap.provision_scope(values, fresh=False):
+        pass
+    monkeypatch.setattr(deployment_bootstrap, "stopped_runtime", stopped)
+    result = await deployment.dispatch(argparse.Namespace(
+        command="verify-checkpoint", manifest=path, recipe=recipe, require_temporal_identity=True,
+    ), install_environment)
+    assert result["checkpoint"] == "verified"
+    assert deadlines == [301, 301]
+    assert read_private_bytes(state_path(install_environment)) == before
+
+
+@pytest.mark.parametrize("failure", ["deadline", "operation-timeout", "cancelled"])
+async def test_checkpoint_timeout_is_safe_and_releases_both_locks_without_admission(
+    install_environment, monkeypatch, failure,
+):
+    _source, _drained, native, path = await frozen_checkpoint(install_environment, monkeypatch)
+    before = read_private_bytes(state_path(install_environment))
+    before_status = deepcopy(native.status)
+    before_commands = deepcopy(native.calls)
+    events = []
+    deadlines = []
+    timeout = asyncio.timeout
+
+    def record_deadline(seconds):
+        deadline = timeout(seconds)
+        deadlines.append(deadline)
+        return deadline
+
+    @asynccontextmanager
+    async def installer(values):
+        events.append("installer")
+        try:
+            yield
+        finally:
+            events.append("installer-closed")
+
+    @asynccontextmanager
+    async def stopped(values):
+        events.append("runtime")
+        try:
+            yield
+        finally:
+            events.append("runtime-closed")
+
+    async def verify(*args, **kwargs):
+        events.append("verify")
+        if failure == "deadline":
+            # Expire the real checkpoint timeout on the next event-loop turn.
+            deadlines[0].reschedule(asyncio.get_running_loop().time())
+            await asyncio.Event().wait()
+        if failure == "operation-timeout":
+            raise TimeoutError("private-timeout-details")
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(asyncio, "timeout", record_deadline)
+    monkeypatch.setattr(deployment_bootstrap, "installation_lock", installer)
+    monkeypatch.setattr(deployment_bootstrap, "stopped_runtime", stopped)
+    monkeypatch.setattr(deployment_bootstrap, "verify", verify)
+    check = AsyncMock(side_effect=AssertionError("provider check forbidden"))
+    monkeypatch.setattr(deployment_checks, "check", check)
+    expected = asyncio.CancelledError if failure == "cancelled" else InstallationError
+    with pytest.raises(expected) as caught:
+        await deployment.dispatch(argparse.Namespace(
+            command="verify-checkpoint", manifest=path, recipe="target", require_temporal_identity=True,
+        ), install_environment)
+    if failure != "cancelled":
+        assert "Checkpoint verification timed out" in str(caught.value)
+        assert "keep the installation suspended" in str(caught.value)
+        assert "private-timeout-details" not in str(caught.value)
+        assert caught.value.__suppress_context__
+    assert events == ["installer", "runtime", "verify", "runtime-closed", "installer-closed"]
+    assert read_private_bytes(state_path(install_environment)) == before
+    assert native.status == before_status and native.calls == before_commands
+    assert not (state_path(install_environment).parent / "ingress/ready").exists()
+    check.assert_not_awaited()
+
+
 @pytest.mark.parametrize("fault", [
     "generation", "worker", "receipt", "image", "manifest", "schemas", "missing-count",
     "fingerprint", "missing-fingerprint", "worker-policy",

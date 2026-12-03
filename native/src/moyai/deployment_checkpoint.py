@@ -157,22 +157,28 @@ async def verify_checkpoint(
     ):
         raise InstallationError("Verify restored source data with the source image and the selected exact receipt.")
     context = installation_context(values, state)
-    async with asyncio.timeout(90):
-        async with deployment_bootstrap.installation_lock(values), deployment_bootstrap.stopped_runtime(values):
-            await verify_identity(values, state)
-            await deployment_bootstrap.verify(values, installation=context)
-            status = await control(values, "status", state=state)
-            upgrade = drained["upgrade"]
-            if (
-                not confirms(status, upgrade["drain_command"], paused=True)
-                or status.get("request_fingerprint") != drain_request_fingerprint(upgrade["drain_command"], paused=True)
-                or status["generation"] != upgrade["generation"]
-                or status["state"] != "drained" or status["workers"]
-                or any(status["counts"].get(key) != 0 for key in ("unsafe_turns", "effects", "requests"))
-            ):
-                raise InstallationError("The restored database does not confirm the exact frozen drain.")
-            if _digest(read_private_bytes(state_path(environment))) != reference.sha256:
-                raise InstallationError("The installation receipt changed during checkpoint verification.")
+    try:
+        async with asyncio.timeout(deployment_bootstrap.SCHEMA_OPERATION_TIMEOUT_SECONDS):
+            async with deployment_bootstrap.installation_lock(values), deployment_bootstrap.stopped_runtime(values):
+                await verify_identity(values, state)
+                await deployment_bootstrap.verify(values, installation=context)
+                status = await control(values, "status", state=state)
+                upgrade = drained["upgrade"]
+                if (
+                    not confirms(status, upgrade["drain_command"], paused=True)
+                    or status.get("request_fingerprint") != drain_request_fingerprint(upgrade["drain_command"], paused=True)
+                    or status["generation"] != upgrade["generation"]
+                    or status["state"] != "drained" or status["workers"]
+                    or any(status["counts"].get(key) != 0 for key in ("unsafe_turns", "effects", "requests"))
+                ):
+                    raise InstallationError("The restored database does not confirm the exact frozen drain.")
+                if _digest(read_private_bytes(state_path(environment))) != reference.sha256:
+                    raise InstallationError("The installation receipt changed during checkpoint verification.")
+    except TimeoutError:
+        raise InstallationError(
+            "Checkpoint verification timed out; keep the installation suspended and inspect "
+            "database/Temporal health before retrying verification."
+        ) from None
     return {
         "checkpoint": "verified", "recipe": recipe, "source_revision": manifest.source.revision,
         "generation": status["generation"], "data_restore": "operator_managed",
