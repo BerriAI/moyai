@@ -232,8 +232,6 @@ async def dispatch_once(runtime: Runtime, state: DispatchState | None = None) ->
             if error.status == RPCStatusCode.NOT_FOUND:
                 # A Stop admitted before workflow creation never needs to start the run.
                 await runtime.database.stopped(turn.id)
-    if runtime.settings.connected_gateway:
-        return dispatched
     try:
         async with asyncio.timeout(3):
             await dispatch_mail(runtime, state.mail)
@@ -241,6 +239,10 @@ async def dispatch_once(runtime: Runtime, state: DispatchState | None = None) ->
         raise
     except Exception:
         logger.warning("Agent message delivery remains pending.", exc_info=True)
+    if runtime.settings.connected_gateway:
+        # Child results belong to the admitted interactive turn. They must be
+        # delivered even though connected grants cannot start unattended work.
+        return dispatched
     try:
         async with asyncio.timeout(3):
             await dispatch_missions(runtime)

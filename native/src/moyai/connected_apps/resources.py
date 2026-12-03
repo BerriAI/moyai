@@ -222,11 +222,13 @@ class GatewayResources:
         if grant is None or grant.connected is None:
             raise PermissionError("Gateway invocation requires the original login.")
         binding = grant.connected
+        needs_receipt = True
         if call.tool_name.startswith("gateway_mcp_"):
             tools = await self.tools(binding)
             tool = next((item for item in tools if item.tool_name == call.tool_name), None)
             if tool is None or tool.fingerprint != call.definition:
                 raise HTTPException(409, "The Gateway tool definition changed. Discover it again.")
+            needs_receipt = not tool.read_only
             path, body = "/mcp-rest/tools/call", {
                 "server_id": tool.server_id, "name": tool.name, "arguments": call.arguments,
             }
@@ -252,17 +254,18 @@ class GatewayResources:
         # The original SDK effect reservation is the physical dispatch fence.
         # Lost acknowledgements keep this marker; neither HTTP nor Temporal
         # redelivery may repeat a possibly completed external action.
-        async with database.sessions.begin() as db:
-            await database.authorize_scope(call.scope, db=db)
-            row = await db.get(Effect, call.effect_id, with_for_update=True)
-            if (
-                row is None or row.state != "pending" or row.resolution is not None
-                or row.session_id != call.scope.session_id or row.turn_id != call.scope.turn_id
-                or row.actor_id != call.scope.actor_id or row.tool_name != call.tool_name
-                or row.fingerprint != effect_fingerprint(call.scope, call.tool_name, call.arguments)
-            ):
-                raise HTTPException(409, "This Gateway action already dispatched or has no original reservation.")
-            row.resolution = database.security.seal({"gateway_dispatch": "committed"})
+        if needs_receipt:
+            async with database.sessions.begin() as db:
+                await database.authorize_scope(call.scope, db=db)
+                row = await db.get(Effect, call.effect_id, with_for_update=True)
+                if (
+                    row is None or row.state != "pending" or row.resolution is not None
+                    or row.session_id != call.scope.session_id or row.turn_id != call.scope.turn_id
+                    or row.actor_id != call.scope.actor_id or row.tool_name != call.tool_name
+                    or row.fingerprint != effect_fingerprint(call.scope, call.tool_name, call.arguments)
+                ):
+                    raise HTTPException(409, "This Gateway action already dispatched or has no original reservation.")
+                row.resolution = database.security.seal({"gateway_dispatch": "committed"})
         payload = (await self.request(binding, "POST", path, body=body, scope=call.scope)).json()
         if not isinstance(payload, dict) or payload.get("error") or payload.get("isError") is True:
             raise GatewayUnavailable("The Gateway action returned an error. Inspect its outcome before repeating it.")

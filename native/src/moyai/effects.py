@@ -50,7 +50,9 @@ class PendingEffectError(PermissionError):
 
 
 def requires_receipt(tool: ToolDefinition) -> bool:
-    if tool.name.startswith("gateway_mcp_") or tool.name == "gateway_agent_send":
+    if tool.name.startswith("gateway_mcp_"):
+        return not read_only_tool(tool)
+    if tool.name == "gateway_agent_send":
         return True
     if tool.name in SKILL_EFFECTS:
         return not workflow.in_workflow() or workflow.patched("moyai-skill-receipts-v1")
