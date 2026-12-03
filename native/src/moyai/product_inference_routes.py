@@ -10,16 +10,18 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 import anyio
 import httpx2
+from anyio.streams.memory import MemoryObjectReceiveStream
 from fastapi import APIRouter, HTTPException, Request
 from itsdangerous import BadSignature, URLSafeTimedSerializer
 from pydantic import TypeAdapter, ValidationError
-from starlette.background import BackgroundTask
 from starlette.responses import Response, StreamingResponse
+from starlette.types import Receive, Scope, Send
 
 from .contracts import RunScope
 from .inference_usage import INFERENCE_ACTIVITY, InferenceActivity
@@ -36,6 +38,29 @@ MAX_MEMORY_REVIEW_RESPONSE_BYTES = 8 * 1024 * 1024
 MAX_ENVELOPE_BYTES = 64 * 1024
 ROUTES = {"responses", "responses/compact", "chat/completions"}
 SCOPE = TypeAdapter(RunScope)
+log = logging.getLogger(__name__)
+
+
+class BrokerResponse(StreamingResponse):
+    """Close the consumer queue on every ASGI exit, including failed sends."""
+
+    def __init__(self, receive: MemoryObjectReceiveStream[bytes], owner: asyncio.Task[None], **kwargs: Any):
+        self.receive = receive
+
+        async def stream():
+            async for chunk in receive:
+                yield chunk
+            await asyncio.shield(owner)
+
+        super().__init__(stream(), **kwargs)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            # Starlette's background task does not run when ASGI 2.4 send()
+            # raises. A synchronous close also survives a cancelled task scope.
+            self.receive.close()
 
 
 def _signer(service: ProductInferenceService) -> URLSafeTimedSerializer:
@@ -140,20 +165,21 @@ async def _maintenance_response(
         token = INFERENCE_ACTIVITY.set(activity)
         upstream = None
         try:
-            upstream = await client.send(client.build_request(
-                "POST", service.settings.litellm_api_base.rstrip("/") + "/" + route,
-                content=content, headers={
-                    "Authorization": "Bearer " + service.settings.litellm_api_key,
-                    "Content-Type": "application/json", "Accept-Encoding": "identity",
-                },
-            ), stream=True)
-            body = bytearray()
-            async for chunk in upstream.aiter_raw():
-                if len(body) + len(chunk) > MAX_MEMORY_REVIEW_RESPONSE_BYTES:
-                    raise InferenceAdmissionError("The memory-review response exceeds its bound.")
-                body.extend(chunk)
-            headers = {name: upstream.headers[name] for name in RESPONSE_HEADERS if name in upstream.headers}
-            return Response(bytes(body), status_code=upstream.status_code, headers=headers)
+            async with asyncio.timeout(service.database.settings.model_timeout_seconds):
+                upstream = await client.send(client.build_request(
+                    "POST", service.settings.litellm_api_base.rstrip("/") + "/" + route,
+                    content=content, headers={
+                        "Authorization": "Bearer " + service.settings.litellm_api_key,
+                        "Content-Type": "application/json", "Accept-Encoding": "identity",
+                    },
+                ), stream=True)
+                body = bytearray()
+                async for chunk in upstream.aiter_raw():
+                    if len(body) + len(chunk) > MAX_MEMORY_REVIEW_RESPONSE_BYTES:
+                        raise InferenceAdmissionError("The memory-review response exceeds its bound.")
+                    body.extend(chunk)
+                headers = {name: upstream.headers[name] for name in RESPONSE_HEADERS if name in upstream.headers}
+                return Response(bytes(body), status_code=upstream.status_code, headers=headers)
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 - provider errors may contain private inputs or credentials
@@ -172,7 +198,7 @@ async def _maintenance_response(
             finally:
                 INFERENCE_ACTIVITY.reset(token)
 
-    task = service.slots.run_maintenance(perform())
+    task = service.track_response(service.slots.run_maintenance(perform()))
     try:
         return await asyncio.shield(task)
     except asyncio.CancelledError:
@@ -181,11 +207,8 @@ async def _maintenance_response(
             # Foreground preemption is not permission to retry a paid request:
             # the existing ledger's logical barrier decides any later attempt.
             return Response(status_code=503, headers={"x-moyai-memory-preempted": "1"})
-        if not task.done():
-            task.cancel()
-        async def settle() -> None:
-            await asyncio.gather(task, return_exceptions=True)
-        await drain(asyncio.create_task(settle()))
+        # A lost caller does not discard its admitted response. Foreground
+        # preemption and service shutdown still cancel the maintenance owner.
         raise
 
 
@@ -230,6 +253,7 @@ async def _foreground_response(
                     409 if denied else 502, {"x-moyai-inference-denied": "1"} if denied else {},
                 ))
             elif not isinstance(error, asyncio.CancelledError):
+                log.warning("Admitted model response could not finish (%s).", type(error).__name__)
                 raise RuntimeError("The admitted model response was interrupted.") from None
             if isinstance(error, asyncio.CancelledError):
                 raise
@@ -247,30 +271,14 @@ async def _foreground_response(
             finally:
                 INFERENCE_ACTIVITY.reset(token)
 
-    owner = asyncio.create_task(perform())
-    service.responses.add(owner)
-    # Observe errors even when the HTTP consumer vanished. The live stream
-    # still awaits the task and receives its fixed, safe failure.
-    def finished(task: asyncio.Task[None]) -> None:
-        service.responses.discard(task)
-        if not task.cancelled():
-            task.exception()
-    owner.add_done_callback(finished)
+    owner = service.track_response(asyncio.create_task(perform()))
     try:
         status, headers = await asyncio.shield(headers_ready)
     except BaseException:
         await receive.aclose()
         raise
 
-    async def stream():
-        async with receive:
-            async for chunk in receive:
-                yield chunk
-            await asyncio.shield(owner)
-
-    return StreamingResponse(
-        stream(), status_code=status, headers=headers, background=BackgroundTask(receive.aclose),
-    )
+    return BrokerResponse(receive, owner, status_code=status, headers=headers)
 
 
 def product_inference_routes(service: ProductInferenceService) -> APIRouter:

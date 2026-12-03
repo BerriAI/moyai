@@ -127,7 +127,7 @@ class ProductInferenceService:
         self.recovery: Any = None
         self.started = False
         self.active: set[asyncio.Task[Any]] = set()
-        self.responses: set[asyncio.Task[None]] = set()
+        self.responses: set[asyncio.Task[Any]] = set()
         self.memory_review: ProductMemoryReviewService | None = None
         self.skill_learning: SkillLearningService | None = None
         self.upstream: BrokerUpstream | None = None
@@ -197,6 +197,18 @@ class ProductInferenceService:
         if not self.started or self.upstream is None:
             raise InferenceAdmissionError("Product inference admission is not running.")
         return self.upstream.client(self.database.settings.model_timeout_seconds)
+
+    def track_response[T](self, task: asyncio.Task[T]) -> asyncio.Task[T]:
+        """Own response cleanup past slot release and observe detached failures."""
+        self.responses.add(task)
+
+        def finished(done: asyncio.Task[T]) -> None:
+            self.responses.discard(done)
+            if not done.cancelled():
+                done.exception()
+
+        task.add_done_callback(finished)
+        return task
 
     def validate_request(self, request: httpx.Request, capture: UsageCapture) -> tuple[str, str]:
         if not self.started or (not self.remote and self.slots is None):

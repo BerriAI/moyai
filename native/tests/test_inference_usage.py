@@ -12,23 +12,26 @@ import httpx2 as httpx
 import pytest
 from openai import AsyncOpenAI
 from pydantic import SecretStr
+from pydantic_ai import Agent
 from pydantic_ai.capabilities import LocalWorkspace
-from pydantic_ai.durable_exec.temporal import PydanticAIPlugin
+from pydantic_ai.durable_exec.temporal import PydanticAIPlugin, PydanticAIWorkflow, TemporalDurability
 from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserPromptPart
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models.openai import OpenAIResponsesModel
 from pydantic_ai.providers.litellm import LiteLLMProvider
 from pydantic_ai.usage import RequestUsage
+from pydantic_ai_harness import SummarizingCompaction
 from sqlalchemy import select
+from temporalio import workflow
 from temporalio.converter import DataConverter
 from temporalio.exceptions import ApplicationError
 from temporalio.testing import WorkflowEnvironment
-from temporalio.worker import ExecuteActivityInput, Replayer
+from temporalio.worker import ExecuteActivityInput, Replayer, Worker
 
 from moyai import inference_usage
 from moyai.agent import inference_models, make_agent
 from moyai.contracts import RunScope
-from moyai.execution import AuthorizedActivity
+from moyai.execution import AuthorizedActivity, ExecutionAuthority
 from moyai.inference_usage import (
     INFERENCE_ACTIVITY,
     MAX_CAPTURE_BYTES,
@@ -46,6 +49,20 @@ from moyai.worker_capacity import ActivityCapacity
 from moyai.workflow import TurnWorkflow
 
 SCOPE = RunScope("session", "turn", "actor", "route-alias")
+
+
+@workflow.defn(sandboxed=False)
+class CompactionQualification(PydanticAIWorkflow):
+    @workflow.run
+    async def run(self, scope: RunScope) -> str:
+        agent = self.__pydantic_ai_agents__[0]
+        result = await agent.run(
+            "Continue the task.", deps=scope, message_history=[
+                ModelRequest(parts=[UserPromptPart("Earlier task context.")]),
+                ModelResponse(parts=[TextPart("Earlier answer.")]),
+            ],
+        )
+        return result.output
 
 
 @pytest.fixture(autouse=True)
@@ -364,12 +381,14 @@ async def test_large_terminal_payload_preserves_exact_cost_and_tokens(runtime, s
     assert context.latest.projection.retained < MAX_CAPTURE_BYTES
 
 
-async def test_stream_crlf_and_multiline_data_with_byte_split_transport(runtime):
+@pytest.mark.parametrize("line_ending", [b"\r\n", b"\r", b"\n"])
+async def test_stream_line_endings_and_multiline_data_with_byte_split_transport(runtime, line_ending):
     value = {"type": "response.completed", "response": payload(cost="0.025")}
     lines = json.dumps(value, indent=2, ensure_ascii=False).splitlines()
     body = b"event: response.completed\r\n" + b"".join(
         b"data: " + line.encode() + b"\r\n" for line in lines
     ) + b"\r\ndata: [DONE]\r\n\r\n"
+    body = body.replace(b"\r\n", line_ending)
     response, _, _ = await request(runtime, body, headers={"content-type": "text/event-stream"}, size=1)
     assert response.content == body
     row, = await rows(runtime)
@@ -528,10 +547,14 @@ async def test_pinned_native_sdk_consumes_unchanged_response_and_records_cost(ru
     assert row.model == "route-alias" and row.status == "completed"
 
 
-async def test_execution_authority_binds_attempt_and_resets_context(runtime, active, monkeypatch):
+@pytest.mark.parametrize("operation", [
+    "model_request", "model_request_stream", "model_compact_messages",
+    "capability__summarizing_compaction__summarize",
+])
+async def test_execution_authority_binds_attempt_and_resets_context(runtime, active, monkeypatch, operation):
     _, _, prepared = active
     info = SimpleNamespace(
-        activity_type="agent__moyai__model_request", workflow_namespace="default",
+        activity_type=f"agent__moyai__{operation}", workflow_namespace="default",
         workflow_id="workflow", workflow_run_id="run", activity_id="activity", attempt=2,
     )
     monkeypatch.setattr("moyai.execution.activity.info", lambda: info)
@@ -550,6 +573,45 @@ async def test_execution_authority_binds_attempt_and_resets_context(runtime, act
     with pytest.raises(ApplicationError):
         await interceptor.execute_activity(input)
     assert len(seen) == 1 and INFERENCE_ACTIVITY.get() is None
+
+
+async def test_sdk_compaction_threshold_keeps_summary_and_main_request_scoped(runtime, active):
+    """Exercise actual Harness compaction and Temporal with a synthetic HTTP provider."""
+    calls = []
+
+    async def provider(request):
+        calls.append(INFERENCE_ACTIVITY.get())
+        return httpx.Response(200, headers={"content-type": "application/json"}, stream=WireStream(
+            json.dumps(payload(identifier=f"compaction-{len(calls)}", cost="0.01")).encode(),
+        ))
+
+    async with httpx.AsyncClient(transport=InferenceUsageTransport(httpx.MockTransport(provider))) as http_client:
+        client = AsyncOpenAI(
+            api_key="local-fixture-only", base_url="https://gateway.invalid/v1",
+            max_retries=0, http_client=http_client,
+        )
+        model = OpenAIResponsesModel("test", provider=LiteLLMProvider(openai_client=client))
+        agent = Agent(
+            model, name="moyai", deps_type=RunScope,
+            capabilities=[
+                SummarizingCompaction(max_messages=1, keep_messages=1),
+                TemporalDurability(models={"test": model}),
+            ],
+        )
+        CompactionQualification.__pydantic_ai_agents__ = [agent]
+        environment = await WorkflowEnvironment.start_local(plugins=[PydanticAIPlugin()])
+        async with environment, Worker(
+            environment.client, task_queue="compaction-qualification",
+            workflows=[CompactionQualification], interceptors=[ExecutionAuthority(runtime.database)],
+        ):
+            await environment.client.execute_workflow(
+                CompactionQualification.run, active[2].scope,
+                id="compaction-qualification", task_queue="compaction-qualification",
+            )
+    assert len(calls) == 2 and all(call is not None and call.scope == active[2].scope for call in calls)
+    assert len({call.logical_identity for call in calls}) == 2
+    recorded = await rows(runtime)
+    assert len(recorded) == 2 and all(row.status == "completed" and row.cost_usd == "0.01" for row in recorded)
 
 
 async def test_native_temporal_retry_counts_paid_attempts_and_replay_does_not_bill(runtime, active, tmp_path, monkeypatch):

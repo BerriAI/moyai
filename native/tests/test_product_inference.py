@@ -93,6 +93,20 @@ async def inference(admitted_product):
     await service.close()
 
 
+async def test_atomic_tool_dispatch_with_canonical_postgres_authority(inference):
+    from pydantic_ai.messages import ToolReturn
+    from test_effect_dispatch import qualify_concurrent_dispatch
+
+    from moyai.effects import EffectReceipts
+
+    ctx = inference
+    await EffectReceipts(ctx.product.database).reserve(ctx.scope, "one-call", "shell", {"command": "safe"})
+    await qualify_concurrent_dispatch({
+        "database": ctx.product.database, "objects": ctx.service.objects, "scope": ctx.scope,
+        "identity": "one-call", "name": "shell", "args": {"command": "safe"}, "result_type": ToolReturn,
+    })
+
+
 async def perform(
     ctx, *, logical="logical-one", attempt=1, cost="0.120000001", handler=None, headers=None,
     stream=False, prompt="private prompt must not persist",
@@ -796,7 +810,7 @@ async def test_broker_relay_has_one_scoped_ledger_and_blocks_paid_replay(inferen
     worker = ProductInferenceService(worker_database, ctx.service.settings.model_copy(update={
         "moyai_separate_broker": True, "moyai_runtime_role": "worker",
         "litellm_api_key": "",
-    }), None)
+    }), None, objects=ctx.service.objects)
     worker_database.product_inference = worker
     await worker.start()
     try:

@@ -11,6 +11,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 import zlib
 from collections.abc import AsyncIterator
 from contextvars import ContextVar
@@ -187,6 +188,7 @@ class UsageCapture:
         self._projection_reason = "invalid_usage_body"
         self.data_line: bool | None = None
         self.data_space = False
+        self.line_ended_with_cr = False
         self.event_has_data = False
         self.event_has_payload = False
         self.disabled = False
@@ -342,10 +344,17 @@ class UsageCapture:
         if not self.streaming:
             self._project(piece)
             return
-        parts = piece.split(b"\n")
+        # SSE permits CR, LF and CRLF, including a CRLF split across chunks.
+        # Keep the bounded usage projection; a line decoder that buffers whole
+        # model output would defeat its memory bound.
+        if self.line_ended_with_cr and piece:
+            piece = piece.removeprefix(b"\n")
+            self.line_ended_with_cr = False
+        if not piece:
+            return
+        self.line_ended_with_cr = piece.endswith(b"\r")
+        parts = re.split(b"\r\n|\r|\n", piece)
         for index, part in enumerate(parts):
-            # A CR belongs to the SSE line ending, including when its LF
-            # arrives in the following transport chunk.
             self._line_part(part)
             if index < len(parts) - 1:
                 self._end_line()
@@ -508,13 +517,16 @@ class ObservedStream(httpx.AsyncByteStream):
                     self.result.feed(chunk)
                 # The SDK may stop reading as soon as it sees a terminal SSE
                 # event. Retain that event until the trusted result is durable.
-                if self.result is not None and self.capture.streaming and self.capture.terminal:
+                if self.result is not None and (not self.capture.streaming or self.capture.terminal):
                     terminal_chunks.append(chunk)
                 else:
                     yield chunk
             exhausted = True
+            complete = not self.capture.streaming or self.capture.terminal
             await self.capture.finish(exhausted=True)
-            if self.result is not None and (not self.capture.streaming or self.capture.terminal):
+            # The usage parser may salvage an unterminated event at EOF for
+            # accounting. Recovery requires a terminal event framed on the wire.
+            if self.result is not None and complete:
                 await self.result.save()
             for chunk in terminal_chunks:
                 yield chunk

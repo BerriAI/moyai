@@ -87,7 +87,10 @@ class AuthorizedActivity(ActivityInboundInterceptor):
                     converter=activity.payload_converter(),
                     input_id=(serialized.get("metadata") or {}).get("moyai_input_id"),
                 )
-        if scope is not None and name.endswith(("__model_request", "__model_request_stream")):
+        if scope is not None and name.endswith((
+            "__model_request", "__model_request_stream", "__model_compact_messages",
+            "__capability__summarizing_compaction__summarize",
+        )):
             serialized = getattr(input.args[0], "serialized_run_context", {}) if input.args else {}
             usage = InferenceActivity(
                 self.database, scope,
@@ -95,7 +98,10 @@ class AuthorizedActivity(ActivityInboundInterceptor):
                 # A workflow retry/reset changes run_id, but does not authorize
                 # paying again for this activity of the same admitted turn.
                 logical_identity=f"{info.workflow_namespace}/{info.workflow_id}/{scope.root_run_id}/{info.activity_id}",
-                foreground=isinstance(serialized, dict) and serialized.get("run_id") == scope.root_run_id,
+                foreground=(
+                    name.endswith(("__model_request", "__model_request_stream"))
+                    and isinstance(serialized, dict) and serialized.get("run_id") == scope.root_run_id
+                ),
             )
             token = INFERENCE_ACTIVITY.set(usage)
             try:

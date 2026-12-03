@@ -14,6 +14,13 @@ physical attempt with a server-generated UUID. Redeliveries cannot reacquire
 that claim. A timeout, generic failure or expired worker lease is not evidence
 that an external action did not execute.
 
+Marked reservations normalize typed arguments with Pydantic's JSON serializer,
+matching the SDK's activity wire format. The durable reservation returns the
+accepted wire arguments for dispatch, so replay does not recompute collection
+ordering in a replacement process. The SDK revalidates them inside the activity.
+Unmarked historical reservations keep their original inputs and old `None`
+reservation results remain decodable.
+
 The interceptor stores the SDK activity's typed result in the existing encrypted
 `ObjectStore` before returning it. It uses the activity's actual payload
 converter and registered result annotation, including structured tool failures
@@ -39,7 +46,16 @@ no follow-up work. Existing shutdown and capacity-loss cancellation remain in
 force. Responses are bounded to 32 MiB and the configured model timeout. The
 terminal SSE chunk is withheld until the complete response is retained. Partial
 streams and interrupted provider operations are never stored as recoverable
-results.
+results. Finite JSON responses are also withheld until retention succeeds.
+SSE framing accepts LF, CR and CRLF across transport chunks; an unterminated
+event recovered by the accounting parser alone cannot authorize result replay.
+
+SDK model compaction and Harness summarization use the same scoped inference
+context as ordinary requests. Background review responses share service-owned
+cleanup and survive caller cancellation, while retaining their existing 8 MiB
+forwarding bound and foreground-preemption policy.
+The existing broker ownership registry includes detached producers in planned
+quiescence, ownership-loss cancellation and shutdown drainage.
 
 ## Authority and compatibility
 
@@ -55,6 +71,11 @@ and dispatch/fingerprint columns through both the explicit migration registry
 and its frozen online expansion. Historical manifests are unchanged. Existing
 product startup remains read-only verification; standalone bootstrap adds
 registered nullable columns under its existing schema lock.
+
+The role contract covers managed Moyai workers. It is not a Temporal namespace
+ACL and cannot prevent an independently authorized, unmanaged poller from
+joining a queue. Old unmarked pending activities continue through the legacy
+path; they do not acquire a new guarantee retroactively.
 
 ## Remaining L4 integration
 

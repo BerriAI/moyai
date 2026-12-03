@@ -14,6 +14,7 @@ from pydantic_ai.capabilities.abstract import WrapToolExecuteHandler
 from pydantic_ai.exceptions import ToolFailed
 from pydantic_ai.messages import ToolCallPart, ToolReturn
 from pydantic_ai.tools import ToolDefinition
+from pydantic_core import to_jsonable_python
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from temporalio import workflow
@@ -132,7 +133,8 @@ class EffectReceipts(AbstractCapability[RunScope]):
     async def reserve(
         self, scope: RunScope, identity: str, name: str, args: dict[str, Any],
         shell_readiness: bool = False,
-    ) -> None:
+        wire_arguments: bool = False,
+    ) -> dict[str, Any] | None:
         await self.database.authorize_scope(scope)
         serialized = json.dumps(args, sort_keys=True, default=str)
         fingerprint = effect_fingerprint(name, args)
@@ -146,7 +148,7 @@ class EffectReceipts(AbstractCapability[RunScope]):
                         or previous.tool_name != name
                     ):
                         raise ValueError("An effect identity cannot change its operation or authority.")
-                    return
+                    return json.loads(self.database.security.unseal(previous.arguments)) if wire_arguments else None
                 if await db.scalar(select(Effect.id).where(
                     Effect.session_id == scope.session_id, Effect.state == "pending"
                 )):
@@ -162,6 +164,7 @@ class EffectReceipts(AbstractCapability[RunScope]):
                         if name == "shell" and shell_readiness else None
                     ),
                 ))
+            return json.loads(serialized) if wire_arguments else None
         except IntegrityError as error:
             raise PendingEffectError("Another action is awaiting a confirmed outcome.") from error
 
@@ -241,11 +244,30 @@ class EffectReceipts(AbstractCapability[RunScope]):
             # A deferred native tool has not dispatched yet. ApprovalRequired is
             # enforced by the SDK before this hook once the tool is marked below.
             identity = effect_id(ctx, call)
+            # Match the pinned Temporal Pydantic converter's JSON wire shape.
+            # Typed arguments (models, dataclasses, dates, etc.) are reconstructed
+            # by the SDK inside the activity, after dispatch admission. Preserve
+            # the original reservation inputs when replaying unmarked histories.
+            reserved_args = (
+                to_jsonable_python(args) if (tool_def.metadata or {}).get(EFFECT_RESULTS_VERSION) else args
+            )
+            options = {"wire_arguments": True} if (tool_def.metadata or {}).get(EFFECT_RESULTS_VERSION) else {}
             try:
                 if tool_def.name == "shell" and (tool_def.metadata or {}).get(SHELL_RECOVERY_VERSION):
-                    await self.reserve(ctx.deps, identity, call.tool_name, args, shell_readiness=True)
+                    accepted = await self.reserve(
+                        ctx.deps, identity, call.tool_name, reserved_args, shell_readiness=True, **options,
+                    )
                 else:
-                    await self.reserve(ctx.deps, identity, call.tool_name, args)
+                    accepted = await self.reserve(ctx.deps, identity, call.tool_name, reserved_args, **options)
+                if (
+                    workflow.in_workflow() and (tool_def.metadata or {}).get(EFFECT_RESULTS_VERSION)
+                    and accepted is not None
+                ):
+                    # Replay the reservation's recorded wire arguments. In
+                    # particular, do not serialize a reconstructed set with a
+                    # replacement process's different hash order. The SDK
+                    # validates these arguments again inside the tool activity.
+                    return accepted
             except Exception as error:
                 cause = error.cause if isinstance(error, ActivityError) else error
                 if isinstance(cause, PendingEffectError) or (
