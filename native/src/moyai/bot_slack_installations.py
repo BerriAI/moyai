@@ -37,6 +37,7 @@ from .bot_slack_contracts import (
     BotSlackSetup,
     BotSlackView,
 )
+from .bot_slack_destinations import BotSlackDestinations
 from .bot_slack_models import BotSlackApp, BotSlackAuthorization
 from .bot_slack_policy import BotSlackPolicies
 from .models import User, now
@@ -64,6 +65,7 @@ class BotSlackInstallations:
     def __init__(self, database: Database):
         self.database = database
         self.policies = BotSlackPolicies(database)
+        self.destinations = BotSlackDestinations(database)
 
     def client(self, token: str | None = None) -> AsyncWebClient:
         # Writes can succeed even if their response is lost. Do not replay them.
@@ -116,6 +118,16 @@ class BotSlackInstallations:
 
     async def _view(self, db: AsyncSession, actor: User, bot: Bot, app: BotSlackApp | None) -> BotSlackView:
         installation = self.installed(app) if app and app.installation else None
+        required = await self.destinations.required(db, bot.id)
+        channels = json.loads(app.channels) if app else []
+        accepted = []
+        if app and required:
+            for channel in channels:
+                try:
+                    if await self.destinations.current(db, app, channel) is not None:
+                        accepted.append(channel)
+                except PermissionError:
+                    pass
         return BotSlackView(
             bot_id=bot.id, revision=bot.revision,
             can_authorize=actor.id == bot.owner_id, can_configure=True,
@@ -124,7 +136,8 @@ class BotSlackInstallations:
             team_id=app.team_id if app else None,
             team_name=installation.team_name if installation else None,
             bot_user_id=app.bot_user_id if app else None,
-            selected_channels=json.loads(app.channels) if app else [],
+            selected_channels=channels,
+            channel_acceptance_required=required, accepted_channels=accepted,
             sender_policy=(await self.policies.current(db, bot.id)).sender_policy,
             organization_policy_available=self.policies.organization_enabled,
         )
@@ -156,6 +169,7 @@ class BotSlackInstallations:
                 },
                 "oauth_config": {"redirect_urls": [redirect], "scopes": {"bot": list(SCOPES)}},
                 "settings": {
+                    "interactivity": {"is_enabled": True, "request_url": events},
                     # Slack supplies the signing secret after app creation.
                     # Configure event subscriptions only after saving it here,
                     # when this endpoint can verify Slack's signed challenge.
@@ -376,40 +390,62 @@ class BotSlackInstallations:
             not re.fullmatch(r"[CG][A-Z0-9]{5,99}", value) for value in body.channel_ids
         ):
             raise HTTPException(422, "Select distinct Slack channel IDs.")
-        # Keep the existing policy until every requested channel is verified.
-        app, token = await self.connected(actor, bot_id, revision=body.revision)
-        revision, generation = app.revision, app.generation
-        client = self.client(token)
-        async with self.database.sessions.begin() as db:
+        async def current(db: AsyncSession, *, expected: BotSlackApp | None = None) -> tuple[Bot, BotSlackApp]:
             bot = await self._require(db, actor, bot_id, lock=True)
             app = await self._app(db, bot_id, lock=True)
             if (
-                app.revision != revision or app.generation != generation
-                or bot.revision != body.revision or bot.state == "archived"
+                bot.revision != body.revision or bot.state == "archived" or app.installation is None
+                or (expected is not None and (
+                    app.id != expected.id or app.generation != expected.generation or app.revision != expected.revision
+                ))
             ):
                 raise HTTPException(409, "This Slack installation changed. Refresh before saving channels.")
-            # Keep the authorization lock through channel joins; revocation
-            # cannot interleave an unapproved effect with this configuration.
-            try:
-                for identity in body.channel_ids:
-                    result = await client.conversations_info(channel=identity)
-                    channel = result.get("channel") or {}
-                    if channel.get("id") != identity:
-                        raise HTTPException(502, "Slack did not return the selected channel.")
-                    if channel.get("is_archived"):
-                        raise HTTPException(409, "Choose an active Slack channel.")
-                    if not channel.get("is_member"):
-                        if channel.get("is_private"):
-                            raise HTTPException(409, "Invite the bot to private channels in Slack before selecting them.")
-                        result = await client.conversations_join(channel=identity)
-                        if (result.get("channel") or {}).get("id") != identity:
-                            raise HTTPException(409, "Slack did not confirm the selected channel.")
-            except (SlackApiError, ClientError, TimeoutError, OSError):
-                raise HTTPException(502, "Slack could not confirm all channels. Check its membership and try again.") from None
+            if (
+                body.channel_ids and await self.destinations.required(db, bot_id)
+                and not body.acknowledge_channel_readers
+            ):
+                raise HTTPException(422, "Confirm that shared bot context may reach these channels' current and future readers.")
+            return bot, app
+
+        # Check acknowledgement before any provider operation. Token rotation
+        # remains owned by the existing credential adapter.
+        async with self.database.sessions.begin() as db:
+            await current(db)
+        app, token = await self.connected(actor, bot_id, revision=body.revision)
+        client = self.client(token)
+        try:
+            for identity in body.channel_ids:
+                async with self.database.sessions.begin() as db:
+                    await current(db, expected=app)
+                result = await client.conversations_info(channel=identity)
+                channel = result.get("channel") or {}
+                if channel.get("id") != identity:
+                    raise HTTPException(502, "Slack did not return the selected channel.")
+                if channel.get("is_archived"):
+                    raise HTTPException(409, "Choose an active Slack channel.")
+                if any(channel.get(key) for key in ("is_shared", "is_ext_shared", "is_org_shared", "is_pending_ext_shared")):
+                    raise HTTPException(409, "Shared Slack channels are not supported for bot destinations.")
+                if not channel.get("is_member"):
+                    if channel.get("is_private"):
+                        raise HTTPException(409, "Invite the bot to private channels in Slack before selecting them.")
+                    async with self.database.sessions.begin() as db:
+                        await current(db, expected=app)
+                    # Revocation fences subsequent dispatch, not a join already
+                    # sent. No database lock spans Slack I/O.
+                    result = await client.conversations_join(channel=identity)
+                    if (result.get("channel") or {}).get("id") != identity:
+                        raise HTTPException(409, "Slack did not confirm the selected channel.")
+        except (SlackApiError, ClientError, TimeoutError, OSError):
+            raise HTTPException(502, "Slack could not confirm all channels. Check its membership and try again.") from None
+        async with self.database.sessions.begin() as db:
+            bot, app = await current(db, expected=app)
             await self.database.bots._advance(db, bot, body.revision, authority=True)
             app.channels = json.dumps(body.channel_ids)
             app.updated_at = now()
-            self.database.bots._change(db, actor, bot, "slack_channels", app.channels)
+            self.database.bots._change(db, actor, bot, "slack_channels", json.dumps(
+                self.destinations.configuration(app, body.channel_ids, accepted=body.acknowledge_channel_readers),
+            ))
+            await db.flush()
             return await self._view(db, actor, bot, app)
 
     async def disconnect(self, actor: User, bot_id: str, body: BotSlackAction) -> BotSlackView:

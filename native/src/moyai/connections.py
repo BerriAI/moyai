@@ -5,8 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal, assert_never
 
+from app.connector_errors import ConnectorReceipt
 from fastapi import HTTPException
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import Toolset, durable_operation
 from pydantic_ai.exceptions import ApprovalRequired, ToolFailed
@@ -19,6 +20,13 @@ from pydantic_ai_harness.linear import Linear
 from pydantic_ai_harness.notion import Notion
 from pydantic_ai_harness.slack import Slack
 
+from .connection_availability import (
+    FAILURE_METADATA,
+    AvailableConnectionToolset,
+    DiscoveryBudget,
+    configure_connector_mcp,
+    unavailable_connection_tools,
+)
 from .connection_catalog import CatalogToolset, ConnectionCatalog
 from .connection_policy import ApprovalRequirement, ConnectionPolicy, approval_requirement, read_only_tool
 from .contracts import Grant, RunScope
@@ -150,7 +158,9 @@ class ConnectionTools(Toolset[RunScope]):
 def connection_tools(security: Security, *, read_only: bool = False) -> Toolset[RunScope]:
     catalog = ConnectionCatalog()
 
-    def scoped(ctx: RunContext[RunScope], connection: SelectedConnection) -> AbstractToolset[RunScope]:
+    def scoped(
+        ctx: RunContext[RunScope], connection: SelectedConnection, budget: DiscoveryBudget,
+    ) -> AbstractToolset[RunScope]:
         from .attention_policy import attention_reads
 
         grant, policy = connection.grant, connection.policy
@@ -158,6 +168,12 @@ def connection_tools(security: Security, *, read_only: bool = False) -> Toolset[
         reads = attention_reads(grant) if restricted else frozenset()
         if restricted and not reads:
             raise PermissionError("Attention requires an explicit read-only tool policy.")
+
+        async def authorize() -> None:
+            from .runtime import current
+
+            await current().database.authorize_scope(ctx.deps)
+
         if policy.oauth:
             from .personal_oauth_tools import PersonalOAuthToolset
 
@@ -183,9 +199,6 @@ def connection_tools(security: Security, *, read_only: bool = False) -> Toolset[
                 raise ValueError("Remote MCP connections require their own endpoint configuration.")
             runtime = current()
 
-            async def authorize() -> None:
-                await runtime.database.authorize_scope(ctx.deps)
-
             native = remote_mcp_toolset(
                 policy.mcp, security.unseal(grant.credential).decode(),
                 runtime.settings.mcp_allowed_origins, identity=f"connection_{grant.id}",
@@ -197,10 +210,10 @@ def connection_tools(security: Security, *, read_only: bool = False) -> Toolset[
             credential = security.unseal(grant.credential).decode()
             if credential.strip().lower() == "oauth":
                 raise ValueError("Server connections require a token; interactive OAuth is not supported here.")
-            native = SERVICES[grant.kind](
+            native = configure_connector_mcp(SERVICES[grant.kind](
                 id=f"connection_{grant.id}", auth=credential, read_only=grant.read_only,
                 include_instructions=False,
-            ).get_toolset()
+            ).get_toolset())
 
         async def prepare_approval(
             _ctx: RunContext[RunScope], definitions: list[ToolDefinition],
@@ -210,7 +223,7 @@ def connection_tools(security: Security, *, read_only: bool = False) -> Toolset[
                 for tool in definitions
             ]
 
-        return (
+        scoped_tools = (
             native.filtered(lambda _ctx, tool: policy.allows(tool.name) and (
                 not restricted or (tool.name in reads and read_only_tool(tool))
             ))
@@ -219,9 +232,15 @@ def connection_tools(security: Security, *, read_only: bool = False) -> Toolset[
             .prefixed(connection.prefix)
             .defer_loading()
         )
+        from .runtime import current
+
+        return AvailableConnectionToolset(
+            scoped_tools, grant.id, connection.prefix, authorize, budget, database=current().database,
+        )
 
     def github(
         ctx: RunContext[RunScope], connections: tuple[SelectedConnection, ...], operation: str | None,
+        budget: DiscoveryBudget,
     ) -> AbstractToolset[RunScope]:
         if not connections:
             return CombinedToolset([])
@@ -235,7 +254,15 @@ def connection_tools(security: Security, *, read_only: bool = False) -> Toolset[
             if not checkout_grants:
                 return CombinedToolset([])
             return checkout_toolset(product, ctx.deps, checkout_grants).defer_loading()
-        routed = RoutedGitHubToolset(product, ctx.deps, grants, operation).defer_loading()
+        async def prepare(
+            _ctx: RunContext[RunScope], definitions: list[ToolDefinition],
+        ) -> list[ToolDefinition]:
+            return [
+                replace(tool, defer_loading=FAILURE_METADATA not in (tool.metadata or {}))
+                for tool in definitions
+            ]
+
+        routed = RoutedGitHubToolset(product, ctx.deps, grants, operation, budget=budget).prepared(prepare)
         if operation is not None or not checkout_grants:
             return routed
         return CombinedToolset([
@@ -244,6 +271,7 @@ def connection_tools(security: Security, *, read_only: bool = False) -> Toolset[
 
     def build(ctx: RunContext[RunScope], tool_name: str | None = None) -> AbstractToolset[RunScope]:
         connections = selected_connections(ctx.deps)
+        budget = DiscoveryBudget()
         if (read_only or ctx.deps.attention) and any(
             item.policy.product is not None and not (
                 item.grant.kind == "slack"
@@ -255,17 +283,19 @@ def connection_tools(security: Security, *, read_only: bool = False) -> Toolset[
         repositories = tuple(item for item in connections if item.shared_github)
         if tool_name is None:
             return CombinedToolset([
-                *(scoped(ctx, item) for item in connections if not item.shared_github),
-                github(ctx, repositories, None),
+                *(scoped(ctx, item, budget) for item in connections if not item.shared_github),
+                github(ctx, repositories, None, budget),
             ])
         for connection in connections:
             if tool_name.startswith(connection.prefix + "_"):
-                return scoped(ctx, connection)
+                return scoped(ctx, connection, budget)
         if tool_name.startswith("github_"):
-            return github(ctx, repositories, tool_name.removeprefix("github_"))
+            return github(ctx, repositories, tool_name.removeprefix("github_"), budget)
         return CombinedToolset([])
 
     def resolve(ctx: RunContext[RunScope]) -> AbstractToolset[RunScope] | None:
+        from .runtime import current
+
         if not ctx.deps.grants:
             return None
         if (
@@ -276,6 +306,7 @@ def connection_tools(security: Security, *, read_only: bool = False) -> Toolset[
 
             return ProductCatalogToolset(
                 catalog, ctx, lambda name: build(ctx, name), reconstruct=lambda tool: reconstruct(ctx, tool),
+                database=current().database,
             )
         catalog_type = (
             MCPConnectionCatalogToolset if any(
@@ -285,9 +316,37 @@ def connection_tools(security: Security, *, read_only: bool = False) -> Toolset[
         )
         return catalog_type(
             catalog, ctx, lambda name: build(ctx, name), reconstruct=lambda tool: reconstruct(ctx, tool),
+            database=current().database,
         )
 
     def reconstruct(ctx: RunContext[RunScope], tool: ToolDefinition) -> AbstractToolset[RunScope] | None:
+        failure = (tool.metadata or {}).get(FAILURE_METADATA)
+        if failure is not None:
+            from .runtime import current
+
+            receipt = TypeAdapter(ConnectorReceipt).validate_python(failure)
+            for connection in selected_connections(ctx.deps):
+                if connection.grant.id == receipt.get("source_id"):
+                    async def authorize() -> None:
+                        await current().database.authorize_scope(ctx.deps)
+
+                    if tool.name != f"{connection.prefix}_connection_unavailable":
+                        raise PermissionError("The source status does not match its selected connection.")
+                    return unavailable_connection_tools(connection.prefix, receipt, authorize)
+            raise PermissionError("The unavailable connection is no longer selected.")
+        # Retain the exact recorded status definition for pre-contract histories.
+        unavailable = (tool.metadata or {}).get("moyai_mcp_unavailable")
+        if unavailable is not None:
+            from .mcp_remote import unavailable_mcp_tools
+            from .runtime import current
+
+            for connection in selected_connections(ctx.deps):
+                if connection.grant.kind == "mcp" and connection.grant.id == unavailable:
+                    async def authorize() -> None:
+                        await current().database.authorize_scope(ctx.deps)
+
+                    return unavailable_mcp_tools(connection.grant.id, connection.prefix, authorize)
+            raise PermissionError("The unavailable MCP connection is no longer selected.")
         if not (tool.metadata or {}).get("moyai_github_provider"):
             return None
         from .product_github_routing import RoutedGitHubToolset

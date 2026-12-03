@@ -1,0 +1,9 @@
+.bot-questions { margin-block: 1rem; min-width: 0; }
+.bot-questions h2 { font-size: 1rem; }
+.bot-questions .bot-section-heading { align-items: flex-start; gap: .5rem; flex-wrap: wrap; }
+.bot-questions .bot-section-heading p { margin-block: .35rem; }
+.bot-question-item { margin-block: .75rem; padding: .75rem; border: 1px solid var(--border); border-radius: .5rem; overflow-wrap: anywhere; }
+.bot-question-meta { display: flex; flex-wrap: wrap; gap: .35rem 1rem; align-items: baseline; }
+.bot-question-meta time { color: var(--muted-foreground); font-size: .8rem; }
+.bot-question-summary { white-space: pre-wrap; }
+.bot-question-item .question-form { margin-block: .5rem; }

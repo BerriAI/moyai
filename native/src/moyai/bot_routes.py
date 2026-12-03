@@ -66,16 +66,22 @@ from .models import User
 
 
 def routes(runtime, actor) -> APIRouter:
+    from .bot_peer_proposals import routes as peer_proposal_routes
     from .bot_promise_routes import routes as promise_routes
+    from .bot_secret_change_routes import routes as secret_change_routes
+    from .bot_secret_routes import routes as secret_grant_routes
     from .bot_secrets import routes as secret_routes
     from .bot_task_routes import routes as task_routes
     from .bot_template_routes import routes as template_routes
 
     router = APIRouter()
     router.include_router(secret_routes(runtime, actor))
+    router.include_router(secret_grant_routes(runtime.database, actor))
+    router.include_router(secret_change_routes(runtime.database, actor))
     router.include_router(task_routes(runtime, actor))
     router.include_router(promise_routes(runtime, actor))
     router.include_router(template_routes(runtime, actor))
+    router.include_router(peer_proposal_routes(runtime.database, actor))
     bots = runtime.database.bots
     resources = runtime.database.bot_resources
     memory = BotMemoryLibrary(runtime.database, runtime.stores)

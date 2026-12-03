@@ -134,23 +134,14 @@ class BotSlackOutbox:
                 team_id=app.team_id or "", channel=target, thread_ts=thread_ts,
                 operation_id=operation_id, recipient_id=recipient_id,
                 recipient_link=link, recipient_grant=grant, policy=policy,
+                destination_acceptance=await self.database.bot_slack.destinations.current(db, current, target),
             )
             return BotSlackRecipient(
                 recipient=target, kind="user" if recipient_id else "channel", name=name,
             ), destination
 
     async def verify_channel(self, app: BotSlackApp, token: str, channel: str) -> None:
-        try:
-            result = await self.database.bot_slack.client(token).conversations_info(channel=channel)
-        except (SlackApiError, ClientError, TimeoutError, OSError):
-            raise HTTPException(503, "The bot could not verify this Slack channel.") from None
-        saved = result.get("channel") or {}
-        if (
-            saved.get("id") != channel or not saved.get("is_member") or saved.get("is_archived")
-            or saved.get("is_ext_shared") or saved.get("is_org_shared")
-            or saved.get("is_shared")
-        ):
-            raise PermissionError("Choose a selected, joined channel in this bot's own workspace.")
+        await self.database.bot_slack.destinations.verify_channel(token, channel)
 
     async def send(self, scope: RunScope, call_id: str, body: BotSlackMessageInput) -> BotSlackMessageReceipt:
         await self.database.authorize_scope(scope)
@@ -267,6 +258,7 @@ class BotSlackOutbox:
             or target.channel not in json.loads(app.channels)
         ):
             raise PermissionError("This channel is not selected for the bot.")
+        await self.database.bot_slack.destinations.authorize(db, app, target.channel, target.destination_acceptance)
         return app
 
     async def authorize(

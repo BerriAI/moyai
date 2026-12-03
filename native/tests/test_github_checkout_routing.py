@@ -29,7 +29,9 @@ async def selected(bridge, monkeypatch):
     scope = await scope_for(bridge, "github")
     scope = replace(scope, grants=[grant for grant in scope.grants if grant.policy["product"]["repository_id"] != 3])
     ctx = RunContext(deps=scope, model=TestModel(), usage=RunUsage())
-    monkeypatch.setattr("moyai.runtime.current", lambda: SimpleNamespace(product_connections=bridge))
+    monkeypatch.setattr("moyai.runtime.current", lambda: SimpleNamespace(
+        product_connections=bridge, database=bridge.database,
+    ))
     calls = []
 
     async def install(publisher, context, request):

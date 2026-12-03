@@ -39,7 +39,7 @@ async function open(t, width = 1440, theme = "dark") {
     if (request.method() === "PUT") {
       const body = request.postDataJSON();
       state.writes.push(body);
-      if (state.error) return route.fulfill({ status: state.error, json: { detail: "Recipient unavailable. Review the sign-in email." } });
+      if (state.error) return route.fulfill({ status: state.error, json: { detail: "Recipient unavailable. Review the sign-in email or account ID." } });
       if (body.user_id) {
         state.sharing.members.find(m => m.user_id === body.user_id).permissions = body.permissions;
       } else {
@@ -56,25 +56,31 @@ async function open(t, width = 1440, theme = "dark") {
   return { page, state };
 }
 
-test("new product recipient uses sign-in email and explicit history acknowledgment", async t => {
-  const { page, state } = await open(t);
-  await page.getByRole("button", { name: "Add person" }).click();
-  const dialog = page.getByRole("dialog", { name: "Add person", exact: true });
-  await dialog.getByLabel("Sign-in email", { exact: true }).fill("new@example.test");
-  assert.equal(await dialog.getByRole("button", { name: "Save access" }).isEnabled(), false);
-  await dialog.getByRole("checkbox", { name: "I understand this person", exact: false }).check();
-  await dialog.getByRole("button", { name: "Save access" }).click();
-  await dialog.waitFor({ state: "detached" });
-  assert.deepEqual(state.writes, [{ revision: 1, username: "new@example.test",
-    permissions: { can_use: true, can_configure: false, can_share: false }, acknowledge_history: true }]);
-  await page.getByText("new@example.test", { exact: true }).waitFor();
-});
+for (const [kind, identifier] of [["sign-in email", "new@example.test"], ["canonical account ID", "entra:tenant-fixture:account-fixture"]]) {
+  test(`new product recipient accepts ${kind} with explicit history acknowledgment`, async t => {
+    const { page, state } = await open(t);
+    assert.equal(state.sharing.member_lookup, "email");
+    await page.getByRole("button", { name: "Add person" }).click();
+    const dialog = page.getByRole("dialog", { name: "Add person", exact: true });
+    const input = dialog.getByLabel("Sign-in email or account ID", { exact: true });
+    assert.equal(await input.evaluate(el => document.getElementById(el.getAttribute("aria-describedby"))?.textContent),
+      "Use the sign-in email or canonical account ID of someone who has already signed in to Moyai.");
+    await input.fill(identifier);
+    assert.equal(await dialog.getByRole("button", { name: "Save access" }).isEnabled(), false);
+    await dialog.getByRole("checkbox", { name: "I understand this person", exact: false }).check();
+    await dialog.getByRole("button", { name: "Save access" }).click();
+    await dialog.waitFor({ state: "detached" });
+    assert.deepEqual(state.writes, [{ revision: 1, username: identifier,
+      permissions: { can_use: true, can_configure: false, can_share: false }, acknowledge_history: true }]);
+    await page.getByText(identifier, { exact: true }).waitFor();
+  });
+}
 
 test("editing a renamed account sends its stable member ID and cannot change the recipient", async t => {
   const { page, state } = await open(t);
   await page.getByRole("button", { name: "Edit", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "Edit access" });
-  assert.equal(await dialog.getByLabel("Sign-in email", { exact: true }).getAttribute("readonly"), "");
+  assert.equal(await dialog.getByLabel("Sign-in email or account ID", { exact: true }).getAttribute("readonly"), "");
   await dialog.getByRole("checkbox", { name: "Can configure", exact: false }).check();
   await dialog.getByRole("button", { name: "Save access" }).click();
   await dialog.waitFor({ state: "detached" });
@@ -88,11 +94,11 @@ test("lookup rejection retains the draft and sends no automatic retry", async t 
   state.error = 422;
   await page.getByRole("button", { name: "Add person" }).click();
   const dialog = page.getByRole("dialog", { name: "Add person", exact: true });
-  await dialog.getByLabel("Sign-in email", { exact: true }).fill("unknown@example.test");
+  await dialog.getByLabel("Sign-in email or account ID", { exact: true }).fill("unknown@example.test");
   await dialog.getByRole("checkbox", { name: "I understand this person", exact: false }).check();
   await dialog.getByRole("button", { name: "Save access" }).click();
   await dialog.getByRole("alert").waitFor();
-  assert.equal(await dialog.getByLabel("Sign-in email", { exact: true }).inputValue(), "unknown@example.test");
+  assert.equal(await dialog.getByLabel("Sign-in email or account ID", { exact: true }).inputValue(), "unknown@example.test");
   assert.equal(state.writes.length, 1);
   await dialog.getByRole("button", { name: "Cancel" }).click();
   await dialog.waitFor({ state: "detached" });
@@ -112,14 +118,14 @@ for (const theme of ["dark", "light"]) for (const width of [1440, 768, 320]) {
     const { page } = await open(t, width, theme);
     await page.getByRole("button", { name: "Add person" }).click();
     const dialog = page.getByRole("dialog", { name: "Add person", exact: true });
-    await dialog.getByLabel("Sign-in email", { exact: true }).fill("existing-individual-account@example.test");
+    await dialog.getByLabel("Sign-in email or account ID", { exact: true }).fill("existing-individual-account@example.test");
     assert.ok(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
     assert.ok(await dialog.evaluate(el => {
       const rect = el.getBoundingClientRect();
       return rect.left >= 0 && rect.right <= innerWidth + 1;
     }));
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
-    if (width === 320) assert.ok(await dialog.getByLabel("Sign-in email", { exact: true })
+    if (width === 320) assert.ok(await dialog.getByLabel("Sign-in email or account ID", { exact: true })
       .evaluate(el => parseFloat(getComputedStyle(el).fontSize) >= 16));
     await dialog.getByRole("button", { name: "Cancel" }).press("Escape");
     await dialog.waitFor({ state: "detached" });

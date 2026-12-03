@@ -65,6 +65,31 @@ async def test_existing_canonical_email_creates_only_native_projection_and_expos
 
 
 @postgres
+@pytest.mark.parametrize("identifier", ["user_id", "username"])
+async def test_new_member_can_be_selected_by_canonical_id(sharing, identifier):
+    f = sharing
+    result = await f.bots.set_member(f.product.actor, f.bot.id, BotMemberEdit(
+        revision=1, **{identifier: f.target},
+        permissions=BotPermissions(can_use=True), acknowledge_history=True,
+    ))
+    assert result.members[1].user_id == f.target
+    principal = await f.product.adapter.current(f.target)
+    async with f.product.database.sessions() as db:
+        target = await f.product.adapter.read_native_user(db, principal)
+    assert (await f.bots.list(target))[0].id == f.bot.id
+    # Canonical IDs do not bypass current individual-account eligibility.
+    await f.bots.remove_member(f.product.actor, f.bot.id, BotMemberRemove(revision=2, user_id=f.target))
+    async with f.product.database.sessions.begin() as db:
+        await db.execute(update(User).where(User.id == f.target).values(enabled=False))
+    with pytest.raises(HTTPException) as denied:
+        await f.bots.set_member(f.product.actor, f.bot.id, BotMemberEdit(
+            revision=3, **{identifier: f.target},
+            permissions=BotPermissions(can_use=True), acknowledge_history=True,
+        ))
+    assert denied.value.status_code == 422
+
+
+@postgres
 @pytest.mark.parametrize("change", [
     "missing", "ambiguous", "disabled", "source_disabled", "ineligible", "shared", "slack", "unbound", "opaque",
 ])

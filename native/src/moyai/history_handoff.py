@@ -24,6 +24,7 @@ from temporalio.exceptions import ApplicationError
 
 from .contracts import PreparedTurn, RunScope
 from .deployment_handoff import DeploymentHandoff
+from .failed_action_attempts import unsettled_effect
 from .models import Effect, Event
 
 if TYPE_CHECKING:
@@ -177,7 +178,7 @@ async def save_history_checkpoint(checkpoint: AgentCheckpoint) -> CheckpointSave
         ) from error
     async with runtime.database.sessions() as db:
         pending = await db.scalar(select(Effect.id).where(
-            Effect.turn_id == scope.turn_id, Effect.state == "pending",
+            Effect.turn_id == scope.turn_id, unsettled_effect(),
         ).limit(1))
     if pending is not None:
         return CheckpointSave()

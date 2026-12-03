@@ -79,6 +79,10 @@ async function settingsFixture() {
       if(url.pathname==='/api/me')return json({user:{id:state.userId,name:'Alex Example',role:state.role,individual:state.individual},csrf:'fixture-csrf',models:['test-model'],default_model:'test-model',product_mode:state.productMode});
       if(url.pathname==='/api/bot-access-requests')return json({items:[],next_cursor:null,total:0});
       if(url.pathname==='/api/bot-peer-access-requests')return json({items:[],next_cursor:null,total:0});
+      if(url.pathname==='/api/bot-secret-requests'||url.pathname==='/api/bot-secret-grants/given')return json({items:[],next_cursor:null});
+      if(/^\/api\/bots\/[^/]+\/secret-changes$/.test(url.pathname))return json({items:[],next_cursor:null});
+      if(/^\/api\/bots\/[^/]+\/secret-grants$/.test(url.pathname))return json([]);
+      if(/^\/api\/bots\/[^/]+\/peer-proposals$/.test(url.pathname))return json({proposals:[],next_before:null});
       if(url.pathname==='/api/personal-connections'){
         if(state.personalAppsGate)await state.personalAppsGate;
         return state.personalAppsError?json({detail:'Temporarily unavailable'},503):json(state.personalApps);

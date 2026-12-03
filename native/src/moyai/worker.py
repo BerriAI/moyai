@@ -20,6 +20,8 @@ from temporalio.worker import (
 
 from .activities import ACTIVITIES
 from .agent_messages import MailDispatch, dispatch_mail
+from .bot_configuration_dispatch import BotConfigurationDispatch
+from .bot_coordinator_events import BotCoordinatorEvents, CoordinatorEventDispatch
 from .bot_promise_workflow import BotPromiseWorkflow, dispatch_promises, promise_step
 from .dispatch_wakeups import DispatchWakeups
 from .execution import ExecutionAuthority
@@ -138,6 +140,8 @@ class DispatchState:
     starting_through: tuple[str, str] | None = None
     backlog: bool = False
     mail: MailDispatch = field(default_factory=MailDispatch)
+    bot_events: CoordinatorEventDispatch = field(default_factory=CoordinatorEventDispatch)
+    bot_configuration: BotConfigurationDispatch = field(default_factory=BotConfigurationDispatch)
     responsibilities: ResponsibilityDispatch = field(default_factory=ResponsibilityDispatch)
 
 
@@ -234,6 +238,20 @@ async def dispatch_once(runtime: Runtime, state: DispatchState | None = None) ->
         raise
     except Exception:
         logger.warning("Agent message delivery remains pending.", exc_info=True)
+    try:
+        async with asyncio.timeout(3):
+            await BotCoordinatorEvents(runtime.database).dispatch(state.bot_events)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.warning("Bot child input admission remains pending.", exc_info=True)
+    try:
+        async with asyncio.timeout(3):
+            await state.bot_configuration.dispatch(runtime.database)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.warning("Bot configuration admission remains pending.", exc_info=True)
     try:
         async with asyncio.timeout(3):
             await dispatch_missions(runtime)

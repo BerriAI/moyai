@@ -23,6 +23,14 @@ class BotSlackPolicyAuthority:
 
 
 @dataclass(frozen=True)
+class BotSlackDestinationAcceptance:
+    """Configuration audit revision accepted for this destination's readers."""
+
+    revision: int
+    policy: Literal["shared-context-v1"] = "shared-context-v1"
+
+
+@dataclass(frozen=True)
 class BotConnectionAuthority:
     id: str
     revision: int
@@ -30,6 +38,12 @@ class BotConnectionAuthority:
 
 @dataclass(frozen=True)
 class BotPeerAuthority:
+    id: str
+    revision: int
+
+
+@dataclass(frozen=True)
+class BotSecretAuthority:
     id: str
     revision: int
 
@@ -45,6 +59,7 @@ class BotPeerSource:
 def bot_grants_key(
     grants: list["Grant"], resources: list[BotConnectionAuthority],
     peers: list[BotPeerAuthority] | None = None,
+    secrets: list[BotSecretAuthority] | None = None,
 ) -> str:
     """One stable identity for runtime and human access to a bot's saved context."""
     identity = [
@@ -54,6 +69,8 @@ def bot_grants_key(
     # Keep old receipts and namespaces byte-for-byte stable without peer grants.
     if peers:
         identity.append(sorted(("peer:" + grant.id, grant.revision) for grant in peers))
+    if secrets:
+        identity.append(sorted(("secret:" + grant.id, grant.revision) for grant in secrets))
     return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 
 
@@ -86,6 +103,7 @@ class BotSlackSource:
     # including for children that outlive a coordinator replacement.
     session_id: str | None = None
     policy: BotSlackPolicyAuthority = field(default_factory=BotSlackPolicyAuthority)
+    destination_acceptance: BotSlackDestinationAcceptance | None = None
 
 
 @dataclass(frozen=True)
@@ -117,6 +135,8 @@ class BotExecutionAuthority:
     memory_scope: BotMemoryScope = "audience"
     conversation_scope: BotConversationScope = "audience"
     promise: BotPromiseSource | None = None
+    # Revocable vault references, never values. Absent on historical inputs.
+    secrets: list[BotSecretAuthority] = field(default_factory=list)
 
     @property
     def session_audience(self) -> str:

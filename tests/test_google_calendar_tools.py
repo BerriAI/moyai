@@ -11,6 +11,7 @@ from googleapiclient.http import HttpRequest
 from app import google_calendar_tools as calendar
 from app.connector_errors import ConnectorError
 from app.connector_schemas import Args
+from app.connector_transport import transport_allowance
 
 WINDOW = {"time_min": "2026-11-25T00:00:00-08:00", "time_max": "2026-11-27T00:00:00-08:00"}
 TOKEN = "synthetic-calendar-access-token"
@@ -355,6 +356,14 @@ async def test_sdk_retries_transient_reads_and_returns_recovered_result(provider
     assert result["id"] == "event-123"
     assert len(provider.calls) == 2 and provider.sleeps == [1.0]
     assert provider.transports[0].closed
+
+
+async def test_durable_host_budget_disables_inner_google_sdk_retries(provider):
+    provider.add({"error": {"message": "temporary outage"}}, status=503)
+    with transport_allowance(30), pytest.raises(ConnectorError) as failure:
+        await provider.call("google_calendar_event", {"event_id": "event-123"}, TOKEN)
+    assert failure.value.status_code == 503 and failure.value.origin == "provider"
+    assert len(provider.calls) == 1 and provider.sleeps == [] and provider.transports[0].closed
 
 
 async def test_sdk_stops_retrying_when_auth_fails_after_a_transient_error(provider):

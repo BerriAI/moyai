@@ -8,7 +8,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, PrivateAttr, model_validator
+from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
 
 from .bot_authority import BotExecutionAuthority, bot_grants_key, bot_memory_namespace
 from .inbound_events import InboundEvent
@@ -64,6 +64,18 @@ class RunScope:
     history_segment: int = 0
     # Recorded by the workflow, so old activity inputs keep the original stream.
     workflow_public_events: bool = False
+    # A workflow patch selects connector dispatch receipts. Old activity inputs
+    # retain their original effect behavior.
+    connector_effects: bool = False
+    # A separate workflow patch preserves historical activity behavior.
+    connector_budgets: bool = False
+    # Bot coordinator turns may finish while their durable children run.
+    # Old histories retain the generic parent/child lifetime.
+    bot_coordinator_events: bool = False
+    bot_progress_coalescing: bool = False
+    # Staged runtime contract; not enabled by workflows until every input
+    # surface supports pending coordinator decisions and their cancellation.
+    bot_clarifications: bool = False
     goal_generation: int | None = None
     responsibility_id: str | None = None
     responsibility_generation: int | None = None
@@ -99,7 +111,7 @@ class RunScope:
     @property
     def grants_key(self) -> str:
         if self.bot is not None:
-            return bot_grants_key(self.grants, self.bot.resources, self.bot.peers)
+            return bot_grants_key(self.grants, self.bot.resources, self.bot.peers, self.bot.secrets)
         return hashlib.sha256(json.dumps(
             sorted((grant.id, grant.revision) for grant in self.grants)
         ).encode()).hexdigest()
@@ -308,6 +320,14 @@ class QueuedEdit(BaseModel):
 
 
 class EffectResolution(BaseModel):
-    outcome: Literal["completed", "not_executed"]
+    outcome: Literal["completed", "partially_completed", "not_executed"]
     evidence: str = Field(min_length=10, max_length=20_000)
+    receipt_version: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+
+    @field_validator("evidence")
+    @classmethod
+    def meaningful_evidence(cls, value: str) -> str:
+        if len(value.strip()) < 10:
+            raise ValueError("Describe the evidence used to verify the action's outcome.")
+        return value.strip()
 

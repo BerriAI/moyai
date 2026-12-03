@@ -67,7 +67,12 @@ from .connection_policy import ConnectionPolicy
 from .contracts import ApprovalReply, EffectResolution, NewMessage, NewSession, QueuedEdit, SessionEdit
 from .debug_trace import debug_trace
 from .deferred_answers import answer_results
-from .failed_action_attempts import failed_action_attempt
+from .effect_reconciliation import (
+    EffectReconciliation,
+    can_review_effect,
+    review_status,
+)
+from .failed_action_attempts import failed_action_attempt, unsettled_effect
 from .file_preview import routes as file_preview_routes
 from .gateway_config import GatewayConfig, GatewayDefaults, GatewayDiscovery
 from .history_handoff import is_turn_run
@@ -376,6 +381,8 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
     app.include_router(bot_routes(runtime, actor))
     from .bot_peer_responses import routes as bot_peer_response_routes
     app.include_router(bot_peer_response_routes(runtime, actor))
+    from .bot_question_reads import routes as bot_question_routes
+    app.include_router(bot_question_routes(runtime, actor))
     from .bot_slack_routes import routes as bot_slack_routes
     app.include_router(bot_slack_routes(runtime, actor))
     app.include_router(workspace_routes(runtime, actor))
@@ -1259,50 +1266,24 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
     @app.get("/api/sessions/{session_id}/effects", operation_id="listSessionEffects")
     async def effects(session_id: str, user: User = Depends(actor)) -> list[PendingEffect]:
         async with runtime.database.sessions() as db:
-            await runtime.database.allowed_session(db, session_id, user, access="viewer")
+            session = await runtime.database.allowed_session(db, session_id, user, access="viewer")
             rows = await db.scalars(select(Effect).where(
                 Effect.session_id == session_id,
-                Effect.state == "pending",
+                unsettled_effect(),
                 ~failed_action_attempt(),
             ).order_by(Effect.created_at))
             return [PendingEffect(
                 id=row.id, turn_id=row.turn_id, tool_name=row.tool_name,
                 arguments=json.loads(runtime.security.unseal(row.arguments)),
                 created_at=row.created_at,
-            ) for row in rows if await runtime.database.same_person(db, user, row.actor_id)]
+                review=review_status(runtime.database, row, active=bool(session.active_turn)),
+            ) for row in rows if await can_review_effect(runtime.database, db, user, row)]
 
     @app.post("/api/effects/{effect_id}/resolve", operation_id="resolveEffect")
     async def resolve_effect(
         effect_id: str, body: EffectResolution, user: User = Depends(actor),
     ) -> EffectResolveResult:
-        async with runtime.database.sessions() as db:
-            session_id = await db.scalar(select(Effect.session_id).where(Effect.id == effect_id))
-        if session_id is not None:
-            await runtime.database.prefetch_session_audiences(user, [session_id])
-        async with runtime.database.sessions.begin() as db:
-            row = await db.get(Effect, effect_id)
-            if row is None or not await runtime.database.same_person(db, user, row.actor_id):
-                raise HTTPException(404, "Action not found.")
-            session = await runtime.database.allowed_session(db, row.session_id, user, access="contributor")
-            if session.active_turn:
-                raise HTTPException(409, "Stop or finish the active task before reconciling its actions.")
-            if row.state != "pending":
-                raise HTTPException(409, "This action already has a recorded outcome.")
-            row.state = f"reviewed_{body.outcome}"
-            row.resolution = runtime.security.seal({
-                "reviewer": user.id, "outcome": body.outcome, "evidence": body.evidence,
-            })
-            row.settled_at = now()
-            db.add(Message(
-                session_id=row.session_id, turn_id=row.turn_id, author_id=user.id,
-                role="user", identity=f"effect-resolution:{row.id}",
-                content=runtime.security.seal(
-                    f"Action reconciliation by the requester: {row.tool_name} was "
-                    f"{body.outcome.replace('_', ' ')}. Evidence: {body.evidence}"
-                ),
-            ))
-            # Rebuild from the public conversation so the next run sees this evidence.
-            session.last_grants = None
+        await EffectReconciliation(runtime.database).resolve(user, effect_id, body)
         return EffectResolveResult(recorded=True)
 
     @app.get("/api/files/{artifact_id}")

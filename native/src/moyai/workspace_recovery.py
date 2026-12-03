@@ -18,6 +18,7 @@ from sqlalchemy import select, update
 from .chat_sharing import requester_lost_access
 from .continuations.product_continuation_errors import preparation_blocked
 from .contracts import PreparedTurn, RunScope
+from .failed_action_attempts import unsettled_effect
 from .models import ComputerLease, ComputerOperation, Effect, Event, Session, Turn, User
 from .performance import ComputerTiming, computer_timing
 
@@ -110,7 +111,7 @@ async def locked_scope(
 
 async def require_settled(db: AsyncSession, session_id: str) -> None:
     if await db.scalar(select(Effect.id).where(
-        Effect.session_id == session_id, Effect.state == "pending",
+        Effect.session_id == session_id, unsettled_effect(),
     ).limit(1)):
         raise preparation_blocked("workspace_uncertain_effect")
     operation = await db.get(ComputerOperation, session_id)

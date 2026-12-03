@@ -66,6 +66,12 @@ added structure is rejected. A failed guard rolls the entire batch back. Prior
 application receipts and rows are not rewritten, and no execution pause is issued.
 Metadata and historical plan compilation happen before acquiring database locks;
 database checks and both runtime guards remain inside the SQL budget.
+Catalog verification reads the locked, schema-qualified table set in batches,
+using Psycopg's array parameters. Each table's ordered columns, constraints,
+indexes and relation properties still have to match; PostgreSQL 18 NOT NULL
+constraints must also be validated and enforced. Historical table count does
+not add a database round trip for each catalog check. These reads remain inside
+the same transaction, locks and deadline, with no cross-transaction cache.
 
 ## Reconcile an uncertain result
 

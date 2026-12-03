@@ -233,6 +233,13 @@ def _digest(value: Any) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
+def mutation_fingerprint(action: Action, identity: str | None, body: Mutation) -> str:
+    payload = body.model_dump(mode="json")
+    if isinstance(body, Save):
+        payload["definition"] = definition_payload(body.definition)
+    return _digest({"action": action, "id": identity, "body": payload})
+
+
 def schedule_payload(timing: Timing) -> dict[str, Any]:
     """Keep pre-window receipt identities for schedules without bounds."""
     payload = timing.model_dump(mode="json")
@@ -314,6 +321,8 @@ class ProductAutomationService:
         self.events: Any = None
         from .bot_automations import BotAutomations
         self.bots = BotAutomations(database)
+        from .bot_schedule_proposals import BotScheduleProposals
+        self.proposals = BotScheduleProposals(self)
         from .product_automation_access import ProductAutomationAccess
         self.access = ProductAutomationAccess(self)
         from .product_automation_sync import ProductAutomationSync
@@ -1320,163 +1329,20 @@ class ProductAutomationService:
     ) -> dict[str, Any]:
         if not re.fullmatch(r"[A-Za-z0-9_:-]{1,80}", operation_scope):
             raise HTTPException(422, "Invalid operation scope.")
-        payload = body.model_dump(mode="json")
-        if isinstance(body, Save):
-            payload["definition"] = definition_payload(body.definition)
-        fingerprint = _digest({"action": action, "id": identity, "body": payload})
+        fingerprint = mutation_fingerprint(action, identity, body)
         identified, repository_grants = await self.repository_preflight(
             grant, action, identity, body, operation_scope, fingerprint, scope,
         )
-        touched_binding = False
         async with self.database.sessions.begin() as db:
             await self._writer(db)
-            principal = await self.identity.authorize_admission(db, grant)
-            if scope is not None:
-                caller = await self.authorize_tool(scope, scope.root_run_id, db=db)
-                if caller.grant != grant:
-                    raise HTTPException(403, "The automation caller changed.")
-                if scope.bot is not None and not bot_approved and not (
-                    bot_auto_approval and await self.bots.auto_approve(db, scope.bot.bot_id)
-                ):
-                    raise HTTPException(403, "Bot schedule changes require approval of this exact tool call.")
-            await self.identity.project_native_user(db, principal)
-            prior = await db.get(Operation, (principal.id, operation_scope, body.request_key))
-            if prior is not None:
-                if prior.fingerprint != fingerprint:
-                    raise HTTPException(409, "This request key belongs to a different action.")
-                row = await self._row(db, prior.automation_id)
-                await self._owner(db, row, principal, pausing=action == "pause" and scope is None)
-                if scope is not None:
-                    self._tool_target(scope, _definition(row))
-                if row["revision"] != prior.source_revision:
-                    raise HTTPException(409, "This action succeeded earlier but the automation has since changed.")
-                result = json.loads(prior.result)
-                identity = prior.automation_id
-                touched_binding = await db.get(Binding, identity) is not None
-                await self._confirm_effect(db, effect, scope, action, effect_attempt)
-            else:
-                if repository_grants:
-                    current_grants = await self.connections.resolve_grants(
-                        principal.id, sorted(repository_grants),
-                        shared_session=identified is None or identified.visibility == "shared", surface="automation", db=db,
-                    )
-                    if not repository_grants.issubset({item.id for item in current_grants}):
-                        raise HTTPException(409, "The selected repository authority changed before the automation was saved.")
-                if action == "create":
-                    if not isinstance(body, Save) or body.revision != 0:
-                        raise HTTPException(409, "Creation requires a definition at revision zero.")
-                    identity = uuid4().hex
-                    definition = identified or self.normalize_definition(Definition.model_validate(body.definition.model_dump()))
-                    if scope is not None:
-                        self._tool_target(scope, definition)
-                        self._attention_edit(scope, definition)
-                    if definition.visibility == "private" and not principal.individual:
-                        raise HTTPException(403, "Private automations require an individual account.")
-                    owner_id = principal.id
-                    if definition.bot_id:
-                        bot = await self.bots.require(db, principal, definition.bot_id, "configure", lock=True)
-                        owner_id = bot.owner_id
-                        # Older executors must never interpret a bot definition
-                        # as a personal schedule, including before activation.
-                        definition.harness = CORE_IDENTITY
-                    await self._store_definition(db, identity, owner_id, definition, None)
-                    row = await self._row(db, identity)
-                else:
-                    if identity is None:
-                        raise HTTPException(422, "Select an automation.")
-                    row = await self._row(db, identity)
-                    await self._owner(db, row, principal, pausing=action == "pause" and scope is None)
-                    if row["revision"] != body.revision:
-                        raise HTTPException(409, "The automation changed. Read its current revision.")
-                    definition = identified or _definition(row)
-                    if scope is not None:
-                        self._tool_target(scope, _definition(row))
-                assert identity is not None
-                binding = await db.get(Binding, identity)
-                if action == "create" and definition.bot_id:
-                    original = await self.bots.payer(db, definition.bot_id, row["owner_id"])
-                    binding = Binding(
-                        id=identity, owner_id=row["owner_id"], authority_version=original.authority_version,
-                        source_revision=row["revision"], generation=0, definition_digest=definition_digest(definition),
-                    )
-                    db.add(binding)
-                previous_harness = _definition(row).harness
-                if action == "update":
-                    if not isinstance(body, Save):
-                        raise HTTPException(422, "An update requires a complete definition.")
-                    previous = definition
-                    definition = identified or self.normalize_definition(Definition.model_validate(body.definition.model_dump()), definition)
-                    if scope is not None:
-                        self._tool_target(scope, definition)
-                        self._attention_edit(scope, definition, previous)
-                    definition.harness = CORE_IDENTITY if binding else previous_harness
-                    if self.events is not None:
-                        await self.events.remove_receivers(db, identity, definition)
-                if action in {"migrate", "enable"}:
-                    blockers = await self.blockers(db, row, definition, principal=principal)
-                    if blockers:
-                        raise HTTPException(409, {"message": "Migration is blocked.", "blockers": blockers})
-                    if action == "enable" and binding is None:
-                        raise HTTPException(409, "Preview and explicitly migrate this automation before enabling.")
-                    if action == "enable" and binding is not None and binding.state == "deleted":
-                        raise HTTPException(409, "Explicitly migrate this retired binding before enabling it again.")
-                    definition.harness = CORE_IDENTITY
-                    # Projection uses this authenticated interaction, never a
-                    # scheduler occurrence, to establish the canonical native ID.
-                    await self.identity.project_native_user(db, principal)
-                    execution_grant = (
-                        await self.bots.payer(db, definition.bot_id, row["owner_id"])
-                        if definition.bot_id else grant
-                    )
-                    if binding is None:
-                        binding = Binding(
-                            id=identity, owner_id=row["owner_id"], authority_version=execution_grant.authority_version,
-                            source_revision=row["revision"] + 1, generation=0,
-                            definition_digest=definition_digest(definition),
-                        )
-                        db.add(binding)
-                    binding.authority_version = execution_grant.authority_version
-                if action in {"create", "update"} and definition.session_id:
-                    await self.database.automation_session(
-                        db, principal.id, definition.session_id, visibility=definition.visibility,
-                    )
-                    if definition.kind == "attention":
-                        await self.database.dots.own_session(db, principal.id, definition.session_id)
-                if action in {"create", "update", "migrate", "enable"}:
-                    await self._single_discovery(db, principal.id, identity, definition)
-                revision = row["revision"] + (action != "create")
-                if action != "create":
-                    revision = await self._store_definition(
-                        db, identity, row["owner_id"], definition, row["revision"],
-                    )
-                if binding is not None:
-                    if binding.owner_id != row["owner_id"]:
-                        raise HTTPException(409, "The migration binding owner changed.")
-                    state: BindingState = (
-                        "active" if action == "enable" or (action == "migrate" and isinstance(body, Migration) and body.activate)
-                        else "deleted" if action == "retire" or (
-                            binding.state == "deleted" and action in {"pause", "update"}
-                        ) else "paused"
-                    )
-                    await self._transition_binding(
-                        db, binding, definition, principal, revision, state,
-                        capture=action in {"migrate", "enable"}, revive=action == "migrate",
-                    )
-                    touched_binding = True
-                elif action == "retire":
-                    raise HTTPException(409, "This automation has no native migration to retire.")
-                result = {
-                    "id": identity, "revision": revision, "outcome": "saved",
-                    "legacy_paused": True, "native_state": binding.state if binding else "not_migrated",
-                    "sync_state": "pending" if binding else "not_migrated",
-                    "previous_harness": previous_harness if action == "migrate" else None,
-                }
-                db.add(Operation(
-                    owner_id=principal.id, operation_scope=operation_scope, request_key=body.request_key,
-                    fingerprint=fingerprint, automation_id=identity, source_revision=revision,
-                    result=json.dumps(result),
-                ))
-                await self._confirm_effect(db, effect, scope, action, effect_attempt)
+            result, touched_binding = await self._mutate_locked(
+                db, grant, action, identity, body, fingerprint=fingerprint,
+                identified=identified, repository_grants=repository_grants,
+                operation_scope=operation_scope, scope=scope, effect=effect,
+                effect_attempt=effect_attempt, bot_approved=bot_approved,
+                bot_auto_approval=bot_auto_approval,
+            )
+        identity = result["id"]
         # A saved canonical mutation remains successful when Temporal is down.
         # Pending intent is recovered by dispatch_pending on the existing owner.
         assert identity is not None
@@ -1484,6 +1350,170 @@ class ProductAutomationService:
             await self.request_sync(identity)
         await self.identity.require_current(grant)
         return result
+
+    async def _mutate_locked(
+        self, db: AsyncSession, grant: ProductGrant, action: Action, identity: str | None,
+        body: Mutation, *, fingerprint: str, identified: Definition | None = None,
+        repository_grants: set[str] | None = None, operation_scope: str = "http",
+        scope: RunScope | None = None, effect: str | None = None,
+        effect_attempt: str | None = None, bot_approved: bool = False,
+        bot_auto_approval: bool = False,
+    ) -> tuple[dict[str, Any], bool]:
+        """Canonical mutation inside the service's writer transaction.
+
+        Only this service and its typed bot schedule proposals call this seam.
+        Provider preflight and Temporal reconciliation stay outside the lock.
+        Proposal settlement shares this transaction with the Operation receipt.
+        """
+        touched_binding = False
+        principal = await self.identity.authorize_admission(db, grant)
+        if scope is not None:
+            caller = await self.authorize_tool(scope, scope.root_run_id, db=db)
+            if caller.grant != grant:
+                raise HTTPException(403, "The automation caller changed.")
+            if scope.bot is not None and not bot_approved and not (
+                bot_auto_approval and await self.bots.auto_approve(db, scope.bot.bot_id)
+            ):
+                raise HTTPException(403, "Bot schedule changes require approval of this exact tool call.")
+        await self.identity.project_native_user(db, principal)
+        prior = await db.get(Operation, (principal.id, operation_scope, body.request_key))
+        if prior is not None:
+            if prior.fingerprint != fingerprint:
+                raise HTTPException(409, "This request key belongs to a different action.")
+            row = await self._row(db, prior.automation_id)
+            await self._owner(db, row, principal, pausing=action == "pause" and scope is None)
+            if scope is not None:
+                self._tool_target(scope, _definition(row))
+            if row["revision"] != prior.source_revision:
+                raise HTTPException(409, "This action succeeded earlier but the automation has since changed.")
+            result = json.loads(prior.result)
+            identity = prior.automation_id
+            touched_binding = await db.get(Binding, identity) is not None
+            await self._confirm_effect(db, effect, scope, action, effect_attempt)
+        else:
+            if repository_grants:
+                current_grants = await self.connections.resolve_grants(
+                    principal.id, sorted(repository_grants),
+                    shared_session=identified is None or identified.visibility == "shared", surface="automation", db=db,
+                )
+                if not repository_grants.issubset({item.id for item in current_grants}):
+                    raise HTTPException(409, "The selected repository authority changed before the automation was saved.")
+            if action == "create":
+                if not isinstance(body, Save) or body.revision != 0:
+                    raise HTTPException(409, "Creation requires a definition at revision zero.")
+                identity = uuid4().hex
+                definition = identified or self.normalize_definition(Definition.model_validate(body.definition.model_dump()))
+                if scope is not None:
+                    self._tool_target(scope, definition)
+                    self._attention_edit(scope, definition)
+                if definition.visibility == "private" and not principal.individual:
+                    raise HTTPException(403, "Private automations require an individual account.")
+                owner_id = principal.id
+                if definition.bot_id:
+                    bot = await self.bots.require(db, principal, definition.bot_id, "configure", lock=True)
+                    owner_id = bot.owner_id
+                    # Older executors must never interpret a bot definition
+                    # as a personal schedule, including before activation.
+                    definition.harness = CORE_IDENTITY
+                await self._store_definition(db, identity, owner_id, definition, None)
+                row = await self._row(db, identity)
+            else:
+                if identity is None:
+                    raise HTTPException(422, "Select an automation.")
+                row = await self._row(db, identity)
+                await self._owner(db, row, principal, pausing=action == "pause" and scope is None)
+                if row["revision"] != body.revision:
+                    raise HTTPException(409, "The automation changed. Read its current revision.")
+                definition = identified or _definition(row)
+                if scope is not None:
+                    self._tool_target(scope, _definition(row))
+            assert identity is not None
+            binding = await db.get(Binding, identity)
+            if action == "create" and definition.bot_id:
+                original = await self.bots.payer(db, definition.bot_id, row["owner_id"])
+                binding = Binding(
+                    id=identity, owner_id=row["owner_id"], authority_version=original.authority_version,
+                    source_revision=row["revision"], generation=0, definition_digest=definition_digest(definition),
+                )
+                db.add(binding)
+            previous_harness = _definition(row).harness
+            if action == "update":
+                if not isinstance(body, Save):
+                    raise HTTPException(422, "An update requires a complete definition.")
+                previous = definition
+                definition = identified or self.normalize_definition(Definition.model_validate(body.definition.model_dump()), definition)
+                if scope is not None:
+                    self._tool_target(scope, definition)
+                    self._attention_edit(scope, definition, previous)
+                definition.harness = CORE_IDENTITY if binding else previous_harness
+                if self.events is not None:
+                    await self.events.remove_receivers(db, identity, definition)
+            if action in {"migrate", "enable"}:
+                blockers = await self.blockers(db, row, definition, principal=principal)
+                if blockers:
+                    raise HTTPException(409, {"message": "Migration is blocked.", "blockers": blockers})
+                if action == "enable" and binding is None:
+                    raise HTTPException(409, "Preview and explicitly migrate this automation before enabling.")
+                if action == "enable" and binding is not None and binding.state == "deleted":
+                    raise HTTPException(409, "Explicitly migrate this retired binding before enabling it again.")
+                definition.harness = CORE_IDENTITY
+                # Projection uses this authenticated interaction, never a
+                # scheduler occurrence, to establish the canonical native ID.
+                await self.identity.project_native_user(db, principal)
+                execution_grant = (
+                    await self.bots.payer(db, definition.bot_id, row["owner_id"])
+                    if definition.bot_id else grant
+                )
+                if binding is None:
+                    binding = Binding(
+                        id=identity, owner_id=row["owner_id"], authority_version=execution_grant.authority_version,
+                        source_revision=row["revision"] + 1, generation=0,
+                        definition_digest=definition_digest(definition),
+                    )
+                    db.add(binding)
+                binding.authority_version = execution_grant.authority_version
+            if action in {"create", "update"} and definition.session_id:
+                await self.database.automation_session(
+                    db, principal.id, definition.session_id, visibility=definition.visibility,
+                )
+                if definition.kind == "attention":
+                    await self.database.dots.own_session(db, principal.id, definition.session_id)
+            if action in {"create", "update", "migrate", "enable"}:
+                await self._single_discovery(db, principal.id, identity, definition)
+            revision = row["revision"] + (action != "create")
+            if action != "create":
+                revision = await self._store_definition(
+                    db, identity, row["owner_id"], definition, row["revision"],
+                )
+            if binding is not None:
+                if binding.owner_id != row["owner_id"]:
+                    raise HTTPException(409, "The migration binding owner changed.")
+                state: BindingState = (
+                    "active" if action == "enable" or (action == "migrate" and isinstance(body, Migration) and body.activate)
+                    else "deleted" if action == "retire" or (
+                        binding.state == "deleted" and action in {"pause", "update"}
+                    ) else "paused"
+                )
+                await self._transition_binding(
+                    db, binding, definition, principal, revision, state,
+                    capture=action in {"migrate", "enable"}, revive=action == "migrate",
+                )
+                touched_binding = True
+            elif action == "retire":
+                raise HTTPException(409, "This automation has no native migration to retire.")
+            result = {
+                "id": identity, "revision": revision, "outcome": "saved",
+                "legacy_paused": True, "native_state": binding.state if binding else "not_migrated",
+                "sync_state": "pending" if binding else "not_migrated",
+                "previous_harness": previous_harness if action == "migrate" else None,
+            }
+            db.add(Operation(
+                owner_id=principal.id, operation_scope=operation_scope, request_key=body.request_key,
+                fingerprint=fingerprint, automation_id=identity, source_revision=revision,
+                result=json.dumps(result),
+            ))
+            await self._confirm_effect(db, effect, scope, action, effect_attempt)
+        return result, touched_binding
 
     async def request_sync(self, identity: str) -> bool:
         return await self._synchronization.request_sync(identity)
@@ -1920,12 +1950,13 @@ def routes(service: ProductAutomationService | None) -> APIRouter:
             await service.mutate((await principal(request, mutation=True)).grant, action, identity, body),
         )
 
+    from .bot_schedule_proposals import routes as proposal_routes
+    root = APIRouter()
+    root.include_router(proposal_routes(service.proposals))
     if service.events is not None:
         # Event routes must precede /{identity}/{action} so POST .../webhook and
         # .../test-event never reach the action route.
         from .product_automation_events import routes as event_routes
-        root = APIRouter()
         root.include_router(event_routes(service.events))
-        root.include_router(router)
-        return root
-    return router
+    root.include_router(router)
+    return root

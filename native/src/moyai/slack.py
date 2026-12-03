@@ -14,7 +14,6 @@ import logging
 import time
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
-from urllib.parse import parse_qs
 
 import httpx
 from app.slack_format import STAMP
@@ -26,7 +25,14 @@ from .contracts import NewMessage
 from .failure_report import FailureReport
 from .models import Delivery, Session, SlackInbox, SlackThread, Turn, User, new_id, now
 from .slack_file_delivery import SlackFileDelivery
-from .slack_messages import navigation_action, pr_cards, saved_message, session_url, thread_message
+from .slack_messages import (
+    interaction_payload,
+    navigation_action,
+    pr_cards,
+    saved_message,
+    session_url,
+    thread_message,
+)
 
 if TYPE_CHECKING:
     from .runtime import Runtime
@@ -83,15 +89,9 @@ def routes(runtime: Runtime) -> APIRouter:
         if len(raw) > 65536:
             raise HTTPException(413, "Interaction is too large.")
         verify_signature(runtime, raw, request.headers)
-        try:
-            values = parse_qs(raw.decode(), strict_parsing=True)
-            if len(values["payload"]) != 1:
-                raise ValueError()
-            payload = json.loads(values["payload"][0])
-            if not isinstance(payload, dict) or not isinstance(payload.get("team"), dict):
-                raise TypeError()
-        except (ValueError, TypeError, KeyError, UnicodeDecodeError):
-            raise HTTPException(400, "Invalid Slack interaction.") from None
+        payload = interaction_payload(raw)
+        if not isinstance(payload.get("team"), dict):
+            raise HTTPException(400, "Invalid Slack interaction.")
         if payload["team"].get("id") != runtime.settings.slack_team_id:
             raise HTTPException(403, "This Slack workspace is not connected.")
         if not navigation_action(payload):

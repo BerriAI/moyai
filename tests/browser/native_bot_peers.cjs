@@ -46,7 +46,8 @@ async function open(t, { width = 1440, theme = "dark", incoming = false } = {}) 
     if (path.endsWith("/connections")) return route.fulfill({ json: { bot_id: bot.id, revision: bot.revision, items: [], can_add: false } });
     if (path.endsWith("/sharing")) return route.fulfill({ json: { bot_id: bot.id, revision: bot.revision, members: [], exposure: [], member_lookup: "email" } });
     if (path.endsWith("/access-requests")) return route.fulfill({ json: { items: [], total: 0, next_cursor: null } });
-    return route.fulfill({ json: bot });
+    if (path === `/api/bots/${bot.id}`) return route.fulfill({ json: bot });
+    return route.fallback();
   });
   await page.goto(fixture.base + `/#bots/${bot.id}/${incoming ? "sharing" : "access"}`);
   await page.getByRole("region", { name: incoming ? "Bots with access" : "Your bots" }).waitFor();

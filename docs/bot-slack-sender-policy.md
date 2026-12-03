@@ -1,5 +1,8 @@
 # Slack message access
 
+The [canonical bot architecture contract](moyai-bots-design.md) defines shared
+knowledge, authority, audience, failure and release semantics.
+
 Each bot has an independent **Who can message** setting. The default remains
 **People with access**: a verified linked individual must also have Can use on
 the bot. Existing installations and historical task receipts keep this default.

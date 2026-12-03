@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
+from dataclasses import asdict
 from typing import TYPE_CHECKING
 
 from fastapi import HTTPException
@@ -19,6 +20,7 @@ from .bot_models import Bot
 from .bot_slack_contracts import BotSlackHookResponse
 from .bot_slack_models import BotSlackApp, BotSlackAuthorization
 from .models import SlackInbox, now
+from .slack_messages import interaction_payload, navigation_action
 
 if TYPE_CHECKING:
     from .database import Database
@@ -42,6 +44,21 @@ class BotSlackEvents:
             valid = False
         if not valid:
             raise HTTPException(401, "Invalid Slack signature.")
+        if headers.get("content-type", "").split(";", 1)[0].strip().lower() == "application/x-www-form-urlencoded":
+            if len(raw) > 65536:
+                raise HTTPException(413, "Slack interaction is too large.")
+            payload = interaction_payload(raw)
+            team = payload.get("team")
+            if (
+                saved.installation is None or payload.get("api_app_id") != saved.app_id
+                or not isinstance(team, dict) or team.get("id") != saved.team_id
+            ):
+                raise HTTPException(403, "This interaction does not belong to the installed Slack app and workspace.")
+            if not navigation_action(payload):
+                raise HTTPException(409, "Review this action in Moyai.")
+            # A URL button only navigates. The destination requires the signed-in
+            # requester; no consent, inbox record or agent turn is created here.
+            return BotSlackHookResponse()
         try:
             body = json.loads(raw)
         except (ValueError, UnicodeDecodeError):
@@ -83,8 +100,16 @@ class BotSlackEvents:
                 ):
                     raise HTTPException(409, "The Slack installation changed before the event was saved.")
                 if await db.get(SlackInbox, identity) is None:
+                    acceptance = None
+                    channel = event.get("channel") if isinstance(event, dict) else None
+                    if isinstance(channel, str):
+                        try:
+                            acceptance = await self.database.bot_slack.destinations.current(db, app, channel)
+                        except PermissionError:
+                            pass  # Admission rejects it; a later consent cannot broaden this envelope.
                     db.add(SlackInbox(id=identity, status="bot_pending", payload=self.database.security.seal({
                         "installation_id": app.id, "bot_id": bot.id, "generation": app.generation,
+                        "destination_acceptance": asdict(acceptance) if acceptance else None,
                         "envelope": body,
                     })))
         except IntegrityError:

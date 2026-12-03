@@ -2,9 +2,14 @@
 
 import asyncio
 import socket
+from contextlib import asynccontextmanager
 
+import anyio
 import httpx2
 import pytest
+from mcp import ClientSession, types
+from mcp.client.session import ClientRequestContext
+from mcp.shared.message import SessionMessage
 from pydantic import ValidationError
 
 from moyai.mcp_remote import (
@@ -83,7 +88,7 @@ async def test_mcp_dns_denies_private_mixed_and_empty_answers(monkeypatch, addre
     calls = []
     transport.transport = httpx2.MockTransport(lambda request: calls.append(request) or httpx2.Response(200))
     async with httpx2.AsyncClient(transport=transport) as client:
-        with pytest.raises(httpx2.ConnectError, match="restricted"):
+        with pytest.raises(PermissionError if addresses else httpx2.ConnectError, match="MCP endpoint"):
             await client.get("https://gateway.example.com/mcp")
     assert calls == []
 
@@ -111,7 +116,7 @@ async def test_mcp_rechecks_destination_on_each_request_and_authority_after_dns(
         await client.get("https://gateway.example.com/mcp")
         with pytest.raises(PermissionError, match="revoked"):
             await client.get("https://gateway.example.com/mcp")
-        with pytest.raises(httpx2.ConnectError, match="configured origin"):
+        with pytest.raises(PermissionError, match="configured origin"):
             await client.get("https://attacker.example.com/mcp")
     assert len(sends) == 1
     assert lookups == ["gateway.example.com", "gateway.example.com"]
@@ -157,6 +162,39 @@ async def test_mcp_factory_cannot_enable_redirects_or_inherit_proxy_credentials(
         assert not client.follow_redirects
         assert not client.trust_env
         assert client.headers["accept-encoding"] == "identity"
+
+
+@pytest.mark.parametrize("fields", [
+    {"mode": "form", "requestedSchema": {"type": "object", "properties": {"answer": {"type": "string"}}}},
+    {"mode": "url", "url": "https://signin.example.test", "elicitationId": "untrusted-request"},
+])
+async def test_configured_mcp_client_refuses_remote_elicitation_without_human_wait(monkeypatch, fields):
+    tools = remote_mcp_toolset(
+        RemoteMCPConfig(url="https://gateway.example.com/mcp"), "", [], identity="configured",
+    )
+
+    @asynccontextmanager
+    async def transport(**kwargs):
+        # Substitute only the wire transport. The configured FastMCP client
+        # still supplies its actual callbacks to the real SDK ClientSession.
+        incoming, read = anyio.create_memory_object_stream[SessionMessage | Exception]()
+        write, outgoing = anyio.create_memory_object_stream[SessionMessage]()
+        async with incoming, read, write, outgoing, ClientSession(read, write, **kwargs) as session:
+            yield session
+
+    monkeypatch.setattr(tools.client.transport, "connect_session", transport)
+    tools.client.auto_initialize = False  # This callback test needs no remote handshake.
+    async with tools.client:
+        session = tools.client.session
+        request = types.ElicitRequest.model_validate({
+            "method": "elicitation/create", "params": {"message": "Enter private input.", **fields},
+        })
+        async with asyncio.timeout(1):
+            result = await session.dispatch_input_request(
+                ClientRequestContext(session=session, request_id="remote-input", meta=None), request,
+            )
+        assert isinstance(result, types.ErrorData)
+        assert result.message == "Elicitation not supported"
 
 
 async def test_mcp_rejects_compressed_responses_before_decoding():

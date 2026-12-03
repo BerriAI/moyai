@@ -22,6 +22,7 @@ from .bot_peer_models import BotPeerGrant, BotPeerRequest
 from .models import User, now
 
 if TYPE_CHECKING:
+    from .bot_private_audience import PrivateBotPair
     from .database import Database
 
 
@@ -31,6 +32,8 @@ PEER_LIMIT = 50
 class BotPeers:
     def __init__(self, database: Database):
         self.database = database
+        from .bot_private_peers import BotPrivatePeers
+        self.private = BotPrivatePeers(database)
 
     async def capture(self, db: AsyncSession, bot_id: str, *, audience: str) -> list[BotPeerAuthority]:
         # A web grant does not export a target's existing web history to Slack.
@@ -142,11 +145,16 @@ class BotPeers:
 
     async def _grant(
         self, db: AsyncSession, actor: User, source: Bot, target: Bot, body: BotPeerAdd,
-        *, request_id: str | None = None,
+        *, request_id: str | None = None, private_pair: PrivateBotPair | None = None,
     ) -> BotPeer:
         if source.state not in {"active", "paused"} or target.state not in {"active", "paused"}:
             raise HTTPException(409, "Unarchive both bots before granting access.")
-        if not body.acknowledge_audience:
+        if private_pair is not None and (
+            private_pair.source is not source or private_pair.target is not target
+            or private_pair.owner_id != actor.id or source.owner_id != actor.id or target.owner_id != actor.id
+        ):
+            raise PermissionError("The private grant lost its verified creator and audience.")
+        if not body.acknowledge_audience and private_pair is None:
             raise HTTPException(409, "Review who can reach the target bot through this bot.")
         if source.revision != body.revision or target.revision != body.target_revision:
             raise HTTPException(409, "A bot changed. Refresh and review its current audience.")
@@ -169,7 +177,13 @@ class BotPeers:
         else:
             row.revoked, row.revision, row.granted_by, row.updated_at = False, row.revision + 1, actor.id, now()
         await db.flush()
-        detail = json.dumps({**body.model_dump(mode="json"), "request_id": request_id}) if request_id else body.model_dump_json()
+        audit = body.model_dump(mode="json")
+        if request_id:
+            audit["request_id"] = request_id
+        if private_pair is not None:
+            # An automatic private grant must not claim a human checked a box.
+            audit["audience_policy"] = "private-creator-v1"
+        detail = json.dumps(audit) if request_id or private_pair is not None else body.model_dump_json()
         self.database.bots._change(db, actor, source, "grant_peer_access", detail)
         self.database.bots._change(db, actor, target, "grant_peer_audience", detail)
         return await self._view(db, row, actor)

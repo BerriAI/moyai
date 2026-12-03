@@ -106,6 +106,7 @@ class BotWorkItem(BotOutput):
     status: BotWorkStatus
     created_at: str
     updated_at: str
+    pending_questions: int = 0
 
 
 class BotWorkList(BotOutput):

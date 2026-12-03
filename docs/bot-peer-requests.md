@@ -47,6 +47,27 @@ revocation boundaries remain authoritative.
 
 ## Requests from chat
 
+With the staged `bot_clarifications` contract, the shared coordinator uses
+`bot_peer_propose_request`. It records an immutable encrypted Event without
+sending an access request or disclosing anything to the target. A current
+source configurer reviews the exact note and accepts disclosure under
+Sharing → What it can access → Bot connection proposals. That configurer
+becomes the canonical requester; the original proposer stays in the proposal
+record. Request creation and proposal resolution commit in one transaction.
+
+The tool returns immediately, leaving the coordinator available. Stop/Recycle,
+source/request revisions, expiry and source authority changes invalidate the
+pending intent. Duplicate decisions return the same resolution. A transient
+authority failure leaves the review pending. The initial per-bot bound is ten
+pending proposals with seven-day expiry. These are product limits, not protocol
+requirements.
+
+Needs you links configurers to this review. Personal dismissal never approves
+or cancels a source proposal. A use-only sender cannot inspect administration
+details or acknowledge disclosure on behalf of a configurer. Target-side
+sharing approval remains separate.
+
+Older execution keeps the existing tools and continuation contract:
 `bot_peer_request_status` checks a known ID. `bot_peer_request_access` requests
 or cancels using that receipt's revision. Both require source Can configure;
 the mutation also uses Pydantic AI's native deferred human approval. The model
@@ -58,6 +79,12 @@ native continuation authorization and Temporal patching. Database writes
 revalidate the original source scope under the source lock. There is no new
 approval engine or runtime. The target grant still requires separate human
 review through its sharing controls.
+
+Automatic private same-creator connections from chat are still unfinished.
+They must not be forced through the cross-owner two-human request flow.
+The existing Your bots UI grants directly. See the canonical architecture
+contract for private-audience proof, stable lock order and fresh execution
+requirements before implementing the automatic path.
 
 ## Verification and limits
 
@@ -74,5 +101,5 @@ Actual application before/after evidence is delivered with the PR separately;
 synthetic API or model tests do not establish live model behavior.
 
 This adds cross-creator requests for web grants. A source-only user still
-cannot answer a downstream bot's question/approval through A; that is a
-separate source-bound continuation feature. No bot approves for a person.
+uses the separate source-bound continuation module for downstream questions
+and approvals. This request module cannot answer or approve on a person's behalf.

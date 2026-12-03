@@ -53,7 +53,10 @@ class Bots:
         if not await individual(self.database, db, actor, grant=grant):
             raise HTTPException(403, "Bots require an individual sign-in.")
         query = select(User).where(User.id == actor.id).execution_options(populate_existing=True)
-        current = await db.scalar(query.with_for_update() if lock else query)
+        # Fence identity updates while allowing FK key-share checks from native
+        # session writers. An exclusive User lock can deadlock against Stop's
+        # session lock when configuration changes also retire that session.
+        current = await db.scalar(query.with_for_update(read=True) if lock else query)
         if current is None or not current.enabled or current.auth_version != expected_auth:
             raise HTTPException(401, "Your access changed. Sign in again.")
 
@@ -288,7 +291,7 @@ class Bots:
             if identity is None:
                 return user.display_name, user.username
             current = profiles.get(user.id)
-            return (current.name, current.email) if current else ("Former member", "")
+            return (current.name, current.email or user.id) if current else ("Former member", "")
 
         name, username = profile(owner)
         members = [BotMember(
@@ -322,7 +325,10 @@ class Bots:
     async def set_member(self, actor: User, bot_id: str, body: BotMemberEdit) -> BotSharing:
         async with self.database.sessions.begin() as db:
             bot = await self.require(db, actor, bot_id, "share", lock=True)
-            if body.user_id is not None and await db.get(BotMembership, (bot.id, body.user_id)) is None:
+            if (
+                not self.database.product_authority_enabled and body.user_id is not None
+                and await db.get(BotMembership, (bot.id, body.user_id)) is None
+            ):
                 raise HTTPException(404, "Bot member not found.")
             target = await self._recipient(db, actor, bot, username=body.username, user_id=body.user_id)
             await self._set_member_in(
@@ -337,9 +343,14 @@ class Bots:
         """One canonical recipient check for direct sharing and request approval."""
         if self.database.product_authority_enabled:
             identity = self.database._identity()
-            principal = await identity.individual_recipient(db, email=username, user_id=user_id)
+            # Some identity providers deliberately do not expose a verified email.
+            # Resolve their canonical ID through the same current-account check;
+            # an email remains a locator, never a new account binding.
+            principal = await identity.individual_recipient(db, user_id=user_id or username)
+            if principal is None and username is not None:
+                principal = await identity.individual_recipient(db, email=username)
             if principal is None:
-                raise HTTPException(422, "Choose the sign-in email of one existing, active individual Moyai account.")
+                raise HTTPException(422, "Choose the sign-in email or account ID of one existing, active individual Moyai account.")
             if principal.id in {bot.owner_id, actor.id}:
                 raise HTTPException(422, "You cannot change the creator's access or your own permissions.")
             target = await identity.read_native_user(db, principal)

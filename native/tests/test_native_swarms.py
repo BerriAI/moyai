@@ -534,13 +534,14 @@ async def test_human_input_wins_over_pending_completion(runtime, actor):
     assert [turn.id for turn in await runtime.database.claim_batch(30)] == [followup.id]
 
 
-async def test_unknown_effect_prevents_claiming_mission_completion(runtime, actor):
+@pytest.mark.parametrize("state", ["pending", "review_required"])
+async def test_unknown_effect_prevents_claiming_mission_completion(runtime, actor, state):
     root, initial, prepared, _ = await prepared_team(runtime, actor)
     await settle_team_workers(runtime, prepared, root.id)
     async with runtime.database.sessions.begin() as db:
         db.add(Effect(
             id="f" * 64, session_id=root.id, turn_id=initial.id, actor_id=actor.id,
-            tool_name="shell", arguments=runtime.security.seal({}), fingerprint="a" * 64,
+            tool_name="shell", arguments=runtime.security.seal({}), fingerprint="a" * 64, state=state,
         ))
     with pytest.raises(ToolFailed, match="unresolved actions"):
         await call(runtime, prepared[root.id][1], "finish", {"summary": "Claim success."}, "finish")

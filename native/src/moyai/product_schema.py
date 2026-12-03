@@ -103,7 +103,14 @@ BOT_TASK_SCHEMA_VERSION = "2026-12-01-bot-tasks-v56"
 BOT_PROMISE_SCHEMA_VERSION = "2026-12-01-bot-promises-v57"
 BOT_TASK_ASSIGNEE_SCHEMA_VERSION = "2026-12-01-bot-task-assignees-v58"
 CHAT_SHARING_SCHEMA_VERSION = "2026-12-01-chat-sharing-v59"
-PRODUCT_SCHEMA_VERSION = CHAT_SHARING_SCHEMA_VERSION
+CONNECTOR_EFFECT_SCHEMA_VERSION = "2026-12-01-connector-effects-v60"
+CONNECTOR_BUDGET_SCHEMA_VERSION = "2026-12-01-connector-budgets-v61"
+BOT_CHILD_PROGRESS_SCHEMA_VERSION = "2026-12-01-bot-child-progress-v62"
+BOT_SESSION_LIFECYCLE_SCHEMA_VERSION = "2026-12-01-bot-session-lifecycle-v63"
+BOT_PRIVATE_PEER_SCHEMA_VERSION = "2026-12-02-bot-private-peers-v64"
+BOT_SECRET_GRANT_SCHEMA_VERSION = "2026-12-02-bot-secret-grants-v65"
+BOT_SECRET_REQUEST_SCHEMA_VERSION = "2026-12-02-bot-secret-requests-v66"
+PRODUCT_SCHEMA_VERSION = BOT_SECRET_REQUEST_SCHEMA_VERSION
 RECEIPTS = "moyai_app_schema_versions"
 GRANT_TABLE = "moyai_product_turn_authority"
 GRANT_TRIGGER = "moyai_product_grant_immutable"
@@ -237,6 +244,13 @@ MIGRATIONS = (
     })),
     (BOT_TASK_ASSIGNEE_SCHEMA_VERSION, frozenset({"moyai_bot_task_assignees"})),
     (CHAT_SHARING_SCHEMA_VERSION, frozenset({"moyai_chat_memberships", "moyai_chat_turn_memberships"})),
+    (CONNECTOR_EFFECT_SCHEMA_VERSION, frozenset()),
+    (CONNECTOR_BUDGET_SCHEMA_VERSION, frozenset({"moyai_connector_budgets"})),
+    (BOT_CHILD_PROGRESS_SCHEMA_VERSION, frozenset({"moyai_bot_child_progress"})),
+    (BOT_SESSION_LIFECYCLE_SCHEMA_VERSION, frozenset()),
+    (BOT_PRIVATE_PEER_SCHEMA_VERSION, frozenset({"moyai_bot_private_peer_pending"})),
+    (BOT_SECRET_GRANT_SCHEMA_VERSION, frozenset({"moyai_bot_secret_grants"})),
+    (BOT_SECRET_REQUEST_SCHEMA_VERSION, frozenset({"moyai_bot_secret_requests"})),
 )
 
 # Existing tables can gain reviewed plain nullable columns without changing
@@ -244,6 +258,9 @@ MIGRATIONS = (
 # migration version, alongside a frozen online expansion. No entries are
 # needed for columns introduced with their table.
 COLUMN_MIGRATIONS: dict[str, frozenset[tuple[str, str]]] = {
+    BOT_SESSION_LIFECYCLE_SCHEMA_VERSION: frozenset({("moyai_bot_sessions", "closed_reason")}),
+    CONNECTOR_BUDGET_SCHEMA_VERSION: frozenset({("moyai_turns", "connector_budget_root")}),
+    CONNECTOR_EFFECT_SCHEMA_VERSION: frozenset({("moyai_effects", "reconciliation_required")}),
     DOT_SYNC_PROBE_SCHEMA_VERSION: frozenset({("moyai_dot_discovery_turns", "sync_probe")}),
     BOT_SLACK_EXECUTION_SCHEMA_VERSION: frozenset({("moyai_bot_connection_grants", "slack_allowed")}),
     OAUTH_AUTHORIZATION_SCHEMA_VERSION: frozenset({("moyai_oauth_credentials", "authorization_revision")}),

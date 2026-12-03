@@ -7,15 +7,21 @@ import {
 } from "../generated/api"
 import { ApiError } from "../api"
 import { ReadNotice, ReadState, useBotRead, useBotWrite } from "./bot-state"
+import { questionLabels } from "./bot-questions"
 
 const views = [
   { value: "open", label: "Open" }, { value: "snoozed", label: "Snoozed" },
   { value: "dismissed", label: "Dismissed" }, { value: "all", label: "All" },
+  { value: "closed", label: "Closed requests" },
 ] satisfies { value: NonNullable<ListBotInboxData["query"]>["view"]; label: string }[]
 const labels = {
   decision: "Decision", permission: "Permission request", review_pr: "Review PR",
   merge_pr: "Merge request", report: "Report", fyi: "FYI",
 } satisfies Record<BotInboxItem["kind"], string>
+const proposalLinks = {
+  schedule: { page: "automations", label: "Review schedule proposal" },
+  peer_request: { page: "access", label: "Review connection proposal" },
+} satisfies Record<NonNullable<BotInboxItem["configuration_proposal"]>["kind"], { page: string; label: string }>
 
 export function BotInboxPage({ route, botId }: { route: string; botId?: string }) {
   const params = new URLSearchParams(route.split("?")[1])
@@ -50,7 +56,7 @@ export function BotInboxPage({ route, botId }: { route: string; botId?: string }
       <p>Decisions, permission requests, pull requests and reports from your bots.</p>
     </div><Button variant="outline" asChild><a href="#bots"><ArrowLeft />All bots</a></Button></header>}
     {botId && <p ref={heading} tabIndex={-1}>Decisions, permission requests, pull requests and reports from this bot.</p>}
-    <p className="bot-inbox-explanation">Snooze and dismiss apply only to your inbox. Answer or approve in the original conversation.</p>
+    <p className="bot-inbox-explanation">Snooze and dismiss apply only to your inbox. Use each item’s review link to answer or approve.</p>
     <div className="bot-work-filters" role="group" aria-label="Filter inbox">
       {views.map(item => <Button key={item.value} variant={view === item.value ? "secondary" : "ghost"}
         aria-pressed={view === item.value} onClick={() => { location.hash = destination(item.value) }}>{item.label}</Button>)}
@@ -70,7 +76,7 @@ export function BotInboxPage({ route, botId }: { route: string; botId?: string }
       {before && <Button variant="outline" asChild><a href={destination()}>Newest items</a></Button>}
       {read.data?.next_cursor && <Button variant="outline" asChild><a href={destination(view, read.data.next_cursor)}>Older items</a></Button>}
     </div>
-    <p className="bot-hint">Requests appear for the person who can answer them. Reports and attached PRs are visible to people who can use the bot. Slack work stays in its original thread.</p>
+    <p className="bot-hint">Requests appear for the person who can answer them. Schedule and connection proposals appear for people with Can configure. Reports and attached PRs are visible to people who can use the bot. Slack work stays in its original thread.</p>
   </section>
 }
 
@@ -78,7 +84,9 @@ function InboxItem({ item, onChanged, onRefresh, onAccessLost }: {
   item: BotInboxItem; onChanged: (state: BotInboxEdit["state"]) => void; onRefresh: () => void; onAccessLost: () => void
 }) {
   const write = useBotWrite(onAccessLost)
-  const request = item.kind === "decision" || item.kind === "permission"
+  const proposalLink = item.configuration_proposal && proposalLinks[item.configuration_proposal.kind]
+  const request = (item.kind === "decision" || item.kind === "permission")
+    && (!item.question_state || item.question_state === "pending")
   const edit = (state: BotInboxEdit["state"]) => void write.run(async () => {
     try {
       return await updateBotInboxItem({ path: { bot_id: item.bot_id, item_key: item.id }, body: {
@@ -94,12 +102,16 @@ function InboxItem({ item, onChanged, onRefresh, onAccessLost }: {
     <div className="bot-inbox-meta"><span data-kind={item.kind}>{labels[item.kind]}</span>
       <span>{item.bot_name} · <time dateTime={item.created_at}>{new Date(item.created_at).toLocaleString()}</time></span></div>
     <h2>{item.title}</h2><p className="bot-inbox-summary" tabIndex={0} aria-label={`${item.title} details`}>{item.summary}</p>
+    {item.question_state && <p role="status">{questionLabels[item.question_state]}{item.question_reason && <> · {item.question_reason}</>}</p>}
+    {item.configuration_proposal && <p role="status">{item.configuration_proposal.reason}</p>}
     <p className="bot-hint">{item.session_title}</p>
     {item.url && <p className="bot-hint">Check current PR status and checks at the provider. This item does not approve or merge it.</p>}
     {item.state !== "open" && <p className="bot-inbox-state">{item.state === "snoozed" && item.snoozed_until
       ? `Snoozed until ${new Date(item.snoozed_until).toLocaleString()}` : "Dismissed for you"}</p>}
     <div className="bot-actions">
-      <Button variant={request ? "default" : "outline"} asChild><a href={`#${item.session_id}`}>{request ? "Respond in chat" : "Open conversation"}</a></Button>
+      {proposalLink
+        ? <Button asChild><a href={`#bots/${item.bot_id}/${proposalLink.page}`}>{proposalLink.label}</a></Button>
+        : <Button variant={request ? "default" : "outline"} asChild><a href={`#${item.session_id}`}>{request ? "Respond in chat" : "Open conversation"}</a></Button>}
       {item.url && <Button variant="outline" asChild><a href={item.url} target="_blank" rel="noopener noreferrer">View PR<ExternalLink /></a></Button>}
       {item.state === "open" && <Button variant="ghost" disabled={write.busy} onClick={() => edit("snoozed")}>Snooze 1 day</Button>}
       {item.state !== "dismissed" && <Button variant="ghost" disabled={write.busy} onClick={() => edit("dismissed")}>Dismiss</Button>}

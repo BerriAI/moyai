@@ -5,11 +5,12 @@ from typing import Literal
 
 from pydantic import Field, model_validator
 
+from .bot_clarifications import BotQuestionState
 from .bot_contracts import BotInput, BotOutput
 from .links import LinkInput
 
 InboxState = Literal["open", "snoozed", "dismissed"]
-InboxView = Literal["open", "snoozed", "dismissed", "all"]
+InboxView = Literal["open", "snoozed", "dismissed", "closed", "all"]
 NoticeKind = Literal["report", "fyi", "review_pr", "merge_pr"]
 InboxKind = Literal["decision", "permission", "review_pr", "merge_pr", "report", "fyi"]
 
@@ -37,6 +38,16 @@ class BotNoticeCreated(BotOutput):
     session_id: str
 
 
+class BotConfigurationProposalLink(BotOutput):
+    """Presentation only; each domain retains its own review and apply policy."""
+
+    kind: Literal["schedule", "peer_request"]
+    id: str
+    bot_id: str
+    state: Literal["pending", "applied", "declined", "cancelled", "stale"]
+    reason: str
+
+
 class BotInboxItem(BotOutput):
     id: str
     kind: InboxKind
@@ -52,6 +63,9 @@ class BotInboxItem(BotOutput):
     state: InboxState
     revision: int
     snoozed_until: str | None
+    question_state: BotQuestionState | None = None
+    question_reason: str | None = None
+    configuration_proposal: BotConfigurationProposalLink | None = None
 
 
 class BotInbox(BotOutput):

@@ -1,0 +1,11 @@
+.effect-review { width: 100%; min-width: 0; color: var(--foreground); }
+.effect-review-heading { display: flex; flex-wrap: wrap; align-items: start; justify-content: space-between; gap: 12px; }
+.effect-review h3 { margin: 0; font-size: 14px; }
+.effect-review p { margin-block: 10px; overflow-wrap: anywhere; }
+.effect-review details { margin-block: 12px; }
+.effect-review summary { cursor: pointer; }
+.effect-review pre { max-height: 240px; max-width: 100%; overflow: auto; padding: 12px; background: var(--background); border-radius: 6px; }
+.effect-review fieldset { min-width: 0; margin-block: 14px; }
+.effect-review legend, .effect-review label { display: block; font-weight: 500; margin-bottom: 8px; }
+.effect-review-choices { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
+@media (max-width: 640px) { .effect-review { padding: 16px; } }

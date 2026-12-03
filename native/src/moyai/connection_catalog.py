@@ -12,8 +12,9 @@ import time
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from app.connector_errors import ConnectorError, ConnectorReceipt
 from pydantic import TypeAdapter
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import ToolSearch
@@ -23,11 +24,30 @@ from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai.toolsets.abstract import ToolsetTool
 from pydantic_core import SchemaValidator, core_schema
 
+from .connection_availability import FAILURE_METADATA
+from .connector_effects import ConnectorEffect
 from .contracts import RunScope
 
+if TYPE_CHECKING:
+    from .database import Database
 
-class ConnectionDefinitionChanged(ToolFailed):
+
+class ConnectionDefinitionChanged(ConnectorError, ToolFailed):
     """Provider discovery must refresh before another dispatch."""
+
+    def __init__(self, message: str):
+        super().__init__(message, code="schema_changed", dispatched=False, origin="provider")
+
+
+class ConnectionUnavailable(ConnectorError, ToolFailed):
+    """Reconstruction retained source failure evidence, not a schema change."""
+
+    def __init__(self, receipt: ConnectorReceipt):
+        super().__init__(
+            receipt["error"], code=receipt["code"], dispatched=False,
+            retryable=receipt["retryable"], status_code=receipt["status_code"],
+            retry_after=receipt["retry_after_seconds"], origin=receipt.get("origin", "unknown"),
+        )
 
 
 def connection_search(
@@ -109,6 +129,7 @@ class Entry:
     expires: float
     definitions: dict[str, Definition]
     size: int
+    turn_id: str | None = None
 
 
 class ConnectionCatalog:
@@ -141,16 +162,21 @@ class ConnectionCatalog:
         if entry := self.entries.pop(key, None):
             self.size -= entry.size
 
-    def get(self, key: str) -> dict[str, Definition] | None:
+    def get(self, key: str, *, turn_id: str | None = None) -> dict[str, Definition] | None:
         now = time.monotonic()
         for expired in [name for name, entry in self.entries.items() if entry.expires <= now]:
             self.discard(expired)
         if entry := self.entries.get(key):
+            if entry.turn_id is not None and entry.turn_id != turn_id:
+                self.discard(key)
+                return None
             self.entries.move_to_end(key)
             return copy.deepcopy(entry.definitions)
         return None
 
-    def put(self, key: str, tools: dict[str, ToolsetTool[RunScope]]) -> None:
+    def put(
+        self, key: str, tools: dict[str, ToolsetTool[RunScope]], *, turn_id: str | None = None,
+    ) -> None:
         # Custom validators can depend on a live tool instance. Leave those
         # catalogs on the ordinary SDK path rather than dropping their hooks.
         if any(tool.args_validator_func is not None for tool in tools.values()):
@@ -167,7 +193,10 @@ class ConnectionCatalog:
         self.discard(key)
         while self.entries and (self.size + size > self.max_bytes or len(self.entries) >= 32):
             self.discard(next(iter(self.entries)))
-        self.entries[key] = Entry(time.monotonic() + self.ttl, definitions, size)
+        unavailable = any(FAILURE_METADATA in (item.tool_def.metadata or {}) for item in definitions.values())
+        self.entries[key] = Entry(
+            time.monotonic() + self.ttl, definitions, size, turn_id if unavailable else None,
+        )
         self.size += size
 
 
@@ -183,11 +212,13 @@ class CatalogToolset(AbstractToolset[RunScope]):
         self, catalog: ConnectionCatalog, ctx: RunContext[RunScope],
         factory: Callable[[str | None], AbstractToolset[RunScope]],
         *, reconstruct: Callable[[ToolDefinition], AbstractToolset[RunScope] | None] | None = None,
+        database: Database | None = None,
     ):
         self.catalog = catalog
         self.key = catalog.key(ctx)
         self.factory = factory
         self.reconstruct = reconstruct
+        self.database = database
         self.native: AbstractToolset[RunScope] | None = None
         self.selection: str | None = None
         self.live_tools: dict[str, ToolsetTool[RunScope]] | None = None
@@ -219,16 +250,16 @@ class CatalogToolset(AbstractToolset[RunScope]):
         return self.live_tools
 
     async def get_tools(self, ctx: RunContext[RunScope]) -> dict[str, ToolsetTool[RunScope]]:
-        cached = self.catalog.get(self.key)
+        cached = self.catalog.get(self.key, turn_id=ctx.deps.turn_id)
         if cached is None:
             loading = self.catalog.loading.setdefault(self.key, Loading(asyncio.Lock()))
             loading.users += 1
             try:
                 async with loading.lock:
-                    cached = self.catalog.get(self.key)
+                    cached = self.catalog.get(self.key, turn_id=ctx.deps.turn_id)
                     if cached is None:
                         tools = await self._live(ctx)
-                        self.catalog.put(self.key, tools)
+                        self.catalog.put(self.key, tools, turn_id=ctx.deps.turn_id)
                         return tools
             finally:
                 loading.users -= 1
@@ -247,15 +278,41 @@ class CatalogToolset(AbstractToolset[RunScope]):
     async def get_tool_for_tool_def(
         self, tool_def: ToolDefinition, ctx: RunContext[RunScope],
     ) -> ToolsetTool[RunScope]:
-        current = (await self._live(ctx, tool_def.name, tool_def)).get(tool_def.name)
-        if current is None or (
-            current.tool_def.parameters_json_schema != tool_def.parameters_json_schema
-            or current.tool_def.kind != tool_def.kind
-            or current.tool_def.metadata != tool_def.metadata
-        ):
+        try:
+            definitions = await self._live(ctx, tool_def.name, tool_def)
+            current = definitions.get(tool_def.name)
+            if current is None:
+                sources = {
+                    grant.id for grant in ctx.deps.grants
+                    if tool_def.name.startswith(f"{grant.kind}_{grant.id[:8]}_")
+                }
+                for definition in definitions.values():
+                    status = (definition.tool_def.metadata or {}).get(FAILURE_METADATA)
+                    if status is not None:
+                        failure = TypeAdapter(ConnectorReceipt).validate_python(status)
+                        if failure.get("source_id") in sources:
+                            raise ConnectionUnavailable(failure)
+            if current is None or (
+                current.tool_def.parameters_json_schema != tool_def.parameters_json_schema
+                or current.tool_def.kind != tool_def.kind
+                or current.tool_def.metadata != tool_def.metadata
+            ):
+                raise ConnectionDefinitionChanged(
+                    "The connection's tool definition changed. Discover its tools again before retrying.",
+                )
+            return current
+        except BaseException as error:
             self.catalog.discard(self.key)
-            raise ToolFailed("The connection's tool definition changed. Discover its tools again before retrying.")
-        return current
+            if effect := ConnectorEffect.for_tool(self.database, ctx, tool_def):
+                await effect.refuse(
+                    error if isinstance(error, ConnectorError) else ConnectorError(
+                        "The connector could not reconstruct the admitted operation.",
+                        code="reconstruction_failed", dispatched=False,
+                        origin="authority" if isinstance(error, PermissionError) else "unknown",
+                    ),
+                    "reconstruction",
+                )
+            raise
 
     async def call_tool(
         self, name: str, tool_args: dict[str, Any], ctx: RunContext[RunScope], tool: ToolsetTool[RunScope],

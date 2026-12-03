@@ -99,20 +99,21 @@ async def test_stop_during_failure_capture_cannot_publish_a_late_checkpoint(runt
         assert await db.get(ComputerOperation, session.id) is None
 
 
-async def test_failure_checkpoint_cannot_cross_an_uncertain_write(runtime, active, monkeypatch):
+@pytest.mark.parametrize("state", ["pending", "review_required"])
+async def test_failure_checkpoint_cannot_cross_an_uncertain_write(runtime, active, monkeypatch, state):
     from moyai.failure_checkpoint import preserve_failed_workspace
 
     session, turn, prepared = active
     capture = await interrupted(runtime, active, monkeypatch)
     async with runtime.database.sessions.begin() as db:
         db.add(Effect(id="uncertain", session_id=session.id, turn_id=turn.id, actor_id=prepared.scope.actor_id,
-                      tool_name="publish", arguments=runtime.security.seal("{}"), fingerprint="same", state="pending"))
+                      tool_name="publish", arguments=runtime.security.seal("{}"), fingerprint="same", state=state))
     await preserve_failed_workspace(runtime, turn.id)
     capture.assert_not_awaited()
     async with runtime.database.sessions() as db:
         current = await db.get(Session, session.id)
         assert current.snapshot is None and current.save_warning
-        assert (await db.get(Effect, "uncertain")).state == "pending"
+        assert (await db.get(Effect, "uncertain")).state == state
 
 
 async def saved(runtime, active, monkeypatch, *, waiting=True):

@@ -16,6 +16,7 @@ import { TimingFields } from "../automations/product-automations"
 import { automationDefaultSchedule, automationTiming } from "../automations/automation-helpers.js"
 import { AutomationRequestKeys, automationBlocker } from "../automations/product-automation-data"
 import { ReadNotice, ReadState, useBotRead, useBotWrite } from "./bot-state"
+import { BotScheduleProposals } from "./bot-schedule-proposals"
 
 function status(row: ProductAutomationSummary) {
   if (!row.native) return "Paused"
@@ -46,6 +47,7 @@ export function BotAutomationsPage({ bot }: { bot: BotSummary }) {
     <p className="ns-help">Send scheduled instructions to {bot.name}. Runs use the bot’s current accounts, models and conversation, including after a restart.</p>
     <p className="ns-help">Pausing or archiving the bot skips occurrences. Missed work is not replayed when it resumes.</p>
     <BotAutomationPolicy key={bot.id} bot={bot} onAccessLost={read.clear} />
+    <BotScheduleProposals key={`proposals:${bot.id}`} botId={bot.id} onSaved={read.refresh} onAccessLost={read.clear} />
     <ReadNotice error={read.error} retry={read.refresh} />
     <div className="ns-toolbar">
       <Input type="search" aria-label="Search bot automations" placeholder="Search automations…" value={search} onChange={event => setSearch(event.target.value)} />
@@ -139,8 +141,8 @@ function BotAutomationDialog({ bot, identity, onClose, onSaved, onAccessLost }: 
       </DialogHeader>
       {identity && !preview ? <ReadState error={read.error} retry={read.refresh} /> : edit
         ? <BotAutomationForm bot={bot} preview={preview ?? undefined} busy={write.busy} onCancel={() => identity ? setEdit(false) : onClose()}
-          onSave={definition => write.run(async () => {
-            const body = { definition, revision: preview?.revision ?? 0, request_key: keys.current.forIntent("save", { definition, revision: preview?.revision ?? 0 }) }
+          onSave={(definition, revision) => write.run(async () => {
+            const body = { definition, revision, request_key: keys.current.forIntent("save", { definition, revision }) }
             return identity ? updateProductAutomation({ path: { identity }, body }) : createProductAutomation({ body })
           }, () => { keys.current.complete(); onSaved(); if (identity) { setEdit(false); read.refresh(); setNotice("Saved paused. Enable this schedule when ready.") } else onClose() })} />
         : preview && <>
@@ -173,9 +175,10 @@ function BotAutomationDialog({ bot, identity, onClose, onSaved, onAccessLost }: 
 
 function BotAutomationForm({ bot, preview, busy, onCancel, onSave }: {
   bot: BotSummary; preview?: ProductAutomationPreview; busy: boolean; onCancel: () => void
-  onSave: (definition: ProductAutomationDefinition) => Promise<void>
+  onSave: (definition: ProductAutomationDefinition, revision: number) => Promise<void>
 }) {
   const id = useId()
+  const [revision, setRevision] = useState(preview?.revision ?? 0)
   const [definition, setDefinition] = useState<ProductAutomationDefinition>(() => preview?.definition ?? {
     name: "", prompt: "", bot_id: bot.id, kind: "task", visibility: "private", session_id: null,
     attention_mode: "focused", attention_sources: [], connection_ids: [], model: "", mode: "modal", harness: "pydantic-v1",
@@ -183,7 +186,15 @@ function BotAutomationForm({ bot, preview, busy, onCancel, onSave }: {
     queue_events: false, max_runs_per_hour: 50, self_management: { instructions: false, schedule: false },
     triggers: [{ id: crypto.randomUUID(), event: null, schedule: { ...automationDefaultSchedule(), cron: "", run_at: null } }],
   })
-  return <form className="ns-fields" onSubmit={event => { event.preventDefault(); void onSave(definition) }}>
+  const stale = revision !== (preview?.revision ?? 0)
+  const reset = () => {
+    if (!preview) return
+    setRevision(preview.revision)
+    setDefinition(preview.definition)
+  }
+  return <form className="ns-fields" onSubmit={event => { event.preventDefault(); if (!busy && !stale) void onSave(definition, revision) }}>
+    {stale && <p role="alert">This automation changed while you were editing. Your draft is preserved.
+      <Button type="button" variant="outline" disabled={busy} onClick={reset}>Load current version</Button></p>}
     <div className="ns-field"><label htmlFor={`${id}-name`}>Name</label><Input id={`${id}-name`} autoFocus required minLength={2} maxLength={100} disabled={busy}
       value={definition.name} onChange={event => setDefinition({ ...definition, name: event.target.value })} placeholder="Weekday release check" /></div>
     <div className="ns-field"><label htmlFor={`${id}-prompt`}>Instructions</label><Textarea id={`${id}-prompt`} required minLength={3} maxLength={500000} rows={4} disabled={busy}
@@ -193,7 +204,7 @@ function BotAutomationForm({ bot, preview, busy, onCancel, onSave }: {
         ...definition, triggers: definition.triggers.map(item => item.id === trigger.id ? { ...item, schedule } : item),
       })} />
     </fieldset>)}
-    <div className="ns-dialog-actions"><Button type="button" variant="outline" disabled={busy} onClick={onCancel}>Cancel</Button><Button disabled={busy}>{busy ? "Saving…" : "Save paused"}</Button></div>
+    <div className="ns-dialog-actions"><Button type="button" variant="outline" disabled={busy} onClick={onCancel}>Cancel</Button><Button disabled={busy || stale}>{busy ? "Saving…" : "Save paused"}</Button></div>
   </form>
 }
 

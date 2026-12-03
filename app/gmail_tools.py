@@ -29,6 +29,7 @@ from typing_extensions import TypedDict
 
 from .connector_errors import ConnectorError
 from .connector_schemas import Args
+from .connector_transport import AllowanceHttp, read_retries
 
 SCOPE = "https://www.googleapis.com/auth/gmail.readonly"
 HTTP_TIMEOUT_SECONDS = 15
@@ -246,14 +247,16 @@ READS = frozenset(TOOLS)
 
 
 def _invalid_response() -> ConnectorError:
-    return ConnectorError("Gmail returned an invalid or mismatched response.", code="invalid_response")
+    return ConnectorError(
+        "Gmail returned an invalid or mismatched response.", code="invalid_response", origin="provider",
+    )
 
 
 def _service(access_token: str) -> Service:
     # A transport is private to this worker invocation: httplib2 is not thread-safe.
     # Refresh belongs to the connection owner, never to this token-only adapter.
     credentials = Credentials(token=access_token, scopes=[SCOPE])
-    http = httplib2.Http(timeout=HTTP_TIMEOUT_SECONDS)
+    http = AllowanceHttp(timeout=HTTP_TIMEOUT_SECONDS)
     http.follow_redirects = False
     transport = google_auth_httplib2.AuthorizedHttp(
         credentials, http=http,
@@ -302,16 +305,19 @@ def _http_error(exc: HttpError) -> ConnectorError:
     return ConnectorError(
         message, code=code, status_code=status, retryable=rate_limited or status >= 500,
         retry_after=min(retry_after, 86400) if retry_after is not None else None,
+        origin="provider",
     )
 
 
 def _execute(request: Request) -> dict[str, object]:
     try:
-        result = request.execute(num_retries=READ_RETRIES)
+        result = request.execute(num_retries=read_retries(READ_RETRIES))
     except HttpError as exc:
         raise _http_error(exc) from None
     except (OSError, httplib2.HttpLib2Error, GoogleAuthError):
-        raise ConnectorError("Gmail could not be reached.", code="provider_unavailable", retryable=True) from None
+        raise ConnectorError(
+            "Gmail could not be reached.", code="provider_unavailable", retryable=True, origin="provider",
+        ) from None
     except (ValueError, TypeError):
         raise _invalid_response() from None
     return _object(result)
@@ -654,4 +660,4 @@ async def call(name: str, arguments: Mapping[str, object], access_token: str, *,
         raise
     except Exception:  # noqa: BLE001 — sanitize failures at the credential-bearing SDK boundary.
         # SDK/transport failures must not expose tokens, request URLs or mail bodies.
-        raise ConnectorError("Gmail could not complete the read.", code="provider_error") from None
+        raise ConnectorError("Gmail could not complete the read.", code="provider_error", origin="provider") from None

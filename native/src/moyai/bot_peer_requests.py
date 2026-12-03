@@ -36,6 +36,8 @@ if TYPE_CHECKING:
 class BotPeerRequests:
     def __init__(self, database: Database):
         self.database, self.bots, self.peers = database, database.bots, database.bot_peers
+        from .bot_peer_proposals import BotPeerProposals
+        self.proposals = BotPeerProposals(database)
 
     async def _status(self, db: AsyncSession, source_id: str, target_id: str) -> BotPeerRequestStatus:
         row = await db.scalar(select(BotPeerRequest).where(

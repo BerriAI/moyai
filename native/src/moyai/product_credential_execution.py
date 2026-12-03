@@ -108,17 +108,29 @@ class ProductCredentialExecution:
         ), {"id": identity})).mappings().first()
         return dict(row) if row else None
 
-    async def visible(self, db: AsyncSession, secret: dict, actor_id: str, session_id: str) -> bool:
+    async def visible(
+        self, db: AsyncSession, secret: dict, actor_id: str, session_id: str, *, scope: RunScope | None = None,
+    ) -> bool:
         from .bot_execution_models import BotSession
         from .bot_secrets import owner
 
         session = await db.get(Session, session_id)
         bot = await db.get(BotSession, session_id) if session is not None and session.surface == "bot" else None
         if bot is not None:
-            # Bot work never borrows the requester's personal credentials.
-            # Organization values have the same lifetime bounds as elsewhere.
+            # A personal value needs an explicit bot grant captured at admission.
+            # Never infer access from whoever happens to send this message.
             if secret["scope"] == "bot":
                 return secret["owner_id"] == owner(bot.bot_id) and secret["lifetime"] == "persistent"
+            if secret["scope"] == "personal":
+                if (
+                    scope is None or scope.bot is None or scope.bot.bot_id != bot.bot_id
+                    or scope.actor_id != actor_id or scope.session_id != session_id or not scope.bot.secrets
+                    or self.database.bot_secret_grants is None
+                ):
+                    return False
+                return secret["id"] in await self.database.bot_secret_grants.resolve(
+                    db, bot.bot_id, scope.bot.secrets, audience=scope.bot.audience,
+                )
             if secret["scope"] != "organization":
                 return False
         elif secret["scope"] == "bot":
@@ -144,8 +156,37 @@ class ProductCredentialExecution:
             db, secret["owner_id"], actor_id,
         )
 
-    async def permitted(self, db: AsyncSession, secret: dict, actor_id: str, session_id: str) -> bool:
-        return self.vault.credentials.status(secret) == "active" and await self.visible(db, secret, actor_id, session_id)
+    async def permitted(
+        self, db: AsyncSession, secret: dict, actor_id: str, session_id: str, *, scope: RunScope | None = None,
+    ) -> bool:
+        return self.vault.credentials.status(secret) == "active" and await self.visible(
+            db, secret, actor_id, session_id, scope=scope,
+        )
+
+    async def _visible_inventory(self, db: AsyncSession, scope: RunScope) -> list[dict]:
+        """Caller has authorized this scope in the same transaction.
+
+        Resolve the bounded bot ceiling once, not once per personal vault entry.
+        Handles still reauthorize their exact credential before materialization.
+        """
+        personal_ids: set[str] = set()
+        if scope.bot is not None and scope.bot.secrets:
+            if self.database.bot_secret_grants is None:
+                raise PermissionError("The admitted personal-secret broker is unavailable.")
+            personal_ids = await self.database.bot_secret_grants.resolve(
+                db, scope.bot.bot_id, scope.bot.secrets, audience=scope.bot.audience,
+            )
+        result = []
+        for item in (await db.execute(text(
+            f"SELECT * FROM {self.table('provider_secrets')} WHERE revoked_at='' ORDER BY created_at DESC"
+        ))).mappings():
+            row = dict(item)
+            if scope.bot is not None and row["scope"] == "personal":
+                if row["id"] in personal_ids:
+                    result.append(row)
+            elif await self.visible(db, row, scope.actor_id, scope.session_id, scope=scope):
+                result.append(row)
+        return result
 
     @staticmethod
     def public(row: AccessRequest) -> dict:
@@ -161,10 +202,7 @@ class ProductCredentialExecution:
     async def inventory(self, scope: RunScope, args: ListCredentials) -> dict:
         async with self.database.sessions.begin() as db:
             await self.authorize(db, scope)
-            rows = [dict(row) for row in (await db.execute(text(
-                f"SELECT * FROM {self.table('provider_secrets')} WHERE revoked_at='' ORDER BY created_at DESC"
-            ))).mappings()]
-            allowed = [row for row in rows if await self.visible(db, row, scope.actor_id, scope.session_id)]
+            allowed = await self._visible_inventory(db, scope)
             pending = list(await db.scalars(select(AccessRequest).where(
                 AccessRequest.session_id == scope.session_id, AccessRequest.actor_id == scope.actor_id,
                 AccessRequest.status == "pending",
@@ -187,7 +225,7 @@ class ProductCredentialExecution:
     async def source_lookup(self, db: AsyncSession, scope: RunScope, args: CredentialRequest, rows: list[dict]) -> dict | None:
         sources = [value for value in rows if (
             value["provider"] == "generic" and value["name"] == "1password-shared"
-            and await self.permitted(db, value, scope.actor_id, scope.session_id)
+            and await self.permitted(db, value, scope.actor_id, scope.session_id, scope=scope)
         )]
         if not sources:
             return None
@@ -238,13 +276,11 @@ class ProductCredentialExecution:
                 if row.fingerprint != fingerprint or (row.status == "pending" and row.tool_call_id != tool_call_id):
                     raise HTTPException(409, "This credential request identity already has different content.")
                 return self.public(row)
-            rows = [dict(value) for value in (await db.execute(text(
-                f"SELECT * FROM {self.table('provider_secrets')} WHERE revoked_at='' ORDER BY created_at DESC"
-            ))).mappings()]
+            rows = await self._visible_inventory(db, scope)
             matches = [value for value in rows if (
                 self.vault.credentials.matching(value, document)
                 and (not args.secret_id or value["id"] == args.secret_id)
-                and await self.permitted(db, value, principal.id, scope.session_id)
+                and self.vault.credentials.status(value) == "active"
             )]
             if args.secret_id and not matches:
                 raise HTTPException(403, "The selected saved credential is not available for this request.")
@@ -291,7 +327,7 @@ class ProductCredentialExecution:
         if (
             secret is None or secret["revision"] != row.secret_revision
             or not self.vault.credentials.matching(secret, json.loads(row.capability))
-            or not await self.permitted(db, secret, scope.actor_id, scope.session_id)
+            or not await self.permitted(db, secret, scope.actor_id, scope.session_id, scope=scope)
         ):
             raise HTTPException(403, "The saved credential changed or expired. Request its current revision.")
         return row, secret

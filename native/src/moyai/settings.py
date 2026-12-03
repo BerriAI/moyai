@@ -86,6 +86,9 @@ class Settings(KubernetesSandboxConfig):
     temporal_workflow_cache_size: int = Field(default=200, ge=0, le=100000, validation_alias="TEMPORAL_WORKFLOW_CACHE_SIZE")
     temporal_dispatch_concurrency: int = Field(default=10, ge=1, le=1000, validation_alias="TEMPORAL_DISPATCH_CONCURRENCY")
     temporal_dispatch_batch_size: int = Field(default=200, ge=1, le=10000, validation_alias="TEMPORAL_DISPATCH_BATCH_SIZE")
+    bot_progress_interval_seconds: int = Field(
+        default=15, ge=1, le=600, validation_alias="MOYAI_BOT_PROGRESS_INTERVAL_SECONDS",
+    )
     modal_app: str = Field(
         default="moyai-pydantic",
         validation_alias=AliasChoices("MOYAI_MODAL_APP", "MODAL_APP_NAME"),
@@ -118,6 +121,9 @@ class Settings(KubernetesSandboxConfig):
     model_timeout_seconds: int = Field(default=300, ge=10, le=900, validation_alias="MOYAI_MODEL_TIMEOUT")
     optional_question_timeout_seconds: int = Field(
         default=90, ge=5, le=900, validation_alias="MOYAI_OPTIONAL_QUESTION_TIMEOUT",
+    )
+    effect_review_after_seconds: int = Field(
+        default=900, ge=1, le=604800, validation_alias="MOYAI_EFFECT_REVIEW_AFTER_SECONDS",
     )
     secure_cookies: bool = Field(default=False, validation_alias="MOYAI_SECURE_COOKIES")
     public_url: str = Field(default="", validation_alias=AliasChoices("MOYAI_PUBLIC_URL", "PUBLIC_URL"))

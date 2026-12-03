@@ -18,14 +18,19 @@ from moyai.product_schema import (
     BILLING_STORAGE_SCHEMA_VERSION,
     BOT_ACCESS_REQUEST_SCHEMA_VERSION,
     BOT_AUTOMATION_POLICY_SCHEMA_VERSION,
+    BOT_CHILD_PROGRESS_SCHEMA_VERSION,
     BOT_EXECUTION_SCHEMA_VERSION,
     BOT_INBOX_SCHEMA_VERSION,
     BOT_MODELS_SCHEMA_VERSION,
     BOT_PEER_REQUEST_SCHEMA_VERSION,
     BOT_PEER_SCHEMA_VERSION,
+    BOT_PRIVATE_PEER_SCHEMA_VERSION,
     BOT_PROMISE_SCHEMA_VERSION,
     BOT_RESOURCE_SCHEMA_VERSION,
     BOT_SCHEMA_VERSION,
+    BOT_SECRET_GRANT_SCHEMA_VERSION,
+    BOT_SECRET_REQUEST_SCHEMA_VERSION,
+    BOT_SESSION_LIFECYCLE_SCHEMA_VERSION,
     BOT_SHARED_COORDINATOR_SCHEMA_VERSION,
     BOT_SHARED_MEMORY_SCHEMA_VERSION,
     BOT_SLACK_EXECUTION_SCHEMA_VERSION,
@@ -37,6 +42,8 @@ from moyai.product_schema import (
     BOT_TEMPLATE_SCHEMA_VERSION,
     BOT_USAGE_SCHEMA_VERSION,
     CHAT_SHARING_SCHEMA_VERSION,
+    CONNECTOR_BUDGET_SCHEMA_VERSION,
+    CONNECTOR_EFFECT_SCHEMA_VERSION,
     CONTINUATION_CAPTURE_SCHEMA_VERSION,
     CONTINUATION_CAPTURE_TABLE,
     CONTINUATION_CAPTURE_TRIGGER,
@@ -78,6 +85,61 @@ pytestmark = pytest.mark.skipif(
 )
 product_database = authority_fixtures.product_database
 admitted_product = authority_fixtures.admitted_product
+
+
+async def test_private_peer_pending_lookup_preserves_preceding_receipts(product_database):
+    product = product_database
+    await migrate_product_schema(
+        product.source, schema=product.schema, source_schema="moyai", version=BOT_SESSION_LIFECYCLE_SCHEMA_VERSION,
+    )
+    before = await receipts(product)
+    await migrate_product_schema(
+        product.source, schema=product.schema, source_schema="moyai", version=BOT_PRIVATE_PEER_SCHEMA_VERSION,
+    )
+    after = await receipts(product)
+    assert set(after) == {*before, BOT_PRIVATE_PEER_SCHEMA_VERSION}
+    assert all(after[version] == value for version, value in before.items())
+    await verify_product_schema(product.source, schema=product.schema, version=BOT_PRIVATE_PEER_SCHEMA_VERSION)
+    async with product.source.connect() as db:
+        assert await db.scalar(text(f'SELECT count(*) FROM "{product.schema}".moyai_bot_private_peer_pending')) == 0
+
+
+async def test_secret_grants_preserve_v64_receipts_without_copying_values(product_database):
+    product = product_database
+    await migrate_product_schema(
+        product.source, schema=product.schema, source_schema="moyai", version=BOT_PRIVATE_PEER_SCHEMA_VERSION,
+    )
+    before = await receipts(product)
+    await migrate_product_schema(
+        product.source, schema=product.schema, source_schema="moyai", version=BOT_SECRET_GRANT_SCHEMA_VERSION,
+    )
+    after = await receipts(product)
+    assert set(after) == {*before, BOT_SECRET_GRANT_SCHEMA_VERSION}
+    assert all(after[version] == value for version, value in before.items())
+    await verify_product_schema(product.source, schema=product.schema, version=BOT_SECRET_GRANT_SCHEMA_VERSION)
+    async with product.source.connect() as db:
+        assert await db.scalar(text(f'SELECT count(*) FROM "{product.schema}".moyai_bot_secret_grants')) == 0
+
+
+async def test_secret_requests_preserve_v65_receipts_and_keep_intent_in_existing_events(product_database):
+    product = product_database
+    await migrate_product_schema(
+        product.source, schema=product.schema, source_schema="moyai", version=BOT_SECRET_GRANT_SCHEMA_VERSION,
+    )
+    before = await receipts(product)
+    await migrate_product_schema(
+        product.source, schema=product.schema, source_schema="moyai", version=BOT_SECRET_REQUEST_SCHEMA_VERSION,
+    )
+    after = await receipts(product)
+    assert set(after) == {*before, BOT_SECRET_REQUEST_SCHEMA_VERSION}
+    assert all(after[version] == value for version, value in before.items())
+    await verify_product_schema(product.source, schema=product.schema, version=BOT_SECRET_REQUEST_SCHEMA_VERSION)
+    async with product.source.connect() as db:
+        columns = set((await db.execute(text(
+            "SELECT column_name FROM information_schema.columns WHERE table_schema=:schema "
+            "AND table_name='moyai_bot_secret_requests'"
+        ), {"schema": product.schema})).scalars())
+        assert columns == {"event_id", "bot_id", "requester_id", "active"}
 
 
 async def test_inference_version_preserves_prior_receipts_and_requires_explicit_provision(product_database):
@@ -223,8 +285,13 @@ async def test_additive_versions_preserve_every_earlier_receipt(product_database
         BOT_AUTOMATION_POLICY_SCHEMA_VERSION,
         BOT_TASK_SCHEMA_VERSION,
         BOT_PROMISE_SCHEMA_VERSION,
-        BOT_TASK_ASSIGNEE_SCHEMA_VERSION,
-        CHAT_SHARING_SCHEMA_VERSION,
+        BOT_TASK_ASSIGNEE_SCHEMA_VERSION, CHAT_SHARING_SCHEMA_VERSION,
+        CONNECTOR_EFFECT_SCHEMA_VERSION, CONNECTOR_BUDGET_SCHEMA_VERSION,
+        BOT_CHILD_PROGRESS_SCHEMA_VERSION,
+        BOT_SESSION_LIFECYCLE_SCHEMA_VERSION,
+        BOT_PRIVATE_PEER_SCHEMA_VERSION,
+        BOT_SECRET_GRANT_SCHEMA_VERSION,
+        BOT_SECRET_REQUEST_SCHEMA_VERSION,
     ):
         await migrate_product_schema(product.source, schema=product.schema, source_schema="moyai", version=version)
         current = await receipts(product)

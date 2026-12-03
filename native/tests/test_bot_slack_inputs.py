@@ -57,7 +57,7 @@ async def bot_slack(runtime, actor, slack_sdk):
         # Keep the historical isolated-thread contract under regression coverage.
         await db.execute(delete(BotSharedCoordinator).where(BotSharedCoordinator.bot_id == view.bot_id))
     return await runtime.database.bot_slack.select_channels(actor, view.bot_id, BotSlackChannelSelection(
-        revision=view.revision, channel_ids=["CPUBLIC1"],
+        revision=view.revision, channel_ids=["CPUBLIC1"], acknowledge_channel_readers=True,
     ))
 
 

@@ -5,15 +5,19 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import threading
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
 
-from app.connector_errors import ConnectorError
+from app.connector_errors import ConnectorError, ConnectorProgress, ConnectorReceipt, connector_evidence
+from app.connector_transport import remaining_transport_seconds
 from app.connectors import TOOLS
-from app.db import database as source_database
+from app.db import drain
 from app.personal_slack import Selection
+from pydantic import TypeAdapter
 from pydantic_ai.exceptions import ToolFailed
 
+from .connector_effects import record_connector_failure, record_connector_result
 from .contracts import Grant, RunScope
 
 if TYPE_CHECKING:
@@ -26,8 +30,11 @@ class _Invocation:
     ):
         self.connectors, self.authorize, self.recheck = connectors, authorize, recheck
         self.loop = asyncio.get_running_loop()
+        self.cancelled = threading.Event()
 
     async def check(self) -> None:
+        if self.cancelled.is_set():
+            raise asyncio.CancelledError("The connector invocation was cancelled.")
         authorize = self.authorize
         if authorize is not None:
             async def verify() -> None:
@@ -39,10 +46,13 @@ class _Invocation:
 
     def guarded(self, request: Callable[..., Awaitable[Any]]) -> Callable[..., Awaitable[Any]]:
         async def invoke(*args: Any, **kwargs: Any) -> Any:
-            await self.check()
-            result = await request(*args, **kwargs)
-            if self.recheck:
+            # Enforce the remaining wall-clock allowance on the loop that
+            # actually owns the I/O, including canonical multipart requests.
+            async with asyncio.timeout(remaining_transport_seconds()):
                 await self.check()
+                result = await request(*args, **kwargs)
+                if self.recheck:
+                    await self.check()
             return result
         return invoke
 
@@ -57,16 +67,26 @@ class _Invocation:
             for key, value in vars(helper).items():
                 if isinstance(value, asyncio.Lock):
                     setattr(helper, key, asyncio.Lock())
-            if self.authorize is not None:
-                helper.request = self.guarded(helper.request)
+            helper.request = self.guarded(helper.request)
             setattr(bound, provider, helper)
-        if self.authorize is not None:
-            bound.request = self.guarded(bound.request)
+        bound.request = self.guarded(bound.request)
 
         async def execute() -> T:
             return await operation(bound)
 
         return asyncio.run(execute())
+
+    async def execute[T](self, operation: Callable[[Any], Awaitable[T]]) -> T:
+        return await drain(
+            asyncio.create_task(asyncio.to_thread(self.run, operation)), on_cancel=self.cancelled.set,
+        )
+
+    async def record(self, operation: Awaitable[None]) -> None:
+        async def save() -> None:
+            await operation
+
+        # Receipts, like native authority checks, use their owning SQL loop.
+        await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(save(), self.loop))
 
 
 class CanonicalConnectorExecution:
@@ -85,11 +105,15 @@ class CanonicalConnectorExecution:
         Cancellation drains the helper before propagating to its caller.
         """
         invocation = _Invocation(self.connections.connectors, authorize, recheck=recheck)
-        return await source_database(invocation.run, operation)
+        return await invocation.execute(operation)
 
     async def tool(self, scope: RunScope, grant: Grant, name: str, arguments: dict[str, Any]) -> Any:
         """Execute a selected canonical tool without exposing helper rebinding."""
         service = self.connections
+        if scope.bot is not None and name in {"slack_me", "slack_send"}:
+            # Cached/historical catalogs cannot re-enter the organization app
+            # or treat the resource giver as the original message requester.
+            raise PermissionError("Use bot_slack_lookup and bot_slack_send with this bot's own Slack app.")
         account_actor = scope.actor_id
         if scope.bot is not None:
             async with service.database.sessions.begin() as db:
@@ -106,8 +130,11 @@ class CanonicalConnectorExecution:
                 adapter = gmail_tools if grant.kind == "gmail" else google_calendar_tools
                 result = await adapter.call(name, args, credentials["access_token"])
             except ConnectorError as error:
-                raise ToolFailed(json.dumps(error.receipt(write=write))) from None
-            await service.check(scope, grant, write=write)
+                if error.origin != "provider":
+                    raise error.detached() from None
+                raise ToolFailed(json.dumps(error.receipt(write=write))) from error.detached()
+            if not write:
+                await service.check(scope, grant)
             return result
         if (grant.policy.get("product") or {}).get("access") == "bot" and name in {"slack_channel", "slack_thread"}:
             args["as_bot"] = True
@@ -165,12 +192,47 @@ class CanonicalConnectorExecution:
                     if name in {"slack_me", "slack_send"} else None,
                 )
             except ConnectorError as error:
-                # Raising retains EffectReceipts' uncertain-write barrier.
-                raise ToolFailed(str(error)) from None
+                if error.origin != "provider":
+                    raise error.detached() from None
+                raise ToolFailed(str(error)) from error.detached()
+            except BaseException as error:
+                if (evidence := connector_evidence(error)) is not None and evidence.progress:
+                    await invocation.record(record_connector_failure(evidence))
+                raise
             if write and isinstance(result, dict) and (
                 result.get("outcome_uncertain") or result.get("error") or result.get("complete") is False
             ):
-                raise ToolFailed("The provider did not confirm the complete action. Verify before retrying.")
+                # Canonical multipart helpers return explicit receipts on a
+                # failed part. Preserve their evidence without treating the
+                # earlier acknowledged parts as a complete success.
+                receipt = TypeAdapter(ConnectorReceipt).validate_python(result)
+                progress: ConnectorProgress | None = None
+                if "acknowledged_messages" in result:
+                    progress = {
+                        "acknowledged_parts": result["acknowledged_messages"],
+                        "completed_units": result["completed_formatted_characters"],
+                        "unit": "formatted_characters",
+                    }
+                elif "acknowledged_results" in result:
+                    progress = {
+                        "acknowledged_parts": result["acknowledged_results"],
+                        "completed_units": result["completed_characters"],
+                        "unit": "characters",
+                    }
+                failure = ConnectorError(
+                    receipt["error"], code=receipt["code"], dispatched=receipt["dispatched"],
+                    status_code=receipt["status_code"], retryable=receipt["retryable"],
+                    retry_after=receipt["retry_after_seconds"], rejected=receipt["outcome"] == "rejected",
+                    origin=receipt.get("origin", "unknown"), progress=progress,
+                )
+                await invocation.record(record_connector_failure(failure))
+                if failure.origin != "provider":
+                    raise failure
+                raise ToolFailed(
+                    "The provider did not confirm the complete action. Verify before retrying."
+                ) from failure
+            if write:
+                await invocation.record(record_connector_result(result))
             return result
 
-        return await source_database(invocation.run, operate)
+        return await invocation.execute(operate)

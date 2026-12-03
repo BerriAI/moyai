@@ -17,7 +17,7 @@ from typing import Any
 import httpx
 from pydantic import JsonValue, ValidationError
 
-from .connector_errors import ConnectorError
+from .connector_errors import ConnectorError, retry_after_seconds
 from .gitlab_graphql import (
     MAX_SCHEMA_RESPONSE_BYTES,
     review_response,
@@ -142,11 +142,8 @@ def _validate_discovery(
 
 
 def _retry_after(headers: httpx.Headers) -> float | None:
-    try:
-        value = float(headers.get('retry-after', ''))
-        return value if math.isfinite(value) and 0 <= value <= 86400 else None
-    except ValueError:
-        return None
+    value = retry_after_seconds(headers.get('retry-after'))
+    return value if value is not None and value <= 86400 else None
 
 
 class GitLab:
@@ -392,6 +389,7 @@ class GitLab:
                             status_code=response.status_code,
                             retryable=response.status_code == 429 or response.status_code >= 500,
                             retry_after=_retry_after(response.headers),
+                            origin='provider',
                         )
                     length = response.headers.get('content-length')
                     if method != 'HEAD' and length and (
@@ -400,11 +398,13 @@ class GitLab:
                         raise ConnectorError(
                             'GitLab response exceeded the supported size or had an invalid length.',
                             code='gitlab_response_too_large', dispatched=True,
+                            origin='provider',
                         )
                     if response.headers.get('content-encoding', 'identity').lower() != 'identity':
                         raise ConnectorError(
                             'GitLab returned an unexpected compressed response.',
                             code='gitlab_invalid_response', dispatched=True,
+                            origin='provider',
                         )
                     content = bytearray()
                     async for chunk in response.aiter_bytes(chunk_size=65536):
@@ -412,6 +412,7 @@ class GitLab:
                             raise ConnectorError(
                                 'GitLab response exceeded the supported size. Narrow the requested page or file.',
                                 code='gitlab_response_too_large', dispatched=True,
+                                origin='provider',
                             )
                         content.extend(chunk)
                     if raw:
@@ -434,6 +435,7 @@ class GitLab:
                         raise ConnectorError(
                             'GitLab returned an invalid project discovery page.',
                             code='gitlab_invalid_response', dispatched=True,
+                            origin='provider',
                         )
                     return result, response.headers
                 finally:
@@ -442,12 +444,14 @@ class GitLab:
             raise ConnectorError(
                 'Could not connect to GitLab. No request was sent.',
                 code='connection_unavailable', dispatched=False, retryable=True,
+                origin='provider',
             ) from None
         except (httpx.HTTPError, TimeoutError, ValueError, TypeError, RecursionError):
             raise ConnectorError(
                 'The GitLab response was not received or could not be decoded. '
                 'Verify the destination before retrying a write.',
                 code='response_unavailable', dispatched=dispatched, retryable=True,
+                origin='provider',
             ) from None
 
     async def page(

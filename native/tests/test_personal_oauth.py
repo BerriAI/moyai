@@ -466,7 +466,7 @@ async def test_personal_tools_approval_live_tokens_and_revocation(runtime, actor
         def change_issue(title: str) -> str:
             calls.append(title)
             if fail:
-                raise RuntimeError("private-provider-token")
+                raise httpx.ReadError("private-provider-token")
             return title
 
         tools.add_function(change_issue, metadata={"annotations": {"readOnlyHint": False}})
@@ -485,7 +485,7 @@ async def test_personal_tools_approval_live_tokens_and_revocation(runtime, actor
     assert await tools.call_tool("change_issue", {"title": "Approved title"}, approved, definition) == "Approved title"
     assert calls == ["Approved title"] and set(tokens) == {"private-provider-token"}
     fail = True
-    with pytest.raises(ToolFailed, match="operation was not confirmed") as error:
+    with pytest.raises(ToolFailed, match="could not complete") as error:
         await tools.call_tool("change_issue", {"title": "Uncertain write"}, approved, definition)
     assert "private-provider-token" not in str(error.value)
     assert calls == ["Approved title", "Uncertain write"]  # Writes are never replayed.

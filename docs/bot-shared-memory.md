@@ -1,5 +1,8 @@
 # Bot-owned shared memory
 
+The [canonical bot architecture contract](moyai-bots-design.md) defines shared
+knowledge, authority, audience, failure and release semantics.
+
 Bots created from schema v52 onward keep one persistent memory namespace for
 their web chat, authorized Slack audiences, children and restarted coordinators.
 PR bots, calendar bots and other bot identities have separate stores. Memory is

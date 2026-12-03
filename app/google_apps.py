@@ -183,6 +183,7 @@ def _failure(error: Exception) -> ConnectorError:
             code="rate_limited" if status == 429 else "provider_unavailable",
             retryable=True, dispatched=False, status_code=status,
             retry_after=min(int(retry), 86400) if retry.isascii() and retry.isdigit() and len(retry) <= 5 else None,
+            origin="provider",
         )
     if isinstance(error, (
         AccessDeniedError, InvalidClientError, InvalidGrantError, InvalidScopeError,
@@ -191,10 +192,12 @@ def _failure(error: Exception) -> ConnectorError:
         return ConnectorError(
             "Google authorization is no longer valid. Reconnect and approve the requested permissions.",
             code="authentication_required", dispatched=False, status_code=status,
+            origin="provider",
         )
     return ConnectorError(
         "Google could not confirm read-only offline access. Try connecting again.",
         code="invalid_response", dispatched=False, status_code=status,
+        origin="provider",
     )
 
 

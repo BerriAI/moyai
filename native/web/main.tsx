@@ -57,9 +57,14 @@ import { WorkspaceOverlay, WorkspaceOverlayContent, WorkspaceOverlayTrigger } fr
 import { previewFileLink, type OpenFile } from "./file-links"
 import { waitsBehindActive, type Session, type Message, type NewConversation } from "./conversations/conversation-state"
 import { PendingRequests } from "./messages/pending-requests"
+import { EffectReview } from "./messages/effect-review"
 import { browserLoginMetadata } from "./messages/browser-login"
 import { BotPeerResponses } from "./bots/bot-peer-responses"
+import { BotQuestions } from "./bots/bot-questions"
+import "./bots/bot-questions.css"
 import { ProductCredentialRequest } from "./messages/product-credentials"
+import { BotPersonalAccessRequests } from "./bots/bot-personal-access"
+import { BotSecretChangeRequests } from "./bots/bot-secret-changes"
 import { DotFollowing, DotWelcome, usePersonalDot } from "./messages/personal-dot"
 import type { DotView } from "./generated/api"
 
@@ -274,7 +279,7 @@ function App() {
       {!settingsOpen && <Button className="mobile-menu" variant="outline" size="icon" aria-label="Toggle conversations" onClick={() => setMobileNav(!mobileNav)}>{mobileNav ? <X /> : <Menu />}</Button>}
       {(error || refreshError) && <div className="error global-error" role="alert">{error || refreshError}<Button variant="ghost" onClick={() => error ? setError("") : dismissRefreshError()}>Dismiss</Button></div>}
       {botsOpen
-        ? <React.Suspense fallback={<div className="center muted">Opening bots…</div>}><BotsPage key={routeScope} route={selected} userId={me.user.id}
+        ? <React.Suspense fallback={<div className="center muted">Opening bots…</div>}><BotsPage key={routeScope} route={selected} userId={me.user.id} personalAccess={me.product_mode === "existing"}
           renderConversation={id => <Conversation key={`${routeScope}:${id}`} id={id} me={me} connections={connections} connectionVersion={connectionVersion}
             refreshList={refresh} forgetSession={forgetSession} workspaceRequest={workspaceRequest?.sessionId === id ? workspaceRequest : null}
             pullRequests={prStates[id] ?? []} onPRUpdated={() => setPrRefresh(value => value + 1)} authorityKey={routeScope} onSession={setCurrentSession} />} /></React.Suspense>
@@ -822,11 +827,21 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, for
           </>}
           {session.status === "waiting" && !view.can_answer && !view.pending && <p className="notice">Waiting for the original requester’s response. New messages will be queued.</p>}
           {isBot && <BotPeerResponses key={`${me.user.id}:${id}`} sessionId={id} />}
+          {view.bot?.role === "coordinator" && <BotQuestions key={`${authorityKey}:${connectionVersion}:${me.user.id}:${id}`} sessionId={id} onDone={load} />}
+          {me.product_mode === "existing" && view.bot?.role === "coordinator" && <BotPersonalAccessRequests key={`${authorityKey}:${me.user.id}:${id}`} sessionId={id} />}
+          {me.product_mode === "existing" && view.bot?.role === "coordinator" && view.bot.bot.permissions.can_configure &&
+            <BotSecretChangeRequests key={`${authorityKey}:${me.user.id}:${id}:keys`} botId={view.bot.bot.id} sessionId={id} onChanged={load} />}
           {view.credential_requests?.map(request => <div className="pending" key={request.request_id}><p>This task needs organization access.</p><ProductCredentialRequest requestId={request.request_id} onResolved={load} /></div>)}
           {view.turns[0]?.error && <FailureBanner key={`${id}:${view.turns[0].id}`}
             sessionId={id} turn={view.turns[0]} canInspect={view.turns[0].is_self ?? view.turns[0].actor_id === me.user.id}
             onDenied={() => conversation.invalidate()} />}
           {session.save_warning && <p className="notice" role="status">{session.save_warning}</p>}
+          {view.has_unsettled_effects && <section aria-label="Actions needing review">
+            {view.effects?.length ? view.effects.map(effect => <EffectReview
+              key={`${authorityKey}:${connectionVersion}:${effect.id}`} effect={effect} active={visible} canReview={!readOnlyChat}
+              onDone={load} onDenied={() => conversation.invalidate()} />)
+              : <p className="notice" role="status">An action needs review by its requester{isBot ? " or a bot member with Use and Configure access" : ""} before new writes in this conversation.</p>}
+          </section>}
         </div>
         <form className="composer-wrap" onSubmit={e => { e.preventDefault(); void send() }}>
           {sending && <p className="composer-hint" role="status">Sending…</p>}

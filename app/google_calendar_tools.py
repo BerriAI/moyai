@@ -31,6 +31,7 @@ from typing_extensions import TypedDict
 
 from .connector_errors import ConnectorError
 from .connector_schemas import Args
+from .connector_transport import AllowanceHttp, read_retries
 
 SCOPES = frozenset({
     "https://www.googleapis.com/auth/calendar.calendarlist.readonly",
@@ -291,7 +292,9 @@ _CALENDAR_FIELDS = (
 
 
 def _invalid_response() -> ConnectorError:
-    return ConnectorError("Google Calendar returned an invalid response.", code="invalid_response", dispatched=True)
+    return ConnectorError(
+        "Google Calendar returned an invalid response.", code="invalid_response", dispatched=True, origin="provider",
+    )
 
 
 def _text(value: object, limit: int) -> str:
@@ -503,11 +506,12 @@ def _http_error(exc: HttpError) -> ConnectorError:
         message, code, retryable = "Google Calendar read failed.", "provider_error", status == 408 or 500 <= status <= 599
     return ConnectorError(
         message, code=code, dispatched=True, retryable=retryable, status_code=status, retry_after=retry_after,
+        origin="provider",
     )
 
 
 def _http() -> httplib2.Http:
-    return httplib2.Http(timeout=TIMEOUT_SECONDS)
+    return AllowanceHttp(timeout=TIMEOUT_SECONDS)
 
 
 def _service(access_token: str, *, http_factory: Callable[[], httplib2.Http] = _http,
@@ -556,7 +560,7 @@ def _call_sync(arguments: CalendarPage | CalendarEvents | CalendarEvent, access_
                     maxResults=arguments.page_size, pageToken=arguments.cursor or None,
                     fields=f"kind,timeZone,accessRole,nextPageToken,items({_EVENT_FIELDS})",
                 )
-            data = request.execute(num_retries=READ_RETRIES)
+            data = request.execute(num_retries=read_retries(READ_RETRIES))
             if isinstance(arguments, CalendarEvent):
                 result = _record(data, kind="calendar#event")
                 if result["id"] != arguments.event_id:
@@ -579,15 +583,19 @@ def _call_sync(arguments: CalendarPage | CalendarEvents | CalendarEvent, access_
     except GoogleAuthError:
         raise ConnectorError(
             "Google Calendar authorization failed; reconnect the account.", code="unauthorized", dispatched=False,
+            origin="provider",
         ) from None
     except (OSError, httplib2.HttpLib2Error):
         raise ConnectorError(
             "Google Calendar could not be reached.", code="transport_error", dispatched=True, retryable=True,
+            origin="provider",
         ) from None
     except (GoogleAPIError, ValueError, TypeError, KeyError, HTTPException):
         # SDK errors can contain the request URI or raw provider body. Only
         # controlled metadata crosses the credential-bearing process boundary.
-        raise ConnectorError("Google Calendar read failed.", code="provider_error", dispatched=True) from None
+        raise ConnectorError(
+            "Google Calendar read failed.", code="provider_error", dispatched=True, origin="provider",
+        ) from None
 
 
 async def call(name: str, arguments: Mapping[str, object], access_token: str, *,

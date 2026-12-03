@@ -123,15 +123,28 @@ class BotSlackControls:
             raise PermissionError("The control must come from the original sender and thread after the task.")
         root_id = await inputs.root_session_id(db, authority)
         if root_id != turn.session_id:
+            from .bot_coordinator_events import BotCoordinatorEvents
+
             root = await db.get(Session, root_id, populate_existing=True)
             child = await db.get(BotSession, turn.session_id)
+            if (
+                child is not None and child.role == "coordinator"
+                and await BotCoordinatorEvents(self.database).result_route(db, turn)
+            ):
+                # Same verified route as publication. Sender, installation,
+                # thread, timestamp and authority were checked above.
+                session = await self.database.execution_session(db, turn.session_id, actor, turn=turn)
+                return session, turn, authority, message
             if (
                 root is None or root.deleted or root.archived
                 or child is None or child.role != "child" or child.audience != authority.session_audience
             ):
                 raise PermissionError("Slack controls require the original conversation or its managed child.")
             task_control = message.command.name in {"stop", "status"} and message.command.argument == turn.id
-            if root.status == "stopped" and not task_control:
+            if (
+                root.status == "stopped" and not task_control
+                and not await self.database.bot_execution.recycled_coordinator(db, root, authority.bot_id)
+            ):
                 raise PermissionError("The main task was stopped. Its child can only report status or stop.")
             await self.database.bot_execution.require_child(db, child)
         session = await self.database.execution_session(db, turn.session_id, actor, turn=turn)
@@ -197,25 +210,33 @@ class BotSlackControls:
         db.add(receipt)
         await db.flush()
         resumed = None
+        from .bot_clarifications import PENDING, BotClarifications
+        clarifications = BotClarifications(self.database)
+        decision = await clarifications.item(db, turn.id)
+        detached = decision is not None and decision.kind == PENDING
         if command.name == "status":
             # Status is safe even after the root stops. Pending decisions have
             # their own delivery, whose publication fence is checked separately.
             text = f"Task {turn.id}: {turn.status}."
         elif command.name == "stop":
-            if session.active_turn != turn.id:
-                raise HTTPException(409, "This exact task is no longer active. Check its current status.")
-            # Native Stop stops the whole session, including queued inputs.
-            # Never let an old target cancel a newer request or another sender.
-            other = await db.scalar(select(Turn.id).where(
-                Turn.session_id == session.id, Turn.id != turn.id,
-                Turn.status.in_(["queued", "starting", "running", "waiting", "steering", "signal_sent", "accepted"]),
-            ).limit(1))
-            if other is not None:
-                raise HTTPException(409, "This conversation has another pending task. Stop cannot target only this task.")
-            await self.database._stop_in(db, session)
-            text = f"Stop requested for task {turn.id}."
+            if detached:
+                await clarifications.cancel(db, actor, turn)
+                text = f"Cancelled the pending question for task {turn.id}."
+            else:
+                if session.active_turn != turn.id:
+                    raise HTTPException(409, "This exact task is no longer active. Check its current status.")
+                # Native Stop stops the whole session, including queued inputs.
+                # Never let an old target cancel a newer request or another sender.
+                other = await db.scalar(select(Turn.id).where(
+                    Turn.session_id == session.id, Turn.id != turn.id,
+                    Turn.status.in_(["queued", "starting", "running", "waiting", "steering", "signal_sent", "accepted"]),
+                ).limit(1))
+                if other is not None:
+                    raise HTTPException(409, "This conversation has another pending task. Stop cannot target only this task.")
+                await self.database._stop_in(db, session)
+                text = f"Stop requested for task {turn.id}."
         else:
-            if turn.status != "waiting" or session.active_turn != turn.id:
+            if turn.status != "waiting" or (session.active_turn != turn.id and not detached):
                 raise HTTPException(409, "This exact task is no longer waiting for that reply.")
             pending = deferred(self.database, turn)
             fingerprint = pending_fingerprint(self.database, turn)

@@ -8,6 +8,7 @@ import logging
 from dataclasses import asdict, replace
 from typing import Any
 
+from app.connector_errors import ConnectorError
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
 from pydantic_ai.capabilities.abstract import WrapToolExecuteHandler
@@ -21,10 +22,13 @@ from temporalio.exceptions import ActivityError, ApplicationError
 
 from .browser_outcomes import BROWSER_OUTCOME, BROWSER_WRITES, BrowserNotDispatched, BrowserOutcomeUnknown
 from .connection_policy import read_only_tool
+from .connector_effects import CONNECTOR_OUTCOME, ConnectorEffect, connector_source, reservation
 from .contracts import RunScope
 from .database import Database
 from .effect_gate import EFFECT_GATE_VERSION, workflow_effect_lock
-from .models import Effect, now
+from .effect_identity import effect_identity
+from .failed_action_attempts import REVIEW_REQUIRED, unsettled_effect
+from .models import Effect, Session, now
 from .pr_publications import CreationReceipt, creation_receipt, persist_publication
 
 logger = logging.getLogger(__name__)
@@ -49,7 +53,9 @@ class PendingEffectError(PermissionError):
     """A new call was refused before dispatch; the earlier receipt stays pending."""
 
 
-def requires_receipt(tool: ToolDefinition) -> bool:
+def requires_receipt(tool: ToolDefinition, scope: RunScope | None = None) -> bool:
+    if scope is not None and connector_source(scope, tool.name) is not None:
+        return not read_only_tool(tool)
     if tool.name in SKILL_EFFECTS:
         return not workflow.in_workflow() or workflow.patched("moyai-skill-receipts-v1")
     if tool.name == "credentials_run":
@@ -66,7 +72,7 @@ def requires_receipt(tool: ToolDefinition) -> bool:
 
 
 def effect_id(ctx: RunContext[RunScope], call: ToolCallPart) -> str:
-    return hashlib.sha256(f"{ctx.deps.turn_id}:{ctx.run_id}:{call.tool_call_id}".encode()).hexdigest()
+    return effect_identity(ctx.deps.turn_id, ctx.run_id, call.tool_call_id)
 
 
 def browser_phase(database: Database, row: Effect) -> str | None:
@@ -85,6 +91,9 @@ async def claim_browser_dispatch(database: Database, scope: RunScope, identity: 
     """
     await database.authorize_scope(scope)
     async with database.sessions.begin() as db:
+        await db.execute(update(Session).where(Session.id == scope.session_id).values(
+            revision=Session.revision,
+        ))
         row = await db.get(Effect, identity)
         if row is None:
             raise BrowserNotDispatched("This browser call has no durable reservation. It did not execute.")
@@ -95,6 +104,10 @@ async def claim_browser_dispatch(database: Database, scope: RunScope, identity: 
             raise BrowserNotDispatched("This browser call does not own its durable reservation.")
         if row.state != "pending" or browser_phase(database, row) != "reserved":
             raise BrowserOutcomeUnknown("This browser call was already dispatched or settled. It will not be repeated.")
+        if await db.scalar(select(Effect.id).where(
+            Effect.session_id == scope.session_id, Effect.id != identity, unsettled_effect(),
+        )):
+            raise BrowserNotDispatched("An earlier action needs review. This browser action did not execute.")
         claimed = await db.scalar(update(Effect).where(
             Effect.id == identity, Effect.state == "pending", Effect.resolution == row.resolution,
         ).values(resolution=database.security.seal({"browser_phase": "dispatched"})).returning(Effect.id))
@@ -121,27 +134,44 @@ class EffectReceipts(AbstractCapability[RunScope]):
     @durable_operation("reserve")
     async def reserve(
         self, scope: RunScope, identity: str, name: str, args: dict[str, Any],
-        shell_readiness: bool = False,
+        shell_readiness: bool = False, connector: str | None = None,
     ) -> None:
         await self.database.authorize_scope(scope)
+        if connector != connector_source(scope, name):
+            raise PermissionError("The connector reservation does not match its selected source.")
         serialized = json.dumps(args, sort_keys=True, default=str)
         fingerprint = hashlib.sha256(f"{name}:{serialized}".encode()).hexdigest()
         try:
             async with self.database.sessions.begin() as db:
+                await db.execute(update(Session).where(Session.id == scope.session_id).values(
+                    revision=Session.revision,
+                ))
                 previous = await db.get(Effect, identity)
                 if previous:
+                    if (
+                        previous.session_id != scope.session_id or previous.turn_id != scope.turn_id
+                        or previous.actor_id != scope.actor_id or previous.tool_name != name
+                    ):
+                        raise PermissionError("The effect identity belongs to another operation.")
                     if previous.fingerprint != fingerprint:
                         raise ValueError("An effect identity cannot change its operation.")
-                    return
-                if await db.scalar(select(Effect.id).where(
-                    Effect.session_id == scope.session_id, Effect.state == "pending"
-                )):
+                unsettled = select(Effect.id).where(
+                    Effect.session_id == scope.session_id, unsettled_effect(),
+                )
+                if previous:
+                    unsettled = unsettled.where(Effect.state == REVIEW_REQUIRED)
+                if await db.scalar(unsettled):
                     raise PendingEffectError("An earlier action needs reconciliation before another write.")
+                if previous:
+                    return
                 db.add(Effect(
                     id=identity, session_id=scope.session_id, turn_id=scope.turn_id,
                     actor_id=scope.actor_id, tool_name=name,
                     arguments=self.database.security.seal(serialized), fingerprint=fingerprint,
+                    reconciliation_required=True if connector is not None else None,
                     resolution=(
+                        self.database.security.seal(reservation(connector))
+                        if connector is not None else
                         self.database.security.seal({"browser_phase": "reserved"})
                         if name in BROWSER_WRITES else
                         self.database.security.seal({"shell_phase": "reserved"})
@@ -155,6 +185,13 @@ class EffectReceipts(AbstractCapability[RunScope]):
     async def confirm(self, identity: str) -> None:
         # A received result is factual evidence even if Stop/revocation arrived meanwhile.
         await confirm_effect(self.database, identity)
+
+    @durable_operation("connector_refusal")
+    async def connector_refusal(self, scope: RunScope, identity: str, name: str) -> None:
+        await ConnectorEffect(self.database, scope, name, identity).refuse(ConnectorError(
+            "Execution authority changed before connector dispatch.",
+            code="access_changed", dispatched=False, origin="authority",
+        ), "startup")
 
     @durable_operation("browser_state")
     async def browser_state(self, identity: str) -> str | None:
@@ -192,7 +229,7 @@ class EffectReceipts(AbstractCapability[RunScope]):
                 metadata={**(tool.metadata or {}), SHELL_RECOVERY_VERSION: True},
             ) if tool.name == "shell" and (tool.metadata or {}).get(SHELL_READINESS_SUPPORTED) and (
                 not workflow.in_workflow() or workflow.patched(SHELL_RECOVERY_VERSION)
-            ) else replace(tool, sequential=True) if requires_receipt(tool) else tool
+            ) else replace(tool, sequential=True) if requires_receipt(tool, ctx.deps) else tool
             for tool in tool_defs
         ]
 
@@ -202,7 +239,7 @@ class EffectReceipts(AbstractCapability[RunScope]):
     ) -> Any:
         if (
             not workflow.in_workflow()
-            or not requires_receipt(tool_def)
+            or not requires_receipt(tool_def, ctx.deps)
             or not workflow.patched(EFFECT_GATE_VERSION)
         ):
             return await handler(args)
@@ -217,12 +254,14 @@ class EffectReceipts(AbstractCapability[RunScope]):
         self, ctx: RunContext[RunScope], *, call: ToolCallPart,
         tool_def: ToolDefinition, args: dict[str, Any],
     ) -> dict[str, Any]:
-        if requires_receipt(tool_def):
+        if requires_receipt(tool_def, ctx.deps):
             # A deferred native tool has not dispatched yet. ApprovalRequired is
             # enforced by the SDK before this hook once the tool is marked below.
             identity = effect_id(ctx, call)
             try:
-                if tool_def.name == "shell" and (tool_def.metadata or {}).get(SHELL_RECOVERY_VERSION):
+                if source := connector_source(ctx.deps, tool_def.name):
+                    await self.reserve(ctx.deps, identity, call.tool_name, args, connector=source)
+                elif tool_def.name == "shell" and (tool_def.metadata or {}).get(SHELL_RECOVERY_VERSION):
                     await self.reserve(ctx.deps, identity, call.tool_name, args, shell_readiness=True)
                 else:
                     await self.reserve(ctx.deps, identity, call.tool_name, args)
@@ -245,11 +284,24 @@ class EffectReceipts(AbstractCapability[RunScope]):
         self, ctx: RunContext[RunScope], *, call: ToolCallPart,
         tool_def: ToolDefinition, args: dict[str, Any], result: Any,
     ) -> Any:
+        if requires_receipt(tool_def, ctx.deps) and (source := connector_source(ctx.deps, tool_def.name)):
+            metadata = result.metadata if isinstance(result, ToolReturn) else None
+            outcome = metadata.get(CONNECTOR_OUTCOME) if isinstance(metadata, dict) else None
+            if outcome != {
+                "effect_id": effect_id(ctx, call), "source_id": source, "outcome": "confirmed",
+            }:
+                raise ToolFailed(
+                    "The connector returned no durable confirmation. Inspect its recorded outcome "
+                    "and report the incomplete action. Do not repeat it automatically."
+                )
+            # The host adapter committed confirmation before returning. A
+            # normal-looking failure payload cannot confirm a reserved write.
+            return result
         if tool_def.name in BROWSER_WRITES:
             surface = "desktop" if tool_def.name == "desktop_action" else "browser"
             outcome = (result.metadata or {}).get(BROWSER_OUTCOME) if isinstance(result, ToolReturn) else None
             if outcome in {"not_dispatched", "unknown"}:
-                guarded = requires_receipt(tool_def)
+                guarded = requires_receipt(tool_def, ctx.deps)
                 identity = effect_id(ctx, call)
                 if not guarded and outcome == "not_dispatched":
                     raise ToolFailed(str(result.return_value))
@@ -264,13 +316,13 @@ class EffectReceipts(AbstractCapability[RunScope]):
                     f"The {surface} outcome is uncertain. Use {surface}_read to inspect it and report "
                     "the failed attempt. Do not repeat the action automatically or ask the user to verify its outcome."
                 )
-            if requires_receipt(tool_def) and outcome != "completed":
+            if requires_receipt(tool_def, ctx.deps) and outcome != "completed":
                 # A missing/malformed result marker cannot attest success.
                 raise ToolFailed(
                     f"The {surface} result has no confirmed outcome. Inspect it and report the failed attempt. "
                     "Do not repeat the action automatically."
                 )
-        if requires_receipt(tool_def):
+        if requires_receipt(tool_def, ctx.deps):
             await self.confirm(effect_id(ctx, call))
             is_creation = (
                 call.tool_name.startswith("github_")
@@ -298,7 +350,7 @@ class EffectReceipts(AbstractCapability[RunScope]):
         tool_def: ToolDefinition, args: dict[str, Any], error: Exception,
     ) -> Any:
         cause = error.cause if isinstance(error, ActivityError) else None
-        if tool_def.name in BROWSER_WRITES and requires_receipt(tool_def):
+        if tool_def.name in BROWSER_WRITES and requires_receipt(tool_def, ctx.deps):
             surface = "desktop" if tool_def.name == "desktop_action" else "browser"
             identity = effect_id(ctx, call)
             if isinstance(cause, ApplicationError) and cause.type in {
@@ -315,10 +367,13 @@ class EffectReceipts(AbstractCapability[RunScope]):
                 "Do not repeat the action automatically or ask the user to verify its outcome."
             ) from error
         if (
-            requires_receipt(tool_def) and isinstance(cause, ApplicationError)
+            requires_receipt(tool_def, ctx.deps) and isinstance(cause, ApplicationError)
             and cause.type in {"MoyaiGuidanceChanged", "MoyaiPermissionDenied", "MoyaiMissingExecutionScope"}
         ):
             # Our inbound interceptor refused before calling the tool body. This
             # outcome is known, so it must not leave a false uncertainty barrier.
-            await self.confirm(effect_id(ctx, call))
+            if connector_source(ctx.deps, tool_def.name) is not None:
+                await self.connector_refusal(ctx.deps, effect_id(ctx, call), tool_def.name)
+            else:
+                await self.confirm(effect_id(ctx, call))
         raise error

@@ -121,8 +121,14 @@ def receipts(messages: Sequence[ModelMessage]) -> tuple[list[int], set[str]]:
 
 
 async def watch(db: AsyncSession, database: Database, scope: RunScope, child: str) -> None:
+    from .bot_coordinator_events import BotCoordinatorEvents
+    from .delegation import responsive_coordinator
+
     link = await db.get(DelegatedSession, child)
     assert link is not None
+    if responsive_coordinator(scope):
+        await BotCoordinatorEvents(database).watch(db, link, coalesce=scope.bot_progress_coalescing)
+        return
     identity = f"agent-watch:{link.parent_turn_id}:{child}"
     if await db.scalar(select(Event.id).where(Event.identity == identity)):
         return
@@ -173,8 +179,8 @@ class AgentMessages:
         from .delegation import resumed_agents
 
         return (
-            link.parent_session_id == scope.session_id and link.actor_id == scope.actor_id
-            and (link.parent_turn_id == scope.turn_id
+            link.actor_id == scope.actor_id
+            and ((link.parent_session_id == scope.session_id and link.parent_turn_id == scope.turn_id)
                  or (await resumed_agents(self.database, db, scope)).get(link.session_id) == link.parent_turn_id)
         )
 
@@ -218,6 +224,18 @@ class AgentMessages:
             # Match admission's actor -> session lock order. Concurrent retries
             # must recover the same receipt, including a lost reply before Stop.
             await db.execute(update(User).where(User.id == scope.actor_id).values(auth_version=User.auth_version))
+            bot_receipt = await db.scalar(select(Event).where(Event.identity == f"{identity}:receipt"))
+            if bot_receipt is not None:
+                saved = json.loads(database.security.unseal(bot_receipt.content))
+                if (
+                    bot_receipt.kind != "bot_child_send" or saved["fingerprint"] != fingerprint
+                    or saved["actor_id"] != scope.actor_id or saved["sender"] != scope.session_id
+                ):
+                    raise PermissionError("A message identity cannot change its sender or content.")
+                return {
+                    "message_id": saved["message_id"], "target": bot_receipt.session_id,
+                    "status": saved.get("status", "queued"),
+                }
             previous = await db.scalar(select(Event).where(Event.identity == identity))
             if previous is not None:
                 saved = json.loads(database.security.unseal(previous.content))
@@ -229,6 +247,11 @@ class AgentMessages:
                 return {"message_id": previous.id, "target": previous.session_id, "status": "queued"}
             await db.execute(update(Session).where(Session.id == scope.session_id).values(revision=Session.revision))
             await database.authorize_scope(scope, input_id=input_id, db=db)
+            if target == "parent":
+                from .bot_coordinator_events import BotCoordinatorEvents
+                admitted = await BotCoordinatorEvents(database).progress(db, scope, identity, message, fingerprint)
+                if admitted is not None:
+                    return admitted
             receiver = await self.target(db, scope, target)
             queued = await db.scalar(select(func.count()).select_from(Event).where(
                 Event.turn_id == receiver.id, Event.kind.in_([PENDING, SIGNALLED]),

@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import json
 import time
+from urllib.parse import urlencode
 
 import httpx
 import pytest
@@ -14,13 +15,13 @@ from test_bot_slack_installations import configure, installed, slack_sdk
 from moyai.api import create_app
 from moyai.bot_slack_contracts import BotSlackAction
 from moyai.bot_slack_events import BotSlackEvents
-from moyai.models import SlackInbox
+from moyai.models import SlackInbox, Turn
 
 __all__ = ["slack_sdk"]
 
 
 def signed(body, *, secret="synthetic-signing-secret", timestamp=None):
-    raw = json.dumps(body).encode()
+    raw = body if isinstance(body, bytes) else json.dumps(body).encode()
     stamp = str(int(time.time()) if timestamp is None else timestamp)
     signature = hmac.new(secret.encode(), b"v0:" + stamp.encode() + b":" + raw, hashlib.sha256).hexdigest()
     return raw, {"x-slack-request-timestamp": stamp, "x-slack-signature": "v0=" + signature}
@@ -75,6 +76,38 @@ async def test_retried_hook_is_durable_once_and_excluded_from_the_ordinary_pump(
     with pytest.raises(HTTPException) as refused:
         await ingress.receive(bot.bot_id, *signed(event(event_id="EvTEST02")))
     assert refused.value.status_code == 403
+
+
+@pytest.mark.parametrize(("change", "status"), [
+    ("none", 200), ("signature", 401), ("app", 403), ("workspace", 403), ("approval", 409),
+])
+async def test_review_button_acknowledges_navigation_without_consent_or_work(runtime, actor, slack_sdk, change, status):
+    bot = await installed(runtime, actor)
+    payload = {
+        "type": "block_actions", "api_app_id": "ATEST001", "team": {"id": "TLOCAL01"},
+        "user": {"id": "UOWNER01"}, "actions": [{"type": "button", "action_id": "moyai_review_bot_access"}],
+    }
+    if change == "app":
+        payload["api_app_id"] = "AOTHER01"
+    elif change == "workspace":
+        payload["team"]["id"] = "TOTHER01"
+    elif change == "approval":
+        payload["actions"][0]["action_id"] = "moyai_native_approve"
+    raw, headers = signed(
+        urlencode({"payload": json.dumps(payload)}).encode(),
+        secret="wrong" if change == "signature" else "synthetic-signing-secret",
+    )
+    headers["content-type"] = "application/x-www-form-urlencoded; charset=utf-8"
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=create_app(runtime, run_dispatcher=False)), base_url="http://test",
+    ) as client:
+        response = await client.post(f"/hooks/bots/{bot.bot_id}/slack", content=raw, headers=headers)
+    assert response.status_code == status
+    if status == 200:
+        assert response.json()["accepted"] is False
+    async with runtime.database.sessions() as db:
+        assert await db.scalar(select(func.count()).select_from(SlackInbox)) == 0
+        assert await db.scalar(select(func.count()).select_from(Turn)) == 0
 
 
 async def test_hook_body_is_bounded_while_streaming_before_parsing_or_installation_lookup(runtime):

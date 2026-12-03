@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from .contracts import NewMessage, RunScope
 from .delegation_models import DelegatedSession
+from .failed_action_attempts import unsettled_effect
 from .goal_models import Goal, GoalReceipt, GoalTurn
 from .models import Effect, Message, MessageSource, Session, Turn, TurnImage, User, now
 from .swarm_models import SwarmMember
@@ -336,6 +337,8 @@ class Goals:
         assert binding is not None
         binding.generated = generated
         if generated:
+            from .connector_budgets import inherit_source_budget
+            await inherit_source_budget(db, turn, goal.source_turn_id)
             await db.execute(update(Message).where(
                 Message.turn_id == turn.id, Message.role == "user",
             ).values(role="system", author_id=None, identity=f"goal:{turn.id}"))
@@ -388,7 +391,7 @@ class Goals:
                 await self.pause_continuation(db, goal, "The conversation was archived or deleted.")
                 return
             if not session.active_turn and await db.scalar(select(Effect.id).where(
-                Effect.session_id == session_id, Effect.state == "pending",
+                Effect.session_id == session_id, unsettled_effect(),
             ).limit(1)):
                 self.change(goal, "blocked", "An external action has an unconfirmed outcome. Resolve it before resuming.")
                 return

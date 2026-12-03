@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import socket
 from types import SimpleNamespace
 
 import pytest
@@ -23,6 +24,60 @@ from moyai.storage import encrypted_converter
 from moyai.worker import make_worker
 from moyai.worker_capacity import ActivityCapacity
 from moyai.workflow import TurnWorkflow
+
+
+async def test_offline_mcp_keeps_turn_running_and_replays_without_reconnecting(runtime, actor, monkeypatch):
+    with socket.socket() as refused:
+        refused.bind(("127.0.0.1", 0))
+        origin = f"http://127.0.0.1:{refused.getsockname()[1]}"
+        runtime.settings.mcp_allowed_origins = [origin]
+        async with runtime.database.sessions.begin() as db:
+            connection = Connection(
+                id=new_id(), owner_id=actor.id, kind="mcp", name="Offline source",
+                credential=runtime.security.seal("test-only"), read_only=True,
+                policy=json.dumps({
+                    "allowed_tools": ["read"], "mcp": {"url": f"{origin}/mcp"},
+                }),
+            )
+            db.add(connection)
+        name = f"mcp_{connection.id[:8]}_connection_unavailable"
+
+        async def stream(messages, info):
+            assert name in {tool.name for tool in info.function_tools}
+            results = [part for message in messages for part in message.parts
+                       if isinstance(part, ToolReturnPart) and part.tool_name == name]
+            if results:
+                assert "No fresh source result" in str(results[-1].content)
+                yield "The connected source is unavailable. Saved evidence is historical."
+            else:
+                yield {0: DeltaToolCall(name=name, json_args="{}", tool_call_id="source-status")}
+
+        runtime.models["test"].stream_function = stream
+        session = await runtime.database.create_session(actor, NewSession(visibility="private"))
+        turn = await runtime.admission.submit(actor, session.id, NewMessage(
+            prompt="Read the selected source.", request_key="offline-source", connections=[connection.id],
+        ))
+        await runtime.database.claim_next()
+        converter = encrypted_converter(runtime.security, runtime.objects)
+        async with await WorkflowEnvironment.start_local(
+            plugins=[PydanticAIPlugin()], data_converter=converter,
+        ) as environment:
+            runtime.client = environment.client
+            async with make_worker(runtime):
+                handle = await runtime.client.start_workflow(
+                    TurnWorkflow.run, turn.id, id=turn.workflow_id, task_queue=runtime.settings.temporal_queue,
+                )
+                assert (await asyncio.wait_for(handle.result(), 60))["status"] == "completed"
+                history = await handle.fetch_history()
+
+            def no_provider(*args, **kwargs):
+                raise AssertionError("Replay must use recorded discovery/status, not touch the source.")
+
+            monkeypatch.setattr("moyai.mcp_remote.remote_mcp_toolset", no_provider)
+            await Replayer(
+                interceptors=[ActivityCapacity()], workflows=[TurnWorkflow],
+                plugins=[PydanticAIPlugin()], data_converter=converter,
+            ).replay_workflow(history)
 
 
 @pytest.mark.parametrize(("operation", "reject_first"), [

@@ -4,6 +4,7 @@ import asyncio
 from dataclasses import replace
 from types import SimpleNamespace
 
+import httpx2
 import pytest
 from fastapi import HTTPException
 from pydantic import ValidationError
@@ -16,6 +17,7 @@ from pydantic_ai.toolsets import FunctionToolset
 from test_github_checkout_routing import catalog, selected
 from test_product_connections import bridge
 
+from moyai.connection_availability import FAILURE_METADATA
 from moyai.connection_catalog import ConnectionToolSearch, connection_search
 from moyai.connections import connection_tools
 from moyai.github_workflow_types import PublishBranch, WorkspacePublishBranch
@@ -80,6 +82,68 @@ async def test_one_definition_per_operation_across_selected_repositories(routed)
         assert len(f.discoveries) == 2
     finally:
         await tools.__aexit__(None, None, None)
+
+
+async def test_one_repository_outage_preserves_other_repository_and_local_tools(routed, monkeypatch):
+    f = routed
+    offline = f.ctx.deps.grants[0]
+    native = ProductGitHubToolset._native
+
+    async def source(adapter, *, write=False):
+        if adapter.grant.id == offline.id:
+            raise httpx2.ConnectError("private upstream address")
+        return await native(adapter, write=write)
+
+    monkeypatch.setattr(ProductGitHubToolset, "_native", source)
+    tools = await catalog(f.capability, f.ctx)
+    try:
+        definitions = await tools.get_tools(f.ctx)
+        name = f"github_{offline.id[:8]}_connection_unavailable"
+        assert {"github_get_file_contents", "github_create_branch", "github_publication_status", name} <= set(definitions)
+        status = definitions[name]
+        assert not status.tool_def.defer_loading
+        assert status.tool_def.metadata[FAILURE_METADATA]["source_id"] == offline.id
+        receipt = await tools.call_tool(name, {}, f.ctx, status)
+        assert receipt["code"] == "connection_unavailable"
+        assert "private upstream" not in str(receipt)
+    finally:
+        await tools.__aexit__(None, None, None)
+    # A canonical healthy catalog can span turns; an outage snapshot cannot.
+    monkeypatch.setattr(ProductGitHubToolset, "_native", native)
+    f.ctx = replace(f.ctx, deps=replace(f.ctx.deps, turn_id="recovered-turn"))
+    tools = await catalog(f.capability, f.ctx)
+    try:
+        definitions = await tools.get_tools(f.ctx)
+        assert name not in definitions and "github_get_file_contents" in definitions
+    finally:
+        await tools.__aexit__(None, None, None)
+
+
+@pytest.mark.parametrize("error", [
+    httpx2.ReadTimeout("private provider response"), PermissionError("revoked"), ValueError("programming error"),
+])
+async def test_routed_dispatch_translates_only_provider_failure_and_keeps_other_sources(routed, monkeypatch, error):
+    native = ProductGitHubToolset._native
+    failures = []
+
+    async def selected(adapter, *, write=False):
+        tools = await native(adapter, write=write)
+        if adapter.grant.policy["product"]["repository_id"] == 2:
+            async def call(*args, **kwargs):
+                failures.append(True)
+                raise error
+            monkeypatch.setattr(tools, "call_tool", call)
+        return tools
+
+    monkeypatch.setattr(ProductGitHubToolset, "_native", selected)
+    provider_failure = isinstance(error, httpx2.ReadTimeout)
+    with pytest.raises(ToolFailed if provider_failure else type(error)) as caught:
+        await invoke(routed, "github_get_file_contents", {"owner": "BerriAI", "repo": "moyai", "path": "README.md"})
+    if provider_failure:
+        assert "connection_unavailable" in str(caught.value)
+        assert "private provider" not in str(caught.value)
+    assert failures == [True]
+    assert await invoke(routed, "github_search_code", {"repository_id": 1, "query": "healthy"}) == {"items": []}
 
 
 async def test_reads_route_to_owner_repo_and_search_injects_only_requested_repository(bridge, routed, monkeypatch):

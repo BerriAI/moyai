@@ -84,7 +84,10 @@ class BotResources:
         policy = policy.model_copy(update={
             "allowed_tools": tools, "require_approval": policy.require_approval or row.require_approval,
         })
-        return replace(source, read_only=source.read_only or row.read_only, policy=policy.model_dump())
+        # A Slack account grant supplies knowledge, not a second sender
+        # identity. Bot messages use the per-bot outbox and destination policy.
+        # Re-resolving also fences historical writable grants at dispatch.
+        return replace(source, read_only=source.read_only or row.read_only or source.kind == "slack", policy=policy.model_dump())
 
     async def resolve(
         self, db: AsyncSession, bot_id: str, references: list[BotConnectionAuthority], *, audience: str = "web",
@@ -142,7 +145,7 @@ class BotResources:
         return BotConnectionAccess(
             id=row.id, bot_id=row.bot_id, connection_id=row.connection_id, name=row.name, kind=row.kind,
             giver_id=row.giver_id, giver_name=giver.display_name if giver else "Former member",
-            read_only=row.read_only, require_approval=row.require_approval,
+            read_only=row.read_only or row.kind == "slack", require_approval=row.require_approval,
             slack_allowed=row.slack_allowed is True,
             allowed_tools=json.loads(row.allowed_tools) if row.allowed_tools is not None else None,
             revision=row.revision, status=status, can_revoke=not row.revoked and (can_share or actor_id == row.giver_id),
@@ -186,6 +189,8 @@ class BotResources:
             if source.revision != body.connection_revision:
                 raise HTTPException(409, "The connection changed. Refresh and review its current access.")
             policy = ConnectionPolicy.model_validate(source.policy)
+            if source.kind == "slack" and not body.read_only:
+                raise HTTPException(422, "Slack account grants provide reads. Connect the bot's own Slack app to send messages.")
             if (source.read_only and not body.read_only) or (policy.require_approval and not body.require_approval):
                 raise HTTPException(422, "Bot access cannot relax the connection's existing restrictions.")
             if body.allowed_tools is not None and any(not policy.allows(name) for name in body.allowed_tools):

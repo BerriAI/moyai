@@ -134,6 +134,18 @@ class Turn(Base):
     accepted_at: Mapped[str | None] = mapped_column(String(40), nullable=True)
     created_at: Mapped[str] = mapped_column(String(40), default=now)
     finished_at: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    # Host-authored lineage for connector failure allowances. NULL is a fresh
+    # input (including historical rows); generated continuations inherit it.
+    connector_budget_root: Mapped[str | None] = mapped_column(String(36), nullable=True)
+
+
+class ConnectorBudget(Base):
+    """Bounded source failure/active-attempt accounting, never an execution queue."""
+
+    __tablename__ = "moyai_connector_budgets"
+    turn_id: Mapped[str] = mapped_column(ForeignKey("moyai_turns.id"), primary_key=True)
+    source_id: Mapped[str] = mapped_column(String(512), primary_key=True)
+    state: Mapped[str] = mapped_column(Text)
 
 
 class ProductTurnAuthority(Base):
@@ -350,3 +362,6 @@ class Effect(Base):
     resolution: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[str] = mapped_column(String(40), default=now)
     settled_at: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    # NULL preserves historical turn-scoped settlement. New connector writes
+    # remain unresolved until evidence settles them, even after their turn ends.
+    reconciliation_required: Mapped[bool | None] = mapped_column(Boolean, nullable=True)

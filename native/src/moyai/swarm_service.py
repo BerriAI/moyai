@@ -205,11 +205,14 @@ class SwarmService:
         self, db: AsyncSession, mission: SwarmMission, member: SwarmMember, actor: User,
         identity: str, prompt: str, *, attachments: list[str] | None = None,
     ) -> Turn:
-        return await self.database.admission.submit(actor, member.session_id, NewMessage(
+        turn = await self.database.admission.submit(actor, member.session_id, NewMessage(
             prompt="Host-generated swarm wake (not a new human instruction).\n" + prompt,
             request_key=f"swarm:{mission.generation}:{identity}",
             model=member.model, connections=json.loads(mission.connections), attachments=attachments or [],
         ), db=db, swarm_generated=True)
+        from .connector_budgets import inherit_source_budget
+        await inherit_source_budget(db, turn, mission.source_turn_id)
+        return turn
 
     async def admit(
         self, db: AsyncSession, actor: User, session_id: str, body: NewMessage,

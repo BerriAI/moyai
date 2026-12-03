@@ -1517,7 +1517,7 @@ export type AutomationApproval = {
 /**
  * AutomationDefinition
  */
-export type AutomationDefinition = {
+export type AutomationDefinitionInput = {
     /**
      * Attention Mode
      *
@@ -1626,6 +1626,120 @@ export type AutomationDefinition = {
      * Private definitions and runs are visible only to their owner. Fixed after creation.
      */
     visibility?: 'private' | 'shared';
+};
+
+/**
+ * AutomationDefinition
+ */
+export type AutomationDefinitionOutput = {
+    /**
+     * Attention Mode
+     *
+     * Discovery is one standing check of approved accounts for useful developments, without per-item reminders. Its prompt supplies private priorities to judgment and is never sent to the account-reading agent.
+     */
+    attention_mode: 'focused' | 'discovery';
+    /**
+     * Attention Sources
+     *
+     * Optional owner-approved starting locations for discovery. Omit to check account-native recent activity.
+     */
+    attention_sources: Array<AttentionSource>;
+    /**
+     * Bot Id
+     *
+     * Message this bot’s current web coordinator. Bot access controls apply; its current accounts, instructions and models supply execution authority. Fixed after creation.
+     */
+    bot_id: string | null;
+    /**
+     * Connection Ids
+     *
+     * Exact authorized connection IDs for new-chat runs. Existing-chat runs retain that chat’s selected accounts.
+     */
+    connection_ids: Array<string>;
+    /**
+     * Environment Id
+     *
+     * Reusable project environment id from automation_environments. Each run pins its active validated build. auto matches the repository, or the workspace default when no repository is set; none uses base tools.
+     */
+    environment_id: string;
+    /**
+     * Github Repository Id
+     */
+    github_repository_id: number | null;
+    /**
+     * Gitlab Project Id
+     */
+    gitlab_project_id: number | null;
+    /**
+     * Harness
+     */
+    harness: string;
+    /**
+     * Kind
+     *
+     * Attention checks read selected accounts and quietly decide whether to message the owner in their Dot chat. They cannot take external actions.
+     */
+    kind: 'task' | 'attention';
+    /**
+     * Max Runs Per Hour
+     */
+    max_runs_per_hour: number | null;
+    /**
+     * Metadata
+     */
+    metadata: {
+        [key: string]: string;
+    };
+    /**
+     * Mode
+     */
+    mode: 'modal' | 'demo';
+    /**
+     * Model
+     */
+    model: string;
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * Plugins
+     */
+    plugins: Array<'linear' | 'github' | 'gitlab' | 'slack' | 'notion'>;
+    /**
+     * Prompt
+     */
+    prompt: string;
+    /**
+     * Queue Events
+     */
+    queue_events: boolean;
+    /**
+     * Repo Url
+     */
+    repo_url: string;
+    /**
+     * Owner-authorized changes this automation and its workers may make to its own instructions or existing schedules. Enable only when the owner requests this. Other definition fields remain fixed.
+     */
+    self_management: SelfManagementOutput;
+    /**
+     * Session Id
+     *
+     * Continue an owned chat with matching visibility on every run, retaining its history and computer. Omit for a new chat each run.
+     */
+    session_id: string | null;
+    /**
+     * Triggers
+     *
+     * Every trigger must supply a stable id; do not generate different IDs on retries.
+     */
+    triggers: Array<TriggerOutput>;
+    /**
+     * Visibility
+     *
+     * Private definitions and runs are visible only to their owner. Fixed after creation.
+     */
+    visibility: 'private' | 'shared';
 };
 
 /**
@@ -2902,6 +3016,34 @@ export type BotChatRecord = {
 };
 
 /**
+ * BotConfigurationProposalLink
+ *
+ * Presentation only; each domain retains its own review and apply policy.
+ */
+export type BotConfigurationProposalLink = {
+    /**
+     * Bot Id
+     */
+    bot_id: string;
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Kind
+     */
+    kind: 'schedule' | 'peer_request';
+    /**
+     * Reason
+     */
+    reason: string;
+    /**
+     * State
+     */
+    state: 'pending' | 'applied' | 'declined' | 'cancelled' | 'stale';
+};
+
+/**
  * BotConnectionAccess
  */
 export type BotConnectionAccess = {
@@ -3234,6 +3376,7 @@ export type BotInboxItem = {
      * Bot Name
      */
     bot_name: string;
+    configuration_proposal: BotConfigurationProposalLink | null;
     /**
      * Created At
      */
@@ -3246,6 +3389,14 @@ export type BotInboxItem = {
      * Kind
      */
     kind: 'decision' | 'permission' | 'review_pr' | 'merge_pr' | 'report' | 'fyi';
+    /**
+     * Question Reason
+     */
+    question_reason: string | null;
+    /**
+     * Question State
+     */
+    question_state: 'settling' | 'pending' | 'answered' | 'expired' | 'cancelled' | 'stale' | null;
     /**
      * Revision
      */
@@ -3521,6 +3672,10 @@ export type BotOverviewItem = {
      */
     created_at: string;
     /**
+     * Pending Questions
+     */
+    pending_questions: number;
+    /**
      * Role
      */
     role: 'coordinator' | 'child';
@@ -3659,6 +3814,112 @@ export type BotPeerPendingPage = {
      * Next Before
      */
     next_before: string | null;
+};
+
+/**
+ * BotPeerProposal
+ */
+export type BotPeerProposal = {
+    /**
+     * Bot Id
+     */
+    bot_id: string;
+    /**
+     * Bot Revision
+     */
+    bot_revision: number;
+    /**
+     * Created At
+     */
+    created_at: string;
+    /**
+     * Expires At
+     */
+    expires_at: string;
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Reason
+     */
+    reason: string;
+    request: BotPeerProposalInput;
+    /**
+     * Request Revision
+     */
+    request_revision: number;
+    /**
+     * Requester Id
+     */
+    requester_id: string;
+    /**
+     * Resolved At
+     */
+    resolved_at: string | null;
+    /**
+     * Resolved By
+     */
+    resolved_by: string | null;
+    result: BotPeerRequestStatus | null;
+    /**
+     * Session Id
+     */
+    session_id: string;
+    /**
+     * State
+     */
+    state: 'pending' | 'applied' | 'declined' | 'cancelled' | 'stale';
+    /**
+     * Turn Id
+     */
+    turn_id: string;
+};
+
+/**
+ * BotPeerProposalDecision
+ */
+export type BotPeerProposalDecision = {
+    /**
+     * Acknowledge Audience
+     */
+    acknowledge_audience?: boolean;
+    /**
+     * Decision
+     */
+    decision: 'approve' | 'decline' | 'cancel';
+};
+
+/**
+ * BotPeerProposalInput
+ */
+export type BotPeerProposalInput = {
+    /**
+     * Action
+     */
+    action: 'request' | 'cancel';
+    /**
+     * Reason
+     */
+    reason?: string;
+    /**
+     * Target Bot Id
+     */
+    target_bot_id: string;
+};
+
+/**
+ * BotPeerProposalPage
+ */
+export type BotPeerProposalPage = {
+    /**
+     * Next Before
+     */
+    next_before: number | null;
+    /**
+     * Proposals
+     */
+    proposals: Array<BotPeerProposal>;
 };
 
 /**
@@ -4070,6 +4331,401 @@ export type BotPromiseView = {
 };
 
 /**
+ * BotQuestionCancelled
+ */
+export type BotQuestionCancelled = {
+    /**
+     * Cancelled
+     */
+    cancelled: true;
+    /**
+     * Turn Id
+     */
+    turn_id: string;
+};
+
+/**
+ * BotQuestionItem
+ */
+export type BotQuestionItem = {
+    /**
+     * Can Cancel
+     */
+    can_cancel: boolean;
+    /**
+     * Created At
+     */
+    created_at: string;
+    /**
+     * Deadline
+     */
+    deadline: string | null;
+    pending: PendingRequests | null;
+    /**
+     * Reason
+     */
+    reason: string | null;
+    /**
+     * Session Id
+     */
+    session_id: string;
+    /**
+     * State
+     */
+    state: 'settling' | 'pending' | 'answered' | 'expired' | 'cancelled' | 'stale';
+    /**
+     * Summary
+     */
+    summary: string;
+    /**
+     * Turn Id
+     */
+    turn_id: string;
+};
+
+/**
+ * BotQuestionPage
+ */
+export type BotQuestionPage = {
+    /**
+     * Has Questions
+     */
+    has_questions: boolean;
+    /**
+     * Items
+     */
+    items: Array<BotQuestionItem>;
+    /**
+     * Next Before
+     */
+    next_before: string | null;
+};
+
+/**
+ * BotScheduleCreate
+ */
+export type BotScheduleCreate = {
+    /**
+     * Action
+     */
+    action: 'create';
+    definition: AutomationDefinitionOutput;
+};
+
+/**
+ * BotScheduleDecision
+ */
+export type BotScheduleDecision = {
+    /**
+     * Decision
+     */
+    decision: 'approve' | 'decline' | 'cancel';
+};
+
+/**
+ * BotScheduleProposal
+ */
+export type BotScheduleProposal = {
+    /**
+     * Bot Id
+     */
+    bot_id: string;
+    /**
+     * Bot Revision
+     */
+    bot_revision: number;
+    /**
+     * Created At
+     */
+    created_at: string;
+    definition: ProductAutomationDefinition;
+    /**
+     * Expires At
+     */
+    expires_at: string;
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Reason
+     */
+    reason: string;
+    request: BotScheduleProposalInput;
+    /**
+     * Requester Id
+     */
+    requester_id: string;
+    /**
+     * Resolved At
+     */
+    resolved_at: string | null;
+    /**
+     * Resolved By
+     */
+    resolved_by: string | null;
+    result: ProductAutomationMutationResult | null;
+    /**
+     * Session Id
+     */
+    session_id: string;
+    /**
+     * State
+     */
+    state: 'pending' | 'applied' | 'declined' | 'cancelled' | 'stale';
+    /**
+     * Turn Id
+     */
+    turn_id: string;
+};
+
+/**
+ * BotScheduleProposalInput
+ */
+export type BotScheduleProposalInput = {
+    /**
+     * Intent
+     */
+    intent: ({
+        action: 'create';
+    } & BotScheduleCreate) | ({
+        action: 'update';
+    } & BotScheduleUpdate) | ({
+        action: 'enable' | 'pause' | 'retire';
+    } & BotScheduleStateChange);
+    /**
+     * Supersedes
+     */
+    supersedes: string | null;
+};
+
+/**
+ * BotScheduleProposalPage
+ */
+export type BotScheduleProposalPage = {
+    /**
+     * Next Before
+     */
+    next_before: number | null;
+    /**
+     * Proposals
+     */
+    proposals: Array<BotScheduleProposal>;
+};
+
+/**
+ * BotScheduleStateChange
+ */
+export type BotScheduleStateChange = {
+    /**
+     * Action
+     */
+    action: 'enable' | 'pause' | 'retire';
+    /**
+     * Automation Id
+     */
+    automation_id: string;
+    /**
+     * Revision
+     */
+    revision: number;
+};
+
+/**
+ * BotScheduleUpdate
+ */
+export type BotScheduleUpdate = {
+    /**
+     * Action
+     */
+    action: 'update';
+    /**
+     * Automation Id
+     */
+    automation_id: string;
+    definition: AutomationDefinitionOutput;
+    /**
+     * Revision
+     */
+    revision: number;
+};
+
+/**
+ * BotSecretAccess
+ */
+export type BotSecretAccess = {
+    /**
+     * Bot Id
+     */
+    bot_id: string;
+    /**
+     * Can Revoke
+     */
+    can_revoke: boolean;
+    /**
+     * Giver Id
+     */
+    giver_id: string;
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Label
+     */
+    label: string;
+    /**
+     * Revision
+     */
+    revision: number;
+    /**
+     * Slack Allowed
+     */
+    slack_allowed: boolean;
+    /**
+     * Status
+     */
+    status: 'available' | 'unavailable' | 'revoked';
+};
+
+/**
+ * BotSecretAccessPage
+ */
+export type BotSecretAccessPage = {
+    /**
+     * Items
+     */
+    items: Array<BotSecretAccess>;
+    /**
+     * Next Cursor
+     */
+    next_cursor: string | null;
+};
+
+/**
+ * BotSecretChangeDecision
+ */
+export type BotSecretChangeDecision = {
+    /**
+     * Acknowledge Access
+     */
+    acknowledge_access?: boolean;
+    /**
+     * Bot Revision
+     */
+    bot_revision: number;
+    /**
+     * Decision
+     */
+    decision: 'save' | 'decline';
+    /**
+     * Revision
+     */
+    revision: number;
+    /**
+     * Value
+     */
+    value?: null;
+};
+
+/**
+ * BotSecretChangeInput
+ */
+export type BotSecretChangeInput = {
+    /**
+     * Action
+     */
+    action: 'create' | 'replace' | 'remove';
+    /**
+     * Key
+     */
+    key: string;
+    /**
+     * Reason
+     */
+    reason: string;
+};
+
+/**
+ * BotSecretChangePage
+ */
+export type BotSecretChangePage = {
+    /**
+     * Items
+     */
+    items: Array<BotSecretChangeView>;
+    /**
+     * Next Cursor
+     */
+    next_cursor: number | null;
+};
+
+/**
+ * BotSecretChangeView
+ */
+export type BotSecretChangeView = {
+    /**
+     * Bot Id
+     */
+    bot_id: string;
+    /**
+     * Bot Name
+     */
+    bot_name: string;
+    /**
+     * Bot Revision
+     */
+    bot_revision: number;
+    /**
+     * Can Decide
+     */
+    can_decide: boolean;
+    /**
+     * Continuation
+     */
+    continuation: 'pending' | 'queued' | 'suppressed' | null;
+    /**
+     * Expires At
+     */
+    expires_at: string;
+    /**
+     * Id
+     */
+    id: number;
+    request: BotSecretChangeInput;
+    /**
+     * Revision
+     */
+    revision: number;
+    /**
+     * State
+     */
+    state: 'pending' | 'ready' | 'saved' | 'declined' | 'stale';
+    /**
+     * Status
+     */
+    status: string;
+};
+
+/**
+ * BotSecretChoice
+ */
+export type BotSecretChoice = {
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Label
+     */
+    label: string;
+    /**
+     * Revision
+     */
+    revision: number;
+};
+
+/**
  * BotSecretCreate
  */
 export type BotSecretCreate = {
@@ -4085,6 +4741,16 @@ export type BotSecretCreate = {
      * Request Key
      */
     request_key: string;
+};
+
+/**
+ * BotSecretGrantRevoke
+ */
+export type BotSecretGrantRevoke = {
+    /**
+     * Revision
+     */
+    revision: number;
 };
 
 /**
@@ -4149,6 +4815,119 @@ export type BotSecretReplace = {
      * Revision
      */
     revision: number;
+};
+
+/**
+ * BotSecretRequestDecision
+ */
+export type BotSecretRequestDecision = {
+    /**
+     * Acknowledge Access
+     */
+    acknowledge_access: boolean;
+    /**
+     * Bot Revision
+     */
+    bot_revision: number;
+    /**
+     * Revision
+     */
+    revision: number;
+    /**
+     * Secret Id
+     */
+    secret_id: string;
+    /**
+     * Secret Revision
+     */
+    secret_revision: number;
+    /**
+     * Slack Allowed
+     */
+    slack_allowed?: boolean;
+};
+
+/**
+ * BotSecretRequestDecline
+ */
+export type BotSecretRequestDecline = {
+    /**
+     * Revision
+     */
+    revision: number;
+};
+
+/**
+ * BotSecretRequestPage
+ */
+export type BotSecretRequestPage = {
+    /**
+     * Items
+     */
+    items: Array<BotSecretRequestView>;
+    /**
+     * Next Cursor
+     */
+    next_cursor: number | null;
+};
+
+/**
+ * BotSecretRequestView
+ */
+export type BotSecretRequestView = {
+    /**
+     * Bot Id
+     */
+    bot_id: string;
+    /**
+     * Bot Name
+     */
+    bot_name: string;
+    /**
+     * Bot Revision
+     */
+    bot_revision: number;
+    /**
+     * Can Decide
+     */
+    can_decide: boolean;
+    capability: Capability;
+    /**
+     * Choices
+     */
+    choices: Array<BotSecretChoice>;
+    /**
+     * Choices Truncated
+     */
+    choices_truncated: boolean;
+    /**
+     * Expires At
+     */
+    expires_at: string;
+    /**
+     * Id
+     */
+    id: number;
+    /**
+     * Reason
+     */
+    reason: string;
+    /**
+     * Revision
+     */
+    revision: number;
+    /**
+     * Slack Required
+     */
+    slack_required: boolean;
+    /**
+     * State
+     */
+    state: 'pending' | 'ready' | 'applied' | 'declined' | 'stale';
+    /**
+     * Status
+     */
+    status: string;
 };
 
 /**
@@ -4254,6 +5033,10 @@ export type BotSlackChannel = {
  * BotSlackChannelSelection
  */
 export type BotSlackChannelSelection = {
+    /**
+     * Acknowledge Channel Readers
+     */
+    acknowledge_channel_readers?: boolean;
     /**
      * Channel Ids
      */
@@ -4365,6 +5148,10 @@ export type BotSlackSetup = {
  */
 export type BotSlackView = {
     /**
+     * Accepted Channels
+     */
+    accepted_channels: Array<string>;
+    /**
      * App Id
      */
     app_id: string | null;
@@ -4384,6 +5171,10 @@ export type BotSlackView = {
      * Can Configure
      */
     can_configure: boolean;
+    /**
+     * Channel Acceptance Required
+     */
+    channel_acceptance_required: boolean;
     /**
      * Configured
      */
@@ -5154,6 +5945,10 @@ export type BotWorkItem = {
      */
     created_at: string;
     /**
+     * Pending Questions
+     */
+    pending_questions: number;
+    /**
      * Role
      */
     role: 'coordinator' | 'child';
@@ -5336,6 +6131,28 @@ export type CalendarHintReceipt = {
      * Received
      */
     received: boolean;
+};
+
+/**
+ * Capability
+ */
+export type Capability = {
+    /**
+     * Env Var
+     */
+    env_var?: string;
+    /**
+     * Format
+     */
+    format?: 'env' | 'file' | 'aws-sso';
+    /**
+     * Name
+     */
+    name?: string;
+    /**
+     * Provider
+     */
+    provider: 'fireworks' | 'openai' | 'anthropic' | 'together' | 'groq' | 'generic';
 };
 
 /**
@@ -6588,7 +7405,11 @@ export type EffectResolution = {
     /**
      * Outcome
      */
-    outcome: 'completed' | 'not_executed';
+    outcome: 'completed' | 'partially_completed' | 'not_executed';
+    /**
+     * Receipt Version
+     */
+    receipt_version?: string | null;
 };
 
 /**
@@ -6599,6 +7420,45 @@ export type EffectResolveResult = {
      * Recorded
      */
     recorded: boolean;
+};
+
+/**
+ * EffectReviewStatus
+ */
+export type EffectReviewStatus = {
+    /**
+     * Acknowledged Parts
+     */
+    acknowledged_parts: number;
+    /**
+     * Can Mark Not Executed
+     */
+    can_mark_not_executed: boolean;
+    /**
+     * Can Review
+     */
+    can_review: boolean;
+    /**
+     * Created At
+     */
+    created_at: string;
+    /**
+     * Escalation At
+     */
+    escalation_at: string;
+    /**
+     * Phase
+     */
+    phase: 'reserved' | 'dispatched' | 'unknown' | 'partial' | 'legacy';
+    /**
+     * Receipt Version
+     */
+    receipt_version: string;
+    recorded_evidence: JsonValue;
+    /**
+     * Status
+     */
+    status: 'in_progress' | 'needs_review' | 'escalated';
 };
 
 /**
@@ -8804,6 +9664,7 @@ export type PendingEffect = {
      * Id
      */
     id: string;
+    review: EffectReviewStatus | null;
     /**
      * Tool Name
      */
@@ -12157,7 +13018,7 @@ export type RoleEdit = {
  * Save
  */
 export type Save = {
-    definition: AutomationDefinition;
+    definition: AutomationDefinitionInput;
     /**
      * Request Key
      */
@@ -12421,6 +13282,7 @@ export type SessionEffect = {
      * Id
      */
     id: string;
+    review: EffectReviewStatus | null;
     /**
      * Tool Name
      */
@@ -14961,6 +15823,89 @@ export type BotPeerPendingPageWritable = {
 };
 
 /**
+ * BotQuestionItem
+ */
+export type BotQuestionItemWritable = {
+    /**
+     * Can Cancel
+     */
+    can_cancel: boolean;
+    /**
+     * Created At
+     */
+    created_at: string;
+    /**
+     * Deadline
+     */
+    deadline: string | null;
+    pending: PendingRequestsWritable | null;
+    /**
+     * Reason
+     */
+    reason: string | null;
+    /**
+     * Session Id
+     */
+    session_id: string;
+    /**
+     * State
+     */
+    state: 'settling' | 'pending' | 'answered' | 'expired' | 'cancelled' | 'stale';
+    /**
+     * Summary
+     */
+    summary: string;
+    /**
+     * Turn Id
+     */
+    turn_id: string;
+};
+
+/**
+ * BotQuestionPage
+ */
+export type BotQuestionPageWritable = {
+    /**
+     * Has Questions
+     */
+    has_questions: boolean;
+    /**
+     * Items
+     */
+    items: Array<BotQuestionItemWritable>;
+    /**
+     * Next Before
+     */
+    next_before: string | null;
+};
+
+/**
+ * BotSecretChangeDecision
+ */
+export type BotSecretChangeDecisionWritable = {
+    /**
+     * Acknowledge Access
+     */
+    acknowledge_access?: boolean;
+    /**
+     * Bot Revision
+     */
+    bot_revision: number;
+    /**
+     * Decision
+     */
+    decision: 'save' | 'decline';
+    /**
+     * Revision
+     */
+    revision: number;
+    /**
+     * Value
+     */
+    value?: string | null;
+};
+
+/**
  * BotSecretCreate
  */
 export type BotSecretCreateWritable = {
@@ -15711,7 +16656,7 @@ export type ListBotInboxData = {
         /**
          * View
          */
-        view?: 'open' | 'snoozed' | 'dismissed' | 'all';
+        view?: 'open' | 'snoozed' | 'dismissed' | 'closed' | 'all';
         /**
          * Before
          */
@@ -15775,6 +16720,228 @@ export type ListBotPeerAccessRequestsResponses = {
 };
 
 export type ListBotPeerAccessRequestsResponse = ListBotPeerAccessRequestsResponses[keyof ListBotPeerAccessRequestsResponses];
+
+export type GetBotSecretChangeData = {
+    body?: never;
+    path: {
+        /**
+         * Request Id
+         */
+        request_id: number;
+    };
+    query?: never;
+    url: '/api/bot-secret-changes/{request_id}';
+};
+
+export type GetBotSecretChangeErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type GetBotSecretChangeError = GetBotSecretChangeErrors[keyof GetBotSecretChangeErrors];
+
+export type GetBotSecretChangeResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotSecretChangeView;
+};
+
+export type GetBotSecretChangeResponse = GetBotSecretChangeResponses[keyof GetBotSecretChangeResponses];
+
+export type DecideBotSecretChangeData = {
+    body: BotSecretChangeDecisionWritable;
+    path: {
+        /**
+         * Request Id
+         */
+        request_id: number;
+    };
+    query?: never;
+    url: '/api/bot-secret-changes/{request_id}/decide';
+};
+
+export type DecideBotSecretChangeErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type DecideBotSecretChangeError = DecideBotSecretChangeErrors[keyof DecideBotSecretChangeErrors];
+
+export type DecideBotSecretChangeResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotSecretChangeView;
+};
+
+export type DecideBotSecretChangeResponse = DecideBotSecretChangeResponses[keyof DecideBotSecretChangeResponses];
+
+export type ListGivenBotSecretsData = {
+    body?: never;
+    path?: never;
+    query?: {
+        /**
+         * After
+         */
+        after?: string | null;
+        /**
+         * Limit
+         */
+        limit?: number;
+    };
+    url: '/api/bot-secret-grants/given';
+};
+
+export type ListGivenBotSecretsErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ListGivenBotSecretsError = ListGivenBotSecretsErrors[keyof ListGivenBotSecretsErrors];
+
+export type ListGivenBotSecretsResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotSecretAccessPage;
+};
+
+export type ListGivenBotSecretsResponse = ListGivenBotSecretsResponses[keyof ListGivenBotSecretsResponses];
+
+export type ListBotSecretRequestsData = {
+    body?: never;
+    path?: never;
+    query?: {
+        /**
+         * Before
+         */
+        before?: number | null;
+        /**
+         * Session Id
+         */
+        session_id?: string | null;
+        /**
+         * Limit
+         */
+        limit?: number;
+    };
+    url: '/api/bot-secret-requests';
+};
+
+export type ListBotSecretRequestsErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ListBotSecretRequestsError = ListBotSecretRequestsErrors[keyof ListBotSecretRequestsErrors];
+
+export type ListBotSecretRequestsResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotSecretRequestPage;
+};
+
+export type ListBotSecretRequestsResponse = ListBotSecretRequestsResponses[keyof ListBotSecretRequestsResponses];
+
+export type GetBotSecretRequestData = {
+    body?: never;
+    path: {
+        /**
+         * Request Id
+         */
+        request_id: number;
+    };
+    query?: never;
+    url: '/api/bot-secret-requests/{request_id}';
+};
+
+export type GetBotSecretRequestErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type GetBotSecretRequestError = GetBotSecretRequestErrors[keyof GetBotSecretRequestErrors];
+
+export type GetBotSecretRequestResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotSecretRequestView;
+};
+
+export type GetBotSecretRequestResponse = GetBotSecretRequestResponses[keyof GetBotSecretRequestResponses];
+
+export type DeclineBotRequestedSecretData = {
+    body: BotSecretRequestDecline;
+    path: {
+        /**
+         * Request Id
+         */
+        request_id: number;
+    };
+    query?: never;
+    url: '/api/bot-secret-requests/{request_id}/decline';
+};
+
+export type DeclineBotRequestedSecretErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type DeclineBotRequestedSecretError = DeclineBotRequestedSecretErrors[keyof DeclineBotRequestedSecretErrors];
+
+export type DeclineBotRequestedSecretResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotSecretRequestView;
+};
+
+export type DeclineBotRequestedSecretResponse = DeclineBotRequestedSecretResponses[keyof DeclineBotRequestedSecretResponses];
+
+export type GiveBotRequestedSecretData = {
+    body: BotSecretRequestDecision;
+    path: {
+        /**
+         * Request Id
+         */
+        request_id: number;
+    };
+    query?: never;
+    url: '/api/bot-secret-requests/{request_id}/give';
+};
+
+export type GiveBotRequestedSecretErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type GiveBotRequestedSecretError = GiveBotRequestedSecretErrors[keyof GiveBotRequestedSecretErrors];
+
+export type GiveBotRequestedSecretResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotSecretRequestView;
+};
+
+export type GiveBotRequestedSecretResponse = GiveBotRequestedSecretResponses[keyof GiveBotRequestedSecretResponses];
 
 export type ListBotTaskBoardsData = {
     body?: never;
@@ -16564,7 +17731,7 @@ export type GetBotInboxData = {
         /**
          * View
          */
-        view?: 'open' | 'snoozed' | 'dismissed' | 'all';
+        view?: 'open' | 'snoozed' | 'dismissed' | 'closed' | 'all';
         /**
          * Before
          */
@@ -16956,6 +18123,79 @@ export type DecideBotPeerAccessRequestResponses = {
 
 export type DecideBotPeerAccessRequestResponse = DecideBotPeerAccessRequestResponses[keyof DecideBotPeerAccessRequestResponses];
 
+export type ListBotPeerProposalsData = {
+    body?: never;
+    path: {
+        /**
+         * Bot Id
+         */
+        bot_id: string;
+    };
+    query?: {
+        /**
+         * Before
+         */
+        before?: number | null;
+        /**
+         * Limit
+         */
+        limit?: number;
+    };
+    url: '/api/bots/{bot_id}/peer-proposals';
+};
+
+export type ListBotPeerProposalsErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ListBotPeerProposalsError = ListBotPeerProposalsErrors[keyof ListBotPeerProposalsErrors];
+
+export type ListBotPeerProposalsResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotPeerProposalPage;
+};
+
+export type ListBotPeerProposalsResponse = ListBotPeerProposalsResponses[keyof ListBotPeerProposalsResponses];
+
+export type DecideBotPeerProposalData = {
+    body: BotPeerProposalDecision;
+    path: {
+        /**
+         * Bot Id
+         */
+        bot_id: string;
+        /**
+         * Proposal Id
+         */
+        proposal_id: string;
+    };
+    query?: never;
+    url: '/api/bots/{bot_id}/peer-proposals/{proposal_id}';
+};
+
+export type DecideBotPeerProposalErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type DecideBotPeerProposalError = DecideBotPeerProposalErrors[keyof DecideBotPeerProposalErrors];
+
+export type DecideBotPeerProposalResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotPeerProposal;
+};
+
+export type DecideBotPeerProposalResponse = DecideBotPeerProposalResponses[keyof DecideBotPeerProposalResponses];
+
 export type ListSentBotPeerRequestsData = {
     body?: never;
     path: {
@@ -17276,6 +18516,188 @@ export type RedateBotPromiseResponses = {
 };
 
 export type RedateBotPromiseResponse = RedateBotPromiseResponses[keyof RedateBotPromiseResponses];
+
+export type ListBotScheduleProposalsData = {
+    body?: never;
+    path: {
+        /**
+         * Bot Id
+         */
+        bot_id: string;
+    };
+    query?: {
+        /**
+         * Before
+         */
+        before?: number | null;
+        /**
+         * Limit
+         */
+        limit?: number;
+    };
+    url: '/api/bots/{bot_id}/schedule-proposals';
+};
+
+export type ListBotScheduleProposalsErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ListBotScheduleProposalsError = ListBotScheduleProposalsErrors[keyof ListBotScheduleProposalsErrors];
+
+export type ListBotScheduleProposalsResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotScheduleProposalPage;
+};
+
+export type ListBotScheduleProposalsResponse = ListBotScheduleProposalsResponses[keyof ListBotScheduleProposalsResponses];
+
+export type DecideBotScheduleProposalData = {
+    body: BotScheduleDecision;
+    path: {
+        /**
+         * Bot Id
+         */
+        bot_id: string;
+        /**
+         * Proposal Id
+         */
+        proposal_id: string;
+    };
+    query?: never;
+    url: '/api/bots/{bot_id}/schedule-proposals/{proposal_id}';
+};
+
+export type DecideBotScheduleProposalErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type DecideBotScheduleProposalError = DecideBotScheduleProposalErrors[keyof DecideBotScheduleProposalErrors];
+
+export type DecideBotScheduleProposalResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotScheduleProposal;
+};
+
+export type DecideBotScheduleProposalResponse = DecideBotScheduleProposalResponses[keyof DecideBotScheduleProposalResponses];
+
+export type ListBotSecretChangesData = {
+    body?: never;
+    path: {
+        /**
+         * Bot Id
+         */
+        bot_id: string;
+    };
+    query?: {
+        /**
+         * Before
+         */
+        before?: number | null;
+        /**
+         * Limit
+         */
+        limit?: number;
+        /**
+         * Session Id
+         */
+        session_id?: string | null;
+    };
+    url: '/api/bots/{bot_id}/secret-changes';
+};
+
+export type ListBotSecretChangesErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ListBotSecretChangesError = ListBotSecretChangesErrors[keyof ListBotSecretChangesErrors];
+
+export type ListBotSecretChangesResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotSecretChangePage;
+};
+
+export type ListBotSecretChangesResponse = ListBotSecretChangesResponses[keyof ListBotSecretChangesResponses];
+
+export type ListBotSecretGrantsData = {
+    body?: never;
+    path: {
+        /**
+         * Bot Id
+         */
+        bot_id: string;
+    };
+    query?: never;
+    url: '/api/bots/{bot_id}/secret-grants';
+};
+
+export type ListBotSecretGrantsErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ListBotSecretGrantsError = ListBotSecretGrantsErrors[keyof ListBotSecretGrantsErrors];
+
+export type ListBotSecretGrantsResponses = {
+    /**
+     * Response Listbotsecretgrants
+     *
+     * Successful Response
+     */
+    200: Array<BotSecretAccess>;
+};
+
+export type ListBotSecretGrantsResponse = ListBotSecretGrantsResponses[keyof ListBotSecretGrantsResponses];
+
+export type RevokeBotSecretGrantData = {
+    body: BotSecretGrantRevoke;
+    path: {
+        /**
+         * Bot Id
+         */
+        bot_id: string;
+        /**
+         * Grant Id
+         */
+        grant_id: string;
+    };
+    query?: never;
+    url: '/api/bots/{bot_id}/secret-grants/{grant_id}/revoke';
+};
+
+export type RevokeBotSecretGrantErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type RevokeBotSecretGrantError = RevokeBotSecretGrantErrors[keyof RevokeBotSecretGrantErrors];
+
+export type RevokeBotSecretGrantResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotSecretAccess;
+};
+
+export type RevokeBotSecretGrantResponse = RevokeBotSecretGrantResponses[keyof RevokeBotSecretGrantResponses];
 
 export type ListBotSecretsData = {
     body?: never;
@@ -22149,6 +23571,83 @@ export type GetPullRequestResponses = {
 };
 
 export type GetPullRequestResponse = GetPullRequestResponses[keyof GetPullRequestResponses];
+
+export type ListSessionBotQuestionsData = {
+    body?: never;
+    path: {
+        /**
+         * Session Id
+         */
+        session_id: string;
+    };
+    query?: {
+        /**
+         * View
+         */
+        view?: 'open' | 'closed' | 'all';
+        /**
+         * Before
+         */
+        before?: string | null;
+        /**
+         * Limit
+         */
+        limit?: number;
+    };
+    url: '/api/sessions/{session_id}/questions';
+};
+
+export type ListSessionBotQuestionsErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ListSessionBotQuestionsError = ListSessionBotQuestionsErrors[keyof ListSessionBotQuestionsErrors];
+
+export type ListSessionBotQuestionsResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotQuestionPage;
+};
+
+export type ListSessionBotQuestionsResponse = ListSessionBotQuestionsResponses[keyof ListSessionBotQuestionsResponses];
+
+export type CancelSessionBotQuestionData = {
+    body?: never;
+    path: {
+        /**
+         * Session Id
+         */
+        session_id: string;
+        /**
+         * Turn Id
+         */
+        turn_id: string;
+    };
+    query?: never;
+    url: '/api/sessions/{session_id}/questions/{turn_id}';
+};
+
+export type CancelSessionBotQuestionErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type CancelSessionBotQuestionError = CancelSessionBotQuestionErrors[keyof CancelSessionBotQuestionErrors];
+
+export type CancelSessionBotQuestionResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotQuestionCancelled;
+};
+
+export type CancelSessionBotQuestionResponse = CancelSessionBotQuestionResponses[keyof CancelSessionBotQuestionResponses];
 
 export type MarkSessionReadData = {
     body: ReadThrough;

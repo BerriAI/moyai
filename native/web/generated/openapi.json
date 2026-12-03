@@ -2694,7 +2694,7 @@
         "title": "AutomationApproval",
         "type": "object"
       },
-      "AutomationDefinition": {
+      "AutomationDefinition-Input": {
         "additionalProperties": false,
         "properties": {
           "attention_mode": {
@@ -2905,6 +2905,240 @@
           "name",
           "prompt",
           "triggers"
+        ],
+        "title": "AutomationDefinition",
+        "type": "object"
+      },
+      "AutomationDefinition-Output": {
+        "additionalProperties": false,
+        "properties": {
+          "attention_mode": {
+            "default": "focused",
+            "description": "Discovery is one standing check of approved accounts for useful developments, without per-item reminders. Its prompt supplies private priorities to judgment and is never sent to the account-reading agent.",
+            "enum": [
+              "focused",
+              "discovery"
+            ],
+            "title": "Attention Mode",
+            "type": "string"
+          },
+          "attention_sources": {
+            "description": "Optional owner-approved starting locations for discovery. Omit to check account-native recent activity.",
+            "items": {
+              "$ref": "#/components/schemas/AttentionSource"
+            },
+            "maxItems": 4,
+            "title": "Attention Sources",
+            "type": "array"
+          },
+          "bot_id": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Message this bot\u2019s current web coordinator. Bot access controls apply; its current accounts, instructions and models supply execution authority. Fixed after creation.",
+            "title": "Bot Id"
+          },
+          "connection_ids": {
+            "description": "Exact authorized connection IDs for new-chat runs. Existing-chat runs retain that chat\u2019s selected accounts.",
+            "items": {
+              "pattern": "^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$",
+              "type": "string"
+            },
+            "maxItems": 30,
+            "title": "Connection Ids",
+            "type": "array"
+          },
+          "environment_id": {
+            "default": "auto",
+            "description": "Reusable project environment id from automation_environments. Each run pins its active validated build. auto matches the repository, or the workspace default when no repository is set; none uses base tools.",
+            "pattern": "^(auto|none|[0-9a-f]{32})$",
+            "title": "Environment Id",
+            "type": "string"
+          },
+          "github_repository_id": {
+            "anyOf": [
+              {
+                "exclusiveMinimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Github Repository Id"
+          },
+          "gitlab_project_id": {
+            "anyOf": [
+              {
+                "exclusiveMinimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Gitlab Project Id"
+          },
+          "harness": {
+            "default": "hermes",
+            "maxLength": 80,
+            "minLength": 1,
+            "title": "Harness",
+            "type": "string"
+          },
+          "kind": {
+            "default": "task",
+            "description": "Attention checks read selected accounts and quietly decide whether to message the owner in their Dot chat. They cannot take external actions.",
+            "enum": [
+              "task",
+              "attention"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "max_runs_per_hour": {
+            "anyOf": [
+              {
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": 50,
+            "title": "Max Runs Per Hour"
+          },
+          "metadata": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "minLength": 1
+            },
+            "title": "Metadata",
+            "type": "object"
+          },
+          "mode": {
+            "default": "modal",
+            "enum": [
+              "modal",
+              "demo"
+            ],
+            "title": "Mode",
+            "type": "string"
+          },
+          "model": {
+            "default": "",
+            "maxLength": 120,
+            "title": "Model",
+            "type": "string"
+          },
+          "name": {
+            "maxLength": 100,
+            "minLength": 2,
+            "title": "Name",
+            "type": "string"
+          },
+          "plugins": {
+            "items": {
+              "enum": [
+                "linear",
+                "github",
+                "gitlab",
+                "slack",
+                "notion"
+              ],
+              "type": "string"
+            },
+            "maxItems": 5,
+            "title": "Plugins",
+            "type": "array"
+          },
+          "prompt": {
+            "maxLength": 500000,
+            "minLength": 3,
+            "title": "Prompt",
+            "type": "string"
+          },
+          "queue_events": {
+            "default": false,
+            "title": "Queue Events",
+            "type": "boolean"
+          },
+          "repo_url": {
+            "default": "",
+            "maxLength": 500,
+            "title": "Repo Url",
+            "type": "string"
+          },
+          "self_management": {
+            "$ref": "#/components/schemas/SelfManagement-Output",
+            "description": "Owner-authorized changes this automation and its workers may make to its own instructions or existing schedules. Enable only when the owner requests this. Other definition fields remain fixed."
+          },
+          "session_id": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Continue an owned chat with matching visibility on every run, retaining its history and computer. Omit for a new chat each run.",
+            "title": "Session Id"
+          },
+          "triggers": {
+            "description": "Every trigger must supply a stable id; do not generate different IDs on retries.",
+            "items": {
+              "$ref": "#/components/schemas/Trigger-Output"
+            },
+            "maxItems": 16,
+            "minItems": 1,
+            "title": "Triggers",
+            "type": "array"
+          },
+          "visibility": {
+            "default": "shared",
+            "description": "Private definitions and runs are visible only to their owner. Fixed after creation.",
+            "enum": [
+              "private",
+              "shared"
+            ],
+            "title": "Visibility",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "prompt",
+          "kind",
+          "attention_mode",
+          "attention_sources",
+          "visibility",
+          "connection_ids",
+          "session_id",
+          "bot_id",
+          "triggers",
+          "max_runs_per_hour",
+          "queue_events",
+          "metadata",
+          "self_management",
+          "repo_url",
+          "github_repository_id",
+          "gitlab_project_id",
+          "environment_id",
+          "plugins",
+          "model",
+          "harness",
+          "mode"
         ],
         "title": "AutomationDefinition",
         "type": "object"
@@ -5393,6 +5627,52 @@
         "title": "BotChatRecord",
         "type": "object"
       },
+      "BotConfigurationProposalLink": {
+        "additionalProperties": false,
+        "description": "Presentation only; each domain retains its own review and apply policy.",
+        "properties": {
+          "bot_id": {
+            "title": "Bot Id",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "schedule",
+              "peer_request"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "reason": {
+            "title": "Reason",
+            "type": "string"
+          },
+          "state": {
+            "enum": [
+              "pending",
+              "applied",
+              "declined",
+              "cancelled",
+              "stale"
+            ],
+            "title": "State",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "id",
+          "bot_id",
+          "state",
+          "reason"
+        ],
+        "title": "BotConfigurationProposalLink",
+        "type": "object"
+      },
       "BotConnectionAccess": {
         "additionalProperties": false,
         "properties": {
@@ -5941,6 +6221,16 @@
             "title": "Bot Name",
             "type": "string"
           },
+          "configuration_proposal": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BotConfigurationProposalLink"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "created_at": {
             "title": "Created At",
             "type": "string"
@@ -5960,6 +6250,36 @@
             ],
             "title": "Kind",
             "type": "string"
+          },
+          "question_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Question Reason"
+          },
+          "question_state": {
+            "anyOf": [
+              {
+                "enum": [
+                  "settling",
+                  "pending",
+                  "answered",
+                  "expired",
+                  "cancelled",
+                  "stale"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Question State"
           },
           "revision": {
             "title": "Revision",
@@ -6038,7 +6358,10 @@
           "created_at",
           "state",
           "revision",
-          "snoozed_until"
+          "snoozed_until",
+          "question_state",
+          "question_reason",
+          "configuration_proposal"
         ],
         "title": "BotInboxItem",
         "type": "object"
@@ -6428,6 +6751,11 @@
             "title": "Created At",
             "type": "string"
           },
+          "pending_questions": {
+            "default": 0,
+            "title": "Pending Questions",
+            "type": "integer"
+          },
           "role": {
             "enum": [
               "coordinator",
@@ -6471,6 +6799,7 @@
           "status",
           "created_at",
           "updated_at",
+          "pending_questions",
           "bot_id",
           "bot_name",
           "bot_avatar"
@@ -6671,6 +7000,199 @@
           "next_before"
         ],
         "title": "BotPeerPendingPage",
+        "type": "object"
+      },
+      "BotPeerProposal": {
+        "additionalProperties": false,
+        "properties": {
+          "bot_id": {
+            "title": "Bot Id",
+            "type": "string"
+          },
+          "bot_revision": {
+            "title": "Bot Revision",
+            "type": "integer"
+          },
+          "created_at": {
+            "title": "Created At",
+            "type": "string"
+          },
+          "expires_at": {
+            "title": "Expires At",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "reason": {
+            "title": "Reason",
+            "type": "string"
+          },
+          "request": {
+            "$ref": "#/components/schemas/BotPeerProposalInput"
+          },
+          "request_revision": {
+            "title": "Request Revision",
+            "type": "integer"
+          },
+          "requester_id": {
+            "title": "Requester Id",
+            "type": "string"
+          },
+          "resolved_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resolved At"
+          },
+          "resolved_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resolved By"
+          },
+          "result": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BotPeerRequestStatus"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "state": {
+            "enum": [
+              "pending",
+              "applied",
+              "declined",
+              "cancelled",
+              "stale"
+            ],
+            "title": "State",
+            "type": "string"
+          },
+          "turn_id": {
+            "title": "Turn Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "bot_id",
+          "state",
+          "reason",
+          "request",
+          "request_revision",
+          "bot_revision",
+          "session_id",
+          "turn_id",
+          "requester_id",
+          "created_at",
+          "expires_at",
+          "resolved_at",
+          "resolved_by",
+          "result"
+        ],
+        "title": "BotPeerProposal",
+        "type": "object"
+      },
+      "BotPeerProposalDecision": {
+        "additionalProperties": false,
+        "properties": {
+          "acknowledge_audience": {
+            "default": false,
+            "title": "Acknowledge Audience",
+            "type": "boolean"
+          },
+          "decision": {
+            "enum": [
+              "approve",
+              "decline",
+              "cancel"
+            ],
+            "title": "Decision",
+            "type": "string"
+          }
+        },
+        "required": [
+          "decision"
+        ],
+        "title": "BotPeerProposalDecision",
+        "type": "object"
+      },
+      "BotPeerProposalInput": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "request",
+              "cancel"
+            ],
+            "title": "Action",
+            "type": "string"
+          },
+          "reason": {
+            "default": "",
+            "maxLength": 1000,
+            "title": "Reason",
+            "type": "string"
+          },
+          "target_bot_id": {
+            "format": "uuid",
+            "title": "Target Bot Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "target_bot_id",
+          "action"
+        ],
+        "title": "BotPeerProposalInput",
+        "type": "object"
+      },
+      "BotPeerProposalPage": {
+        "additionalProperties": false,
+        "properties": {
+          "next_before": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Before"
+          },
+          "proposals": {
+            "items": {
+              "$ref": "#/components/schemas/BotPeerProposal"
+            },
+            "title": "Proposals",
+            "type": "array"
+          }
+        },
+        "required": [
+          "proposals",
+          "next_before"
+        ],
+        "title": "BotPeerProposalPage",
         "type": "object"
       },
       "BotPeerRemove": {
@@ -7305,6 +7827,725 @@
         "title": "BotPromiseView",
         "type": "object"
       },
+      "BotQuestionCancelled": {
+        "properties": {
+          "cancelled": {
+            "const": true,
+            "default": true,
+            "title": "Cancelled",
+            "type": "boolean"
+          },
+          "turn_id": {
+            "title": "Turn Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "turn_id",
+          "cancelled"
+        ],
+        "title": "BotQuestionCancelled",
+        "type": "object"
+      },
+      "BotQuestionItem": {
+        "properties": {
+          "can_cancel": {
+            "title": "Can Cancel",
+            "type": "boolean"
+          },
+          "created_at": {
+            "title": "Created At",
+            "type": "string"
+          },
+          "deadline": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Deadline"
+          },
+          "pending": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PendingRequests"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "state": {
+            "enum": [
+              "settling",
+              "pending",
+              "answered",
+              "expired",
+              "cancelled",
+              "stale"
+            ],
+            "title": "State",
+            "type": "string"
+          },
+          "summary": {
+            "title": "Summary",
+            "type": "string"
+          },
+          "turn_id": {
+            "title": "Turn Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "turn_id",
+          "session_id",
+          "created_at",
+          "state",
+          "summary",
+          "reason",
+          "pending",
+          "can_cancel",
+          "deadline"
+        ],
+        "title": "BotQuestionItem",
+        "type": "object"
+      },
+      "BotQuestionPage": {
+        "properties": {
+          "has_questions": {
+            "title": "Has Questions",
+            "type": "boolean"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/BotQuestionItem"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "next_before": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Before"
+          }
+        },
+        "required": [
+          "items",
+          "next_before",
+          "has_questions"
+        ],
+        "title": "BotQuestionPage",
+        "type": "object"
+      },
+      "BotScheduleCreate": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "const": "create",
+            "title": "Action",
+            "type": "string"
+          },
+          "definition": {
+            "$ref": "#/components/schemas/AutomationDefinition-Output"
+          }
+        },
+        "required": [
+          "action",
+          "definition"
+        ],
+        "title": "BotScheduleCreate",
+        "type": "object"
+      },
+      "BotScheduleDecision": {
+        "additionalProperties": false,
+        "properties": {
+          "decision": {
+            "enum": [
+              "approve",
+              "decline",
+              "cancel"
+            ],
+            "title": "Decision",
+            "type": "string"
+          }
+        },
+        "required": [
+          "decision"
+        ],
+        "title": "BotScheduleDecision",
+        "type": "object"
+      },
+      "BotScheduleProposal": {
+        "additionalProperties": false,
+        "properties": {
+          "bot_id": {
+            "title": "Bot Id",
+            "type": "string"
+          },
+          "bot_revision": {
+            "title": "Bot Revision",
+            "type": "integer"
+          },
+          "created_at": {
+            "title": "Created At",
+            "type": "string"
+          },
+          "definition": {
+            "$ref": "#/components/schemas/ProductAutomationDefinition"
+          },
+          "expires_at": {
+            "title": "Expires At",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "reason": {
+            "title": "Reason",
+            "type": "string"
+          },
+          "request": {
+            "$ref": "#/components/schemas/BotScheduleProposalInput"
+          },
+          "requester_id": {
+            "title": "Requester Id",
+            "type": "string"
+          },
+          "resolved_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resolved At"
+          },
+          "resolved_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resolved By"
+          },
+          "result": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProductAutomationMutationResult"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "state": {
+            "enum": [
+              "pending",
+              "applied",
+              "declined",
+              "cancelled",
+              "stale"
+            ],
+            "title": "State",
+            "type": "string"
+          },
+          "turn_id": {
+            "title": "Turn Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "bot_id",
+          "state",
+          "reason",
+          "request",
+          "definition",
+          "bot_revision",
+          "session_id",
+          "turn_id",
+          "requester_id",
+          "created_at",
+          "expires_at",
+          "resolved_at",
+          "resolved_by",
+          "result"
+        ],
+        "title": "BotScheduleProposal",
+        "type": "object"
+      },
+      "BotScheduleProposalInput": {
+        "additionalProperties": false,
+        "properties": {
+          "intent": {
+            "discriminator": {
+              "mapping": {
+                "create": "#/components/schemas/BotScheduleCreate",
+                "enable": "#/components/schemas/BotScheduleStateChange",
+                "pause": "#/components/schemas/BotScheduleStateChange",
+                "retire": "#/components/schemas/BotScheduleStateChange",
+                "update": "#/components/schemas/BotScheduleUpdate"
+              },
+              "propertyName": "action"
+            },
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/BotScheduleCreate"
+              },
+              {
+                "$ref": "#/components/schemas/BotScheduleUpdate"
+              },
+              {
+                "$ref": "#/components/schemas/BotScheduleStateChange"
+              }
+            ],
+            "title": "Intent"
+          },
+          "supersedes": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Supersedes"
+          }
+        },
+        "required": [
+          "intent",
+          "supersedes"
+        ],
+        "title": "BotScheduleProposalInput",
+        "type": "object"
+      },
+      "BotScheduleProposalPage": {
+        "additionalProperties": false,
+        "properties": {
+          "next_before": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Before"
+          },
+          "proposals": {
+            "items": {
+              "$ref": "#/components/schemas/BotScheduleProposal"
+            },
+            "title": "Proposals",
+            "type": "array"
+          }
+        },
+        "required": [
+          "proposals",
+          "next_before"
+        ],
+        "title": "BotScheduleProposalPage",
+        "type": "object"
+      },
+      "BotScheduleStateChange": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "enable",
+              "pause",
+              "retire"
+            ],
+            "title": "Action",
+            "type": "string"
+          },
+          "automation_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "title": "Automation Id",
+            "type": "string"
+          },
+          "revision": {
+            "minimum": 1.0,
+            "title": "Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "action",
+          "automation_id",
+          "revision"
+        ],
+        "title": "BotScheduleStateChange",
+        "type": "object"
+      },
+      "BotScheduleUpdate": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "const": "update",
+            "title": "Action",
+            "type": "string"
+          },
+          "automation_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "title": "Automation Id",
+            "type": "string"
+          },
+          "definition": {
+            "$ref": "#/components/schemas/AutomationDefinition-Output"
+          },
+          "revision": {
+            "minimum": 1.0,
+            "title": "Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "action",
+          "automation_id",
+          "revision",
+          "definition"
+        ],
+        "title": "BotScheduleUpdate",
+        "type": "object"
+      },
+      "BotSecretAccess": {
+        "additionalProperties": false,
+        "properties": {
+          "bot_id": {
+            "title": "Bot Id",
+            "type": "string"
+          },
+          "can_revoke": {
+            "title": "Can Revoke",
+            "type": "boolean"
+          },
+          "giver_id": {
+            "title": "Giver Id",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          },
+          "slack_allowed": {
+            "title": "Slack Allowed",
+            "type": "boolean"
+          },
+          "status": {
+            "enum": [
+              "available",
+              "unavailable",
+              "revoked"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "bot_id",
+          "label",
+          "giver_id",
+          "revision",
+          "status",
+          "slack_allowed",
+          "can_revoke"
+        ],
+        "title": "BotSecretAccess",
+        "type": "object"
+      },
+      "BotSecretAccessPage": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/BotSecretAccess"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          }
+        },
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "title": "BotSecretAccessPage",
+        "type": "object"
+      },
+      "BotSecretChangeDecision": {
+        "additionalProperties": false,
+        "properties": {
+          "acknowledge_access": {
+            "default": false,
+            "title": "Acknowledge Access",
+            "type": "boolean"
+          },
+          "bot_revision": {
+            "minimum": 1.0,
+            "title": "Bot Revision",
+            "type": "integer"
+          },
+          "decision": {
+            "enum": [
+              "save",
+              "decline"
+            ],
+            "title": "Decision",
+            "type": "string"
+          },
+          "revision": {
+            "minimum": 1.0,
+            "title": "Revision",
+            "type": "integer"
+          },
+          "value": {
+            "anyOf": [
+              {
+                "format": "password",
+                "maxLength": 32768,
+                "minLength": 1,
+                "type": "string",
+                "writeOnly": true
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Value"
+          }
+        },
+        "required": [
+          "revision",
+          "bot_revision",
+          "decision"
+        ],
+        "title": "BotSecretChangeDecision",
+        "type": "object"
+      },
+      "BotSecretChangeInput": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "create",
+              "replace",
+              "remove"
+            ],
+            "title": "Action",
+            "type": "string"
+          },
+          "key": {
+            "pattern": "^[A-Z][A-Z0-9_]{0,63}$",
+            "title": "Key",
+            "type": "string"
+          },
+          "reason": {
+            "maxLength": 2000,
+            "minLength": 1,
+            "title": "Reason",
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "action",
+          "reason"
+        ],
+        "title": "BotSecretChangeInput",
+        "type": "object"
+      },
+      "BotSecretChangePage": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/BotSecretChangeView"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          }
+        },
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "title": "BotSecretChangePage",
+        "type": "object"
+      },
+      "BotSecretChangeView": {
+        "additionalProperties": false,
+        "properties": {
+          "bot_id": {
+            "title": "Bot Id",
+            "type": "string"
+          },
+          "bot_name": {
+            "title": "Bot Name",
+            "type": "string"
+          },
+          "bot_revision": {
+            "title": "Bot Revision",
+            "type": "integer"
+          },
+          "can_decide": {
+            "title": "Can Decide",
+            "type": "boolean"
+          },
+          "continuation": {
+            "anyOf": [
+              {
+                "enum": [
+                  "pending",
+                  "queued",
+                  "suppressed"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Continuation"
+          },
+          "expires_at": {
+            "title": "Expires At",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "integer"
+          },
+          "request": {
+            "$ref": "#/components/schemas/BotSecretChangeInput"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          },
+          "state": {
+            "enum": [
+              "pending",
+              "ready",
+              "saved",
+              "declined",
+              "stale"
+            ],
+            "title": "State",
+            "type": "string"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "bot_id",
+          "bot_name",
+          "revision",
+          "bot_revision",
+          "request",
+          "state",
+          "status",
+          "expires_at",
+          "can_decide",
+          "continuation"
+        ],
+        "title": "BotSecretChangeView",
+        "type": "object"
+      },
+      "BotSecretChoice": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "label",
+          "revision"
+        ],
+        "title": "BotSecretChoice",
+        "type": "object"
+      },
       "BotSecretCreate": {
         "additionalProperties": false,
         "properties": {
@@ -7333,12 +8574,27 @@
           }
         },
         "required": [
+          "key",
           "bot_revision",
           "request_key",
-          "key",
           "value"
         ],
         "title": "BotSecretCreate",
+        "type": "object"
+      },
+      "BotSecretGrantRevoke": {
+        "additionalProperties": false,
+        "properties": {
+          "revision": {
+            "minimum": 1.0,
+            "title": "Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "revision"
+        ],
+        "title": "BotSecretGrantRevoke",
         "type": "object"
       },
       "BotSecretMetadata": {
@@ -7439,6 +8695,182 @@
           "value"
         ],
         "title": "BotSecretReplace",
+        "type": "object"
+      },
+      "BotSecretRequestDecision": {
+        "additionalProperties": false,
+        "properties": {
+          "acknowledge_access": {
+            "title": "Acknowledge Access",
+            "type": "boolean"
+          },
+          "bot_revision": {
+            "minimum": 1.0,
+            "title": "Bot Revision",
+            "type": "integer"
+          },
+          "revision": {
+            "minimum": 1.0,
+            "title": "Revision",
+            "type": "integer"
+          },
+          "secret_id": {
+            "maxLength": 36,
+            "minLength": 1,
+            "title": "Secret Id",
+            "type": "string"
+          },
+          "secret_revision": {
+            "minimum": 1.0,
+            "title": "Secret Revision",
+            "type": "integer"
+          },
+          "slack_allowed": {
+            "default": false,
+            "title": "Slack Allowed",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "revision",
+          "bot_revision",
+          "secret_id",
+          "secret_revision",
+          "acknowledge_access"
+        ],
+        "title": "BotSecretRequestDecision",
+        "type": "object"
+      },
+      "BotSecretRequestDecline": {
+        "additionalProperties": false,
+        "properties": {
+          "revision": {
+            "minimum": 1.0,
+            "title": "Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "revision"
+        ],
+        "title": "BotSecretRequestDecline",
+        "type": "object"
+      },
+      "BotSecretRequestPage": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/BotSecretRequestView"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          }
+        },
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "title": "BotSecretRequestPage",
+        "type": "object"
+      },
+      "BotSecretRequestView": {
+        "additionalProperties": false,
+        "properties": {
+          "bot_id": {
+            "title": "Bot Id",
+            "type": "string"
+          },
+          "bot_name": {
+            "title": "Bot Name",
+            "type": "string"
+          },
+          "bot_revision": {
+            "title": "Bot Revision",
+            "type": "integer"
+          },
+          "can_decide": {
+            "title": "Can Decide",
+            "type": "boolean"
+          },
+          "capability": {
+            "$ref": "#/components/schemas/Capability"
+          },
+          "choices": {
+            "items": {
+              "$ref": "#/components/schemas/BotSecretChoice"
+            },
+            "title": "Choices",
+            "type": "array"
+          },
+          "choices_truncated": {
+            "title": "Choices Truncated",
+            "type": "boolean"
+          },
+          "expires_at": {
+            "title": "Expires At",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "integer"
+          },
+          "reason": {
+            "title": "Reason",
+            "type": "string"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          },
+          "slack_required": {
+            "title": "Slack Required",
+            "type": "boolean"
+          },
+          "state": {
+            "enum": [
+              "pending",
+              "ready",
+              "applied",
+              "declined",
+              "stale"
+            ],
+            "title": "State",
+            "type": "string"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "bot_id",
+          "bot_name",
+          "bot_revision",
+          "revision",
+          "state",
+          "capability",
+          "reason",
+          "status",
+          "expires_at",
+          "slack_required",
+          "can_decide",
+          "choices",
+          "choices_truncated"
+        ],
+        "title": "BotSecretRequestView",
         "type": "object"
       },
       "BotSecretsInventory": {
@@ -7593,6 +9025,11 @@
       "BotSlackChannelSelection": {
         "additionalProperties": false,
         "properties": {
+          "acknowledge_channel_readers": {
+            "default": false,
+            "title": "Acknowledge Channel Readers",
+            "type": "boolean"
+          },
           "channel_ids": {
             "items": {
               "type": "string"
@@ -7791,6 +9228,13 @@
       "BotSlackView": {
         "additionalProperties": false,
         "properties": {
+          "accepted_channels": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Accepted Channels",
+            "type": "array"
+          },
           "app_id": {
             "anyOf": [
               {
@@ -7823,6 +9267,11 @@
           },
           "can_configure": {
             "title": "Can Configure",
+            "type": "boolean"
+          },
+          "channel_acceptance_required": {
+            "default": false,
+            "title": "Channel Acceptance Required",
             "type": "boolean"
           },
           "configured": {
@@ -7904,6 +9353,8 @@
           "team_name",
           "bot_user_id",
           "selected_channels",
+          "channel_acceptance_required",
+          "accepted_channels",
           "sender_policy",
           "organization_policy_available",
           "provisioning"
@@ -9219,6 +10670,11 @@
             "title": "Created At",
             "type": "string"
           },
+          "pending_questions": {
+            "default": 0,
+            "title": "Pending Questions",
+            "type": "integer"
+          },
           "role": {
             "enum": [
               "coordinator",
@@ -9261,7 +10717,8 @@
           "role",
           "status",
           "created_at",
-          "updated_at"
+          "updated_at",
+          "pending_questions"
         ],
         "title": "BotWorkItem",
         "type": "object"
@@ -9569,6 +11026,50 @@
           "received"
         ],
         "title": "CalendarHintReceipt",
+        "type": "object"
+      },
+      "Capability": {
+        "additionalProperties": false,
+        "properties": {
+          "env_var": {
+            "default": "",
+            "maxLength": 128,
+            "title": "Env Var",
+            "type": "string"
+          },
+          "format": {
+            "default": "env",
+            "enum": [
+              "env",
+              "file",
+              "aws-sso"
+            ],
+            "title": "Format",
+            "type": "string"
+          },
+          "name": {
+            "default": "",
+            "maxLength": 80,
+            "title": "Name",
+            "type": "string"
+          },
+          "provider": {
+            "enum": [
+              "fireworks",
+              "openai",
+              "anthropic",
+              "together",
+              "groq",
+              "generic"
+            ],
+            "title": "Provider",
+            "type": "string"
+          }
+        },
+        "required": [
+          "provider"
+        ],
+        "title": "Capability",
         "type": "object"
       },
       "CapabilityUpdateEvent": {
@@ -11679,10 +13180,23 @@
           "outcome": {
             "enum": [
               "completed",
+              "partially_completed",
               "not_executed"
             ],
             "title": "Outcome",
             "type": "string"
+          },
+          "receipt_version": {
+            "anyOf": [
+              {
+                "pattern": "^[a-f0-9]{64}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Receipt Version"
           }
         },
         "required": [
@@ -11703,6 +13217,70 @@
           "recorded"
         ],
         "title": "EffectResolveResult",
+        "type": "object"
+      },
+      "EffectReviewStatus": {
+        "properties": {
+          "acknowledged_parts": {
+            "title": "Acknowledged Parts",
+            "type": "integer"
+          },
+          "can_mark_not_executed": {
+            "title": "Can Mark Not Executed",
+            "type": "boolean"
+          },
+          "can_review": {
+            "title": "Can Review",
+            "type": "boolean"
+          },
+          "created_at": {
+            "title": "Created At",
+            "type": "string"
+          },
+          "escalation_at": {
+            "title": "Escalation At",
+            "type": "string"
+          },
+          "phase": {
+            "enum": [
+              "reserved",
+              "dispatched",
+              "unknown",
+              "partial",
+              "legacy"
+            ],
+            "title": "Phase",
+            "type": "string"
+          },
+          "receipt_version": {
+            "title": "Receipt Version",
+            "type": "string"
+          },
+          "recorded_evidence": {
+            "$ref": "#/components/schemas/JsonValue"
+          },
+          "status": {
+            "enum": [
+              "in_progress",
+              "needs_review",
+              "escalated"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "receipt_version",
+          "phase",
+          "status",
+          "created_at",
+          "escalation_at",
+          "can_review",
+          "can_mark_not_executed",
+          "acknowledged_parts",
+          "recorded_evidence"
+        ],
+        "title": "EffectReviewStatus",
         "type": "object"
       },
       "EventTrigger-Input": {
@@ -15517,6 +17095,16 @@
             "title": "Id",
             "type": "string"
           },
+          "review": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EffectReviewStatus"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "tool_name": {
             "title": "Tool Name",
             "type": "string"
@@ -15531,6 +17119,7 @@
           "turn_id",
           "tool_name",
           "arguments",
+          "review",
           "created_at"
         ],
         "title": "PendingEffect",
@@ -21503,7 +23092,7 @@
         "additionalProperties": false,
         "properties": {
           "definition": {
-            "$ref": "#/components/schemas/AutomationDefinition"
+            "$ref": "#/components/schemas/AutomationDefinition-Input"
           },
           "request_key": {
             "pattern": "^[A-Za-z0-9_-]{8,80}$",
@@ -22103,6 +23692,16 @@
             "title": "Id",
             "type": "string"
           },
+          "review": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EffectReviewStatus"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "tool_name": {
             "title": "Tool Name",
             "type": "string"
@@ -22116,7 +23715,8 @@
           "id",
           "turn_id",
           "tool_name",
-          "arguments"
+          "arguments",
+          "review"
         ],
         "title": "SessionEffect",
         "type": "object"
@@ -26832,6 +28432,7 @@
                 "open",
                 "snoozed",
                 "dismissed",
+                "closed",
                 "all"
               ],
               "title": "View",
@@ -26952,6 +28553,371 @@
           }
         },
         "summary": "Peer Requests For Creator"
+      }
+    },
+    "/api/bot-secret-changes/{request_id}": {
+      "get": {
+        "operationId": "getBotSecretChange",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "request_id",
+            "required": true,
+            "schema": {
+              "minimum": 1,
+              "title": "Request Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotSecretChangeView"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Review"
+      }
+    },
+    "/api/bot-secret-changes/{request_id}/decide": {
+      "post": {
+        "operationId": "decideBotSecretChange",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "request_id",
+            "required": true,
+            "schema": {
+              "minimum": 1,
+              "title": "Request Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BotSecretChangeDecision"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotSecretChangeView"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Decide"
+      }
+    },
+    "/api/bot-secret-grants/given": {
+      "get": {
+        "operationId": "listGivenBotSecrets",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "after",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "After"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotSecretAccessPage"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Given"
+      }
+    },
+    "/api/bot-secret-requests": {
+      "get": {
+        "operationId": "listBotSecretRequests",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "before",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Before"
+            }
+          },
+          {
+            "in": "query",
+            "name": "session_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Session Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 20,
+              "maximum": 50,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotSecretRequestPage"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Listing"
+      }
+    },
+    "/api/bot-secret-requests/{request_id}": {
+      "get": {
+        "operationId": "getBotSecretRequest",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "request_id",
+            "required": true,
+            "schema": {
+              "minimum": 1,
+              "title": "Request Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotSecretRequestView"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Review"
+      }
+    },
+    "/api/bot-secret-requests/{request_id}/decline": {
+      "post": {
+        "operationId": "declineBotRequestedSecret",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "request_id",
+            "required": true,
+            "schema": {
+              "minimum": 1,
+              "title": "Request Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BotSecretRequestDecline"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotSecretRequestView"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Decline"
+      }
+    },
+    "/api/bot-secret-requests/{request_id}/give": {
+      "post": {
+        "operationId": "giveBotRequestedSecret",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "request_id",
+            "required": true,
+            "schema": {
+              "minimum": 1,
+              "title": "Request Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BotSecretRequestDecision"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotSecretRequestView"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Give"
       }
     },
     "/api/bot-task-boards": {
@@ -28217,6 +30183,7 @@
                 "open",
                 "snoozed",
                 "dismissed",
+                "closed",
                 "all"
               ],
               "title": "View",
@@ -28859,6 +30826,132 @@
         "summary": "Decide Peer Request"
       }
     },
+    "/api/bots/{bot_id}/peer-proposals": {
+      "get": {
+        "operationId": "listBotPeerProposals",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "bot_id",
+            "required": true,
+            "schema": {
+              "title": "Bot Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "before",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Before"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 20,
+              "maximum": 50,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotPeerProposalPage"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Listing"
+      }
+    },
+    "/api/bots/{bot_id}/peer-proposals/{proposal_id}": {
+      "post": {
+        "operationId": "decideBotPeerProposal",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "bot_id",
+            "required": true,
+            "schema": {
+              "title": "Bot Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "proposal_id",
+            "required": true,
+            "schema": {
+              "title": "Proposal Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BotPeerProposalDecision"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotPeerProposal"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Decide"
+      }
+    },
     "/api/bots/{bot_id}/peer-requests": {
       "get": {
         "operationId": "listSentBotPeerRequests",
@@ -29423,6 +31516,322 @@
           }
         },
         "summary": "Redate"
+      }
+    },
+    "/api/bots/{bot_id}/schedule-proposals": {
+      "get": {
+        "operationId": "listBotScheduleProposals",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "bot_id",
+            "required": true,
+            "schema": {
+              "title": "Bot Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "before",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Before"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 20,
+              "maximum": 50,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotScheduleProposalPage"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Listing"
+      }
+    },
+    "/api/bots/{bot_id}/schedule-proposals/{proposal_id}": {
+      "post": {
+        "operationId": "decideBotScheduleProposal",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "bot_id",
+            "required": true,
+            "schema": {
+              "title": "Bot Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "proposal_id",
+            "required": true,
+            "schema": {
+              "title": "Proposal Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BotScheduleDecision"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotScheduleProposal"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Decide"
+      }
+    },
+    "/api/bots/{bot_id}/secret-changes": {
+      "get": {
+        "operationId": "listBotSecretChanges",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "bot_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Bot Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "before",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Before"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 20,
+              "maximum": 50,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "session_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Session Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotSecretChangePage"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Listing"
+      }
+    },
+    "/api/bots/{bot_id}/secret-grants": {
+      "get": {
+        "operationId": "listBotSecretGrants",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "bot_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Bot Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/BotSecretAccess"
+                  },
+                  "title": "Response Listbotsecretgrants",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Grants"
+      }
+    },
+    "/api/bots/{bot_id}/secret-grants/{grant_id}/revoke": {
+      "post": {
+        "operationId": "revokeBotSecretGrant",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "bot_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Bot Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "grant_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Grant Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BotSecretGrantRevoke"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotSecretAccess"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Revoke"
       }
     },
     "/api/bots/{bot_id}/secrets": {
@@ -36984,6 +39393,137 @@
           }
         },
         "summary": "Detail"
+      }
+    },
+    "/api/sessions/{session_id}/questions": {
+      "get": {
+        "operationId": "listSessionBotQuestions",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "view",
+            "required": false,
+            "schema": {
+              "default": "open",
+              "enum": [
+                "open",
+                "closed",
+                "all"
+              ],
+              "title": "View",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "before",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 2000,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Before"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 30,
+              "maximum": 50,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotQuestionPage"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Listing"
+      }
+    },
+    "/api/sessions/{session_id}/questions/{turn_id}": {
+      "delete": {
+        "operationId": "cancelSessionBotQuestion",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "turn_id",
+            "required": true,
+            "schema": {
+              "title": "Turn Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotQuestionCancelled"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Cancel"
       }
     },
     "/api/sessions/{session_id}/read": {

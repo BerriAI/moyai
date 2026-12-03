@@ -6,14 +6,21 @@ Slack sessions remain outside the web audience, including their metadata.
 """
 
 from fastapi import HTTPException
-from sqlalchemy import ColumnElement, and_, case, or_, select, true
+from sqlalchemy import ColumnElement, and_, case, func, or_, select, true
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from .bot_clarifications import PENDING
 from .bot_contracts import BotOverview, BotOverviewItem, BotWorkFilter, BotWorkItem, BotWorkList, BotWorkScope
 from .bot_execution_models import BotRuntimeState, BotSession
 from .bot_models import Bot, BotMembership
 from .database import Database
-from .models import Session, Turn, User
+from .models import Event, Session, Turn, User
+
+
+def pending_question_count():
+    return select(func.count()).select_from(Event).join(Turn, Turn.id == Event.turn_id).where(
+        Event.session_id == Session.id, Event.kind == PENDING, Turn.status == "waiting",
+    ).correlate(Session).scalar_subquery()
 
 
 def work_status() -> ColumnElement[str]:
@@ -40,7 +47,7 @@ def visible_work() -> tuple[ColumnElement[bool], ...]:
 
 def status_filter(status: ColumnElement[str], view: BotWorkFilter) -> ColumnElement[bool]:
     if view == "waiting":
-        return status == "waiting"
+        return or_(status == "waiting", pending_question_count() > 0)
     if view == "active":
         return status.in_(("queued", "starting", "running", "saving", "stopping"))
     if view == "inactive":
@@ -67,6 +74,7 @@ async def work_in(
     query = select(
         Session.id.label("session_id"), Session.title, BotSession.role,
         status.label("status"), Session.created_at, Session.updated_at,
+        pending_question_count().label("pending_questions"),
     ).join(BotSession, BotSession.session_id == Session.id).where(*scope)
     if before is not None:
         # Resolve against the bot audience, independent of mutable filters.
@@ -108,6 +116,7 @@ async def list_overview(
         query = select(
             Session.id.label("session_id"), Session.title, BotSession.role,
             status.label("status"), Session.created_at, Session.updated_at,
+            pending_question_count().label("pending_questions"),
             Bot.id.label("bot_id"), Bot.name.label("bot_name"), Bot.avatar.label("bot_avatar"),
         ).select_from(Session).join(
             BotSession, BotSession.session_id == Session.id,
