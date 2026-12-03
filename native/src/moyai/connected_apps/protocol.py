@@ -255,15 +255,23 @@ class ProtocolClient:
             raise GatewayUnavailable("Gateway returned an invalid credential response.") from None
 
     async def identity(self, pairing: Pairing, tokens: Tokens) -> GatewayIdentity:
+        return await self.identity_access(pairing, tokens.access_token, deadline=tokens.grant_expires_at)
+
+    async def identity_access(
+        self, pairing: Pairing, access: SecretStr, *, deadline: datetime,
+        authorize: Callable[[], Awaitable[None]] | None = None,
+    ) -> GatewayIdentity:
         self.validate_pairing(pairing)
         endpoint = pairing.connected_apps.identity_endpoint
         try:
-            response = await self.resource("GET", endpoint.removeprefix(self.base), tokens.access_token)
+            response = await self.resource(
+                "GET", endpoint.removeprefix(self.base), access, authorize=authorize,
+            )
             identity = GatewayIdentity.model_validate(response.json())
             if (
                 identity.issuer != self.base
                 or identity.gateway_instance_id != pairing.connected_apps.gateway_instance_id
-                or identity.grant_expires_at != tokens.grant_expires_at
+                or identity.grant_expires_at != deadline
                 or identity.grant_expires_at <= datetime.now(UTC)
             ):
                 raise ValueError

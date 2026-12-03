@@ -282,6 +282,11 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
             principal = await runtime.product_identity.authenticate(
                 request, mutation=request.method not in {"GET", "HEAD", "OPTIONS"},
             )
+            if runtime.connected is not None and principal.connected is not None and request.url.path != "/api/logout":
+                # Local data also belongs to the selected Gateway context.
+                # Release identity readers before remote IO; logout must remain
+                # available during an outage so its local tombstone can commit.
+                await runtime.connected.call("validate", {}, grant=principal.grant)
             user: User | None = None
             if request.method in {"GET", "HEAD", "OPTIONS"}:
                 async with runtime.database.sessions() as db:

@@ -154,7 +154,7 @@ class ProductReadService:
             self.history.identity if self.history is not None else None
         )
         self.continuations = getattr(runtime, "product_continuations", None)
-        self.connected = getattr(runtime.settings, "connected_gateway", False)
+        self.connected = runtime.database.settings.connected_gateway
         if self.connected:
             self.history = self.files = self.continuations = None
 

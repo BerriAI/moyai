@@ -320,6 +320,75 @@ async def test_revocation_outbox_retains_failure_then_erases_credentials(keys, p
         await protocol.close()
 
 
+@pytest.mark.parametrize("outcome", ["revoked", "forbidden", "changed_context", "renamed", "outage"])
+async def test_remote_validation_preserves_only_current_context(keys, persistence, outcome):
+    sessions, authority, security = persistence
+    _, identity, _, binding = await seed_login(keys, persistence)
+    requests = []
+
+    async def handler(request):
+        requests.append(request.url.path)
+        if request.url.path.endswith("/token"):
+            return httpx.Response(200, json=token_body(identity.grant_expires_at))
+        assert request.url.path.endswith("/connected_apps/me")
+        if outcome in {"revoked", "forbidden", "outage"}:
+            return httpx.Response({"revoked": 401, "forbidden": 403, "outage": 503}[outcome])
+        changed = identity.model_copy(update=(
+            {"team_incarnation_id": uuid4()} if outcome == "changed_context" else {"display_name": "New name"}
+        ))
+        return httpx.Response(200, json=changed.model_dump(mode="json"))
+
+    protocol = ProtocolClient(BASE, CLIENT, keys, transport=httpx.MockTransport(handler))
+    repository = GrantRepository(sessions, security, protocol, authority.check, authority=authority)
+    try:
+        if outcome in {"revoked", "forbidden", "changed_context"}:
+            with pytest.raises(GrantRevoked):
+                await repository.validate(binding)
+            with pytest.raises(GrantRevoked):
+                await repository.current(binding)
+            async with sessions() as db:
+                record = await db.get(GatewayCredential, str(binding.session_id))
+                assert record.status == "revoking" and record.revision == 2
+        elif outcome == "outage":
+            with pytest.raises(GatewayUnavailable):
+                await repository.validate(binding)
+            assert await repository.current(binding) == identity
+        else:
+            await repository.validate(binding)
+            assert await repository.current(binding) == identity
+        assert requests == ["/prefix/token", "/prefix/connected_apps/me"]
+    finally:
+        await protocol.close()
+
+
+async def test_logout_during_remote_validation_cannot_authorize_local_data(keys, persistence):
+    sessions, authority, security = persistence
+    _, identity, user, binding = await seed_login(keys, persistence)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def handler(request):
+        if request.url.path.endswith("/token"):
+            return httpx.Response(200, json=token_body(identity.grant_expires_at))
+        entered.set()
+        await release.wait()
+        return httpx.Response(200, json=identity.model_dump(mode="json"))
+
+    protocol = ProtocolClient(BASE, CLIENT, keys, transport=httpx.MockTransport(handler))
+    repository = GrantRepository(sessions, security, protocol, authority.check, authority=authority)
+    validation = asyncio.create_task(repository.validate(binding))
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        async with sessions.begin() as db:
+            await authority.logout(db, binding.session_id, user_id=user)
+        release.set()
+        with pytest.raises(GrantRevoked):
+            await asyncio.wait_for(validation, 5)
+    finally:
+        release.set()
+        await asyncio.gather(validation, return_exceptions=True)
+        await protocol.close()
+
+
 @pytest.mark.parametrize("headers,expected", [
     ({"DPoP-Nonce": "n", "WWW-Authenticate": 'DPoP error="use_dpop_nonce", algs="ES256"',
       "x-litellm-connected-app-admission": "denied"}, True),

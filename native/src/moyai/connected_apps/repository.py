@@ -161,6 +161,30 @@ class GrantRepository:
             await self.check_session(db, binding)
             return GatewayIdentity.model_validate_json(record.identity)
 
+    async def validate(self, binding: Binding) -> None:
+        """Check remote revocation before a new protected local HTTP operation."""
+        original = await self.current(binding)
+        pairing = await self.pairing()
+        access = await self.access(binding)
+
+        async def authorize() -> None:
+            await self.current(binding)
+
+        try:
+            current = await self.protocol.identity_access(
+                pairing, access, deadline=original.grant_expires_at, authorize=authorize,
+            )
+            # Logout may have committed while the Gateway response was in flight.
+            await self.current(binding)
+            if current.model_dump(exclude={"display_name"}) != original.model_dump(exclude={"display_name"}):
+                await self.revoke(binding.session_id)
+                raise GrantRevoked()
+        except GatewayDenied as error:
+            if error.status in {401, 403}:
+                await self.revoke(binding.session_id)
+                raise GrantRevoked() from None
+            raise
+
     async def access(self, binding: Binding) -> SecretStr:
         """Refresh on demand under a lease; a revoked revision can never be revived."""
         pairing = await self.pairing()

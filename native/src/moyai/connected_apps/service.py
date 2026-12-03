@@ -35,7 +35,7 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 GRANT = TypeAdapter(ProductGrant)
 MAX_INTERNAL_BODY = 1024 * 1024
-Operation = Literal["registration", "pair", "redeem", "models", "catalog", "agent_card", "skills", "skill", "skill_info", "execute"]
+Operation = Literal["registration", "pair", "redeem", "validate", "models", "catalog", "agent_card", "skills", "skill", "skill_info", "execute"]
 
 
 class RedeemRequest(Contract):
@@ -269,6 +269,12 @@ class ConnectedService:
             return pairing.model_dump(mode="json")
         if operation == "redeem":
             return (await self._redeem(RedeemRequest.model_validate(payload))).model_dump(mode="json")
+        if operation == "validate" and not payload:
+            principal = await identity.require_current(grant)
+            if principal.connected is None:
+                raise HTTPException(401, "Sign in through the Gateway to access this context.")
+            await self.require_repository().validate(principal.connected)
+            return {}
         if operation == "models":
             if payload:
                 raise HTTPException(422, "Model discovery accepts no caller-selected context.")
