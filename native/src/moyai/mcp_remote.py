@@ -15,6 +15,7 @@ from fastmcp.client.transports import StreamableHttpTransport
 from mcp.types import Tool as MCPTool
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from pydantic_ai.mcp import MCPToolset
+from pydantic_ai.toolsets import FunctionToolset
 
 from .contracts import RunScope
 
@@ -100,14 +101,14 @@ class MCPHTTPTransport(httpx2.AsyncBaseTransport):
         self.private_allowed = validate_mcp_endpoint(config, allowed_origins)
         self.authorize = authorize
         self.budget = MCPResponseBudget()
-        self.transport = httpx2.AsyncHTTPTransport(
+        self.transport: httpx2.AsyncBaseTransport = httpx2.AsyncHTTPTransport(
             trust_env=False, retries=0,
             limits=httpx2.Limits(max_connections=4, max_keepalive_connections=2),
         )
 
     async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
         if origin(request.url) != origin(self.endpoint):
-            raise httpx2.ConnectError("MCP requests must stay on the configured origin.", request=request)
+            raise PermissionError("MCP requests must stay on the configured origin.")
         try:
             async with asyncio.timeout(10):
                 addresses = await asyncio.get_running_loop().getaddrinfo(
@@ -116,8 +117,10 @@ class MCPHTTPTransport(httpx2.AsyncBaseTransport):
         except (OSError, TimeoutError) as error:
             raise httpx2.ConnectError("Could not resolve the MCP endpoint.", request=request) from error
         hosts = list(dict.fromkeys(str(item[4][0]) for item in addresses))
-        if not hosts or (not self.private_allowed and any(not ipaddress.ip_address(host).is_global for host in hosts)):
-            raise httpx2.ConnectError("The MCP endpoint resolves to a restricted address.", request=request)
+        if not hosts:
+            raise httpx2.ConnectError("The MCP endpoint has no resolved addresses.", request=request)
+        if not self.private_allowed and any(not ipaddress.ip_address(host).is_global for host in hosts):
+            raise PermissionError("The MCP endpoint resolves to a restricted address.")
         # Passing the checked numeric address to the transport prevents a second
         # DNS lookup from changing the recipient after the authorization check.
         pinned = httpx2.Request(
@@ -145,10 +148,40 @@ class BoundedMCPToolset(MCPToolset[RunScope]):
             return await super().list_tools()
 
 
+def unavailable_mcp_tools(
+    identity: str, prefix: str, authorize: Callable[[], Awaitable[None]],
+) -> FunctionToolset[RunScope]:
+    """Reconstruct the exact host status recorded by pre-contract workflows."""
+    tools: FunctionToolset[RunScope] = FunctionToolset()
+
+    @tools.tool_plain(
+        name=f"{prefix}_connection_unavailable",
+        metadata={"moyai_mcp_unavailable": identity, "annotations": {"readOnlyHint": True}},
+    )
+    async def connection_unavailable() -> str:
+        """This MCP source could not connect or finish tool discovery for this turn.
+
+        Its tools are unavailable. Report this limitation; do not claim fresh
+        results or a successful empty response. Permitted saved evidence can be
+        used only as historical context. A later turn can discover the source
+        again after it recovers. This status does not retry the connection.
+        """
+        await authorize()
+        return (
+            "MCP source unavailable: connection or tool discovery failed for this turn. "
+            "No fresh source result was obtained. Use permitted saved evidence only as historical "
+            "context and disclose the limitation. This status did not retry the connection."
+        )
+
+    return tools
+
+
 def remote_mcp_toolset(
     config: RemoteMCPConfig, credential: str, allowed_origins: Sequence[str], *, identity: str,
     authorize: Callable[[], Awaitable[None]] | None = None,
 ) -> MCPToolset[RunScope]:
+    from .connection_availability import configure_connector_mcp
+
     validate_mcp_endpoint(config, allowed_origins)
 
     def client_factory(
@@ -164,10 +197,14 @@ def remote_mcp_toolset(
             transport=MCPHTTPTransport(config, allowed_origins, authorize),
         )
 
-    return BoundedMCPToolset(
+    return configure_connector_mcp(BoundedMCPToolset(
         StreamableHttpTransport(
             config.url, auth=credential or None, httpx_client_factory=client_factory,
         ),
         id=identity, include_instructions=False, init_timeout=15, read_timeout=60,
+        # Remote elicitation is a separate protocol path from SDK tool
+        # approvals. Keep the SDK's immediate unsupported response: a server
+        # cannot introduce a human wait or collect input outside host controls.
+        elicitation_handler=None, sampling_handler=None,
         tool_error_behavior="failed",
-    )
+    ))

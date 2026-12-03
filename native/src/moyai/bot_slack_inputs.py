@@ -18,7 +18,12 @@ from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from .bot_authority import BotExecutionAuthority, BotSlackPolicyAuthority, BotSlackSource
+from .bot_authority import (
+    BotExecutionAuthority,
+    BotSlackDestinationAcceptance,
+    BotSlackPolicyAuthority,
+    BotSlackSource,
+)
 from .bot_execution_models import BotInputReceipt, BotRuntimeState, BotSession
 from .bot_models import Bot
 from .bot_slack_identity import BotSlackIdentity, BotSlackSender
@@ -61,6 +66,7 @@ class BotSlackEnvelope(BaseModel):
     generation: int
     envelope: dict[str, Any]
     attachments: BotSlackAttachments | None = None
+    destination_acceptance: BotSlackDestinationAcceptance | None = None
 
 
 @dataclass(frozen=True)
@@ -209,6 +215,9 @@ class BotSlackInputs:
         host, message = self.message(saved, app)
         assert message is not None
         self.channel(app, message)
+        await self.database.bot_slack.destinations.authorize(
+            db, app, message.origin["channel_id"], saved.destination_acceptance,
+        )
         if bot.state != "active":
             raise PermissionError("The bot is not active.")
         thread = await self.thread(db, app, message)
@@ -305,6 +314,7 @@ class BotSlackInputs:
                 message_ts=message.origin["message_ts"], user_id=message.origin["user_id"], sender_link=sender.link,
                 session_id=session.id if shared else None,
                 policy=verified.policy,
+                destination_acceptance=self.envelope(inbox).destination_acceptance,
             )
             admitted = await self.database.bot_execution.capture(
                 db, actor, bot, session, body, source="slack", fingerprint=fingerprint, slack=source,
@@ -350,6 +360,9 @@ class BotSlackInputs:
         elif source.session_id is not None:
             raise PermissionError("An isolated Slack thread cannot acquire shared coordinator provenance.")
         self.channel(app, message)
+        await self.database.bot_slack.destinations.authorize(
+            db, app, source.channel_id, source.destination_acceptance,
+        )
         return thread, message
 
     async def saved(

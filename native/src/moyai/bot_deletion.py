@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING
 from fastapi import HTTPException
 from sqlalchemy import delete, select, text, update
 
+from .bot_configuration_proposals import cancel_session as cancel_configuration_proposals
 from .bot_contracts import BotDelete, BotDeletion
 from .bot_execution_models import BotModelDefaults, BotRuntimeState, BotSession, BotTurnAuthority
 from .bot_models import (
@@ -28,7 +29,7 @@ from .bot_models import (
     BotMembership,
     BotModelBudget,
 )
-from .bot_resource_models import BotConnectionGrant
+from .bot_resource_models import BotConnectionGrant, BotSecretGrant
 from .bot_slack_models import BotSlackApp, BotSlackAuthorization
 from .models import ComputerLease, ComputerOperation, Delivery, Message, Session, Turn, User, now
 
@@ -75,9 +76,10 @@ class BotDeletionService:
             await self.database.bot_peers.revoke_all(db, bot.id)
             bots._change(db, actor, bot, "delete_requested", json.dumps({"fingerprint": fingerprint}))
             await db.execute(delete(BotMembership).where(BotMembership.bot_id == bot_id))
-            await db.execute(update(BotConnectionGrant).where(
-                BotConnectionGrant.bot_id == bot_id,
-            ).values(revoked=True, revision=BotConnectionGrant.revision + 1, updated_at=now()))
+            for model in (BotConnectionGrant, BotSecretGrant):
+                await db.execute(update(model).where(
+                    model.bot_id == bot_id,
+                ).values(revoked=True, revision=model.revision + 1, updated_at=now()))
             app = await db.scalar(select(BotSlackApp).where(
                 BotSlackApp.bot_id == bot_id,
             ).with_for_update())
@@ -100,6 +102,7 @@ class BotDeletionService:
             ).where(BotSession.bot_id == bot_id).order_by(Session.id).with_for_update(of=Session)))
             for session in sessions:
                 await self.database._delete_session_in(db, session)
+                await cancel_configuration_proposals(self.database, db, session.id)
             # Pending publications lose authority immediately. An already sent
             # provider action cannot be recalled by deleting its source bot.
             await db.execute(update(Delivery).where(

@@ -9,6 +9,7 @@ from fastapi import HTTPException
 from pydantic_ai import Agent, Conversation, DeferredToolRequests
 from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import FunctionModel
+from pydantic_ai.toolsets import AbstractToolset
 from sqlalchemy import func, select
 from test_bot_automation_tools import bot_context, request
 from test_bot_automations import bot_schedule, member
@@ -16,10 +17,17 @@ from test_bot_slack_automation_tools import context as slack_context
 from test_product_automations import admitted_product, automations, occurrence, product_database, pytestmark
 from test_product_bot_slack import linked_bot, slack_sdk
 
-from moyai.automations.product_automation_tools import BOT_POLICY_VERSION, BOT_TOOLS, capability
+from moyai.agent import Authority
+from moyai.automations.product_automation_tools import (
+    BOT_POLICY_VERSION,
+    BOT_TOOLS,
+    AutomationTools,
+    capability,
+)
 from moyai.automations.product_automations import Mutation
 from moyai.bot_contracts import BotAutomationPolicyEdit, BotCreate
 from moyai.bot_models import BotChange
+from moyai.bot_tool_placement import BotToolPlacement
 from moyai.contracts import RunScope
 from moyai.effects import EffectReceipts
 from moyai.models import Effect
@@ -32,6 +40,56 @@ async def set_policy(ctx, bot_id, auto_approve=True):
     return await ctx.product.database.bots.set_automation_policy(
         ctx.product.actor, bot_id, BotAutomationPolicyEdit(revision=policy.revision, auto_approve=auto_approve),
     )
+
+
+@pytest.mark.parametrize("auto_approve", [False, True])
+async def test_staged_coordinator_keeps_canonical_configuration_authority(automations, auto_approve):
+    ctx = automations
+    bot = (await ctx.product.database.bots.create(
+        ctx.product.actor, BotCreate(request_key=uuid4().hex, name="Configuration routing"),
+    )).bot
+    if auto_approve:
+        await set_policy(ctx, bot.id)
+    _, prepared, run = await bot_context(ctx, bot=bot)
+    prepared.scope.bot_coordinator_events = prepared.scope.bot_clarifications = True
+    body = request(run)
+    calls = 0
+
+    def respond(_messages, _info):
+        nonlocal calls
+        calls += 1
+        return ModelResponse(parts=[
+            ToolCallPart("automation_create", {"request": body.model_dump(mode="json")}, tool_call_id="create")
+            if calls == 1 else TextPart("Handled the configuration outcome.")
+        ])
+
+    agent = Agent(
+        FunctionModel(respond), deps_type=RunScope, output_type=[str, DeferredToolRequests],
+        capabilities=[
+            Authority(ctx.product.database), BotToolPlacement(),
+            EffectReceipts(ctx.product.database), capability(ctx.service),
+        ],
+    )
+    result = await agent.run(
+        prepared.prompt, deps=prepared.scope, run_id=prepared.scope.root_run_id,
+        conversation=Conversation(conversation_id=prepared.scope.conversation_id),
+    )
+    assert result.output == "Handled the configuration outcome."
+    returned = next(
+        part for message in result.conversation.messages for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_call_id == "create"
+    )
+    inventory = (await ctx.service.listing(ctx.grant, bot_id=bot.id))["automations"]
+    assert len(inventory) == int(auto_approve)
+    async with ctx.product.database.sessions() as db:
+        effects = list(await db.scalars(select(Effect)))
+    if auto_approve:
+        assert returned.outcome == "success" and len(effects) == 1
+        assert effects[0].state == "confirmed"
+    else:
+        assert returned.outcome == "failed" and effects == []
+        assert "administration controls" in str(returned.content)
+        assert "Do not delegate" in str(returned.content)
 
 
 async def test_policy_defaults_off_requires_configure_and_records_revision(automations):
@@ -194,7 +252,7 @@ async def test_scheduled_coordinator_can_edit_pause_and_retire_its_own_schedule(
             "automation_" + action, {"request": body}, tool_call_id=action,
         )])
 
-    agent = Agent(FunctionModel(respond), output_type=[str, DeferredToolRequests], capabilities=[
+    agent = Agent(FunctionModel(respond), deps_type=RunScope, output_type=[str, DeferredToolRequests], capabilities=[
         EffectReceipts(ctx.product.database), capability(ctx.service),
     ])
     result = await agent.run(
@@ -214,7 +272,9 @@ async def test_use_only_requester_cannot_borrow_auto_approval(automations):
     _, actor = await member(ctx, bot, use=True)
     await set_policy(ctx, bot.id)
     _, prepared, _ = await bot_context(ctx, bot=bot, actor=actor)
-    assert await capability(ctx.service).bot_schedule_policy(prepared.scope, prepared.scope.root_run_id) == "unavailable"
+    tools = capability(ctx.service)
+    assert isinstance(tools, AutomationTools)
+    assert await tools.bot_schedule_policy(prepared.scope, prepared.scope.root_run_id) == "unavailable"
     with pytest.raises(HTTPException) as error:
         await ctx.service.authorize_tool(prepared.scope, prepared.scope.root_run_id)
     assert error.value.status_code == 403
@@ -248,6 +308,7 @@ async def test_old_workflows_do_not_read_or_apply_new_policy(automations, monkey
     await set_policy(ctx, bot.id)
     _, _, run = await bot_context(ctx, bot=bot)
     tools = capability(ctx.service)
+    assert isinstance(tools.toolset, AbstractToolset)
     definitions = [item.tool_def for item in (await tools.toolset.get_tools(run)).values()]
     monkeypatch.setattr("moyai.automations.product_automation_tools.workflow.in_workflow", lambda: True)
     monkeypatch.setattr("moyai.automations.product_automation_tools.workflow.patched", lambda version: version != BOT_POLICY_VERSION)

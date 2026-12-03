@@ -8,6 +8,7 @@ import httplib2
 import pytest
 from app import gmail_tools as gmail
 from app.connector_errors import ConnectorError
+from app.connector_transport import transport_allowance
 from googleapiclient.discovery import build
 from googleapiclient.http import HttpRequest
 from pydantic_ai import Conversation, ConversationTypeAdapter, RunContext, RunUsage
@@ -382,6 +383,14 @@ async def test_provider_errors_are_sanitized_with_bounded_retries(provider, stat
     assert caught.value.__suppress_context__
     assert len(transport.requests) == attempts and transport.closed
     assert len(transport.sleeps) == attempts - 1
+
+
+async def test_durable_host_budget_disables_inner_google_sdk_retries(provider):
+    transport = provider((503, {"error": {"message": "temporary outage"}}))
+    with transport_allowance(30), pytest.raises(ConnectorError) as caught:
+        await provider.call("gmail_message", {"message_id": "abc123"}, "test-only")
+    assert caught.value.status_code == 503 and caught.value.origin == "provider"
+    assert len(transport.requests) == 1 and transport.sleeps == [] and transport.closed
 
 
 async def test_google_403_quota_failure_is_retryable_without_exposing_body(provider):

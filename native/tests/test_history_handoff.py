@@ -37,7 +37,32 @@ from moyai.workflow import TurnWorkflow
 
 
 @pytest.mark.parametrize("runtime", ["history"], indirect=True)
-async def test_rollover_preserves_tool_results_workspace_usage_and_replay(runtime, active):
+@pytest.mark.parametrize("legacy_connector_policy", [False, True])
+async def test_rollover_preserves_tool_results_workspace_usage_and_replay(
+    runtime, active, monkeypatch, legacy_connector_policy,
+):
+    from moyai import history_handoff, worker
+
+    original_patched, save = workflow.patched, history_handoff.save_history_checkpoint
+    upgraded, policies = False, []
+
+    @activity.defn(name="moyai_save_history_checkpoint_v1")
+    async def observe_policy(checkpoint: AgentCheckpoint) -> CheckpointSave:
+        nonlocal upgraded
+        policies.append(checkpoint.prepared.scope.connector_effects)
+        result = await save(checkpoint)
+        # Simulate a newer worker being available for the continued execution.
+        # Its new patch must not replace a checkpoint's admitted legacy policy.
+        upgraded = True
+        return result
+
+    monkeypatch.setattr(worker, "ACTIVITIES", [
+        observe_policy if item is save else item for item in worker.ACTIVITIES
+    ])
+    monkeypatch.setattr(workflow, "patched", lambda key: (
+        False if legacy_connector_policy and not upgraded and key == "moyai-connector-effects-v1"
+        else original_patched(key)
+    ))
     session, turn, _ = active
     runtime.settings.history_continue_bytes = 16384
     converter = DataConverter(payload_codec=EncryptedPayloadCodec(runtime.security, runtime.objects))
@@ -81,6 +106,8 @@ async def test_rollover_preserves_tool_results_workspace_usage_and_replay(runtim
                 )
         assert result["status"] == "completed"
         assert len(histories) >= 3
+        assert policies and all(policy is (not legacy_connector_policy) for policy in policies)
+        monkeypatch.setattr(workflow, "patched", original_patched)
         for history in histories:
             await Replayer(
                 interceptors=[ActivityCapacity()], workflows=[TurnWorkflow],

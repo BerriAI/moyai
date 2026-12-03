@@ -158,6 +158,8 @@ class AnswerSettlement:
             result_identity["checkpoint_workspace"] = True
         if deferred and scope.background_delegation:
             result_identity["background_agents"] = scope.background_agents
+        if scope.bot_clarifications:
+            result_identity["bot_clarifications"] = True
         fingerprint = hashlib.sha256(json.dumps(result_identity, sort_keys=True).encode()).hexdigest()
         checkpointing = checkpoint_workspace and bool(workspace and workspace.get("provider") in {"modal", "lambda", "kubernetes"})
         async with self.database.sessions.begin() as db:
@@ -242,6 +244,8 @@ class AnswerSettlement:
             if deferred:
                 from .questions import record_optional_deadline
                 record_optional_deadline(self.database, db, turn)
+                from .bot_clarifications import BotClarifications
+                await BotClarifications(self.database).record(db, scope, turn)
                 if scope.background_delegation and turn.preparation:
                     prepared = TypeAdapter(PreparedTurn).validate_json(self.database.security.unseal(turn.preparation))
                     prepared.scope.background_delegation = True
@@ -257,6 +261,9 @@ class AnswerSettlement:
                 prepared.checkpoint_waiting = deferred
                 turn.preparation = self.database.security.seal(TypeAdapter(PreparedTurn).dump_json(prepared))
                 session.snapshot = pending_checkpoint(scope, workspace, conversation, fingerprint)
+            elif deferred:
+                from .bot_clarifications import BotClarifications
+                await BotClarifications(self.database).release(db, turn, session)
             await db.execute(update(Turn).where(
                 Turn.parent_turn == turn.id, Turn.status == "accepted"
             ).values(status="included", finished_at=now()))
@@ -377,6 +384,9 @@ class AnswerSettlement:
                 session.status = "stopped" if stopped else "waiting"
                 if stopped:
                     session.active_turn = None
+                else:
+                    from .bot_clarifications import BotClarifications
+                    await BotClarifications(self.database).release(db, turn, session)
             return
         turn.status = "completed"
         if session is not None and session.active_turn == turn.id:

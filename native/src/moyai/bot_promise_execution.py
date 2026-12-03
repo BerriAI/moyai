@@ -29,21 +29,31 @@ class BotPromiseExecution:
         self.database, self.promises = database, promises
 
     async def task_context(self, db: AsyncSession, row: BotPromise) -> dict[str, str | bool]:
-        """Retain the admitted request across restarts, including native approval resumes."""
+        """Recover the admitted request, keeping generated evidence out of authorization."""
+        from .bot_coordinator_events import BotCoordinatorEvents
+        from .bot_input_ancestry import input_for_turn
+
         identity, seen = row.source_turn_id, set()
         for _ in range(32):
-            turn = await db.get(Turn, identity)
-            receipt = await db.scalar(select(BotInputReceipt).where(
-                BotInputReceipt.turn_id == identity, BotInputReceipt.bot_id == row.bot_id,
-                BotInputReceipt.sender_id == row.created_by,
-            ))
-            if turn is None or receipt is None or turn.actor_id != row.created_by or identity in seen:
+            if identity in seen:
                 break
             seen.add(identity)
-            if receipt.source == "approval":
+            turn, receipt = await input_for_turn(db, identity, bot_id=row.bot_id, sender_id=row.created_by)
+            # Validate committed source-specific receipts without requiring an
+            # old coordinator to remain the bot's current conversation.
+            await self.database.bot_execution.saved(db, turn)
+            if receipt.source in {"approval", "answer"}:
                 if receipt.parent_turn_id is None:
                     break
                 identity = receipt.parent_turn_id
+                continue
+            if receipt.source == "agent":
+                events = BotCoordinatorEvents(self.database)
+                event = await events.original_event(db, receipt)
+                if event is None:
+                    break
+                _, assignment, _ = await events.source(db, event)
+                identity = assignment.parent_turn_id
                 continue
             if receipt.source not in {"web", "slack", "automation", "promise"}:
                 break
@@ -111,6 +121,10 @@ class BotPromiseExecution:
             raise PermissionError("The original requester can no longer use this bot.")
         await self.database.bot_resources.resolve(db, bot.id, source.resources, audience=source.audience)
         await self.database.bot_peers.resolve(db, bot.id, source.peers, audience=source.audience)
+        if source.secrets:
+            if self.database.bot_secret_grants is None:
+                raise PermissionError("The original personal-secret broker is unavailable.")
+            await self.database.bot_secret_grants.resolve(db, bot.id, source.secrets, audience=source.audience)
         return actor, bot, original
 
     async def saved(
@@ -153,7 +167,7 @@ class BotPromiseExecution:
         old = original.bot
         old_slack = replace(old.slack, session_id=authority.slack.session_id) if old.slack and authority.slack else old.slack
         if (
-            authority.resources != old.resources or authority.peers != old.peers
+            authority.resources != old.resources or authority.peers != old.peers or authority.secrets != old.secrets
             or authority.audience != old.audience or authority.slack != old_slack
             or authority.payer_id != old.payer_id or authority.payer_auth_version != old.payer_auth_version
             or authority.payer_product_grant != old.payer_product_grant

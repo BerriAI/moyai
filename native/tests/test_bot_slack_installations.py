@@ -12,6 +12,7 @@ import pytest
 import pytest_asyncio
 from aiohttp import web
 from fastapi import HTTPException
+from pydantic import SecretStr
 from slack_sdk.web.async_client import AsyncWebClient
 from test_application_boundaries import sign_in
 from test_bots import create, person
@@ -29,7 +30,9 @@ async def slack_sdk(runtime, monkeypatch):
         calls=[], oauth_overrides={}, auth_overrides={}, error=None, error_headers={},
         rotation_entered=asyncio.Event(), rotation_release=asyncio.Event(), hold_rotation=False,
         messages=[], post_mode="confirmed", post_overrides={},
+        post_error=None, post_error_status=200,
         post_entered=asyncio.Event(), post_release=asyncio.Event(),
+        channel_entered=asyncio.Event(), channel_release=asyncio.Event(), hold_channel=None,
         profile_overrides={}, profile_entered=asyncio.Event(), profile_release=asyncio.Event(), hold_profile=False,
         file_bytes=b"Verified local release notes.\n", file_overrides={}, file_error=None, downloads=0,
         lookup_by_email={"admin@example.test": "UOWNER01"},
@@ -98,12 +101,20 @@ async def slack_sdk(runtime, monkeypatch):
             return web.json_response({"ok": True, "channels": channels,
                                       "response_metadata": {"next_cursor": ""}})
         if method == "conversations.info":
+            if state.hold_channel == "info":
+                state.channel_entered.set()
+                await state.channel_release.wait()
             return web.json_response({"ok": True, "channel": state.channels[body["channel"]]})
         if method == "conversations.join":
+            if state.hold_channel == "join":
+                state.channel_entered.set()
+                await state.channel_release.wait()
             state.channels[body["channel"]]["is_member"] = True
             return web.json_response({"ok": True, "channel": state.channels[body["channel"]]})
         if method == "chat.postMessage":
             state.post_entered.set()
+            if state.post_error:
+                return web.json_response({"ok": False, "error": state.post_error}, status=state.post_error_status)
             if state.post_mode == "rate":
                 return web.json_response({"ok": False, "error": "ratelimited"}, status=429, headers={"Retry-After": "12"})
             if state.post_mode == "denied":
@@ -156,7 +167,7 @@ async def configure(runtime, actor, *, key="one", app_id="ATEST001"):
     bot = (await create(runtime, actor, key)).bot
     return await runtime.database.bot_slack.configure(actor, bot.id, BotSlackConfigure(
         revision=bot.revision, app_id=app_id, client_id="123.456",
-        client_secret="synthetic-client-secret", signing_secret="synthetic-signing-secret",
+        client_secret=SecretStr("synthetic-client-secret"), signing_secret=SecretStr("synthetic-signing-secret"),
     ))
 
 
@@ -186,6 +197,7 @@ async def test_app_setup_is_creator_scoped_and_never_returns_secrets(runtime, ac
     manifest = json.loads(setup.manifest)
     assert manifest["oauth_config"]["scopes"]["bot"] == list(SCOPES)
     assert setup.events_url.endswith(f"/hooks/bots/{bot.bot_id}/slack")
+    assert manifest["settings"]["interactivity"] == {"is_enabled": True, "request_url": setup.events_url}
     assert "event_subscriptions" not in manifest["settings"]  # secret unavailable at app creation
     async with runtime.database.sessions() as db:
         row = await db.get(BotSlackApp, bot.bot_id)
@@ -248,7 +260,7 @@ async def test_reconfiguration_invalidates_pending_consent(runtime, actor, slack
     state = await pending(runtime, actor, bot)
     await runtime.database.bot_slack.configure(actor, bot.bot_id, BotSlackConfigure(
         revision=bot.revision, app_id="ATEST001", client_id="123.456",
-        client_secret="replacement-secret", signing_secret="replacement-signing",
+        client_secret=SecretStr("replacement-secret"), signing_secret=SecretStr("replacement-signing"),
     ))
     assert await runtime.database.bot_slack.complete(actor, state, "code", "", "browser-one") == (None, "expired")
     assert not slack_sdk.calls
@@ -260,18 +272,18 @@ async def test_channel_selection_joins_public_channels_and_checks_private_member
     listed = await service.channels(actor, bot.bot_id)
     assert len(listed.items) == 2 and not any(row.selected for row in listed.items)
     selected = await service.select_channels(actor, bot.bot_id, BotSlackChannelSelection(
-        revision=bot.revision, channel_ids=["CPUBLIC1"],
+        revision=bot.revision, channel_ids=["CPUBLIC1"], acknowledge_channel_readers=True,
     ))
     assert selected.selected_channels == ["CPUBLIC1"] and slack_sdk.channels["CPUBLIC1"]["is_member"]
     with pytest.raises(HTTPException) as private:
         await service.select_channels(actor, bot.bot_id, BotSlackChannelSelection(
-            revision=selected.revision, channel_ids=["GPRIVATE1"],
+            revision=selected.revision, channel_ids=["GPRIVATE1"], acknowledge_channel_readers=True,
         ))
     assert private.value.status_code == 409
     assert (await service.view(actor, bot.bot_id)).selected_channels == ["CPUBLIC1"]
     slack_sdk.channels["GPRIVATE1"]["is_member"] = True
     selected = await service.select_channels(actor, bot.bot_id, BotSlackChannelSelection(
-        revision=selected.revision, channel_ids=["GPRIVATE1"],
+        revision=selected.revision, channel_ids=["GPRIVATE1"], acknowledge_channel_readers=True,
     ))
     assert selected.selected_channels == ["GPRIVATE1"]
     disconnected = await service.disconnect(actor, bot.bot_id, BotSlackAction(revision=selected.revision))

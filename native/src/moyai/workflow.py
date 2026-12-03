@@ -439,6 +439,11 @@ class TurnWorkflow(PydanticAIWorkflow):
                 )
             if prepared is None:
                 raise ValueError("Turn preparation returned no authorized input.")
+            if resumed is None:
+                prepared.scope.connector_effects = workflow.patched("moyai-connector-effects-v1")
+                prepared.scope.connector_budgets = workflow.patched("moyai-connector-budgets-v1")
+                prepared.scope.bot_coordinator_events = workflow.patched("moyai-bot-coordinator-events-v1")
+                prepared.scope.bot_progress_coalescing = workflow.patched("moyai-bot-progress-coalescing-v1")
             if prepared.scope.discovery and resumed is None and workflow.patched(DOT_SYNC_VERSION):
                 sync_activity = "moyai_dot_sync_input_v1"
                 if workflow.patched(DOT_CALENDAR_SYNC_VERSION):

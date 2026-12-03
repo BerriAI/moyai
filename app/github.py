@@ -19,7 +19,7 @@ import jwt
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator, model_serializer
 
 from app.github_paths import publishable_path
-from .connector_errors import ConnectorError
+from .connector_errors import ConnectorError, http_failure_policy
 from .db import now
 from .github_repositories import GitHubRepositories
 from .github_write_access import GitHubWriteAccess
@@ -36,9 +36,15 @@ SHA = r'[0-9a-f]{40}'
 
 
 class GitHubError(ConnectorError):
-    def __init__(self, message, status_code):
-        super().__init__(message)
-        self.status_code = status_code
+    def __init__(self, message, status_code, *, retry_after=None, headers=None):
+        code, retryable, delay = http_failure_policy(
+            status_code, headers or ({"retry-after": str(retry_after)} if retry_after is not None else {}),
+            github=True,
+        )
+        super().__init__(
+            message, status_code=status_code, origin='provider',
+            code=code, retryable=retryable, retry_after=delay,
+        )
 
 
 def supports_permissions(actual, required=PERMISSIONS):
@@ -289,11 +295,23 @@ class GitHub(GitHubCoding, GitHubCI, GitHubWriteAccess, GitHubRepositories):
                 if missing and response.status_code == 404:
                     return None
                 if not 200 <= response.status_code < 300:
-                    raise GitHubError(f'GitHub did not confirm the operation ({response.status_code}). Check the installation, repository access and destination before retrying a write.', response.status_code)
+                    raise GitHubError(
+                        f'GitHub did not confirm the operation ({response.status_code}). Check the installation, '
+                        'repository access and destination before retrying a write.', response.status_code,
+                        headers=response.headers,
+                    )
                 data = response.json() if response.content else {}
                 return {'status_code': response.status_code, 'data': data} if include_status else data
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
+            raise ConnectorError(
+                'Could not connect to GitHub. No request was sent.',
+                code='connection_unavailable', dispatched=False, retryable=True, origin='provider',
+            ) from None
         except (httpx.HTTPError, ValueError):
-            raise ConnectorError('The GitHub response was not received. Check the destination before retrying a write.') from None
+            raise ConnectorError(
+                'The GitHub response was not received. Check the destination before retrying a write.',
+                code='response_unavailable', retryable=True, origin='provider',
+            ) from None
 
     async def verify(self, credentials):
         installed = await self.installation(credentials)

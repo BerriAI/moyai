@@ -7,6 +7,7 @@ import time
 from dataclasses import asdict, replace
 from types import SimpleNamespace
 
+import httpx
 import pytest
 from app.connector_errors import ConnectorError
 from app.connectors import Connectors
@@ -14,12 +15,14 @@ from app.db import Store
 from app.security import Security
 from fastapi import HTTPException
 from pydantic_ai import RunContext, RunUsage
+from pydantic_ai.exceptions import ToolFailed
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.toolsets import FunctionToolset
 from sqlalchemy import create_engine, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from test_product_identity import settings_for
 
+from moyai.connection_availability import provider_failure
 from moyai.contracts import RunScope
 from moyai.models import Base, Connection, User, new_id
 from moyai.oauth_models import OAuthCredential
@@ -107,6 +110,94 @@ def test_slack_oauth_retains_existing_scope_contract(bridge, bot, identity_linki
 async def scope_for(bridge, kind):
     grants = await bridge.resolve_grants("google:owner", [kind])
     return RunScope("native-session", "native-turn", "google:owner", "test", grants)
+
+
+@pytest.mark.parametrize("status", [401, 403, 408, 429, 503])
+async def test_canonical_github_transport_keeps_provider_provenance_and_retry_evidence(bridge, monkeypatch, status):
+    client = httpx.AsyncClient
+    transport = httpx.MockTransport(lambda request: httpx.Response(
+        status, headers={"retry-after": "19"}, json={"message": "private upstream body"},
+    ))
+    monkeypatch.setattr("app.github.httpx.AsyncClient", lambda **kwargs: client(transport=transport, **kwargs))
+    with pytest.raises(ConnectorError) as caught:
+        await bridge.connectors.github.request("POST", "/installation/access_tokens", token="synthetic-token")
+    failure = provider_failure(caught.value, phase="startup")
+    assert failure is caught.value
+    assert failure.status_code == status and failure.retry_after == 19
+    assert not failure.rejected and failure.receipt(write=True)["outcome"] == "unknown"
+    assert "private upstream body" not in str(failure)
+
+
+async def test_canonical_multipart_failure_preserves_acknowledged_parts_and_typed_cause(bridge, monkeypatch):
+    save(bridge, "notion")
+    bridge.store.execute(
+        "INSERT INTO connection_policies(provider,enabled,read_only) VALUES('notion',1,0) "
+        "ON CONFLICT(provider) DO UPDATE SET read_only=0",
+    )
+    scope = await scope_for(bridge, "notion")
+    calls = []
+
+    async def request(method, url, **kwargs):
+        calls.append(method)
+        if len(calls) == 1:
+            return {"results": [{"id": "acknowledged-part-one"}]}
+        raise ConnectorError(
+            "The next part was rejected.", code="access_denied",
+            dispatched=True, rejected=True, origin="provider",
+        ) from RuntimeError("unsafe provider traceback")
+
+    monkeypatch.setattr(bridge.connectors, "request", request)
+    with pytest.raises(ToolFailed) as caught:
+        await bridge.execution.tool(
+            scope, scope.grants[0], "notion_append", {"page_id": "a" * 32, "text": "x" * 202000},
+        )
+    failure = caught.value.__cause__
+    assert isinstance(failure, ConnectorError) and failure.origin == "provider"
+    assert failure.__cause__ is None and failure.__context__ is None
+    assert failure.progress == {
+        "acknowledged_parts": [{"id": "acknowledged-part-one"}],
+        "completed_units": 200000, "unit": "characters",
+    }
+    assert failure.receipt(write=True)["outcome"] == "partial" and calls == ["PATCH", "PATCH"]
+
+
+@pytest.mark.parametrize(("provider", "name", "arguments"), [
+    ("linear", "linear_comment", {"issue_id": "LIT-123", "body": "Review context"}),
+    ("notion", "notion_update_block", {
+        "block_id": "a" * 32, "block": {"type": "paragraph", "rich_text": []},
+    }),
+])
+async def test_canonical_preflight_keeps_provider_provenance_without_sending_mutation(
+    bridge, monkeypatch, provider, name, arguments,
+):
+    save(bridge, provider)
+    bridge.store.execute(
+        "INSERT INTO connection_policies(provider,enabled,read_only) VALUES(?,1,0) "
+        "ON CONFLICT(provider) DO UPDATE SET read_only=0", (provider,),
+    )
+    scope = await scope_for(bridge, provider)
+    requests = []
+
+    async def request(method, url, **kwargs):
+        requests.append((method, kwargs))
+        raise ConnectorError(
+            "Provider backoff.", code="rate_limited", origin="provider", dispatched=True,
+            retryable=True, status_code=429, retry_after=13,
+        )
+
+    monkeypatch.setattr(bridge.connectors, "request", request)
+    with pytest.raises(ToolFailed) as caught:
+        await bridge.execution.tool(scope, scope.grants[0], name, arguments)
+    failure = caught.value.__cause__
+    assert isinstance(failure, ConnectorError)
+    assert failure.origin == "provider" and failure.dispatched is False
+    assert failure.code == "rate_limited" and failure.status_code == 429
+    assert failure.retryable and failure.retry_after == 13
+    assert len(requests) == 1
+    if provider == "notion":
+        assert requests[0][0] == "GET"
+    else:
+        assert requests[0][1]["json"]["query"].startswith("query")
 
 
 @pytest.mark.parametrize("provider", ["github", "gitlab", "linear", "notion", "slack"])
@@ -1010,7 +1101,7 @@ async def test_connector_execution_drains_repeated_cancellation_before_returning
         release.set()
         with pytest.raises(asyncio.CancelledError, match="first cancellation"):
             await asyncio.wait_for(task, 5)
-    assert completed == [True] and checks == [True, True]
+    assert completed == [True] and checks == [True]
 
 
 async def test_grant_resolution_offloads_canonical_database_wait(bridge, monkeypatch):

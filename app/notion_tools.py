@@ -127,8 +127,9 @@ async def call(connectors, name, args, headers, run):
                 try:
                     current = await request('GET', path)
                 except ConnectorError as exc:
-                    raise ConnectorError('Could not read the block before editing. No update was sent.',
-                                         code=exc.code, dispatched=False) from exc
+                    raise exc.contextual(
+                        'Could not read the block before editing. No update was sent.', not_dispatched=True,
+                    ) from None
                 kind = args['block']['type']
                 if current.get('type') != kind:
                     raise ConnectorError('Read the block and preserve its existing type.', code='block_type_mismatch', dispatched=False)

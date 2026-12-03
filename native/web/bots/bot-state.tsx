@@ -5,6 +5,12 @@ import { pollVisible } from "../polling"
 
 export const message = (error: unknown) => error instanceof Error ? error.message : "The request could not be completed."
 
+export function botRequestLink(route: string) {
+  const request = new URLSearchParams(route.split("?")[1]).get("request")
+  const id = request && /^[1-9]\d*$/.test(request) && Number.isSafeInteger(Number(request)) ? Number(request) : null
+  return { present: request !== null, id }
+}
+
 /** Cancel on navigation; confirmed permission loss clears protected content. */
 export function useBotRead<T>(
   key: string, read: (signal: AbortSignal) => Promise<T>,
@@ -12,24 +18,41 @@ export function useBotRead<T>(
 ) {
   const loader = useRef(read)
   loader.current = read
+  const generation = useRef(0), cancel = useRef<(() => void) | undefined>(undefined)
   const [version, setVersion] = useState(0)
   const [state, setState] = useState<{ key: string; data?: T; error?: string; status?: number }>({ key })
-  useEffect(() => pollVisible(async signal => {
-    const data = await loader.current(signal)
-    if (!signal.aborted) setState({ key, data })
-  }, () => pollMs, error => setState(previous => ({
-    key,
-    data: clearOnError || (error instanceof ApiError && [401, 403, 404].includes(error.status))
-      ? undefined : previous.key === key ? previous.data : undefined,
-    error: message(error),
-    status: error instanceof ApiError ? error.status : undefined,
-  }))), [key, version, clearOnError, pollMs])
+  useEffect(() => {
+    const scope = ++generation.current, auth = csrfToken()
+    const current = () => scope === generation.current && auth === csrfToken()
+    const stop = pollVisible(async signal => {
+      const data = await loader.current(signal)
+      if (!signal.aborted && current()) setState({ key, data })
+    }, () => pollMs, error => {
+      if (current()) setState(previous => ({
+        key,
+        data: clearOnError || (error instanceof ApiError && [401, 403, 404].includes(error.status))
+          ? undefined : previous.key === key ? previous.data : undefined,
+        error: message(error),
+        status: error instanceof ApiError ? error.status : undefined,
+      }))
+    })
+    cancel.current = stop
+    return () => { stop(); if (cancel.current === stop) cancel.current = undefined }
+  }, [key, version, clearOnError, pollMs])
+  const invalidate = () => {
+    ++generation.current
+    cancel.current?.()
+    cancel.current = undefined
+  }
   return {
     data: state.key === key ? state.data : undefined,
     error: state.key === key ? state.error : undefined,
     status: state.key === key ? state.status : undefined,
-    refresh: () => setVersion(value => value + 1),
-    clear: () => setState({ key, error: "Your access changed. Refresh to check your permissions.", status: 403 }),
+    refresh: () => { invalidate(); setVersion(value => value + 1) },
+    clear: () => {
+      invalidate()
+      setState({ key, error: "Your access changed. Refresh to check your permissions.", status: 403 })
+    },
   }
 }
 

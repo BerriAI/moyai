@@ -5,7 +5,7 @@ from typing import Literal
 
 from pydantic import ConfigDict, Field
 
-from .bot_authority import BotSlackPolicyAuthority
+from .bot_authority import BotSlackDestinationAcceptance, BotSlackPolicyAuthority
 from .bot_contracts import BotInput, BotOutput
 from .product_identity import ProductGrant
 
@@ -41,6 +41,7 @@ class BotSlackOutboundDestination(BotOutput):
     recipient_link: str | None = None
     recipient_grant: ProductGrant | None = None
     policy: BotSlackPolicyAuthority
+    destination_acceptance: BotSlackDestinationAcceptance | None = None
 
     def identity(self, turn_id: str, *, part: int | None = None) -> str:
         return f"bot-slack:outbound:{turn_id}:{self.operation_id}"

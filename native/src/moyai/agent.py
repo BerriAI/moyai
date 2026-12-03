@@ -51,9 +51,11 @@ from .bot_memory import BotAwareMemory, BotMemoryStore
 from .bot_memory_files import BotMemoryFiles
 from .bot_peer_tools import BotPeerTools
 from .bot_promise_tools import BotPromiseTools
+from .bot_secret_tools import BotSecretTools
 from .bot_slack_message_tools import BotSlackMessages
 from .bot_task_tools import BotTaskTools
 from .bot_template_tools import BotTemplateTools
+from .bot_tool_placement import BotToolPlacement
 from .browser import browser_capability
 from .browser_login import BrowserLogin
 from .bundled_skills import bundled_skill_catalog
@@ -404,11 +406,15 @@ def make_agent(
         event_stream_handler=root_event_stream,
     )
     authority = Authority(database)
-    agent = Agent(
+    bot_peers = BotPeerTools(database)
+    bot_secrets = BotSecretTools(
+        database.bot_secret_grants.requests, database.bot_secrets.changes if database.bot_secrets else None,
+    ) if database.bot_secret_grants else None
+    agent = Agent[RunScope, str | DeferredToolRequests](
         models[settings.default_model],
         name="moyai",
         deps_type=RunScope,
-        output_type=[str, DeferredToolRequests],
+        output_type=[str, DeferredToolRequests, bot_peers.private_output, *(bot_secrets.outputs if bot_secrets else [])],
         retries=2,
         instructions=(PACKAGE_ROOT / "instructions.md").read_text(),
         metadata=(lambda ctx: {
@@ -420,10 +426,12 @@ def make_agent(
             UnlimitedModelRequests(),
             workspace,
             authority,
+            BotToolPlacement(),
             private_instructions.PrivateInstructions(database),
             BotInstructions(database),
             BotInboxTools(database),
-            BotPeerTools(database),
+            bot_peers,
+            *([bot_secrets] if bot_secrets else []),
             BotTaskTools(database),
             BotPromiseTools(database),
             DotInstructions(database),

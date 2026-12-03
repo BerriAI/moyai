@@ -305,6 +305,7 @@ async def test_google_execution_preserves_safe_provider_failure_receipt(
     failure = ConnectorError(
         "The Google read could not complete.", code=code, dispatched=True,
         retryable=retryable, status_code=status, retry_after=retry_after,
+        origin="provider",
     )
     calls: list[str] = []
 

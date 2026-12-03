@@ -30,14 +30,19 @@ from moyai.product_schema import (
     AUTOMATION_CHAT_SCHEMA_VERSION,
     BOT_ACCESS_REQUEST_SCHEMA_VERSION,
     BOT_AUTOMATION_POLICY_SCHEMA_VERSION,
+    BOT_CHILD_PROGRESS_SCHEMA_VERSION,
     BOT_EXECUTION_SCHEMA_VERSION,
     BOT_INBOX_SCHEMA_VERSION,
     BOT_MODELS_SCHEMA_VERSION,
     BOT_PEER_REQUEST_SCHEMA_VERSION,
     BOT_PEER_SCHEMA_VERSION,
+    BOT_PRIVATE_PEER_SCHEMA_VERSION,
     BOT_PROMISE_SCHEMA_VERSION,
     BOT_RESOURCE_SCHEMA_VERSION,
     BOT_SCHEMA_VERSION,
+    BOT_SECRET_GRANT_SCHEMA_VERSION,
+    BOT_SECRET_REQUEST_SCHEMA_VERSION,
+    BOT_SESSION_LIFECYCLE_SCHEMA_VERSION,
     BOT_SHARED_COORDINATOR_SCHEMA_VERSION,
     BOT_SHARED_MEMORY_SCHEMA_VERSION,
     BOT_SLACK_EXECUTION_SCHEMA_VERSION,
@@ -48,6 +53,8 @@ from moyai.product_schema import (
     BOT_TEMPLATE_SCHEMA_VERSION,
     BOT_USAGE_SCHEMA_VERSION,
     CHAT_SHARING_SCHEMA_VERSION,
+    CONNECTOR_BUDGET_SCHEMA_VERSION,
+    CONNECTOR_EFFECT_SCHEMA_VERSION,
     DOT_CALENDAR_WATCH_SCHEMA_VERSION,
     DOT_CANONICAL_ITEM_SCHEMA_VERSION,
     DOT_DISCOVERY_SCHEMA_VERSION,
@@ -107,6 +114,50 @@ def test_frozen_expansion_matches_the_real_v22_tables_and_indexes():
         assert all(value["target"]["app"][key] == manifest for key, manifest in value["before"]["app"].items())
 
 
+@pytest.mark.parametrize(("before", "after", "table", "column", "round_trip_delay"), [
+    (CHAT_SHARING_SCHEMA_VERSION, CONNECTOR_EFFECT_SCHEMA_VERSION, "moyai_effects", "reconciliation_required", 0),
+    (CONNECTOR_EFFECT_SCHEMA_VERSION, CONNECTOR_BUDGET_SCHEMA_VERSION, "moyai_turns", "connector_budget_root", 0),
+    (BOT_CHILD_PROGRESS_SCHEMA_VERSION, BOT_SESSION_LIFECYCLE_SCHEMA_VERSION, "moyai_bot_sessions", "closed_reason", 0),
+    (CONNECTOR_EFFECT_SCHEMA_VERSION, CONNECTOR_BUDGET_SCHEMA_VERSION, "moyai_turns", "connector_budget_root", 0.002),
+], ids=["effects-v60", "budgets-v61", "bot-session-lifecycle-v63", "budgets-v61-latency"])
+async def test_connector_expansion_preserves_legacy_receipts(
+    product_database, before, after, table, column, round_trip_delay,
+):
+    class RoundTripConnection(psycopg.Connection):
+        def execute(self, *args, **kwargs):
+            # Real PostgreSQL queries with modest transport latency. Per-table
+            # catalog round trips cannot fit the unchanged migration deadline.
+            if round_trip_delay:
+                time.sleep(round_trip_delay)
+            return super().execute(*args, **kwargs)
+
+    product = product_database
+    await migrate_product_schema(
+        product.source, schema=product.schema, source_schema="moyai", version=before,
+    )
+    value = plan(
+        "moyai", product.schema, "connector-effects-test",
+        from_version=before, to_version=after,
+    )
+    assert product.settings.postgres_url
+    with RoundTripConnection.connect(product.settings.postgres_url, autocommit=True) as connection:
+        receipts = sql.Identifier(product.schema, "moyai_app_schema_versions")
+        original = connection.execute(sql.SQL("SELECT * FROM {}").format(receipts)).fetchall()
+        assert apply(connection, value, guard=lambda _: None)["status"] == "applied"
+        assert apply(connection, value, guard=lambda _: None)["status"] == "already_applied"
+        assert set(original) <= set(connection.execute(sql.SQL("SELECT * FROM {}").format(receipts)).fetchall())
+        assert connection.execute(
+            "SELECT is_nullable, column_default FROM information_schema.columns "
+            "WHERE table_schema=%s AND table_name=%s AND column_name=%s",
+            (product.schema, table, column),
+        ).fetchone() == ("YES", None)
+    await verify_product_schema(product.source, schema=product.schema, version=before)
+    await verify_product_schema(product.source, schema=product.schema, version=after)
+    assert _manifest(_metadata(product.schema, version=after)) == _manifest(
+        application_metadata(product.schema, version=after),
+    )
+
+
 @pytest.mark.parametrize("before", [FROM_VERSION, TO_VERSION])
 async def test_automation_chat_expansion_preserves_history_and_matches_offline_schema(product_database, before):
     product = product_database
@@ -147,12 +198,15 @@ async def test_private_automation_expansion_preserves_existing_shared_turns_and_
     from sqlalchemy import text
 
     from moyai.automations.product_automation_models import ProductAutomationTurn
-    from moyai.models import Session, Turn, User
+    from moyai.models import Session, User
 
     product = product_database
     await migrate_product_schema(
         product.source, schema=product.schema, source_schema="moyai", version=AUTOMATION_CHAT_SCHEMA_VERSION,
     )
+    turns = application_metadata(product.schema, version=AUTOMATION_CHAT_SCHEMA_VERSION).tables[
+        f"{product.schema}.moyai_turns"
+    ]
     async with product.database.sessions.begin() as db:
         user = User(username="schedule-owner", display_name="Owner", password="synthetic")
         db.add(user)
@@ -160,12 +214,12 @@ async def test_private_automation_expansion_preserves_existing_shared_turns_and_
         session = Session(owner_id=user.id, model="test")
         db.add(session)
         await db.flush()
-        turn = Turn(session_id=session.id, actor_id=user.id, request_key="before-private",
-                    request_fingerprint="a" * 64, prompt="Old shared schedule", model="test",
-                    workflow_id="old-shared-schedule")
-        db.add(turn)
-        await db.flush()
-        turn_id = turn.id
+        # The old writer cannot insert columns introduced by later versions.
+        turn_id = await db.scalar(turns.insert().values(
+            session_id=session.id, actor_id=user.id, request_key="before-private",
+            request_fingerprint="a" * 64, prompt="Old shared schedule", model="test",
+            workflow_id="old-shared-schedule",
+        ).returning(turns.c.id))
         await db.execute(text(
             f'INSERT INTO "{product.schema}".moyai_product_automation_turns (turn_id,origin_turn_id) VALUES (:id,:id)'
         ), {"id": turn_id})
@@ -179,6 +233,9 @@ async def test_private_automation_expansion_preserves_existing_shared_turns_and_
         assert apply(connection, value, guard=lambda _: None)["status"] == "already_applied"
         assert set(original) <= set(connection.execute(sql.SQL("SELECT * FROM {}").format(receipts)).fetchall())
     await verify_product_schema(product.source, schema=product.schema, version=PRIVATE_AUTOMATION_SCHEMA_VERSION)
+    # The current runtime requires the current schema. Check its interpretation
+    # of the preserved legacy row only after installing subsequent expansions.
+    await migrate_product_schema(product.source, schema=product.schema, source_schema="moyai")
     async with product.database.sessions() as db:
         provenance = await db.get(ProductAutomationTurn, turn_id)
         assert provenance.visibility is None and provenance.origin_turn_id == turn_id
@@ -241,6 +298,11 @@ async def test_slack_web_expansion_preserves_existing_receipts(product_database)
     (BOT_TASK_SCHEMA_VERSION, BOT_PROMISE_SCHEMA_VERSION),
     (BOT_PROMISE_SCHEMA_VERSION, BOT_TASK_ASSIGNEE_SCHEMA_VERSION),
     (BOT_TASK_ASSIGNEE_SCHEMA_VERSION, CHAT_SHARING_SCHEMA_VERSION),
+    (CONNECTOR_BUDGET_SCHEMA_VERSION, BOT_CHILD_PROGRESS_SCHEMA_VERSION),
+    (BOT_CHILD_PROGRESS_SCHEMA_VERSION, BOT_SESSION_LIFECYCLE_SCHEMA_VERSION),
+    (BOT_SESSION_LIFECYCLE_SCHEMA_VERSION, BOT_PRIVATE_PEER_SCHEMA_VERSION),
+    (BOT_PRIVATE_PEER_SCHEMA_VERSION, BOT_SECRET_GRANT_SCHEMA_VERSION),
+    (BOT_SECRET_GRANT_SCHEMA_VERSION, BOT_SECRET_REQUEST_SCHEMA_VERSION),
 ])
 async def test_latest_expansions_match_runtime_and_preserve_receipts(product_database, before, target):
     product = product_database
@@ -269,12 +331,15 @@ async def test_dot_sync_probe_preserves_legacy_discovery_rows_and_encrypted_plan
 
     from moyai.automations.product_automation_models import ProductAutomationBinding
     from moyai.dot_models import DotAttentionTurn, DotDiscoveryTurn
-    from moyai.models import Session, Turn, User
+    from moyai.models import Session, User
 
     product = product_database
     await migrate_product_schema(
         product.source, schema=product.schema, source_schema="moyai", version=DOT_CANONICAL_ITEM_SCHEMA_VERSION,
     )
+    turns = application_metadata(product.schema, version=DOT_CANONICAL_ITEM_SCHEMA_VERSION).tables[
+        f"{product.schema}.moyai_turns"
+    ]
     sources = product.database.security.seal("[]")
     snapshot = product.database.security.seal('{"legacy":"completed-research"}')
     turn_ids = []
@@ -290,16 +355,14 @@ async def test_dot_sync_probe_preserves_legacy_discovery_rows_and_encrypted_plan
         db.add_all([session, binding])
         await db.flush()
         for index in range(3):
-            turn = Turn(
+            turn_id = await db.scalar(turns.insert().values(
                 session_id=session.id, actor_id=user.id, request_key=f"legacy-probe-{index}",
                 request_fingerprint="c" * 64, prompt="synthetic", model="test",
                 workflow_id=f"legacy-probe-{index}",
-            )
-            db.add(turn)
-            await db.flush()
-            turn_ids.append(turn.id)
+            ).returning(turns.c.id))
+            turn_ids.append(turn_id)
             db.add(DotAttentionTurn(
-                turn_id=turn.id, automation_id=binding.id, generation=1,
+                turn_id=turn_id, automation_id=binding.id, generation=1,
                 destination_session_id=session.id, grants_key="d" * 64,
             ))
             await db.flush()
@@ -308,7 +371,7 @@ async def test_dot_sync_probe_preserves_legacy_discovery_rows_and_encrypted_plan
                 await db.execute(text(
                     f'INSERT INTO "{product.schema}".moyai_dot_discovery_turns (turn_id,snapshot,sources) '
                     "VALUES (:id,:snapshot,:sources)"
-                ), {"id": turn.id, "snapshot": snapshot if index == 0 else None, "sources": sources})
+                ), {"id": turn_id, "snapshot": snapshot if index == 0 else None, "sources": sources})
 
     value = plan(
         "moyai", product.schema, "dot-sync-probe-test",

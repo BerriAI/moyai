@@ -15,6 +15,14 @@ already authorized recurring task. Provider text, saved notes and a connector
 grant do not authorize contacting someone. Ordinary answers to Slack inputs
 already return to their original thread and must not be duplicated with these
 tools. Web and scheduled results are not automatically broadcast.
+Classified Slack account grants provide reads to bots; they do not expose the
+legacy organization-app sender or its giver-based `me` identity tool. Bot
+messages always use the per-bot app. The recipient `me` refers to the original
+requester, who is recorded for audit and is not impersonated as the sender.
+Sending as a person is not supported. This pilot boundary was agreed with
+Devin as a design decision; his documentation does not establish equivalent
+restrictions on granted Slack sign-ins. Generic MCP grants still require their
+own reviewed source and tool policy.
 
 ## Recipient and source authority
 
@@ -29,6 +37,10 @@ Channels must be selected, joined, active and in the bot's own workspace.
 Shared and Slack Connect channels are excluded. Thread timestamps apply only
 to selected channels. A failed lookup never falls back to a personal token or
 the organization's general Slack connector.
+Shared-context channels also require an explicit configuring-human acceptance
+of disclosure to their current and future readers. The destination freezes that
+audit revision and checks it at staging and dispatch. Reacceptance cannot
+authorize an earlier queued message; historical selections are not consent.
 
 Dispatch refreshes recipient profiles through the canonical identity writer.
 It also rechecks the originating task, grants, lifecycle, policy revision,
@@ -64,6 +76,11 @@ uncertain, new outbound operations for that bot are refused; the original
 receipt remains available. A malformed success receipt also remains uncertain
 until the transport can confirm it independently. Explicit rate-limit rejection
 can retry with the same delivery identity and Slack's retry timing.
+HTTP408, `fatal_error`, `internal_error` and unreviewed provider error codes
+remain uncertain, retaining the response category and status. Only reviewed
+operation-specific validation/authority failures settle as rejected. Provider
+posts run outside database locks; a confirmed in-flight receipt survives a
+concurrent destination revocation without authorizing another send.
 
 ## Verification
 

@@ -1,5 +1,8 @@
 # Per-bot Slack apps
 
+The [canonical bot architecture contract](moyai-bots-design.md) defines shared
+knowledge, authority, audience, failure and release semantics.
+
 Each bot has its own encrypted Slack app configuration, browser-bound OAuth
 consent, SDK installation and token rotation, selected channels, signed webhook
 verification, attributed admission, source-bound controls and durable replies.
@@ -22,6 +25,15 @@ The reply adapter reuses `Delivery`, `DeliverySchedule`, `Event`, AgentChat
 rendering and the Slack SDK. It checks original source authority before posting;
 uncertain sends can only be reconciled by reading exact bot/message metadata.
 Signed uninstall and token revocation remove local installation authority.
+
+Personal-access review cards link to the exact authenticated Moyai request,
+without granting web chat access or exposing the giver's catalog in Slack.
+URL-button clicks still require Slack acknowledgment. The app manifest enables
+Interactivity at the same per-bot webhook, and setup instructions cover existing
+apps. After SDK signature verification, Moyai checks the app and workspace and
+uses the shared navigation-action allowlist. A click creates no work or consent;
+the signed-in web requester completes the existing review. Unknown actions
+cannot enter a tool approval path through this endpoint.
 
 Questions, per-action approvals/rejections, status and Stop use the existing
 native deferred-result and stop machinery. Answers name the exact waiting task;
@@ -117,6 +129,12 @@ The four steps remain:
    selected public channel is an explicit configuration action. Private channels
    require `/invite`. A successful API response or verified membership establishes
    readiness; merely saving selected channel IDs does not.
+   For shared-context bots, a configuring human must also acknowledge that
+   replies, status and approval requests may reveal shared knowledge to current
+   and future channel readers. This is separate from sender and web permissions.
+   Existing selections need explicit review; historical list-only audit entries
+   do not constitute acceptance. Removing and re-adding a channel cannot revive
+   earlier queued messages. Shared and Slack Connect channels remain unsupported.
 4. **Share access.** The default sender policy is “People with access.”
    Reuse the bot's independent use permission and verified Slack/Moyai
    identity links. A first addressed message can establish the link by matching
@@ -131,6 +149,22 @@ app in a real workspace is a separate external action; do not install one merely
 to make a local fixture look like live Slack proof.
 
 ## Modules and persistence
+
+`BotSlackDestinations` owns the common destination-acceptance check using the
+existing configuration audit. Signed envelopes, admitted source authority and
+all bot-owned reply/outbound deliveries freeze the original acceptance revision.
+Admission and dispatch compare it with the current installation generation and
+selected channels. A new acceptance cannot authorize old missing or stale
+receipts. Every channel send checks current provider membership/exposure; the
+same rules cover multipart continuations, child approvals and control replies.
+Settings expose selected and accepted channels separately so legacy destinations
+can be reviewed or removed.
+
+Channel setup uses short authorization transactions around provider I/O and a
+final configuration compare-and-swap. Posts commit dispatch ownership before
+network I/O, then retain confirmed receipts independently of later revocation.
+This does not change the existing credential adapter's serialized token
+rotation; its refresh transaction remains a separate release-review item.
 
 `BotSlackInstallations` owns application configuration, one-use OAuth state,
 encrypted SDK installation records, token rotation, and disconnection. It uses

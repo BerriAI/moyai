@@ -48,7 +48,11 @@ class BotMemoryLibrary:
             references = await self.database.bot_resources.capture(db, bot_id)
             resolved = await self.database.bot_resources.resolve(db, bot_id, references, for_execution=False)
             peers = await self.database.bot_peers.capture(db, bot_id, audience="web")
-            key = bot_grants_key([item.grant for item in resolved], references, peers)
+            secrets = (
+                await self.database.bot_secret_grants.capture(db, bot_id)
+                if self.database.bot_secret_grants is not None else []
+            )
+            key = bot_grants_key([item.grant for item in resolved], references, peers, secrets)
         prefix = bot_memory_namespace(bot_id, "web", key, memory_scope) + "/main/"
         return bot, prefix, permissions.can_configure, memory_scope
 

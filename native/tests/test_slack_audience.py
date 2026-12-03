@@ -366,7 +366,9 @@ async def test_slack_turn_reaches_model_with_parallel_repository_discovery_durin
 
     monkeypatch.setattr(product.connections, '_credentials', provider_credentials)
     monkeypatch.setattr(GitHub, 'get_toolset', provider_catalog)
-    monkeypatch.setattr('moyai.runtime.current', lambda: SimpleNamespace(product_connections=product.connections))
+    monkeypatch.setattr('moyai.runtime.current', lambda: SimpleNamespace(
+        database=product.database, product_connections=product.connections,
+    ))
     model = TestModel(call_tools=[], custom_output_text='Hello back')
     agent = Agent(model, capabilities=[connection_tools(product.database.security)])
     result = await agent.run(prepared.prompt, deps=prepared.scope)

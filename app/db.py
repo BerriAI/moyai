@@ -39,13 +39,15 @@ def now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-async def drain[T](task: asyncio.Task[T]) -> T:
+async def drain[T](task: asyncio.Task[T], *, on_cancel: Callable[[], None] | None = None) -> T:
     """Join owned work despite repeated cancellation, then propagate its cause."""
     cancelled = None
     while not task.done():
         try:
             await asyncio.shield(task)
         except asyncio.CancelledError as exc:
+            if on_cancel is not None:
+                on_cancel()
             if cancelled is None:
                 cancelled = exc
         except BaseException as exc:

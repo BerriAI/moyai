@@ -39,6 +39,7 @@ class BotSession(Base):
     generation: Mapped[int] = mapped_column(Integer)
     parent_session_id: Mapped[str | None] = mapped_column(ForeignKey("moyai_sessions.id"))
     created_at: Mapped[str] = mapped_column(String(40), default=now)
+    closed_reason: Mapped[str | None] = mapped_column(String(40))
 
 
 class BotInputReceipt(Base):
@@ -65,3 +66,16 @@ class BotTurnAuthority(Base):
     authority: Mapped[str] = mapped_column(Text)  # sealed BotExecutionAuthority
     instructions: Mapped[str] = mapped_column(Text)  # immutable admitted configuration
     created_at: Mapped[str] = mapped_column(String(40), default=now)
+
+
+class BotChildProgress(Base):
+    """One pending progress slot per managed child; terminal events stay separate."""
+
+    __tablename__ = "moyai_bot_child_progress"
+
+    child_session_id: Mapped[str] = mapped_column(ForeignKey("moyai_delegated_sessions.session_id"), primary_key=True)
+    policy: Mapped[str] = mapped_column(String(40))
+    interval_seconds: Mapped[int] = mapped_column(Integer)
+    pending_event_id: Mapped[int | None] = mapped_column(ForeignKey("moyai_events.id"), unique=True)
+    admitted_turn_id: Mapped[str | None] = mapped_column(ForeignKey("moyai_turns.id"), unique=True)
+    next_admission_at: Mapped[str] = mapped_column(String(40), default=now, index=True)

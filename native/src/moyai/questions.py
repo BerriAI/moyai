@@ -16,7 +16,7 @@ from pydantic_ai_harness.ask_user import (
     AskUserResponse,
     ask_user_result,
 )
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 
 from .models import Event, Session, Turn, User, now
 
@@ -80,12 +80,20 @@ def record_optional_deadline(database: Database, db: Any, turn: Turn) -> None:
 
 async def expire_optional_questions(database: Database, *, after: int = 0) -> int:
     """A persisted deadline survives restarts; ordinary resume performs all live fences."""
+    from sqlalchemy.orm import aliased
+
+    from .bot_clarifications import PENDING
+    decision = aliased(Event)
+    detached = select(decision.id).where(
+        decision.turn_id == Turn.id, decision.kind == PENDING,
+    ).exists()
     async with database.sessions() as db:
         pairs = (await db.execute(select(Event, Turn).join(Turn, Turn.id == Event.turn_id).join(
-            Session, Session.active_turn == Turn.id,
+            Session, Session.id == Turn.session_id,
         ).where(
             Event.kind == OPTIONAL_EVENT, Event.id > after,
-            Turn.status == "waiting", Session.status == "waiting",
+            Turn.status == "waiting", Session.status != "stopped",
+            or_(and_(Session.active_turn == Turn.id, Session.status == "waiting"), detached),
             Session.deleted.is_(False),
         ).order_by(Event.id).limit(100))).all()
     for event, turn in pairs:

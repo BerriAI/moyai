@@ -15,6 +15,7 @@ from pydantic_ai_harness.ask_user import AskUserRequest
 
 from .bot_contracts import BotConversation
 from .connection_attention_models import ConnectionAttentionView
+from .effect_reconciliation import EffectReviewStatus
 from .gateway_config import GatewayConfig, GatewayDiscovery
 from .mcp_remote import RemoteMCPConfig
 from .preferences.general_preferences import GeneralPreferences
@@ -241,6 +242,7 @@ class SessionEffect(ApiView):
     turn_id: str
     tool_name: str
     arguments: JsonValue
+    review: EffectReviewStatus | None = None
 
 
 class PendingEffect(SessionEffect):

@@ -1,4 +1,4 @@
-# Bot-owned keys
+# Bot keys and personal access
 
 Members with Can configure can add, replace and remove keys in a bot's Secrets
 settings. A key is available to authorized bot work, including managed children
@@ -38,11 +38,92 @@ retain the actual editor, not a synthetic bot user.
 This page manages persistent generic environment keys, one value per key. It
 does not create provider inference keys, AWS SSO profiles or credential files.
 Existing organization credentials keep their normal policies and lifetimes.
-Personal credentials are never acquired implicitly, even by a private bot.
-Personal-secret grants and chat-driven creation/approval remain separate work.
-When a bot needs an unconfigured key, the request is refused without creating a
-personal credential form or asking for the value in chat.
+The personal-access flow below is staged locally and disabled by the existing
+clarification feature flag. Without that flow, an unconfigured key is refused
+without creating a personal credential form or asking for its value in chat.
 
 The product broker is required. Standalone settings show that requirement and
 do not offer a save operation. Native protocol 23 fences mixed-role execution.
 Live Slack transport must be verified separately from credential authorization.
+
+## Personal access requests and grants
+
+`BotSecretGrants` references an eligible persistent generic personal key in the
+canonical vault. Giving one's own secret does not require Can configure;
+configurers cannot give another person's secret. Can share and the giver can
+revoke a grant. A giver retains that ability after losing bot membership.
+Only Can share sees the complete grant inventory; givers can list their own.
+Typed routes and the generated client expose a requester-only Personal access
+page, a Can-share inventory under What it can access, and giver revocation.
+The global page remains usable after bot membership loss. It is available only
+where the canonical product broker is configured.
+
+Input admission captures grant IDs and revisions. New grants do not expand an
+existing run, child, resume or promise wake. The broker revalidates the captured
+grant, giver and canonical key before materialization. Secret values stay in the
+existing vault and are never selected by the grant module.
+
+Routine value rotation follows the same key. Existing execution handles fail on
+revision mismatch; a new credential request must obtain the rotated revision.
+Changing the key's owner, identity, format, scope or lifetime requires regrant.
+Revocation, expiry and giver removal deny use. Slack use requires a separately
+recorded audience acknowledgment.
+
+The staged `bot_secret_request_access` SDK output records intent and ends its
+step. A shared bot asks its original individual requester to select their own
+exact key/revision and acknowledge the audience. A creator-private bot can
+select one unambiguous matching creator key automatically after the host proves
+the effective incoming human audience. A shared peer or Slack channel prevents
+that automatic path; a truncated catalog cannot establish uniqueness.
+
+Both paths wait for accepted source completion and settled work, then commit the
+grant and a fresh attributed input together. Original human/budget lineage and
+Slack provenance are preserved. Stop, Recycle, expiry and authority changes
+prevent later application. Deleting the bot cancels pending requests and revokes
+the references without deleting the giver's personal keys.
+
+Pending Slack requests add a host-authored review card to the existing source
+reply, through the same delivery identity, authority checks and uncertain-send
+reconciliation. Only the first part of a long reply carries the card. It links
+to one exact request on the Personal access page and contains no secret name,
+value or personal catalog. Ready private requests, declined requests and expired
+requests do not add a consent card.
+
+The link is navigation, not a bearer grant or approval. Its destination requires
+the original requester's current sign-in, including for people allowed to use
+the bot in Slack without web bot membership. It reuses the existing requester
+review API and consent dialog; opening the link makes no write. Other users
+receive no request metadata. Invalid links do not fall back to a personal catalog,
+and route or identity changes clear the prior decision state. Resolved links
+show the current outcome without offering the old action.
+
+## Bot-owned changes from chat
+
+The staged `bot_secret_change` output proposes adding, replacing or removing a
+bot-owned key and finishes its coordinator step. A Can-use requester can propose;
+a current Can-configure member reviews the action and audience. Add/replace use
+a password field on the authenticated secure form, never a value in the model
+tool arguments or Slack. A private creator bot can remove its own key
+automatically after the host rechecks its effective audience and settled work.
+
+Review appears in Secrets settings, in coordinator chat for configurers, and
+on an exact-request page linked from the existing Slack result. It is separate
+from personal giver consent. Both domains share request bounds, source checks,
+the Event routing projection and configuration dispatcher. They retain
+different permission checks and Event-kind filters. The API client and payload
+types are generated from Pydantic, and forms use the shared secret field and
+dialog controls.
+
+Saving commits the canonical key mutation, editor audit and decision outcome
+together. The dispatcher never receives or writes the value. It later queues a
+fresh input using the original requester, Slack route and budget lineage.
+Stop/Recycle cancels unsubmitted coordinator requests. A key change that already
+committed remains saved even when the old task cannot continue. Independent
+children retain their existing Recycle behavior. New key use still goes through
+the existing revision-bound credential handles.
+
+This does not establish full feature parity or release readiness. Canonical SQL
+qualification of the bot-owned flow, old-history/mixed-writer qualification,
+and actual-app/live-provider proof remain. The clarification flag stays off.
+The detailed contract lives in
+[the bot architecture](moyai-bots-design.md#personal-secrets-use-the-existing-credential-broker).

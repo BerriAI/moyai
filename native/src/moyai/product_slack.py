@@ -16,7 +16,7 @@ import logging
 import time
 from typing import TYPE_CHECKING, Any
 from typing import cast as typing_cast
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import urlsplit
 from uuid import NAMESPACE_URL, uuid5
 
 import httpx
@@ -53,7 +53,7 @@ from .product_slack_events import SlackEvents
 from .product_slack_files import ProductSlackFiles
 from .product_slack_models import ProductSlackBinding, SlackWebLink
 from .slack_file_delivery import SlackFileDelivery
-from .slack_messages import navigation_action, pr_cards, session_url, thread_message
+from .slack_messages import interaction_payload, navigation_action, pr_cards, session_url, thread_message
 from .slack_questions import CHOICE_ACTION, SUBMIT_ACTION, SlackQuestions
 
 if TYPE_CHECKING:
@@ -1204,15 +1204,7 @@ class ProductSlack:
         async def enqueue_interaction(request: Request, ingress: ProductSlack):
             raw = await bounded_body(request, 65536)
             ingress.verify_signature(raw, request.headers)
-            try:
-                values = parse_qs(raw.decode(), strict_parsing=True)
-                if len(values["payload"]) != 1:
-                    raise ValueError()
-                payload = json.loads(values["payload"][0])
-                if not isinstance(payload, dict):
-                    raise TypeError()
-            except (ValueError, TypeError, KeyError, UnicodeDecodeError):
-                raise HTTPException(400, "Invalid Slack interaction.") from None
+            payload = interaction_payload(raw)
             prefix = "native-interaction:"
             if ingress.app == "dot" or "api_app_id" in payload:
                 team = payload.get("team")

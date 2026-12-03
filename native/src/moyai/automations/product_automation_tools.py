@@ -20,6 +20,7 @@ from temporalio.exceptions import ActivityError, ApplicationError
 
 from ..contracts import RunScope
 from ..effects import effect_id
+from .bot_schedule_proposals import BotScheduleProposalInput, BotScheduleProposalReceipt
 from .product_automations import (
     AUTOMATION_ID,
     AUTOMATION_MUTATIONS,
@@ -43,6 +44,7 @@ BOT_SLACK_TOOLS_VERSION = "moyai-bot-slack-automations-v1"
 BOT_POLICY_VERSION = "moyai-bot-automation-policy-v1"
 COMPLETE_MONITOR = "automation_complete_current"
 MONITOR_VERSION = "moyai-bot-monitor-completion-v1"
+PROPOSE_SCHEDULE = "automation_propose"
 
 
 def bot_tools_enabled(ctx: RunContext[RunScope]) -> bool:
@@ -136,6 +138,27 @@ def toolset(service: ProductAutomationService) -> AbstractToolset[RunScope]:
 
     async def caller(ctx: RunContext[RunScope]):
         return (await service.authorize_tool(ctx.deps, ctx.run_id)).grant
+
+    @tools.tool(metadata=WRITE, sequential=True)
+    async def automation_propose(
+        ctx: RunContext[RunScope], request: BotScheduleProposalInput,
+    ) -> BotScheduleProposalReceipt:
+        """Propose an exact bot schedule change for someone with Can configure.
+
+        Records a proposal and returns immediately; it never changes a schedule
+        or waits for an SDK approval. A configurer reviews it on Automations.
+        Create and update save paused; enabling requires a separate decision.
+        Edits require a new proposal. Use supersedes only to explicitly replace
+        your requester's pending proposal for the same schedule. Proposals expire
+        after seven days and become stale after bot settings/lifecycle changes.
+        Use calendar triggers and no personal accounts, model or repository.
+        The host assigns the current bot. Do not delegate configuration to a child.
+        """
+        try:
+            return await service.proposals.propose(ctx.deps, ctx.run_id, ctx.tool_call_id or "", request)
+        except (HTTPException, PermissionError, ValidationError) as error:
+            detail = error.detail if isinstance(error, HTTPException) else "The schedule proposal's source or definition is invalid."
+            raise ToolFailed(str(detail)) from error
 
     async def mutate(
         ctx: RunContext[RunScope], action: str,
@@ -436,14 +459,30 @@ class AutomationTools(Toolset[RunScope]):
     def __init__(self, service: ProductAutomationService):
         super().__init__(toolset(service).filtered(
             lambda ctx, tool: (
+                bool(
+                    ctx.deps.bot_clarifications and ctx.deps.bot_coordinator_events and ctx.deps.bot
+                    and ctx.deps.bot.conversation_scope == "bot" and ctx.deps.bot.peer is None
+                    and not ctx.deps.delegation_depth
+                    and not ctx.deps.delegation_generated and ctx.run_id == ctx.deps.root_run_id
+                ) if tool.name == PROPOSE_SCHEDULE else
+                (
                 ctx.deps.bot is not None if tool.name == COMPLETE_MONITOR else ctx.deps.bot is None
             ) or (
                 ctx.deps.bot is not None and bot_schedule_source(ctx)
                 and tool.name in BOT_TOOLS and ctx.run_id == ctx.deps.root_run_id
                 and not ctx.deps.delegation_generated
-            ),
+            )),
         ), id=TOOLSET_ID)
         self.service = service
+
+    @durable_operation("bot_schedule_proposals_available")
+    async def bot_schedule_proposals_available(self, scope: RunScope) -> bool:
+        try:
+            async with self.service.database.sessions() as db:
+                await self.service.database.authorize_scope(scope, db=db)
+                return await self.service.database.human_origin(db, scope) is not None
+        except (HTTPException, PermissionError):
+            return False
 
     @durable_operation("bot_schedule_management_available")
     async def bot_schedule_management_available(self, scope: RunScope, run_id: str | None) -> bool:
@@ -475,6 +514,11 @@ class AutomationTools(Toolset[RunScope]):
             return False
 
     async def prepare_tools(self, ctx, tool_defs):
+        if (
+            any(tool.name == PROPOSE_SCHEDULE for tool in tool_defs)
+            and not await self.bot_schedule_proposals_available(ctx.deps)
+        ):
+            tool_defs = [tool for tool in tool_defs if tool.name != PROPOSE_SCHEDULE]
         policy_enabled = ctx.deps.bot is not None and (
             not workflow.in_workflow() or workflow.patched(BOT_POLICY_VERSION)
         )

@@ -11,7 +11,7 @@ import httpx
 from pydantic import Field
 
 from . import gmail_tools, google_calendar_tools, notion_tools, slack_tools
-from .connector_errors import ConnectorError
+from .connector_errors import ConnectorError, http_failure_policy, interrupted_progress
 from .connector_schemas import (
     Args,
     CursorPage,
@@ -178,7 +178,7 @@ class Connectors:
                 or fresh['status'] not in {'running', 'reconnecting', 'awaiting_approval'}
                 or any(fresh[key] != run[key] for key in ('token_hash', 'active_user_id', 'active_message_id'))):
             raise ConnectorError('The executing session changed. No further action was sent.',
-                                 code='execution_changed', dispatched=False)
+                                 code='execution_changed', dispatched=False, origin='authority')
 
     def connection_revision(self, provider):
         rows = self.store.rows('SELECT encrypted FROM connections WHERE provider=?', (provider,))
@@ -192,7 +192,7 @@ class Connectors:
         if (not self.allowed(name) or self.connection_revision(provider) != revision
                 or (fresh and provider not in fresh['plugins'])):
             raise ConnectorError('The connection or session selection changed. No further action was sent.',
-                                 code='access_changed', dispatched=False)
+                                 code='access_changed', dispatched=False, origin='authority')
 
     def configured_oauth(self, provider):
         if provider == 'github':
@@ -325,12 +325,14 @@ class Connectors:
                 dispatched = True
                 response = await client.request(method, url, **kwargs)
                 if response.status_code >= 400:
-                    retry_after = response.headers.get('retry-after', '')
+                    code, retryable, delay = http_failure_policy(response.status_code, response.headers)
                     raise ConnectorError(f"App request failed ({response.status_code}). Check access, scopes, or rate limits.",
-                        code='rate_limited' if response.status_code == 429 else 'access_denied' if response.status_code in {401, 403} else 'provider_http_error',
-                        dispatched=True, rejected=400 <= response.status_code < 500,
-                        status_code=response.status_code, retryable=response.status_code == 429 or response.status_code >= 500,
-                        retry_after=float(retry_after) if retry_after.replace('.', '', 1).isdigit() else None)
+                        code=code,
+                        # An HTTP status alone is not operation-specific proof
+                        # that a business write was rejected before execution.
+                        dispatched=True,
+                        status_code=response.status_code, retryable=retryable, retry_after=delay,
+                        origin='provider')
                 data = response.json()
                 if not isinstance(data, dict):
                     raise ValueError('Expected a provider object.')
@@ -338,19 +340,19 @@ class Connectors:
                     # Slack error codes are identifiers, never arbitrary body text.
                     code = data.get('error', '')
                     code = code if isinstance(code, str) and re.fullmatch(r'[a-z_]+', code) else 'provider_rejected'
-                    raise ConnectorError("The app rejected this operation. Check the connection and its permissions.", code=code, dispatched=True, rejected=True)
+                    raise ConnectorError("The app rejected this operation. Check the connection and its permissions.", code=code, dispatched=True, rejected=True, origin='provider')
                 if data.get('errors'):
                     raise ConnectorError('The app returned GraphQL errors. Read the destination to verify any mutation.',
-                                         code='graphql_errors', dispatched=True)
+                                         code='graphql_errors', dispatched=True, origin='provider')
                 if response_headers is not None:
                     response_headers.update(response.headers)
                 return data
         except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as exc:
             raise ConnectorError('Could not connect to the app. No request was sent.',
-                                 code='connection_unavailable', dispatched=False, retryable=True) from exc
+                                 code='connection_unavailable', dispatched=False, retryable=True, origin='provider') from exc
         except (httpx.HTTPError, ValueError) as exc:
             raise ConnectorError('The app response was not received or could not be decoded.',
-                                 code='response_unavailable', dispatched=dispatched, retryable=True) from exc
+                                 code='response_unavailable', dispatched=dispatched, retryable=True, origin='provider') from exc
 
     async def verify(self, provider, credentials):
         if provider in {"gmail", "google_calendar"}:
@@ -414,9 +416,9 @@ class Connectors:
         try:
             data = await self.call("linear_issue", {"issue_id": issue_id}, run=run)
         except ConnectorError as exc:
-            raise ConnectorError('Could not resolve the Linear issue. No mutation was sent.',
-                                 code=exc.code, dispatched=False, retryable=exc.retryable,
-                                 status_code=exc.status_code, retry_after=exc.retry_after) from exc
+            raise exc.contextual(
+                'Could not resolve the Linear issue. No mutation was sent.', not_dispatched=True,
+            ) from None
         issue = data.get("issue") or {}
         if not isinstance(issue, dict) or not issue.get("id"):
             raise ConnectorError("Linear issue not found or not accessible.", dispatched=False)
@@ -556,10 +558,12 @@ class Connectors:
                 payload['cursor'] = args['cursor']
             try:
                 data = await self.request(method, f"https://slack.com/api/{endpoint}", headers=headers, params=payload)
-            except Exception:
+            except ConnectorError as exc:
                 if selection and self.personal_slack.configured(selection.owner):
                     self.personal_slack.record_error(selection.owner, selection.revision)
-                    raise ConnectorError('Personal Slack read failed. Retry or reconnect personal Slack in Settings > Personal Slack.') from None
+                    raise exc.contextual(
+                        'Personal Slack read failed. Retry or reconnect personal Slack in Settings > Personal Slack.',
+                    ) from None
                 raise
             if selection:
                 self.personal_slack.recheck(selection)
@@ -613,6 +617,12 @@ class Connectors:
             except ConnectorError as exc:
                 return {**exc.receipt(write=True), 'acknowledged_results': results, 'completed_characters': completed,
                         'instruction': 'Earlier parts are acknowledged. Verify the failed part at the destination before continuing; do not append the entire original text again.'}
+            except BaseException as exc:
+                if results:
+                    raise exc from interrupted_progress({
+                        'acknowledged_parts': results, 'completed_units': completed, 'unit': 'characters',
+                    })
+                raise
             results.extend(result.get('results', []))
             completed += sum(len(item['text']['content']) for item in rich_text)
         return {**result, 'results': results, 'completed_characters': completed, 'complete': True}
@@ -680,6 +690,12 @@ class Connectors:
             except ConnectorError as exc:
                 return {**exc.receipt(write=True), 'acknowledged_messages': parts, 'completed_formatted_characters': offset,
                         'instruction': 'Earlier parts are acknowledged. Read the destination to verify the failed part before continuing; do not resend the full message.'}
+            except BaseException as exc:
+                if parts:
+                    raise exc from interrupted_progress({
+                        'acknowledged_parts': parts, 'completed_units': offset, 'unit': 'formatted_characters',
+                    })
+                raise
             parts.append({'channel': result.get('channel', channel), 'ts': result['ts']})
         return {**result, 'channel': parts[0]['channel'], 'ts': parts[0]['ts'], 'parts': parts, 'complete': True}
 

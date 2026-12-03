@@ -222,10 +222,10 @@ class ProductDrainService:
 
     @staticmethod
     async def _unsettled(db: AsyncSession, turn_id: str | None = None) -> tuple[int, int]:
-        from .failed_action_attempts import failed_action_attempt
+        from .failed_action_attempts import SETTLED_EFFECT_STATES, failed_action_attempt
 
         effects = select(func.count()).select_from(Effect).where(
-            Effect.state.not_in(["confirmed", "not_dispatched"]),
+            Effect.state.not_in(SETTLED_EFFECT_STATES),
             or_(
                 ~failed_action_attempt(),
                 # A failed attempt no longer requires human evidence,

@@ -26,7 +26,7 @@ from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .background_stop import finish
-from .bot_authority import BotExecutionAuthority
+from .bot_authority import BotExecutionAuthority, BotSlackDestinationAcceptance
 from .bot_execution_models import BotSession
 from .bot_models import Bot
 from .bot_slack_models import BotSlackApp, BotSlackTurnSource
@@ -34,7 +34,7 @@ from .bot_slack_outbound_contracts import DM_ID, BotSlackOutboundDestination
 from .bot_slack_profiles import BotSlackProfiles
 from .models import Delivery, DeliverySchedule, Event, Session, Turn, new_id, now
 from .slack import confirmed_delivery
-from .slack_messages import pr_cards, thread_message
+from .slack_messages import bot_secret_card, personal_access_card, pr_cards, thread_message, web_url
 from .slack_progress import claim_delivery
 
 if TYPE_CHECKING:
@@ -45,6 +45,21 @@ if TYPE_CHECKING:
 BOT_SLACK_APP = "bot"
 PREFIX = "bot-slack:"
 ReplyKind = Literal["result", "waiting", "control", "notice"]
+# Reviewed chat.postMessage validation/authority failures. Unrecognized errors,
+# fatal_error and internal_error may follow a partial success; never infer
+# known-unsent from ok=false alone. See Slack's chat.postMessage error contract.
+REJECTED_POST_ERRORS = frozenset({
+    "account_inactive", "app_access_restricted", "as_user_not_supported",
+    "attachment_payload_limit_exceeded", "cannot_reply_to_message", "channel_not_found",
+    "ekm_access_denied", "enterprise_is_restricted", "invalid_arg_name", "invalid_arguments",
+    "invalid_array_arg", "invalid_auth", "invalid_blocks", "invalid_blocks_format", "invalid_charset",
+    "invalid_form_data", "invalid_metadata_format", "invalid_metadata_schema", "invalid_post_type",
+    "is_archived", "markdown_text_conflict", "missing_scope", "msg_blocks_too_long", "no_permission",
+    "no_text", "not_allowed_token_type", "not_authed", "not_in_channel", "posting_to_channel_denied",
+    "restricted_action", "restricted_action_non_threadable_channel", "restricted_action_read_only_channel",
+    "restricted_action_thread_locked", "restricted_action_thread_only_channel", "send_on_behalf_not_allowed",
+    "team_access_not_granted", "token_expired", "token_revoked", "too_many_attachments",
+})
 
 
 class BotSlackDestination(BaseModel):
@@ -58,6 +73,7 @@ class BotSlackDestination(BaseModel):
     part: int
     kind: ReplyKind = "result"
     control_id: int | None = None
+    destination_acceptance: BotSlackDestinationAcceptance | None = None
 
     @classmethod
     def for_authority(
@@ -71,6 +87,7 @@ class BotSlackDestination(BaseModel):
             bot_id=authority.bot_id, installation_id=source.installation_id,
             generation=source.installation_generation, thread_id=source.thread_id,
             channel=source.channel_id, thread_ts=source.thread_ts, part=part, kind=kind, control_id=control_id,
+            destination_acceptance=source.destination_acceptance,
         )
 
     def identity(self, turn_id: str, *, part: int | None = None) -> str:
@@ -91,6 +108,7 @@ def parse_destination(value: str) -> Destination:
 async def enqueue(
     database: Database, db: AsyncSession, turn: Turn, authority: BotExecutionAuthority,
     content: str, *, kind: ReplyKind = "result", control_id: int | None = None,
+    cards: list[dict] | None = None,
 ) -> None:
     # Each source has its own reply identity while sharing the existing ledger.
     for part, text in enumerate(split_reply(content, limit=30_000)):
@@ -99,7 +117,9 @@ async def enqueue(
             id=new_id(), identity=destination.identity(turn.id), slack_app=BOT_SLACK_APP,
             session_id=turn.session_id, turn_id=turn.id,
             destination=destination.model_dump_json(),
-            content=database.security.seal(thread_message(text, "", cards=pr_cards(text, ""))),
+            content=database.security.seal(thread_message(
+                text, "", cards=[*((cards or []) if part == 0 else []), *pr_cards(text, "")],
+            )),
         ))
 
 
@@ -195,11 +215,23 @@ class BotSlackDelivery:
                         content = waiting_text(self.database, turn)
                     else:
                         continue
-                    # No web link: bot sharing does not grant this Slack audience
-                    # access to the source conversation in the web application.
+                    cards = []
+                    if turn.status == "completed" and self.database.bot_secret_grants is not None:
+                        request_id = await self.database.bot_secret_grants.requests.pending_review(db, turn, authority)
+                        url = web_url(self.database.settings.public_url, f"bots/personal-access?request={request_id}")
+                        if request_id is not None and url and authority.slack is not None:
+                            cards.append(personal_access_card(url, authority.slack.user_id))
+                    if turn.status == "completed" and self.database.bot_secrets is not None:
+                        request_id = await self.database.bot_secrets.changes.pending_review(db, turn, authority)
+                        url = web_url(self.database.settings.public_url, f"bots/secret-changes?request={request_id}")
+                        if request_id is not None and url:
+                            cards.append(bot_secret_card(url))
+                    # Review links require the original requester at the web
+                    # destination. No link grants this audience access to chat.
                     await enqueue(
                         self.database, db, turn, authority, content,
                         kind="waiting" if turn.status == "waiting" else "result",
+                        cards=cards,
                     )
                 except (PermissionError, HTTPException) as error:
                     if isinstance(error, HTTPException) and error.status_code >= 500:
@@ -263,13 +295,25 @@ class BotSlackDelivery:
         assert source is not None
         root_id = await self.database.bot_slack_inputs.root_session_id(db, authorized[0])
         if root_id != turn.session_id:
+            from .bot_coordinator_events import BotCoordinatorEvents
+
             root = await db.get(Session, root_id, populate_existing=True)
             child = await db.get(BotSession, turn.session_id)
+            if (
+                child is not None and child.role == "coordinator"
+                and await BotCoordinatorEvents(self.database).result_route(db, turn)
+            ):
+                # authorize() already verified current coordinator ownership,
+                # captured source/thread/reader consent, and the child event.
+                return destination
             if (
                 destination.kind == "result" or child is None or child.role != "child"
                 or child.audience != authorized[0].session_audience
                 or root is None or root.deleted or root.archived
-                or (root.status == "stopped" and not (reconcile or stopped_root_control))
+                or (root.status == "stopped" and not (
+                    reconcile or stopped_root_control
+                    or await self.database.bot_execution.recycled_coordinator(db, root, authorized[0].bot_id)
+                ))
             ):
                 raise PermissionError("Only source-thread results and inherited child decisions can be published.")
             await self.database.bot_execution.require_child(db, child)
@@ -289,7 +333,11 @@ class BotSlackDelivery:
                 token = await self.database.bot_slack.token(db, app)
                 return app, token
         # A rotating refresh token must commit even if its caller is cancelled.
-        return await finish(asyncio.create_task(rotate()))
+        app, token = await finish(asyncio.create_task(rotate()))
+        destination = parse_destination(delivery.destination)
+        if isinstance(destination, BotSlackDestination) and destination.channel.startswith(("C", "G")):
+            await self.database.bot_slack.destinations.verify_channel(token, destination.channel)
+        return app, token
 
     async def suppress(self, delivery: Delivery) -> None:
         async with self.database.sessions.begin() as db:
@@ -358,13 +406,21 @@ class BotSlackDelivery:
                     rendered, channel_id=destination.channel, thread_ts=destination.thread_ts,
                     metadata=metadata, fallback_blocks=False,
                 )
-            try:
-                result = await self.database.bot_slack.client(token).api_call(
-                    request["method"], json=request["payload"],
-                )
-            except SlackApiError as error:
-                result = error.response
-                if result.status_code == 429 or result.get("error") == "ratelimited":
+        # The dispatch claim and current authority are committed before network
+        # I/O. A later revocation fences new work, not this in-flight receipt.
+        try:
+            result = await self.database.bot_slack.client(token).api_call(
+                request["method"], json=request["payload"],
+            )
+        except SlackApiError as error:
+            result = error.response
+            async with self.database.sessions.begin() as db:
+                current = await db.get(Delivery, delivery.id, with_for_update=True, populate_existing=True)
+                if current is None or current.status != "sending":
+                    return
+                code = result.get("error", "unknown")
+                definitive = result.status_code < 500 and result.status_code != 408
+                if definitive and (result.status_code == 429 or code in {"ratelimited", "rate_limited"}):
                     try:
                         delay = min(3600, max(5, float(result.headers.get("Retry-After", "30"))))
                     except (TypeError, ValueError):
@@ -372,24 +428,32 @@ class BotSlackDelivery:
                     await self.schedule(db, current.id, delay)
                     current.status = "pending"  # Explicit rejection, unlike a lost response.
                     current.receipt = self.database.security.seal({"error": "ratelimited"})
-                elif result.status_code < 500 and result.get("ok") is False:
+                elif definitive and result.get("ok") is False and code in REJECTED_POST_ERRORS:
                     current.status = "rejected"
-                    current.receipt = self.database.security.seal({"error": result.get("error", "rejected")})
-                return
-            except (ClientError, TimeoutError, OSError, ValueError):
-                return  # Persisted sending claim is evidence of uncertainty.
-            stamp = result.get("ts")
-            channel = result.get("channel")
-            expected_channel = channel == destination.channel
-            if isinstance(destination, BotSlackOutboundDestination) and destination.recipient_id is not None:
-                # Slack accepts a U-id and returns the newly opened bot DM id.
-                expected_channel = isinstance(channel, str) and DM_ID.fullmatch(channel) is not None
-            if (
-                result.get("ok") is True and expected_channel
-                and isinstance(stamp, str) and STAMP.fullmatch(stamp)
-            ):
-                current.status = "sent"
-                current.receipt = self.database.security.seal({"ok": True, "channel": channel, "ts": stamp})
+                    current.receipt = self.database.security.seal({"error": code})
+                else:
+                    current.receipt = self.database.security.seal({
+                        "error": code, "http_status": result.status_code, "outcome": "unknown",
+                    })
+            return
+        except (ClientError, TimeoutError, OSError, ValueError):
+            return  # Persisted sending claim is evidence of uncertainty.
+        stamp = result.get("ts")
+        channel = result.get("channel")
+        expected_channel = channel == destination.channel
+        if isinstance(destination, BotSlackOutboundDestination) and destination.recipient_id is not None:
+            # Slack accepts a U-id and returns the newly opened bot DM id.
+            expected_channel = isinstance(channel, str) and DM_ID.fullmatch(channel) is not None
+        if (
+            result.get("ok") is True and expected_channel
+            and isinstance(stamp, str) and STAMP.fullmatch(stamp)
+        ):
+            async with self.database.sessions.begin() as db:
+                await db.execute(update(Delivery).where(
+                    Delivery.id == delivery.id, Delivery.status == "sending",
+                ).values(status="sent", receipt=self.database.security.seal({
+                    "ok": True, "channel": channel, "ts": stamp,
+                })))
 
     async def reconcile(self, delivery: Delivery) -> None:
         if delivery.status != "sending" or not delivery.claimed_at:

@@ -36,7 +36,7 @@ def refresh_connection(store, security, provider, original, credentials, *, conn
     if not changed:
         raise ConnectorError(
             "The connection changed while refreshing. No action was sent.",
-            code="access_changed", dispatched=False,
+            code="access_changed", dispatched=False, origin="authority",
         )
     return fresh
 
@@ -54,7 +54,7 @@ def save_if_unchanged(store, security, provider, credentials, label, expected, *
                 (state, provider, session, time.time()),
             ).fetchone():
                 raise ConnectorError("The connection request changed. Start again from Connections.",
-                                     dispatched=False)
+                                      dispatched=False, origin="authority")
         if expected is None:
             changed = conn.execute(
                 "INSERT INTO connections VALUES(?,?,?,?) ON CONFLICT(provider) DO NOTHING",
@@ -66,7 +66,8 @@ def save_if_unchanged(store, security, provider, credentials, label, expected, *
                 (encrypted, label, now(), provider, expected),
             ).rowcount
         if not changed:
-            raise ConnectorError("The connection changed. Start again from Connections.", dispatched=False)
+            raise ConnectorError("The connection changed. Start again from Connections.",
+                                 dispatched=False, origin="authority")
         team = ((credentials.get('bot') or {}).get('team') or {}).get('id') if provider == 'slack' else None
         if isinstance(team, str) and re.fullmatch(r'T[A-Z0-9]{7,30}', team):
             # Reconnect repairs the connection, not the sender's identity.

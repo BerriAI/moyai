@@ -3,18 +3,24 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 from typing import Protocol
 
+import psycopg
 import pytest
 import test_product_authority as authority_fixtures
 from app import native_contract
 from app.config import Settings as ProductSettings
-from app.database import runtime_fingerprint
+from app.database import DatabaseError, PostgresDatabase, runtime_fingerprint
 from app.runtime_compatibility import api_fingerprint, background_fingerprint
+from app.schema_migrations import migrate
+from psycopg import sql
 from sqlalchemy import event, text
 from sqlalchemy.engine import Connection, ExecutionContext
 from sqlalchemy.ext.asyncio import AsyncEngine
 from test_product_deployment import environment as environment_fixture
+from test_product_deployment import isolated_postgres as isolated_postgres_fixture
 
 from moyai.database import Database
 from moyai.models import Session, User
@@ -31,6 +37,7 @@ from moyai.product_schema import (
 )
 
 environment = environment_fixture
+isolated_postgres = isolated_postgres_fixture
 product_database = authority_fixtures.product_database
 
 
@@ -54,11 +61,94 @@ def test_execution_protocol_changes_all_native_contracts_but_preserves_legacy(
     assert config is not None
     settings = config.legacy_settings()
     legacy = settings.model_copy(update={"moyai_core": "legacy"})
-    assert native_contract.NATIVE_PROTOCOL_REVISION == 26
+    assert native_contract.NATIVE_PROTOCOL_REVISION == 27
     current, unchanged = fingerprints(settings), fingerprints(legacy)
-    monkeypatch.setattr(native_contract, "NATIVE_PROTOCOL_REVISION", 25)
+    monkeypatch.setattr(native_contract, "NATIVE_PROTOCOL_REVISION", 26)
     assert all(new != old for new, old in zip(current, fingerprints(settings), strict=True))
     assert fingerprints(legacy) == unchanged
+
+
+@pytest.fixture
+def native_runtime_settings(isolated_postgres: dict[str, str]) -> ProductSettings:
+    config = load_product_config({**isolated_postgres, "MOYAI_RUNTIME_ROLE": "coordinator"})
+    assert config is not None
+    settings = config.legacy_settings().model_copy(update={"moyai_database_pool_size": 1})
+    with psycopg.connect(settings.moyai_database_url, autocommit=True) as connection:
+        connection.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(settings.moyai_database_schema)))
+    migrate(settings.model_copy(update={"moyai_database_initialize": True}))
+    return settings
+
+
+@contextmanager
+def runtime_owner(settings: ProductSettings, role: str) -> Iterator[PostgresDatabase]:
+    selected = settings.model_copy(update={"moyai_runtime_role": role})
+    owner = PostgresDatabase(
+        selected.moyai_database_url, selected.moyai_database_schema,
+        application_instance=True, runtime_role=role, runtime_settings=selected,
+        schema_mode="verify", pool_size=1,
+    )
+    try:
+        owner.configure_runtime(selected)
+        yield owner
+    finally:
+        owner.close()
+
+
+def published_contract(owner: PostgresDatabase) -> dict[str, list[tuple]]:
+    return {
+        table: owner.owner.execute(sql.SQL("SELECT * FROM {} ORDER BY id").format(sql.Identifier(table))).fetchall()
+        for table in (
+            "runtime_policy", "runtime_api_policy", "runtime_worker_policy",
+            "runtime_broker_policy", "runtime_coordinator_policy",
+        )
+    }
+
+
+@pytest.mark.parametrize("role", ["api", "worker", "broker", "coordinator"])
+def test_connector_receipt_protocol_requires_retirement_of_every_old_role(
+    native_runtime_settings: ProductSettings, monkeypatch: pytest.MonkeyPatch, role: str,
+) -> None:
+    """Real owner sessions/locks; only the old source-owned revision is substituted."""
+    settings = native_runtime_settings
+    mismatch = "Drain and stop other runtime owners" if role == "coordinator" else "requires a compatible protocol"
+    with ExitStack() as cleanup:
+        with monkeypatch.context() as old_source:
+            old_source.setattr(native_contract, "NATIVE_PROTOCOL_REVISION", 26)
+            coordinator = cleanup.enter_context(runtime_owner(settings, "coordinator"))
+            owner = coordinator if role == "coordinator" else cleanup.enter_context(runtime_owner(settings, role))
+            # Leave exactly this old role holding its real shared runtime lock.
+            # Release leadership so rejection proves compatibility exclusion,
+            # rather than merely the single-coordinator leadership rule.
+            if role == "coordinator":
+                coordinator.release_coordinator()
+            else:
+                coordinator.close()
+            original = published_contract(owner)
+
+        with pytest.raises(DatabaseError, match=mismatch), runtime_owner(settings, role):
+            pytest.fail("Protocol 27 joined a protocol-26 runtime.")
+        with (
+            pytest.raises(DatabaseError, match="Drain and stop other runtime owners"),
+            runtime_owner(settings, "coordinator"),
+        ):
+            pytest.fail("An upgrade replaced the contract while an old role was live.")
+        with pytest.raises(DatabaseError, match="Another Moyai instance"):
+            migrate(settings)  # Existing offline upgrades require the same exclusive lock.
+        assert published_contract(owner) == original
+
+        owner.close()
+        with runtime_owner(settings, "coordinator") as replacement:
+            replacement.release_coordinator()
+            upgraded = published_contract(replacement)
+            assert upgraded != original
+            assert replacement.policy == runtime_fingerprint(settings)
+            with runtime_owner(settings, role) as compatible:
+                assert compatible.policy == replacement.policy
+            with monkeypatch.context() as old_source:
+                old_source.setattr(native_contract, "NATIVE_PROTOCOL_REVISION", 26)
+                with pytest.raises(DatabaseError, match=mismatch), runtime_owner(settings, role):
+                    pytest.fail("Protocol 26 joined a protocol-27 runtime.")
+            assert published_contract(replacement) == upgraded
 
 
 async def receipts(engine: AsyncEngine, schema: str) -> dict[str, tuple[str, str]]:

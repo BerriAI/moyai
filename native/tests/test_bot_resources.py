@@ -77,6 +77,29 @@ async def test_grants_keep_giver_identity_and_narrow_existing_policy_without_cop
         assert "synthetic-resource-test-secret" not in json.dumps(stored)
 
 
+async def test_slack_bot_grants_are_read_only_without_changing_the_givers_account(runtime, actor):
+    bot = (await create(runtime, actor)).bot
+    source = await connection(runtime, actor)
+    async with runtime.database.sessions.begin() as db:
+        await db.execute(update(Connection).where(Connection.id == source.id).values(
+            kind="slack", policy=json.dumps({"require_approval": False, "allowed_tools": ["search", "send"]}),
+        ))
+    with pytest.raises(HTTPException) as denied:
+        await runtime.database.bot_resources.add(actor, bot.id, access(source, read_only=False))
+    assert denied.value.status_code == 422 and "bot's own Slack app" in denied.value.detail
+    grant = await runtime.database.bot_resources.add(actor, bot.id, access(source))
+    assert grant.read_only
+    # Historical grants may predate the product boundary. Resolve and expose
+    # effective restrictions without broadening or mutating the source account.
+    async with runtime.database.sessions.begin() as db:
+        await db.execute(update(BotConnectionGrant).where(BotConnectionGrant.id == grant.id).values(read_only=False))
+    assert (await resolved(runtime, bot.id, grant))[0].grant.read_only
+    assert (await runtime.database.bot_resources.list(actor, bot.id)).items[0].read_only
+    async with runtime.database.sessions() as db:
+        personal = await runtime.database.resolve_grants(db, actor.id, [source.id])
+    assert personal[0].kind == "slack" and not personal[0].read_only
+
+
 async def test_giver_can_revoke_after_losing_bot_access_but_cannot_read_bot(runtime, actor):
     bot = (await create(runtime, actor)).bot
     giver = await person(runtime, "giver")

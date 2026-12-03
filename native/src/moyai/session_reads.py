@@ -27,7 +27,8 @@ from .api_views import (
     session_view,
     turn_view,
 )
-from .failed_action_attempts import failed_action_attempt
+from .effect_reconciliation import can_review_effect, review_status
+from .failed_action_attempts import failed_action_attempt, unsettled_effect
 from .failure_diagnostics import failure_details
 from .models import Effect, Event, Message, Session, SessionPreference, SessionRead, Turn, User
 from .product_requester import can_answer
@@ -157,14 +158,17 @@ class SessionReads:
             result["session"]["unread"] = bool(read and read.unread)
             active_turn = next((turn for turn in turns if turn.id == row.active_turn), None)
             unsettled = list((await db.scalars(select(Effect).where(
-                Effect.session_id == session_id, Effect.state == "pending",
+                Effect.session_id == session_id, unsettled_effect(),
                 ~failed_action_attempt(),
             ))).all())
             result["has_unsettled_effects"] = bool(unsettled)
             result["effects"] = [{
                 "id": effect.id, "turn_id": effect.turn_id, "tool_name": effect.tool_name,
                 "arguments": json.loads(runtime.security.unseal(effect.arguments)),
-            } for effect in unsettled if await runtime.database.same_person(db, user, effect.actor_id)]
+                "review": review_status(
+                    runtime.database, effect, active=bool(row.active_turn),
+                ).model_dump(mode="json"),
+            } for effect in unsettled if await can_review_effect(runtime.database, db, user, effect)]
         if include_activity and turns and turns[0].status != "running":
             from .progress import turn_activity
             async with runtime.database.sessions() as db:

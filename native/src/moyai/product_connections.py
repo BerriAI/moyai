@@ -38,6 +38,7 @@ from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
 from pydantic_ai.toolsets.abstract import ToolsetTool
 from sqlalchemy import select
 
+from .connection_availability import configure_connector_mcp
 from .connection_catalog import CatalogToolset, ConnectionCatalog, ConnectionDefinitionChanged
 from .contracts import Grant, RunScope
 from .models import Connection
@@ -668,6 +669,8 @@ class ProductConnections:
             # services; the bot adapter exposes their explicit compatibility state.
             if provider == "slack" and name not in {"slack_search", "slack_channel", "slack_thread", "slack_me", "slack_send"}:
                 continue
+            if scope.bot is not None and name in {"slack_me", "slack_send"}:
+                continue  # Bot identity and messages belong to its own installation/outbox.
             if (grant.policy.get("product") or {}).get("access") == "bot" and name == "slack_search":
                 continue
 
@@ -710,8 +713,9 @@ class ProductCatalogToolset(CatalogToolset):
         self, catalog: ConnectionCatalog, ctx: RunContext[RunScope],
         factory: Callable[[str | None], AbstractToolset[RunScope]],
         *, reconstruct: Callable[[ToolDefinition], AbstractToolset[RunScope] | None] | None = None,
+        database: Database | None = None,
     ):
-        super().__init__(catalog, ctx, factory, reconstruct=reconstruct)
+        super().__init__(catalog, ctx, factory, reconstruct=reconstruct, database=database)
         self.key = catalog.key(replace(ctx, deps=replace(ctx.deps, turn_id="")))
 
     async def get_tools(self, ctx: RunContext[RunScope]) -> dict[str, ToolsetTool[RunScope]]:
@@ -756,7 +760,7 @@ class ProductGitHubToolset(AbstractToolset[RunScope]):
         )
         if self.service.github_mcp_url is not None:
             github.url = self.service.github_mcp_url
-        return github.get_toolset()
+        return configure_connector_mcp(github.get_toolset())
 
     async def get_tools(self, ctx: RunContext[RunScope]) -> dict[str, ToolsetTool[RunScope]]:
         from .connection_policy import PROHIBITED_TOOLS, read_only_tool

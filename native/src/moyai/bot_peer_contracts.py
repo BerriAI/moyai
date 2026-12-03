@@ -87,6 +87,11 @@ class BotPeerAvailable(BotOutput):
     state: Literal["active", "paused"]
 
 
+class BotPrivatePeerChoices(BotOutput):
+    items: list[BotPeerAvailable]
+    truncated: bool
+
+
 class BotPeerResult(BotOutput):
     bot_id: str
     session_id: str

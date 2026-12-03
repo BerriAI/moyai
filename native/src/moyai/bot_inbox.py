@@ -16,8 +16,15 @@ from pydantic_ai_harness.ask_user import AskUserRequest
 from sqlalchemy import String, and_, case, cast, func, literal, null, or_, select, union_all, update
 from sqlalchemy.orm import load_only
 
+from .automations.bot_schedule_proposals import (
+    KINDS as SCHEDULE_PROPOSAL_KINDS,
+)
+from .automations.bot_schedule_proposals import BotScheduleProposal
+from .bot_clarifications import ANSWERED, CANCELLED, QUESTION_KINDS
+from .bot_configuration_proposals import PENDING_KINDS
 from .bot_execution_models import BotSession
 from .bot_inbox_contracts import (
+    BotConfigurationProposalLink,
     BotInbox,
     BotInboxChanged,
     BotInboxEdit,
@@ -28,9 +35,12 @@ from .bot_inbox_contracts import (
     InboxView,
 )
 from .bot_models import Bot, BotInboxNotice, BotInboxPreference, BotMembership
+from .bot_peer_proposals import KINDS as PEER_PROPOSAL_KINDS
+from .bot_peer_proposals import BotPeerProposal
+from .bot_question_reads import BotQuestionReads
 from .bot_work import visible_work
 from .contracts import RunScope
-from .models import Session, SessionLink, Turn, User, now
+from .models import Event, Session, SessionLink, Turn, User, now
 from .product_requester import can_answer
 from .questions import pending_questions
 
@@ -38,11 +48,14 @@ if TYPE_CHECKING:
     from .database import Database
     from .runtime import Runtime
 
+CONFIGURER_PROPOSAL_KINDS = (*SCHEDULE_PROPOSAL_KINDS, *PEER_PROPOSAL_KINDS)
+
 
 def source_rows(actor: User):
     requests = select(
         (literal("request:") + Turn.id).label("item_key"), Turn.session_id,
         Turn.id.label("turn_id"), Turn.created_at, literal("request").label("source"), Turn.id.label("source_id"),
+        literal(False).label("source_closed"),
     ).join(Session, Session.active_turn == Turn.id).where(
         Turn.status == "waiting", Session.status == "waiting", Turn.actor_id == actor.id,
     )
@@ -50,6 +63,7 @@ def source_rows(actor: User):
         (literal("link:") + SessionLink.id).label("item_key"), SessionLink.session_id,
         cast(null(), String(36)).label("turn_id"), SessionLink.created_at,
         literal("link").label("source"), SessionLink.id.label("source_id"),
+        literal(False).label("source_closed"),
     ).where(
         SessionLink.kind == "pull_request",
         ~select(BotInboxNotice.id).where(BotInboxNotice.link_id == SessionLink.id).exists(),
@@ -58,13 +72,31 @@ def source_rows(actor: User):
         (literal("notice:") + BotInboxNotice.id).label("item_key"), BotInboxNotice.session_id,
         BotInboxNotice.turn_id, BotInboxNotice.created_at,
         literal("notice").label("source"), BotInboxNotice.id.label("source_id"),
+        literal(False).label("source_closed"),
     ).where(or_(
         BotInboxNotice.link_id.is_(None),
         select(SessionLink.id).where(
             SessionLink.id == BotInboxNotice.link_id, SessionLink.session_id == BotInboxNotice.session_id,
         ).exists(),
     ))
-    return union_all(requests, links, notices).subquery()
+    questions = select(
+        (literal("question:") + Turn.id).label("item_key"), Turn.session_id,
+        Turn.id.label("turn_id"), Event.created_at, literal("question").label("source"), Turn.id.label("source_id"),
+        Event.kind.in_((ANSWERED, CANCELLED)).label("source_closed"),
+    ).join(Event, Event.turn_id == Turn.id).where(
+        Event.kind.in_(QUESTION_KINDS), Event.identity == literal("bot-question:") + Turn.id,
+    )
+    proposals = select(
+        Event.identity.label("item_key"), Event.session_id, Event.turn_id, Event.created_at,
+        literal("configuration_proposal").label("source"), Event.identity.label("source_id"),
+        Event.kind.not_in(PENDING_KINDS).label("source_closed"),
+    ).join(BotSession, BotSession.session_id == Event.session_id).join(Bot, Bot.id == BotSession.bot_id).where(
+        Event.kind.in_(CONFIGURER_PROPOSAL_KINDS),
+        or_(Bot.owner_id == actor.id, select(BotMembership.bot_id).where(
+            BotMembership.bot_id == Bot.id, BotMembership.user_id == actor.id, BotMembership.can_configure.is_(True),
+        ).exists()),
+    )
+    return union_all(requests, links, notices, questions, proposals).subquery()
 
 
 def inbox_query(actor: User, bot_id: str | None):
@@ -88,11 +120,30 @@ def inbox_query(actor: User, bot_id: str | None):
         pref.user_id == actor.id, pref.item_key == sources.c.item_key, pref.bot_id == Bot.id,
     )).where(
         Bot.state.in_(("active", "paused")),
-        or_(Bot.owner_id == actor.id, Bot.id.in_(usable)), *visible_work(),
+        or_(sources.c.source == "configuration_proposal", Bot.owner_id == actor.id, Bot.id.in_(usable)),
+        or_(
+            and_(*visible_work()),
+            and_(
+                sources.c.source == "question", BotSession.audience == "web",
+                BotSession.role == "coordinator", Session.surface == "bot", Session.deleted.is_(False),
+            ),
+            and_(
+                sources.c.source == "configuration_proposal", BotSession.role.in_(("coordinator", "slack")),
+                Session.surface == "bot", Session.deleted.is_(False),
+            ),
+        ),
     )
     if bot_id is not None:
         query = query.where(Bot.id == bot_id)
     return query, sources, state
+
+
+def filter_view(query, sources, state, view: InboxView):
+    if view == "all":
+        return query
+    if view == "closed":
+        return query.where(sources.c.source_closed.is_(True))
+    return query.where(sources.c.source_closed.is_(False), state == view)
 
 
 class BotInboxService:
@@ -107,7 +158,7 @@ class BotInboxService:
             if bot_id is None:
                 await database.bots._actor(db, actor)
             else:
-                await database.bots.require(db, actor, bot_id, "use")
+                await database.bots.require(db, actor, bot_id)
             query, sources, state = inbox_query(actor, bot_id)
             if before is not None:
                 cursor = (await db.execute(query.where(sources.c.item_key == before))).mappings().first()
@@ -117,8 +168,7 @@ class BotInboxService:
                     sources.c.created_at < cursor["created_at"],
                     and_(sources.c.created_at == cursor["created_at"], sources.c.item_key < before),
                 ))
-            if view != "all":
-                query = query.where(state == view)
+            query = filter_view(query, sources, state, view)
             selected = (await db.execute(query.order_by(
                 sources.c.created_at.desc(), sources.c.item_key.desc(),
             ).limit(limit + 1))).mappings().all()
@@ -144,6 +194,8 @@ class BotInboxService:
         items: list[BotInboxItem] = []
         for row in page:
             identity = row["source_id"]
+            if row["source"] in {"question", "configuration_proposal"}:
+                continue  # Resolve requester, lifecycle and payload at the final release below.
             url = None
             kind: InboxKind
             if row["source"] == "request":
@@ -185,13 +237,86 @@ class BotInboxService:
             if bot_id is None:
                 await database.bots._actor(db, actor)
             else:
-                await database.bots.require(db, actor, bot_id, "use")
+                await database.bots.require(db, actor, bot_id)
             current, sources, state = inbox_query(actor, bot_id)
-            if view != "all":
-                current = current.where(state == view)
+            current = filter_view(current, sources, state, view)
+            question_keys = [row["item_key"] for row in page if row["source"] == "question"]
+            proposal_keys = [row["item_key"] for row in page if row["source"] == "configuration_proposal"]
             visible = {row["item_key"]: row for row in (await db.execute(current.where(
-                sources.c.item_key.in_([item.id for item in items]),
+                sources.c.item_key.in_([*[item.id for item in items], *question_keys, *proposal_keys]),
             ))).mappings()}
+            questions = BotQuestionReads(database)
+            for key in question_keys:
+                row = visible.get(key)
+                if row is None:
+                    continue
+                turn = await db.get(Turn, row["turn_id"], options=[load_only(
+                    Turn.id, Turn.session_id, Turn.actor_id, Turn.status,
+                )])
+                event = await db.scalar(select(Event).where(Event.identity == "bot-question:" + row["turn_id"]))
+                if turn is None or event is None:
+                    continue
+                await questions.source(db, actor, turn.session_id)
+                question = await questions.project(db, actor, event, turn, include_pending=False)
+                if question is None:
+                    continue
+                items.append(BotInboxItem(
+                    id=key, kind="decision", bot_id=row["bot_id"], bot_name=row["bot_name"],
+                    session_id=row["session_id"], session_title=row["session_title"], turn_id=row["turn_id"],
+                    title="Decision needed" if question.state == "pending" else "Saved question",
+                    summary=question.summary, url=None, created_at=row["created_at"],
+                    state=row["state"], revision=row["revision"],
+                    snoozed_until=row["snoozed_until"] if row["state"] == "snoozed" else None,
+                    question_state=question.state, question_reason=question.reason,
+                ))
+            for key in proposal_keys:
+                row = visible.get(key)
+                if row is None:
+                    continue
+                await database.bots.require(db, actor, row["bot_id"], "configure")
+                event = await db.scalar(select(Event).where(
+                    Event.identity == key, Event.kind.in_(CONFIGURER_PROPOSAL_KINDS),
+                ))
+                if event is None:
+                    continue
+                if event.kind in SCHEDULE_PROPOSAL_KINDS:
+                    proposal = BotScheduleProposal.model_validate_json(database.security.unseal(event.content))
+                    link = BotConfigurationProposalLink(
+                        kind="schedule", id=proposal.id, bot_id=proposal.bot_id,
+                        state=proposal.state, reason=proposal.reason,
+                    )
+                    title, summary = "Schedule proposal", "Review the exact change and current permissions in Automations."
+                else:
+                    peer = BotPeerProposal.model_validate_json(database.security.unseal(event.content))
+                    link = BotConfigurationProposalLink(
+                        kind="peer_request", id=peer.id, bot_id=peer.bot_id, state=peer.state, reason=peer.reason,
+                    )
+                    title, summary = (
+                        "Bot connection proposal",
+                        "Review the source disclosure in Sharing. Sending a request does not grant access.",
+                    )
+                items.append(BotInboxItem(
+                    id=key, kind="permission", bot_id=row["bot_id"], bot_name=row["bot_name"],
+                    session_id=row["session_id"], session_title=row["session_title"], turn_id=row["turn_id"],
+                    title=title, summary=summary,
+                    url=None, created_at=row["created_at"], state=row["state"], revision=row["revision"],
+                    snoozed_until=row["snoozed_until"] if row["state"] == "snoozed" else None,
+                    configuration_proposal=link,
+                ))
+            # Preserve the single source ordering, including closed questions
+            # from earlier coordinator sessions.
+            positions = {row["item_key"]: index for index, row in enumerate(page)}
+            items.sort(key=lambda item: positions[item.id])
+            if question_keys or proposal_keys:
+                if bot_id is None:
+                    await database.bots._actor(db, actor)
+                else:
+                    await database.bots.require(db, actor, bot_id)
+                final, sources, state = inbox_query(actor, bot_id)
+                final = filter_view(final, sources, state, view)
+                visible = {row["item_key"]: row for row in (await db.execute(final.where(
+                    sources.c.item_key.in_([item.id for item in items]),
+                ))).mappings()}
         return BotInbox(
             items=[item.model_copy(update={
                 "state": visible[item.id]["state"], "revision": visible[item.id]["revision"],
@@ -205,13 +330,20 @@ class BotInboxService:
         if until and not datetime.now(UTC) < until <= datetime.now(UTC) + timedelta(days=365):
             raise HTTPException(422, "Choose a future snooze time within the next year.")
         async with self.database.sessions.begin() as db:
-            await self.database.bots.require(db, actor, bot_id, "use", lock=True)
+            await self.database.bots.require(db, actor, bot_id, lock=True)
             # Same bot fence as deletion and notice writers, including SQLite.
             await db.execute(update(Bot).where(Bot.id == bot_id).values(revision=Bot.revision))
             query, sources, _ = inbox_query(actor, bot_id)
             row = (await db.execute(query.where(sources.c.item_key == item_key))).mappings().first()
             if row is None:
                 raise HTTPException(404, "This inbox item is no longer available.")
+            if row["source"] == "question":
+                turn = await db.get(Turn, row["turn_id"], options=[load_only(
+                    Turn.id, Turn.session_id, Turn.actor_id,
+                )])
+                if turn is None or not await self.database.same_person(db, actor, turn.actor_id):
+                    raise HTTPException(404, "This inbox item is no longer available.")
+                await BotQuestionReads(self.database).source(db, actor, turn.session_id)
             preference = await db.get(BotInboxPreference, (actor.id, item_key), populate_existing=True)
             if (preference.revision if preference else 0) != body.revision:
                 raise HTTPException(409, "This inbox item changed. Refresh before updating it.")

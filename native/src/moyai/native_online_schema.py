@@ -11,6 +11,7 @@ import hashlib
 import json
 import re
 import time
+from collections import defaultdict
 from collections.abc import Callable
 from typing import Any, NamedTuple
 
@@ -69,13 +70,20 @@ BOT_PEER_VERSION = "2026-11-30-bot-peers-v49"
 BOT_PEER_REQUEST_VERSION = "2026-11-30-bot-peer-requests-v50"
 BOT_TEMPLATE_VERSION = "2026-11-30-bot-templates-v51"
 BOT_SHARED_MEMORY_VERSION = "2026-12-01-bot-shared-memory-v52"
-CHAT_SHARING_VERSION = "2026-12-01-chat-sharing-v59"
 BOT_SHARED_COORDINATOR_VERSION = "2026-12-01-bot-shared-coordinator-v53"
 BOT_SLACK_POLICY_VERSION = "2026-12-01-bot-slack-policy-v54"
 BOT_AUTOMATION_POLICY_VERSION = "2026-12-01-bot-automation-policy-v55"
 BOT_TASK_VERSION = "2026-12-01-bot-tasks-v56"
 BOT_PROMISE_VERSION = "2026-12-01-bot-promises-v57"
 BOT_TASK_ASSIGNEE_VERSION = "2026-12-01-bot-task-assignees-v58"
+CHAT_SHARING_VERSION = "2026-12-01-chat-sharing-v59"
+CONNECTOR_EFFECT_VERSION = "2026-12-01-connector-effects-v60"
+CONNECTOR_BUDGET_VERSION = "2026-12-01-connector-budgets-v61"
+BOT_CHILD_PROGRESS_VERSION = "2026-12-01-bot-child-progress-v62"
+BOT_SESSION_LIFECYCLE_VERSION = "2026-12-01-bot-session-lifecycle-v63"
+BOT_PRIVATE_PEER_VERSION = "2026-12-02-bot-private-peers-v64"
+BOT_SECRET_GRANT_VERSION = "2026-12-02-bot-secret-grants-v65"
+BOT_SECRET_REQUEST_VERSION = "2026-12-02-bot-secret-requests-v66"
 LEDGER = "moyai_native_online_migrations"
 ADDED = frozenset({"moyai_goals", "moyai_goal_turns", "moyai_goal_receipts"})
 PARENTS = ("moyai_sessions", "moyai_turns", "moyai_users")
@@ -959,6 +967,88 @@ def _bot_task_assignee_tables(metadata: MetaData, schema: str) -> None:
     )
 
 
+def _connector_effect_columns(metadata: MetaData, schema: str) -> None:
+    metadata.tables[f"{schema}.moyai_effects"].append_column(
+        Column("reconciliation_required", Boolean, nullable=True),
+    )
+
+
+def _connector_budget_tables(metadata: MetaData, schema: str) -> None:
+    metadata.tables[f"{schema}.moyai_turns"].append_column(
+        Column("connector_budget_root", String(36), nullable=True),
+    )
+    Table(
+        "moyai_connector_budgets", metadata,
+        Column("turn_id", String(36), ForeignKey(f"{schema}.moyai_turns.id"), primary_key=True),
+        Column("source_id", String(512), primary_key=True),
+        Column("state", Text, nullable=False),
+        schema=schema,
+    )
+
+
+def _bot_child_progress_tables(metadata: MetaData, schema: str) -> None:
+    Table(
+        "moyai_bot_child_progress", metadata,
+        Column("child_session_id", String(36), ForeignKey(f"{schema}.moyai_delegated_sessions.session_id"),
+               primary_key=True),
+        Column("policy", String(40), nullable=False),
+        Column("interval_seconds", Integer, nullable=False),
+        Column("pending_event_id", Integer, ForeignKey(f"{schema}.moyai_events.id"), nullable=True, unique=True),
+        Column("admitted_turn_id", String(36), ForeignKey(f"{schema}.moyai_turns.id"), nullable=True, unique=True),
+        Column("next_admission_at", String(40), nullable=False, index=True),
+        schema=schema,
+    )
+
+
+def _bot_session_lifecycle_columns(metadata: MetaData, schema: str) -> None:
+    metadata.tables[f"{schema}.moyai_bot_sessions"].append_column(
+        Column("closed_reason", String(40), nullable=True),
+    )
+
+
+def _bot_private_peer_tables(metadata: MetaData, schema: str) -> None:
+    Table(
+        "moyai_bot_private_peer_pending", metadata,
+        Column("event_id", Integer, ForeignKey(f"{schema}.moyai_events.id"), primary_key=True, autoincrement=False),
+        schema=schema,
+    )
+
+
+def _bot_secret_grant_tables(metadata: MetaData, schema: str) -> None:
+    Table(
+        "moyai_bot_secret_grants", metadata,
+        Column("id", String(36), primary_key=True),
+        Column("bot_id", String(36), ForeignKey(f"{schema}.moyai_bots.id"), nullable=False, index=True),
+        Column("secret_id", String(36), nullable=False),
+        Column("secret_revision", Integer, nullable=False),
+        Column("secret_owner_id", String(512), nullable=False),
+        Column("source_fingerprint", String(64), nullable=False),
+        Column("giver_id", String(512), ForeignKey(f"{schema}.moyai_users.id"), nullable=False, index=True),
+        Column("giver_auth_version", Integer, nullable=False),
+        Column("giver_product_version", String(64), nullable=False),
+        Column("label", Text, nullable=False),
+        Column("slack_allowed", Boolean, nullable=False),
+        Column("revision", Integer, nullable=False),
+        Column("revoked", Boolean, nullable=False),
+        Column("created_at", String(40), nullable=False),
+        Column("updated_at", String(40), nullable=False),
+        UniqueConstraint("bot_id", "secret_id", name="bot_secret_identity"),
+        schema=schema,
+    )
+
+
+def _bot_secret_request_tables(metadata: MetaData, schema: str) -> None:
+    Table(
+        "moyai_bot_secret_requests", metadata,
+        Column("event_id", Integer, ForeignKey(f"{schema}.moyai_events.id"), primary_key=True, autoincrement=False),
+        Column("bot_id", String(36), ForeignKey(f"{schema}.moyai_bots.id"), nullable=False, index=True),
+        Column("requester_id", String(512), nullable=False, index=True),
+        Column("active", Boolean, nullable=False),
+        Index("ix_bot_secret_request_dispatch", "active", "event_id"),
+        schema=schema,
+    )
+
+
 EXPANSIONS = (
     Expansion(FROM_VERSION, TO_VERSION, ADDED, (), _goal_tables),
     Expansion(TO_VERSION, AUTOMATION_CHAT_VERSION, frozenset({"moyai_product_automation_turns"}), (),
@@ -1044,6 +1134,20 @@ EXPANSIONS = (
               frozenset({"moyai_bot_task_assignees"}), (), _bot_task_assignee_tables),
     Expansion(BOT_TASK_ASSIGNEE_VERSION, CHAT_SHARING_VERSION,
               frozenset({"moyai_chat_memberships", "moyai_chat_turn_memberships"}), (), _chat_sharing_tables),
+    Expansion(CHAT_SHARING_VERSION, CONNECTOR_EFFECT_VERSION, frozenset(),
+              (("moyai_effects", "reconciliation_required"),), _connector_effect_columns),
+    Expansion(CONNECTOR_EFFECT_VERSION, CONNECTOR_BUDGET_VERSION, frozenset({"moyai_connector_budgets"}),
+              (("moyai_turns", "connector_budget_root"),), _connector_budget_tables),
+    Expansion(CONNECTOR_BUDGET_VERSION, BOT_CHILD_PROGRESS_VERSION, frozenset({"moyai_bot_child_progress"}),
+              (), _bot_child_progress_tables),
+    Expansion(BOT_CHILD_PROGRESS_VERSION, BOT_SESSION_LIFECYCLE_VERSION, frozenset(),
+              (("moyai_bot_sessions", "closed_reason"),), _bot_session_lifecycle_columns),
+    Expansion(BOT_SESSION_LIFECYCLE_VERSION, BOT_PRIVATE_PEER_VERSION,
+              frozenset({"moyai_bot_private_peer_pending"}), (), _bot_private_peer_tables),
+    Expansion(BOT_PRIVATE_PEER_VERSION, BOT_SECRET_GRANT_VERSION,
+              frozenset({"moyai_bot_secret_grants"}), (), _bot_secret_grant_tables),
+    Expansion(BOT_SECRET_GRANT_VERSION, BOT_SECRET_REQUEST_VERSION,
+              frozenset({"moyai_bot_secret_requests"}), (), _bot_secret_request_tables),
 )
 
 
@@ -1346,15 +1450,15 @@ def _table(schema: str, name: str):
     return sql.Identifier(schema, name)
 
 
-def _verify_not_null_constraints(connection, relation: str, reason: str) -> None:
+def _verify_not_null_constraints(connection, relations: list[str], reason: str) -> None:
     # PostgreSQL 18 records NOT NULL in pg_constraint as well as attnotnull.
     # Keep validating column nullability on every supported server, and reject
     # unvalidated/unenforced catalog entries rather than ignoring all 'n' rows.
     valid = connection.execute("""
         SELECT coalesce(bool_and(convalidated AND
             coalesce((to_jsonb(c)->>'conenforced')::boolean,true)),true)
-        FROM pg_constraint c WHERE conrelid=%s::regclass AND contype='n'
-    """, (relation,)).fetchone()
+        FROM pg_constraint c WHERE conrelid=ANY(%s::regclass[]) AND contype='n'
+    """, (relations,)).fetchone()
     require(valid == (True,), reason)
 
 
@@ -1386,7 +1490,7 @@ def _receipt_relation(connection, schema: str, name: str) -> None:
          ("applied_at", "timestamp with time zone", False, "clock_timestamp()")]
     )
     require(columns == expected, "receipt_structure_changed")
-    _verify_not_null_constraints(connection, relation, "receipt_structure_changed")
+    _verify_not_null_constraints(connection, [relation], "receipt_structure_changed")
     primary = connection.execute("""
         SELECT c.contype,ARRAY(SELECT a.attname FROM unnest(c.conkey) WITH ORDINALITY k(id,n)
             JOIN pg_attribute a ON a.attrelid=c.conrelid AND a.attnum=k.id ORDER BY k.n),
@@ -1434,6 +1538,14 @@ def _ledger(connection, value: dict, plans: dict[tuple[str, str], dict]) -> dict
     return saved
 
 
+def _relation_rows(connection, query: str, relations: list[str]) -> dict[str, list[tuple]]:
+    """Group a scoped catalog read by relation without a round trip per table."""
+    rows: dict[str, list[tuple]] = defaultdict(list)
+    for name, *row in connection.execute(query, (relations,)).fetchall():
+        rows[name].append(tuple(row))
+    return rows
+
+
 def _verify_added(
     connection, schema: str, metadata: MetaData, tables: frozenset[str], columns: tuple[tuple[str, str], ...],
 ) -> None:
@@ -1443,45 +1555,65 @@ def _verify_added(
         connection.execute(sql.SQL("LOCK TABLE {} IN ACCESS SHARE MODE NOWAIT").format(
             sql.SQL(",").join(_table(schema, name) for name in sorted(names)),
         ))
+    # Read each catalog once for the locked, schema-qualified set. Verification
+    # still compares every row; adding a version no longer adds five round trips
+    # per historical table to each of the three transaction status checks.
+    relations = [schema + "." + name for name in sorted(tables)]
+    kinds = _relation_rows(connection, """
+        SELECT relname,relkind,relrowsecurity,relforcerowsecurity,relhasrules,relpersistence,
+            EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid=pg_class.oid AND NOT tgisinternal),
+            EXISTS(SELECT 1 FROM pg_inherits WHERE inhrelid=pg_class.oid OR inhparent=pg_class.oid)
+        FROM pg_class WHERE oid=ANY(%s::regclass[])
+    """, relations)
+    actual_columns = _relation_rows(connection, """
+        SELECT r.relname,a.attname,format_type(a.atttypid,a.atttypmod),NOT a.attnotnull,
+            pg_get_expr(d.adbin,d.adrelid),a.attidentity,a.attgenerated,a.attcollation=t.typcollation
+        FROM pg_attribute a JOIN pg_class r ON r.oid=a.attrelid JOIN pg_type t ON t.oid=a.atttypid
+        LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum
+        WHERE a.attrelid=ANY(%s::regclass[]) AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attrelid,a.attnum
+    """, relations)
+    _verify_not_null_constraints(connection, relations, "target_structure_changed")
+    actual_constraints = _relation_rows(connection, """
+        SELECT own.relname,c.contype,
+            ARRAY(SELECT a.attname FROM unnest(c.conkey) WITH ORDINALITY k(id,n)
+                JOIN pg_attribute a ON a.attrelid=c.conrelid AND a.attnum=k.id ORDER BY k.n),
+            n.nspname,r.relname,
+            ARRAY(SELECT a.attname FROM unnest(c.confkey) WITH ORDINALITY k(id,n)
+                JOIN pg_attribute a ON a.attrelid=c.confrelid AND a.attnum=k.id ORDER BY k.n),
+            c.convalidated AND coalesce((to_jsonb(c)->>'conenforced')::boolean,true)
+                AND CASE WHEN c.contype IN ('p','u') THEN
+                    i.indisvalid AND i.indisready AND NOT i.indnullsnotdistinct
+                    AND i.indpred IS NULL AND i.indexprs IS NULL ELSE true END,
+            c.condeferrable,
+            CASE WHEN c.contype='f' THEN c.confupdtype::text||c.confdeltype::text||c.confmatchtype::text ELSE '' END
+        FROM pg_constraint c JOIN pg_class own ON own.oid=c.conrelid
+        LEFT JOIN pg_class r ON r.oid=c.confrelid LEFT JOIN pg_namespace n ON n.oid=r.relnamespace
+        LEFT JOIN pg_index i ON i.indexrelid=c.conindid
+        WHERE c.conrelid=ANY(%s::regclass[]) AND c.contype!='n'
+    """, relations)
+    actual_indexes = _relation_rows(connection, """
+        SELECT own.relname,r.relname,i.indisunique,i.indisvalid,i.indisready,
+            ARRAY(SELECT a.attname FROM unnest(i.indkey) WITH ORDINALITY k(id,n)
+                JOIN pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=k.id ORDER BY k.n),
+            i.indpred IS NULL,i.indexprs IS NULL,am.amname,
+            NOT i.indnullsnotdistinct AND r.reloptions IS NULL
+                AND NOT EXISTS(SELECT 1 FROM unnest(i.indclass) k(id)
+                    JOIN pg_opclass o ON o.oid=k.id WHERE NOT o.opcdefault)
+                AND NOT EXISTS(SELECT 1 FROM unnest(i.indkey,i.indcollation,i.indoption) k(id,coll,opts)
+                    JOIN pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=k.id
+                    WHERE k.coll!=a.attcollation OR k.opts!=0)
+        FROM pg_index i JOIN pg_class own ON own.oid=i.indrelid
+        JOIN pg_class r ON r.oid=i.indexrelid JOIN pg_am am ON am.oid=r.relam
+        WHERE i.indrelid=ANY(%s::regclass[]) AND NOT EXISTS(
+            SELECT 1 FROM pg_constraint c WHERE c.conindid=i.indexrelid AND c.contype IN ('p','u'))
+    """, relations)
     for name in sorted(tables):
         table = metadata.tables[f"{schema}.{name}"]
-        relation = schema + "." + name
-        kind = connection.execute("""
-            SELECT relkind,relrowsecurity,relforcerowsecurity,relhasrules,relpersistence,
-                EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid=pg_class.oid AND NOT tgisinternal),
-                EXISTS(SELECT 1 FROM pg_inherits WHERE inhrelid=pg_class.oid OR inhparent=pg_class.oid)
-            FROM pg_class WHERE oid=to_regclass(%s)
-        """, (relation,)).fetchone()
-        require(kind == ("r", False, False, False, "p", False, False), "target_structure_changed")
-        actual_columns = connection.execute("""
-            SELECT a.attname,format_type(a.atttypid,a.atttypmod),NOT a.attnotnull,
-                pg_get_expr(d.adbin,d.adrelid),a.attidentity,a.attgenerated,a.attcollation=t.typcollation
-            FROM pg_attribute a JOIN pg_type t ON t.oid=a.atttypid
-            LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum
-            WHERE a.attrelid=%s::regclass AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum
-        """, (relation,)).fetchall()
+        require(kinds[name] == [("r", False, False, False, "p", False, False)], "target_structure_changed")
         expected = [(column.name, str(column.type.compile(dialect=dialect)).lower().replace(
             "varchar", "character varying"), column.nullable, None, "", "", True) for column in table.columns]
-        require(actual_columns == expected, "target_structure_changed")
-        _verify_not_null_constraints(connection, relation, "target_structure_changed")
-        constraints = connection.execute("""
-            SELECT c.contype,
-                ARRAY(SELECT a.attname FROM unnest(c.conkey) WITH ORDINALITY k(id,n)
-                    JOIN pg_attribute a ON a.attrelid=c.conrelid AND a.attnum=k.id ORDER BY k.n),
-                n.nspname,r.relname,
-                ARRAY(SELECT a.attname FROM unnest(c.confkey) WITH ORDINALITY k(id,n)
-                    JOIN pg_attribute a ON a.attrelid=c.confrelid AND a.attnum=k.id ORDER BY k.n),
-                c.convalidated AND coalesce((to_jsonb(c)->>'conenforced')::boolean,true)
-                    AND CASE WHEN c.contype IN ('p','u') THEN
-                        i.indisvalid AND i.indisready AND NOT i.indnullsnotdistinct
-                        AND i.indpred IS NULL AND i.indexprs IS NULL ELSE true END,
-                c.condeferrable,
-                CASE WHEN c.contype='f' THEN c.confupdtype::text||c.confdeltype::text||c.confmatchtype::text ELSE '' END
-            FROM pg_constraint c LEFT JOIN pg_class r ON r.oid=c.confrelid
-            LEFT JOIN pg_namespace n ON n.oid=r.relnamespace
-            LEFT JOIN pg_index i ON i.indexrelid=c.conindid
-            WHERE c.conrelid=%s::regclass AND c.contype!='n'
-        """, (relation,)).fetchall()
+        require(actual_columns[name] == expected, "target_structure_changed")
+        constraints = actual_constraints[name]
         actual = {(kind, tuple(cols), ns, ref, tuple(refcols), valid, deferred, actions)
                   for kind, cols, ns, ref, refcols, valid, deferred, actions in constraints}
         wanted: set[tuple[str, tuple[str, ...], str | None, str | None, tuple[str, ...], bool, bool, str]] = {
@@ -1497,21 +1629,7 @@ def _verify_added(
             for constraint in table.constraints if isinstance(constraint, UniqueConstraint)
         )
         require(actual == wanted and len(actual) == len(constraints), "target_structure_changed")
-        indexes = connection.execute("""
-            SELECT r.relname,i.indisunique,i.indisvalid,i.indisready,
-                ARRAY(SELECT a.attname FROM unnest(i.indkey) WITH ORDINALITY k(id,n)
-                    JOIN pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=k.id ORDER BY k.n),
-                i.indpred IS NULL,i.indexprs IS NULL,am.amname,
-                NOT i.indnullsnotdistinct AND r.reloptions IS NULL
-                    AND NOT EXISTS(SELECT 1 FROM unnest(i.indclass) k(id)
-                        JOIN pg_opclass o ON o.oid=k.id WHERE NOT o.opcdefault)
-                    AND NOT EXISTS(SELECT 1 FROM unnest(i.indkey,i.indcollation,i.indoption) k(id,coll,opts)
-                        JOIN pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=k.id
-                        WHERE k.coll!=a.attcollation OR k.opts!=0)
-            FROM pg_index i JOIN pg_class r ON r.oid=i.indexrelid JOIN pg_am am ON am.oid=r.relam
-            WHERE i.indrelid=%s::regclass AND NOT EXISTS(
-                SELECT 1 FROM pg_constraint c WHERE c.conindid=i.indexrelid AND c.contype IN ('p','u'))
-        """, (relation,)).fetchall()
+        indexes = actual_indexes[name]
         require(
             {(name, unique, valid, ready, tuple(cols), full, plain, method, ordinary)
              for name, unique, valid, ready, cols, full, plain, method, ordinary in indexes}

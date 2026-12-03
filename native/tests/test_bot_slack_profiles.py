@@ -202,7 +202,7 @@ async def test_unaddressed_channel_message_does_not_register_or_lookup_sender(li
     await remove_source(ctx)
     await ctx.product.database.bot_slack.select_channels(
         ctx.product.actor, ctx.bot.bot_id,
-        BotSlackChannelSelection(revision=ctx.bot.revision, channel_ids=["CPUBLIC1"]),
+        BotSlackChannelSelection(revision=ctx.bot.revision, channel_ids=["CPUBLIC1"], acknowledge_channel_readers=True),
     )
     key = await intake(ctx.product.database, ctx.bot.bot_id, message(kind="message", text="Unrelated channel chat."))
     await BotSlackProfiles(ctx.product.database).refresh(key)

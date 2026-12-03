@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -15,11 +17,19 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter, Valid
 from pydantic_ai import RunContext
 from pydantic_ai.exceptions import ApprovalRequired, ToolFailed
 from pydantic_ai.tools import ToolDefinition
-from pydantic_ai.toolsets import AbstractToolset
+from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
 from pydantic_ai.toolsets.abstract import ToolsetTool
 from pydantic_core import SchemaValidator, core_schema
 
+from .connection_availability import (
+    DiscoveryBudget,
+    connector_attempt,
+    provider_failure,
+    unavailable_connection_tools,
+)
+from .connection_catalog import ConnectionDefinitionChanged
 from .connection_policy import ConnectionPolicy, approval_requirement, read_only_tool
+from .connector_budgets import SourceBudgetRefused
 from .contracts import Grant, RunScope
 from .github_workflow_types import RepositorySelector, RepositoryTarget, repository_target
 
@@ -104,10 +114,13 @@ class RoutedGitHubToolset(AbstractToolset[RunScope]):
     def __init__(
         self, service: ProductConnections, scope: RunScope, grants: Sequence[Grant],
         selection: str | ToolDefinition | None = None,
+        *, budget: DiscoveryBudget | None = None,
     ) -> None:
         self.service, self.scope, self.grants = service, scope, tuple(grants)
         self.selection = selection
         self._bindings: Mapping[str, GitHubToolBinding] = MappingProxyType({})
+        self.budget = budget or DiscoveryBudget()
+        self._unavailable: dict[str, tuple[FunctionToolset[RunScope], ToolsetTool[RunScope]]] = {}
 
     @property
     def id(self) -> str:
@@ -148,9 +161,38 @@ class RoutedGitHubToolset(AbstractToolset[RunScope]):
         adapters = [(grant, self.adapter(grant)) for grant in self.grants]
         local_tools = [(grant, adapter, await adapter.publications.get_tools(ctx)) for grant, adapter in adapters]
         local_only = operation is not None and any(operation in local for _, _, local in local_tools)
+
+        async def discover_source(
+            grant: Grant, adapter: ProductGitHubToolset, local: dict[str, ToolsetTool[RunScope]],
+        ) -> dict[str, ToolsetTool[RunScope]]:
+            try:
+                async with (
+                    self.budget.limit(grant.id),
+                    connector_attempt(self.service.database, ctx, grant.id, discovery=True),
+                ):
+                    return await adapter.get_tools(ctx)
+            except Exception as error:
+                failure = error if isinstance(error, SourceBudgetRefused) else provider_failure(error, phase="listing")
+                if failure is None:
+                    raise
+
+                async def authorize() -> None:
+                    await self.service.check(self.scope, grant)
+
+                await authorize()
+                status = unavailable_connection_tools(f"github_{grant.id[:8]}", failure.receipt(
+                    source_id=grant.id, phase="listing", observed_at=datetime.now(UTC).isoformat(),
+                ), authorize)
+                self._unavailable.update({
+                    name: (status, tool) for name, tool in (await status.get_tools(ctx)).items()
+                })
+                # Local publication/status schemas don't require provider
+                # discovery. Their preflight still checks current authority.
+                return local
+
         discovered = (
             [local for _, _, local in local_tools] if local_only
-            else await asyncio.gather(*(adapter.get_tools(ctx) for _, adapter, _ in local_tools))
+            else await asyncio.gather(*(discover_source(*item) for item in local_tools))
         )
         bindings: dict[str, GitHubToolBinding] = {}
         for (grant, _adapter, local), definitions in zip(local_tools, discovered, strict=True):
@@ -174,7 +216,10 @@ class RoutedGitHubToolset(AbstractToolset[RunScope]):
             return {self.selection.name: self.restore(self.selection)}
         bindings = await self.discover(ctx, self.selection)
         self._bindings = MappingProxyType(bindings)
-        return {f"github_{name}": self.shared(name, binding) for name, binding in bindings.items()}
+        return {
+            **{f"github_{name}": self.shared(name, binding) for name, binding in bindings.items()},
+            **{name: tool for name, (_, tool) in self._unavailable.items()},
+        }
 
     def shared(self, name: str, binding: GitHubToolBinding) -> ToolsetTool[RunScope]:
         tool = binding.tool
@@ -200,6 +245,9 @@ class RoutedGitHubToolset(AbstractToolset[RunScope]):
     async def call_tool(
         self, name: str, tool_args: dict[str, Any], ctx: RunContext[RunScope], tool: ToolsetTool[RunScope],
     ) -> Any:
+        if name in self._unavailable:
+            status, original_status = self._unavailable[name]
+            return await status.call_tool(name, tool_args, ctx, original_status)
         operation = name.removeprefix("github_")
         original = self._bindings[operation].tool
         selector = (tool.tool_def.metadata or {})[ROUTING]
@@ -217,4 +265,18 @@ class RoutedGitHubToolset(AbstractToolset[RunScope]):
             if operation in SEARCHES else tool_args
         )
         adapter = self.adapter(grant)
+        if self._bindings[operation].source == "provider":
+            try:
+                async with connector_attempt(self.service.database, ctx, grant.id, discovery=False):
+                    return await adapter.call_tool(operation, arguments, replace(ctx, tool_name=name), original)
+            except Exception as error:
+                failure = error if isinstance(error, SourceBudgetRefused) else provider_failure(error, phase="dispatch")
+                if failure is None:
+                    raise
+                await self.service.check(self.scope, grant)
+                if isinstance(error, ConnectionDefinitionChanged):
+                    raise  # The catalog must retain its typed refresh signal.
+                raise ToolFailed(json.dumps(failure.receipt(
+                    source_id=grant.id, phase="dispatch", observed_at=datetime.now(UTC).isoformat(),
+                ))) from None
         return await adapter.call_tool(operation, arguments, replace(ctx, tool_name=name), original)

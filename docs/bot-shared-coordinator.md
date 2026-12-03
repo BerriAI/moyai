@@ -1,5 +1,8 @@
 # Shared bot conversation
 
+The [canonical bot architecture contract](moyai-bots-design.md) defines shared
+knowledge, authority, audience, failure and release semantics.
+
 New bots use one native coordinator session for web messages, authorized Slack
 inputs, peer requests and scheduled work. Each input has its own turn and
 authority receipt. The existing session queue and Temporal runtime serialize

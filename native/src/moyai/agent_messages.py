@@ -10,7 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from fastapi import HTTPException
@@ -24,6 +24,7 @@ from temporalio.service import RPCError
 
 from .contracts import PreparedTurn, RunScope
 from .delegation_models import DelegatedSession, DelegatedTurn
+from .event_dispatch import EventDispatch
 from .models import Event, Session, Turn, User
 
 if TYPE_CHECKING:
@@ -85,8 +86,9 @@ MailReadResult = Annotated[
 
 @dataclass
 class MailDispatch:
-    watch_after: int = 0
-    mail_after: int = 0
+    watches: EventDispatch = field(default_factory=EventDispatch)
+    mail: EventDispatch = field(default_factory=EventDispatch)
+    mail_first: bool = False
 
 
 def model_message(mail: AgentMail) -> ModelRequest:
@@ -121,8 +123,14 @@ def receipts(messages: Sequence[ModelMessage]) -> tuple[list[int], set[str]]:
 
 
 async def watch(db: AsyncSession, database: Database, scope: RunScope, child: str) -> None:
+    from .bot_coordinator_events import BotCoordinatorEvents
+    from .delegation import responsive_coordinator
+
     link = await db.get(DelegatedSession, child)
     assert link is not None
+    if responsive_coordinator(scope):
+        await BotCoordinatorEvents(database).watch(db, link, coalesce=scope.bot_progress_coalescing)
+        return
     identity = f"agent-watch:{link.parent_turn_id}:{child}"
     if await db.scalar(select(Event.id).where(Event.identity == identity)):
         return
@@ -173,8 +181,8 @@ class AgentMessages:
         from .delegation import resumed_agents
 
         return (
-            link.parent_session_id == scope.session_id and link.actor_id == scope.actor_id
-            and (link.parent_turn_id == scope.turn_id
+            link.actor_id == scope.actor_id
+            and ((link.parent_session_id == scope.session_id and link.parent_turn_id == scope.turn_id)
                  or (await resumed_agents(self.database, db, scope)).get(link.session_id) == link.parent_turn_id)
         )
 
@@ -218,6 +226,18 @@ class AgentMessages:
             # Match admission's actor -> session lock order. Concurrent retries
             # must recover the same receipt, including a lost reply before Stop.
             await db.execute(update(User).where(User.id == scope.actor_id).values(auth_version=User.auth_version))
+            bot_receipt = await db.scalar(select(Event).where(Event.identity == f"{identity}:receipt"))
+            if bot_receipt is not None:
+                saved = json.loads(database.security.unseal(bot_receipt.content))
+                if (
+                    bot_receipt.kind != "bot_child_send" or saved["fingerprint"] != fingerprint
+                    or saved["actor_id"] != scope.actor_id or saved["sender"] != scope.session_id
+                ):
+                    raise PermissionError("A message identity cannot change its sender or content.")
+                return {
+                    "message_id": saved["message_id"], "target": bot_receipt.session_id,
+                    "status": saved.get("status", "queued"),
+                }
             previous = await db.scalar(select(Event).where(Event.identity == identity))
             if previous is not None:
                 saved = json.loads(database.security.unseal(previous.content))
@@ -229,6 +249,11 @@ class AgentMessages:
                 return {"message_id": previous.id, "target": previous.session_id, "status": "queued"}
             await db.execute(update(Session).where(Session.id == scope.session_id).values(revision=Session.revision))
             await database.authorize_scope(scope, input_id=input_id, db=db)
+            if target == "parent":
+                from .bot_coordinator_events import BotCoordinatorEvents
+                admitted = await BotCoordinatorEvents(database).progress(db, scope, identity, message, fingerprint)
+                if admitted is not None:
+                    return admitted
             receiver = await self.target(db, scope, target)
             queued = await db.scalar(select(func.count()).select_from(Event).where(
                 Event.turn_id == receiver.id, Event.kind.in_([PENDING, SIGNALLED]),
@@ -311,25 +336,21 @@ async def dispatch_mail(runtime: Runtime, state: MailDispatch, *, limit: int = 1
     settled = select(child_turn.status).join(DelegatedTurn, DelegatedTurn.turn_id == child_turn.id).where(
         DelegatedTurn.session_id == DelegatedSession.session_id,
     ).order_by(child_turn.created_at.desc(), child_turn.id.desc()).limit(1).correlate(DelegatedSession).scalar_subquery()
-    async with database.sessions() as db:
-        watches = (await db.execute(select(Event, Turn).join(
-            Turn, Turn.id == Event.turn_id,
-        ).join(DelegatedSession, Event.identity == (
-            literal("agent-watch:") + DelegatedSession.parent_turn_id + literal(":") + DelegatedSession.session_id
-        )).where(
-            Event.kind == WATCH, Turn.status == "running", Event.id > state.watch_after,
-            settled.not_in(BUSY),
-        ).order_by(Event.id).limit(limit))).all()
-    state.watch_after = watches[-1][0].id if len(watches) == limit else 0
-    for row, turn in watches:
+    watches = select(Event.id, Event, Turn).join(
+        Turn, Turn.id == Event.turn_id,
+    ).join(DelegatedSession, Event.identity == (
+        literal("agent-watch:") + DelegatedSession.parent_turn_id + literal(":") + DelegatedSession.session_id
+    )).where(Event.kind == WATCH, Turn.status == "running", settled.not_in(BUSY))
+
+    async def reconcile(_identity: int, row: Event, turn: Turn) -> None:
         if turn.preparation is None:
-            continue
+            return
         scope = TypeAdapter(PreparedTurn).validate_json(database.security.unseal(turn.preparation)).scope
         child = json.loads(database.security.unseal(row.content))["child"]
         try:
             report = await DelegationService(database).report(scope, child)
         except (HTTPException, PermissionError):
-            continue
+            return
         if report is not None:
             async with database._admission_session(None) as db:
                 claimed = await db.scalar(update(Event).where(
@@ -356,23 +377,30 @@ async def dispatch_mail(runtime: Runtime, state: MailDispatch, *, limit: int = 1
         earlier_mail.turn_id == Event.turn_id, earlier_mail.kind == PENDING,
         earlier_mail.id < Event.id,
     ).correlate(Event).exists()
-    async with database.sessions() as db:
-        pending = (await db.execute(select(Event.id, Turn.id, Turn.workflow_id).join(
-            Turn, Turn.id == Event.turn_id,
-        ).where(
-            Event.kind == PENDING, Turn.status == "running", Event.id > state.mail_after,
-            ~earlier_pending,
-        ).order_by(Event.id).limit(limit))).all()
-    state.mail_after = pending[-1][0] if len(pending) == limit else 0
-    client = await runtime.connect()
-    for message_id, turn_id, workflow_id in pending:
+    pending = select(Event.id, Turn.id, Turn.workflow_id).join(
+        Turn, Turn.id == Event.turn_id,
+    ).where(Event.kind == PENDING, Turn.status == "running", ~earlier_pending)
+
+    async def deliver(message_id: int, turn_id: str, workflow_id: str) -> None:
+        client = await runtime.connect()
         try:
             await client.get_workflow_handle(workflow_id).signal("agent_message", message_id)
         except RPCError:
-            continue  # A lost RPC reply is safe to retry with the same message ID.
+            return  # A lost RPC reply is safe to retry with the same message ID.
         # Temporal has durably accepted the signal. This receipt is distinct
         # from Pydantic consuming it; a paused answer continuation requeues it.
         async with database.sessions.begin() as db:
             await db.execute(update(Event).where(
                 Event.id == message_id, Event.turn_id == turn_id, Event.kind == PENDING,
             ).values(kind=SIGNALLED))
+
+    phases = [
+        (state.watches, watches, reconcile, "Agent child watch"),
+        (state.mail, pending, deliver, "Agent mail"),
+    ]
+    if state.mail_first:
+        phases.reverse()
+    # Advance phase ownership before awaiting, as the bot event dispatcher does.
+    state.mail_first = not state.mail_first
+    for scan, query, apply, label in phases:
+        await scan.drain(database, query, apply, limit=limit, label=label)

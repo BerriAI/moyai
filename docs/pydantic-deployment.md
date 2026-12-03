@@ -61,6 +61,25 @@ these contracts. Incompatible schema, framework or protocol changes require a
 coordinated maintenance window with all previous runtime owners retired.
 Compatible replacements must preserve the activated contracts and schema receipts.
 
+Native protocol 27 preserves uncertain connector receipts across terminal turns
+and uses `review_required` when late provider evidence invalidates a human review.
+Protocol-26 readers and dispatch checks do not understand those semantics. The
+native core contract changes the cluster fingerprint and all four role
+fingerprints; legacy API/worker/broker/coordinator revisions remain 19. Existing
+PostgreSQL role admission rejects mixed protocols, and the exclusive runtime lock
+prevents a coordinator from activating protocol 27 while any old runtime owner
+remains. Use a coordinated maintenance cutover, including API, worker, broker
+and coordinator retirement. No additional schema migration is required for this
+state; additive schema compatibility does not permit execution overlap.
+
+The compatibility declaration fences concurrent owners, not an offline rollback
+after they have all stopped. Before returning to protocol 26, keep admission
+paused, reconcile uncertainty using compatible code, stop late evidence producers,
+and verify that no `review_required` or reconciliation-required pending receipts
+remain. Preserve receipt history; never rename or clear evidence to bypass the
+gate. PostgreSQL admission/lock regressions do not replace a qualified live fleet
+cutover and rollback rehearsal.
+
 Native protocol 16 introduces attention-specific read-tool consent in persisted
 connection policies and permits attention to attenuate an otherwise write-capable
 personal grant. Protocol-15 readers reject the new policy key, and their workers

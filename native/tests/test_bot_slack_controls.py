@@ -202,18 +202,20 @@ async def test_uncertain_question_send_reconciles_after_user_already_answered(ru
     assert len(slack_sdk.messages) == 1
 
 
-async def waiting_child(runtime, bot_slack):
+async def waiting_child(runtime, bot_slack, *, approval=False):
     root = await send(runtime, bot_slack, message())
     assert (await runtime.database.claim_next()).id == root.id
     parent = await runtime.admission.prepare(root.id)
     await DelegationService(runtime.database).start(parent.scope, "child", "Ask about the release.")
     child = await runtime.database.claim_next()
     prepared = await runtime.admission.prepare(child.id)
-    pending = DeferredToolRequests(calls=[
-        ToolCallPart("ask_user_question", {"questions": [
+    pending = DeferredToolRequests(
+        calls=[ToolCallPart("ask_user_question", {"questions": [
             {"header": "Version", "question": "Which version?", "options": [{"label": "v1"}, {"label": "v2"}]},
-        ]}, tool_call_id="ask-version"),
-    ])
+        ]}, tool_call_id="ask-version")] if not approval else [],
+        approvals=[ToolCallPart("account_create_issue", {"title": "Local verification"}, tool_call_id="create-issue")]
+        if approval else [],
+    )
     assert await runtime.database.save_result(
         prepared.scope, output="", workspace=None, usage={}, deferred=True,
         conversation=ConversationTypeAdapter.dump_json(Conversation(deferred_tool_requests=pending)).decode(),

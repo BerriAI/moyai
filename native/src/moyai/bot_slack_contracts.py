@@ -23,6 +23,7 @@ class BotSlackAction(BotInput):
 
 class BotSlackChannelSelection(BotSlackAction):
     channel_ids: list[str] = Field(max_length=100)
+    acknowledge_channel_readers: bool = False
 
 
 class BotSlackPolicySelection(BotSlackAction):
@@ -43,6 +44,8 @@ class BotSlackView(BotOutput):
     team_name: str | None
     bot_user_id: str | None
     selected_channels: list[str]
+    channel_acceptance_required: bool = False
+    accepted_channels: list[str] = Field(default_factory=list)
     sender_policy: BotSlackSenderPolicy = "people_with_access"
     organization_policy_available: bool = False
     provisioning: Literal["manifest_oauth"] = "manifest_oauth"

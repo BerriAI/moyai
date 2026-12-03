@@ -19,7 +19,16 @@ from test_slack_progress import queued, transport
 from moyai.api import create_app
 from moyai.models import Delivery, Turn
 from moyai.slack import deliver_one, stage_deliveries
-from moyai.slack_messages import navigation_action, pr_cards, session_url, thread_message
+from moyai.slack_messages import (
+    bot_secret_card,
+    interaction_payload,
+    navigation_action,
+    personal_access_card,
+    pr_cards,
+    session_url,
+    thread_message,
+    web_url,
+)
 from moyai.slack_progress import stage_progress
 from moyai.slack_questions import CHOICE_ACTION, SUBMIT_ACTION, SlackQuestions
 
@@ -34,6 +43,38 @@ def buttons(message):
         block for attachment in message.get("attachments", []) for block in attachment["blocks"]
     ]
     return [element for block in blocks if block["type"] == "actions" for element in block["elements"]]
+
+
+def test_personal_access_card_has_an_authenticated_review_link_and_accessible_fallback():
+    url = web_url("https://moyai.example/apps/native/", "bots/personal-access?request=7")
+    assert url == "https://moyai.example/apps/native/#bots/personal-access?request=7"
+    card = personal_access_card(url, "UREQUESTER")
+    message = thread_message("Waiting for personal access.", "", cards=[card])
+    action, = buttons(message)
+    assert action["url"] == url and action["action_id"] == "moyai_review_bot_access"
+    assert action["text"]["text"] == "Review personal access"
+    assert "value" not in action and "confirm" not in action
+    assert url in message["text"] and "original requester" in message["text"]
+    assert "<@UREQUESTER>" in card["blocks"][0]["text"]["text"]
+    assert web_url("", "bots/personal-access?request=7") == ""
+
+
+def test_bot_secret_card_only_navigates_to_configurer_review():
+    url = web_url("https://moyai.example/", "bots/secret-changes?request=8")
+    message = thread_message("Waiting for a configurer.", "", cards=[bot_secret_card(url)])
+    action, = buttons(message)
+    assert action["url"] == url and action["action_id"] == "moyai_review_bot_secret"
+    assert "value" not in action and "confirm" not in action
+    assert url in message["text"] and "configurer" in message["text"]
+    assert navigation_action({"type": "block_actions", "actions": [action]})
+
+
+@pytest.mark.parametrize("body", [b"", b"payload=[]", b"payload=null", b"payload=%7B", b"payload=%7B%7D&payload=%7B%7D"])
+def test_shared_interaction_parser_rejects_missing_ambiguous_or_non_object_payloads(body):
+    from fastapi import HTTPException
+    with pytest.raises(HTTPException) as caught:
+        interaction_payload(body)
+    assert caught.value.status_code == 400
 
 
 def test_pr_cards_use_answer_labels_without_claiming_publication():

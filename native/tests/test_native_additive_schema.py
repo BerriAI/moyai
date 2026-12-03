@@ -19,8 +19,8 @@ from moyai import product_schema as product
 expansion = expansion_fixture
 product_database = product_database_fixture
 
-FUTURE_FIRST = "2026-11-24-test-online-v60"
-FUTURE_SECOND = "2026-11-24-test-online-v61"
+FUTURE_FIRST = "2026-11-24-test-online-v67"
+FUTURE_SECOND = "2026-11-24-test-online-v68"
 NOTES = "moyai_online_test_notes"
 PG = pytest.mark.skipif(not os.getenv("MOYAI_TEST_POSTGRES"), reason="Disposable PostgreSQL required.")
 
@@ -98,6 +98,17 @@ def test_original_v35_plan_has_exact_historical_identity(schema, expected):
     assert "sync_probe" not in product.application_metadata(
         schema, version=product.DOT_CANONICAL_ITEM_SCHEMA_VERSION,
     ).tables[f"{schema}.moyai_dot_discovery_turns"].columns
+
+
+@pytest.mark.parametrize(("schema", "expected"), [
+    ("native_online", "6a239885203d2a70a248908e150ee8ba79b8a8d49a1196ff76fe62ad93a0b9d3"),
+    ("moyai_product_authority_regression_execution_schema",
+     "8a472abec309d32b2618e87f3f4f45d8d6344ec4f0502f2278fff61698fbe7a3"),
+])
+def test_published_v59_chat_sharing_plan_has_exact_historical_identity(schema, expected):
+    # Published main ead848d1 predates the connector and bot expansions.
+    value = online.plan("moyai", schema, "native-q", to_version=product.CHAT_SHARING_SCHEMA_VERSION)
+    assert value["digest"] == expected
 
 
 def test_frozen_prefixes_and_compiled_batches_are_stable(installed):

@@ -116,6 +116,33 @@ async def test_chat_picker_searches_verified_email_and_disambiguates_display_nam
 
 
 @pytest.mark.parametrize("prefix", ["", "/team"])
+async def test_bot_sharing_uses_entra_account_id_without_trusting_email(product_app, entra_provider, prefix):
+    _, browser, _ = product_app
+    async with browser() as owner, browser() as recipient, browser() as replacement:
+        await login(entra_provider, owner, prefix, "Bot owner")
+        person = await login(entra_provider, recipient, prefix, "Bot reader", "reader@example.test")
+        other = await login(entra_provider, replacement, prefix, "Different reader", "reader@example.test")
+        created = await owner.post(prefix + "/api/bots", json={
+            "name": "Shared review bot", "request_key": "entra-bot-sharing",
+        })
+        assert created.status_code < 300, created.text
+        path = prefix + "/api/bots/" + created.json()["bot"]["id"]
+        member = {
+            "revision": 1, "username": "reader@example.test",
+            "permissions": {"can_use": True}, "acknowledge_history": True,
+        }
+        assert (await owner.put(path + "/members", json=member)).status_code == 422
+        granted = await owner.put(path + "/members", json={**member, "username": person["id"]})
+        assert granted.status_code == 200, granted.text
+        assert [(m["user_id"], m["username"]) for m in granted.json()["members"]][1:] == [
+            (person["id"], person["id"]),
+        ]
+        assert (await recipient.get(path)).status_code == 200
+        assert other["id"] != person["id"]
+        assert (await replacement.get(path)).status_code == 404
+
+
+@pytest.mark.parametrize("prefix", ["", "/team"])
 async def test_product_entra_registration_roles_private_chats_and_logout(product_app, entra_provider, prefix):
     runtime, browser, env = product_app
     st = entra_provider

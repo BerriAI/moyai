@@ -16,6 +16,7 @@ from pydantic_ai.toolsets import FunctionToolset
 from sqlalchemy import select
 
 from .contracts import RunScope
+from .failed_action_attempts import unsettled_effect
 from .models import Effect, Session, Turn
 from .swarm_models import SwarmMember, SwarmMission, SwarmOperation, SwarmPost, SwarmTurn
 from .swarm_service import SwarmService
@@ -216,7 +217,7 @@ async def operate(
                     Turn.session_id.in_(member_ids), Turn.status == "queued",
                 ).limit(1))
                 uncertain = await db.scalar(select(Effect.id).where(
-                    Effect.session_id.in_(member_ids), Effect.state == "pending",
+                    Effect.session_id.in_(member_ids), unsettled_effect(),
                 ).limit(1))
                 if busy is not None or queued is not None or uncertain is not None:
                     raise HTTPException(409, "Workers, queued input, or unresolved actions still need attention.")

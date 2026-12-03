@@ -73,6 +73,8 @@ from .turn_admission import TurnAdmission
 
 if TYPE_CHECKING:
     from .bot_peer_responses import BotPeerResume
+    from .bot_secret_grants import BotSecretGrants
+    from .bot_secrets import BotSecrets
     from .bot_slack_controls import BotSlackResume
     from .product_connections import ProductConnections
     from .product_drain import ProductDrainService
@@ -107,6 +109,8 @@ class Database:
         self.slack_prefetch: Any = None
         self.slack_mentions: Any = None
         self.product_connections: ProductConnections | None = None
+        self.bot_secret_grants: BotSecretGrants | None = None
+        self.bot_secrets: BotSecrets | None = None
         self.product_drain: ProductDrainService | None = None
         self.product_inference: ProductInferenceService | None = None
         self.product_memory_review: ProductMemoryReviewService | None = None
@@ -699,6 +703,14 @@ class Database:
                 return None
             if await self._saved_product_grant(db, current) != scope.product_grant:
                 return None
+            from .bot_execution_models import BotInputReceipt
+            receipt = await db.scalar(select(BotInputReceipt).where(BotInputReceipt.turn_id == current.id))
+            if receipt is not None and receipt.source in {"peer_connect", "secret_grant", "secret_change"}:
+                # A host continuation retains its actual human origin. Its
+                # system message must not manufacture a fresh input allowance.
+                await self.bot_execution.saved(db, current)
+                current = await db.get(Turn, receipt.parent_turn_id) if receipt.parent_turn_id else None
+                continue
             authored = await db.scalar(select(Message.id).where(
                 Message.turn_id == current.id, Message.role == "user", Message.author_id == scope.actor_id,
                 Message.identity == f"user:{current.id}",
@@ -989,14 +1001,39 @@ class Database:
                 raise HTTPException(403, "Only the conversation owner or an administrator can stop it.")
             return await self._stop_in(db, session)
 
-    async def _stop_in(self, db: AsyncSession, session: Session) -> str | None:
+    async def _stop_in(
+        self, db: AsyncSession, session: Session, *,
+        reason: Literal["session_stopped", "coordinator_recycled"] = "session_stopped",
+    ) -> str | None:
         """Persist Stop after the caller authorizes its web or signed source."""
+        # Read the closure state only after acquiring the session write lock.
+        # Concurrent Stop/Recycle must not turn an explicit Stop into permission
+        # for an old child's answer. This also works on SQLite's write lock.
+        await db.execute(update(Session).where(Session.id == session.id).values(revision=Session.revision + 1))
+        await db.refresh(session, ["status", "active_turn"])
+        from .bot_execution_models import BotSession
+        owner = await db.get(BotSession, session.id, populate_existing=True)
+        if owner is not None and owner.role == "coordinator":
+            # Legacy stopped rows have no proven recycle reason.
+            if (
+                reason == "coordinator_recycled" and session.status == "stopped"
+                and owner.closed_reason != "coordinator_recycled"
+            ):
+                reason = "session_stopped"
+            owner.closed_reason = reason
         workflow_id = None
         if session.active_turn:
             turn = await db.get(Turn, session.active_turn)
             if turn:
                 workflow_id = turn.workflow_id
         await db.execute(update(Session).where(Session.id == session.id).values(status="stopped"))
+        if reason == "session_stopped":
+            from .bot_coordinator_events import BotCoordinatorEvents
+            await BotCoordinatorEvents(self).cancel_session(db, session.id)
+        from .bot_clarifications import BotClarifications
+        await BotClarifications(self).cancel_session(db, session.id, reason=reason)
+        from .bot_configuration_proposals import cancel_session as cancel_configuration_proposals
+        await cancel_configuration_proposals(self, db, session.id)
         goal = await db.get(Goal, session.id, populate_existing=True)
         if goal is not None and goal.status == "active":
             self.goals.change(goal, "paused", "Paused by Stop.")
@@ -1225,6 +1262,16 @@ class Database:
                 )
             else:
                 session = await self.allowed_session(db, session_id, actor, access="contributor")
+            from .bot_clarifications import BotClarifications
+            clarifications = BotClarifications(self)
+            if await clarifications.item(db, previous_id) is not None:
+                previous = await db.get(Turn, previous_id)
+                if previous is None:
+                    raise HTTPException(409, "The pending question changed.")
+                return await clarifications.answer(
+                    db, actor, session, previous, request_key, results, fingerprint,
+                    reply=reply, received_at=received_at,
+                )
             existing = await db.scalar(select(Turn).where(
                 Turn.session_id == session_id, Turn.actor_id == actor.id, Turn.request_key == request_key
             ))
@@ -1280,6 +1327,8 @@ class Database:
             await handoff_login_control(self, db, actor, previous, results)
             db.add(turn)
             await db.flush()
+            from .connector_budgets import inherit_source_budget
+            await inherit_source_budget(db, turn, previous.id)
             if membership is not None:
                 db.add(chat_sharing.ChatTurnMembership(turn_id=turn.id, revision=membership.revision))
             from .performance import admission

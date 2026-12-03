@@ -16,8 +16,10 @@ from app.credentials import SaveSecret, environment_name
 from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import Field, SecretStr, field_validator
 from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from .bot_contracts import BotInput, BotOutput
+from .bot_models import Bot
 from .models import User, now
 from .product_secrets import SecretRoute
 
@@ -29,16 +31,19 @@ def owner(bot_id: str) -> str:
     return "bot:" + bot_id
 
 
-class BotSecretCreate(BotInput):
-    bot_revision: int = Field(ge=1)
-    request_key: str = Field(pattern=r"^[A-Za-z0-9_-]{8,80}$")
+class BotSecretKey(BotInput):
     key: str = Field(pattern=r"^[A-Z][A-Z0-9_]{0,63}$")
-    value: SecretStr = Field(min_length=1, max_length=32768)
 
     @field_validator("key")
     @classmethod
     def safe_environment(cls, value: str) -> str:
         return environment_name(value)
+
+
+class BotSecretCreate(BotSecretKey):
+    bot_revision: int = Field(ge=1)
+    request_key: str = Field(pattern=r"^[A-Za-z0-9_-]{8,80}$")
+    value: SecretStr = Field(min_length=1, max_length=32768)
 
 
 class BotSecretReplace(BotInput):
@@ -76,6 +81,8 @@ class BotSecrets:
         self.vault = vault
         self.execution = vault.execution
         self.database = vault.runtime.database
+        from .bot_secret_changes import BotSecretChanges
+        self.changes = BotSecretChanges(self)
 
     def metadata(self, row: dict) -> BotSecretMetadata:
         return BotSecretMetadata(
@@ -117,43 +124,49 @@ class BotSecrets:
         ), {"actor": actor.id, "secret": identity, "action": action, "bot": owner(bot.id), "stamp": now()})
 
     async def create(self, actor: User, bot_id: str, body: BotSecretCreate) -> BotSecretMetadata:
-        value = self.value(body.key, body.value)
         async with self.database.sessions.begin() as db:
             await self.execution.writer(db)
             bot = await self.database.bots.require(db, actor, bot_id, "configure", lock=True)
-            if bot.state == "archived":
-                raise HTTPException(409, "Restore this bot before adding credentials.")
-            table = self.execution.table("provider_secrets")
-            saved = (await db.execute(text(
-                f"SELECT * FROM {table} WHERE owner_id=:owner AND client_id=:key"
-            ), {"owner": owner(bot.id), "key": body.request_key})).mappings().first()
-            if saved is not None:
-                if (
-                    saved["scope"] != "bot" or saved["revoked_at"] or saved["revision"] != 1
-                    or saved["label"] != body.key
-                    or not hmac.compare_digest(self.vault.security.decrypt(saved["encrypted"]).encode(), value.encode())
-                ):
-                    raise HTTPException(409, "This save was already used. Reload before saving another secret.")
-                return self.metadata(dict(saved))
-            rows = (await db.execute(text(
-                f"SELECT label FROM {table} WHERE scope='bot' AND owner_id=:owner AND revoked_at=''"
-            ), {"owner": owner(bot.id)})).scalars().all()
-            if body.key in rows:
-                raise HTTPException(409, "This key already exists. Replace its value instead.")
-            if len(rows) >= 200:
-                raise HTTPException(409, "A bot can hold at most 200 secrets.")
-            await self.database.bots._advance(db, bot, body.bot_revision)
-            identity = uuid4().hex
-            await db.execute(text(
-                f"INSERT INTO {table}(id,provider,label,scope,owner_id,encrypted,created_at,client_id,name) "
-                "VALUES(:id,'generic',:label,'bot',:owner,:encrypted,:stamp,:key,:name)"
-            ), {"id": identity, "label": body.key, "owner": owner(bot.id),
-                "encrypted": self.vault.security.encrypt(value), "stamp": now(),
-                "key": body.request_key, "name": body.key.lower()})
-            await self._audit(db, actor, bot, "secret_created", identity)
-            saved = await self.execution.secret(db, identity)
-            assert saved is not None
-            return self.metadata(saved)
+            return await self._create_in(db, actor, bot, body)
+
+    async def _create_in(
+        self, db: AsyncSession, actor: User, bot: Bot, body: BotSecretCreate,
+    ) -> BotSecretMetadata:
+        """Caller owns the canonical writer and current configurer/Bot fences."""
+        value = self.value(body.key, body.value)
+        if bot.state == "archived":
+            raise HTTPException(409, "Restore this bot before adding credentials.")
+        table = self.execution.table("provider_secrets")
+        saved = (await db.execute(text(
+            f"SELECT * FROM {table} WHERE owner_id=:owner AND client_id=:key"
+        ), {"owner": owner(bot.id), "key": body.request_key})).mappings().first()
+        if saved is not None:
+            if (
+                saved["scope"] != "bot" or saved["revoked_at"] or saved["revision"] != 1
+                or saved["label"] != body.key
+                or not hmac.compare_digest(self.vault.security.decrypt(saved["encrypted"]).encode(), value.encode())
+            ):
+                raise HTTPException(409, "This save was already used. Reload before saving another secret.")
+            return self.metadata(dict(saved))
+        rows = (await db.execute(text(
+            f"SELECT label FROM {table} WHERE scope='bot' AND owner_id=:owner AND revoked_at=''"
+        ), {"owner": owner(bot.id)})).scalars().all()
+        if body.key in rows:
+            raise HTTPException(409, "This key already exists. Replace its value instead.")
+        if len(rows) >= 200:
+            raise HTTPException(409, "A bot can hold at most 200 secrets.")
+        await self.database.bots._advance(db, bot, body.bot_revision)
+        identity = uuid4().hex
+        await db.execute(text(
+            f"INSERT INTO {table}(id,provider,label,scope,owner_id,encrypted,created_at,client_id,name) "
+            "VALUES(:id,'generic',:label,'bot',:owner,:encrypted,:stamp,:key,:name)"
+        ), {"id": identity, "label": body.key, "owner": owner(bot.id),
+            "encrypted": self.vault.security.encrypt(value), "stamp": now(),
+            "key": body.request_key, "name": body.key.lower()})
+        await self._audit(db, actor, bot, "secret_created", identity)
+        saved = await self.execution.secret(db, identity)
+        assert saved is not None
+        return self.metadata(saved)
 
     async def change(
         self, actor: User, bot_id: str, identity: str, body: BotSecretReplace | BotSecretRemove,
@@ -161,27 +174,33 @@ class BotSecrets:
         async with self.database.sessions.begin() as db:
             await self.execution.writer(db)
             bot = await self.database.bots.require(db, actor, bot_id, "configure", lock=True)
-            saved = await self.execution.secret(db, identity)
-            if saved is None or saved["scope"] != "bot" or saved["owner_id"] != owner(bot.id) or saved["revoked_at"]:
-                raise HTTPException(404, "Bot secret not found.")
-            if saved["revision"] != body.revision:
-                raise HTTPException(409, "This secret changed. Reload before changing it.")
-            await self.database.bots._advance(db, bot, body.bot_revision)
-            removing = isinstance(body, BotSecretRemove)
-            encrypted = (
-                self.vault.security.encrypt(self.value(saved["label"], body.value))
-                if isinstance(body, BotSecretReplace) else ""
-            )
-            await db.execute(text(
-                f"UPDATE {self.execution.table('provider_secrets')} "
-                "SET encrypted=:encrypted,revoked_at=:revoked,invalid_reason='',revision=revision+1 WHERE id=:id"
-            ), {"encrypted": encrypted, "revoked": now() if removing else "", "id": identity})
-            await self._audit(db, actor, bot, "secret_removed" if removing else "secret_replaced", identity)
-            if removing:
-                return BotSecretRemoved()
-            saved = await self.execution.secret(db, identity)
-            assert saved is not None
-            return self.metadata(saved)
+            return await self._change_in(db, actor, bot, identity, body)
+
+    async def _change_in(
+        self, db: AsyncSession, actor: User, bot: Bot, identity: str, body: BotSecretReplace | BotSecretRemove,
+    ) -> BotSecretMetadata | BotSecretRemoved:
+        """The same mutation serves settings and an atomic chat decision."""
+        saved = await self.execution.secret(db, identity)
+        if saved is None or saved["scope"] != "bot" or saved["owner_id"] != owner(bot.id) or saved["revoked_at"]:
+            raise HTTPException(404, "Bot secret not found.")
+        if saved["revision"] != body.revision:
+            raise HTTPException(409, "This secret changed. Reload before changing it.")
+        await self.database.bots._advance(db, bot, body.bot_revision)
+        removing = isinstance(body, BotSecretRemove)
+        encrypted = (
+            self.vault.security.encrypt(self.value(saved["label"], body.value))
+            if isinstance(body, BotSecretReplace) else ""
+        )
+        await db.execute(text(
+            f"UPDATE {self.execution.table('provider_secrets')} "
+            "SET encrypted=:encrypted,revoked_at=:revoked,invalid_reason='',revision=revision+1 WHERE id=:id"
+        ), {"encrypted": encrypted, "revoked": now() if removing else "", "id": identity})
+        await self._audit(db, actor, bot, "secret_removed" if removing else "secret_replaced", identity)
+        if removing:
+            return BotSecretRemoved()
+        saved = await self.execution.secret(db, identity)
+        assert saved is not None
+        return self.metadata(saved)
 
 
 def routes(runtime, actor) -> APIRouter:
@@ -190,7 +209,7 @@ def routes(runtime, actor) -> APIRouter:
     def service() -> BotSecrets:
         if runtime.product_secrets is None:
             raise HTTPException(409, "Bot secrets require the product credential broker.")
-        return BotSecrets(runtime.product_secrets)
+        return runtime.product_secrets.bot_secrets
 
     @router.get("/api/bots/{bot_id}/secrets", operation_id="listBotSecrets")
     async def listing(bot_id: str, response: Response, user: User = Depends(actor)) -> BotSecretsInventory:

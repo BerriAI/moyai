@@ -166,6 +166,12 @@ class ProductSecrets:
         )
         from .product_credential_execution import ProductCredentialExecution
         self.execution = ProductCredentialExecution(self)
+        from .bot_secret_grants import BotSecretGrants
+        self.bot_grants = BotSecretGrants(self)
+        runtime.database.bot_secret_grants = self.bot_grants
+        from .bot_secrets import BotSecrets
+        self.bot_secrets = BotSecrets(self)
+        runtime.database.bot_secrets = self.bot_secrets
 
     async def principal(self, request: Request, *, mutation: bool = False) -> ProductPrincipal:
         return await self.product.identity.authenticate(request, mutation=mutation)

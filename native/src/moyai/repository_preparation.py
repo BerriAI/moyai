@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from sqlalchemy import select
 
 from .contracts import RunScope
+from .failed_action_attempts import unsettled_effect
 from .models import Effect, now
 from .storage import ObjectStore
 
@@ -56,7 +57,7 @@ class RepositoryPreparation:
         if not previous:
             async with self.database.sessions.begin() as db:
                 if await db.scalar(select(Effect.id).where(
-                    Effect.session_id == self.scope.session_id, Effect.state == "pending",
+                    Effect.session_id == self.scope.session_id, unsettled_effect(),
                 )):
                     raise ValueError("Resolve the pending workspace action before repository preparation.")
                 db.add(Effect(

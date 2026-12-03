@@ -11,6 +11,7 @@ from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai.toolsets.abstract import ToolsetTool
 from pydantic_ai_harness.github import GitHub
 
+from .connection_availability import configure_connector_mcp
 from .connection_catalog import ConnectionDefinitionChanged
 from .connection_policy import read_only_tool
 from .contracts import Grant, RunScope
@@ -32,10 +33,10 @@ class PersonalOAuthToolset(AbstractToolset[RunScope]):
 
     async def native(self, *, write: bool = False):
         value = await self.service.credentials(self.scope, self.grant, write=write)
-        return GitHub[RunScope](
+        return configure_connector_mcp(GitHub[RunScope](
             id=self.id, auth=value["access_token"], read_only=self.grant.read_only or self.scope.attention,
             include_instructions=False,
-        ).get_toolset()
+        ).get_toolset())
 
     async def get_tools(self, ctx: RunContext[RunScope]) -> dict[str, ToolsetTool[RunScope]]:
         try:
@@ -45,8 +46,13 @@ class PersonalOAuthToolset(AbstractToolset[RunScope]):
             return {name: replace(tool, toolset=self) for name, tool in tools.items()}
         except PermissionError:
             raise
-        except Exception:  # noqa: BLE001 - provider exceptions may contain credentials
-            raise ToolFailed("Could not load this personal connection. Reconnect it in Settings if access expired.") from None
+        except Exception as error:
+            from .connection_availability import provider_failure
+
+            failure = provider_failure(error, phase="listing")
+            if failure is None:
+                raise
+            raise failure from None
 
     async def call_tool(
         self, name: str, tool_args: dict[str, Any], ctx: RunContext[RunScope], tool: ToolsetTool[RunScope],
@@ -71,7 +77,10 @@ class PersonalOAuthToolset(AbstractToolset[RunScope]):
                 return result
         except (PermissionError, ConnectionDefinitionChanged):
             raise
-        except Exception:  # noqa: BLE001 - provider exceptions may contain credentials
-            raise ToolFailed(
-                "The personal provider operation was not confirmed. Check the result before retrying a change."
-            ) from None
+        except Exception as error:  # Provider exceptions may contain credentials.
+            from .connection_availability import provider_failure
+
+            failure = provider_failure(error, phase="dispatch")
+            if failure is None:
+                raise
+            raise ToolFailed(str(failure)) from failure.detached()

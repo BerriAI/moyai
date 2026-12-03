@@ -186,3 +186,65 @@ async def test_peer_request_without_grants_defers_to_original_human_and_replays(
         if approved:
             assert requests[0].requested_by == actor.id and requests[0].source_bot_id == source.id
     assert (await runtime.database.bot_peer_requests.status(actor, source.id, target.id)).state == ("pending" if approved else "not_requested")
+
+
+async def test_staged_peer_proposal_completes_coordinator_without_target_disclosure_and_replays(runtime, actor, monkeypatch):
+    source = (await runtime.database.bots.create(actor, BotCreate(name="Source", request_key="source"))).bot
+    other = await person(runtime)
+    target = (await runtime.database.bots.create(other, BotCreate(name="Private target", request_key="target"))).bot
+
+    def respond(messages, info):
+        assert "bot_peer_propose_request" in {tool.name for tool in info.function_tools}
+        returned = [part for message in messages for part in message.parts
+                    if isinstance(part, ToolReturnPart) and part.tool_name == "bot_peer_propose_request"]
+        if not returned:
+            return ModelResponse(parts=[ToolCallPart("bot_peer_propose_request", {"request": {
+                "target_bot_id": target.id, "action": "request", "reason": "Help with releases.",
+            }}, tool_call_id="proposal")])
+        assert returned[-1].outcome == "success"
+        return ModelResponse(parts=[TextPart("The connection proposal is ready for review.")])
+
+    async def stream(messages, info):
+        for index, part in enumerate(respond(messages, info).parts):
+            if isinstance(part, TextPart):
+                yield part.content
+            else:
+                yield {index: DeltaToolCall(name=part.tool_name, json_args=json.dumps(part.args), tool_call_id=part.tool_call_id)}
+
+    runtime.models = {"test": FunctionModel(respond, stream_function=stream)}
+    runtime.agent, runtime.durability = make_agent(
+        runtime.settings, runtime.database, runtime.stores, runtime.objects, models=runtime.models,
+        workspace=LocalWorkspace(runtime.settings.data_dir.parent / "computer"),
+    )
+    original = runtime.admission.prepare
+
+    async def staged(*args, **kwargs):
+        prepared = await original(*args, **kwargs)
+        prepared.scope.bot_clarifications = prepared.scope.bot_coordinator_events = True
+        return prepared
+
+    # Exercise the staged activity contract; production workflow enablement
+    # and old-payload defaults remain unchanged.
+    monkeypatch.setattr(runtime.admission, "prepare", staged)
+    turn = await runtime.database.bot_execution.submit(actor, source.id, NewMessage(
+        prompt="Propose requesting access to the specialist.", request_key="proposal",
+    ))
+    assert (await runtime.database.claim_next()).id == turn.id
+    converter = encrypted_converter(runtime.security, runtime.objects)
+    async with await WorkflowEnvironment.start_local(plugins=[PydanticAIPlugin()], data_converter=converter) as environment:
+        runtime.client = environment.client
+        async with make_worker(runtime):
+            handle = await environment.client.start_workflow(
+                TurnWorkflow.run, turn.id, id=turn.workflow_id, task_queue=runtime.settings.temporal_queue,
+            )
+            assert (await asyncio.wait_for(handle.result(), 45))["status"] == "completed"
+            history = await handle.fetch_history()
+        await Replayer(
+            workflows=[TurnWorkflow], plugins=[PydanticAIPlugin()], data_converter=converter,
+            interceptors=[ActivityCapacity()],
+        ).replay_workflow(history)
+    proposals = (await runtime.database.bot_peer_requests.proposals.listing(actor, source.id)).proposals
+    assert len(proposals) == 1 and proposals[0].state == "pending"
+    assert (await runtime.database.bot_peer_requests.reviews(other)).items == []
+    async with runtime.database.sessions() as db:
+        assert list(await db.scalars(select(BotPeerRequest))) == []

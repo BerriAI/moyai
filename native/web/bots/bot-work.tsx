@@ -34,7 +34,8 @@ export function BotWorkPage({ bot }: { bot: BotSummary }) {
       <ReadNotice error={read.error} retry={read.refresh} />
       {read.data.items.length ? <ul className="bot-work-list" aria-label="Bot work">{read.data.items.map(item =>
         <li key={item.session_id}><a className="bot-member-row bot-history-row" href={`#${item.session_id}`}>
-          <div><strong>{item.title}</strong><p>{item.role === "coordinator" ? "Bot chat" : "Managed session"} · Updated <time dateTime={item.updated_at}>{new Date(item.updated_at).toLocaleString()}</time></p></div>
+          <div><strong>{item.title}</strong><p>{item.role === "coordinator" ? "Bot chat" : "Managed session"} · Updated <time dateTime={item.updated_at}>{new Date(item.updated_at).toLocaleString()}</time></p>
+            {item.pending_questions > 0 && <p>{item.pending_questions} {item.pending_questions === 1 ? "question" : "questions"} to review</p>}</div>
           <span className="bot-work-status" data-status={item.status}>{workStatusLabels[item.status]}</span>
         </a></li>,
       )}</ul> : <div className="bot-empty">

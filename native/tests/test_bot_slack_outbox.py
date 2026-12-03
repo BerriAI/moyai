@@ -40,7 +40,7 @@ async def outgoing(runtime, actor, slack_sdk):
     async with runtime.database.sessions.begin() as db:
         await db.execute(update(User).where(User.id == actor.id).values(slack_user_id="UOWNER01"))
     await runtime.database.bot_slack.select_channels(actor, view.bot_id, BotSlackChannelSelection(
-        revision=view.revision, channel_ids=["CPUBLIC1"],
+        revision=view.revision, channel_ids=["CPUBLIC1"], acknowledge_channel_readers=True,
     ))
     _, prepared = await active_bot(runtime, actor, view.bot_id)
     return BotSlackOutbox(runtime.database), prepared

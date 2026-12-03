@@ -1,5 +1,8 @@
 # Bot model usage and limits
 
+The [canonical bot architecture contract](moyai-bots-design.md) defines shared
+knowledge, authority, audience, failure and release semantics.
+
 Creators and current individual administrators can read a bot's monthly model
 spending and set its USD limit. Can use, Can configure and Can share do not grant
 financial access. Administrative financial access does not confer access to

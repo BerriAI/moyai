@@ -11,6 +11,7 @@ from pydantic_ai.models.function import DeltaToolCall, FunctionModel
 from sqlalchemy import select
 from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Replayer
+from test_bot_coordinator_temporal import completed
 from test_bots import create
 from test_delegation_temporal import dispatching
 
@@ -25,11 +26,23 @@ from moyai.worker_capacity import ActivityCapacity
 from moyai.workflow import TurnWorkflow
 
 
-async def test_task_dispatch_and_child_update_share_native_execution_and_replay(runtime, actor):
+async def test_task_dispatch_and_child_update_share_native_execution_and_replay(runtime, actor, monkeypatch):
     bot = (await create(runtime, actor)).bot
     task = await runtime.database.bot_tasks.mutate(actor, bot.id, "create", BotTaskCreate(
         title="Check release", request_key="task",
     ))
+    updated, release = asyncio.Event(), asyncio.Event()
+    mutate = runtime.database.bot_tasks.mutate
+
+    async def held_update(*args, **kwargs):
+        result = await mutate(*args, **kwargs)
+        # Hold the child after its real ticket transaction commits. The parent
+        # must finish independently even with only one tool-activity slot.
+        updated.set()
+        await release.wait()
+        return result
+
+    monkeypatch.setattr(runtime.database.bot_tasks, "mutate", held_update)
 
     def returned(messages, name):
         for message in reversed(messages):
@@ -56,11 +69,16 @@ async def test_task_dispatch_and_child_update_share_native_execution_and_replay(
             return ModelResponse(parts=[ToolCallPart("bot_task_dispatch", {
                 "assignment": {"task_id": task.id, "version": 1}, "instructions": "Check this bounded assignment.",
             }, tool_call_id="dispatch-ticket")])
-        if returned(messages, "wait_agent") is None:
+        waited = returned(messages, "wait_agent")
+        if waited is None:
             return ModelResponse(parts=[ToolCallPart("wait_agent", {
                 "agent_ids": [dispatch["session_id"]], "timeout_seconds": 30,
             }, tool_call_id="wait-child")])
-        return ModelResponse(parts=[TextPart("The assigned ticket is ready for review.")])
+        assert waited == {
+            "agents": [{"session_id": dispatch["session_id"], "status": "running"}],
+            "updates_arrive_as_inputs": True,
+        }
+        return ModelResponse(parts=[TextPart("The assignment was accepted; the child is still working.")])
 
     async def stream(messages, info):
         for index, part in enumerate(respond(messages, info).parts):
@@ -87,19 +105,21 @@ async def test_task_dispatch_and_child_update_share_native_execution_and_replay(
         runtime.client = environment.client
         async with make_worker(runtime), dispatching(runtime):
             handle = runtime.client.get_workflow_handle(turn.workflow_id)
-            async with asyncio.timeout(60):
-                while True:
-                    async with runtime.database.sessions() as db:
-                        saved = await db.get(Turn, turn.id)
-                        if saved.status in {"completed", "failed", "stopped"}:
-                            assert saved.status == "completed"
-                            break
-                    await asyncio.sleep(0.1)
-            assert (await handle.result())["status"] == "completed"
-            result = await runtime.database.bot_tasks.read(actor, bot.id, task.id)
-            assert result.version == 3 and result.status == "in_review"
+            try:
+                assert (await completed(runtime, turn))["status"] == "completed"
+                await asyncio.wait_for(updated.wait(), 30)
+                result = await runtime.database.bot_tasks.read(actor, bot.id, task.id)
+                assert result.version == 3 and result.status == "in_review"
+                async with runtime.database.sessions() as db:
+                    child = (await db.scalars(select(DelegatedSession))).one()
+                    child_turn = await db.get(Turn, child.initial_turn_id)
+                    assert child_turn.status == "running" and result.session_id == child.session_id
+            finally:
+                release.set()
+            # Coordinator completion and ticket status do not settle the child.
+            # Wait for its own saved outcome and closed workflow before replay.
+            assert (await completed(runtime, child_turn))["status"] == "completed"
             async with runtime.database.sessions() as db:
-                child = (await db.scalars(select(DelegatedSession))).one()
                 child_turn = await db.get(Turn, child.initial_turn_id)
                 assert child_turn.status == "completed" and result.session_id == child.session_id
                 histories = [

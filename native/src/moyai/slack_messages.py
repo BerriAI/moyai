@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import re
 from html import unescape
 from typing import Any
+from urllib.parse import parse_qs
 
 from fastapi import HTTPException
 
@@ -12,7 +14,9 @@ from .links import PR_MENTION
 from .pull_requests import parse_pr_url
 
 VIOLET = "#5B3FD1"
-NAVIGATION_ACTIONS = {"moyai_open_session", "moyai_view_pr", "moyai_review_pr"}
+NAVIGATION_ACTIONS = {
+    "moyai_open_session", "moyai_view_pr", "moyai_review_pr", "moyai_review_bot_access", "moyai_review_bot_secret",
+}
 PR_REFERENCE_LABEL = re.compile(
     r"(?:reference(?:\s+(?:PR|MR|pull request|merge request))?|PR|MR|pull request|merge request)"
     r"(?:\s*(?:\(not created or reviewed(?: here)?\)|[—–-]\s*not created or reviewed(?: here)?))?\s*:",
@@ -26,11 +30,27 @@ def plain_slack_title(text: str) -> str:
     return re.sub(r"<(https?://[^<>|\s]+)(?:\|([^<>\n]*))?>", lambda match: unescape(match[2] or match[1]), text)
 
 
+def web_url(public_url: str, route: str) -> str:
+    return public_url.rstrip("/") + "/#" + route if public_url else ""
+
+
 def session_url(public_url: str, session_id: str, source_run_id: str = "") -> str:
-    if not public_url:
-        return ""
     route = "run=" + source_run_id if re.fullmatch(r"[0-9a-f]{32}", source_run_id) else session_id
-    return public_url.rstrip("/") + "/#" + route
+    return web_url(public_url, route)
+
+
+def interaction_payload(raw: bytes) -> dict[str, Any]:
+    """Decode Slack's signed form without choosing an installation or action."""
+    try:
+        values = parse_qs(raw.decode(), strict_parsing=True)
+        if len(values["payload"]) != 1:
+            raise ValueError()
+        payload = json.loads(values["payload"][0])
+        if not isinstance(payload, dict):
+            raise TypeError()
+        return payload
+    except (ValueError, TypeError, KeyError, UnicodeDecodeError):
+        raise HTTPException(400, "Invalid Slack interaction.") from None
 
 
 def button(label: str, url: str, action: str, *, primary: bool = False) -> dict[str, Any]:
@@ -51,6 +71,38 @@ def navigation_action(payload: dict[str, Any]) -> bool:
         and isinstance(actions[0].get("action_id"), str)
         and actions[0].get("action_id") in NAVIGATION_ACTIONS
     )
+
+
+def personal_access_card(url: str, requester: str) -> dict[str, Any]:
+    """Host-authored navigation; no secret names, values or approval payload."""
+    return _secret_review_card(
+        url, "Review personal access", "moyai_review_bot_access",
+        f"<@{requester}> can review this personal access request in Moyai. "
+        "Sign in with the account linked to your Slack identity. Never paste a key in this thread.",
+        "Personal access requested. Only the original requester can review it in Moyai",
+    )
+
+
+def bot_secret_card(url: str) -> dict[str, Any]:
+    return _secret_review_card(
+        url, "Review bot key", "moyai_review_bot_secret",
+        "Someone with Can configure can review this bot-owned key change in Moyai. "
+        "Opening the link does not approve it. Enter values only in the secure form, never in this thread.",
+        "Bot key change requested. Sign in as a bot configurer to review it",
+    )
+
+
+def _secret_review_card(url: str, label: str, action: str, message: str, fallback: str) -> dict[str, Any]:
+    return {
+        "color": VIOLET,
+        "fallback": f"{fallback}: {url}",
+        "blocks": [
+            {"type": "section", "text": {"type": "mrkdwn", "verbatim": True, "text": message}},
+            {"type": "actions", "elements": [
+                button(label, url, action, primary=True),
+            ]},
+        ],
+    }
 
 
 def pr_cards(answer: str, url: str) -> list[dict[str, Any]]:
@@ -183,8 +235,6 @@ def thread_message(
 
 def saved_message(content: bytes, destination: dict[str, Any]) -> dict[str, Any]:
     """Old standalone outbox rows remain plain text until they have drained."""
-    import json
-
     if destination.get("rich_reply") is True:
         return json.loads(content)
     return {"text": content.decode(), "blocks": [], "attachments": []}

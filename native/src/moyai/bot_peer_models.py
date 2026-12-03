@@ -36,3 +36,10 @@ class BotPeerRequest(Base):
     revision: Mapped[int] = mapped_column(Integer, default=1)
     created_at: Mapped[str] = mapped_column(String(40), default=now)
     updated_at: Mapped[str] = mapped_column(String(40), default=now)
+
+
+class BotPrivatePeerPending(Base):
+    """Queryable pending Event IDs; the encrypted Event owns intent and outcome."""
+
+    __tablename__ = "moyai_bot_private_peer_pending"
+    event_id: Mapped[int] = mapped_column(ForeignKey("moyai_events.id"), primary_key=True, autoincrement=False)

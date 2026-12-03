@@ -24,7 +24,7 @@ from .bot_authority import (
     BotPromiseSource,
     BotSlackSource,
 )
-from .bot_contracts import BotChatHistory, BotChatRecord, BotConversation
+from .bot_contracts import BotChatHistory, BotChatRecord, BotConversation, BotOutput
 from .bot_execution_models import (
     BotInputReceipt,
     BotModelDefaults,
@@ -35,7 +35,8 @@ from .bot_execution_models import (
 from .bot_models import Bot, BotSharedCoordinator, BotSharedMemory
 from .bot_resource_models import BotConnectionGrant
 from .contracts import ExecutionContext, Grant, NewMessage, RunScope
-from .models import Session, Turn, User, new_id
+from .failed_action_attempts import unsettled_effect
+from .models import Effect, Event, Message, Session, Turn, User, new_id
 from .product_identity import ProductGrant
 
 if TYPE_CHECKING:
@@ -54,9 +55,103 @@ class AdmittedBotInput:
     model: str
 
 
+class BotInputTransition(BotOutput):
+    """Receipt for a committed configuration decision and fresh attributed input."""
+
+    turn_id: str
+    input_id: str
+    authority_digest: str
+    instructions_digest: str
+
+
+@dataclass(frozen=True)
+class BotTransitionOrigin:
+    authority: BotExecutionAuthority
+    authority_digest: str
+    root_turn_id: str
+
+
+def authority_digest(value: bytes) -> str:
+    return hashlib.sha256(value).hexdigest()
+
+
 class BotExecution:
     def __init__(self, database: Database):
         self.database = database
+
+    async def has_live_work(self, db: AsyncSession, bot_ids: set[str]) -> bool:
+        """Caller holds the affected bot locks; no provider I/O occurs here."""
+        sessions = select(BotSession.session_id).where(BotSession.bot_id.in_(bot_ids))
+        return bool(
+            await db.scalar(select(Turn.id).where(
+                Turn.session_id.in_(sessions),
+                Turn.status.in_(("queued", "steering", "starting", "running", "waiting", "saving")),
+            ).limit(1))
+            or await db.scalar(select(Effect.id).where(
+                Effect.session_id.in_(sessions), unsettled_effect(),
+            ).limit(1))
+        )
+
+    async def continue_after_configuration(
+        self, db: AsyncSession, actor: User, bot: Bot, parent: Turn, body: NewMessage, *,
+        source: Literal["peer_connect", "secret_grant", "secret_change"], fingerprint: str,
+        slack: BotSlackSource | None = None,
+    ) -> tuple[Turn, BotInputTransition]:
+        """Publish fresh authority inside the domain's fenced decision transaction.
+
+        Domain code owns consent/private-audience proof and its committed change.
+        Native admission owns lineage, authority binding and system attribution.
+        """
+        session = await db.get(Session, parent.session_id)
+        if (
+            session is None or parent.actor_id != actor.id or parent.status != "completed"
+            or not parent.result_accepted
+        ):
+            raise PermissionError("Access can continue only an accepted original request.")
+        admitted = await self.capture(db, actor, bot, session, body, source=source, fingerprint=fingerprint, slack=slack)
+        receipt = await db.get(BotInputReceipt, admitted.authority.input_id)
+        assert receipt is not None
+        receipt.parent_turn_id = parent.id
+        following = await self.database.admission.submit(actor, session.id, body, db=db, bot_input=admitted)
+        message = await db.scalar(select(Message).where(Message.identity == "user:" + following.id))
+        assert message is not None
+        message.author_id, message.role = None, "system"
+        return following, BotInputTransition(
+            turn_id=following.id, input_id=admitted.authority.input_id,
+            authority_digest=authority_digest(AUTHORITY.dump_json(admitted.authority)),
+            instructions_digest=authority_digest(admitted.instructions.encode()),
+        )
+
+    async def saved_transition(
+        self, db: AsyncSession, turn: Turn, authority: BotExecutionAuthority,
+        receipt: BotInputReceipt, link: BotSession, event: Event, result: BotInputTransition,
+    ) -> BotTransitionOrigin:
+        """Verify common committed bytes and lineage, then return source proof.
+
+        This does not approve a domain change or validate its consent. The domain
+        still verifies its event kind, selected resource, policy and fingerprint.
+        """
+        parent = await db.get(Turn, receipt.parent_turn_id) if receipt.parent_turn_id else None
+        binding = await db.get(BotTurnAuthority, turn.id)
+        original = await db.get(BotTurnAuthority, parent.id) if parent else None
+        if parent is None or binding is None or original is None:
+            raise PermissionError("Access continuation has no committed source.")
+        saved_bytes = self.database.security.unseal(binding.authority)
+        parent_bytes = self.database.security.unseal(original.authority)
+        root = parent.connector_budget_root or parent.id
+        if (
+            result.turn_id != turn.id or result.input_id != receipt.id
+            or parent.actor_id != turn.actor_id or parent.session_id != turn.session_id
+            or parent.status != "completed" or not parent.result_accepted
+            or event.session_id != turn.session_id or event.turn_id != parent.id or link.role != "coordinator"
+            or original.bot_id != link.bot_id or turn.connector_budget_root != root
+            # Hash committed bytes; optional decoder defaults cannot rewrite history.
+            or result.authority_digest != authority_digest(saved_bytes)
+            or AUTHORITY.validate_json(saved_bytes) != authority
+            or result.instructions_digest != authority_digest(self.database.security.unseal(binding.instructions))
+        ):
+            raise PermissionError("Access continuation cannot replace its saved authority or lineage.")
+        return BotTransitionOrigin(AUTHORITY.validate_json(parent_bytes), authority_digest(parent_bytes), root)
 
     async def memory_scope(self, db: AsyncSession, bot_id: str) -> BotMemoryScope:
         return "bot" if await db.get(BotSharedMemory, bot_id, populate_existing=True) else "audience"
@@ -79,11 +174,22 @@ class BotExecution:
         if state is None or state.session_id is None:
             raise HTTPException(409, "Open this bot's chat before restarting it.")
         session = await self.coordinator(db, actor, bot, for_execution=False)
-        await self.database._stop_in(db, session)
+        await self.database._stop_in(db, session, reason="coordinator_recycled")
         # The existing Stop dispatcher owns cancellation and cleanup. Keeping
         # generation/authority unchanged lets admitted children finish normally.
         state.session_id = None
         await db.flush()
+
+    async def recycled_coordinator(self, db: AsyncSession, session: Session, bot_id: str) -> bool:
+        """A retirement reason never replaces the child's own authority checks."""
+        owner = await db.get(BotSession, session.id, populate_existing=True)
+        state = await db.get(BotRuntimeState, bot_id, populate_existing=True)
+        return bool(
+            session.status == "stopped" and not session.deleted and not session.archived
+            and owner is not None and owner.bot_id == bot_id and owner.role == "coordinator"
+            and owner.audience == "web" and owner.closed_reason == "coordinator_recycled"
+            and state is not None and state.generation == owner.generation and state.session_id != session.id
+        )
 
     async def history(self, actor: User, bot_id: str, *, before: str | None, limit: int) -> BotChatHistory:
         async with self.database.sessions.begin() as db:
@@ -177,7 +283,7 @@ class BotExecution:
         if (
             (saved.peer is None) == (saved.slack is None) or receipt is None or receipt.turn_id is not None
             or receipt.sender_id != actor.id or receipt.bot_id != saved.bot_id
-            or receipt.source not in {"peer", "slack", "delegation", "approval", "promise"}
+            or receipt.source not in {"peer", "slack", "delegation", "approval", "promise", "agent", "answer", "secret_grant", "secret_change"}
             or (receipt.source == "peer" and saved.peer is None)
             or (receipt.source == "slack" and saved.slack is None)
             or (receipt.source == "promise" and saved.promise is None)
@@ -320,7 +426,7 @@ class BotExecution:
 
     async def capture(
         self, db: AsyncSession, actor: User, bot: Bot, session: Session, body: NewMessage, *,
-        source: Literal["web", "slack", "automation", "peer", "promise"], fingerprint: str,
+        source: Literal["web", "slack", "automation", "peer", "promise", "peer_connect", "secret_grant", "secret_change"], fingerprint: str,
         slack: BotSlackSource | None = None, peer: BotPeerSource | None = None,
         promise: BotPromiseSource | None = None, ceiling: BotExecutionAuthority | None = None,
     ) -> AdmittedBotInput:
@@ -347,7 +453,7 @@ class BotExecution:
             raise PermissionError("Promise input requires its saved source and resource ceiling.")
         if source != "promise" and (promise is not None or ceiling is not None):
             raise PermissionError("Ordinary input cannot replace its admitted resource selection.")
-        slack_source = source == "slack" or (source == "promise" and slack is not None)
+        slack_source = source == "slack" or (source in {"promise", "secret_grant", "secret_change"} and slack is not None)
         if (
             (not slack_source) != (slack is None) or link.audience != session_audience
             or (not slack_source) != (audience == "web")
@@ -358,6 +464,14 @@ class BotExecution:
             raise PermissionError("Peer input requires its original bot provenance.")
         resources = ceiling.resources if ceiling else await self.database.bot_resources.capture(db, bot.id, audience=audience)
         resolved = await self.database.bot_resources.resolve(db, bot.id, resources, audience=audience)
+        secret_grants = self.database.bot_secret_grants
+        secrets = ceiling.secrets if ceiling else (
+            await secret_grants.capture(db, bot.id, audience=audience) if secret_grants else []
+        )
+        if secrets:
+            if secret_grants is None:
+                raise PermissionError("The admitted personal-secret broker is unavailable.")
+            await secret_grants.resolve(db, bot.id, secrets, audience=audience)
         receipt = BotInputReceipt(
             id=new_id(), bot_id=bot.id, sender_id=actor.id, source=source,
             request_key=body.request_key, fingerprint=fingerprint,
@@ -376,6 +490,7 @@ class BotExecution:
             memory_scope=await self.memory_scope(db, bot.id),
             conversation_scope=conversation_scope,
             promise=promise,
+            secrets=secrets,
         )
         instructions = json.dumps({
             "name": bot.name, "purpose": bot.description,
@@ -411,6 +526,11 @@ class BotExecution:
         ):
             raise PermissionError("Bot turn authority does not match its admitted input.")
         receipt.turn_id = turn.id
+        from .bot_coordinator_events import BotCoordinatorEvents
+        await BotCoordinatorEvents(self.database).resume_progress(db, turn, receipt)
+        if receipt.parent_turn_id is not None:
+            from .connector_budgets import inherit_source_budget
+            await inherit_source_budget(db, turn, receipt.parent_turn_id)
         db.add(BotTurnAuthority(
             turn_id=turn.id, bot_id=receipt.bot_id, input_id=receipt.id,
             authority=self.database.security.seal(AUTHORITY.dump_json(admitted.authority)),
@@ -418,16 +538,17 @@ class BotExecution:
         ))
         if admitted.authority.slack is not None and admitted.authority.promise is None:
             from .bot_slack_models import BotSlackTurnRoute, BotSlackTurnSource
-            db.add(BotSlackTurnSource(
-                turn_id=turn.id, inbox_id=admitted.authority.slack.inbox_id,
-            ))
+            if not await BotCoordinatorEvents(self.database).question_delivery_owned(db, receipt):
+                db.add(BotSlackTurnSource(
+                    turn_id=turn.id, inbox_id=admitted.authority.slack.inbox_id,
+                ))
             if admitted.authority.conversation_scope == "bot":
                 db.add(BotSlackTurnRoute(
                     turn_id=turn.id, subscription_id=admitted.authority.slack.thread_id,
                 ))
 
     async def continuation(
-        self, db: AsyncSession, previous: Turn, session: Session, *, source: Literal["approval", "delegation"],
+        self, db: AsyncSession, previous: Turn, session: Session, *, source: Literal["approval", "delegation", "answer"],
         request_key: str, fingerprint: str,
     ) -> AdmittedBotInput | None:
         """Copy bounded authority with explicit parent provenance in the caller's transaction."""
@@ -483,7 +604,7 @@ class BotExecution:
             or session.visibility != "private" or session.deleted or session.archived
         ):
             raise PermissionError("The bot's original input and session authority do not match.")
-        if authority.promise is not None and receipt.source not in {"promise", "approval", "delegation"}:
+        if authority.promise is not None and receipt.source not in {"promise", "approval", "delegation", "agent", "answer"}:
             raise PermissionError("An ordinary input cannot acquire promise execution authority.")
         if receipt.source == "web":
             if (
@@ -521,6 +642,16 @@ class BotExecution:
         elif receipt.source == "peer":
             from .bot_peer_execution import validate_source
             await validate_source(self.database, db, turn, authority, receipt, link)
+        elif receipt.source == "peer_connect":
+            await self.database.bot_peers.private.saved(db, turn, authority, receipt, link)
+        elif receipt.source == "secret_change":
+            if self.database.bot_secrets is None:
+                raise PermissionError("The bot credential broker is unavailable.")
+            await self.database.bot_secrets.changes.saved(db, turn, authority, receipt, link)
+        elif receipt.source == "secret_grant":
+            if self.database.bot_secret_grants is None:
+                raise PermissionError("The personal access broker is unavailable.")
+            await self.database.bot_secret_grants.requests.saved(db, turn, authority, receipt, link)
         else:
             parent = await db.get(Turn, receipt.parent_turn_id) if receipt.parent_turn_id else None
             parent_binding = await db.get(BotTurnAuthority, parent.id) if parent else None
@@ -544,6 +675,14 @@ class BotExecution:
                     or delegated is None or delegated.parent_turn_id != parent.id or delegated.initial_turn_id != turn.id
                 ):
                     raise PermissionError("The bot child has no admitted delegation.")
+            elif receipt.source == "agent":
+                from .bot_coordinator_events import BotCoordinatorEvents
+                await BotCoordinatorEvents(self.database).saved(db, turn, receipt, link)
+            elif receipt.source == "answer":
+                from .bot_clarifications import BotClarifications
+                if parent.session_id != turn.session_id or parent.status != "resumed" or link.role != "coordinator":
+                    raise PermissionError("The clarification answer lost its original coordinator question.")
+                await BotClarifications(self.database).saved(db, turn, receipt)
             else:
                 raise PermissionError("This bot input source is not supported.")
         return authority
@@ -603,6 +742,10 @@ class BotExecution:
             db, bot.id, saved.resources, audience=saved.audience,
         )]
         await self.database.bot_peers.resolve(db, bot.id, saved.peers, audience=saved.audience)
+        if saved.secrets:
+            if self.database.bot_secret_grants is None:
+                raise PermissionError("The admitted personal-secret broker is unavailable.")
+            await self.database.bot_secret_grants.resolve(db, bot.id, saved.secrets, audience=saved.audience)
         if json.loads(turn.connections) != [grant.id for grant in grants]:
             raise PermissionError("The bot's admitted accounts cannot be replaced.")
         if scope is not None and grants != scope.grants:

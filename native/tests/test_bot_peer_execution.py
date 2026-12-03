@@ -7,7 +7,8 @@ from uuid import UUID
 
 import pytest
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import event, select
+from sqlalchemy.dialects import postgresql
 from test_bot_execution import active_bot, authorize, share
 from test_bot_peers import grant
 from test_bot_resources import access, connection
@@ -15,9 +16,10 @@ from test_bots import create, person
 
 from moyai.bot_contracts import BotControl, BotMemberRemove
 from moyai.bot_execution_models import BotInputReceipt
+from moyai.bot_models import Bot
 from moyai.bot_peer_contracts import BotPeerInput
 from moyai.bot_peer_execution import BotPeerExecution
-from moyai.models import Message, Turn
+from moyai.models import Message, Turn, User
 
 
 async def pair(runtime, actor, *, reverse=False, resources=False):
@@ -89,6 +91,28 @@ async def test_sdk_call_identity_cannot_admit_another_input(runtime, actor, chan
     assert conflict.value.status_code == 409
     async with runtime.database.sessions() as db:
         assert len(list(await db.scalars(select(BotInputReceipt).where(BotInputReceipt.source == "peer")))) == 1
+
+
+async def test_send_takes_actor_write_fence_before_bot_locks(runtime, actor):
+    """SQLite executes the path; PostgreSQL compilation exposes row-lock order."""
+    _, target, _, _, _, prepared = await pair(runtime, actor)
+    statements = []
+
+    def capture(_conn, clause, *_args):
+        statements.append(str(clause.compile(dialect=postgresql.dialect())))
+
+    engine = runtime.database.engine.sync_engine
+    event.listen(engine, "before_execute", capture)
+    try:
+        await BotPeerExecution(runtime.database).send(
+            prepared.scope, "ordered-locks", BotPeerInput(target_bot_id=target.id, message="Check."),
+        )
+    finally:
+        event.remove(engine, "before_execute", capture)
+    actor_write = next(i for i, sql in enumerate(statements) if sql.startswith(f"UPDATE {User.__tablename__} SET"))
+    bot_lock = next(i for i, sql in enumerate(statements) if f"FROM {Bot.__tablename__} " in sql and "FOR UPDATE" in sql)
+    assert actor_write < bot_lock
+    assert not any(f"FROM {User.__tablename__} " in sql and "FOR SHARE" in sql for sql in statements[:actor_write])
 
 
 @pytest.mark.parametrize("change", ["source_stop", "membership", "grant", "regrant", "archive_source", "archive_target"])

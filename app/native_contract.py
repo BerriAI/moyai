@@ -9,8 +9,10 @@ import hashlib
 import re
 
 CORE_IDENTITY = "pydantic-v1"
-# Restricted web chats require workers to recheck immutable membership receipts.
-NATIVE_PROTOCOL_REVISION = 26
+# Connector receipts preserve uncertainty across terminal turns and reopen human
+# review as review_required after late evidence. Protocol-26 readers/claims ignore
+# that state, so every native role must retire before this contract is activated.
+NATIVE_PROTOCOL_REVISION = 27
 FRAMEWORK_VERSIONS = {
     "pydantic-ai": "2.55.0",
     "pydantic-ai-harness": "0.55.0",

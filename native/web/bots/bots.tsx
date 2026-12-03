@@ -16,10 +16,12 @@ import {
 import { message, useBotRead, useBotWrite, ReadState, ReadNotice } from "./bot-state"
 import { BotPeersPanel } from "./bot-peers"
 import { BotPeerRequestsPanel, BotPeerReviewList } from "./bot-peer-requests"
+import { BotPeerProposals } from "./bot-peer-proposals"
 import { BotSlackCallbackNotice, BotSlackPage } from "./bot-slack"
 import { BotModelsPage } from "./bot-models"
 import { BotUsagePage } from "./bot-usage"
 import { BotSecretsPage } from "./bot-secrets"
+import { BotSecretChangePage } from "./bot-secret-changes"
 import { BotMemoryPage } from "./bot-memory"
 import { BotHistoryPage } from "./bot-history"
 import { BotAutomationsPage } from "./bot-automations"
@@ -32,6 +34,7 @@ import { BotTemplates } from "./bot-templates"
 import { DraftBotTemplate, SavedBotTemplate } from "./bot-template-share"
 import { PublicBotTemplate, templateToken } from "./bot-template-public"
 import { BotInboxPage } from "./bot-inbox"
+import { BotPersonalAccessPage, BotPersonalSecretGrants } from "./bot-personal-access"
 import { BotAccessNotification, BotAccessRequestPage, BotAccessRequestsPage, BotAccessReviewList } from "./bot-access-requests"
 import slackLogo from "../assets/slack-logo.svg"
 import "../settings/settings.css"
@@ -45,7 +48,11 @@ function BotAvatar({ avatar }: { avatar: BotSummary["avatar"] }) {
   return <span className="bot-avatar" aria-hidden="true">{avatar === "moyai" ? "🗿" : <Icon />}</span>
 }
 
-export function BotsPage({ route, userId, renderConversation }: { route: string; userId: string; renderConversation: (id: string) => ReactNode }) {
+export function BotsPage({ route, userId, personalAccess, renderConversation }: {
+  route: string; userId: string; personalAccess: boolean; renderConversation: (id: string) => ReactNode
+}) {
+  if (route.split("?")[0] === "bots/personal-access") return <BotPersonalAccessPage key={`${userId}:${route}`} route={route} enabled={personalAccess} />
+  if (route.split("?")[0] === "bots/secret-changes") return <BotSecretChangePage key={`${userId}:${route}`} route={route} enabled={personalAccess} />
   if (route.split("?")[0] === "bots/requests") return <BotAccessRequestsPage userId={userId} />
   if (route.split("?")[0] === "bots/work") return <BotWorkOverview route={route} />
   if (route.split("?")[0] === "bots/tasks") return <BotTaskBoardsPage key={userId} />
@@ -59,11 +66,11 @@ export function BotsPage({ route, userId, renderConversation }: { route: string;
   const [, botId, page = "chat"] = route.split("?")[0].split("/")
   if (botId && page === "tasks") return <BotTaskBoardPage key={`${userId}:${botId}`} botId={botId} route={route} />
   return botId
-    ? <BotPage key={botId} botId={botId} page={page} route={route} userId={userId} renderConversation={renderConversation} />
-    : <BotInventory userId={userId} />
+    ? <BotPage key={botId} botId={botId} page={page} route={route} userId={userId} personalAccess={personalAccess} renderConversation={renderConversation} />
+    : <BotInventory userId={userId} personalAccess={personalAccess} />
 }
 
-function BotInventory({ userId }: { userId: string }) {
+function BotInventory({ userId, personalAccess }: { userId: string; personalAccess: boolean }) {
   const [filter, setFilter] = useState("all"), [query, setQuery] = useState("")
   const read = useBotRead<BotList>(filter === "archived" ? "archived" : "active",
     async signal => (await listBots({ query: { archived: filter === "archived" }, signal })).data)
@@ -77,6 +84,7 @@ function BotInventory({ userId }: { userId: string }) {
         <Button variant="outline" asChild><a href="#bots/work"><ListTodo />All bot work</a></Button>
         <Button variant="outline" asChild><a href="#bots/tasks"><ListTodo />Task boards</a></Button>
         <Button variant="outline" asChild><a href="#bots/inbox"><Inbox />Needs you</a></Button>
+        {personalAccess && <Button variant="outline" asChild><a href="#bots/personal-access"><LockKeyhole />Personal access</a></Button>}
         <CreateBotDialog><Button><Plus />Create bot</Button></CreateBotDialog></div></header>
     <BotSlackCallbackNotice />
     <BotAccessNotification />
@@ -118,7 +126,9 @@ function BotChat({ bot, renderConversation }: { bot: BotSummary; renderConversat
   </div>
 }
 
-function BotPage({ botId, page, route, userId, renderConversation }: { botId: string; page: string; route: string; userId: string; renderConversation: (id: string) => ReactNode }) {
+function BotPage({ botId, page, route, userId, personalAccess, renderConversation }: {
+  botId: string; page: string; route: string; userId: string; personalAccess: boolean; renderConversation: (id: string) => ReactNode
+}) {
   const read = useBotRead(botId, async signal => (await getBot({ path: { bot_id: botId }, signal })).data)
   const heading = useRef<HTMLHeadingElement>(null)
   const sharingPage = page === "sharing" || page === "access"
@@ -147,7 +157,7 @@ function BotPage({ botId, page, route, userId, renderConversation }: { botId: st
           {bot.permissions.can_use && <a href={`#bots/${botId}/chat`}><MessageSquare size={17} />Chat</a>}
           {bot.permissions.can_use && <a href={`#bots/${botId}/work`} aria-current={page === "work" ? "page" : undefined}><ListTodo size={17} />Work</a>}
           {bot.permissions.can_use && <a href={`#bots/${botId}/tasks`}><ListTodo size={17} />Tasks</a>}
-          {bot.permissions.can_use && <a href={`#bots/${botId}/inbox`} aria-current={page === "inbox" ? "page" : undefined}><Inbox size={17} />Needs you</a>}
+          {(bot.permissions.can_use || bot.permissions.can_configure) && <a href={`#bots/${botId}/inbox`} aria-current={page === "inbox" ? "page" : undefined}><Inbox size={17} />Needs you</a>}
           <a href={`#bots/${botId}/general`} aria-current={!sharingPage && !["slack", "models", "memory", "history", "work", "automations", "usage", "secrets", "inbox"].includes(page) ? "page" : undefined}><Settings2 size={17} />General</a>
           {bot.permissions.can_configure && <a href={`#bots/${botId}/automations`} aria-current={page === "automations" ? "page" : undefined}><CalendarClock size={17} />Automations</a>}
           {bot.can_manage_usage && <a href={`#bots/${botId}/usage`} aria-current={page === "usage" ? "page" : undefined}><Gauge size={17} />Usage &amp; limits</a>}
@@ -175,7 +185,7 @@ function BotPage({ botId, page, route, userId, renderConversation }: { botId: st
           ? <BotAutomationsPage key={`${botId}:automations`} bot={bot} />
           : <p role="alert">You do not have permission to configure this bot’s automations.</p>
         : page === "inbox"
-        ? bot.permissions.can_use
+        ? bot.permissions.can_use || bot.permissions.can_configure
           ? <BotInboxPage key={`${botId}:inbox`} route={route} botId={botId} />
           : <p role="alert">You do not have permission to read this bot’s inbox.</p>
         : page === "work"
@@ -203,7 +213,7 @@ function BotPage({ botId, page, route, userId, renderConversation }: { botId: st
             {bot.permissions.can_share && <a href={`#bots/${botId}/sharing`} aria-current={page === "sharing" ? "page" : undefined}>Who can use</a>}
             <a href={`#bots/${botId}/access`} aria-current={page === "access" ? "page" : undefined}>What it can access</a>
           </nav>
-          {page === "access" ? <BotConnectionsPage key={`${botId}:access`} bot={bot} onChanged={read.refresh} onAccessLost={read.clear} />
+          {page === "access" ? <BotConnectionsPage key={`${botId}:access`} bot={bot} personalAccess={personalAccess} onChanged={read.refresh} onAccessLost={read.clear} />
             : bot.permissions.can_share
               ? <BotSharingPage key={`${botId}:sharing`} bot={bot} userId={userId} onChanged={read.refresh} onAccessLost={read.clear} />
               : <p role="alert">You do not have permission to manage this bot’s sharing.</p>}</>
@@ -212,7 +222,9 @@ function BotPage({ botId, page, route, userId, renderConversation }: { botId: st
   </section>
 }
 
-function BotConnectionsPage({ bot, onChanged, onAccessLost }: { bot: BotSummary; onChanged: () => void; onAccessLost: () => void }) {
+function BotConnectionsPage({ bot, personalAccess, onChanged, onAccessLost }: {
+  bot: BotSummary; personalAccess: boolean; onChanged: () => void; onAccessLost: () => void
+}) {
   const read = useBotRead(`${bot.id}:connections`, async signal => (await listBotConnections({ path: { bot_id: bot.id }, signal })).data)
   const [adding, setAdding] = useState(false), [removing, setRemoving] = useState<BotConnectionAccess | null>(null)
   const write = useBotWrite(onAccessLost)
@@ -235,7 +247,9 @@ function BotConnectionsPage({ bot, onChanged, onAccessLost }: { bot: BotSummary;
       {item.can_revoke && <Button variant="outline" size="sm" onClick={() => setRemoving(item)}>Remove</Button>}
     </div>)}</div> : <div className="bot-empty"><LockKeyhole /><h3>No connections granted</h3><p>Add an account you can access. The bot keeps that grant when someone else messages it.</p></div>}
     <p className="bot-hint">A grant ends if its giver loses access or the connection changes. People with sharing permission and the original giver can remove it.</p>
+    {personalAccess && bot.permissions.can_share && <BotPersonalSecretGrants botId={bot.id} />}
     <BotPeersPanel bot={bot} onChanged={refresh} onAccessLost={onAccessLost} />
+    {bot.permissions.can_configure && <BotPeerProposals bot={bot} onSaved={refresh} onAccessLost={onAccessLost} />}
     {bot.permissions.can_configure && <BotPeerRequestsPanel bot={bot} onChanged={refresh} onAccessLost={onAccessLost} />}
     <Dialog open={adding && canAdd} onOpenChange={setAdding}><DialogContent className="native-settings-dialog">
       <DialogHeader><DialogTitle>Add connection</DialogTitle><DialogDescription>Choose one of your connected accounts and review the access you are giving this bot.</DialogDescription></DialogHeader>
@@ -278,8 +292,8 @@ function BotConnectionForm({ access, onSaved, onClose, onAccessLost }: {
           <SelectContent>{choices.map(item => <SelectItem key={item.id} value={item.id}>{item.name} · {item.kind}</SelectItem>)}</SelectContent></Select></div>
         : <p>No additional accounts are available. Connect an account in your personal Connections settings first.</p>}
       {selected && read.data && <>
-        <div className="bot-permission-option"><Checkbox id={`${id}-read`} checked={readOnly} disabled={selected.read_only} onCheckedChange={value => setReadOnly(value === true)} /><label htmlFor={`${id}-read`}><strong>Read only</strong><span>The bot can read this account without making changes.</span></label></div>
-        <div className="bot-permission-option"><Checkbox id={`${id}-approval`} checked={approval} disabled={selected.policy.require_approval !== false} onCheckedChange={value => setApproval(value === true)} /><label htmlFor={`${id}-approval`}><strong>Require approval for writes</strong><span>Existing connection restrictions still apply.</span></label></div>
+        <div className="bot-permission-option"><Checkbox id={`${id}-read`} checked={readOnly} disabled={selected.read_only || selected.kind === "slack"} onCheckedChange={value => setReadOnly(value === true)} /><label htmlFor={`${id}-read`}><strong>Read only</strong><span>{selected.kind === "slack" ? "Slack account grants provide reads. Connect this bot’s own Slack app to send messages as the bot." : "The bot can read this account without making changes."}</span></label></div>
+        {selected.kind !== "slack" && <div className="bot-permission-option"><Checkbox id={`${id}-approval`} checked={approval} disabled={selected.policy.require_approval !== false} onCheckedChange={value => setApproval(value === true)} /><label htmlFor={`${id}-approval`}><strong>Require approval for writes</strong><span>Existing connection restrictions still apply.</span></label></div>}
         <div className="bot-permission-option"><Checkbox id={`${id}-slack`} checked={slackAllowed} onCheckedChange={value => setSlackAllowed(value === true)} /><label htmlFor={`${id}-slack`}><strong>Allow use in Slack</strong><span>People allowed to use this bot can request this account in enabled Slack conversations. Results may be visible to everyone in the channel or DM, including people without Moyai access.</span></label></div>
         <div className="bot-permission-option bot-sharing-ack"><Checkbox id={`${id}-ack`} checked={ack} onCheckedChange={value => setAck(value === true)} /><label htmlFor={`${id}-ack`}>I understand that people using this bot can ask it to use this connection with the permissions above.</label></div>
       </>}
@@ -413,15 +427,15 @@ function MemberForm({ sharing, member, onClose, onSaved, onAccessLost }: {
   const [ack, setAck] = useState(false), [revision] = useState(sharing.revision)
   const write = useBotWrite(onAccessLost), id = useId()
   const requiresAck = permissions.can_use && !member?.permissions.can_use
-  const identifierLabel = sharing.member_lookup === "email" ? "Sign-in email" : "Moyai sign-in name"
+  const identifierLabel = sharing.member_lookup === "email" ? "Sign-in email or account ID" : "Moyai sign-in name"
   const options = [
     { key: "can_use", title: "Can use", detail: "Chat, existing history, memory, and managed sessions." },
     { key: "can_configure", title: "Can configure", detail: "Change the bot’s settings." },
     { key: "can_share", title: "Can share", detail: "Manage who has access." },
   ] satisfies { key: keyof BotPermissionsOutput; title: string; detail: string }[]
   return <form onSubmit={event => { event.preventDefault(); void write.run(() => setBotMember({ path: { bot_id: sharing.bot_id }, body: { revision, ...(member ? { user_id: member.user_id } : { username }), permissions, acknowledge_history: ack } }), onSaved) }}>
-    <div className="ns-fields"><div className="ns-field"><label htmlFor={`${id}-username`}>{identifierLabel}</label><Input id={`${id}-username`} value={username} readOnly={Boolean(member)} required={!member} maxLength={254} placeholder={sharing.member_lookup === "email" ? "person@example.com" : "Exact sign-in name"} aria-describedby={`${id}-identifier-help`} onChange={e => setUsername(e.target.value)} />
-      <p id={`${id}-identifier-help`}>{member ? "Changes apply to this existing member." : sharing.member_lookup === "email" ? "Use the email of someone who has already signed in to Moyai." : "Use an existing individual Moyai account."}</p></div>
+    <div className="ns-fields"><div className="ns-field"><label htmlFor={`${id}-username`}>{identifierLabel}</label><Input id={`${id}-username`} value={username} readOnly={Boolean(member)} required={!member} maxLength={254} placeholder={sharing.member_lookup === "email" ? "person@example.com or account ID" : "Exact sign-in name"} aria-describedby={`${id}-identifier-help`} onChange={e => setUsername(e.target.value)} />
+      <p id={`${id}-identifier-help`}>{member ? "Changes apply to this existing member." : sharing.member_lookup === "email" ? "Use the sign-in email or canonical account ID of someone who has already signed in to Moyai." : "Use an existing individual Moyai account."}</p></div>
       {options.map(option => <div className="bot-permission-option" key={option.key}><Checkbox id={`${id}-${option.key}`} checked={permissions[option.key]} onCheckedChange={checked => setPermissions({ ...permissions, [option.key]: checked === true })} /><label htmlFor={`${id}-${option.key}`}><strong>{option.title}</strong><span>{option.detail}</span></label></div>)}
       {requiresAck && <div className="bot-permission-option bot-sharing-ack"><Checkbox id={`${id}-ack`} checked={ack} onCheckedChange={value => setAck(value === true)} /><label htmlFor={`${id}-ack`}>I understand this person can access existing bot history and ask it to use its granted resources, including other bots. Existing bot grants stay available to this larger audience.</label></div>}
     </div>

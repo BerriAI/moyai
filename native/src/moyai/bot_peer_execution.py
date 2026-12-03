@@ -10,7 +10,7 @@ import hashlib
 from typing import TYPE_CHECKING, Any, cast
 
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .bot_authority import BotExecutionAuthority, BotPeerAuthority, BotPeerSource
@@ -145,6 +145,10 @@ class BotPeerExecution:
             raise ValueError("A peer message requires its SDK tool-call identity.")
         async with self.database._admission_session(None) as db:
             source, actor = await self._source(db, scope)
+            # Admission also updates this actor. Take that fence before Bot,
+            # as private-peer/secret continuations do, rather than upgrading a
+            # shared actor lock while another same-actor reader waits for Bot.
+            await db.execute(update(User).where(User.id == actor.id).values(auth_version=User.auth_version))
             await self.database.bots._actor(db, actor, lock=True)
             source, target = await self.database.bot_peers._pair(db, source.id, str(body.target_bot_id))
             # Recheck after acquiring the administration locks.

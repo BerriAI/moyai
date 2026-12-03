@@ -57,6 +57,7 @@ export function BotSlackPage({ bot, onChanged, onAccessLost }: {
   const slack = read.data, active = bot.state !== "archived"
   const canAuthorize = active && slack.can_authorize && slack.setup_available
   const canConfigure = active && slack.can_configure
+  const unaccepted = slack.channel_acceptance_required && slack.selected_channels.some(channel => !slack.accepted_channels.includes(channel))
   return <div className="bot-slack">
     <p className="bot-slack-intro">Give {bot.name} its own Slack identity for direct messages and channel mentions.</p>
     {bot.conversation_scope === "bot" && <p className="bot-hint">Web chat, Slack and scheduled work share this bot’s conversation and working files. People allowed to use it can ask about that shared context. Replies stay in the Slack thread that started the task.</p>}
@@ -99,8 +100,8 @@ export function BotSlackPage({ bot, onChanged, onAccessLost }: {
         </DialogContent>
       </Dialog>
       <Dialog open={dialog === "channels" && canConfigure && slack.connected} onOpenChange={open => { if (!open) setDialog(null) }}>
-        <SetupStep number={3} title="Select channels" complete={slack.connected && slack.selected_channels.length > 0}
-          detail={slack.selected_channels.length ? `${slack.selected_channels.length} selected. Private channels require an invitation.` : "Choose where people can mention this bot."}>
+        <SetupStep number={3} title="Select channels" complete={slack.connected && slack.selected_channels.length > 0 && !unaccepted}
+          detail={unaccepted ? "Channel access needs review. Accept shared context for channel readers to enable these destinations." : slack.selected_channels.length ? `${slack.selected_channels.length} selected. Private channels require an invitation.` : "Choose where people can mention this bot."}>
           <DialogTrigger asChild><Button variant="outline" disabled={!canConfigure || !slack.connected} onClick={() => setDialog("channels")}>Select channels</Button></DialogTrigger>
         </SetupStep>
         <DialogContent className="native-settings-dialog">
@@ -226,6 +227,7 @@ function EventInstructions({ setup }: { setup: BotSlackSetup }) {
     <ol><li>Turn on <strong>Enable Events</strong> in Slack.</li>
       <li>Set the Request URL below and wait for Slack to verify it.</li>
       <li>Subscribe to these bot events: <code>app_mention</code>, <code>message.im</code>, <code>message.channels</code>, <code>message.groups</code>, <code>app_uninstalled</code>, and <code>tokens_revoked</code>.</li>
+      <li>In Interactivity &amp; Shortcuts, enable Interactivity and use the same Request URL. This lets Moyai acknowledge review and navigation buttons; approvals stay in Moyai.</li>
       <li>Save changes. If Slack requests it, reinstall the app from this bot’s Add to Slack step.</li></ol>
     <label>Request URL<Input readOnly value={setup.events_url} onFocus={e => e.target.select()} /></label>
     <label>OAuth redirect URL<Input readOnly value={setup.redirect_url} onFocus={e => e.target.select()} /></label>
@@ -242,22 +244,29 @@ function SlackChannelForm({ slack, onSaved, onClose, onAccessLost }: {
   slack: BotSlackView; onSaved: () => void; onClose: () => void; onAccessLost: () => void
 }) {
   const [cursors, setCursors] = useState([""]), [selected, setSelected] = useState(slack.selected_channels)
+  const [acknowledged, setAcknowledged] = useState(false)
   const [revision] = useState(slack.revision), id = useId(), cursor = cursors.at(-1) || ""
   const read = useBotRead(`${slack.bot_id}:slack-channels:${cursor}`, async signal => (await listBotSlackChannels({
     path: { bot_id: slack.bot_id }, query: { cursor }, signal,
   })).data)
   const write = useBotWrite(onAccessLost), stale = revision !== slack.revision
+  const needsAcknowledgement = slack.channel_acceptance_required && selected.length > 0
   return <form onSubmit={event => {
     event.preventDefault()
-    if (stale || !read.data || read.error) return
-    void write.run(() => selectBotSlackChannels({ path: { bot_id: slack.bot_id }, body: { revision, channel_ids: selected } }), onSaved)
+    if (stale || !read.data || read.error || (needsAcknowledgement && !acknowledged)) return
+    void write.run(() => selectBotSlackChannels({ path: { bot_id: slack.bot_id }, body: {
+      revision, channel_ids: selected, acknowledge_channel_readers: needsAcknowledgement && acknowledged,
+    } }), onSaved)
   }}>
     <ReadNotice error={read.error} retry={read.refresh} />
     {!read.data ? <ReadState error={read.error} retry={read.refresh} /> : <div className="bot-slack-channel-list">
       {read.data.items.length ? read.data.items.map(channel => <div className="bot-permission-option" key={channel.id}>
         <Checkbox id={`${id}-${channel.id}`} checked={selected.includes(channel.id)}
           disabled={(!selected.includes(channel.id) && selected.length >= 100) || (channel.private && !channel.joined)}
-          onCheckedChange={value => setSelected(previous => value === true ? [...previous, channel.id] : previous.filter(item => item !== channel.id))} />
+          onCheckedChange={value => {
+            setSelected(previous => value === true ? [...previous, channel.id] : previous.filter(item => item !== channel.id))
+            setAcknowledged(false)
+          }} />
         <label htmlFor={`${id}-${channel.id}`}><strong>{channel.private && <LockKeyhole size={13} aria-label="Private" />} #{channel.name}</strong>
           <span>{channel.private && !channel.joined ? "Invite this bot in Slack first" : channel.joined ? "Bot is a member" : "Bot will join when saved"}</span></label>
       </div>) : <p>No channels are available. Invite the bot to a private channel in Slack, then refresh.</p>}
@@ -268,9 +277,15 @@ function SlackChannelForm({ slack, onSaved, onClose, onAccessLost }: {
         const next = read.data?.next_cursor
         if (next) setCursors(previous => [...previous, next])
       }}>Next page</Button>}</div>
+    {needsAcknowledgement && <div className="bot-permission-option">
+      <Checkbox id={`${id}-readers`} checked={acknowledged} onCheckedChange={value => setAcknowledged(value === true)} />
+      <label htmlFor={`${id}-readers`}><strong>Allow shared context in these channels</strong>
+        <span>This bot’s replies, progress and approval requests may reveal its shared knowledge to current and future channel readers. This does not give readers permission to use the bot or open its web chat. Removing a channel stops queued output but cannot retract messages already sent.</span>
+      </label>
+    </div>}
     {stale && <p role="alert">This bot changed while you were selecting channels. Close this dialog and review the latest setup.</p>}
     {write.error && <p role="alert">{write.error}</p>}
     <div className="ns-dialog-actions"><Button type="button" variant="outline" onClick={onClose}>Cancel</Button>
-      <Button disabled={write.busy || stale || !read.data || Boolean(read.error)}>{write.busy ? "Saving…" : "Save channels"}</Button></div>
+      <Button disabled={write.busy || stale || !read.data || Boolean(read.error) || (needsAcknowledgement && !acknowledged)}>{write.busy ? "Saving…" : "Save channels"}</Button></div>
   </form>
 }
