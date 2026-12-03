@@ -7,6 +7,7 @@ from collections.abc import Callable, Mapping
 from contextlib import asynccontextmanager
 
 import psycopg
+from app.db import database as source_io
 from psycopg import sql
 
 from .deployment_checks import settings
@@ -51,24 +52,6 @@ def require_empty(values: Mapping[str, str]) -> None:
                 )
 
 
-async def blocking_operation(operation):
-    """Cancellation waits for the blocking writer before releasing its owner."""
-    task = asyncio.create_task(asyncio.to_thread(operation))
-    try:
-        return await asyncio.shield(task)
-    except asyncio.CancelledError:
-        while not task.done():
-            try:
-                await asyncio.shield(task)
-            except asyncio.CancelledError:
-                continue
-            except Exception:  # noqa: BLE001 - finish the writer, then propagate cancellation
-                break
-        if not task.cancelled():
-            task.exception()
-        raise
-
-
 @asynccontextmanager
 async def provision_scope(
     values: Mapping[str, str], *, fresh: bool, installation=None,
@@ -85,7 +68,7 @@ async def provision_scope(
             def create_schema() -> None:
                 with psycopg.connect(values["MOYAI_DATABASE_URL"], connect_timeout=5) as connection:
                     connection.execute(sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(sql.Identifier(schema)))
-            await blocking_operation(create_schema)
+            await source_io(create_schema)
         migration = {
             **values, "MOYAI_CORE": "legacy", "MOYAI_RUNTIME_ROLE": "standalone",
             "MOYAI_DATABASE_INITIALIZE": str(fresh).lower(), "MOYAI_SCHEMA_MODE": "auto",
@@ -102,14 +85,14 @@ async def provision_scope(
 
         try:
             async with asyncio.timeout(SCHEMA_OPERATION_TIMEOUT_SECONDS):
-                receipt = await blocking_operation(enter)
+                receipt = await source_io(enter)
             config = load_product_config(values, installation=installation)
             assert config is not None
             native = await prepare_native_schema(config, apply=True)
             yield {"product": receipt, "native": native}
         finally:
             if entered:
-                await blocking_operation(lambda: scope.__exit__(None, None, None))
+                await source_io(lambda: scope.__exit__(None, None, None))
         return
 
     from .database import Database

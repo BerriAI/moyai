@@ -13,24 +13,14 @@ spec:
   replicas: {{ ternary 0 1 .Values.application.suspended }}
   strategy: {type: Recreate}
   selector:
-    matchLabels: {app.kubernetes.io/instance: {{ .Release.Name }}, app.kubernetes.io/component: moyai}
+    matchLabels: {{ include "moyai.applicationSelector" . }}
   template:
     metadata:
-      labels: {{ mergeOverwrite $labels (dict "app.kubernetes.io/instance" .Release.Name "app.kubernetes.io/component" "moyai") | toJson }}
+      labels: {{ mergeOverwrite $labels (include "moyai.applicationSelector" . | fromJson) | toJson }}
       annotations:
         checksum/config: {{ include "moyai.consumerConfig" (dict "root" . "consumer" "application") | sha256sum }}
     spec:
-      serviceAccountName: {{ include "moyai.account" . }}
-      automountServiceAccountToken: false
-      terminationGracePeriodSeconds: 300
-      imagePullSecrets: {{ .Values.imagePullSecrets | toJson }}
-      {{- include "moyai.podPlacement" (dict "root" . "workload" "application") | nindent 6 }}
-      securityContext:
-        runAsNonRoot: true
-        runAsUser: 10001
-        runAsGroup: 10001
-        # The init container owns volume permissions; fsGroup broadens private files on remount.
-        seccompProfile: {type: RuntimeDefault}
+      {{- include "moyai.applicationPodSettings" . | nindent 6 }}
       initContainers:
         - name: permissions
           image: {{ include "moyai.image" . }}
@@ -66,29 +56,20 @@ spec:
             runAsUser: 0
             allowPrivilegeEscalation: false
             capabilities: {drop: [ALL], add: [CHOWN, FOWNER, DAC_OVERRIDE]}
-          {{- include "moyai.mounts" . | nindent 10 }}
+          {{- include "moyai.mounts" (dict "root" .) | nindent 10 }}
         {{- $steps := list "initialize" -}}
         {{- if .Values.temporal.persistence }}{{ $steps = list "initialize-temporal" }}
         {{- else if .Values.temporal.bundled }}{{ $steps = prepend $steps "namespace" }}{{ end }}
         {{- range $steps }}
         - name: {{ . }}
-          image: {{ include "moyai.image" $ }}
-          imagePullPolicy: {{ $.Values.image.pullPolicy }}
           command: [/app/.venv/bin/python, -m, moyai.deployment, {{ . }}]
-          {{- include "moyai.env" $ | nindent 10 }}
-          {{- include "moyai.mounts" $ | nindent 10 }}
-          {{- include "moyai.security" $ | nindent 10 }}
-          resources: {{ $.Values.resources | toJson }}
+          {{- include "moyai.applicationContainer" (dict "root" $ "pullPolicy" true) | nindent 10 }}
         {{- end }}
       containers:
         {{- range $role, $port := dict "api" 8787 "coordinator" 8788 "broker" 8789 "worker" 8790 }}
         - name: {{ $role }}
-          image: {{ include "moyai.image" $ }}
-          imagePullPolicy: {{ $.Values.image.pullPolicy }}
           command: [/app/.venv/bin/python, -m, moyai.kubernetes_runtime, {{ $role }}]
-          {{- include "moyai.env" $ | nindent 10 }}
-          {{- include "moyai.mounts" $ | nindent 10 }}
-          {{- include "moyai.security" $ | nindent 10 }}
+          {{- include "moyai.applicationContainer" (dict "root" $ "pullPolicy" true) | nindent 10 }}
           ports: [{name: {{ $role }}, containerPort: {{ $port }}}]
           startupProbe:
             exec: {command: [/app/.venv/bin/python, -m, moyai.kubernetes_runtime, probe, {{ $role }}]}
@@ -101,18 +82,13 @@ spec:
           lifecycle:
             preStop:
               exec: {command: [/app/.venv/bin/python, -m, moyai.kubernetes_runtime, close-ingress]}
-          resources: {{ $.Values.resources | toJson }}
         {{- end }}
         - name: activation
-          image: {{ include "moyai.image" . }}
           command: [/app/.venv/bin/python, -m, moyai.kubernetes_runtime, activate]
-          {{- include "moyai.env" . | nindent 10 }}
-          {{- include "moyai.mounts" . | nindent 10 }}
-          {{- include "moyai.security" . | nindent 10 }}
+          {{- include "moyai.applicationContainer" (dict "root" .) | nindent 10 }}
           readinessProbe:
             exec: {command: [/bin/sh, -ec, "test -f /data/ingress/ready"]}
             periodSeconds: 5
-          resources: {{ .Values.resources | toJson }}
         - name: proxy
           image: {{ .Values.proxy.image }}
           command: [nginx, -c, /etc/moyai/nginx.conf, -g, "daemon off;"]
@@ -129,21 +105,5 @@ spec:
             httpGet: {path: /health, port: http}
           resources: {{ .Values.proxy.resources | toJson }}
       volumes:
-        {{- if .Values.kubernetesSandbox.enabled }}
-        - name: kubernetes-api
-          projected:
-            defaultMode: 420
-            sources:
-              - serviceAccountToken: {path: token, expirationSeconds: 3600}
-              - configMap:
-                  name: kube-root-ca.crt
-                  items: [{key: ca.crt, path: ca.crt}]
-        {{- end }}
-        - name: state
-          persistentVolumeClaim:
-            claimName: {{ default (printf "%s-state" $name) .Values.persistence.existingClaim }}
-        - name: ingress
-          emptyDir: {}
-        - name: scripts
-          configMap: {name: {{ $name }}-scripts}
+        {{- include "moyai.applicationVolumes" (dict "root" .) | nindent 8 }}
 {{- end }}

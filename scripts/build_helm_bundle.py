@@ -9,12 +9,6 @@ import tempfile
 from pathlib import Path
 
 
-MAINTENANCE_FILES = (
-    'render-singleton-maintenance.py',
-    'requirements-singleton-maintenance.txt',
-)
-
-
 def verify_configuration_policy(source: Path) -> None:
     """The chart and corresponding application must ship the same policy."""
     chart = source / 'files/config-policy.json'
@@ -38,20 +32,10 @@ def build(source: Path, output: Path, digest: str, revision: str) -> None:
     if not re.fullmatch(r'sha256:[a-f0-9]{64}', digest) or not re.fullmatch(r'[a-f0-9]{40}', revision):
         raise ValueError('Supply the published image digest and full source revision.')
     verify_configuration_policy(source)
-    scripts = source.parents[1] / 'scripts'
-    for name in MAINTENANCE_FILES:
-        path = scripts / name
-        if not path.is_file() or path.is_symlink():
-            raise ValueError(f'Missing regular release input: scripts/{name}')
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as temporary:
         chart = Path(temporary) / 'moyai'
         shutil.copytree(source, chart)
-        (chart / 'scripts').mkdir(exist_ok=True)
-        for name in MAINTENANCE_FILES:
-            destination = chart / 'scripts' / name
-            shutil.copyfile(scripts / name, destination)
-            destination.chmod(0o644)  # Invoke the packaged helper with Python.
         values = chart / 'values.yaml'
         text = values.read_text()
         if text.count('  digest: ""') != 1:

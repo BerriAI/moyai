@@ -2,6 +2,24 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "type": "object",
   "properties": {
+    "maintenance": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "name": {
+          "type": "string",
+          "maxLength": 63,
+          "pattern": "^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+        },
+        "operation": {
+          "enum": ["", "apply-upgrade", "recover-setup", "verify-checkpoint"]
+        },
+        "manifest": {"type": "string"},
+        "recipe": {"enum": ["", "source", "target"]},
+        "deadlineSeconds": {"type": "integer", "minimum": 1, "maximum": 86400}
+      }
+    },
     "application": {
       "type": "object",
       "properties": {

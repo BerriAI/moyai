@@ -1,26 +1,21 @@
-"""Maintenance rendering must use the same chart Pod interface as application startup."""
+"""The standalone Helm Job shares the canonical application Pod settings."""
 import copy
-import importlib.util
-import subprocess
-import sys
+import shutil
 
 import pytest
-import yaml
 
-from test_chart import ROOT, named
-from test_h1_h2 import EXTERNAL_SQL, objects, render_values
+from test_chart import CHART, named, render
+from test_h1_h2 import EXTERNAL_SQL, failure, objects, render_values
 
-SCRIPT = ROOT / "scripts/render-singleton-maintenance.py"
-spec = importlib.util.spec_from_file_location("singleton_maintenance", SCRIPT)
-renderer = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(renderer)
+SHOW_JOB = ("--show-only", "templates/maintenance.yaml", "--namespace", "customer")
 
 
 @pytest.fixture
-def manifests(tmp_path):
-    return objects(render_values(tmp_path, {
+def values():
+    return {
         "temporal": {"persistence": EXTERNAL_SQL},
         "application": {"suspended": True, "labels": {"example.com/component": "customer-app"}},
+        "maintenance": {"enabled": True, "name": "customer-upgrade", "operation": "apply-upgrade"},
         "commonLabels": {"example.com/team": "customer"},
         "nodeSelector": {"moyai.ai/pool": "application"},
         "tolerations": [{"key": "application", "operator": "Exists"}],
@@ -28,25 +23,24 @@ def manifests(tmp_path):
         "imagePullSecrets": [{"name": "registry"}],
         "serviceAccount": {"name": "customer-app", "create": False},
         "persistence": {"existingClaim": "customer-state"},
-    }))
+        "brokerUrl": "https://broker.example.test/moyai",
+    }
 
 
-def job(manifests, **overrides):
-    return renderer.render_job(manifests, **{
-        "deployment": "test-moyai", "namespace": "customer", "name": "customer-upgrade",
-        "operation": "apply-upgrade", **overrides,
-    })
+def test_default_chart_has_no_maintenance_job():
+    assert not any(obj["kind"] == "Job" for obj in render())
 
 
-def test_offline_job_derives_config_and_identity_without_starting_any_role(manifests):
-    before = copy.deepcopy(manifests)
-    rendered = job(manifests)
-    template = rendered["spec"]["template"]
+def test_job_shares_application_settings_without_starting_any_role(tmp_path, values):
+    manifests = objects(render_values(tmp_path, values, extra=("--namespace", "customer")))
+    rendered = named(manifests, "Job", "customer-upgrade")
     source = named(manifests, "Deployment", "test-moyai")["spec"]["template"]
-    assert manifests == before
+    template = rendered["spec"]["template"]
     for key in ("serviceAccountName", "securityContext", "automountServiceAccountToken",
-                "nodeSelector", "tolerations", "affinity", "imagePullSecrets"):
+                "nodeSelector", "tolerations", "affinity", "imagePullSecrets",
+                "terminationGracePeriodSeconds"):
         assert template["spec"][key] == source["spec"][key]
+    assert template["metadata"]["annotations"] == source["metadata"]["annotations"]
     container, = template["spec"]["containers"]
     initializer = next(c for c in source["spec"]["initContainers"] if c["name"] == "initialize-temporal")
     for key in ("image", "imagePullPolicy", "env", "envFrom", "securityContext", "resources"):
@@ -59,83 +53,133 @@ def test_offline_job_derives_config_and_identity_without_starting_any_role(manif
         "name": "state", "persistentVolumeClaim": {"claimName": "customer-state"},
     }]
     assert "initContainers" not in template["spec"]
+    assert not {"ports", "readinessProbe", "startupProbe", "lifecycle"} & container.keys()
     assert template["spec"]["restartPolicy"] == "Never"
     assert rendered["spec"]["backoffLimit"] == 0
     assert rendered["spec"]["activeDeadlineSeconds"] == 1800
+    assert rendered["spec"]["completions"] == rendered["spec"]["parallelism"] == 1
+    assert "ttlSecondsAfterFinished" not in rendered["spec"]
+    assert "helm.sh/hook" not in rendered["metadata"].get("annotations", {})
+    assert rendered["metadata"]["namespace"] == "customer"
     labels = template["metadata"]["labels"]
     assert labels["example.com/team"] == "customer"
     assert labels["example.com/component"] == "customer-app"
     assert labels["app.kubernetes.io/component"] == "moyai-maintenance"
-    for service in (o for o in manifests if o["kind"] == "Service"):
-        assert not all(labels.get(k) == v for k, v in service["spec"]["selector"].items())
+    for service in (obj for obj in manifests if obj["kind"] == "Service"):
+        assert not all(labels.get(key) == value for key, value in service["spec"]["selector"].items())
 
 
-def test_manifest_verification_uses_source_image_and_explicit_private_manifest(manifests):
-    rendered = job(manifests, operation="verify-checkpoint",
-                   manifest="/data/checkpoints/upgrade/manifest.json", recipe="source")
-    command = rendered["spec"]["template"]["spec"]["containers"][0]["command"]
-    assert command[-4:] == ["--manifest", "/data/checkpoints/upgrade/manifest.json", "--recipe", "source"]
+def test_show_only_emits_exactly_the_standalone_job(tmp_path, values):
+    job, = objects(render_values(tmp_path, values, extra=SHOW_JOB))
+    all_objects = objects(render_values(tmp_path, values, extra=("--namespace", "customer")))
+    assert job == named(all_objects, "Job", "customer-upgrade")
+
+
+@pytest.mark.parametrize("recipe", ["source", "target"])
+def test_verification_has_explicit_private_manifest_and_recipe(tmp_path, values, recipe):
+    values["maintenance"].update(operation="verify-checkpoint",
+                                 manifest="/data/checkpoints/upgrade/manifest.json", recipe=recipe)
+    job, = objects(render_values(tmp_path, values, extra=SHOW_JOB))
+    command = job["spec"]["template"]["spec"]["containers"][0]["command"]
+    assert command[-4:] == ["--manifest", "/data/checkpoints/upgrade/manifest.json", "--recipe", recipe]
 
 
 @pytest.mark.parametrize("sandbox_enabled", [False, True])
 @pytest.mark.parametrize("operation", ["recover-setup", "apply-upgrade", "verify-checkpoint"])
-def test_only_recovery_preserves_the_canonical_sandbox_api_projection(tmp_path, sandbox_enabled, operation):
-    resources = objects(render_values(tmp_path, {
-        "temporal": {"persistence": EXTERNAL_SQL}, "application": {"suspended": True},
-        "kubernetesSandbox": {"enabled": sandbox_enabled, "image": "example/workspace@sha256:" + "c" * 64},
-    }, extra=("--kube-version", "1.36.0")))
+def test_only_recovery_preserves_canonical_sandbox_api_projection(tmp_path, values, sandbox_enabled, operation):
+    values["maintenance"]["operation"] = operation
+    if operation == "verify-checkpoint":
+        values["maintenance"].update(manifest="/data/checkpoints/manifest.json", recipe="source")
+    values["kubernetesSandbox"] = {
+        "enabled": sandbox_enabled, "image": "example/workspace@sha256:" + "c" * 64,
+    }
+    resources = objects(render_values(tmp_path, values, extra=("--kube-version", "1.36.0")))
     source = named(resources, "Deployment", "test-moyai")["spec"]["template"]["spec"]
-    initializer = next(container for container in source["initContainers"] if container["name"] == "initialize-temporal")
-    extra = {"manifest": "/data/checkpoints/manifest.json", "recipe": "source"} if operation == "verify-checkpoint" else {}
-    pod = job(resources, operation=operation, **extra)["spec"]["template"]["spec"]
+    initializer = next(c for c in source["initContainers"] if c["name"] == "initialize-temporal")
+    pod = named(resources, "Job", "customer-upgrade")["spec"]["template"]["spec"]
     assert pod["automountServiceAccountToken"] is False
-    assert pod["serviceAccountName"] == source["serviceAccountName"]
     volumes = {volume["name"]: volume for volume in pod["volumes"]}
     mounts = {mount["name"]: mount for mount in pod["containers"][0]["volumeMounts"]}
     expected = {"state", "kubernetes-api"} if sandbox_enabled and operation == "recover-setup" else {"state"}
-    assert set(volumes) == expected
-    assert set(mounts) == expected
+    assert set(volumes) == set(mounts) == expected
     if "kubernetes-api" in expected:
-        assert mounts["kubernetes-api"] == next(mount for mount in initializer["volumeMounts"]
-                                                 if mount["name"] == "kubernetes-api")
-        assert volumes["kubernetes-api"] == next(volume for volume in source["volumes"]
-                                                  if volume["name"] == "kubernetes-api")
-        projection = volumes["kubernetes-api"]["projected"]["sources"]
-        assert any("serviceAccountToken" in entry for entry in projection)
-        assert any(entry.get("configMap", {}).get("name") == "kube-root-ca.crt" for entry in projection)
+        assert mounts["kubernetes-api"] == next(m for m in initializer["volumeMounts"] if m["name"] == "kubernetes-api")
+        assert volumes["kubernetes-api"] == next(v for v in source["volumes"] if v["name"] == "kubernetes-api")
 
 
 @pytest.mark.parametrize("change,message", [
-    ({"operation": "resume"}, "Only offline"),
-    ({"operation": "activate"}, "Only offline"),
-    ({"operation": "initialize-temporal"}, "Only offline"),
+    ({"operation": "resume"}, "maintenance.operation"),
+    ({"operation": "activate"}, "maintenance.operation"),
+    ({"operation": "initialize-temporal"}, "maintenance.operation"),
+    ({"operation": ""}, "offline operation"),
+    ({"name": ""}, "maintenance.name is required"),
+    ({"name": "invalid/name"}, "maintenance.name"),
+    ({"name": "x" * 64}, "maintenance.name"),
     ({"operation": "verify-checkpoint", "manifest": "/data/../other/file", "recipe": "source"}, "under /data"),
-    ({"operation": "verify-checkpoint", "manifest": "/data/manifest"}, "requires recipe"),
+    ({"operation": "verify-checkpoint", "manifest": "/elsewhere/manifest", "recipe": "source"}, "under /data"),
+    ({"operation": "verify-checkpoint", "manifest": "/data", "recipe": "source"}, "under /data"),
+    ({"operation": "verify-checkpoint", "manifest": "/data/file\n", "recipe": "source"}, "under /data"),
+    ({"operation": "verify-checkpoint", "manifest": "/data/manifest"}, "requires maintenance.recipe"),
     ({"recipe": "source"}, "only valid"),
-    ({"deadline_seconds": 0}, "deadline-seconds"),
-    ({"namespace": "invalid/namespace"}, "DNS labels"),
+    ({"manifest": "/data/manifest"}, "only valid"),
+    ({"deadlineSeconds": 0}, "maintenance.deadlineSeconds"),
+    ({"deadlineSeconds": 86401}, "maintenance.deadlineSeconds"),
 ])
-def test_online_operations_and_ambiguous_inputs_fail(manifests, change, message):
-    with pytest.raises(ValueError, match=message):
-        job(manifests, **change)
+def test_online_operations_and_ambiguous_inputs_fail(tmp_path, values, change, message):
+    values["maintenance"].update(change)
+    result = render_values(tmp_path, values, extra=SHOW_JOB)
+    assert result.returncode != 0
+    # Helm 3 uses dotted schema paths; Helm 4 uses JSON pointers.
+    assert message in result.stderr or message.replace(".", "/") in result.stderr
 
 
-def test_renderer_refuses_unsuspended_and_service_selected_pods(manifests):
-    app = named(manifests, "Deployment", "test-moyai")
-    app["spec"]["replicas"] = 1
-    with pytest.raises(ValueError, match="suspended"):
-        job(manifests)
-    app["spec"]["replicas"] = 0
-    named(manifests, "Service", "test-moyai")["spec"]["selector"].pop("app.kubernetes.io/component")
-    with pytest.raises(ValueError, match="route traffic"):
-        job(manifests)
+@pytest.mark.parametrize("change", [
+    {"application": {"suspended": False}},
+    {"application": {"mode": "externalFleets", "fleetIngress": "fleet", "suspended": False}},
+    {"temporal": {"persistence": None}},
+])
+def test_job_requires_suspended_single_pod_remote_mode(tmp_path, values, change):
+    for section, fields in change.items():
+        values[section].update(fields)
+    result = render_values(tmp_path, values, extra=SHOW_JOB)
+    assert result.returncode != 0
+    assert "maintenance requires" in result.stderr or "temporal.persistence requires" in result.stderr
 
 
-def test_cli_outputs_only_the_job_and_rejects_invalid_yaml_without_input(manifests):
-    command = [sys.executable, str(SCRIPT), "--deployment", "test-moyai", "--namespace", "customer",
-               "--name", "customer-upgrade", "--operation", "apply-upgrade"]
-    result = subprocess.run(command, input=yaml.safe_dump_all(manifests), capture_output=True, text=True)
-    assert result.returncode == 0, result.stderr
-    assert list(yaml.safe_load_all(result.stdout)) == [job(manifests)]
-    failed = subprocess.run(command, input="private-sentinel: [", capture_output=True, text=True)
-    assert failed.returncode == 2 and "private-sentinel" not in failed.stderr
+def test_namespace_and_immutable_image_are_required(tmp_path, values):
+    failure(render_values(tmp_path, values, extra=("--show-only", "templates/maintenance.yaml",
+                                                "--namespace", "invalid/namespace")),
+            "maintenance namespace")
+    values["image"] = {"digest": ""}
+    result = render_values(tmp_path, values, extra=SHOW_JOB)
+    assert result.returncode != 0
+    assert "image.digest" in result.stderr or "/image/digest" in result.stderr
+
+
+def test_default_state_claim_and_custom_deadline(tmp_path, values):
+    values.pop("persistence")
+    values["maintenance"]["deadlineSeconds"] = 600
+    job, = objects(render_values(tmp_path, values, extra=SHOW_JOB))
+    assert job["spec"]["activeDeadlineSeconds"] == 600
+    assert job["spec"]["template"]["spec"]["volumes"] == [{
+        "name": "state", "persistentVolumeClaim": {"claimName": "test-moyai-state"},
+    }]
+
+
+def test_widened_application_selector_cannot_admit_maintenance(tmp_path, values):
+    chart = tmp_path / "chart"
+    shutil.copytree(CHART, chart)
+    helpers = chart / "templates/_helpers.tpl"
+    helpers.write_text(helpers.read_text().replace(
+        'dict "app.kubernetes.io/instance" .Release.Name "app.kubernetes.io/component" "moyai" | toJson',
+        'dict "app.kubernetes.io/instance" .Release.Name | toJson',
+    ))
+    failure(render_values(tmp_path, values, chart=chart, extra=SHOW_JOB), "route traffic")
+
+
+def test_enabling_job_does_not_change_suspended_application(tmp_path, values):
+    before = copy.deepcopy(values)
+    before["maintenance"] = {"enabled": False}
+    app_before = named(objects(render_values(tmp_path, before)), "Deployment", "test-moyai")
+    app_after = named(objects(render_values(tmp_path, values)), "Deployment", "test-moyai")
+    assert app_before == app_after

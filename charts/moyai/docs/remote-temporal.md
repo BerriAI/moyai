@@ -199,43 +199,41 @@ stable. This is planned maintenance with downtime.
 4. Stage the exact target chart with `application.suspended=true`. Restore
    dependency health on the same backend. Dependencies may roll because of
    intentional configuration/metadata changes while the app remains stopped.
-5. Extract the target chart's bundled `scripts/render-singleton-maintenance.py`.
-   Create a Python **3.13** environment and install the included, pinned
-   `scripts/requirements-singleton-maintenance.txt` (PyYAML only). Invoke the
-   script through that interpreter; it needs neither an executable bit nor a
-   source checkout or installed Moyai application. The helper consumes canonical
-   chart output and **renders only**; it never executes kubectl or checks live
-   ownership:
+5. Render the target chart's native maintenance Job with Helm. It uses the same
+   application helpers as the Deployment and needs no extracted script, Python
+   environment or source checkout. `helm template` **renders only**; it does not
+   check live ownership or prove that owners have stopped:
 
    ```sh
    umask 077
-   mkdir target-release
-   tar -xzf target-chart.tgz -C target-release
-   python3.13 -m venv target-release/.venv
-   target-release/.venv/bin/python -m pip install \
-     -r target-release/moyai/scripts/requirements-singleton-maintenance.txt
    helm template customer ./target-chart.tgz -n moyai-customer \
-     -f customer.yaml --set application.suspended=true > target.yaml
-   target-release/.venv/bin/python target-release/moyai/scripts/render-singleton-maintenance.py \
-     --deployment customer-moyai --namespace moyai-customer \
-     --name customer-apply-upgrade --operation apply-upgrade \
-     < target.yaml > maintenance.yaml
-   # Inspect the image, claim, Secret references and placement before applying.
-   kubectl -n moyai-customer apply -f maintenance.yaml
+     -f customer.yaml --set application.suspended=true \
+     --set maintenance.enabled=true \
+     --set maintenance.name=customer-apply-upgrade \
+     --set maintenance.operation=apply-upgrade \
+     --show-only templates/maintenance.yaml > maintenance.yaml
+   # Inspect the image, claim, Secret references and placement before creating.
+   kubectl -n moyai-customer create -f maintenance.yaml
    kubectl -n moyai-customer wait --for=condition=complete \
      job/customer-apply-upgrade --timeout=1800s
    ```
 
-   The release packager copies the canonical helper into the chart archive from
-   the same checkout; keep this pair together. It derives the maintenance
-   container from the canonical `initialize-temporal`
-   container, retains Secret/config references, resources, security context,
-   service account, pull secrets and app placement. It removes other roles and
-   their ingress mounts. Only `recover-setup` retains the canonical Kubernetes API
+   The release archive contains the Job template and shared application helpers
+   from the same checkout. The Job inherits image, Secret/config references,
+   resources, labels, security context, service account, pull secrets and app
+   placement. It mounts the existing private state PVC at `/data` and starts no
+   other roles or permission initcontainer. It does not mount ingress.
+   Only `recover-setup` retains the canonical Kubernetes API
    token/CA projection when sandbox support is enabled, because setup recovery
    runs provider checks; `apply-upgrade` and `verify-checkpoint` exclude it.
    The Job uses component `moyai-maintenance`
    so app Services cannot select it. Backoff is zero; restart policy is Never.
+   `maintenance.deadlineSeconds` defaults to 1800 (allowed range 1–86400).
+   There are no Helm hooks or automatic Job cleanup. Pass `maintenance.enabled`
+   only to this standalone render command; never persist it in release values
+   or enable it in `helm install`/`helm upgrade`. The only supported operations
+   are `apply-upgrade`, `recover-setup` and `verify-checkpoint`; all require
+   suspended single-Pod mode with bundled Temporal using remote persistence.
    A failed/expired Job is evidence to reconcile, not permission to retry unknown
    DDL. Existing application/DB locks still enforce ownership.
 6. Once success is confirmed, delete the maintenance Job and wait for its Pod and
@@ -324,21 +322,23 @@ the original backend, and render an offline source-image verification Job:
 
 ```sh
 umask 077
-mkdir source-release
-tar -xzf source-chart.tgz -C source-release
-python3.13 -m venv source-release/.venv
-source-release/.venv/bin/python -m pip install \
-  -r source-release/moyai/scripts/requirements-singleton-maintenance.txt
 helm template customer ./source-chart.tgz -n moyai-customer \
-  -f customer-source.yaml --set application.suspended=true > source.yaml
-source-release/.venv/bin/python source-release/moyai/scripts/render-singleton-maintenance.py \
-  --deployment customer-moyai --namespace moyai-customer \
-  --name customer-verify-checkpoint --operation verify-checkpoint \
-  --manifest /data/checkpoints/operation/manifest.json --recipe source \
-  < source.yaml > verify.yaml
+  -f customer-source.yaml --set application.suspended=true \
+  --set maintenance.enabled=true \
+  --set maintenance.name=customer-verify-checkpoint \
+  --set maintenance.operation=verify-checkpoint \
+  --set-string maintenance.manifest=/data/checkpoints/operation/manifest.json \
+  --set maintenance.recipe=source \
+  --show-only templates/maintenance.yaml > verify.yaml
+# Inspect the source image, claim and references before creating.
+kubectl -n moyai-customer create -f verify.yaml
+kubectl -n moyai-customer wait --for=condition=complete \
+  job/customer-verify-checkpoint --timeout=1800s
 ```
 
-Use `--recipe target` for restored D+R1, still with the **source image**.
+Use `--set maintenance.recipe=target` for restored D+R1, still with the
+**source image**. The manifest must be an absolute file path under `/data`
+without parent traversal; `manifest` and `recipe` are only used by this operation.
 `customer-source.yaml` must be the recorded source configuration, including its
 original Secret references and data destinations.
 `verify-checkpoint` checks paired receipt hashes, compatible schemas, namespace

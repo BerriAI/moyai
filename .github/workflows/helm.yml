@@ -1,10 +1,10 @@
 name: Helm chart
 on:
   pull_request:
-    paths: ['charts/**', 'scripts/build_helm_bundle.py', 'scripts/render-singleton-maintenance.py', 'scripts/requirements-singleton-maintenance.txt', 'charts/tests/**', '.github/workflows/helm.yml', 'native/src/moyai/kubernetes_runtime.py']
+    paths: ['charts/**', 'scripts/build_helm_bundle.py', '.github/workflows/helm.yml', 'native/src/moyai/kubernetes_runtime.py']
   push:
     branches: [main]
-    paths: ['charts/**', 'scripts/build_helm_bundle.py', 'scripts/render-singleton-maintenance.py', 'scripts/requirements-singleton-maintenance.txt', 'charts/tests/**', '.github/workflows/helm.yml']
+    paths: ['charts/**', 'scripts/build_helm_bundle.py', '.github/workflows/helm.yml']
 permissions:
   contents: read
 jobs:
@@ -27,7 +27,7 @@ jobs:
         env:
           GOTOOLCHAIN: local
         run: go test -mod=readonly ./...
-      - run: pip install pytest -r scripts/requirements-singleton-maintenance.txt
+      - run: pip install pytest PyYAML==6.0.3
       - run: helm lint charts/moyai -f charts/moyai/ci/bundled.yaml
       - run: helm lint charts/moyai -f charts/moyai/ci/external.yaml
       - run: python -m pytest -o addopts= charts/tests -q --confcutdir=charts

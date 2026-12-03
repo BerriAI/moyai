@@ -182,8 +182,8 @@ require maintenance; an ordinary Helm image update fails closed against persiste
 state. For H1-capable source/target revisions on the same backend, use the
 [singleton maintenance procedure](docs/remote-temporal.md#same-backend-application-upgrade).
 It uses the existing begin-upgrade, stopped-owner apply-upgrade and resume
-commands. The transient Job derives image/config/placement from the canonical
-packaged application Pod, and cannot receive application Service traffic.
+commands. The chart's transient Job shares image/config/placement helpers with
+the application Pod, and cannot receive application Service traffic.
 `application.suspended: true` renders zero app replicas for fresh staging or
 already-drained maintenance. It does not stop old owners by itself or suspend
 external fleets. There is no automatic image-upgrade controller.
@@ -204,14 +204,15 @@ GitHub release. Bump Chart.yaml's version for each publication; consumers pin th
 version. On first publish an administrator may need to configure registry package
 visibility and repository Actions access. PRs validate without publishing.
 
-`scripts/build_helm_bundle.py` includes the matching maintenance renderer and
-`requirements-singleton-maintenance.txt` under `moyai/scripts/` inside the existing
-chart `.tgz`; OCI and archive consumers get the same helper. Extract the chart,
-create a Python 3.13 virtual environment, and install that requirements file
-(pinned PyYAML). Run the helper with the environment's Python interpreter; it does
-not require an executable bit, a repository checkout or the Moyai application.
+The release archive includes `templates/maintenance.yaml` and the application
+helpers it shares. Render the offline Job directly with Helm using
+`--show-only templates/maintenance.yaml`, inspect it, then use `kubectl create`.
+Rendering needs only Helm; there is no separate Python renderer or dependency
+installation. The Job is disabled by default and is never a Helm hook.
+Pass `maintenance.enabled=true` only to the standalone render command; do not
+save it in release values or use it with `helm install` or `helm upgrade`.
 The [maintenance runbook](docs/remote-temporal.md#same-backend-application-upgrade)
-contains the extraction and execution commands.
+contains the required drain, rendering and execution commands.
 
     helm lint charts/moyai -f charts/moyai/ci/bundled.yaml
     helm lint charts/moyai -f charts/moyai/ci/external.yaml
@@ -225,11 +226,12 @@ authentication or actual Moyai E2E. Release qualification also requires real SQL
 TLS/auth, actual cluster placement/network tests, and baseline/final local app
 workflow evidence tied to the packaged chart/image.
 
-The CPU-only native URI regression uses the pinned server's Go template/driver
+The CPU-only template and driver tests use the pinned server's Go template/driver
 dependencies: run `go test ./...` from `charts/tests/temporal_uri` with Go 1.26.8.
 Helm CI runs this suite with the version from `go.mod`, alongside Python chart and
-extracted-package renderer tests; changes to the renderer or its requirements
-also trigger that workflow.
+packaged-chart tests. These exercise template output and lib/pq's public parser;
+they do not copy or execute Temporal's private URI builder. SQL authentication
+and plugin compatibility require the pinned-server integration checks.
 See the [pinned-driver compatibility adjustment](docs/remote-temporal.md#pinned-driver-compatibility-adjustment)
 before treating successful rendering or credential transport as full H1 qualification.
 

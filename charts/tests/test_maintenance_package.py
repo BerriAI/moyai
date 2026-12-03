@@ -1,8 +1,5 @@
-"""Release consumers can run the renderer shipped inside their exact chart."""
+"""Maintenance renders directly from the exact release archive using Helm."""
 import importlib.util
-import shutil
-import subprocess
-import sys
 import tarfile
 
 import pytest
@@ -14,7 +11,6 @@ from test_h1_h2 import EXTERNAL_SQL, objects, render_values
 SPEC = importlib.util.spec_from_file_location("maintenance_package", ROOT / "scripts/build_helm_bundle.py")
 PACKAGE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(PACKAGE)
-RELEASE_FILES = {"render-singleton-maintenance.py", "requirements-singleton-maintenance.txt"}
 
 
 @pytest.fixture(scope="module")
@@ -24,77 +20,46 @@ def packaged_chart(tmp_path_factory):
     PACKAGE.build(CHART, output, digest, revision)
     archive, = output.glob("moyai-*.tgz")
     with tarfile.open(archive) as bundle:
-        names = {name for name in bundle.getnames() if name.startswith("moyai/scripts/")}
-        assert names == {f"moyai/scripts/{name}" for name in RELEASE_FILES}
-        for name in RELEASE_FILES:
-            member = bundle.getmember(f"moyai/scripts/{name}")
-            assert member.isfile() and member.mode == 0o644
-            assert bundle.extractfile(member).read() == (ROOT / "scripts" / name).read_bytes()
-        bundle.extractall(output / "extracted", filter="data")
-    chart = output / "extracted/moyai"
-    assert yaml.safe_load((chart / "Chart.yaml").read_text())["appVersion"] == revision
-    assert yaml.safe_load((chart / "values.yaml").read_text())["image"]["digest"] == digest
-    assert not (CHART / "scripts").exists()
-    return chart, digest
+        assert not any(name.startswith("moyai/scripts/") for name in bundle.getnames())
+        for name in ("templates/maintenance.yaml", "templates/_helpers.tpl"):
+            assert bundle.extractfile("moyai/" + name).read() == (CHART / name).read_bytes()
+        assert yaml.safe_load(bundle.extractfile("moyai/Chart.yaml"))["appVersion"] == revision
+        assert yaml.safe_load(bundle.extractfile("moyai/values.yaml"))["image"]["digest"] == digest
+    return archive, digest
 
 
-@pytest.mark.parametrize("operation,extra", [
-    ("apply-upgrade", []),
-    ("recover-setup", []),
-    ("verify-checkpoint", ["--manifest", "/data/checkpoints/manifest.json", "--recipe", "source"]),
-])
+@pytest.mark.parametrize("operation", ["apply-upgrade", "recover-setup", "verify-checkpoint"])
 @pytest.mark.parametrize("sandbox_enabled", [False, True])
-def test_extracted_helper_executes_against_its_packaged_chart(tmp_path, packaged_chart, operation, extra, sandbox_enabled):
+def test_packaged_native_job_matches_packaged_application(tmp_path, packaged_chart, operation, sandbox_enabled):
     chart, digest = packaged_chart
     values = yaml.safe_load((CHART / "ci/bundled.yaml").read_text())
     values.pop("image")
+    maintenance = {"enabled": True, "name": "packaged-maintenance", "operation": operation}
+    if operation == "verify-checkpoint":
+        maintenance.update(manifest="/data/checkpoints/manifest.json", recipe="source")
     values.update({
         "application": {"suspended": True},
+        "maintenance": maintenance,
         "temporal": {"bundled": True, "persistence": EXTERNAL_SQL},
         "nodeSelector": {"example.com/pool": "maintenance"},
         "kubernetesSandbox": {"enabled": sandbox_enabled, "image": "example/workspace@sha256:" + "c" * 64},
     })
-    rendered = render_values(tmp_path, values, chart=chart, example=None, extra=("--kube-version", "1.36.0"))
-    manifests = objects(rendered)
-    result = subprocess.run([
-        sys.executable, str(chart / "scripts/render-singleton-maintenance.py"),
-        "--deployment", "test-moyai", "--namespace", "packaged",
-        "--name", "packaged-maintenance", "--operation", operation, *extra,
-    ], input=rendered.stdout, capture_output=True, text=True, cwd=chart.parent)
-    assert result.returncode == 0, result.stderr
-    job = yaml.safe_load(result.stdout)
-    assert job["kind"] == "Job"
+    options = ("--kube-version", "1.36.0", "--namespace", "packaged")
+    manifests = objects(render_values(tmp_path, values, chart=chart, example=None, extra=options))
+    job, = objects(render_values(tmp_path, values, chart=chart, example=None,
+                                extra=(*options, "--show-only", "templates/maintenance.yaml")))
+    assert job == named(manifests, "Job", "packaged-maintenance")
+    assert job["metadata"]["namespace"] == "packaged"
     pod = job["spec"]["template"]["spec"]
-    initializer = next(container for container in named(manifests, "Deployment", "test-moyai")["spec"]["template"]["spec"]["initContainers"]
-                       if container["name"] == "initialize-temporal")
+    initializer = next(c for c in named(manifests, "Deployment", "test-moyai")["spec"]["template"]["spec"]["initContainers"]
+                       if c["name"] == "initialize-temporal")
     container, = pod["containers"]
     assert container["image"] == initializer["image"]
     assert container["image"].endswith("@" + digest)
     assert container["envFrom"] == initializer["envFrom"]
-    assert container["command"][3:] == [operation, "--require-temporal-identity", *extra]
+    assert container["command"][3:5] == [operation, "--require-temporal-identity"]
     assert pod["nodeSelector"] == values["nodeSelector"]
     assert job["spec"]["template"]["metadata"]["labels"]["app.kubernetes.io/component"] == "moyai-maintenance"
     api_required = sandbox_enabled and operation == "recover-setup"
-    assert any(mount["name"] == "kubernetes-api" for mount in container["volumeMounts"]) == api_required
-    assert any(volume["name"] == "kubernetes-api" for volume in pod["volumes"]) == api_required
-
-
-@pytest.mark.parametrize("filename", sorted(RELEASE_FILES))
-@pytest.mark.parametrize("failure", ["missing", "symlink"])
-def test_packaging_rejects_missing_or_indirect_renderer_inputs(tmp_path, filename, failure):
-    source = tmp_path / "charts/moyai"
-    shutil.copytree(CHART, source)
-    runtime = tmp_path / "native/src/moyai/configuration-policy.json"
-    runtime.parent.mkdir(parents=True)
-    shutil.copyfile(CHART / "files/config-policy.json", runtime)
-    scripts = tmp_path / "scripts"
-    scripts.mkdir()
-    for name in RELEASE_FILES:
-        shutil.copyfile(ROOT / "scripts" / name, scripts / name)
-    invalid = scripts / filename
-    invalid.unlink()
-    if failure == "symlink":
-        invalid.symlink_to(ROOT / "scripts" / filename)
-    with pytest.raises(ValueError, match="Missing regular release input"):
-        PACKAGE.build(source, tmp_path / "output", "sha256:" + "d" * 64, "e" * 40)
-    assert not (tmp_path / "output").exists()
+    assert any(m["name"] == "kubernetes-api" for m in container["volumeMounts"]) == api_required
+    assert any(v["name"] == "kubernetes-api" for v in pod["volumes"]) == api_required

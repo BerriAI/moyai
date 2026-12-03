@@ -84,6 +84,20 @@ def test_optional_binding_preserves_original_scope(install_environment):
     assert configuration(install_environment, state)["MOYAI_INSTALL_SCOPE"] == values["MOYAI_INSTALL_SCOPE"]
 
 
+def test_offline_maintenance_does_not_modify_unmounted_ingress(install_environment):
+    directory = state_path(install_environment).parent / "ingress"
+    deployment.ingress(install_environment, ready=False)
+    assert not directory.exists()
+    # Kubernetes leaves the underlying mountpoint owned by root. Closing ingress
+    # should only remove a marker if present, never require chmod on this directory.
+    directory.mkdir(mode=0o555)
+    try:
+        deployment.ingress(install_environment, ready=False)
+        assert directory.stat().st_mode & 0o777 == 0o555
+    finally:
+        directory.chmod(0o755)
+
+
 def test_receipt_discovery_matches_case_insensitive_data_directory(install_environment):
     state, _ = bound_source(install_environment)
     lower = {**install_environment, "data_dir": install_environment["DATA_DIR"]}

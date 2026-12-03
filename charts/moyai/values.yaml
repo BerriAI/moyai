@@ -18,6 +18,15 @@ application:
   # Fresh dependency staging, or an already-drained maintenance window.
   suspended: false
   labels: {}
+# Render this transient Job separately with helm template --show-only
+# templates/maintenance.yaml. Never persist enabled=true in release values.
+maintenance:
+  enabled: false
+  name: ""
+  operation: ""
+  manifest: ""
+  recipe: ""
+  deadlineSeconds: 1800
 # Deployment and Pod labels only; never Service/Deployment selectors.
 commonLabels: {}
 # Existing Secret: provider credentials, storage bucket/region, gateway/model,

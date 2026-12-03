@@ -205,13 +205,15 @@ async def health(values: dict[str, str]) -> None:
 def ingress(environment: dict[str, str], *, ready: bool) -> None:
     """Publish only a nonsecret marker on the proxy's dedicated volume."""
     directory = state_path(environment).parent / "ingress"
+    marker = directory / "ready"
+    if not ready:
+        # Offline maintenance has no proxy volume. Closing an absent marker must
+        # not create or chmod Kubernetes' unmounted PVC mountpoint.
+        marker.unlink(missing_ok=True)
+        return
     directory.mkdir(exist_ok=True, mode=0o755)
     os.chmod(directory, 0o755)
-    marker = directory / "ready"
-    if ready:
-        marker.touch(mode=0o644)
-    else:
-        marker.unlink(missing_ok=True)
+    marker.touch(mode=0o644)
 
 
 async def activate(environment: dict[str, str], state: dict, values: dict[str, str]) -> dict:

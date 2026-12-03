@@ -1,12 +1,11 @@
 package temporaluri
 
-// CPU-only dependency contract test. Versions match Temporal v1.32.1/go.mod.
-// This exercises the actual native Go template functions and lib/pq parser;
-// it neither connects to PostgreSQL nor substitutes for live SQL/app evidence.
+// CPU-only template and lib/pq interface tests. Versions match Temporal v1.32.1/go.mod.
+// These do not execute Temporal's SQL plugin or schema tool, or authenticate to
+// PostgreSQL. Plugin URI compatibility requires the actual pinned integration.
 import (
 	"bytes"
 	"fmt"
-	"net/url"
 	"os"
 	"strings"
 	"testing"
@@ -74,46 +73,30 @@ func nativeStores(t *testing.T, user, password, database string) []sqlConfig {
 	return []sqlConfig{config.Persistence.Datastores["default"].SQL, config.Persistence.Datastores["visibility"].SQL}
 }
 
-func driverConfig(store sqlConfig) (pq.Config, error) {
-	attributes := url.Values{}
-	for key, value := range store.ConnectAttributes {
-		// buildDSNAttr trims both keys and values before query encoding.
-		attributes.Set(strings.TrimSpace(key), strings.TrimSpace(value))
-	}
-	// Exact URI construction in Temporal v1.32.1:
-	// common/persistence/sql/sqlplugin/postgresql/session/session.go, buildDSN().
-	// Password goes through QueryEscape; User and DatabaseName are interpolated.
-	dsn := fmt.Sprintf("postgres://%s:%s@%s/%s?%s",
-		store.User, url.QueryEscape(store.Password), store.ConnectAddr, store.DatabaseName, attributes.Encode())
-	return pq.NewConfig(dsn)
-}
-
-func TestNativeTemplatePreservesDriverCredentialsAndSchemaIdentity(t *testing.T) {
-	cases := []struct{ user, password, database string }{
-		{"runtime", "simple", "history"},
-		{`runtime "account`, "quote\"\\\n", "history-special db"},
-		{"runtime +%/@:é", "quoted \" \\slash\nline +% #é", `history+/@:;"quoted`},
-		{`runtime "account+% /@:é`, " \tleading \"quote\" \\slash\n+%#é\n ", " leading and trailing space "},
-		{"\truntime\naccount\r", "\t\n ", `history\'"shell$(){}&=[]!`},
-		{"运行时", "\n\u00a0é+%#\r\n", "unicode-é-数据库-\u00a0\u2028"},
+func TestNativeTemplateSQLFields(t *testing.T) {
+	cases := []struct{ user, encodedUser, password, database string }{
+		{"runtime", "runtime", "simple", "history"},
+		{`runtime "account`, "runtime%20%22account", "quote\"\\\n", "history-special db"},
+		{"runtime +%/@:é", "runtime%20%2B%25%2F%40%3A%C3%A9", "quoted \" \\slash\nline +% #é", `history+/@:;"quoted`},
+		{`runtime "account+% /@:é`, "runtime%20%22account%2B%25%20%2F%40%3A%C3%A9", " \tleading \"quote\" \\slash\n+%#é\n ", " leading and trailing space "},
+		{"\truntime\naccount\r", "%09runtime%0Aaccount%0D", "\t\n ", `history\'"shell$(){}&=[]!`},
+		{"运行时", "%E8%BF%90%E8%A1%8C%E6%97%B6", "\n\u00a0é+%#\r\n", "unicode-é-数据库-\u00a0\u2028"},
 	}
 	for index, test := range cases {
 		t.Run(fmt.Sprintf("case-%d", index), func(t *testing.T) {
 			for storeIndex, store := range nativeStores(t, test.user, test.password, test.database) {
-				cfg, err := driverConfig(store)
-				if err != nil {
-					// URI errors can contain raw/encoded passwords. Never print err.
-					t.Fatal("pinned driver rejected rendered connection settings")
-				}
 				database := test.database
 				if storeIndex == 1 {
 					database += "-visibility"
 				}
-				if cfg.User != test.user || cfg.Password != test.password || cfg.Database != database {
-					t.Fatal("pinned driver did not preserve the selected user, password or database")
+				if store.User != test.encodedUser {
+					t.Fatal("native template did not emit the expected percent-encoded username")
 				}
 				if store.DatabaseName != database {
 					t.Fatal("schema-version identity must remain the original database name")
+				}
+				if store.ConnectAddr != "sql.example.internal:5544" {
+					t.Fatal("native template did not preserve the selected host and port")
 				}
 				if store.Password != "" {
 					t.Fatal("userinfo password must remain empty; preserve the PGPASSWORD environment default")
@@ -126,52 +109,19 @@ func TestNativeTemplatePreservesDriverCredentialsAndSchemaIdentity(t *testing.T)
 	}
 }
 
-func TestSchemaToolEmptyPasswordPreservesPGPASSWORD(t *testing.T) {
-	// The operator's schema tool uses the same builder with empty SQL_PASSWORD
-	// and --pw. No template escaping is needed for this safe example username.
-	for index, password := range []string{"synthetic", " \tleading \"quote\" \\slash\n+%#é\n ", "\t\n "} {
+func TestPQEmptyURIPasswordPreservesPGPASSWORD(t *testing.T) {
+	// Exercise lib/pq's public parser with a literal URI, without reproducing
+	// Temporal's private URI builder or claiming schema-tool integration.
+	for index, password := range []string{
+		"synthetic", "quote\"\\\n", "quoted \" \\slash\nline +% #é",
+		" \tleading \"quote\" \\slash\n+%#é\n ", "\t\n ", "\n\u00a0é+%#\r\n",
+	} {
 		t.Run(fmt.Sprintf("case-%d", index), func(t *testing.T) {
 			driverEnvironment(t, password)
-			cfg, err := driverConfig(sqlConfig{
-				User: "temporal_schema_admin", Password: "",
-				ConnectAddr: "sql.example.internal:5544", DatabaseName: "history-special db",
-			})
+			cfg, err := pq.NewConfig("postgres://runtime:@sql.example.internal:5544/history")
 			if err != nil || cfg.Password != password {
-				t.Fatal("pinned driver did not preserve the schema tool PGPASSWORD default")
-			}
-		})
-	}
-}
-
-func TestPinnedPluginConnectionAttributeTrimsPassword(t *testing.T) {
-	password := " \tboundary +%#é\n "
-	driverEnvironment(t, password)
-	cfg, err := driverConfig(sqlConfig{
-		User: "temporal_schema_admin", ConnectAddr: "sql.example.internal:5544", DatabaseName: "history",
-		ConnectAttributes: map[string]string{"password": password},
-	})
-	if err != nil || cfg.Password != strings.TrimSpace(password) || cfg.Password == password {
-		t.Fatal("pinned connection-attribute behavior changed; requalify password transport")
-	}
-}
-
-func TestPinnedPluginDatabaseCompatibilityRestrictionRemainsNecessary(t *testing.T) {
-	// Helm rejects these names before deployment because the pinned URI builder
-	// cannot preserve them. Encoding DatabaseName would also change the
-	// schema_version lookup key; keep the original identity here.
-	names := []string{"history?parameter=value", "history#fragment", "history%literal", "history%20encoded", "history\x7fname"}
-	for control := byte(0); control < 32; control++ {
-		names = append(names, "history"+string(control)+"name")
-	}
-	for index, database := range names {
-		t.Run(fmt.Sprintf("case-%d", index), func(t *testing.T) {
-			driverEnvironment(t, "synthetic")
-			// Exercise the parser directly: NUL is also unrepresentable in
-			// an environment variable, before the native loader even runs.
-			store := sqlConfig{User: "runtime", ConnectAddr: "sql.example.internal:5544", DatabaseName: database}
-			cfg, err := driverConfig(store)
-			if err == nil && cfg.Database == database {
-				t.Fatal("pinned upstream behavior changed; requalify the documented compatibility restriction")
+				// Parser errors may contain connection inputs; never print err.
+				t.Fatal("lib/pq did not preserve the PGPASSWORD environment default")
 			}
 		})
 	}

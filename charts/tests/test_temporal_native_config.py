@@ -18,7 +18,6 @@ from test_chart import CHART
 def test_actual_server_loader_parses_the_chart_native_template(password):
     image = yaml.safe_load((CHART / "values.yaml").read_text())["temporal"]["image"]
     env = {
-        "TEMPORAL_SERVER_CONFIG_FILE_PATH": "/moyai-config.yaml",
         "POSTGRES_SEEDS": "sql.example.internal", "DB_PORT": "5544",
         "POSTGRES_USER": 'runtime "account+%/@:é', "PGPASSWORD": password,
         "DBNAME": "history-special db", "VISIBILITY_DBNAME": "visibility-special db",
@@ -26,11 +25,13 @@ def test_actual_server_loader_parses_the_chart_native_template(password):
     }
     command = ["docker", "run", "--rm", "--pull=never", "--network=none",
                "--entrypoint", "temporal-server", "--mount",
-               f"type=bind,src={CHART / 'files/temporal-postgres.yaml'},dst=/moyai-config.yaml,readonly"]
+               f"type=bind,src={CHART / 'files/temporal-postgres.yaml'},dst=/moyai-config/development.yaml,readonly"]
     for key in env:
         command += ["-e", key]
     try:
-        result = subprocess.run([*command, image, "render-config"], env={**os.environ, **env},
+        # The pinned render-config subcommand uses the directory interface;
+        # --config-file is honored only by start. Both use the native loader.
+        result = subprocess.run([*command, image, "--config", "/moyai-config", "render-config"], env={**os.environ, **env},
                                 capture_output=True, text=True, timeout=60)
     except subprocess.TimeoutExpired:
         pytest.fail("Pinned Temporal config loader timed out; no credential output was displayed.", pytrace=False)
