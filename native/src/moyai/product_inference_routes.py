@@ -215,6 +215,8 @@ async def _maintenance_response(
     except asyncio.CancelledError:
         caller = asyncio.current_task()
         if task.cancelled() and caller is not None and not caller.cancelling():
+            if _shutdown_before_capture(service, activity):
+                return Response(status_code=409, headers={"x-moyai-inference-denied": "1"})
             # Foreground preemption is not permission to retry a paid request:
             # the existing ledger's logical barrier decides any later attempt.
             return Response(status_code=503, headers={"x-moyai-memory-preempted": "1"})
@@ -284,10 +286,20 @@ async def _foreground_response(
                 INFERENCE_ACTIVITY.reset(token)
 
     owner = service.track_response(asyncio.create_task(perform()))
+    owner.add_done_callback(lambda _: send.close())
     try:
-        status, headers = await asyncio.shield(headers_ready)
+        # Shutdown can cancel the owner before perform() enters its try/finally.
+        # Supervise both signals without cancelling admitted work if the caller
+        # disconnects while waiting for headers.
+        await asyncio.wait((headers_ready, owner), return_when=asyncio.FIRST_COMPLETED)
+        if not headers_ready.done():
+            if owner.cancelled() and _shutdown_before_capture(service, activity):
+                receive.close()
+                return Response(status_code=409, headers={"x-moyai-inference-denied": "1"})
+            owner.result()
+        status, headers = headers_ready.result()
     except BaseException:
-        await receive.aclose()
+        receive.close()
         raise
 
     return BrokerResponse(receive, owner, status_code=status, headers=headers)

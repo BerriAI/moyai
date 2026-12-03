@@ -58,6 +58,8 @@ The existing broker ownership registry includes detached producers in planned
 quiescence, ownership-loss cancellation and shutdown drainage.
 Shutdown before the transport creates a usage capture remains a known-unsent
 admission refusal; cancellation after that boundary retains receipt evidence.
+The route also observes owner completion so shutdown before the producer starts
+cannot strand a caller waiting for headers or appear as maintenance preemption.
 
 ## Authority and compatibility
 
