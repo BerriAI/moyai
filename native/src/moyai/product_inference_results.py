@@ -14,7 +14,13 @@ if TYPE_CHECKING:
     from .product_inference import Admission
 
 MAX_RESULT_BYTES = 32 * 1024 * 1024
+MAX_MEMORY_REVIEW_RESPONSE_BYTES = 8 * 1024 * 1024
 RESPONSE_HEADERS = ("content-type", "content-encoding", "x-litellm-call-id", "x-request-id")
+
+
+def response_limit(surface: str) -> int:
+    """Apply the same bound during retention and HTTP forwarding."""
+    return MAX_MEMORY_REVIEW_RESPONSE_BYTES if surface in {"memory_review", "skill_learning"} else MAX_RESULT_BYTES
 
 
 class RetainedResponse(BaseModel):
@@ -42,6 +48,7 @@ class ModelResult:
 
     def __init__(self, admission: Admission, response: httpx.Response):
         self.admission = admission
+        self.limit = response_limit(admission.capture.activity.scope.surface)
         self.status = response.status_code
         self.headers = {name: response.headers[name] for name in RESPONSE_HEADERS if name in response.headers}
         self.body = bytearray()
@@ -49,7 +56,7 @@ class ModelResult:
     def feed(self, chunk: bytes) -> None:
         from .product_inference import InferenceAdmissionError
 
-        if len(self.body) + len(chunk) > MAX_RESULT_BYTES:
+        if len(self.body) + len(chunk) > self.limit:
             raise InferenceAdmissionError("The model result exceeds its recovery bound; do not repeat the request.")
         self.body.extend(chunk)
 

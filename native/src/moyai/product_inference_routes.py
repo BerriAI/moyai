@@ -27,14 +27,13 @@ from .contracts import RunScope
 from .inference_usage import INFERENCE_ACTIVITY, InferenceActivity
 from .models import Turn, now
 from .product_inference import InferenceAdmissionError, drain
-from .product_inference_results import RESPONSE_HEADERS
+from .product_inference_results import RESPONSE_HEADERS, response_limit
 from .tracing import trace_headers
 
 if TYPE_CHECKING:
     from .inference_usage import UsageCapture
     from .product_inference import ProductInferenceService
 
-MAX_MEMORY_REVIEW_RESPONSE_BYTES = 8 * 1024 * 1024
 MAX_ENVELOPE_BYTES = 64 * 1024
 ROUTES = {"responses", "responses/compact", "chat/completions"}
 SCOPE = TypeAdapter(RunScope)
@@ -148,6 +147,16 @@ async def _authorize_broker_scope(service: ProductInferenceService, scope: RunSc
     return scope
 
 
+def _shutdown_before_capture(service: ProductInferenceService, activity: InferenceActivity) -> bool:
+    # The transport creates a capture before admission and any upstream bytes.
+    # Cancellation before that boundary is known-unsent; a later cancellation
+    # must retain the existing receipt's uncertainty and cleanup semantics.
+    if service.started or activity.latest is not None:
+        return False
+    activity.admission_error = InferenceAdmissionError("Product inference admission is not running.")
+    return True
+
+
 async def _maintenance_response(
     service: ProductInferenceService, activity: InferenceActivity, route: str, content: bytes,
 ) -> Response:
@@ -175,12 +184,14 @@ async def _maintenance_response(
                 ), stream=True)
                 body = bytearray()
                 async for chunk in upstream.aiter_raw():
-                    if len(body) + len(chunk) > MAX_MEMORY_REVIEW_RESPONSE_BYTES:
+                    if len(body) + len(chunk) > response_limit(activity.scope.surface):
                         raise InferenceAdmissionError("The memory-review response exceeds its bound.")
                     body.extend(chunk)
                 headers = {name: upstream.headers[name] for name in RESPONSE_HEADERS if name in upstream.headers}
                 return Response(bytes(body), status_code=upstream.status_code, headers=headers)
         except asyncio.CancelledError:
+            if _shutdown_before_capture(service, activity):
+                return Response(status_code=409, headers={"x-moyai-inference-denied": "1"})
             raise
         except Exception:  # noqa: BLE001 - provider errors may contain private inputs or credentials
             if activity.admission_error is not None:
@@ -247,6 +258,7 @@ async def _foreground_response(
                             # dispatch follow-up work on behalf of a dead guest.
                             connected = False
         except BaseException as error:
+            unsent_cancel = isinstance(error, asyncio.CancelledError) and _shutdown_before_capture(service, activity)
             if not headers_ready.done():
                 denied = activity.admission_error is not None or isinstance(error, InferenceAdmissionError)
                 headers_ready.set_result((
@@ -255,7 +267,7 @@ async def _foreground_response(
             elif not isinstance(error, asyncio.CancelledError):
                 log.warning("Admitted model response could not finish (%s).", type(error).__name__)
                 raise RuntimeError("The admitted model response was interrupted.") from None
-            if isinstance(error, asyncio.CancelledError):
+            if isinstance(error, asyncio.CancelledError) and not unsent_cancel:
                 raise
         finally:
             async def close() -> None:

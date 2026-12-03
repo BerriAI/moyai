@@ -177,7 +177,7 @@ async def test_closed_client_factory_does_not_mark_ambient_activity(inference):
 
 
 async def test_oversized_maintenance_reply_is_not_an_unsent_denial(maintenance, monkeypatch):
-    from moyai import product_inference_routes as routes
+    from moyai import product_inference_results as results
 
     ctx = maintenance
 
@@ -185,7 +185,7 @@ async def test_oversized_maintenance_reply_is_not_an_unsent_denial(maintenance, 
         return httpx.Response(200, stream=WireStream(b"x" * 65))
 
     await inference_fixtures.install_broker_upstream(ctx, oversized)
-    monkeypatch.setattr(routes, "MAX_MEMORY_REVIEW_RESPONSE_BYTES", 64)
+    monkeypatch.setattr(results, "MAX_MEMORY_REVIEW_RESPONSE_BYTES", 64)
     signed = memory_fixtures.signed_review(ctx, {"model": "test"})
     app = FastAPI()
     app.include_router(product_inference_routes(ctx.service))
@@ -194,3 +194,4 @@ async def test_oversized_maintenance_reply_is_not_an_unsent_denial(maintenance, 
     assert response.status_code == 502 and "x-moyai-inference-denied" not in response.headers
     row, = await inference_fixtures.requests(ctx)
     assert row.status == "unknown" and ctx.service.slots.active == 0
+    assert row.result_object is None

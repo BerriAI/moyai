@@ -52,10 +52,12 @@ event recovered by the accounting parser alone cannot authorize result replay.
 
 SDK model compaction and Harness summarization use the same scoped inference
 context as ordinary requests. Background review responses share service-owned
-cleanup and survive caller cancellation, while retaining their existing 8 MiB
-forwarding bound and foreground-preemption policy.
+cleanup and survive caller cancellation. Their existing 8 MiB bound applies
+during both retention and forwarding, with the same foreground-preemption policy.
 The existing broker ownership registry includes detached producers in planned
 quiescence, ownership-loss cancellation and shutdown drainage.
+Shutdown before the transport creates a usage capture remains a known-unsent
+admission refusal; cancellation after that boundary retains receipt evidence.
 
 ## Authority and compatibility
 

@@ -22,7 +22,7 @@ class AuthorizedActivity(ActivityInboundInterceptor):
     def __init__(self, next: ActivityInboundInterceptor, database: Database, objects: ObjectStore | None = None):
         super().__init__(next)
         self.database = database
-        self.objects = objects or ObjectStore(database.settings, database.security)
+        self.objects = objects
 
     async def execute_activity(self, input: ExecuteActivityInput) -> Any:
         info = activity.info()
@@ -75,6 +75,8 @@ class AuthorizedActivity(ActivityInboundInterceptor):
             wire = input.args[0]
             tool_def = getattr(wire, "tool_def", None)
             if tool_def is not None and (tool_def.metadata or {}).get(EFFECT_RESULTS_VERSION):
+                if self.objects is None:
+                    self.objects = ObjectStore(self.database.settings, self.database.security)
                 serialized = wire.serialized_run_context
                 return await dispatch_effect(
                     self.database, self.objects, scope,
