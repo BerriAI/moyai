@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
+from datetime import timedelta
 
 import pytest
 from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, ToolCallPart
@@ -90,6 +91,36 @@ async def test_model_response_issues_stable_tool_and_helper_identities(runtime, 
         await service.bind_model(tool_scope, "a" * 64)
     with pytest.raises(GuestOperationConflict):
         await service.publish_model(scope, runtime.objects, ModelResponse(parts=[TextPart("forged replacement")]))
+
+
+async def test_racing_publishers_preserve_one_response_and_its_calls(runtime, active):
+    _, scope, _ = await start(runtime, active)
+    service = runtime.database.guests
+    await service.bind_model(scope, "a" * 64)
+    response = ModelResponse(finish_reason="tool_call", provider_response_id="original-provider-response", parts=[
+        ToolCallPart("delegate_task", {"agent_name": "self", "task": "Help."}, tool_call_id="child"),
+    ])
+    first, second = await asyncio.gather(
+        service.publish_model(scope, runtime.objects, response),
+        service.publish_model(scope, runtime.objects, replace(
+            response, timestamp=response.timestamp + timedelta(seconds=1),
+        )),
+    )
+    assert first == second == await service.result(scope, runtime.objects)
+    assert len(first.calls) == 1
+    async with runtime.database.sessions() as db:
+        assert len(list(await db.scalars(select(GuestOperation)))) == 2
+    for changed in (
+        replace(response, provider_response_id="another-provider-response"),
+        replace(response, finish_reason="stop"),
+        replace(response, parts=[
+            ToolCallPart("delegate_task", {"agent_name": "self", "task": "Different task."}, tool_call_id="child"),
+        ]),
+        replace(response, usage=replace(response.usage, output_tokens=response.usage.output_tokens + 1)),
+    ):
+        with pytest.raises(GuestOperationConflict):
+            await service.publish_model(scope, runtime.objects, changed)
+    assert first == await service.result(scope, runtime.objects)
 
 
 @pytest.mark.parametrize("changed", [False, True])

@@ -302,10 +302,8 @@ class GuestExecutions:
                 != replace(scope, guest=None)
             ):
                 raise GuestOperationConflict()
-            if operation.result_object is not None:
-                if operation.result_object != reference:
-                    raise GuestOperationConflict()
-            else:
+            accepted_reference = operation.result_object
+            if accepted_reference is None:
                 calls = [part for part in response.parts if isinstance(part, ToolCallPart)]
                 if len({part.tool_call_id for part in calls}) != len(calls) or any(
                     not part.tool_call_id or len(part.tool_call_id) > 250 or len(part.tool_name) > 250 for part in calls
@@ -321,11 +319,21 @@ class GuestExecutions:
                         fingerprint=effect_fingerprint(part.tool_name, arguments),
                     ))
                 await db.flush()
-            calls = list(await db.scalars(select(GuestOperation).where(
+            calls = [operation_ref(call) for call in await db.scalars(select(GuestOperation).where(
                 GuestOperation.run_id == run.id, GuestOperation.parent_id == operation.id,
                 GuestOperation.kind.in_(("tool", "helper")),
-            ).order_by(GuestOperation.id)))
-            return GuestModelResult(response=encoded, calls=[operation_ref(call) for call in calls])
+            ).order_by(GuestOperation.id))]
+        if accepted_reference is not None and accepted_reference != reference:
+            # Two brokers can decode the same retained wire response before
+            # either publishes its typed result. The SDK assigns decode-time
+            # timestamps; preserve the first accepted observation, comparing
+            # every other SDK field before returning its original bytes.
+            accepted_bytes = await objects.get(accepted_reference)
+            accepted = MODEL_RESPONSE.validate_json(accepted_bytes)
+            if replace(response, timestamp=accepted.timestamp) != accepted:
+                raise GuestOperationConflict()
+            encoded = accepted_bytes.decode()
+        return GuestModelResult(response=encoded, calls=calls)
 
     async def result(self, scope: RunScope, objects: ObjectStore) -> GuestModelResult | None:
         async with self.database.sessions() as db:

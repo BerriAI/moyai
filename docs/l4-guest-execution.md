@@ -50,6 +50,12 @@ Only trusted model dispatch publishes a model result. It writes the SDK-encoded
 response to encrypted storage before publishing its reference and model-selected
 call bindings. No guest endpoint accepts model-result publication.
 
+When two brokers decode the same retained wire response concurrently, the first
+accepted typed result remains canonical. A second decode may differ only in the
+SDK's observation timestamp; it returns the original accepted bytes and call
+bindings. Any other difference is refused, and storage reads stay outside the
+admission transaction.
+
 A helper is admitted only from a retained `delegate_task` call. Its assignment,
 model and root authority come from the server. It receives a stable child lineage
 and initial operation; retrying the delegation does not reset its state. The
