@@ -21,8 +21,13 @@ COPY skills /opt/moyai/skills
 COPY desktop.py browser_guest.py browser_driver.py ocu_guest.py /opt/moyai/
 COPY checkpoint.py service.py transport.py /opt/moyai-lambda/
 COPY workspace.json /etc/moyai-workspace.json
+COPY guest-agent /opt/moyai-agent
+RUN if [ -s /opt/moyai-agent/requirements.txt ]; then \
+        pip install --no-cache-dir --require-hashes -r /opt/moyai-agent/requirements.txt; \
+    fi
+ENV PYTHONPATH=/opt/moyai-agent
 RUN groupadd --gid 10001 moyai && useradd --uid 10001 --gid 10001 --create-home --shell /bin/bash moyai && \
-    install -d -o ${WORKSPACE_USER} -g ${WORKSPACE_USER} -m 0700 /workspace /var/lib/moyai-runtime
+    install -d -o ${WORKSPACE_USER} -g ${WORKSPACE_USER} -m 0700 /workspace /var/lib/moyai-runtime /run/moyai
 WORKDIR /workspace
 ENV PYTHONDONTWRITEBYTECODE=1
 ENV MOYAI_GUEST_PORT=${GUEST_PORT}

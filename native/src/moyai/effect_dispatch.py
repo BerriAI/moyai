@@ -23,7 +23,7 @@ from temporalio.exceptions import ApplicationError
 from .contracts import RunScope
 from .database import Database
 from .effects import effect_fingerprint
-from .models import Effect, Session
+from .models import Effect
 from .storage import ObjectStore
 
 
@@ -43,24 +43,22 @@ async def dispatch_effect(
 ) -> Any:
     converter = converter or PydanticAIPayloadConverter()
     schema = hashlib.sha256(json.dumps(TypeAdapter(result_type).json_schema(), sort_keys=True).encode()).hexdigest()
+    fingerprint = effect_fingerprint(name, args)
     claim = str(uuid4())
     async with database.sessions.begin() as db:
-        await database.authorize_scope(scope, db=db)
-        # Serialize with Stop using its existing session fence. A no-op update
-        # also works in SQLite, whose SELECT FOR UPDATE is not a row lock.
-        live = await db.scalar(update(Session).where(
-            Session.id == scope.session_id, Session.active_turn == scope.turn_id,
-            Session.status == "running", Session.deleted.is_(False),
-        ).values(status=Session.status).returning(Session.id))
-        # The session lock may have waited behind Stop or steering. Re-read
-        # authority under that fence, retaining canonical lock ordering above.
-        db.expire_all()
-        await database.authorize_scope(scope, input_id=input_id, db=db)
+        await database.fence_scope(db, scope, input_id=input_id)
+        if scope.guest is not None:
+            operation = await database.guests.authorize(db, scope)
+            if (
+                operation.kind != "tool" or operation.id != identity or operation.name != name
+                or operation.fingerprint != fingerprint
+            ):
+                raise recovery_required()
         row = await db.scalar(select(Effect).where(Effect.id == identity))
         if (
-            live is None or row is None or row.session_id != scope.session_id
+            row is None or row.session_id != scope.session_id
             or row.turn_id != scope.turn_id or row.actor_id != scope.actor_id
-            or row.tool_name != name or row.fingerprint != effect_fingerprint(name, args)
+            or row.tool_name != name or row.fingerprint != fingerprint
         ):
             raise recovery_required()
         reference = row.result_object

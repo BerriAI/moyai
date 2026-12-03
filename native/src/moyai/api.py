@@ -392,6 +392,8 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
     if runtime.product_inference is not None:
         from .product_inference_routes import product_inference_routes
         app.include_router(product_inference_routes(runtime.product_inference))
+        from .guest_routes import guest_routes
+        app.include_router(guest_routes(runtime))
     if runtime.product_memory is not None:
         from .product_memory import routes as product_memory_routes
         app.include_router(product_memory_routes(runtime.product_memory))

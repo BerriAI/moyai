@@ -47,6 +47,9 @@ dependencies = [
 product = []  # Kept for existing installation commands; product support is always installed.
 
 [dependency-groups]
+# Versions and transitive hashes come from the same workspace lock as the
+# trusted application; the guest does not install its privileged integrations.
+guest = ["pydantic-ai-slim[temporal]", "pydantic-ai-harness[temporal]", "httpx2"]
 dev = [
     "httpx>=0.28",
     "pytest>=8",

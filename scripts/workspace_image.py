@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -25,6 +26,7 @@ class WorkspaceImage:
     distribution: str = "debian"
     user: str = "root"
     transport: str = "lambda"
+    guest_agent: bool = False
 
     def __post_init__(self):
         if self.distribution not in BASE_IMAGES:
@@ -70,7 +72,27 @@ class WorkspaceImage:
         files["Dockerfile"] = source.encode()
         files["workspace.json"] = json.dumps({
             "distribution": self.distribution, "uid": 0 if self.user == "root" else 10001,
+            **({"guest_protocol": 1} if self.guest_agent else {}),
         }).encode()
+        files["guest-agent/requirements.txt"] = b""
+        if self.guest_agent:
+            # uv owns dependency selection, platform markers and hashes. Do not
+            # maintain another lock or manually walk transitive dependencies.
+            exported = subprocess.run(
+                [
+                    "uv", "export", "--locked", "--package", "moyai-pydantic", "--only-group", "guest",
+                    "--no-emit-workspace", "--no-header",
+                ],
+                cwd=ROOT, check=True, capture_output=True,
+            )
+            files["guest-agent/requirements.txt"] = exported.stdout
+            for module in (
+                "__init__", "guest_agent", "guest_agent_spec", "guest_contracts", "guest_worker",
+                "guest_workflow", "delegation_limits", "temporal_identity",
+            ):
+                files[f"guest-agent/moyai/{module}.py"] = (
+                    ROOT / "native/src/moyai" / f"{module}.py"
+                ).read_bytes()
         return files
 
 

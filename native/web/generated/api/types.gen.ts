@@ -7444,6 +7444,82 @@ export type GoalView = {
 };
 
 /**
+ * GuestHelperInput
+ */
+export type GuestHelperInput = {
+    /**
+     * Tool Call Id
+     */
+    tool_call_id: string;
+};
+
+/**
+ * GuestHelperResult
+ */
+export type GuestHelperResult = {
+    /**
+     * Output
+     */
+    output: string;
+};
+
+/**
+ * GuestHelperStart
+ */
+export type GuestHelperStart = {
+    operation: GuestOperationRef;
+    /**
+     * Task
+     */
+    task: string;
+};
+
+/**
+ * GuestModelResult
+ *
+ * Trusted SDK response plus the operations it authorizes.
+ *
+ * ``response`` uses the SDK's own JSON representation, including media.
+ * The broker, not the guest, publishes this value.
+ */
+export type GuestModelResult = {
+    /**
+     * Calls
+     */
+    calls: Array<GuestOperationRef>;
+    /**
+     * Response
+     */
+    response: string;
+};
+
+/**
+ * GuestOperationRef
+ */
+export type GuestOperationRef = {
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Kind
+     */
+    kind: 'model' | 'tool' | 'helper';
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * Run Id
+     */
+    run_id: string;
+    /**
+     * Tool Call Id
+     */
+    tool_call_id: string | null;
+};
+
+/**
  * HTTPValidationError
  */
 export type HttpValidationError = {
@@ -23754,6 +23830,142 @@ export type RegistrationAuthGithubRegisterGetResponses = {
      */
     200: unknown;
 };
+
+export type StartGuestHelperData = {
+    body: GuestHelperInput;
+    path: {
+        /**
+         * Execution Id
+         */
+        execution_id: string;
+        /**
+         * Operation Id
+         */
+        operation_id: string;
+    };
+    query?: never;
+    url: '/broker/native/guest/v1/{execution_id}/{operation_id}/helper';
+};
+
+export type StartGuestHelperErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type StartGuestHelperError = StartGuestHelperErrors[keyof StartGuestHelperErrors];
+
+export type StartGuestHelperResponses = {
+    /**
+     * Successful Response
+     */
+    200: GuestHelperStart;
+};
+
+export type StartGuestHelperResponse = StartGuestHelperResponses[keyof StartGuestHelperResponses];
+
+export type FinishGuestHelperData = {
+    body?: never;
+    path: {
+        /**
+         * Execution Id
+         */
+        execution_id: string;
+        /**
+         * Operation Id
+         */
+        operation_id: string;
+    };
+    query?: never;
+    url: '/broker/native/guest/v1/{execution_id}/{operation_id}/helper-result';
+};
+
+export type FinishGuestHelperErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type FinishGuestHelperError = FinishGuestHelperErrors[keyof FinishGuestHelperErrors];
+
+export type FinishGuestHelperResponses = {
+    /**
+     * Successful Response
+     */
+    200: GuestHelperResult;
+};
+
+export type FinishGuestHelperResponse = FinishGuestHelperResponses[keyof FinishGuestHelperResponses];
+
+export type RequestGuestModelData = {
+    body?: never;
+    path: {
+        /**
+         * Execution Id
+         */
+        execution_id: string;
+        /**
+         * Operation Id
+         */
+        operation_id: string;
+    };
+    query?: never;
+    url: '/broker/native/guest/v1/{execution_id}/{operation_id}/model';
+};
+
+export type RequestGuestModelErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type RequestGuestModelError = RequestGuestModelErrors[keyof RequestGuestModelErrors];
+
+export type RequestGuestModelResponses = {
+    /**
+     * Successful Response
+     */
+    200: GuestModelResult;
+};
+
+export type RequestGuestModelResponse = RequestGuestModelResponses[keyof RequestGuestModelResponses];
+
+export type AdvanceGuestModelData = {
+    body?: never;
+    path: {
+        /**
+         * Execution Id
+         */
+        execution_id: string;
+        /**
+         * Operation Id
+         */
+        operation_id: string;
+    };
+    query?: never;
+    url: '/broker/native/guest/v1/{execution_id}/{operation_id}/next';
+};
+
+export type AdvanceGuestModelErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type AdvanceGuestModelError = AdvanceGuestModelErrors[keyof AdvanceGuestModelErrors];
+
+export type AdvanceGuestModelResponses = {
+    /**
+     * Successful Response
+     */
+    200: GuestOperationRef;
+};
+
+export type AdvanceGuestModelResponse = AdvanceGuestModelResponses[keyof AdvanceGuestModelResponses];
 
 export type InferBrokerNativeV1RoutePostData = {
     body?: never;

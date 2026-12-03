@@ -161,6 +161,8 @@ class Database:
         from .bot_slack_inputs import BotSlackInputs
         self.bot_slack_inputs = BotSlackInputs(self)
         self.admission = TurnAdmission(self)
+        from .guest_execution import GuestExecutions
+        self.guests = GuestExecutions(self)
         if settings.sqlalchemy_url.startswith("sqlite"):
             @event.listens_for(self.engine.sync_engine, "connect")
             def configure_sqlite(connection, _record):
@@ -925,7 +927,27 @@ class Database:
                 pending = await self.latest_guidance(db, turn.id)
                 if pending and pending != input_id:
                     raise GuidanceChanged("New guidance arrived before this action was dispatched.")
+            if scope.guest is not None:
+                await self.guests.authorize(db, scope)
             return current
+
+    async def fence_scope(
+        self, db: AsyncSession, scope: RunScope, *, input_id: str | None = None,
+    ) -> None:
+        """Serialize dispatch with Stop, then recheck all live authority.
+
+        The no-op update is also a write fence in SQLite, where SELECT FOR
+        UPDATE does not lock rows. Keep external I/O outside this transaction.
+        """
+        await self.authorize_scope(scope, db=db)
+        live = await db.scalar(update(Session).where(
+            Session.id == scope.session_id, Session.active_turn == scope.turn_id,
+            Session.status == "running", Session.deleted.is_(False),
+        ).values(status=Session.status).returning(Session.id))
+        db.expire_all()
+        await self.authorize_scope(scope, input_id=input_id, db=db)
+        if live is None:
+            raise PermissionError("This execution has been stopped or superseded.")
 
     @staticmethod
     def guidance_order():

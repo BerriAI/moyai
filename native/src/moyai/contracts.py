@@ -11,6 +11,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field, PrivateAttr, model_validator
 
 from .bot_authority import BotExecutionAuthority, bot_grants_key, bot_memory_namespace
+from .guest_contracts import GuestBinding
 from .inbound_events import InboundEvent
 from .product_identity import ProductGrant
 
@@ -81,6 +82,9 @@ class RunScope:
     # records this cursor; later deliveries enter the next prepared input.
     dot_notification_cursor: int | None = None
     bot: BotExecutionAuthority | None = None
+    # Added only by the trusted guest broker after resolving its opaque token.
+    # A guest must never receive or supply this credential-bearing RunScope.
+    guest: GuestBinding | None = None
 
     @property
     def root_run_id(self) -> str:
