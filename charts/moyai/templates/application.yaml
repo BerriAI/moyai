@@ -1,28 +1,30 @@
 {{- if eq .Values.application.mode "singlePod" -}}
 {{- $name := include "moyai.name" . -}}
+{{- $labels := include "moyai.extraLabels" (dict "root" . "workload" "application") | fromJson -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: {{ $name }}
+  {{- with $labels }}
+  labels: {{ . | toJson }}
+  {{- end }}
 spec:
   # Shared private installation state and exclusive role ownership: never scale.
-  replicas: 1
+  replicas: {{ ternary 0 1 .Values.application.suspended }}
   strategy: {type: Recreate}
   selector:
     matchLabels: {app.kubernetes.io/instance: {{ .Release.Name }}, app.kubernetes.io/component: moyai}
   template:
     metadata:
-      labels: {app.kubernetes.io/instance: {{ .Release.Name }}, app.kubernetes.io/component: moyai}
+      labels: {{ mergeOverwrite $labels (dict "app.kubernetes.io/instance" .Release.Name "app.kubernetes.io/component" "moyai") | toJson }}
       annotations:
-        checksum/config: {{ include (print $.Template.BasePath "/config.yaml") . | sha256sum }}
+        checksum/config: {{ include "moyai.consumerConfig" (dict "root" . "consumer" "application") | sha256sum }}
     spec:
       serviceAccountName: {{ include "moyai.account" . }}
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: 300
       imagePullSecrets: {{ .Values.imagePullSecrets | toJson }}
-      nodeSelector: {{ .Values.nodeSelector | toJson }}
-      tolerations: {{ .Values.tolerations | toJson }}
-      affinity: {{ .Values.affinity | toJson }}
+      {{- include "moyai.podPlacement" (dict "root" . "workload" "application") | nindent 6 }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
@@ -66,7 +68,8 @@ spec:
             capabilities: {drop: [ALL], add: [CHOWN, FOWNER, DAC_OVERRIDE]}
           {{- include "moyai.mounts" . | nindent 10 }}
         {{- $steps := list "initialize" -}}
-        {{- if .Values.temporal.bundled }}{{ $steps = prepend $steps "namespace" }}{{ end }}
+        {{- if .Values.temporal.persistence }}{{ $steps = list "initialize-temporal" }}
+        {{- else if .Values.temporal.bundled }}{{ $steps = prepend $steps "namespace" }}{{ end }}
         {{- range $steps }}
         - name: {{ . }}
           image: {{ include "moyai.image" $ }}

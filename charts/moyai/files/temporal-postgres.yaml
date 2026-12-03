@@ -1,0 +1,105 @@
+# enable-template
+# Loaded by temporal-server 1.32.1, never evaluated by Helm.
+{{- define "moyai-sql-store" }}
+      sql:
+        pluginName: "postgres12"
+        databaseName: {{ .database | quote }}
+        connectAddr: {{ printf "%s:%s" (env "POSTGRES_SEEDS") (env "DB_PORT") | quote }}
+        connectProtocol: "tcp"
+        # The 1.32.1 postgres plugin interpolates User into URI userinfo without
+        # escaping it. urlquery supplies percent escapes; userinfo needs %20,
+        # not query-form '+', for a space. DatabaseName stays the schema key.
+        user: {{ env "POSTGRES_USER" | urlquery | replace "+" "%20" | quote }}
+        # lib/pq reads the Secret-backed PGPASSWORD verbatim. An empty URI
+        # password preserves that environment default. The plugin's URI
+        # escaping corrupts spaces and its connection attributes trim whitespace.
+        password: ""
+        maxConns: {{ .connections }}
+        maxIdleConns: {{ .connections }}
+        maxConnLifetime: "1h"
+        tls:
+          enabled: true
+          caFile: "/etc/temporal/sql-ca/ca.crt"
+          enableHostVerification: true
+          serverName: {{ env "POSTGRES_SEEDS" | quote }}
+{{- end }}
+log:
+  stdout: true
+  level: "info"
+persistence:
+  numHistoryShards: 4
+  defaultStore: default
+  visibilityStore: visibility
+  datastores:
+    default:
+      {{- template "moyai-sql-store" (dict "database" (env "DBNAME") "connections" 20) }}
+    visibility:
+      {{- template "moyai-sql-store" (dict "database" (env "VISIBILITY_DBNAME") "connections" 10) }}
+global:
+  membership:
+    maxJoinDuration: "30s"
+    broadcastAddress: {{ env "TEMPORAL_BROADCAST_ADDRESS" | quote }}
+  pprof:
+    port: 0
+services:
+  frontend:
+    rpc:
+      grpcPort: 7233
+      membershipPort: 6933
+      bindOnIP: {{ env "BIND_ON_IP" | quote }}
+      httpPort: 7243
+  matching:
+    rpc:
+      grpcPort: 7235
+      membershipPort: 6935
+      bindOnIP: {{ env "BIND_ON_IP" | quote }}
+  history:
+    rpc:
+      grpcPort: 7234
+      membershipPort: 6934
+      bindOnIP: {{ env "BIND_ON_IP" | quote }}
+  worker:
+    rpc:
+      grpcPort: 7239
+      membershipPort: 6939
+      bindOnIP: {{ env "BIND_ON_IP" | quote }}
+clusterMetadata:
+  enableGlobalNamespace: false
+  failoverVersionIncrement: 10
+  masterClusterName: "active"
+  currentClusterName: "active"
+  clusterInformation:
+    active:
+      enabled: true
+      initialFailoverVersion: 1
+      rpcName: "frontend"
+      rpcAddress: {{ printf "%s:7233" (env "TEMPORAL_BROADCAST_ADDRESS") | quote }}
+      httpAddress: {{ printf "%s:7243" (env "TEMPORAL_BROADCAST_ADDRESS") | quote }}
+dcRedirectionPolicy:
+  policy: "noop"
+archival:
+  history:
+    state: "enabled"
+    enableRead: true
+    provider:
+      filestore:
+        fileMode: "0666"
+        dirMode: "0766"
+  visibility:
+    state: "enabled"
+    enableRead: true
+    provider:
+      filestore:
+        fileMode: "0666"
+        dirMode: "0766"
+namespaceDefaults:
+  archival:
+    history:
+      state: "disabled"
+      URI: "file:///tmp/temporal_archival/development"
+    visibility:
+      state: "disabled"
+      URI: "file:///tmp/temporal_vis_archival/development"
+dynamicConfigClient:
+  filepath: "/etc/temporal/config/dynamicconfig/docker.yaml"
+  pollInterval: "60s"

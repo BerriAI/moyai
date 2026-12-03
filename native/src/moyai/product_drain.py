@@ -5,10 +5,10 @@ from __future__ import annotations
 import hashlib
 import json
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import func, or_, select, text
 from sqlalchemy.dialects.postgresql import insert
@@ -32,6 +32,18 @@ SETTLED_REQUESTS = ("completed", "failed", "not_dispatched")
 
 class ProductDrainError(RuntimeError):
     """Fixed operator messages; no credentials, content or SQL details."""
+
+
+def drain_request_fingerprint(command: Mapping[str, Any], *, paused: bool) -> str:
+    """Keep the v1 persisted request identity shared with checkpoint verification."""
+    worker = command["expected_worker"]
+    return hashlib.sha256(json.dumps({
+        "paused": paused, "expected_generation": command["expected_generation"],
+        "request_key": command["request_key"], "owner_pid": worker["pid"],
+        "owner_started": worker["backend_start"], "source_policy": worker["source_policy"],
+        "worker_policy": worker["worker_policy"], "native_schema": command["native_schema"],
+        "task_queue": command["task_queue"],
+    }, sort_keys=True).encode()).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -129,12 +141,14 @@ class ProductDrainService:
         owner = self._worker_authority()
         if not 1 <= len(request_key) <= 200 or expected_generation < 0:
             raise ProductDrainError("The maintenance intent is invalid.")
-        fingerprint = hashlib.sha256(json.dumps({
-            "paused": paused, "expected_generation": expected_generation, "request_key": request_key,
-            "owner_pid": owner.owner_pid, "owner_started": self._started(owner),
-            "source_policy": owner.cluster_policy, "worker_policy": owner.role_policy,
+        fingerprint = drain_request_fingerprint({
+            "expected_generation": expected_generation, "request_key": request_key,
+            "expected_worker": {
+                "pid": owner.owner_pid, "backend_start": self._started(owner),
+                "source_policy": owner.cluster_policy, "worker_policy": owner.role_policy,
+            },
             "native_schema": self.native_schema, "task_queue": self.task_queue,
-        }, sort_keys=True).encode()).hexdigest()
+        }, paused=paused)
         async with self.sessions().begin() as db:
             state = await db.get(ProductDrainState, 1, with_for_update=True)
             if state is None:

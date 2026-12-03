@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import shutil
 import tarfile
@@ -13,6 +14,7 @@ import pytest
 
 from moyai import deployment
 from moyai.deployment_config import (
+    SECRET_NAMES,
     InstallationError,
     configuration,
     new_state,
@@ -22,6 +24,15 @@ from moyai.deployment_config import (
 )
 from moyai.product_config import load_product_config
 from moyai.product_deployment import require_startable
+
+
+def mock_provision(monkeypatch, provision):
+    @asynccontextmanager
+    async def scope(values, *, fresh, installation=None, before_migrate=None):
+        if before_migrate is not None:
+            await asyncio.to_thread(before_migrate, None, None)
+        yield await provision(values, fresh=fresh)
+    monkeypatch.setattr(deployment.deployment_bootstrap, "provision_scope", scope)
 
 
 def test_split_compose_preserves_activation_and_limits_proxy_substitution():
@@ -66,6 +77,63 @@ def prepared(environment):
     values = configuration(environment, None)
     state = new_state(environment, values)
     return state, configuration(environment, state)
+
+
+def test_generated_authority_removes_equal_raw_case_duplicates(install_environment):
+    install_environment.update(
+        MOYAI_INSTALL_TOPOLOGY="split",
+        MOYAI_PUBLIC_URL="https://workspace.example.test/",
+        moyai_public_url="https://workspace.example.test/",
+        MOYAI_RUNTIME_ROLE="overwritten",
+        moyai_runtime_role="overwritten",
+    )
+    state, values = prepared(install_environment)
+    assert values["MOYAI_PUBLIC_URL"] == "https://workspace.example.test"
+    assert values["MOYAI_RUNTIME_ROLE"] == "coordinator"
+    assert "moyai_public_url" not in values and "moyai_runtime_role" not in values
+    assert load_product_config(values).native_settings().public_url == values["MOYAI_PUBLIC_URL"]
+    assert configuration(install_environment, state) == values
+
+
+def test_lowercase_only_cannot_override_generated_authority(install_environment):
+    install_environment.update(MOYAI_INSTALL_TOPOLOGY="split", moyai_runtime_role="worker")
+    with pytest.raises(InstallationError, match="MOYAI_RUNTIME_ROLE"):
+        configuration(install_environment, None)
+
+
+@pytest.mark.parametrize("name", SECRET_NAMES)
+@pytest.mark.parametrize("duplicate", [False, True])
+def test_persisted_keys_accept_equal_casing_without_duplicate_output(install_environment, name, duplicate):
+    install_environment["MOYAI_INSTALL_TOPOLOGY"] = "split"
+    state, _ = prepared(install_environment)
+    install_environment[name.lower()] = state["secrets"][name]
+    if duplicate:
+        install_environment[name] = state["secrets"][name]
+    values = configuration(install_environment, state)
+    assert values[name] == state["secrets"][name] and name.lower() not in values
+    assert load_product_config(values) is not None
+
+
+def test_empty_secret_case_duplicates_resolve_to_persisted_key(install_environment):
+    install_environment["MOYAI_INSTALL_TOPOLOGY"] = "split"
+    state, _ = prepared(install_environment)
+    install_environment.update(SESSION_SECRET="", session_secret="")
+    values = configuration(install_environment, state)
+    assert values["SESSION_SECRET"] == state["secrets"]["SESSION_SECRET"]
+    assert "session_secret" not in values
+    assert load_product_config(values) is not None
+
+
+@pytest.mark.parametrize("name", SECRET_NAMES)
+@pytest.mark.parametrize("duplicate", [False, True])
+def test_persisted_keys_reject_case_variants_of_rotated_input(install_environment, name, duplicate):
+    state, _ = prepared(install_environment)
+    install_environment[name.lower()] = "different-private-sentinel"
+    if duplicate:
+        install_environment[name] = "different-private-sentinel"
+    with pytest.raises(InstallationError, match=name) as error:
+        configuration(install_environment, state)
+    assert "different-private-sentinel" not in str(error.value)
 
 
 def test_lambda_configuration_preserves_native_provider_without_modal_credentials(install_environment):
@@ -209,7 +277,7 @@ async def test_initialization_is_idempotent_and_does_not_repeat_schema_writes(in
     provision = AsyncMock(return_value={"native": {"app_schema": "v13"}})
     verify = AsyncMock(return_value={"native": "verified"})
     monkeypatch.setattr(deployment.deployment_checks, "check", checks)
-    monkeypatch.setattr(deployment.deployment_bootstrap, "provision", provision)
+    mock_provision(monkeypatch, provision)
     monkeypatch.setattr(deployment.deployment_bootstrap, "verify", verify)
     first = await deployment.initialize(install_environment)
     original = read_state(install_environment)
@@ -225,7 +293,7 @@ async def test_failed_initialization_keeps_keys_and_requires_explicit_recovery(i
     monkeypatch.setattr(deployment.deployment_bootstrap, "require_empty", lambda values: None)
     monkeypatch.setattr(deployment.deployment_checks, "check", AsyncMock(return_value={}))
     provision = AsyncMock(side_effect=InstallationError("Migration failed."))
-    monkeypatch.setattr(deployment.deployment_bootstrap, "provision", provision)
+    mock_provision(monkeypatch, provision)
     with pytest.raises(InstallationError, match="Migration failed"):
         await deployment.initialize(install_environment)
     state = read_state(install_environment)
@@ -310,13 +378,14 @@ async def test_upgrade_refuses_unknown_or_active_source_before_stopping_anything
 async def test_upgrade_requires_old_worker_retirement_before_schema_writes(install_environment, monkeypatch):
     install_environment["MOYAI_INSTALL_TOPOLOGY"] = "split"
     state, _ = prepared(install_environment)
-    state.update(phase="upgrading", upgrade={"phase": "drained", "generation": 4, "target": "2" * 40})
+    state.update(phase="upgrading", upgrade={"phase": "drained", "generation": 4, "source": "1" * 40, "target": "2" * 40})
+    write_state(install_environment, state)
     values = configuration({**install_environment, "MOYAI_BUILD_SHA": "2" * 40}, state, role="worker")
     monkeypatch.setattr(deployment, "control", AsyncMock(return_value={
         "state": "drained", "generation": 4, "workers": [{"pid": 42}],
     }))
     provision = AsyncMock()
-    monkeypatch.setattr(deployment.deployment_bootstrap, "provision", provision)
+    mock_provision(monkeypatch, provision)
     with pytest.raises(InstallationError, match="worker must be stopped"):
         await deployment.apply_upgrade(install_environment, state, values)
     provision.assert_not_awaited()
@@ -325,13 +394,14 @@ async def test_upgrade_requires_old_worker_retirement_before_schema_writes(insta
 async def test_unknown_migration_outcome_is_not_automatically_retried(install_environment, monkeypatch):
     install_environment["MOYAI_INSTALL_TOPOLOGY"] = "split"
     state, _ = prepared(install_environment)
-    state.update(phase="upgrading", upgrade={"phase": "drained", "generation": 4, "target": "2" * 40})
+    state.update(phase="upgrading", upgrade={"phase": "drained", "generation": 4, "source": "1" * 40, "target": "2" * 40})
+    write_state(install_environment, state)
     values = configuration({**install_environment, "MOYAI_BUILD_SHA": "2" * 40}, state, role="worker")
     monkeypatch.setattr(deployment, "control", AsyncMock(return_value={
         "state": "drained", "generation": 4, "workers": [],
     }))
     provision = AsyncMock(side_effect=InstallationError("Unknown migration outcome"))
-    monkeypatch.setattr(deployment.deployment_bootstrap, "provision", provision)
+    mock_provision(monkeypatch, provision)
     with pytest.raises(InstallationError, match="Unknown migration"):
         await deployment.apply_upgrade(install_environment, state, values)
     persisted = read_state(install_environment)
@@ -360,7 +430,7 @@ async def test_standalone_upgrade_refuses_unfinished_work(install_environment, m
         "turns": 1, "effects": 0, "requests": 0,
     }))
     provision = AsyncMock()
-    monkeypatch.setattr(deployment.deployment_bootstrap, "provision", provision)
+    mock_provision(monkeypatch, provision)
     with pytest.raises(InstallationError, match="Unfinished standalone"):
         await deployment.standalone_upgrade(
             argparse.Namespace(source_revision="1" * 40), install_environment, state, values,
@@ -377,7 +447,7 @@ async def test_standalone_offline_upgrade_retains_keys_and_records_revision(inst
     monkeypatch.setattr(deployment, "standalone_unsettled", AsyncMock(return_value={
         "turns": 0, "effects": 0, "requests": 0,
     }))
-    monkeypatch.setattr(deployment.deployment_bootstrap, "provision", AsyncMock(return_value={"native": "v13"}))
+    mock_provision(monkeypatch, AsyncMock(return_value={"native": "v13"}))
     result = await deployment.standalone_upgrade(
         argparse.Namespace(source_revision="1" * 40), install_environment, state, values,
     )
@@ -443,7 +513,7 @@ async def test_broker_unavailable_never_resumes_or_opens_ingress(install_environ
     state, _ = prepared(install_environment)
     state["phase"] = "initialized"
     if command == "resume":
-        state["upgrade"] = {"phase": "awaiting_resume", "generation": 4}
+        state["upgrade"] = {"phase": "awaiting_resume", "generation": 4, "source": "0" * 40, "target": "1" * 40}
     write_state(install_environment, state)
     deployment.ingress(install_environment, ready=True)
     monkeypatch.setattr(deployment, "health", AsyncMock(side_effect=InstallationError("public broker unavailable")))
@@ -462,7 +532,7 @@ async def test_ingress_opens_only_after_confirmed_resume(install_environment, mo
     state, _ = prepared(install_environment)
     state["phase"] = "initialized"
     if command == "resume":
-        state.update(activation_pending=False, upgrade={"phase": "awaiting_resume", "generation": 0})
+        state.update(activation_pending=False, upgrade={"phase": "awaiting_resume", "generation": 0, "source": "0" * 40, "target": "1" * 40})
     write_state(install_environment, state)
     marker = Path(install_environment["DATA_DIR"]) / "ingress/ready"
     events = []
@@ -501,26 +571,41 @@ async def test_ingress_opens_only_after_confirmed_resume(install_environment, mo
     assert "upgrade" not in persisted
 
 
-async def test_split_provision_uses_installed_interpreter_for_canonical_schema(install_environment, monkeypatch):
-    import subprocess
-    import sys
+async def test_split_provision_retains_canonical_scope_through_receipt(install_environment, monkeypatch):
+    from contextlib import contextmanager
+
+    from app import schema_migrations
 
     from moyai import deployment_bootstrap, product_start
 
     install_environment["MOYAI_INSTALL_TOPOLOGY"] = "split"
     _, values = prepared(install_environment)
-    calls = []
+    events = []
 
-    def migrate(command, **kwargs):
-        calls.append((command, kwargs["env"]))
-        return subprocess.CompletedProcess(command, 0, '{"schema_revision":21,"status":"ready"}', '')
+    @contextmanager
+    def migrate(settings, **kwargs):
+        assert not settings.moyai_database_initialize
+        assert settings.moyai_runtime_role == "standalone"
+        assert settings.encryption_key == values["ENCRYPTION_KEY"]
+        events.append("locked")
+        try:
+            yield {"schema_revision": 24, "status": "ready"}
+        finally:
+            events.append("unlocked")
 
-    monkeypatch.setattr(deployment_bootstrap.subprocess, "run", migrate)
-    monkeypatch.setattr(product_start, "prepare_native_schema", AsyncMock(return_value={"app_schema": "verified"}))
-    result = await deployment_bootstrap.provision(values, fresh=False)
-    assert calls[0][0] == [sys.executable, "-m", "app.schema_migrations", "--apply"]
-    assert calls[0][1]["MOYAI_DATABASE_INITIALIZE"] == "false"
-    assert result == {"product": {"schema_revision": 21, "status": "ready"}, "native": {"app_schema": "verified"}}
+    async def native(*args, **kwargs):
+        assert events == ["locked"]
+        events.append("native")
+        return {"app_schema": "verified"}
+
+    monkeypatch.setattr(schema_migrations, "migration_scope", migrate)
+    monkeypatch.setattr(product_start, "prepare_native_schema", native)
+    async with deployment_bootstrap.provision_scope(values, fresh=False) as result:
+        assert events == ["locked", "native"]
+        events.append("receipt")
+    assert events == ["locked", "native", "receipt", "unlocked"]
+    assert result == {"product": {"schema_revision": 24, "status": "ready"},
+                      "native": {"app_schema": "verified"}}
 
 
 def test_broker_transport_can_change_without_migrating_persisted_identity(install_environment):

@@ -1,4 +1,6 @@
 {{- if .Values.temporal.bundled }}
+{{- $labels := include "moyai.extraLabels" (dict "root" . "workload" "temporal") | fromJson }}
+{{- $persistence := .Values.temporal.persistence }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -6,7 +8,17 @@ metadata:
 data:
   # The server image requires this file even when all dynamic defaults are used.
   docker.yaml: |
-    {}
+{{ include "moyai.temporalDynamicConfig" . | indent 4 }}
+{{- if $persistence }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "moyai.name" . }}-temporal-config
+data:
+  postgres.yaml: |
+{{ .Files.Get "files/temporal-postgres.yaml" | indent 4 }}
+{{- end }}
 ---
 apiVersion: v1
 kind: Service
@@ -24,6 +36,9 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: {{ include "moyai.name" . }}-temporal
+  {{- with $labels }}
+  labels: {{ . | toJson }}
+  {{- end }}
 spec:
   replicas: 1
   strategy:
@@ -35,13 +50,20 @@ spec:
     metadata:
       labels:
         app: {{ include "moyai.name" . }}-temporal
+        {{- with $labels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      annotations:
+        checksum/config: {{ include "moyai.consumerConfig" (dict "root" . "consumer" "temporal") | sha256sum }}
     spec:
       automountServiceAccountToken: false
       imagePullSecrets: {{ .Values.imagePullSecrets | toJson }}
+      {{- include "moyai.podPlacement" (dict "root" . "workload" "temporal") | nindent 6 }}
       terminationGracePeriodSeconds: 120
       securityContext:
         seccompProfile:
           type: RuntimeDefault
+      {{- if not $persistence }}
       initContainers:
         - name: schema
           image: {{ .Values.temporal.adminImage }}
@@ -58,10 +80,22 @@ spec:
           resources:
             requests: {cpu: 100m, memory: 128Mi}
             limits: {memory: 512Mi}
+      {{- end }}
       containers:
         - name: temporal
           image: {{ .Values.temporal.image }}
           env:
+            {{- if $persistence }}
+            - {name: TEMPORAL_SERVER_CONFIG_FILE_PATH, value: /etc/temporal/moyai/postgres.yaml}
+            - {name: DB_PORT, value: {{ $persistence.port | toString | quote }}}
+            - {name: POSTGRES_SEEDS, value: {{ $persistence.host | quote }}}
+            - {name: POSTGRES_USER, value: {{ $persistence.user | quote }}}
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef: {{ $persistence.passwordSecretRef | toJson }}
+            - {name: DBNAME, value: {{ $persistence.database | quote }}}
+            - {name: VISIBILITY_DBNAME, value: {{ $persistence.visibilityDatabase | quote }}}
+            {{- else }}
             - {name: DB, value: postgres12}
             - {name: DB_PORT, value: "5432"}
             - {name: POSTGRES_SEEDS, value: {{ include "moyai.name" . }}-postgres}
@@ -71,12 +105,21 @@ spec:
                 secretKeyRef: {name: {{ .Values.databaseSecret }}, key: TEMPORAL_PASSWORD}
             - {name: DBNAME, value: temporal}
             - {name: VISIBILITY_DBNAME, value: temporal_visibility}
+            {{- end }}
             - {name: BIND_ON_IP, value: "0.0.0.0"}
             - {name: DYNAMIC_CONFIG_FILE_PATH, value: /etc/temporal/config/dynamicconfig/docker.yaml}
           volumeMounts:
             - name: dynamic-config
               mountPath: /etc/temporal/config/dynamicconfig
               readOnly: true
+            {{- if $persistence }}
+            - name: server-config
+              mountPath: /etc/temporal/moyai
+              readOnly: true
+            - name: sql-ca
+              mountPath: /etc/temporal/sql-ca
+              readOnly: true
+            {{- end }}
           ports:
             - name: grpc
               containerPort: 7233
@@ -92,7 +135,18 @@ spec:
         - name: dynamic-config
           configMap:
             name: {{ include "moyai.name" . }}-temporal-dynamic
+        {{- if $persistence }}
+        - name: server-config
+          configMap:
+            name: {{ include "moyai.name" . }}-temporal-config
+        - name: sql-ca
+          secret:
+            secretName: {{ $persistence.tls.caSecretRef.name | quote }}
+            items:
+              - {key: {{ $persistence.tls.caSecretRef.key | quote }}, path: ca.crt}
+        {{- else }}
         - name: scripts
           configMap:
             name: {{ include "moyai.name" . }}-scripts
+        {{- end }}
 {{- end }}

@@ -3,10 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-import json
-import subprocess
-import sys
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import asynccontextmanager
 
 import psycopg
@@ -19,9 +16,10 @@ from .postgres import create_engine
 
 @asynccontextmanager
 async def installation_lock(values: Mapping[str, str]):
-    async with await psycopg.AsyncConnection.connect(
+    connection = await psycopg.AsyncConnection.connect(
         values["MOYAI_DATABASE_URL"], connect_timeout=5, autocommit=True,
-    ) as connection:
+    )
+    try:
         cursor = await connection.execute(
             "SELECT pg_try_advisory_lock(hashtextextended(%s,0))",
             ("moyai-install:" + values["MOYAI_NATIVE_DATABASE_SCHEMA"],),
@@ -30,6 +28,10 @@ async def installation_lock(values: Mapping[str, str]):
         if not row or not row[0]:
             raise InstallationError("Another installer owns this database namespace; wait for it to finish.")
         yield
+    finally:
+        # Autocommit owns no transaction to settle. Close even during cancellation
+        # instead of depending on a context manager's commit/rollback completing.
+        await connection.close()
 
 
 def require_empty(values: Mapping[str, str]) -> None:
@@ -47,42 +49,66 @@ def require_empty(values: Mapping[str, str]) -> None:
                 )
 
 
-async def provision(values: Mapping[str, str], *, fresh: bool) -> dict:
-    from .product_config import load_product_config
+async def blocking_operation(operation):
+    """Cancellation waits for the blocking writer before releasing its owner."""
+    task = asyncio.create_task(asyncio.to_thread(operation))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                continue
+            except Exception:  # noqa: BLE001 - finish the writer, then propagate cancellation
+                break
+        if not task.cancelled():
+            task.exception()
+        raise
+
+
+@asynccontextmanager
+async def provision_scope(
+    values: Mapping[str, str], *, fresh: bool, installation=None,
+    before_migrate: Callable | None = None,
+):
+    from .product_config import _source_settings, load_product_config
     from .product_start import prepare_native_schema
 
     if values["MOYAI_PRODUCT_MODE"] == "existing":
+        from app.schema_migrations import migration_scope
+
         schema = values["MOYAI_DATABASE_SCHEMA"]
         if fresh:
             def create_schema() -> None:
                 with psycopg.connect(values["MOYAI_DATABASE_URL"], connect_timeout=5) as connection:
                     connection.execute(sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(sql.Identifier(schema)))
-            await asyncio.to_thread(create_schema)
-        # Canonical migration retains historical settings semantics but runs
-        # in this installation; no retired executor or second interpreter loads.
+            await blocking_operation(create_schema)
         migration = {
             **values, "MOYAI_CORE": "legacy", "MOYAI_RUNTIME_ROLE": "standalone",
             "MOYAI_DATABASE_INITIALIZE": str(fresh).lower(), "MOYAI_SCHEMA_MODE": "auto",
             "MOYAI_SEPARATE_BROKER": "false", "MOYAI_COORDINATOR_HANDOFF": "false",
         }
-        completed = await asyncio.to_thread(
-            subprocess.run, [sys.executable, "-m", "app.schema_migrations", "--apply"],
-            env=migration, capture_output=True, text=True, timeout=300, check=False,
-        )
-        if completed.returncode:
-            raise InstallationError(
-                "Product schema preparation failed. Keep services stopped and inspect the migration before retrying."
-            )
+        scope = migration_scope(_source_settings(migration), before_migrate=before_migrate)
+        entered = False
+
+        def enter():
+            nonlocal entered
+            receipt = scope.__enter__()
+            entered = True
+            return receipt
+
         try:
-            receipt = json.loads(completed.stdout)
-            if receipt["status"] != "ready":
-                raise ValueError
-        except (ValueError, KeyError):
-            raise InstallationError("Product schema preparation returned no verified receipt.") from None
-        config = load_product_config(values)
-        assert config is not None
-        native = await prepare_native_schema(config, apply=True)
-        return {"product": receipt, "native": native}
+            async with asyncio.timeout(300):
+                receipt = await blocking_operation(enter)
+            config = load_product_config(values, installation=installation)
+            assert config is not None
+            native = await prepare_native_schema(config, apply=True)
+            yield {"product": receipt, "native": native}
+        finally:
+            if entered:
+                await blocking_operation(lambda: scope.__exit__(None, None, None))
+        return
 
     from .database import Database
     from .product_schema import migrate_product_schema, verify_product_schema
@@ -103,18 +129,45 @@ async def provision(values: Mapping[str, str], *, fresh: bool) -> dict:
             finally:
                 await database.close()
         await verify_product_schema(engine, schema=configured.database_schema)
-        return {"native": {"app_schema": revision, "harness_schema": "provisioned"}}
+        yield {"native": {"app_schema": revision, "harness_schema": "provisioned"}}
     finally:
         await stores.close()
         await engine.dispose()
 
 
-async def verify(values: Mapping[str, str]) -> dict:
+async def provision(values: Mapping[str, str], *, fresh: bool, installation=None) -> dict:
+    """Compatibility adapter for callers with no installation receipt to commit."""
+    async with provision_scope(values, fresh=fresh, installation=installation) as receipt:
+        return receipt
+
+
+@asynccontextmanager
+async def stopped_runtime(values: Mapping[str, str]):
+    """Read-only checkpoint verification excludes every canonical runtime owner."""
+    from app.database import RUNTIME_LOCK_CLASS
+
+    connection = await psycopg.AsyncConnection.connect(
+        values["MOYAI_DATABASE_URL"], connect_timeout=5, autocommit=True,
+    )
+    try:
+        cursor = await connection.execute(
+            "SELECT pg_try_advisory_lock(%s::int, %s::regnamespace::oid::int)",
+            (RUNTIME_LOCK_CLASS, values["MOYAI_DATABASE_SCHEMA"]),
+        )
+        row = await cursor.fetchone()
+        if not row or not row[0]:
+            raise InstallationError("Stop every application owner before verifying the checkpoint.")
+        yield
+    finally:
+        await connection.close()
+
+
+async def verify(values: Mapping[str, str], *, installation=None) -> dict:
     from .product_config import load_product_config
     from .product_start import prepare_native_schema
 
     if values["MOYAI_PRODUCT_MODE"] == "existing":
-        config = load_product_config(values)
+        config = load_product_config(values, installation=installation)
         assert config is not None
         return await prepare_native_schema(config, apply=False)
     from .product_schema import verify_product_schema

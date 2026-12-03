@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING
 
 from pydantic_ai import Agent, DeferredToolRequests
@@ -9,6 +10,8 @@ from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.durable_exec.temporal import PydanticAIPlugin, TemporalDurability
 from pydantic_ai.models import Model
 from temporalio.client import Client, Plugin
+from temporalio.converter import DataConverter
+from temporalio.service import RPCError
 
 from .agent import inference_models, make_agent
 from .contracts import RunScope
@@ -42,11 +45,11 @@ if TYPE_CHECKING:
 class Runtime:
     def __init__(self, settings: Settings, *, product_config: ProductConfig | None = None):
         if settings.product_mode == "existing" and product_config is None:
-            from .product_config import load_product_config
-            product_config = load_product_config()
-            if product_config is None or product_config.product_mode != "existing":
-                raise ValueError("Existing product mode requires explicit MOYAI_CORE=pydantic configuration.")
+            raise ValueError("Existing product mode requires an explicit ProductConfig.")
         if product_config is not None:
+            _ = product_config.expected_temporal_namespace_id
+            if product_config.installation is not None:
+                product_config.installation.require_operation("serve")
             if product_config.product_mode == "existing":
                 from .product_deployment import require_startable
                 # Also fence direct ASGI factories, not just the CLI/Render
@@ -148,6 +151,7 @@ class Runtime:
         skills_directory: str = "/opt/moyai/skills",
     ) -> None:
         try:
+            await self._verify_initial_identity()
             self.configure_tracing()
             if self.product is not None:
                 await self.product.start()
@@ -263,15 +267,42 @@ class Runtime:
 
     async def connect(self) -> Client:
         if self.client is None:
-            self.client = await Client.connect(
-                self.settings.temporal_address,
-                namespace=self.settings.temporal_namespace,
-                tls=self.settings.temporal_tls,
-                api_key=self.settings.temporal_api_key.get_secret_value() or None,
-                plugins=self.temporal_plugins(),
-                data_converter=encrypted_converter(self.security, self.objects),
-            )
+            self.client = await self._connect_temporal(workflow_client=True)
         return self.client
+
+    def _identity_timeout(self) -> float:
+        if self.product_config and self.product_config.product_mode == "existing":
+            return self.product_config.legacy_settings().temporal_startup_timeout_seconds
+        return 60
+
+    async def _verify_initial_identity(self) -> None:
+        if self.product_config and self.product_config.expected_temporal_namespace_id is not None:
+            await self._connect_temporal(workflow_client=False)
+
+    async def _connect_temporal(self, *, workflow_client: bool) -> Client:
+        from .temporal_identity import TemporalIdentityError, verify_namespace_id
+
+        identity = self.product_config.expected_temporal_namespace_id if self.product_config else None
+        try:
+            async with asyncio.timeout(self._identity_timeout() if identity is not None else None):
+                client = await Client.connect(
+                    self.settings.temporal_address, namespace=self.settings.temporal_namespace,
+                    tls=self.settings.temporal_tls,
+                    api_key=self.settings.temporal_api_key.get_secret_value() or None,
+                    plugins=self.temporal_plugins() if workflow_client else [],
+                    data_converter=(
+                        encrypted_converter(self.security, self.objects) if workflow_client else DataConverter.default
+                    ),
+                )
+                if identity is not None:
+                    await verify_namespace_id(client, identity)
+                return client
+        except TemporalIdentityError:
+            raise
+        except (TimeoutError, OSError, RuntimeError, RPCError):
+            if identity is None:
+                raise
+            raise TemporalIdentityError("Cannot connect to verify the installed Temporal namespace.") from None
 
     def temporal_plugins(self) -> list[Plugin]:
         return [PydanticAIPlugin(), *([self.tracing.plugin] if self.tracing else [])]

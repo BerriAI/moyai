@@ -59,7 +59,7 @@ def setup(install_environment, monkeypatch, *, paused, failure):
     state, values = prepared(install_environment)
     state.update(phase="initialized", activation_pending=False)
     if paused:
-        state["upgrade"] = {"phase": "awaiting_resume", "generation": 4}
+        state["upgrade"] = {"phase": "awaiting_resume", "generation": 4, "source": "0" * 40, "target": "1" * 40}
     write_state(install_environment, state)
     native = NativeControl(values, paused=paused, failure=failure)
     monkeypatch.setattr(deployment, "control", native)

@@ -15,6 +15,11 @@ installationId: moyai
 application:
   mode: singlePod
   fleetIngress: ""
+  # Fresh dependency staging, or an already-drained maintenance window.
+  suspended: false
+  labels: {}
+# Deployment and Pod labels only; never Service/Deployment selectors.
+commonLabels: {}
 # Existing Secret: provider credentials, storage bucket/region, gateway/model,
 # and optionally Cloudflare settings. Never put secrets in Helm values.
 runtimeSecret: moyai-runtime
@@ -76,6 +81,10 @@ ingress:
   tls: []
 postgresql:
   enabled: false
+  labels: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
   # Size explicitly for overlapping role pools before enabling fleet releases.
   # Changing this restarts bundled PostgreSQL; use the maintenance procedure.
   maxConnections: 100
@@ -89,11 +98,18 @@ postgresql:
     limits: {memory: 2Gi}
 temporal:
   bundled: false
+  labels: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
   # Required for external Temporal. Namespace must already exist.
   address: ""
   namespace: moyai
   tls: true
-  # Bundled Temporal uses the bundled PostgreSQL; external TLS/API key is disabled.
+  # Null preserves bundled PostgreSQL persistence. An object selects independently
+  # provisioned remote PostgreSQL with verified TLS. See examples/remote-temporal.yaml.
+  persistence: null
+  # Bundled gRPC remains private plaintext; these settings concern SQL TLS only.
   image: temporalio/server:1.32.1@sha256:acecbab5b0b8ae9cf4012b508866ca97feda3709577bf157b537239f40029049
   adminImage: temporalio/admin-tools:1.32.1@sha256:9ef0dc5b063bf4ffd5c1512de72e0e73e225bd2c7006a18ce69bd592a8862a83
   resources:
