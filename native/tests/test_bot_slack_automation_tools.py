@@ -230,16 +230,18 @@ async def test_slack_approved_schedule_and_both_workflows_replay_without_duplica
     from pydantic_ai.capabilities import LocalWorkspace
     from pydantic_ai.durable_exec.temporal import PydanticAIPlugin
     from pydantic_ai.models.function import DeltaToolCall
+    from temporalio import workflow
     from temporalio.testing import WorkflowEnvironment
     from temporalio.worker import Replayer
     from test_product_automations import definition
+    from test_temporal_capacity import routed_marker
 
     from moyai.runtime import Runtime
     from moyai.storage import encrypted_converter
     from moyai.stores import NativeStores
     from moyai.worker import make_worker
     from moyai.worker_capacity import ActivityCapacity
-    from moyai.workflow import TurnWorkflow
+    from moyai.workflow import BOT_CLARIFICATIONS_VERSION, TurnWorkflow
 
     ctx = automations
     if auto_approve:
@@ -298,11 +300,20 @@ async def test_slack_approved_schedule_and_both_workflows_replay_without_duplica
             ctx.service.connect = runtime.connect
             histories = []
             async with make_worker(runtime):
-                first = await environment.client.start_workflow(
-                    TurnWorkflow.run, turn.id, id=turn.workflow_id, task_queue=settings.temporal_queue,
-                )
-                assert (await asyncio.wait_for(first.result(), 45))["status"] == ("completed" if auto_approve else "waiting")
-                histories.append(await first.fetch_history())
+                original_patched = workflow.patched
+                with monkeypatch.context() as legacy:
+                    if not auto_approve:
+                        legacy.setattr(workflow, "patched", lambda key: (
+                            key != BOT_CLARIFICATIONS_VERSION and original_patched(key)
+                        ))
+                    first = await environment.client.start_workflow(
+                        TurnWorkflow.run, turn.id, id=turn.workflow_id, task_queue=settings.temporal_queue,
+                    )
+                    assert (await asyncio.wait_for(first.result(), 45))["status"] == (
+                        "completed" if auto_approve else "waiting"
+                    )
+                    histories.append(await first.fetch_history())
+                assert routed_marker(histories[0], BOT_CLARIFICATIONS_VERSION) is auto_approve
                 if not auto_approve:
                     assert not (await ctx.service.listing(ctx.grant, bot_id=linked_bot.bot.bot_id))["automations"]
                     inbox = await intake(runtime.database, linked_bot.bot.bot_id, control(
@@ -316,6 +327,7 @@ async def test_slack_approved_schedule_and_both_workflows_replay_without_duplica
                     )
                     assert (await asyncio.wait_for(second.result(), 45))["status"] == "completed"
                     histories.append(await second.fetch_history())
+                    assert routed_marker(histories[1], BOT_CLARIFICATIONS_VERSION)
             for history in histories:
                 await Replayer(
                     interceptors=[ActivityCapacity()], workflows=[TurnWorkflow],
