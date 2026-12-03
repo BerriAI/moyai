@@ -157,6 +157,15 @@ not. The same limitations as Lambda filesystem checkpoints apply (including the
 4 GiB compressed archive limit). Desktop transport uses the existing remote
 command path; no new streaming-video protocol is added.
 
+SELinux labels belong to the replacement sandbox's runtime policy. Checkpoints
+omit `security.selinux`, and restore ignores that label in older archives while
+retaining the new sandbox's labels. File capabilities, POSIX ACLs, ownership,
+modes, and other extended attributes still restore; their failures remain errors.
+This behavior requires a workspace image containing the fix. Updating the default
+image does not update existing computers or their accepted checkpoints: those
+continue to select their pinned image. Do not rewrite checkpoint image digests
+as an upgrade shortcut.
+
 Job and Pod UIDs fence every computer. A replacement Pod cannot inherit the old
 computer identity or credentials. Launch receipts survive Job garbage collection,
 so an ambiguous create or expired allocation is never blindly replayed. A missing
