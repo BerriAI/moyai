@@ -77,6 +77,7 @@ class MCPConnectionCatalogToolset(CatalogToolset):
         from .runtime import current
 
         try:
+            await current().database.authorize_scope(ctx.deps)
             tools = await super().get_tools(ctx)
             await current().database.authorize_scope(ctx.deps)
             return tools
@@ -158,6 +159,12 @@ def connection_tools(security: Security, *, read_only: bool = False) -> Toolset[
         reads = attention_reads(grant) if restricted else frozenset()
         if restricted and not reads:
             raise PermissionError("Attention requires an explicit read-only tool policy.")
+
+        async def authorize() -> None:
+            from .runtime import current
+
+            await current().database.authorize_scope(ctx.deps)
+
         if policy.oauth:
             from .personal_oauth_tools import PersonalOAuthToolset
 
@@ -183,9 +190,6 @@ def connection_tools(security: Security, *, read_only: bool = False) -> Toolset[
                 raise ValueError("Remote MCP connections require their own endpoint configuration.")
             runtime = current()
 
-            async def authorize() -> None:
-                await runtime.database.authorize_scope(ctx.deps)
-
             native = remote_mcp_toolset(
                 policy.mcp, security.unseal(grant.credential).decode(),
                 runtime.settings.mcp_allowed_origins, identity=f"connection_{grant.id}",
@@ -210,7 +214,7 @@ def connection_tools(security: Security, *, read_only: bool = False) -> Toolset[
                 for tool in definitions
             ]
 
-        return (
+        scoped_tools = (
             native.filtered(lambda _ctx, tool: policy.allows(tool.name) and (
                 not restricted or (tool.name in reads and read_only_tool(tool))
             ))
@@ -219,6 +223,11 @@ def connection_tools(security: Security, *, read_only: bool = False) -> Toolset[
             .prefixed(connection.prefix)
             .defer_loading()
         )
+        if grant.kind == "mcp" and not policy.oauth:
+            from .mcp_remote import OptionalMCPToolset
+
+            return OptionalMCPToolset(scoped_tools, grant.id, connection.prefix, authorize)
+        return scoped_tools
 
     def github(
         ctx: RunContext[RunScope], connections: tuple[SelectedConnection, ...], operation: str | None,
@@ -288,6 +297,23 @@ def connection_tools(security: Security, *, read_only: bool = False) -> Toolset[
         )
 
     def reconstruct(ctx: RunContext[RunScope], tool: ToolDefinition) -> AbstractToolset[RunScope] | None:
+        unavailable = (tool.metadata or {}).get("moyai_mcp_unavailable")
+        if unavailable is not None:
+            from .mcp_remote import unavailable_mcp_tools
+            from .runtime import current
+
+            for connection in selected_connections(ctx.deps):
+                if connection.grant.kind == "mcp" and connection.grant.id == unavailable:
+                    async def authorize() -> None:
+                        await current().database.authorize_scope(ctx.deps)
+
+                    if (
+                        tool.name != f"{connection.prefix}_connection_unavailable"
+                        or (tool.metadata or {}).get("moyai_mcp_turn") != ctx.deps.turn_id
+                    ):
+                        raise PermissionError("The MCP status does not match its selected connection.")
+                    return unavailable_mcp_tools(connection.grant.id, connection.prefix, ctx.deps.turn_id, authorize)
+            raise PermissionError("The unavailable MCP connection is no longer selected.")
         if not (tool.metadata or {}).get("moyai_github_provider"):
             return None
         from .product_github_routing import RoutedGitHubToolset
