@@ -19,7 +19,6 @@ from moyai.deployment_config import (
     configuration,
     new_state,
     read_state,
-    standalone_lock,
     write_state,
 )
 from moyai.product_config import load_product_config
@@ -41,7 +40,7 @@ def test_split_compose_preserves_activation_and_limits_proxy_substitution():
     path = Path(__file__).resolve().parents[2] / 'deploy/docker/compose.split.yaml'
     services = yaml.safe_load(path.read_text())['services']
     assert services['activate']['depends_on']['proxy']['condition'] == 'service_healthy'
-    assert services['activate']['environment'] == {'MOYAI_INSTALL_TOPOLOGY': 'split'}
+    assert 'environment' not in services['activate']
     assert services['proxy']['environment']['NGINX_ENVSUBST_FILTER'] == '^MOYAI_BASE_PATH$'
     assert './nginx.split.conf:/etc/nginx/templates/default.conf.template:ro' in services['proxy']['volumes']
 
@@ -55,7 +54,6 @@ def install_environment(tmp_path, monkeypatch):
     return {
         "DATA_DIR": str(tmp_path),
         "MOYAI_INSTALLATION_ID": "test",
-        "MOYAI_INSTALL_TOPOLOGY": "standalone",
         "MOYAI_BUILD_SHA": "1" * 40,
         "MOYAI_DATABASE_URL": "postgresql://user:private-password@localhost:5432/moyai",
         "OBJECT_STORAGE_BUCKET": "private-installation",
@@ -161,7 +159,7 @@ def test_installer_preserves_modal_runtime_for_every_role(install_environment, r
         install_environment["MOYAI_MODAL_RUNTIME"] = runtime
     expected = runtime or "vm"
     values, _ = prepare(
-        install_environment, image="moyai:test", topology="split", temporal="external",
+        install_environment, image="moyai:test", temporal="external",
         secrets_from_env=False,
     )
     assert values["MOYAI_MODAL_RUNTIME"] == expected
@@ -203,7 +201,7 @@ def test_shared_configuration_uses_verified_schemas_and_persists_keys(install_en
     assert config is not None
     assert config.native_schema_mode == "verify"
     assert config.native_schema == "moyai_test_n"
-    assert require_startable(config).run_worker
+    assert not require_startable(config).blockers
 
 
 def test_split_configuration_reuses_all_authority_keys_but_selects_each_role(install_environment):
@@ -227,7 +225,7 @@ def test_split_configuration_reuses_all_authority_keys_but_selects_each_role(ins
     ("MOYAI_DATABASE_URL", "postgresql://user:password@other.example.test/moyai"),
     ("MOYAI_DATABASE_URL", "postgresql://user:password@localhost:5432/moyai?host=other.example.test"),
     ("OBJECT_STORAGE_BUCKET", "another-bucket"),
-    ("MOYAI_INSTALL_TOPOLOGY", "split"),
+    ("MOYAI_INSTALL_TOPOLOGY", "standalone"),
     ("TEMPORAL_NAMESPACE", "another-namespace"),
     ("MOYAI_PUBLIC_URL", "https://another.example.test"),
     ("ENCRYPTION_KEY", "another-key"),
@@ -409,54 +407,6 @@ async def test_unknown_migration_outcome_is_not_automatically_retried(install_en
     with pytest.raises(InstallationError, match="recorded target"):
         await deployment.apply_upgrade(install_environment, persisted, values)
     provision.assert_awaited_once()
-
-
-def test_standalone_runtime_lock_excludes_second_instance_and_migration(install_environment):
-    with (
-        standalone_lock(install_environment),
-        pytest.raises(InstallationError, match="still running"),
-        standalone_lock(install_environment),
-    ):
-        pytest.fail("Another process acquired the runtime lock.")
-    with standalone_lock(install_environment):
-        pass
-
-
-async def test_standalone_upgrade_refuses_unfinished_work(install_environment, monkeypatch):
-    state, _ = prepared(install_environment)
-    state["phase"] = "initialized"
-    values = configuration({**install_environment, "MOYAI_BUILD_SHA": "2" * 40}, state)
-    monkeypatch.setattr(deployment, "standalone_unsettled", AsyncMock(return_value={
-        "turns": 1, "effects": 0, "requests": 0,
-    }))
-    provision = AsyncMock()
-    mock_provision(monkeypatch, provision)
-    with pytest.raises(InstallationError, match="Unfinished standalone"):
-        await deployment.standalone_upgrade(
-            argparse.Namespace(source_revision="1" * 40), install_environment, state, values,
-        )
-    assert state["phase"] == "initialized"
-    provision.assert_not_awaited()
-
-
-async def test_standalone_offline_upgrade_retains_keys_and_records_revision(install_environment, monkeypatch):
-    state, _ = prepared(install_environment)
-    state["phase"] = "initialized"
-    original_keys = dict(state["secrets"])
-    values = configuration({**install_environment, "MOYAI_BUILD_SHA": "2" * 40}, state)
-    monkeypatch.setattr(deployment, "standalone_unsettled", AsyncMock(return_value={
-        "turns": 0, "effects": 0, "requests": 0,
-    }))
-    mock_provision(monkeypatch, AsyncMock(return_value={"native": "v13"}))
-    result = await deployment.standalone_upgrade(
-        argparse.Namespace(source_revision="1" * 40), install_environment, state, values,
-    )
-    assert result["revision"] == "2" * 40
-    assert state["secrets"] == original_keys
-    assert state["phase"] == "initialized"
-    assert state["last_upgrade"]["phase"] == "completed"
-    assert state["last_upgrade"]["source"] == "1" * 40
-    assert "upgrade" not in state
 
 
 @pytest.mark.parametrize("broker_url", ["", "https://broker.example.test"])

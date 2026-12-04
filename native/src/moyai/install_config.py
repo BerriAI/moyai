@@ -122,21 +122,24 @@ def choice(label: str, options: tuple[str, ...], default: str) -> str:
 
 
 def prepare(
-    environment: Mapping[str, str], *, image: str, topology: str, temporal: str, secrets_from_env: bool,
+    environment: Mapping[str, str], *, image: str, temporal: str, secrets_from_env: bool,
 ) -> tuple[dict[str, str], dict | None]:
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/@:-]*", image):
         raise InstallationError("Select the image supplied with the release bundle.")
-    if topology not in {"standalone", "split"} or temporal not in {"external", "bundled"}:
-        raise InstallationError("Choose standalone/split and external/bundled Temporal.")
+    if temporal not in {"external", "bundled"}:
+        raise InstallationError("Choose external or bundled Temporal.")
     values = {name: environment.get(name, default) for name, default in DEFAULTS.items()}
-    values.update(MOYAI_IMAGE=image, MOYAI_INSTALL_TOPOLOGY=topology, MOYAI_TEMPORAL_MODE=temporal)
+    values.update(MOYAI_IMAGE=image, MOYAI_TEMPORAL_MODE=temporal)
+    if "MOYAI_INSTALL_TOPOLOGY" in environment:
+        # Carried only so that asking for the retired single-container layout is refused, not ignored.
+        values["MOYAI_INSTALL_TOPOLOGY"] = environment["MOYAI_INSTALL_TOPOLOGY"]
     name = values["MOYAI_INSTALLATION_ID"]
     values["COMPOSE_PROJECT_NAME"] = environment.get("COMPOSE_PROJECT_NAME") or f"moyai-{name}"
     if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", values["COMPOSE_PROJECT_NAME"]):
         raise InstallationError("COMPOSE_PROJECT_NAME must contain lowercase letters, digits, underscores or hyphens.")
     if not values["MOYAI_PORT"].isdigit() or not 1 <= int(values["MOYAI_PORT"]) <= 65535:
         raise InstallationError("MOYAI_PORT must be a valid TCP port.")
-    files = ["compose.split.yaml" if topology == "split" else "compose.yaml"]
+    files = ["compose.split.yaml"]
     generated_temporal_password = False
     if temporal == "bundled":
         files.append("compose.temporal.yaml")
@@ -158,9 +161,7 @@ def prepare(
     deployment_checks.validate(configuration(configured, new_state(values, configured)))
     overlay = None
     if secrets_from_env:
-        services = ["setup", "app"] if topology == "standalone" else [
-            "setup", "coordinator", "broker", "worker", "api", "activate",
-        ]
+        services = ["setup", "coordinator", "broker", "worker", "api", "activate"]
         if temporal == "bundled":
             services.append("temporal-namespace")
         forwarded = [field for field in SECRETS if field != "MOYAI_TEMPORAL_DATABASE_PASSWORD"]
@@ -220,7 +221,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--directory", type=Path, default=Path.cwd())
     parser.add_argument("--image", required=True)
-    parser.add_argument("--topology", choices=["standalone", "split"])
+    # Accepted so that scripts written when there was a choice keep working.
+    parser.add_argument("--topology", choices=["split"], help=argparse.SUPPRESS)
     parser.add_argument("--temporal", choices=["external", "bundled"])
     parser.add_argument("--from-env", action="store_true", help="Use exported settings without prompting.")
     parser.add_argument("--secrets-from-env", action="store_true", help="Keep credentials in the invoking environment.")
@@ -238,10 +240,6 @@ def main() -> None:
             ):
                 raise InstallationError("The image and installation bundle do not describe the same release.")
         values = {field: os.environ.get(field, default) for field, default in DEFAULTS.items()}
-        topology = args.topology or (
-            os.environ.get("MOYAI_INSTALL_TOPOLOGY", "standalone") if args.from_env
-            else choice("Application topology", ("standalone", "split"), "standalone")
-        )
         temporal = args.temporal or (
             os.environ.get("MOYAI_TEMPORAL_MODE", "external") if args.from_env
             else choice("Temporal", ("bundled", "external"), "bundled")
@@ -264,8 +262,9 @@ def main() -> None:
         values.update(
             MOYAI_BUILD_SHA=build_revision(os.environ),
             COMPOSE_PROJECT_NAME=os.environ.get("COMPOSE_PROJECT_NAME", ""),
+            **{name: os.environ[name] for name in ("MOYAI_INSTALL_TOPOLOGY",) if name in os.environ},
         )
-        configured, overlay = prepare(values, image=args.image, topology=topology, temporal=temporal,
+        configured, overlay = prepare(values, image=args.image, temporal=temporal,
                                       secrets_from_env=args.secrets_from_env)
         write_configuration(directory, configured, overlay)
     except InstallationError as error:

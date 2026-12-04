@@ -8,7 +8,6 @@ import fcntl
 import json
 import os
 import re
-from contextlib import nullcontext
 from pathlib import Path
 from uuid import uuid4
 
@@ -24,7 +23,6 @@ from .deployment_config import (
     configuration,
     new_state,
     read_state,
-    standalone_lock,
     state_path,
     write_state,
 )
@@ -68,12 +66,9 @@ async def initialize_locked(environment: dict[str, str], state: dict | None, val
         await deployment_bootstrap.verify(values, installation=context)
         return {"installation": "verified", "revision": state["revision"], "model_execution": "not_checked"}
     await asyncio.to_thread(deployment_bootstrap.require_empty, values)
-    if values["MOYAI_PRODUCT_MODE"] == "existing":
-        ingress(environment, ready=False)
+    ingress(environment, ready=False)
     state = new_state(environment, values)
     if values.get("MOYAI_TEMPORAL_REQUIRE_IDENTITY") == "true":
-        if values["MOYAI_PRODUCT_MODE"] != "existing":
-            raise InstallationError("Temporal identity initialization requires the split installation.")
         state["temporal_namespace_id"] = str(await deployment_checks.describe_temporal_identity(values))
     values = configuration(environment, state)
     context = installation_context(values, state)
@@ -83,8 +78,6 @@ async def initialize_locked(environment: dict[str, str], state: dict | None, val
         await verify_identity(values, state)
         async with deployment_bootstrap.provision_scope(values, fresh=True, installation=context) as schemas:
             state.update(phase="initialized", schemas=schemas)
-            if values["MOYAI_PRODUCT_MODE"] == "standalone":
-                state["activation_pending"] = False
             write_state(environment, state)
     except BaseException:
         state["phase"] = "failed"
@@ -112,8 +105,6 @@ async def control(
 ) -> dict:
     from .product_drain_cli import DrainCommand, execute
 
-    if values["MOYAI_PRODUCT_MODE"] != "existing":
-        raise InstallationError("Coordinated maintenance commands require the split deployment.")
     context = installation_context(values, state) if state is not None else None
     config = load_product_config(values, installation=context)
     body = DrainCommand(
@@ -345,57 +336,6 @@ async def apply_upgrade(environment: dict[str, str], state: dict, values: dict[s
     return {"upgrade": "prepared", "revision": state["revision"], "execution": "paused"}
 
 
-async def standalone_unsettled(values: dict[str, str]) -> dict[str, int]:
-    from sqlalchemy import func, select
-
-    from .database import Database
-    from .models import Turn
-    from .product_drain import TERMINAL_TURNS, ProductDrainService
-    from .security import Security
-
-    configured = deployment_checks.settings(values)
-    database = Database(configured, Security(configured.master_key))
-    try:
-        async with database.sessions.begin() as session:
-            turns = await session.scalar(select(func.count()).select_from(Turn).where(
-                Turn.status.not_in(TERMINAL_TURNS),
-            ))
-            effects, requests = await ProductDrainService._unsettled(session)
-            return {"turns": turns or 0, "effects": effects, "requests": requests}
-    finally:
-        await database.close()
-
-
-async def standalone_upgrade(
-    args: argparse.Namespace, environment: dict[str, str], state: dict, values: dict[str, str],
-) -> dict:
-    if (
-        values["MOYAI_PRODUCT_MODE"] != "standalone" or state["phase"] != "initialized"
-        or state.get("upgrade") or state["revision"] != args.source_revision
-        or state["revision"] == values["MOYAI_BUILD_SHA"] or state.get("standalone_lock_protocol") != 1
-    ):
-        raise InstallationError("Standalone upgrades require the original stopped installation and a new image revision.")
-    with standalone_lock(environment):
-        async with deployment_bootstrap.installation_lock(values):
-            counts = await standalone_unsettled(values)
-            if any(counts.values()):
-                raise InstallationError(
-                    "Unfinished standalone work remains. Restart the old image and finish or reconcile it before upgrading."
-                )
-            state.update(phase="upgrading", upgrade={
-                "source": state["revision"], "target": values["MOYAI_BUILD_SHA"], "phase": "migrating",
-            })
-            write_state(environment, state)
-            async with deployment_bootstrap.provision_scope(
-                values, fresh=False, installation=installation_context(values, state),
-            ) as schemas:
-                state.update(phase="initialized", revision=values["MOYAI_BUILD_SHA"], schemas=schemas)
-                state["last_upgrade"] = state.pop("upgrade")
-                state["last_upgrade"]["phase"] = "completed"
-                write_state(environment, state)
-    return {"upgrade": "prepared", "revision": state["revision"]}
-
-
 def validate_configuration(environment: dict[str, str]) -> dict:
     state = read_state(environment)
     values = configuration(environment, state)
@@ -417,19 +357,10 @@ async def ready(environment: dict[str, str], state: dict, values: dict[str, str]
     ):
         raise InstallationError("Startup or maintenance is incomplete; inspect setup and activation.")
     await verify_identity(values, state)
-    if values["MOYAI_PRODUCT_MODE"] == "existing":
-        await health(values)
-        status = await control(values, "status", state=state)
-        if status["paused"] or not (state_path(environment).parent / "ingress/ready").is_file():
-            raise InstallationError("The installation has not opened ingress; inspect activation or maintenance.")
-    else:
-        async with httpx.AsyncClient(timeout=10) as client:
-            response = await client.get("http://app:8787/health")
-            response.raise_for_status()
-            body = response.json()
-            expected = {"status": "ok", "engine": "pydantic-ai", "durability": "temporal"}
-            if not isinstance(body, dict) or any(body.get(key) != value for key, value in expected.items()):
-                raise InstallationError("The application did not return its expected health response.")
+    await health(values)
+    status = await control(values, "status", state=state)
+    if status["paused"] or not (state_path(environment).parent / "ingress/ready").is_file():
+        raise InstallationError("The installation has not opened ingress; inspect activation or maintenance.")
     return {
         "installation": "serving", "http": "healthy", "revision": state["revision"],
         "url": values["MOYAI_PUBLIC_URL"], "model_execution": "not_checked",
@@ -488,8 +419,6 @@ async def dispatch(args: argparse.Namespace, environment: dict[str, str]) -> dic
         return await begin_upgrade(args, environment, state, values)
     if args.command == "apply-upgrade":
         return await apply_upgrade(environment, state, values)
-    if args.command == "standalone-upgrade":
-        return await standalone_upgrade(args, environment, state, values)
     if args.command == "recover-setup":
         if state["phase"] not in {"prepared", "failed"} or state["revision"] != values["MOYAI_BUILD_SHA"]:
             raise InstallationError("Setup recovery requires the original failed installation and image.")
@@ -575,9 +504,6 @@ def main() -> None:
     upgrade.add_argument("--revision", required=True)
     upgrade.add_argument("--timeout", type=int, default=900)
     upgrade.add_argument("--require-temporal-identity", action="store_true")
-    offline = commands.add_parser("standalone-upgrade")
-    offline.add_argument("--source-revision", required=True)
-    offline.add_argument("--require-temporal-identity", action="store_true")
     pause = commands.add_parser("pause")
     pause.add_argument("--timeout", type=int, default=900)
     pause.add_argument("--require-temporal-identity", action="store_true")
@@ -586,7 +512,7 @@ def main() -> None:
     checkpoint.add_argument("--recipe", choices=("source", "target"), required=True)
     checkpoint.add_argument("--require-temporal-identity", action="store_true")
     serve = commands.add_parser("serve")
-    serve.add_argument("role", choices=["standalone", "api", "coordinator", "broker", "worker"])
+    serve.add_argument("role", choices=["api", "coordinator", "broker", "worker"])
     serve.add_argument("--require-temporal-identity", action="store_true")
     commands.add_parser("password")
     args = parser.parse_args()
@@ -602,8 +528,6 @@ def main() -> None:
             values = configuration(environment, state, role=args.role)
             if state["revision"] != values["MOYAI_BUILD_SHA"]:
                 raise InstallationError("Use the initialized image revision or the maintenance upgrade procedure.")
-            if (args.role == "standalone") != (values["MOYAI_PRODUCT_MODE"] == "standalone"):
-                raise InstallationError("The selected role does not match the persisted installation topology.")
             context = InstallationContext.from_state(
                 state, revision=values["MOYAI_BUILD_SHA"],
                 require_temporal_identity=(
@@ -613,9 +537,7 @@ def main() -> None:
             context.require_operation("serve")
             config = load_product_config(values, installation=context)
             from .product_start import start_product
-            lock = standalone_lock(environment) if args.role == "standalone" else nullcontext()
-            with lock:
-                start_product(config, host="0.0.0.0", port=8787)
+            start_product(config, host="0.0.0.0", port=8787)
             return
         if args.command in {"validate", "ready", "status", "verify-checkpoint"}:
             # Atomic state-file replacement gives readers a coherent snapshot.
