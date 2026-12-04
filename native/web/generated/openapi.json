@@ -5961,6 +5961,16 @@
             "title": "Kind",
             "type": "string"
           },
+          "pending_question": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PendingRequests"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "revision": {
             "title": "Revision",
             "type": "integer"
@@ -6038,7 +6048,8 @@
           "created_at",
           "state",
           "revision",
-          "snoozed_until"
+          "snoozed_until",
+          "pending_question"
         ],
         "title": "BotInboxItem",
         "type": "object"
@@ -7303,6 +7314,29 @@
           "updated_at"
         ],
         "title": "BotPromiseView",
+        "type": "object"
+      },
+      "BotQuestion": {
+        "description": "A saved question the current requester can answer in this conversation.",
+        "properties": {
+          "can_reply_with_text": {
+            "title": "Can Reply With Text",
+            "type": "boolean"
+          },
+          "pending": {
+            "$ref": "#/components/schemas/PendingRequests"
+          },
+          "turn_id": {
+            "title": "Turn Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "turn_id",
+          "pending",
+          "can_reply_with_text"
+        ],
+        "title": "BotQuestion",
         "type": "object"
       },
       "BotSecretCreate": {
@@ -21830,6 +21864,13 @@
               }
             ]
           },
+          "bot_questions": {
+            "items": {
+              "$ref": "#/components/schemas/BotQuestion"
+            },
+            "title": "Bot Questions",
+            "type": "array"
+          },
           "can_answer": {
             "anyOf": [
               {
@@ -21901,6 +21942,11 @@
             ],
             "title": "Messages"
           },
+          "more_bot_questions": {
+            "default": false,
+            "title": "More Bot Questions",
+            "type": "boolean"
+          },
           "pending": {
             "anyOf": [
               {
@@ -21967,6 +22013,8 @@
         "required": [
           "goal",
           "bot",
+          "bot_questions",
+          "more_bot_questions",
           "session",
           "turns",
           "has_unsettled_effects",

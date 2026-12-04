@@ -11,7 +11,7 @@ const kinds = ["decision", "permission", "review_pr", "merge_pr", "report", "fyi
 function items() {
   return kinds.map((kind, index) => ({
     id: `notice:${index}`, kind, bot_id: "bot-one", bot_name: "Release helper", session_id: `source-${index}`,
-    session_title: `Source ${index}`, turn_id: null, title: `Item ${kind}`, summary: `Evidence for ${kind}.`,
+    session_title: `Source ${index}`, turn_id: null, pending_question: null, title: `Item ${kind}`, summary: `Evidence for ${kind}.`,
     url: kind.endsWith("_pr") ? `https://github.com/example/release/pull/${index}` : null,
     created_at: "2026-11-30T12:00:00Z", state: "open", revision: 0, snoozed_until: null,
   }));
@@ -19,7 +19,7 @@ function items() {
 async function open(t, route = "bots/inbox", width = 1440, theme = "dark") {
   fixture.reset();
   const state = {
-    items: items(), writes: [], reads: [], next: null, error: 0, writeError: 0,
+    items: items(), writes: [], reads: [], answers: [], next: null, error: 0, writeError: 0,
     bot: { id: "bot-one", owner_id: "viewer", name: "Release helper", description: "Follow releases.", avatar: "moyai",
       state: "active", revision: 1, shared: false, can_archive: true, can_manage_usage: true, can_delete: true,
       permissions: { can_use: true, can_configure: true, can_share: true },
@@ -57,6 +57,10 @@ async function open(t, route = "bots/inbox", width = 1440, theme = "dark") {
     return request.fulfill({ json: value });
   }
   await page.route(/\/api\/bot-inbox(?:\?|$)/, inbox);
+  await page.route(/\/api\/sessions\/[^/]+\/answers$/, async request => {
+    state.answers.push({ path: new URL(request.request().url()).pathname, body: request.request().postDataJSON() });
+    return request.fulfill({ status: state.writeError || 200, json: state.writeError ? { detail: "Answer unavailable." } : { ok: true } });
+  });
   await page.goto(`${fixture.base}/#${route}`);
   await page.getByRole("heading", { name: "Needs you", exact: true }).waitFor();
   await page.getByRole("article", { name: "Item decision", exact: true }).waitFor();
@@ -141,20 +145,35 @@ for (const status of [403, 404]) test(`inbox invalidation aborts a pending succe
   assert.equal(state.writes.length, 1, "retrying the read must not replay the mutation");
 });
 
-test("inbox pagination and filters restore through browser history", async t => {
-  const { page, state } = await open(t);
+for (const theme of ["dark", "light"]) for (const width of [1440, 768, 320]) test(`a later inbox page answers its own question and stays settled after a failed refresh at ${width}px in ${theme}`, async t => {
+  const { page, state } = await open(t, "bots/bot-one/inbox?view=all", width, theme);
   state.next = "notice:older";
-  state.older = [{ ...items()[4], id: "notice:old", title: "Earlier report" }];
+  const questions = [{ header: "Choice", question: "Continue this older task?", multi_select: false, options: [{ label: "Yes" }] }];
+  state.older = [{ ...items()[0], id: "notice:old", title: "Earlier question", state: "dismissed", session_id: "older-session", turn_id: "older-turn",
+    pending_question: { calls: [{ tool_call_id: "ask", tool_name: "ask_user_question", args: { questions } }],
+      approvals: [], metadata: {}, questions: [{ id: "ask", questions }] } }];
   await page.getByRole("button", { name: "Refresh inbox" }).click();
   await page.getByRole("link", { name: "Older items" }).click();
-  await page.getByRole("article", { name: "Earlier report" }).waitFor();
+  const row = page.getByRole("article", { name: "Earlier question" }), respond = row.locator("summary");
+  await respond.focus(); await page.keyboard.press("Enter");
+  const custom = row.getByRole("textbox", { name: "Custom answer for Choice", exact: true });
+  await custom.fill("Continue safely."); await respond.click(); await respond.click();
+  assert.equal(await custom.inputValue(), "Continue safely.");
+  state.error = 503; await custom.press("Enter");
+  await page.getByRole("alert").filter({ hasText: "Inbox unavailable." }).waitFor();
+  await respond.click(); await respond.click(); assert.equal(await custom.isDisabled(), true);
+  await row.locator("form").evaluate(form => form.requestSubmit());
+  assert.deepEqual(state.answers.map(({ path, body }) => [path, body.turn_id, body.answers.ask.answers[0].custom_answer]),
+    [["/api/sessions/older-session/answers", "older-turn", "Continue safely."]]);
+  assert.equal(state.reads.at(-1).view, "all"); assert.equal(state.reads.at(-1).before, "notice:older");
   assert.match(page.url(), /before=notice%3Aolder$/);
+  state.error = 0;
   await page.goBack();
   await page.getByRole("article", { name: "Item decision", exact: true }).waitFor();
   assert.equal(state.reads.at(-1).before, undefined);
   state.items = [];
   await page.getByRole("button", { name: "Refresh inbox" }).click();
-  await page.getByRole("heading", { name: "Nothing needs you here" }).waitFor();
+  await page.getByRole("heading", { name: "No items", exact: true }).waitFor();
 });
 
 test("inbox clears protected content on access loss and recovers on retry", async t => {

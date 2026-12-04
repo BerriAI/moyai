@@ -3246,6 +3246,7 @@ export type BotInboxItem = {
      * Kind
      */
     kind: 'decision' | 'permission' | 'review_pr' | 'merge_pr' | 'report' | 'fyi';
+    pending_question: PendingRequests | null;
     /**
      * Revision
      */
@@ -4067,6 +4068,23 @@ export type BotPromiseView = {
      * Version
      */
     version: number;
+};
+
+/**
+ * BotQuestion
+ *
+ * A saved question the current requester can answer in this conversation.
+ */
+export type BotQuestion = {
+    /**
+     * Can Reply With Text
+     */
+    can_reply_with_text: boolean;
+    pending: PendingRequests;
+    /**
+     * Turn Id
+     */
+    turn_id: string;
 };
 
 /**
@@ -12332,6 +12350,10 @@ export type SessionDetail = {
     activity: Array<ToolCallActivity | ToolResultActivity> | null;
     bot: BotConversation | null;
     /**
+     * Bot Questions
+     */
+    bot_questions: Array<BotQuestion>;
+    /**
      * Can Answer
      */
     can_answer: boolean | null;
@@ -12356,6 +12378,10 @@ export type SessionDetail = {
      * Messages
      */
     messages: Array<SessionMessage> | null;
+    /**
+     * More Bot Questions
+     */
+    more_bot_questions: boolean;
     pending: PendingRequests | null;
     /**
      * Question Deadline
@@ -15000,6 +15026,83 @@ export type WorkspaceSubagent = {
 };
 
 /**
+ * BotInbox
+ */
+export type BotInboxWritable = {
+    /**
+     * Items
+     */
+    items: Array<BotInboxItemWritable>;
+    /**
+     * Next Cursor
+     */
+    next_cursor: string | null;
+};
+
+/**
+ * BotInboxItem
+ */
+export type BotInboxItemWritable = {
+    /**
+     * Bot Id
+     */
+    bot_id: string;
+    /**
+     * Bot Name
+     */
+    bot_name: string;
+    /**
+     * Created At
+     */
+    created_at: string;
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Kind
+     */
+    kind: 'decision' | 'permission' | 'review_pr' | 'merge_pr' | 'report' | 'fyi';
+    pending_question: PendingRequestsWritable | null;
+    /**
+     * Revision
+     */
+    revision: number;
+    /**
+     * Session Id
+     */
+    session_id: string;
+    /**
+     * Session Title
+     */
+    session_title: string;
+    /**
+     * Snoozed Until
+     */
+    snoozed_until: string | null;
+    /**
+     * State
+     */
+    state: 'open' | 'snoozed' | 'dismissed';
+    /**
+     * Summary
+     */
+    summary: string;
+    /**
+     * Title
+     */
+    title: string;
+    /**
+     * Turn Id
+     */
+    turn_id: string | null;
+    /**
+     * Url
+     */
+    url: string | null;
+};
+
+/**
  * BotPeerPending
  */
 export type BotPeerPendingWritable = {
@@ -15034,6 +15137,23 @@ export type BotPeerPendingPageWritable = {
      * Next Before
      */
     next_before: string | null;
+};
+
+/**
+ * BotQuestion
+ *
+ * A saved question the current requester can answer in this conversation.
+ */
+export type BotQuestionWritable = {
+    /**
+     * Can Reply With Text
+     */
+    can_reply_with_text: boolean;
+    pending: PendingRequestsWritable;
+    /**
+     * Turn Id
+     */
+    turn_id: string;
 };
 
 /**
@@ -15397,6 +15517,10 @@ export type SessionDetailWritable = {
     activity: Array<ToolCallActivity | ToolResultActivity> | null;
     bot: BotConversation | null;
     /**
+     * Bot Questions
+     */
+    bot_questions: Array<BotQuestionWritable>;
+    /**
      * Can Answer
      */
     can_answer: boolean | null;
@@ -15421,6 +15545,10 @@ export type SessionDetailWritable = {
      * Messages
      */
     messages: Array<SessionMessage> | null;
+    /**
+     * More Bot Questions
+     */
+    more_bot_questions: boolean;
     pending: PendingRequestsWritable | null;
     /**
      * Question Deadline

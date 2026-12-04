@@ -293,6 +293,14 @@ class CredentialRequestRef(ApiView):
     request_id: str
 
 
+class BotQuestion(ApiView):
+    """A saved question the current requester can answer in this conversation."""
+
+    turn_id: str
+    pending: PendingRequests
+    can_reply_with_text: bool
+
+
 class SessionReference(ApiView):
     """The product read adapter's view of a native session (resolve=true)."""
 
@@ -381,6 +389,8 @@ class LiveEvent(RootModel[Annotated[
 class SessionDetail(ApiView):
     goal: GoalView | None = None
     bot: BotConversation | None = None
+    bot_questions: list[BotQuestion] = Field(default_factory=list)
+    more_bot_questions: bool = False
     session: SessionDetailSession
     turns: list[SessionTurn]
     has_unsettled_effects: bool

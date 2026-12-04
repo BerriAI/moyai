@@ -8,6 +8,7 @@ import shutil
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
+from uuid import UUID
 
 import asyncpg
 import pytest
@@ -666,10 +667,29 @@ async def test_completed_deferred_workflow_gets_evidence_based_park_receipt(drai
                 description = await handle.describe()
                 assert description.status == WorkflowExecutionStatus.COMPLETED
                 await service.request(paused=True, expected_generation=1, request_key="pause")
-                assert (await service.status())["state"] == "draining"
+                # All rows tie on created_at. The real workflow's v4 UUID sorts after these IDs.
+                async with drain.first.sessions.begin() as db:
+                    saved = await db.get(Turn, turn.id)
+                    receipts = []
+                    for n in range(100):
+                        identity = str(UUID(int=n))
+                        workflow_id = f"moyai-turn-{identity}"
+                        db.add(Turn(
+                            id=identity, session_id=turn.session_id, actor_id=turn.actor_id,
+                            request_key=identity, request_fingerprint=identity, model=turn.model,
+                            prompt=turn.prompt, status="waiting", created_at=turn.created_at,
+                            result_accepted=True, conversation=saved.conversation, workflow_id=workflow_id,
+                        ))
+                        receipts.append(ProductDrainReceipt(
+                            turn_id=identity, generation=2, workflow_id=workflow_id,
+                            workflow_run_id=identity, boundary="deferred_waiting", phase="parked",
+                        ))
+                    await db.flush()
+                    db.add_all(receipts)
+                assert (await service.status())["counts"]["unsafe_turns"] == 1
                 await service.notify(runtime)
                 state = await service.status()
-                assert state["state"] == "drained" and state["counts"]["parked"] == 1
+                assert state["state"] == "drained" and state["counts"]["parked"] == 101
                 async with product.database.sessions() as db:
                     receipt = await db.get(ProductDrainReceipt, (turn.id, 2))
                     assert receipt.boundary == "deferred_waiting"

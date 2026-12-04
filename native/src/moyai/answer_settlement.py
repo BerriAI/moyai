@@ -158,6 +158,8 @@ class AnswerSettlement:
             result_identity["checkpoint_workspace"] = True
         if deferred and scope.background_delegation:
             result_identity["background_agents"] = scope.background_agents
+        if deferred and scope.bot_questions:
+            result_identity["bot_questions"] = True
         fingerprint = hashlib.sha256(json.dumps(result_identity, sort_keys=True).encode()).hexdigest()
         checkpointing = checkpoint_workspace and bool(workspace and workspace.get("provider") in {"modal", "lambda", "kubernetes"})
         async with self.database.sessions.begin() as db:
@@ -232,6 +234,20 @@ class AnswerSettlement:
             await self.database.dots.saved_checkpoint(db, scope)
             turn.result_accepted = True
             turn.status = "waiting" if deferred and not checkpointing else "saving"
+            if deferred and scope.bot_questions:
+                from .bot_questions import eligible
+                from .questions import pending_questions
+                parking = await eligible(db, scope, pending_questions(self.database, turn))
+                if turn.preparation is not None:
+                    prepared = TypeAdapter(PreparedTurn).validate_json(self.database.security.unseal(turn.preparation))
+                    prepared.scope.bot_questions = parking
+                    if parking:
+                        prepared.checkpoint_waiting = True
+                    turn.preparation = self.database.security.seal(TypeAdapter(PreparedTurn).dump_json(prepared))
+                elif parking:
+                    raise ValueError("A parked question requires its original preparation.")
+                if parking:
+                    turn.status = session.status = "saving"
             completed_agents: set[str] = set()
             if scope.agent_messages:
                 from .agent_messages import acknowledge_mail, receipts
@@ -377,6 +393,9 @@ class AnswerSettlement:
                 session.status = "stopped" if stopped else "waiting"
                 if stopped:
                     session.active_turn = None
+                elif prepared.scope.bot_questions:
+                    from .bot_questions import release
+                    await release(self.database, db, turn, session, prepared.scope)
             return
         turn.status = "completed"
         if session is not None and session.active_turn == turn.id:

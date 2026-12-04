@@ -47,6 +47,7 @@ with workflow.unsafe.imports_passed_through():
         read_agent_mail_v2,
         receipts,
     )
+    from .bot_questions import VERSION as BOT_QUESTIONS_VERSION
     from .computer_keepalive import VERSION as COMPUTER_KEEPALIVE_VERSION
     from .computer_keepalive import Keepalive
     from .continuations.product_continuation_errors import public_preparation_message
@@ -104,6 +105,16 @@ MAINTENANCE_RESTORE = {
     "schedule_to_close_timeout": timedelta(minutes=30),
     "retry_policy": RetryPolicy(maximum_attempts=1),
 }
+
+
+def _bot_questions_enabled(prepared: PreparedTurn, checkpoint_workspace: bool) -> bool:
+    # Recorded preparation gates this marker; ordinary chats and
+    # legacy deferred continuations do not acquire a new patch.
+    return (
+        checkpoint_workspace and prepared.deferred_results is None
+        and prepared.scope.bot is not None and not prepared.scope.delegation_depth
+        and workflow.patched(BOT_QUESTIONS_VERSION)
+    )
 
 
 @workflow.defn(name="MoyaiPydanticTurnV1")
@@ -439,6 +450,8 @@ class TurnWorkflow(PydanticAIWorkflow):
                 )
             if prepared is None:
                 raise ValueError("Turn preparation returned no authorized input.")
+            if resumed is None:
+                prepared.scope.bot_questions = _bot_questions_enabled(prepared, checkpoint_workspace)
             if prepared.scope.discovery and resumed is None and workflow.patched(DOT_SYNC_VERSION):
                 sync_activity = "moyai_dot_sync_input_v1"
                 if workflow.patched(DOT_CALENDAR_SYNC_VERSION):
