@@ -28,7 +28,7 @@ from .security import Security
 if TYPE_CHECKING:
     from .product_connections import ProductConnections
 
-SERVICES: dict[
+HOSTED_MCP_SERVICES: dict[
     str, type[GitHub[RunScope] | Linear[RunScope] | Notion[RunScope] | Slack[RunScope]]
 ] = {
     "github": GitHub, "linear": Linear, "notion": Notion, "slack": Slack,
@@ -45,6 +45,18 @@ class SelectedConnection:
         return f"{self.grant.kind}_{self.grant.id[:8]}"
 
     @property
+    def optional_mcp(self) -> bool:
+        """Static-token MCP leaves own their listing/call connection contexts.
+
+        The hosted registry contains only Harness capabilities with that contract.
+        """
+        return (
+            (self.grant.kind == "mcp" or self.grant.kind in HOSTED_MCP_SERVICES)
+            and self.policy.product is None
+            and not self.policy.oauth
+        )
+
+    @property
     def shared_github(self) -> bool:
         return self.grant.kind == "github" and self.policy.product is not None
 
@@ -55,7 +67,7 @@ def selected_connections(scope: RunScope) -> tuple[SelectedConnection, ...]:
         for grant in sorted(scope.grants, key=lambda item: item.id)
     )
     if any(
-        item.grant.kind not in SERVICES
+        item.grant.kind not in HOSTED_MCP_SERVICES
         and item.grant.kind not in {"mcp", "litellm"}
         and not (
             item.grant.kind in {"gmail", "google_calendar"} and item.policy.oauth
@@ -201,7 +213,7 @@ def connection_tools(security: Security, *, read_only: bool = False) -> Toolset[
             credential = security.unseal(grant.credential).decode()
             if credential.strip().lower() == "oauth":
                 raise ValueError("Server connections require a token; interactive OAuth is not supported here.")
-            native = SERVICES[grant.kind](
+            native = HOSTED_MCP_SERVICES[grant.kind](
                 id=f"connection_{grant.id}", auth=credential, read_only=grant.read_only,
                 include_instructions=False,
             ).get_toolset()
@@ -223,7 +235,7 @@ def connection_tools(security: Security, *, read_only: bool = False) -> Toolset[
             .prefixed(connection.prefix)
             .defer_loading()
         )
-        if grant.kind == "mcp" and not policy.oauth:
+        if connection.optional_mcp:
             from .mcp_remote import OptionalMCPToolset
 
             return OptionalMCPToolset(scoped_tools, grant.id, connection.prefix, authorize)
@@ -288,7 +300,8 @@ def connection_tools(security: Security, *, read_only: bool = False) -> Toolset[
             )
         catalog_type = (
             MCPConnectionCatalogToolset if any(
-                grant.kind in {"mcp", "litellm"} or grant.policy.get("oauth") for grant in ctx.deps.grants
+                connection.optional_mcp or connection.grant.kind == "litellm" or connection.policy.oauth
+                for connection in selected_connections(ctx.deps)
             )
             else CatalogToolset
         )
@@ -303,7 +316,7 @@ def connection_tools(security: Security, *, read_only: bool = False) -> Toolset[
             from .runtime import current
 
             for connection in selected_connections(ctx.deps):
-                if connection.grant.kind == "mcp" and connection.grant.id == unavailable:
+                if connection.optional_mcp and connection.grant.id == unavailable:
                     async def authorize() -> None:
                         await current().database.authorize_scope(ctx.deps)
 
