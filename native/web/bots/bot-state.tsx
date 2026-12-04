@@ -12,24 +12,40 @@ export function useBotRead<T>(
 ) {
   const loader = useRef(read)
   loader.current = read
+  const cancel = useRef<(() => void) | undefined>(undefined)
   const [version, setVersion] = useState(0)
   const [state, setState] = useState<{ key: string; data?: T; error?: string; status?: number }>({ key })
-  useEffect(() => pollVisible(async signal => {
-    const data = await loader.current(signal)
-    if (!signal.aborted) setState({ key, data })
-  }, () => pollMs, error => setState(previous => ({
-    key,
-    data: clearOnError || (error instanceof ApiError && [401, 403, 404].includes(error.status))
-      ? undefined : previous.key === key ? previous.data : undefined,
-    error: message(error),
-    status: error instanceof ApiError ? error.status : undefined,
-  }))), [key, version, clearOnError, pollMs])
+  useEffect(() => {
+    const auth = csrfToken()
+    const stop = pollVisible(async signal => {
+      const data = await loader.current(signal)
+      if (!signal.aborted && auth === csrfToken()) setState({ key, data })
+    }, () => pollMs, error => {
+      if (auth === csrfToken()) setState(previous => ({
+        key,
+        data: clearOnError || (error instanceof ApiError && [401, 403, 404].includes(error.status))
+          ? undefined : previous.key === key ? previous.data : undefined,
+        error: message(error),
+        status: error instanceof ApiError ? error.status : undefined,
+      }))
+    })
+    cancel.current = stop
+    return () => { stop(); if (cancel.current === stop) cancel.current = undefined }
+  }, [key, version, clearOnError, pollMs])
+  const invalidate = () => {
+    // The poller's cleanup aborts in-flight reads even when clear keeps the same key.
+    cancel.current?.()
+    cancel.current = undefined
+  }
   return {
     data: state.key === key ? state.data : undefined,
     error: state.key === key ? state.error : undefined,
     status: state.key === key ? state.status : undefined,
-    refresh: () => setVersion(value => value + 1),
-    clear: () => setState({ key, error: "Your access changed. Refresh to check your permissions.", status: 403 }),
+    refresh: () => { invalidate(); setVersion(value => value + 1) },
+    clear: () => {
+      invalidate()
+      setState({ key, error: "Your access changed. Refresh to check your permissions.", status: 403 })
+    },
   }
 }
 
