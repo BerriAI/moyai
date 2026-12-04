@@ -42,6 +42,7 @@ from .agent_messages import AgentMessages, receipts, watch
 from .bot_task_contracts import BotTaskAssignment
 from .contracts import NewMessage, RunScope
 from .delegation_authority import DelegatedAuthority
+from .delegation_limits import MAX_DEPTH
 from .delegation_models import DelegatedSession, DelegatedTurn
 from .input_identity import input_identity
 from .models import Event, Message, Session, Turn, TurnImage, User, new_id
@@ -53,7 +54,6 @@ VERSION = "moyai-interactive-delegation-v1"
 BACKGROUND_VERSION = "moyai-background-delegation-v1"
 BACKGROUND_TOOLS = {"spawn_agent", "wait_agent"}
 MESSAGE_TOOLS = {"send_message"}
-MAX_DEPTH = 2  # Like Coder: root, child, grandchild.
 BUSY = ("queued", "starting", "running", "saving", "steering", "signal_sent", "accepted")
 
 

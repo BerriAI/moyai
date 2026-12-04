@@ -69,10 +69,11 @@ if __name__ == "__main__":
     parser.add_argument("--architecture", choices=ARCHITECTURES, default="arm64")
     parser.add_argument("--distribution", choices=["ubuntu", "debian"], default="ubuntu")
     parser.add_argument("--user", choices=["nonroot", "root"], default="nonroot")
+    parser.add_argument("--guest-agent", action="store_true", help="Include the disabled-by-default L4 guest runner")
     args = parser.parse_args()
     if args.create and (not args.bucket or not args.build_role_arn):
         parser.error("--create requires --bucket and --build-role-arn")
-    image = WorkspaceImage(distribution=args.distribution, user=args.user)
+    image = WorkspaceImage(distribution=args.distribution, user=args.user, guest_agent=args.guest_agent)
     digest = package(args.output, image)
     print(json.dumps({
         "package": str(args.output), "sha256": digest, "architecture": args.architecture,

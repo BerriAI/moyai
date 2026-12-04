@@ -2005,6 +2005,11 @@ dev = [
     { name = "pytest-split" },
     { name = "ruff" },
 ]
+guest = [
+    { name = "httpx2" },
+    { name = "pydantic-ai-harness", extra = ["temporal"] },
+    { name = "pydantic-ai-slim", extra = ["temporal"] },
+]
 
 [package.metadata]
 requires-dist = [
@@ -2057,6 +2062,11 @@ dev = [
     { name = "pytest-asyncio", specifier = ">=1" },
     { name = "pytest-split", specifier = ">=0.11,<0.12" },
     { name = "ruff", specifier = ">=0.14" },
+]
+guest = [
+    { name = "httpx2" },
+    { name = "pydantic-ai-harness", extras = ["temporal"] },
+    { name = "pydantic-ai-slim", extras = ["temporal"] },
 ]
 
 [[package]]
