@@ -413,7 +413,11 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, for
   const sendBlocked = Boolean(readOnlyChat || (isBot && !botConversation?.can_send))
   const [traceBusy, setTraceBusy] = useState(false)
   const [traceError, setTraceError] = useState("")
-  const [draft, setDraft] = useState("")
+  const [{ text: draft, replyTo: draftQuestion }, setComposerDraft] = useState<{ text: string; replyTo?: string }>({ text: "" })
+  function setDraft(text: string, pendingQuestion?: string) {
+    if (!text) lastRequest.current = null
+    setComposerDraft(previous => !text ? { text } : { text, replyTo: previous.text ? previous.replyTo : pendingQuestion })
+  }
   const [answeredRequest, setAnsweredRequest] = useState<string | null>(null)
   const [swarmSpace, setSwarmSpace] = useState<boolean | null>(null)
   const [goalMode, setGoalMode] = useState(false)
@@ -571,7 +575,11 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, for
       transcript.current?.querySelector(".browser-login-request")?.scrollIntoView({ block: "end" }))
     return () => cancelAnimationFrame(frame)
   }, [id, active?.id, browserLoginIds, canResolveInput, visible, requestAnswered, sideMode])
-  const answeringQuestion = Boolean(view?.session.status === "waiting" && view.can_reply_with_text && active && !requestAnswered && pictures.files.length === 0)
+  const pendingQuestion = view?.session.status === "waiting" && view.can_reply_with_text && !requestAnswered ? active?.id : undefined
+  const currentQuestion = pictures.files.length ? undefined : pendingQuestion
+  // Polling may replace the pending question while the user is typing or retrying a lost response.
+  const composerQuestion = isBot && draft ? draftQuestion : currentQuestion
+  const answeringQuestion = Boolean(composerQuestion)
   useEffect(() => {
     followWork()
   }, [liveText, followWork])
@@ -609,7 +617,7 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, for
     }
   }
 
-  async function send(promptOverride?: string) {
+  async function send(promptOverride?: string, intent: "default" | "new-message" = "default") {
     if (submitting.current || goalSending.current || sendBlocked) return
     const input = promptOverride ?? (editing ? editText : draft)
     const prompt = !editing && goalMode && input.trim() ? `/goal --budget none ${input}` : input
@@ -646,16 +654,19 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, for
       return
     }
     if ((!prompt.trim() && !pictures.files.length) || busy || pictures.uploading || pictures.hasErrors || accountBlocked) return
+    const replyTo = intent === "new-message" ? undefined : composerQuestion
+    if (replyTo && pictures.files.length) { setError("Remove the attachments to answer, or queue this as a separate message."); return }
+    if (intent === "new-message") setComposerDraft({ text: input })
     submitting.current = true
     setBusy(true); setSending(true); setError("")
     const attachments = pictures.readyFiles
     const body = {
       prompt, attachments: attachments.map(file => file.id),
       ...(!isBot ? {
-        model: answeringQuestion ? active?.model ?? model : model, mode,
-        connections: answeringQuestion ? active?.connections ?? sendAccounts : sendAccounts,
-        ...(answeringQuestion ? { reply_to: active?.id } : {}),
+        model: replyTo ? active?.model ?? model : model, mode,
+        connections: replyTo ? active?.connections ?? sendAccounts : sendAccounts,
       } : {}),
+      ...(replyTo ? { reply_to: replyTo } : {}),
     }
     const serialized = JSON.stringify([id, auth, body])
     if (lastRequest.current?.payload !== serialized) lastRequest.current = { payload: serialized, key: crypto.randomUUID() }
@@ -848,9 +859,16 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, for
             {notice.key === "history" && <Button type="button" size="sm" variant="ghost" disabled={historyState.loading} onClick={() => void reloadAfterAction()}>Retry history</Button>}
             <Button type="button" size="sm" variant="ghost" onClick={notice.clear}>Dismiss</Button>
           </div>)}
-          {answeringQuestion && <p className="question-reply-hint">Your reply will answer the pending question.</p>}
+          {answeringQuestion && <p className="question-reply-hint">{composerQuestion === pendingQuestion
+            ? "Your reply will answer the pending question."
+            : "This draft is for an earlier question. Retry that answer or queue it as a separate message."}{" "}
+            {isBot && !editing && <Button type="button" size="sm" variant="ghost" disabled={busy || sendBlocked || !draft.trim()}
+              onClick={() => void send(undefined, "new-message")}>Queue as a separate message</Button>}
+          </p>}
           {requestAnswered && <p className="question-reply-hint">Your answer was sent. You can send a follow-up.</p>}
-          {session.status === "waiting" && view.can_answer && !answeringQuestion && !requestAnswered && <p className="notice">Resolve the requests above to continue. New messages will be queued.</p>}
+          {session.status === "waiting" && view.can_answer && !answeringQuestion && !requestAnswered && <p className="notice">{isBot && pendingQuestion && draft
+            ? "This draft will be queued as a separate message. You can answer the question above."
+            : "Resolve the requests above to continue. New messages will be queued."}</p>}
           {queued.length > 0 && <div className="queued-messages" aria-label="Queued messages">{queued.map(message => <div className="queued-message" key={message.id}>
             <span><small>Queued after the current task</small><span>{message.content ? message.source === "slack" ? <SlackMessage content={message.content} mentions={message.slack_mentions} /> : <SkillMessage content={message.content} /> : "File message"}</span></span>
             {!isBot && !readOnlyChat && <><Button type="button" size="sm" variant="ghost" disabled={busy || Boolean(editing)} onClick={() => void sendNow(message.turn_id)}>Send now</Button>
@@ -869,7 +887,7 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, for
           <div className="composer">
             <div className="composer-entry">
               <AttachmentPreviews files={editing ? editing.attachments ?? [] : pictures.files} remove={editing || busy ? undefined : pictures.remove} retry={editing || busy ? undefined : pictures.retry} draft />
-              <SkillComposer ref={composerInput} focusRequest={composerFocus} suggestions={!isBot} allowGoals={!session.chat_role} onGoalSelect={editing || isBot || session.chat_role ? undefined : () => { setGoalMode(true); setDraft("") }} value={editing ? editText : draft} onChange={editing ? setEditText : setDraft} onSend={prompt => void send(prompt)} shared={session.visibility !== "private"} sessionId={id} disabled={busy || sendBlocked} placeholder={goalMode && !editing ? view.goal ? "Describe a goal to replace the current one…" : "Describe a goal to keep pursuing…" : answeringQuestion ? "Type your answer to the pending question…" : bot ? `Message ${bot.name}…` : "Ask Moyai to help with your work…"} onPaste={editing || sendBlocked ? undefined : pictures.paste} />
+              <SkillComposer ref={composerInput} focusRequest={composerFocus} suggestions={!isBot} allowGoals={!session.chat_role} onGoalSelect={editing || isBot || session.chat_role ? undefined : () => { setGoalMode(true); setDraft("") }} value={editing ? editText : draft} onChange={editing ? setEditText : text => setDraft(text, isBot ? currentQuestion : undefined)} onSend={prompt => void send(prompt)} shared={session.visibility !== "private"} sessionId={id} disabled={busy || sendBlocked} placeholder={goalMode && !editing ? view.goal ? "Describe a goal to replace the current one…" : "Describe a goal to keep pursuing…" : answeringQuestion ? "Type your answer to the pending question…" : bot ? `Message ${bot.name}…` : "Ask Moyai to help with your work…"} onPaste={editing || sendBlocked ? undefined : pictures.paste} />
               <div className="send-actions">
                 <Button type="submit" size={editing ? "sm" : "icon"} aria-label={editing ? "Save queued message" : answeringQuestion ? "Answer question" : "Send message"} disabled={(editing ? !editText.trim() : !draft.trim() && (goalMode || !pictures.files.length)) || busy || sendBlocked || (!editing && (pictures.uploading || pictures.hasErrors || accountBlocked))}>{editing ? <><Check className="composer-save-icon" /><span className="composer-optional-label">Save message</span></> : <Send size={16} />}</Button>
               </div>
