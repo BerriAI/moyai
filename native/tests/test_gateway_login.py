@@ -53,6 +53,7 @@ class Gateway:
         self.challenge = ""
         self.issued = 0
         self.refuse_token = False
+        self.down = False
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
@@ -70,6 +71,8 @@ class Gateway:
             return httpx.Response(200, json={})
         assert path == "/token" and form["client_id"] == "client-1" and form["resource"] == GATEWAY
         self.keys.append(opened_proof(request, "POST", GATEWAY + "/token"))
+        if self.down:
+            return httpx.Response(503, json={"error": "temporarily_unavailable"})
         if self.refuse_token:
             return httpx.Response(400, json={"error": "invalid_grant"})
         if form["grant_type"] == "authorization_code":
@@ -187,10 +190,16 @@ async def test_an_expiring_credential_is_renewed_with_the_same_key_before_the_mo
     renewed, saved = await saved_credential(runtime)
     assert (renewed.revision, saved["refresh_token"]) == (row.revision + 1, "refresh-2")
 
+    gateway.down = True
+    with pytest.raises(httpx.HTTPStatusError):
+        await model_request(runtime, row.user_id)
+    gateway.down = False
+    assert (await model_request(runtime, row.user_id)).headers["authorization"] == "DPoP access-3"
+
     gateway.refuse_token = True
     with pytest.raises(PermissionError, match=SIGN_IN_AGAIN):
         await model_request(runtime, row.user_id)
-    assert (await saved_credential(runtime))[1]["refresh_token"] == "refresh-2"
+    assert (await saved_credential(runtime))[1]["refresh_token"] == "refresh-3"
 
 
 async def test_a_gateway_that_issues_an_unbound_credential_gets_a_plain_bearer_token(runtime, gateway):

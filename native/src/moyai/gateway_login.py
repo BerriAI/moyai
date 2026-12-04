@@ -102,7 +102,8 @@ async def authorize_request(request: Any, database: Database, actor_id: str) -> 
     """Send this model request as the person who signed in through the gateway, when they did.
 
     Anyone else keeps the deployment key. Someone who signed in through the gateway never falls back
-    to it: once they sign out, or their credential cannot be renewed, their model requests fail.
+    to it: once they sign out, or the gateway refuses to renew their credential, their model requests
+    fail. A gateway that is unreachable or answers 5xx fails this attempt only, for the caller to retry.
     """
     async with database.sessions.begin() as db:
         row = await db.get(GatewayCredential, actor_id, with_for_update=True)
@@ -116,7 +117,12 @@ async def authorize_request(request: Any, database: Database, actor_id: str) -> 
                 saved = await _grant(database, saved, {
                     "grant_type": "refresh_token", "refresh_token": saved["refresh_token"],
                 })
-            except (httpx.HTTPError, ValueError, KeyError, TypeError):
+            except httpx.HTTPStatusError as refused:
+                # A gateway that is down keeps the grant; only a refusal means signing in again.
+                if refused.response.status_code >= 500:
+                    raise
+                raise PermissionError(SIGN_IN_AGAIN) from None
+            except (ValueError, KeyError, TypeError):
                 raise PermissionError(SIGN_IN_AGAIN) from None
             row.encrypted, row.revision = database.security.seal(saved), row.revision + 1
     token = saved["access_token"]
