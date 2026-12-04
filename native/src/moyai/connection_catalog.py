@@ -230,15 +230,26 @@ class CatalogToolset(AbstractToolset[RunScope]):
     async def get_tool_for_tool_def(
         self, tool_def: ToolDefinition, ctx: RunContext[RunScope],
     ) -> ToolsetTool[RunScope]:
+        from .effects import EFFECT_RESULTS_VERSION, with_effect_result
+
         current = (await self._live(ctx, tool_def.name, tool_def)).get(tool_def.name)
-        if current is None or (
-            current.tool_def.parameters_json_schema != tool_def.parameters_json_schema
-            or current.tool_def.kind != tool_def.kind
-            or current.tool_def.metadata != tool_def.metadata
-        ):
-            self.catalog.discard(self.key)
-            raise ToolFailed("The connection's tool definition changed. Discover its tools again before retrying.")
-        return current
+        if current is not None:
+            live = current.tool_def
+            # Workflow preparation adds this marker after discovery. Reapply the
+            # same rule when the saved definition belongs to a marked history.
+            if (
+                (tool_def.metadata or {}).get(EFFECT_RESULTS_VERSION) is True
+                and EFFECT_RESULTS_VERSION not in (live.metadata or {})
+            ):
+                live = with_effect_result(live)
+            if (
+                live.parameters_json_schema == tool_def.parameters_json_schema
+                and live.kind == tool_def.kind
+                and live.metadata == tool_def.metadata
+            ):
+                return current
+        self.catalog.discard(self.key)
+        raise ToolFailed("The connection's tool definition changed. Discover its tools again before retrying.")
 
     async def call_tool(
         self, name: str, tool_args: dict[str, Any], ctx: RunContext[RunScope], tool: ToolsetTool[RunScope],
