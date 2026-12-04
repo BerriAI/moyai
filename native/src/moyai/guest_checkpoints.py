@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter
 from pydantic_ai.workspaces import WorkspaceRef
 from sqlalchemy import select
 
+from .continuations.product_continuation_errors import preparation_blocked
 from .contracts import RunScope
 from .guest_contracts import GUEST_PROTOCOL, GuestOperationConflict
 from .guest_models import GuestNamespace, GuestOperation, GuestRun
@@ -126,7 +127,13 @@ class GuestCheckpoints:
         # pinned image. Never hold a database lock during that external work.
         files = await snapshot(frontier.workspace)
         async with self.database.sessions.begin() as db:
-            if await self._frontier(db, scope) != frontier:
+            current = await self._frontier(db, scope)
+            if current != frontier:
+                # A human can claim *and release* the computer during the upload.
+                # Skip these files just as for a currently held lease. The live
+                # turn may keep reasoning only if every other binding still matches.
+                if current.model_copy(update={"revision": frontier.revision}) == frontier:
+                    raise preparation_blocked("workspace_in_use")
                 raise GuestOperationConflict()
             saved = await self._saved(db, frontier)
             if saved is None:

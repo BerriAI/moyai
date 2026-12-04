@@ -3,17 +3,18 @@ from dataclasses import replace
 
 import pytest
 from pydantic_ai.messages import ModelResponse, ToolCallPart, ToolReturnPart
-from sqlalchemy import select, update
+from sqlalchemy import select
 from temporalio.exceptions import ApplicationError
 from test_guest_execution import start
 
+from moyai.computer import lease
 from moyai.effects import EffectReceipts
 from moyai.guest_checkpoints import GuestCheckpoints
 from moyai.guest_contracts import GuestOperationConflict
 from moyai.guest_models import GuestNamespace
 from moyai.guest_tool_receipts import GuestToolReceipt
 from moyai.maintenance_workspace import wait_reason
-from moyai.models import Event, Session, new_id
+from moyai.models import Event, new_id
 
 
 @pytest.fixture
@@ -62,21 +63,27 @@ async def test_changed_authority_while_snapshot_uploads_cannot_publish(runtime, 
     async def snapshot(_):
         if change == "stop":
             await runtime.database.stop(actor, scope.session_id)
+        elif change == "human_revision":
+            client = new_id()
+            await lease(runtime, scope.session_id, actor, "claim", client)
+            await lease(runtime, scope.session_id, actor, "release", client)
         else:
             async with runtime.database.sessions.begin() as db:
-                if change == "human_revision":
-                    await db.execute(update(Session).where(Session.id == scope.session_id)
-                                     .values(revision=Session.revision + 1))
+                namespace = await db.get(GuestNamespace, scope.guest.execution_id)
+                if change == "namespace_deleted":
+                    namespace.namespace_deleted_at = "2026-01-01T00:00:00+00:00"
                 else:
-                    namespace = await db.get(GuestNamespace, scope.guest.execution_id)
-                    if change == "namespace_deleted":
-                        namespace.namespace_deleted_at = "2026-01-01T00:00:00+00:00"
-                    else:
-                        namespace.namespace_id = new_id()
+                    namespace.namespace_id = new_id()
         return "stale-files"
 
-    with pytest.raises(PermissionError):
-        await points.capture(scope, snapshot)
+    if change == "human_revision":
+        with pytest.raises(ApplicationError) as error:
+            await points.capture(scope, snapshot)
+        assert wait_reason(error.value) == "workspace_in_use"
+        await runtime.database.authorize_scope(scope)
+    else:
+        with pytest.raises(PermissionError):
+            await points.capture(scope, snapshot)
     async with runtime.database.sessions() as db:
         assert await db.scalar(select(Event.id).where(Event.kind == "guest_workspace_boundary")) is None
 
