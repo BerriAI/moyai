@@ -18,10 +18,14 @@ RUN python -m playwright install --with-deps chromium && \
     python -c "from playwright.sync_api import sync_playwright; import os; p=sync_playwright().start(); os.symlink(p.chromium.executable_path, '/usr/local/bin/chromium')" && \
     rm -rf /var/lib/apt/lists/*
 COPY skills /opt/moyai/skills
-COPY desktop.py browser_guest.py browser_driver.py ocu_guest.py /opt/moyai/
+COPY desktop.py browser_guest.py browser_driver.py ocu_guest.py desktop.version /opt/moyai/
+RUN mkdir -p /opt/moyai/desktop-bundles && ln -s .. "/opt/moyai/desktop-bundles/$(cat /opt/moyai/desktop.version)"
 RUN groupadd --gid 10001 moyai && useradd --uid 10001 --gid 10001 --create-home --shell /bin/bash moyai && \
     install -d -o ${WORKSPACE_USER} -g ${WORKSPACE_USER} -m 0700 /workspace /var/lib/moyai-runtime /run/moyai
 ENV DISPLAY=:99 DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/moyai-native-desktop/dbus XDG_RUNTIME_DIR=/tmp/moyai-xdg NO_AT_BRIDGE=0 GTK_A11Y=always
+# podman import carries the filesystem, not OCI image configuration. Export
+# only the desktop runtime settings; never inherit the supervisor environment.
+RUN python -c "import os; keys='PATH DISPLAY DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR NO_AT_BRIDGE GTK_A11Y PLAYWRIGHT_BROWSERS_PATH'.split(); print('\n'.join(k+'='+os.environ[k] for k in keys))" > /etc/moyai-desktop.env
 
 FROM node-runtime AS workspace-export
 RUN --mount=type=bind,from=workspace-runtime,source=/,target=/mnt/workspace,ro \
@@ -36,6 +40,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends podman slirp4ne
     install -d -m 0700 /workspace /var/lib/moyai-runtime && \
     install -d -o root -g agent -m 0710 /run/moyai
 COPY --from=workspace-export /workspace.tar.gz /opt/moyai-workspace.tar.gz
+COPY --from=workspace-runtime /etc/moyai-desktop.env /etc/moyai-desktop.env
 
 FROM ${RUNTIME_STAGE}
 ARG WORKSPACE_USER

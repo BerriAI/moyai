@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from moyai.coding_image import node_install_script
+from moyai.desktop_bundle import read_bundle, revision
 from moyai.guest_contracts import GUEST_PROTOCOL
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -49,8 +50,9 @@ class WorkspaceImage:
         files = {"install-node.sh": node_install_script().encode()}
         for name in ("service.py", "checkpoint.py", "workspace_runtime.py"):
             files[name] = (ROOT / "native/lambda_guest" / name).read_bytes()
-        for name in ("desktop.py", "browser_guest.py", "browser_driver.py", "ocu_guest.py"):
-            files[name] = (ROOT / "native" / name).read_bytes()
+        desktop = read_bundle(ROOT / "native")
+        files.update(desktop)
+        files["desktop.version"] = revision(desktop).encode("ascii")
         for name in ("package.json", "package-lock.json"):
             files["tools/" + name] = (ROOT / "native/src/moyai/tools" / name).read_bytes()
         for path in sorted((ROOT / "native/skills").rglob("*")):

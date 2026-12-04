@@ -51,6 +51,7 @@ class PodmanWorkspace:
                 "create", "--name", CONTAINER, "--hostname", "moyai", "--pull=never",
                 "--userns=auto:size=65536", "--cgroups=disabled", "--http-proxy=false",
                 "--network=slirp4netns:allow_host_loopback=false", "--security-opt=no-new-privileges",
+                "--env-file", "/etc/moyai-desktop.env", "--env", f"HOME={'/root' if self.uid == 0 else '/home/moyai'}",
                 "--user", str(self.uid), "--workdir=/workspace", IMAGE, "/usr/bin/sleep", "infinity",
                 timeout=600, image_setup=True,
             )

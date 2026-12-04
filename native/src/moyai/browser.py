@@ -147,9 +147,9 @@ async def agent_request(
         await database.authorize_scope(scope)
         reference = workspace.ref
         if reference is None or reference.provider not in (
-            {"modal", "lambda", "kubernetes"} if surface == "desktop" else {"modal"}
+            {"modal", "lambda", "kubernetes"} if surface == "desktop" else {"modal", "lambda"}
         ):
-            raise BrowserNotDispatched("The shared browser requires this conversation's live Modal workspace.")
+            raise BrowserNotDispatched("The shared browser requires a supported live conversation computer.")
         await database.save_workspace_reference(scope, TypeAdapter(WorkspaceRef).dump_python(reference, mode="json"))
         async with database.sessions() as db:
             desktop = await db.get(ComputerDesktop, scope.session_id)
@@ -235,7 +235,7 @@ def browser_capability(database: Database) -> Capability[RunScope]:
         return browser_result("completed", value)
 
     async def browser_open(ctx: RunContext[RunScope], url: str, new_tab: bool = True) -> ToolReturn:
-        """Open HTTP(S) in the user's shared visible Chromium in this Modal workspace.
+        """Open HTTP(S) in the user's shared visible Chromium in this workspace.
 
         Starts the desktop if needed. Returns stable tab IDs. A person's human
         control lease blocks this write; keep working on unrelated code/chat.
