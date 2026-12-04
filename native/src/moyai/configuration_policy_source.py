@@ -90,6 +90,7 @@ NATIVE_REFERENCES = "lambda_profile lambda_execution_role_arn"
 NATIVE_PUBLIC = """
 data_dir database_pool_size product_mode database_schema native_schema_mode administrator
 bot_web_queue_limit bot_web_sender_queue_limit
+bot_active_child_limit bot_parent_active_child_limit
 guest_execution_enabled
 gateway_url trace_endpoint trace_include_content customer_org_alias default_model model_catalog
 mcp_allowed_origins temporal_address temporal_namespace temporal_queue worker_deployment

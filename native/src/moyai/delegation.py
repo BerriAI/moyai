@@ -33,12 +33,13 @@ from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.output import OutputContext
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from temporalio import workflow
 
 from .agent_messages import VERSION as MESSAGES_VERSION
 from .agent_messages import AgentMessages, receipts, watch
+from .bot_execution_models import BotSession
 from .bot_task_contracts import BotTaskAssignment
 from .contracts import NewMessage, RunScope
 from .delegation_authority import DelegatedAuthority
@@ -188,6 +189,26 @@ class DelegationService:
         await self.database.allowed_session(db, source, actor)
         return True
 
+    async def _check_bot_child_capacity(self, db: AsyncSession, bot_id: str, parent_turn_id: str) -> None:
+        settings = self.database.settings
+        # Count active assignments, including their answer continuations. Later
+        # human follow-ups in the same child session are independent work.
+        active = (
+            select(DelegatedSession.session_id, DelegatedSession.parent_turn_id)
+            .join(BotSession, BotSession.session_id == DelegatedSession.session_id)
+            .join(DelegatedTurn, DelegatedTurn.session_id == DelegatedSession.session_id)
+            .join(Turn, Turn.id == DelegatedTurn.turn_id)
+            .where(BotSession.bot_id == bot_id, Turn.status.in_(BUSY))
+            .distinct().limit(settings.bot_active_child_limit).subquery()
+        )
+        total, siblings = (await db.execute(select(
+            func.count(), func.count().filter(active.c.parent_turn_id == parent_turn_id)
+        ).select_from(active))).one()
+        if total >= settings.bot_active_child_limit:
+            raise HTTPException(429, "This bot has reached its active child limit. Wait for a child to finish before delegating more work.")
+        if siblings >= settings.bot_parent_active_child_limit:
+            raise HTTPException(429, "This task has reached its active child limit. Wait for one of its children to finish before delegating more work.")
+
     async def start(
         self, scope: RunScope, call_id: str, task: str, *, input_id: str | None = None,
         messages: list[ModelMessage] | None = None,
@@ -257,6 +278,8 @@ class DelegationService:
             depth = ancestry.depth + 1 if ancestry else 1
             if depth > MAX_DEPTH or scope.swarm_id:
                 raise PermissionError("This conversation cannot delegate another level of work.")
+            if scope.bot is not None:
+                await self._check_bot_child_capacity(db, scope.bot.bot_id, scope.turn_id)
             current = await database.scope_grants(db, scope, parent)
             if current != scope.grants:
                 raise PermissionError("Connection access changed before delegation.")
