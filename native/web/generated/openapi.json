@@ -5745,10 +5745,49 @@
           }
         },
         "required": [
-          "request_key",
-          "name"
+          "name",
+          "request_key"
         ],
         "title": "BotCreate",
+        "type": "object"
+      },
+      "BotDefinition": {
+        "additionalProperties": false,
+        "properties": {
+          "avatar": {
+            "default": "moyai",
+            "enum": [
+              "moyai",
+              "spark",
+              "code",
+              "compass"
+            ],
+            "title": "Avatar",
+            "type": "string"
+          },
+          "description": {
+            "default": "",
+            "maxLength": 1000,
+            "title": "Description",
+            "type": "string"
+          },
+          "instructions": {
+            "default": "",
+            "maxLength": 32000,
+            "title": "Instructions",
+            "type": "string"
+          },
+          "name": {
+            "maxLength": 100,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "title": "BotDefinition",
         "type": "object"
       },
       "BotDelete": {
@@ -8929,8 +8968,8 @@
           }
         },
         "required": [
-          "request_key",
           "name",
+          "request_key",
           "token"
         ],
         "title": "BotTemplateLinkCopy",
@@ -15816,6 +15855,17 @@
               }
             ]
           },
+          "bot_creation": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BotDefinition"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "readOnly": true
+          },
           "id": {
             "anyOf": [
               {
@@ -15885,7 +15935,8 @@
           "provider_name",
           "provider_details",
           "part_kind",
-          "automation_approval"
+          "automation_approval",
+          "bot_creation"
         ],
         "title": "PendingToolCall",
         "type": "object"

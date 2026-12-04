@@ -20,6 +20,7 @@ from sqlalchemy.orm import load_only
 from sqlalchemy.sql.elements import ColumnElement
 from sqlalchemy.sql.selectable import Exists
 
+from .bot_creation_proposals import single_proposal
 from .bot_execution_models import BotInputReceipt, BotSession
 from .contracts import NewMessage, PreparedTurn, RunScope
 from .models import Event, Message, Session, Turn, User, now
@@ -55,15 +56,17 @@ async def eligible(
         not scope.bot_questions or scope.bot is None or scope.delegation_depth
         or scope.delegation_generated or scope.swarm_id or scope.background_agents
         or scope.bot.slack is not None or scope.bot.peer is not None or scope.bot.promise is not None
-        or not can_reply_with_text(pending) or optional_questions(pending)
-        or pending is None or pending.calls[0].args_as_dict().get("required", True) is not True
+        or pending is None or not ((scope.can_propose_bots and single_proposal(pending)) or (
+            can_reply_with_text(pending) and not optional_questions(pending)
+            and pending.calls[0].args_as_dict().get("required", True) is True
+        ))
     ):
         return False
     owner = await db.get(BotSession, scope.session_id)
     source = await db.get(BotInputReceipt, scope.bot.input_id)
     return bool(
         owner and owner.role == "coordinator" and owner.audience == "web"
-        and source and source.source in {"web", "answer"}
+        and source and (source.source in {"web", "answer"} or (single_proposal(pending) and source.source == "approval"))
     )
 
 
@@ -97,30 +100,7 @@ async def saved_answer(db: AsyncSession, turn: Turn, parent: Turn) -> None:
         raise PermissionError("The bot answer has no settled question provenance.")
 
 
-async def answer(
-    database: Database, db: AsyncSession, actor: User, session: Session, previous: Turn,
-    request_key: str, results: dict[str, Any], fingerprint: str, *,
-    reply: NewMessage | None, received_at: str | None,
-) -> Turn:
-    """Called after _resume's requester, duplicate, product and grant validation."""
-    admitted = await database.bot_execution.continuation(
-        db, previous, session, source="answer", request_key=request_key, fingerprint=fingerprint,
-    )
-    if admitted is None:
-        raise PermissionError("A parked question requires its original bot authority.")
-    await db.execute(update(Session).where(Session.id == session.id).values(revision=Session.revision))
-    await db.refresh(session)
-    await db.refresh(previous)
-    record = await db.scalar(select(Event).join(Turn, parked_question_event()).where(Turn.id == previous.id))
-    if (
-        record is None or previous.status != "waiting" or session.active_turn == previous.id
-        or session.deleted or session.archived or session.status == "stopped" or previous.preparation is None
-    ):
-        raise HTTPException(409, "This question is no longer awaiting an answer.")
-    pending = REQUESTS.validate_json(database.security.unseal(record.content))
-    original = TypeAdapter(PreparedTurn).validate_json(database.security.unseal(previous.preparation))
-    if pending != pending_questions(database, previous) or not await eligible(db, original.scope, pending):
-        raise PermissionError("The original question cannot be replaced.")
+def question_reply(previous: Turn, pending: DeferredToolRequests, results: dict[str, Any]) -> tuple[str, str]:
     try:
         parsed = RESULTS.validate_python(results)
         checked = pending.build_results(calls=parsed.calls, approvals=parsed.approvals)
@@ -157,6 +137,40 @@ async def answer(
             "answers": RESULTS.dump_python(checked, mode="json"),
         }, ensure_ascii=False)
     )
+    return text, prompt
+
+
+async def answer(
+    database: Database, db: AsyncSession, actor: User, session: Session, previous: Turn,
+    request_key: str, results: dict[str, Any], fingerprint: str, *,
+    reply: NewMessage | None, received_at: str | None, creation_outcome: str | None,
+) -> Turn:
+    """Called after _resume's requester, duplicate, product and grant validation."""
+    admitted = await database.bot_execution.continuation(
+        db, previous, session, source="answer", request_key=request_key, fingerprint=fingerprint,
+    )
+    if admitted is None:
+        raise PermissionError("A parked question requires its original bot authority.")
+    await db.execute(update(Session).where(Session.id == session.id).values(revision=Session.revision))
+    await db.refresh(session)
+    await db.refresh(previous)
+    record = await db.scalar(select(Event).join(Turn, parked_question_event()).where(Turn.id == previous.id))
+    if (
+        record is None or previous.status != "waiting" or session.active_turn == previous.id
+        or session.deleted or session.archived or session.status == "stopped" or previous.preparation is None
+    ):
+        raise HTTPException(409, "This question is no longer awaiting an answer.")
+    pending = REQUESTS.validate_json(database.security.unseal(record.content))
+    original = TypeAdapter(PreparedTurn).validate_json(database.security.unseal(previous.preparation))
+    if pending != pending_questions(database, previous) or not await eligible(db, original.scope, pending):
+        raise PermissionError("The original question cannot be replaced.")
+    if single_proposal(pending):
+        if creation_outcome is None or reply is not None:
+            raise HTTPException(422, "Review the proposed private bot in the approval form.")
+        text = creation_outcome
+        prompt = f"The original requester reviewed the bot proposal in turn {previous.id}. {text} Continue the original request."
+    else:
+        text, prompt = question_reply(previous, pending, results)
     claimed = await db.scalar(update(Turn).where(
         Turn.id == previous.id, Turn.status == "waiting",
     ).values(status="resumed").returning(Turn.id))

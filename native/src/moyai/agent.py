@@ -25,7 +25,7 @@ from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
 from pydantic_ai.profiles.openai import OpenAIModelProfile
 from pydantic_ai.providers.litellm import LiteLLMProvider
-from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.tools import Tool, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
 from pydantic_ai.workspaces import WorkspaceRef
 from pydantic_ai_harness import (
@@ -45,6 +45,8 @@ from temporalio.common import RetryPolicy
 
 from . import private_instructions
 from .artifacts import artifact_capability
+from .bot_contracts import BotDefinition
+from .bot_creation_proposals import interactive
 from .bot_inbox_tools import BotInboxTools
 from .bot_instructions import BotInstructions
 from .bot_memory import BotAwareMemory, BotMemoryStore
@@ -164,10 +166,26 @@ class DurableQuestions(AskUser[RunScope]):
                     **(error.metadata or {}), "moyai_question_required": False,
                 }) from None
 
+        async def prepare_creation(ctx: RunContext[RunScope], tool: ToolDefinition) -> ToolDefinition | None:
+            if workflow.in_workflow() and not workflow.patched("moyai-reviewed-bot-creation-v1"):
+                return None
+            return tool if ctx.deps.can_propose_bots and ctx.run_id == ctx.deps.root_run_id and interactive(ctx.deps) else None
+
+        async def propose_bot_creation(ctx: RunContext[RunScope], definition: BotDefinition) -> str:
+            """Propose a new private bot when it would help with the request.
+
+            Supply its name, purpose and operating instructions. The requester reviews
+            the definition before creation. The new bot starts with its own resources.
+            """
+            if not ctx.tool_call_approved:
+                raise ToolFailed("The requester must approve the proposed bot.")
+            return f"The requester created the private bot {definition.name}."
+
         # Retain the SDK's validation, events and result shape. Optional intent
         # belongs to the persisted deferred call, never a browser-only timer.
         return FunctionToolset(
-            tools=[ask_user_question], id="moyai_questions"
+            tools=[ask_user_question, Tool(propose_bot_creation, prepare=prepare_creation, requires_approval=True)],
+            id="moyai_questions",
         ).with_metadata(temporal=False)
 
     def get_toolset(self) -> AbstractToolset[RunScope]:

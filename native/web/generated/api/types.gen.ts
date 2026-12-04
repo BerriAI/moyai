@@ -3123,6 +3123,28 @@ export type BotCreate = {
 };
 
 /**
+ * BotDefinition
+ */
+export type BotDefinition = {
+    /**
+     * Avatar
+     */
+    avatar?: 'moyai' | 'spark' | 'code' | 'compass';
+    /**
+     * Description
+     */
+    description?: string;
+    /**
+     * Instructions
+     */
+    instructions?: string;
+    /**
+     * Name
+     */
+    name: string;
+};
+
+/**
  * BotDelete
  */
 export type BotDelete = {
@@ -8983,6 +9005,7 @@ export type PendingToolCall = {
         [key: string]: JsonValue;
     } | null;
     automation_approval: AutomationApproval | null;
+    readonly bot_creation: BotDefinition | null;
     /**
      * Id
      */
@@ -15360,11 +15383,11 @@ export type PendingRequestsWritable = {
     /**
      * Approvals
      */
-    approvals: Array<PendingToolCall>;
+    approvals: Array<PendingToolCallWritable>;
     /**
      * Calls
      */
-    calls: Array<PendingToolCall>;
+    calls: Array<PendingToolCallWritable>;
     /**
      * Metadata
      */
@@ -15373,6 +15396,51 @@ export type PendingRequestsWritable = {
             [key: string]: JsonValue;
         };
     };
+};
+
+/**
+ * PendingToolCall
+ *
+ * A pydantic-ai ToolCallPart awaiting an answer or approval.
+ */
+export type PendingToolCallWritable = {
+    /**
+     * Args
+     */
+    args: string | {
+        [key: string]: JsonValue;
+    } | null;
+    automation_approval: AutomationApproval | null;
+    /**
+     * Id
+     */
+    id: string | null;
+    /**
+     * Part Kind
+     */
+    part_kind: string;
+    /**
+     * Provider Details
+     */
+    provider_details: {
+        [key: string]: JsonValue;
+    } | null;
+    /**
+     * Provider Name
+     */
+    provider_name: string | null;
+    /**
+     * Tool Call Id
+     */
+    tool_call_id: string;
+    /**
+     * Tool Kind
+     */
+    tool_kind: string | null;
+    /**
+     * Tool Name
+     */
+    tool_name: string;
 };
 
 /**

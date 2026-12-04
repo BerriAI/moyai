@@ -13,7 +13,9 @@ from pydantic import MISSING, BaseModel, ConfigDict, Field, JsonValue, RootModel
 from pydantic_ai.messages import ToolCallPart
 from pydantic_ai_harness.ask_user import AskUserRequest
 
-from .bot_contracts import BotConversation
+from .bot_contracts import BotConversation, BotDefinition
+from .bot_creation_proposals import TOOL_NAME as BOT_CREATION_TOOL
+from .bot_creation_proposals import definition as bot_definition
 from .connection_attention_models import ConnectionAttentionView
 from .gateway_config import GatewayConfig, GatewayDiscovery
 from .mcp_remote import RemoteMCPConfig
@@ -269,6 +271,16 @@ class PendingToolCall(ApiView):
     provider_details: dict[str, JsonValue] | None = None
     part_kind: str
     automation_approval: AutomationApproval | None = None
+
+    @computed_field
+    @property
+    def bot_creation(self) -> BotDefinition | None:
+        if self.tool_name == BOT_CREATION_TOOL:
+            try:
+                return bot_definition(ToolCallPart(self.tool_name, self.args, tool_call_id=self.tool_call_id))
+            except ValueError:
+                pass
+        return None
 
 
 class PendingRequests(ApiView):
