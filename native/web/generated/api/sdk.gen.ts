@@ -2184,7 +2184,7 @@ export const registrationAuthGithubRegisterGet = <ThrowOnError extends boolean =
  */
 export const startGuestHelper = <ThrowOnError extends boolean = true>(options: Options<StartGuestHelperData, ThrowOnError>): RequestResult<StartGuestHelperResponses, StartGuestHelperErrors, ThrowOnError> => (options.client ?? client).post<StartGuestHelperResponses, StartGuestHelperErrors, ThrowOnError>({
     security: [{ scheme: 'bearer', type: 'http' }],
-    url: '/broker/native/guest/v1/{execution_id}/{operation_id}/helper',
+    url: '/broker/native/guest/v2/{execution_id}/{operation_id}/helper',
     ...options,
     headers: {
         'Content-Type': 'application/json',
@@ -2197,7 +2197,7 @@ export const startGuestHelper = <ThrowOnError extends boolean = true>(options: O
  */
 export const finishGuestHelper = <ThrowOnError extends boolean = true>(options: Options<FinishGuestHelperData, ThrowOnError>): RequestResult<FinishGuestHelperResponses, FinishGuestHelperErrors, ThrowOnError> => (options.client ?? client).post<FinishGuestHelperResponses, FinishGuestHelperErrors, ThrowOnError>({
     security: [{ scheme: 'bearer', type: 'http' }],
-    url: '/broker/native/guest/v1/{execution_id}/{operation_id}/helper-result',
+    url: '/broker/native/guest/v2/{execution_id}/{operation_id}/helper-result',
     ...options
 });
 
@@ -2206,7 +2206,7 @@ export const finishGuestHelper = <ThrowOnError extends boolean = true>(options: 
  */
 export const requestGuestModel = <ThrowOnError extends boolean = true>(options: Options<RequestGuestModelData, ThrowOnError>): RequestResult<RequestGuestModelResponses, RequestGuestModelErrors, ThrowOnError> => (options.client ?? client).post<RequestGuestModelResponses, RequestGuestModelErrors, ThrowOnError>({
     security: [{ scheme: 'bearer', type: 'http' }],
-    url: '/broker/native/guest/v1/{execution_id}/{operation_id}/model',
+    url: '/broker/native/guest/v2/{execution_id}/{operation_id}/model',
     ...options
 });
 
@@ -2215,7 +2215,7 @@ export const requestGuestModel = <ThrowOnError extends boolean = true>(options: 
  */
 export const advanceGuestModel = <ThrowOnError extends boolean = true>(options: Options<AdvanceGuestModelData, ThrowOnError>): RequestResult<AdvanceGuestModelResponses, AdvanceGuestModelErrors, ThrowOnError> => (options.client ?? client).post<AdvanceGuestModelResponses, AdvanceGuestModelErrors, ThrowOnError>({
     security: [{ scheme: 'bearer', type: 'http' }],
-    url: '/broker/native/guest/v1/{execution_id}/{operation_id}/next',
+    url: '/broker/native/guest/v2/{execution_id}/{operation_id}/next',
     ...options
 });
 

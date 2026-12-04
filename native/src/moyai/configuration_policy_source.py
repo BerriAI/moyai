@@ -84,12 +84,12 @@ notion_client_id
 NATIVE_CREDENTIALS = """
 database_url encryption_key workspace_password gateway_key trace_api_key temporal_api_key
 slack_signing_secret slack_bot_token artifact_access_key_id artifact_secret_access_key
-artifact_session_token
+artifact_session_token guest_temporal_signing_key
 """
 NATIVE_REFERENCES = "lambda_profile lambda_execution_role_arn"
 NATIVE_PUBLIC = """
 data_dir database_pool_size product_mode database_schema native_schema_mode administrator
-guest_execution_enabled
+guest_execution_enabled guest_temporal_address
 gateway_url trace_endpoint trace_include_content customer_org_alias default_model model_catalog
 mcp_allowed_origins temporal_address temporal_namespace temporal_queue worker_deployment
 worker_build_id worker_adoption_bridge temporal_tls compress_temporal_payloads

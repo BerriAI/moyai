@@ -24440,7 +24440,7 @@ export type StartGuestHelperData = {
         operation_id: string;
     };
     query?: never;
-    url: '/broker/native/guest/v1/{execution_id}/{operation_id}/helper';
+    url: '/broker/native/guest/v2/{execution_id}/{operation_id}/helper';
 };
 
 export type StartGuestHelperErrors = {
@@ -24474,7 +24474,7 @@ export type FinishGuestHelperData = {
         operation_id: string;
     };
     query?: never;
-    url: '/broker/native/guest/v1/{execution_id}/{operation_id}/helper-result';
+    url: '/broker/native/guest/v2/{execution_id}/{operation_id}/helper-result';
 };
 
 export type FinishGuestHelperErrors = {
@@ -24508,7 +24508,7 @@ export type RequestGuestModelData = {
         operation_id: string;
     };
     query?: never;
-    url: '/broker/native/guest/v1/{execution_id}/{operation_id}/model';
+    url: '/broker/native/guest/v2/{execution_id}/{operation_id}/model';
 };
 
 export type RequestGuestModelErrors = {
@@ -24542,7 +24542,7 @@ export type AdvanceGuestModelData = {
         operation_id: string;
     };
     query?: never;
-    url: '/broker/native/guest/v1/{execution_id}/{operation_id}/next';
+    url: '/broker/native/guest/v2/{execution_id}/{operation_id}/next';
 };
 
 export type AdvanceGuestModelErrors = {

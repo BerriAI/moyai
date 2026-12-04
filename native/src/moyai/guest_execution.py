@@ -43,7 +43,7 @@ from .guest_contracts import (
     GuestOperationConflict,
     GuestOperationRef,
 )
-from .guest_models import GuestExecution, GuestOperation, GuestRun
+from .guest_models import GuestExecution, GuestNamespace, GuestOperation, GuestRun
 from .models import Session, new_id, now
 
 if TYPE_CHECKING:
@@ -85,6 +85,13 @@ def terminal_response(result: GuestModelResult | None) -> ModelResponse:
 class GuestExecutions:
     def __init__(self, database: Database):
         self.database = database
+
+    def _sealed_credential(self, credential: GuestCredential) -> str:
+        # SecretStr's normal serializer masks secrets. Plaintext is permitted
+        # only at this call to the existing encrypted store.
+        saved = credential.model_dump(mode="json")
+        saved["token"] = credential.token.get_secret_value()
+        return self.database.security.seal(saved)
 
     async def start(
         self, scope: RunScope, workspace: WorkspaceRef, *, messages: list[ModelMessage],
@@ -133,14 +140,10 @@ class GuestExecutions:
                 expires_at=(datetime.now(UTC) + TOKEN_LIFETIME).isoformat(),
                 root_id=root_id, model_operation_id=operation_id,
             )
-            # SecretStr's ordinary JSON serializer intentionally masks values.
-            # The only plaintext serialization is directly into server encryption.
-            saved = credential.model_dump(mode="json")
-            saved["token"] = token
             db.add(GuestExecution(
                 id=execution_id, turn_id=scope.turn_id, session_id=scope.session_id,
                 incarnation=credential.incarnation, token_hash=hashlib.sha256(token.encode()).hexdigest(),
-                credential=self.database.security.seal(saved),
+                credential=self._sealed_credential(credential),
                 scope=self.database.security.seal(TypeAdapter(RunScope).dump_json(scope)),
                 workspace=encoded_workspace, expires_at=credential.expires_at, protocol=GUEST_PROTOCOL,
             ))
@@ -152,6 +155,41 @@ class GuestExecutions:
                 arguments=self.database.security.seal(encoded_messages),
             ))
             return credential
+
+    async def renew(self, scope: RunScope) -> GuestCredential:
+        """Extend a live incarnation without changing its history or token.
+
+        Only the trusted lifecycle owner calls this method. Expired, stopped or
+        replaced incarnations cannot revive themselves. Keeping the token during
+        the incarnation makes a lost bootstrap-refresh reply safe to reconcile.
+        """
+        binding = scope.guest
+        if binding is None:
+            raise GuestAccessDenied()
+        async with self.database.sessions.begin() as db:
+            await self.database.fence_scope(db, scope)
+            execution = await db.get(GuestExecution, binding.execution_id)
+            if execution is None:
+                raise GuestAccessDenied()
+            credential = GuestCredential.model_validate_json(self.database.security.unseal(execution.credential))
+            if credential.execution_id != execution.id or credential.incarnation != binding.incarnation:
+                raise GuestAccessDenied()
+            credential = credential.model_copy(update={
+                "expires_at": (datetime.now(UTC) + TOKEN_LIFETIME).isoformat(),
+            })
+            execution.expires_at = credential.expires_at
+            execution.credential = self._sealed_credential(credential)
+            return credential
+
+    async def workspace(self, scope: RunScope) -> WorkspaceRef:
+        async with self.database.sessions() as db:
+            await self.database.authorize_scope(scope, db=db)
+            if scope.guest is None:
+                raise GuestAccessDenied()
+            execution = await db.get(GuestExecution, scope.guest.execution_id)
+            if execution is None:
+                raise GuestAccessDenied()
+            return TypeAdapter(WorkspaceRef).validate_json(execution.workspace)
 
     async def resolve(self, execution_id: str, token: str, operation_id: str) -> RunScope:
         """Authenticate and recover the original scope; never accept guest deps."""
@@ -191,7 +229,7 @@ class GuestExecutions:
             raise GuestAccessDenied()
         return operation
 
-    async def retire(self, scope: RunScope) -> None:
+    async def retire(self, scope: RunScope) -> WorkspaceRef:
         """Persist revocation before terminating the guest; no permission to restart."""
         if scope.guest is None:
             raise GuestAccessDenied()
@@ -210,6 +248,11 @@ class GuestExecutions:
                 GuestExecution.id == scope.guest.execution_id,
                 GuestExecution.incarnation == scope.guest.incarnation,
             ).values(retired_at=now()))
+            await db.execute(update(GuestNamespace).where(
+                GuestNamespace.execution_id == scope.guest.execution_id,
+                GuestNamespace.retired_at.is_(None),
+            ).values(retired_at=now()))
+            return TypeAdapter(WorkspaceRef).validate_json(execution.workspace)
 
     async def bind_model(self, scope: RunScope, fingerprint: str) -> str:
         """Bind one already-issued model operation to its materialized request.

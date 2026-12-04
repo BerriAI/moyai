@@ -67,6 +67,10 @@ class Settings(KubernetesSandboxConfig):
     temporal_api_key: SecretStr = Field(default=SecretStr(""), validation_alias="TEMPORAL_API_KEY")
     temporal_tls: bool = Field(default=False, validation_alias="TEMPORAL_TLS")
     guest_execution_enabled: bool = Field(default=False, validation_alias="MOYAI_GUEST_EXECUTION_ENABLED")
+    guest_temporal_address: str = Field(default="", validation_alias="MOYAI_GUEST_TEMPORAL_ADDRESS")
+    guest_temporal_signing_key: SecretStr = Field(
+        default=SecretStr(""), validation_alias="MOYAI_GUEST_TEMPORAL_SIGNING_KEY",
+    )
     compress_temporal_payloads: bool = Field(
         default=False, validation_alias="MOYAI_COMPRESS_TEMPORAL_PAYLOADS",
     )

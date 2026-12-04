@@ -79,14 +79,22 @@ This small surface is an integration stage, not a replacement for the ordinary
 Moyai agent. It avoids importing the privileged capability composition into a
 root-enabled guest or duplicating its authorization policy.
 
-The existing image packager accepts `--guest-agent` to include this runner in a
-Lambda image. Its dependencies are exported with hashes from the existing
-workspace `uv.lock` using the native `guest` dependency group. Both CPU
-architectures and user profiles share that build path. Only the guest modules
-are copied; the application Runtime, database adapters and cloud clients are
-excluded. Image packaging does not enable session admission or qualify the
-image on the provider. Bootstrap files belong in the private `/run/moyai`
-directory created for the configured guest user.
+The image packager accepts `--guest-agent` for Ubuntu Lambda images. Both CPU
+architectures and workspace user profiles share the same Dockerfile and the
+hashed dependencies from `uv.lock`. The supervisor runs as VM root, the SDK
+worker runs as a separate Unix user, and commands run inside an OCI workspace.
+With `--user root`, UID 0 belongs to that workspace. The VM must have no AWS
+execution role; the separate image-build role never goes into the VM.
+The supervisor asks Podman to allocate a dedicated range of 65,536 user and
+group IDs, and verifies the actual mapping before mounting the filesystem or
+starting any commands. The initial namespace is never used for workspace root.
+
+Only the workspace filesystem is checkpointed. The agent, its configuration
+and the supervisor's transport credentials stay outside it. The supervisor
+uses AWS-authenticated ingress and a per-VM token for private operations.
+The host writes renewed credentials atomically under `/run/moyai`; the agent
+can read them but cannot replace them. Packaging or successfully starting the
+transport does not qualify session admission or replacement recovery.
 
 The bootstrap file must be private and, outside explicit loopback rehearsal,
 live under `/run/moyai`, outside filesystem checkpoints. The namespace name and
@@ -95,19 +103,27 @@ namespace credential. These checks do not configure or certify the Temporal
 server's authorization policy. The trusted provisioner must use the upstream
 authorizer/JWT claim mapper and keep the internal frontend inaccessible.
 
-Guest routes live under `/broker/native/guest/v1`, behind the existing broker
+Guest routes live under `/broker/native/guest/v2`, behind the existing broker
 role and ownership middleware. They refuse remote dispatch on an API process.
 Authentication binds to the original sealed incarnation, and result delivery
 rechecks authority after provider completion. A partial, filtered, errored or
 missing terminal disposition cannot settle a helper or root answer.
 
+`GuestSupervisor` is the trusted entry point for launching or refreshing an
+already admitted turn. It checks the VM's recorded image and version against
+the configured Lambda image, verifies protected transport, and delivers
+credentials directly to the supervisor. Its return value contains only
+execution references. A worker reporting success supplies an operation ID;
+the broker checks its accepted history before returning a `CompletedTurn`.
+Stopping revokes broker authority before attempting remote process cleanup.
+
 ## Remaining integration before enabling session admission
 
 - Connect the runner to the existing submit-once command supervisor and trusted
   `TurnWorkflow` lifecycle, including Stop, steering and cleanup.
-- Implement namespace provisioning and scoped credential issuance, renewal and
-  retirement. The current broker token expires after fifteen minutes; the
-  runner does not renew it or replace a retired incarnation.
+- Connect namespace provisioning, scoped credential issuance, refresh and
+  retirement to the trusted turn lifecycle. Credential building blocks exist;
+  the broker's fifteen-minute lease still requires a live trusted owner.
 - Add ordinary tools through the existing trusted capability/dispatch
   implementations, retaining operation-specific approvals and evidence origin.
 - Bind accepted graph/results/helper state to a verified filesystem generation

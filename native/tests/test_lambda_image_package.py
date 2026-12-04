@@ -42,7 +42,8 @@ def test_ubuntu_image_and_aws_request_agree_on_user_and_transport(tmp_path, arch
         assert "ubuntu:24.04@sha256:" in dockerfile
         assert f"ARG GUEST_PORT={port}\n" in dockerfile
         assert f"ARG WORKSPACE_USER={'root' if uid == 0 else 'moyai'}\n" in dockerfile
-        assert "USER ${WORKSPACE_USER}" in dockerfile
+        assert f"ARG RUNTIME_USER={'root' if uid == 0 else 'moyai'}\n" in dockerfile
+        assert "USER ${RUNTIME_USER}" in dockerfile
     request = image_request("us-east-1", "workspace", "private", "image.zip", "arn:aws:iam::123456789012:role/build",
                             architecture=architecture, image=image)
     validate_parameters(request, Session().get_service_model("lambda-microvms").operation_model("CreateMicrovmImage").input_shape)
@@ -67,7 +68,7 @@ def test_opt_in_guest_image_uses_the_shared_lock_and_only_the_guest_modules(tmp_
     path = tmp_path / "guest-agent.zip"
     package(path, WorkspaceImage(distribution="ubuntu", user="nonroot", guest_agent=True))
     with zipfile.ZipFile(path) as archive:
-        assert json.loads(archive.read("workspace.json"))["guest_protocol"] == 1
+        assert json.loads(archive.read("workspace.json"))["guest_protocol"] == 2
         requirements = archive.read("guest-agent/requirements.txt").decode()
         assert "pydantic-ai-slim==2.55.0" in requirements
         assert "pydantic-ai-harness==0.55.0" in requirements
@@ -81,11 +82,21 @@ def test_opt_in_guest_image_uses_the_shared_lock_and_only_the_guest_modules(tmp_
         dockerfile = archive.read("Dockerfile").decode()
         assert "--require-hashes" in dockerfile
         assert "/run/moyai" in dockerfile
+        assert "ARG RUNTIME_STAGE=agent-runtime" in dockerfile
+        assert "ARG RUNTIME_USER=root" in dockerfile
+        assert archive.read("workspace_runtime.py") == (root / "native/lambda_guest/workspace_runtime.py").read_bytes()
+    request = image_request(
+        "us-east-1", "protected-agent", "private", "image.zip", "arn:aws:iam::123456789012:role/build",
+        image=WorkspaceImage(distribution="ubuntu", user="nonroot", guest_agent=True),
+    )
+    assert request["additionalOsCapabilities"] == ["ALL"]
 
 
 @pytest.mark.parametrize("options", [
     {"distribution": "other"}, {"user": "sudo"}, {"transport": "other"},
     {"transport": "kubernetes", "user": "nonroot"},
+    {"transport": "kubernetes", "guest_agent": True, "distribution": "ubuntu"},
+    {"distribution": "debian", "guest_agent": True},
 ])
 def test_invalid_image_modes_are_rejected_before_packaging(options):
     with pytest.raises(ValueError):

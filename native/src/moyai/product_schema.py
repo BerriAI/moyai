@@ -105,7 +105,8 @@ BOT_TASK_ASSIGNEE_SCHEMA_VERSION = "2026-12-01-bot-task-assignees-v58"
 CHAT_SHARING_SCHEMA_VERSION = "2026-12-01-chat-sharing-v59"
 RECOVERY_RESULTS_SCHEMA_VERSION = "2026-12-03-recovery-results-v60"
 GUEST_EXECUTION_SCHEMA_VERSION = "2026-12-03-guest-execution-v61"
-PRODUCT_SCHEMA_VERSION = GUEST_EXECUTION_SCHEMA_VERSION
+GUEST_NAMESPACE_SCHEMA_VERSION = "2026-12-03-guest-namespace-v62"
+PRODUCT_SCHEMA_VERSION = GUEST_NAMESPACE_SCHEMA_VERSION
 RECEIPTS = "moyai_app_schema_versions"
 GRANT_TABLE = "moyai_product_turn_authority"
 GRANT_TRIGGER = "moyai_product_grant_immutable"
@@ -243,6 +244,7 @@ MIGRATIONS = (
     (GUEST_EXECUTION_SCHEMA_VERSION, frozenset({
         "moyai_guest_executions", "moyai_guest_runs", "moyai_guest_operations",
     })),
+    (GUEST_NAMESPACE_SCHEMA_VERSION, frozenset({"moyai_guest_namespaces"})),
 )
 
 # Existing tables can gain reviewed plain nullable columns without changing

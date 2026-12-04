@@ -15,7 +15,7 @@ with workflow.unsafe.imports_passed_through():
     from .guest_agent import GuestRunInput, current_guest_agent, response_operation
 
 
-@workflow.defn(name="MoyaiGuestTurnV1")
+@workflow.defn(name="MoyaiGuestTurnV2")
 class GuestTurnWorkflow(PydanticAIWorkflow):
     __pydantic_ai_agents__: Sequence[AbstractAgent[Any, Any]] = ()
 

@@ -54,6 +54,7 @@ from moyai.product_schema import (
     GITHUB_WORKFLOW_SCHEMA_VERSION,
     GOAL_SCHEMA_VERSION,
     GUEST_EXECUTION_SCHEMA_VERSION,
+    GUEST_NAMESPACE_SCHEMA_VERSION,
     INFERENCE_SCHEMA_VERSION,
     MEMORY_REVIEW_SCHEMA_VERSION,
     MESSAGE_SOURCE_SCHEMA_VERSION,
@@ -229,6 +230,7 @@ async def test_additive_versions_preserve_every_earlier_receipt(product_database
         CHAT_SHARING_SCHEMA_VERSION,
         RECOVERY_RESULTS_SCHEMA_VERSION,
         GUEST_EXECUTION_SCHEMA_VERSION,
+        GUEST_NAMESPACE_SCHEMA_VERSION,
     ):
         await migrate_product_schema(product.source, schema=product.schema, source_schema="moyai", version=version)
         current = await receipts(product)

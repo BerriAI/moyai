@@ -40777,7 +40777,7 @@
         "summary": "Registration"
       }
     },
-    "/broker/native/guest/v1/{execution_id}/{operation_id}/helper": {
+    "/broker/native/guest/v2/{execution_id}/{operation_id}/helper": {
       "post": {
         "operationId": "startGuestHelper",
         "parameters": [
@@ -40842,7 +40842,7 @@
         "summary": "Helper"
       }
     },
-    "/broker/native/guest/v1/{execution_id}/{operation_id}/helper-result": {
+    "/broker/native/guest/v2/{execution_id}/{operation_id}/helper-result": {
       "post": {
         "operationId": "finishGuestHelper",
         "parameters": [
@@ -40897,7 +40897,7 @@
         "summary": "Helper Result"
       }
     },
-    "/broker/native/guest/v1/{execution_id}/{operation_id}/model": {
+    "/broker/native/guest/v2/{execution_id}/{operation_id}/model": {
       "post": {
         "operationId": "requestGuestModel",
         "parameters": [
@@ -40952,7 +40952,7 @@
         "summary": "Model"
       }
     },
-    "/broker/native/guest/v1/{execution_id}/{operation_id}/next": {
+    "/broker/native/guest/v2/{execution_id}/{operation_id}/next": {
       "post": {
         "operationId": "advanceGuestModel",
         "parameters": [
