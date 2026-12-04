@@ -31,7 +31,7 @@ class GuestInference:
     def __init__(self, runtime: Runtime, *, workspace: GuestWorkspaceTools | None = None):
         self.runtime = runtime
         self.workspace = workspace
-        self.pending: dict[str, asyncio.Task[GuestModelResult]] = {}
+        self.pending: dict[tuple[str, str], asyncio.Task[GuestModelResult]] = {}
 
     async def request(self, scope: RunScope) -> GuestModelResult:
         runtime = self.runtime
@@ -43,13 +43,17 @@ class GuestInference:
         if saved is not None:
             await runtime.database.authorize_scope(scope)
             return saved
-        task = self.pending.get(binding.operation_id)
+        # A replacement owns a different delivery grant. Never join an in-flight
+        # coroutine whose publication is fenced to its predecessor. The durable
+        # inference identity remains the same across both workers.
+        delivery = (binding.incarnation, binding.operation_id)
+        task = self.pending.get(delivery)
         if task is None:
             # A local join avoids unnecessary concurrent requests. PostgreSQL's
             # existing inference admission remains authoritative across replicas.
             task = service.track_response(asyncio.create_task(self._perform(scope)))
-            self.pending[binding.operation_id] = task
-            task.add_done_callback(lambda _: self.pending.pop(binding.operation_id, None))
+            self.pending[delivery] = task
+            task.add_done_callback(lambda _: self.pending.pop(delivery, None))
         result = await asyncio.shield(task)
         # Keep completed evidence even if Stop or replacement wins while the
         # provider is running, but never deliver it under revoked authority.

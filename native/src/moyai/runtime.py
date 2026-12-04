@@ -23,11 +23,11 @@ from .storage import ObjectStore, encrypted_converter
 from .stores import NativeStores
 
 if TYPE_CHECKING:
-    from .guest_supervisor import GuestSupervisor
     from .automations.product_automations import ProductAutomationService
     from .billing.product_billing_routes import ProductBillingService
     from .continuations.product_continuation import ProductContinuationService
     from .continuations.product_continuation_workspace import ProductWorkspaceCompatibility
+    from .guest_supervisor import GuestSupervisor
     from .product_config import ProductConfig
     from .product_connections import ProductConnections
     from .product_drain import ProductDrainService

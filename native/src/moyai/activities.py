@@ -29,7 +29,7 @@ async def prepare_turn(turn_id: str, recover_workspace: bool = False, place_exec
     async with heartbeating("Verifying task authority and preparing the saved computer.", enabled=recover_workspace):
         prepared = await _prepare_turn(turn_id, recover_workspace)
     if place_execution:
-        assign_execution(prepared, current().settings.sandbox_provider)
+        assign_execution(prepared, current().settings)
     return prepared
 
 

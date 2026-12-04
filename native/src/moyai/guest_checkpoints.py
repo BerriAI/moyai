@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter
@@ -17,11 +18,11 @@ from sqlalchemy import select
 
 from .continuations.product_continuation_errors import preparation_blocked
 from .contracts import RunScope
-from .guest_contracts import GUEST_PROTOCOL, GuestOperationConflict
-from .guest_models import GuestNamespace, GuestOperation, GuestRun
+from .guest_contracts import GUEST_PROTOCOL, GuestBinding, GuestCredential, GuestOperationConflict
+from .guest_models import GuestExecution, GuestNamespace, GuestOperation, GuestRun
 from .maintenance_workspace import maintenance_workspace
 from .models import Event, Session
-from .workspace_recovery import product_bindings, require_settled
+from .workspace_recovery import preserve_restoration, product_bindings, require_settled
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -66,7 +67,7 @@ class GuestCheckpoints:
     def __init__(self, database: Database):
         self.database = database
 
-    async def _frontier(self, db: AsyncSession, scope: RunScope) -> GuestFrontier:
+    async def _frontier(self, db: AsyncSession, scope: RunScope, *, recovery: bool = False) -> GuestFrontier:
         await self.database.fence_scope(db, scope)
         binding = scope.guest
         if binding is None:
@@ -75,12 +76,23 @@ class GuestCheckpoints:
         root = await db.get(GuestRun, op.run_id)
         session = await db.get(Session, scope.session_id)
         namespace = await db.get(GuestNamespace, binding.execution_id)
+        if recovery and root is not None:
+            head = await db.get(GuestOperation, root.head_id)
+            if head is None or head.run_id != root.id:
+                raise GuestOperationConflict()
+            op = head
         if (root is None or root.depth or root.parent_operation_id or root.head_id != op.id
-                or op.kind != "model" or not op.arguments or op.result_object is not None
+                or op.kind != "model" or not op.arguments
                 or session is None or not session.workspace or not session.workspace_scope
                 or maintenance_workspace(session.snapshot) is not None
                 or namespace is None or not namespace.namespace_id or namespace.retired_at is not None
                 or namespace.namespace_deleted_at is not None):
+            raise GuestOperationConflict()
+        # A broker can finish a text response after AWS loses the worker.
+        # With no issued calls, the files have not advanced past this input.
+        if op.result_object is not None and (not recovery or await db.scalar(
+            select(GuestOperation.id).where(GuestOperation.parent_id == op.id).limit(1)
+        )):
             raise GuestOperationConflict()
         # The broker only issues a new root head once every sibling has an
         # immutable result. Check descendants too: a running helper is never a
@@ -150,3 +162,47 @@ class GuestCheckpoints:
             if saved is None:
                 raise GuestOperationConflict()
             return saved
+
+    async def _recovery_point(self, db: AsyncSession, scope: RunScope) -> GuestCheckpoint:
+        frontier = await self._frontier(db, scope, recovery=True)
+        saved = await self._saved(db, frontier)
+        if saved is None:
+            raise preparation_blocked("workspace_checkpoint_missing")
+        return saved
+
+    async def for_replacement(self, scope: RunScope) -> GuestCheckpoint:
+        async with self.database.sessions.begin() as db:
+            return await self._recovery_point(db, scope)
+
+    async def adopt(self, scope: RunScope, saved: GuestCheckpoint, replacement: WorkspaceRef) -> GuestBinding:
+        """Called after provider-confirmed loss and verified restore. No remote I/O under this fence."""
+        source = saved.frontier
+        if replacement.provider != "lambda" or replacement == source.workspace:
+            raise GuestOperationConflict()
+        async with self.database.sessions.begin() as db:
+            if await self._recovery_point(db, scope) != saved:
+                raise GuestOperationConflict()
+            execution = await db.get(GuestExecution, source.execution)
+            session = await db.get(Session, scope.session_id)
+            assert execution is not None and session is not None
+            original = GuestCredential.model_validate_json(self.database.security.unseal(execution.credential))
+            if (original.incarnation, original.execution_id, original.root_id) != (
+                source.incarnation, source.execution, source.root
+            ):
+                raise GuestOperationConflict()
+            guests = self.database.guests
+            fresh = guests.fresh_incarnation(original.execution_id, original.root_id,
+                                             original.model_operation_id, original.profile)
+            if self.database.product_authority_enabled:
+                await preserve_restoration(db, session.id, source.workspace.id, replacement.id, scope.workspace_key)
+            guests.save_credential(execution, fresh)
+            session.workspace = execution.workspace = TypeAdapter(WorkspaceRef).dump_json(replacement).decode()
+            session.revision += 1
+            binding = GuestBinding(fresh.execution_id, fresh.incarnation, fresh.model_operation_id)
+            # If the replacement itself disappears before doing work, keep the
+            # same verified files usable at exactly this new incarnation/revision.
+            current = await self._frontier(db, replace(scope, guest=binding), recovery=True)
+            copied = GuestCheckpoint(frontier=current, files=saved.files)
+            db.add(Event(session_id=current.session, turn_id=current.turn, kind=_KIND, identity=current.identity,
+                         content=self.database.security.seal(copied.model_dump_json())))
+            return binding

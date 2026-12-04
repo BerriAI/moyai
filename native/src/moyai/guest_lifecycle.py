@@ -15,7 +15,7 @@ from temporalio import activity
 
 from .activity_heartbeat import heartbeating
 from .continuations.product_continuation_errors import preparation_blocked
-from .contracts import CompletedTurn, PreparedTurn, RunScope
+from .contracts import CompletedTurn, GuestObservation, PreparedTurn, RunScope
 from .guest_contracts import ORDINARY_CHAT_PROFILE, GuestAccessDenied, GuestBinding
 from .images import prompt_content
 from .models import Session
@@ -24,14 +24,15 @@ from .worker_capacity import finish_cleanup
 if TYPE_CHECKING:
     from .lambda_control import LambdaControl
     from .runtime import Runtime
+    from .settings import Settings
 
 
-def assign_execution(prepared: PreparedTurn, default_provider: str) -> None:
+def assign_execution(prepared: PreparedTurn, settings: Settings) -> None:
     # Review and discovery jobs use separate, structured agents. A saved
     # session computer takes precedence over a changed installation default.
-    provider = (prepared.workspace or {}).get("provider", default_provider)
+    provider = (prepared.workspace or {}).get("provider", settings.sandbox_provider)
     if (
-        provider == "lambda"
+        settings.uses_guest_agent(provider)
         and not prepared.scope.attention
         and not prepared.scope.discovery
         and prepared.scope.responsibility_id is None
@@ -93,17 +94,9 @@ async def _allocate_computer(runtime: Runtime, control: LambdaControl, scope: Ru
     except (PermissionError, HTTPException) as error:
         if isinstance(error, HTTPException) and error.status_code not in {401, 403, 404}:
             raise
-        # Stop may have won while AWS was booting. Never destroy a session VM
-        # already published by another delivery of this same activity.
-        async with runtime.database.sessions() as db:
-            session = await db.get(Session, scope.session_id)
-            if (
-                session
-                and session.workspace
-                and TypeAdapter(WorkspaceRef).validate_json(session.workspace) == ref
-            ):
-                raise
-        await vm.terminate()
+        from .guest_supervisor import terminate_unowned
+
+        await terminate_unowned(runtime.database, scope.session_id, vm)
         raise
     return ref
 
@@ -145,6 +138,15 @@ async def guest_result(scope: RunScope, probe_worker: bool = False) -> Completed
     return await (await runtime.guest_supervisor()).completed(scope)
 
 
+@activity.defn(name="moyai_guest_observe_v1")
+async def observe_guest(scope: RunScope, probe: bool, renew: bool) -> GuestObservation:
+    from .runtime import current
+
+    async with heartbeating("Checking the protected agent on the session computer."):
+        supervisor = await current().guest_supervisor()
+        return await supervisor.observe(scope, probe=probe, renew=renew)
+
+
 @activity.defn(name="moyai_guest_release_v1")
 async def release_guest(scope: RunScope) -> None:
     from .runtime import current
@@ -165,4 +167,4 @@ async def release_guest(scope: RunScope) -> None:
     await supervisor.namespaces.delete_retired(execution_id=binding.execution_id)
 
 
-GUEST_ACTIVITIES = [launch_guest, guest_result, release_guest]
+GUEST_ACTIVITIES = [launch_guest, guest_result, observe_guest, release_guest]

@@ -5,6 +5,10 @@ a path such as https://gateway.example.com/moyai. API, coordinator, broker and
 worker use the same immutable application image in one pod. A small proxy routes
 requests; the image owns startup, role identity and activation logic.
 
+For Lambda session computers in existing-product mode, see
+[protected guest workers](docs/lambda-guest.md) and the
+[example values overlay](examples/lambda-guest.yaml).
+
 This is a single-instance deployment, not an HA chart. Do not scale the pod:
 private installation state and canonical role ownership must remain exclusive.
 Bundled PostgreSQL/Temporal are persistent development dependencies. Use external

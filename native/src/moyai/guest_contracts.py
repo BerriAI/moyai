@@ -18,7 +18,7 @@ WORKSPACE_READ_PROFILE: Final = "workspace-reads-v1"
 WORKSPACE_TOOLS_PROFILE: Final = "workspace-tools-v1"
 WorkspaceProfile = Literal["workspace-reads-v1", "workspace-tools-v1", "ordinary-chat-v1"]
 ORDINARY_CHAT_PROFILE: Final = "ordinary-chat-v1"
-SUPPORTED_GUEST_PROFILES = (WORKSPACE_READ_PROFILE, WORKSPACE_TOOLS_PROFILE)
+SUPPORTED_GUEST_PROFILES = (WORKSPACE_READ_PROFILE, WORKSPACE_TOOLS_PROFILE, ORDINARY_CHAT_PROFILE)
 
 GUEST_ROUTE_PREFIX = "/broker/native/guest/v2"
 

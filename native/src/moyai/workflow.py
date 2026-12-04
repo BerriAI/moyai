@@ -58,7 +58,7 @@ with workflow.unsafe.imports_passed_through():
     from .dot_sync import VERSION as DOT_SYNC_VERSION
     from .dot_sync import SyncInput
     from .failure_diagnostics import FAILURE_VERSION, capture_failure
-    from .guest_lifecycle import guest_result, launch_guest, release_guest
+    from .guest_lifecycle import guest_result, launch_guest, observe_guest, release_guest
     from .history_handoff import VERSION as HISTORY_VERSION
     from .history_handoff import AgentCheckpoint, CheckpointSave, HistoryHandoff, HistoryLimits
     from .images import prompt_content
@@ -873,6 +873,7 @@ class TurnWorkflow(PydanticAIWorkflow):
             **PREPARE,
         )
         admitted = replace(prepared.scope, guest=started)
+        recover = workflow.patched("moyai-guest-replacement-v1")
         refresh_at = workflow.now() + timedelta(minutes=3)
         probe_at = workflow.now() + timedelta(minutes=1)
         delay = 1
@@ -880,17 +881,21 @@ class TurnWorkflow(PydanticAIWorkflow):
             probe = workflow.now() >= probe_at
             if probe:
                 probe_at = workflow.now() + timedelta(minutes=1)
-            completed = await workflow.execute_activity(
-                guest_result, args=[admitted, probe], **CONTROL,
-            )
+            renew = workflow.now() >= refresh_at
+            if recover:
+                observed = await workflow.execute_activity(observe_guest, args=[admitted, probe, renew], **PREPARE)
+                admitted = replace(admitted, guest=observed.binding)
+                completed = observed.completed
+            else:
+                completed = await workflow.execute_activity(guest_result, args=[admitted, probe], **CONTROL)
+                renew = workflow.now() >= refresh_at
             if completed is not None:
                 return completed
-            if workflow.now() >= refresh_at:
-                renewed = await workflow.execute_activity(
-                    launch_guest, prepared, **CONTROL,
-                )
-                if renewed != started:
-                    raise ApplicationError("Guest changed during credential renewal.", non_retryable=True)
+            if renew:
+                if not recover:
+                    renewed = await workflow.execute_activity(launch_guest, prepared, **CONTROL)
+                    if renewed != started:
+                        raise ApplicationError("Guest changed during credential renewal.", non_retryable=True)
                 refresh_at = workflow.now() + timedelta(minutes=3)
             await workflow.sleep(delay)
             delay = min(10, delay * 2)

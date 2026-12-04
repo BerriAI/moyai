@@ -68,7 +68,7 @@ async def finish_cleanup[Result](operation: Awaitable[Result]) -> Result:
 
 def activity_pool(name: str, args: Sequence[object] = ()) -> ActivityPool:
     if name in {
-        "moyai_guest_launch_v1", "moyai_guest_result_v1", "moyai_guest_release_v1",
+        "moyai_guest_launch_v1", "moyai_guest_result_v1", "moyai_guest_release_v1", "moyai_guest_observe_v1",
         "moyai_active_workspace_boundary_v1", "moyai_dot_sync_input_v1",
         "moyai_dot_sync_input_v2", "moyai_dot_sync_input_v3", "moyai_dot_sync_input_v4",
     }:

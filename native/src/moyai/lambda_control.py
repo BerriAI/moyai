@@ -113,6 +113,28 @@ class LambdaControl:
         vm = await self.aws("lambda-microvms", "get_microvm", microvmIdentifier=vm_id)
         return LambdaVM(self, vm)
 
+    async def get_if_present(self, identity: str) -> LambdaVM | None:
+        """Only GetMicrovm for the exact VM can attest that it is missing."""
+        try:
+            return await self.get(identity)
+        except WorkspaceUnavailableError:
+            return None
+
+    def launch_key(self, name: str) -> str:
+        return self.key("machines/" + hashlib.sha256(name.encode()).hexdigest() + ".json")
+
+    async def launch_terminated(self, name: str) -> bool:
+        # A missing S3 receipt, missing guest command, or failed health probe is
+        # never evidence that another provider launch is safe.
+        try:
+            record = await self.read(self.launch_key(name))
+        except WorkspaceUnavailableError:
+            return False
+        if not record.get("vm_id"):
+            return False
+        vm = await self.get_if_present(f"lambda:{self.settings.lambda_region}:{record['vm_id']}")
+        return vm is None or vm.vm["state"] == "TERMINATED"
+
     async def image_version(self, arn: str, version: str) -> dict[str, Any]:
         identity = (arn, version)
         if identity not in self._image_versions:
@@ -137,7 +159,7 @@ class LambdaControl:
         started = time.perf_counter()
         manifest = await self.manifest(checkpoint) if checkpoint else None
         region = self.settings.lambda_region
-        registry = self.key("machines/" + hashlib.sha256(name.encode()).hexdigest() + ".json")
+        registry = self.launch_key(name)
         request: dict[str, Any] = {
             "clientToken": uuid4().hex,
             "imageIdentifier": manifest["image"] if manifest else self.settings.lambda_image,

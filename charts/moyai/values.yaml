@@ -32,6 +32,10 @@ commonLabels: {}
 # Existing Secret: provider credentials, storage bucket/region, gateway/model,
 # and optionally Cloudflare settings. Never put secrets in Helm values.
 runtimeSecret: moyai-runtime
+# Optional existing Secret for the worker that launches protected Lambda agents.
+# Keep both guest Temporal credentials out of the shared runtimeSecret.
+lambdaGuest:
+  supervisorSecret: ""
 # Existing Secret containing MOYAI_DATABASE_URL. Bundled PostgreSQL additionally
 # needs POSTGRES_PASSWORD, MOYAI_DB_PASSWORD and TEMPORAL_PASSWORD.
 databaseSecret: moyai-database

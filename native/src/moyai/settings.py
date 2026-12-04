@@ -343,8 +343,12 @@ class Settings(KubernetesSandboxConfig):
         ):
             raise ValueError("The model gateway must use HTTPS or an explicit loopback test endpoint.")
 
+    def uses_guest_agent(self, provider: str) -> bool:
+        """The guest broker authorizes inference against existing product accounts."""
+        return self.product_mode == "existing" and provider == "lambda"
+
     @property
     def guest_broker_enabled(self) -> bool:
-        """Lambda serves its guests by default. An operator refusal never changes placement."""
-        return self.sandbox_provider == "lambda" if self.guest_execution_enabled is None else self.guest_execution_enabled
+        """An operator refusal closes the broker; it never changes placement."""
+        return self.uses_guest_agent(self.sandbox_provider) if self.guest_execution_enabled is None else self.guest_execution_enabled
 

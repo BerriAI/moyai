@@ -9,8 +9,8 @@ import hashlib
 import re
 
 CORE_IDENTITY = "pydantic-v1"
-# Brokers and workers must all enforce guest incarnation/operation admission.
-NATIVE_PROTOCOL_REVISION = 28
+# Workers must understand guest replacement and brokers must fence the old grant.
+NATIVE_PROTOCOL_REVISION = 29
 FRAMEWORK_VERSIONS = {
     "pydantic-ai": "2.55.0",
     "pydantic-ai-harness": "0.55.0",

@@ -1,11 +1,11 @@
 # L4 guest execution protocol
 
-In this branch, new ordinary Lambda turns select the session VM in trusted
-preparation, before the first model call. The coordinator never retries them as
-central turns. This is **placement**, not a qualified cutover: the qualified broker and test images implement reasoning, synchronous helpers, shell, and workspace file tools.
-They do not implement the full ordinary-chat contract. The launcher reports
-that missing capability and preserves the message instead of silently running
-a reduced agent. No user preference can bypass this check.
+New ordinary Lambda turns in **existing-product mode** select the session VM
+before their first model request. The coordinator does not retry them centrally.
+Standalone installations do not have the product inference broker and retain their
+existing execution path. Worker and broker must agree on `ordinary-chat-v1`;
+an older image cannot silently run a reduced agent. Advertising the protocol in
+a candidate does not qualify that release for a fleet rollout.
 
 ## Target for ordinary Lambda chats
 
@@ -168,7 +168,15 @@ incarnation, Temporal namespace UUID and workspace revision. The broker checks
 the same state again after the upload. A stopped turn, changed permissions,
 unfinished tool, human control lease or uncertain effect cannot publish or
 reuse that pair. A matching pair identifies files for that point in the task;
-it does not start a replacement worker or prove that its workflow can resume.
+the coordinator may use it only after AWS reports the recorded VM terminated or
+missing. An unreachable endpoint or a terminating/suspended VM is insufficient.
+The trusted supervisor restores the verified files, rechecks the complete binding
+under the same database fence as Stop, and atomically binds a new VM and credential
+incarnation to the existing root. The guest rejoins the same Temporal namespace and
+workflow. If AWS terminates a restore before boot, a bounded series of idempotent
+launches can advance only after provider confirmation of the preceding loss.
+A retained terminal text response can settle after replacement; a model proposal
+with an unsettled effect cannot authorize replay.
 
 The bootstrap file must be private and, outside explicit loopback rehearsal,
 live under `/run/moyai`, outside filesystem checkpoints. The namespace name and
@@ -193,7 +201,7 @@ Stopping revokes broker authority before attempting remote process cleanup.
 
 ## Deployment prerequisites and release acceptance
 
-For a Lambda installation, guest broker routes are enabled by default. An
+For an existing-product Lambda installation, guest broker routes are enabled by default. An
 operator can explicitly deny guest traffic with `MOYAI_GUEST_EXECUTION_ENABLED=false`;
 this blocks new Lambda chat execution without changing its placement. Existing
 session workspace references take precedence over the installation default.
@@ -217,7 +225,7 @@ lease and revoke an incarnation. It still owns final answer/checkpoint settlemen
 revocation or a changed workspace between receipt and settlement cannot publish a
 stale answer. Normal completion stops only the agent, retaining the session VM.
 
-Remaining before advertising `ordinary-chat-v1` on either side:
+Before deploying the ordinary-chat candidate to a fleet:
 
 - Qualify approval, denial and Stop through the authenticated chat endpoint
   against the production candidate. The local broker tests cover mixed
@@ -229,9 +237,8 @@ Remaining before advertising `ordinary-chat-v1` on either side:
 - Admit independent child chats through the ordinary delegation service with
   separate session computers; carry child reports and mid-task guidance across
   waits. Test Stop and credential renewal during actual guest execution.
-- Bind the guest graph and settled effect frontier to a verified filesystem
-  generation. Fence the old incarnation before granting a replacement access.
-  Test actual VM termination and planned rollover, including an uncertain write.
+- Exercise planned rollover, credential renewal and recovery with an uncertain write.
+  Retain evidence of an actual source loss and Stop during replacement allocation.
 - Qualify the normal authenticated chat endpoint from a text-only first turn
   with no execution option, then a workspace write and helper on a second turn.
   Verify the same VM, broker receipts, and absence of central agent activity.
@@ -241,8 +248,7 @@ Remaining before advertising `ordinary-chat-v1` on either side:
 
 Schema v61 adds the guest binding tables. Schema v63 adds the guest namespace
 table after the shipped v62 gateway login migration. Both use the offline and
-online migration registries. Protocol 28 requires all managed brokers/workers to understand the guest
-scope fence. Existing histories have no guest binding and retain their execution
+online migration registries. Protocol 29 requires managed brokers and workers to understand credential fencing and replacement observation. Existing histories have no guest binding and retain their execution
 path. The guest workflow has its own name and activity registration contract.
 
 Primary interfaces: the pinned Pydantic AI 2.55.0 / Harness 0.55.0 sources,

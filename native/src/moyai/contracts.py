@@ -230,6 +230,12 @@ class CompletedTurn:
     checkpoint_workspace: bool = False
 
 
+@dataclass(frozen=True)
+class GuestObservation:
+    binding: GuestBinding
+    completed: CompletedTurn | None = None
+
+
 class NewSession(BaseModel):
     title: str = Field(default="New conversation", max_length=300)
     visibility: Literal["private", "shared", "restricted"] = "shared"

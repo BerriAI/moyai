@@ -17,10 +17,11 @@ from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Replayer
 from test_guest_execution import start
 
-from moyai.contracts import CompletedTurn, PreparedTurn, RunScope
+from moyai.contracts import GuestObservation, PreparedTurn, RunScope
 from moyai.guest_contracts import GuestBinding
 from moyai.guest_lifecycle import assign_execution, session_computer
 from moyai.models import Session
+from moyai.settings import Settings
 from moyai.storage import EncryptedPayloadCodec
 from moyai.worker import make_worker
 from moyai.worker_capacity import ActivityCapacity
@@ -28,22 +29,24 @@ from moyai.workflow import TurnWorkflow
 
 
 @pytest.mark.parametrize(
-    ("installed", "saved", "expected"),
+    ("mode", "installed", "saved", "expected"),
     [
-        ("lambda", None, "lambda_guest"),
-        ("modal", "lambda", "lambda_guest"),
-        ("lambda", "modal", "central"),
-        ("lambda", "kubernetes", "central"),
-        ("modal", None, "central"),
+        ("existing", "lambda", None, "lambda_guest"),
+        ("existing", "modal", "lambda", "lambda_guest"),
+        ("existing", "lambda", "modal", "central"),
+        ("existing", "lambda", "kubernetes", "central"),
+        ("existing", "modal", None, "central"),
+        ("standalone", "lambda", None, "central"),
+        ("standalone", "modal", "lambda", "central"),
     ],
 )
-def test_ordinary_chat_placement_uses_recorded_computer(installed, saved, expected):
+def test_ordinary_chat_placement_uses_recorded_computer(mode, installed, saved, expected):
     prepared = PreparedTurn(
         RunScope("session", "turn", "actor", "model"),
         "Text only.",
         workspace={"provider": saved, "id": "prior"} if saved else None,
     )
-    assign_execution(prepared, installed)
+    assign_execution(prepared, Settings(_env_file=None, product_mode=mode, sandbox_provider=installed))
     assert prepared.execution == expected
 
 
@@ -57,7 +60,7 @@ def test_old_preparation_and_structured_reviews_retain_their_execution():
     assert old.execution == "central"
     for values in ({"attention": True}, {"discovery": True}, {"responsibility_id": "review"}):
         prepared = replace(old, scope=replace(old.scope, **values))
-        assign_execution(prepared, "lambda")
+        assign_execution(prepared, Settings(_env_file=None, product_mode="existing", sandbox_provider="lambda"))
         assert prepared.execution == "central"
 
 
@@ -106,6 +109,7 @@ async def test_guest_result_read_before_revocation_cannot_publish(runtime, activ
 @pytest.mark.parametrize("operator_setting", [None, False])
 async def test_unready_lambda_chat_never_schedules_central_model(runtime, active, operator_setting):
     runtime.settings.sandbox_provider = "lambda"
+    runtime.settings.product_mode = "existing"
     runtime.settings.guest_execution_enabled = operator_setting
     turn = active[1]
     env = await WorkflowEnvironment.start_local(
@@ -175,6 +179,7 @@ async def test_coordinator_settles_a_broker_verified_receipt_without_running_an_
 
     turn = active[1]
     runtime.settings.sandbox_provider = "lambda"
+    runtime.settings.product_mode = "existing"
     guests = runtime.database.guests
     ref = WorkspaceRef(provider="lambda", id="test:session-computer")
     control = AsyncMock()
@@ -191,13 +196,14 @@ async def test_coordinator_settles_a_broker_verified_receipt_without_running_an_
         )
         return GuestBinding(cred.execution_id, cred.incarnation, cred.model_operation_id)
 
-    @activity.defn(name="moyai_guest_result_v1")
-    async def retained(scope: RunScope, probe: bool) -> CompletedTurn:
+    @activity.defn(name="moyai_guest_observe_v1")
+    async def retained(scope: RunScope, probe: bool, renew: bool) -> GuestObservation:
         await guests.bind_model(scope, "b" * 64)
         await guests.publish_model(
             scope, runtime.objects, ModelResponse(parts=[TextPart("Retained answer")], finish_reason="stop")
         )
-        return await guests.completed(scope, runtime.objects)
+        assert scope.guest
+        return GuestObservation(scope.guest, await guests.completed(scope, runtime.objects))
 
     @activity.defn(name="moyai_guest_release_v1")
     async def retire(scope: RunScope) -> None:
@@ -232,7 +238,7 @@ async def test_coordinator_settles_a_broker_verified_receipt_without_running_an_
         ]
         assert (
             scheduled.index("moyai_guest_launch_v1")
-            < scheduled.index("moyai_guest_result_v1")
+            < scheduled.index("moyai_guest_observe_v1")
             < scheduled.index("moyai_save_answer_v1")
             < scheduled.index("moyai_guest_release_v1")
         )

@@ -136,6 +136,21 @@ class GuestExecutions:
         saved["token"] = credential.token.get_secret_value()
         return self.database.security.seal(saved)
 
+    def save_credential(self, execution: GuestExecution, credential: GuestCredential) -> None:
+        execution.incarnation = credential.incarnation
+        execution.token_hash = hashlib.sha256(credential.token.get_secret_value().encode()).hexdigest()
+        execution.credential = self._sealed_credential(credential)
+        execution.expires_at = credential.expires_at
+
+    @staticmethod
+    def fresh_incarnation(execution_id: str, root_id: str, operation_id: str,
+                          profile: WorkspaceProfile | None) -> GuestCredential:
+        return GuestCredential(
+            execution_id=execution_id, root_id=root_id, model_operation_id=operation_id, profile=profile,
+            incarnation=new_id(), token=SecretStr(secrets.token_urlsafe(32)),
+            expires_at=(datetime.now(UTC) + TOKEN_LIFETIME).isoformat(),
+        )
+
     async def start(
         self, scope: RunScope, workspace: WorkspaceRef, *, messages: list[ModelMessage],
         profile: WorkspaceProfile | None = None, resume: PreparedTurn | None = None, objects: ObjectStore | None = None,
@@ -198,19 +213,14 @@ class GuestExecutions:
                     raise GuestOperationConflict()
                 return credential
             execution_id, root_id, operation_id = new_id(), new_id(), new_id()
-            token = secrets.token_urlsafe(32)
-            credential = GuestCredential(
-                execution_id=execution_id, incarnation=new_id(), token=SecretStr(token),
-                expires_at=(datetime.now(UTC) + TOKEN_LIFETIME).isoformat(),
-                root_id=root_id, model_operation_id=operation_id, profile=profile,
-            )
-            db.add(GuestExecution(
+            credential = self.fresh_incarnation(execution_id, root_id, operation_id, profile)
+            execution = GuestExecution(
                 id=execution_id, turn_id=scope.turn_id, session_id=scope.session_id,
-                incarnation=credential.incarnation, token_hash=hashlib.sha256(token.encode()).hexdigest(),
-                credential=self._sealed_credential(credential),
                 scope=self.database.security.seal(TypeAdapter(RunScope).dump_json(scope)),
-                workspace=encoded_workspace, expires_at=credential.expires_at, protocol=GUEST_PROTOCOL,
-            ))
+                workspace=encoded_workspace, protocol=GUEST_PROTOCOL,
+            )
+            self.save_credential(execution, credential)
+            db.add(execution)
             await db.flush()
             db.add(GuestRun(id=root_id, execution_id=execution_id, depth=0, head_id=operation_id))
             await db.flush()
@@ -251,6 +261,21 @@ class GuestExecutions:
             execution.expires_at = credential.expires_at
             execution.credential = self._sealed_credential(credential)
             return credential
+
+    async def bootstrap_decisions(self, scope: RunScope) -> tuple[str, ...]:
+        """Recover the original workflow input even after its worker was lost."""
+        async with self.database.sessions() as db:
+            await self.database.authorize_scope(scope, db=db)
+            assert scope.guest is not None
+            op = await db.get(GuestOperation, scope.guest.operation_id)
+            if op is None or op.parent_id or not op.arguments:
+                raise GuestOperationConflict()
+            if op.kind == "model":
+                return ()
+            if op.kind != "resume":
+                raise GuestOperationConflict()
+            resume = TypeAdapter(PreparedTurn).validate_json(self.database.security.unseal(op.arguments))
+            return tuple(HumanDecisions.load(resume).approved)
 
     async def workspace(self, scope: RunScope) -> WorkspaceRef:
         async with self.database.sessions() as db:
