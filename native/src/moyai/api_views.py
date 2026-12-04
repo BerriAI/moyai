@@ -274,12 +274,14 @@ class PendingToolCall(ApiView):
 
     @computed_field
     @property
-    def calendar_change(self) -> google_calendar_changes.CalendarEventCreate | None:
-        if not re.fullmatch(r"google_calendar_[a-f0-9]{8}_create_event", self.tool_name):
+    def calendar_change(self) -> google_calendar_changes.CalendarEventCreate | google_calendar_changes.CalendarEventEdit | google_calendar_changes.ReviewedCalendarEvent | None:
+        match = re.fullmatch(r"google_calendar_[a-f0-9]{8}_(create|edit|cancel)_event", self.tool_name)
+        if match is None:
             return None
+        model = {"create": google_calendar_changes.CalendarEventCreate, "edit": google_calendar_changes.CalendarEventEdit,
+                 "cancel": google_calendar_changes.ReviewedCalendarEvent}[match[1]]
         try:
-            args = ToolCallPart(self.tool_name, self.args, tool_call_id=self.tool_call_id).args_as_dict()
-            return google_calendar_changes.CalendarEventCreate.model_validate(args)
+            return model.model_validate(ToolCallPart(self.tool_name, self.args, tool_call_id=self.tool_call_id).args_as_dict())
         except ValueError:
             return None
 

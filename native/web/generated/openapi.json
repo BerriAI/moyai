@@ -9687,6 +9687,89 @@
         "title": "CalendarEventCreate",
         "type": "object"
       },
+      "CalendarEventEdit": {
+        "additionalProperties": false,
+        "properties": {
+          "calendar_id": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "title": "Calendar Id",
+            "type": "string"
+          },
+          "changes": {
+            "$ref": "#/components/schemas/CalendarMeetingEdits"
+          },
+          "current_attendees": {
+            "description": "All email addresses on the current meeting, including its organizer if listed as an attendee.",
+            "items": {
+              "maxLength": 254,
+              "minLength": 3,
+              "pattern": "^[^\\s@<>]+@[^\\s@<>]+$",
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Current Attendees",
+            "type": "array"
+          },
+          "current_start": {
+            "description": "Current start.date or start.dateTime from the exact event.",
+            "maxLength": 40,
+            "minLength": 1,
+            "title": "Current Start",
+            "type": "string"
+          },
+          "current_title": {
+            "description": "Current event summary exactly as read. Use an empty string for an untitled event.",
+            "maxLength": 1000,
+            "title": "Current Title",
+            "type": "string"
+          },
+          "etag": {
+            "description": "Exact quoted etag from a fresh event read.",
+            "maxLength": 1024,
+            "title": "Etag",
+            "type": "string"
+          },
+          "event_id": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "title": "Event Id",
+            "type": "string"
+          },
+          "send_updates": {
+            "description": "Google notification recipients: all attendees, external calendar guests only, or none.",
+            "enum": [
+              "all",
+              "externalOnly",
+              "none"
+            ],
+            "title": "Send Updates",
+            "type": "string"
+          },
+          "target": {
+            "enum": [
+              "event",
+              "instance",
+              "series"
+            ],
+            "title": "Target",
+            "type": "string"
+          }
+        },
+        "required": [
+          "calendar_id",
+          "send_updates",
+          "event_id",
+          "etag",
+          "target",
+          "current_title",
+          "current_start",
+          "current_attendees",
+          "changes"
+        ],
+        "title": "CalendarEventEdit",
+        "type": "object"
+      },
       "CalendarHintReceipt": {
         "properties": {
           "received": {
@@ -9699,6 +9782,78 @@
           "received"
         ],
         "title": "CalendarHintReceipt",
+        "type": "object"
+      },
+      "CalendarMeetingEdits": {
+        "additionalProperties": false,
+        "properties": {
+          "attendees": {
+            "anyOf": [
+              {
+                "items": {
+                  "maxLength": 254,
+                  "minLength": 3,
+                  "pattern": "^[^\\s@<>]+@[^\\s@<>]+$",
+                  "type": "string"
+                },
+                "maxItems": 20,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Attendees"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "maxLength": 4000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description"
+          },
+          "location": {
+            "anyOf": [
+              {
+                "maxLength": 1000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Location"
+          },
+          "period": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MeetingPeriod"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "summary": {
+            "anyOf": [
+              {
+                "maxLength": 1000,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Summary"
+          }
+        },
+        "title": "CalendarMeetingEdits",
         "type": "object"
       },
       "CapabilityUpdateEvent": {
@@ -15971,10 +16126,17 @@
                 "$ref": "#/components/schemas/CalendarEventCreate"
               },
               {
+                "$ref": "#/components/schemas/CalendarEventEdit"
+              },
+              {
+                "$ref": "#/components/schemas/ReviewedCalendarEvent"
+              },
+              {
                 "type": "null"
               }
             ],
-            "readOnly": true
+            "readOnly": true,
+            "title": "Calendar Change"
           },
           "id": {
             "anyOf": [
@@ -16111,6 +16273,11 @@
             "title": "Calendar Event Writes",
             "type": "boolean"
           },
+          "calendar_existing_changes": {
+            "default": false,
+            "title": "Calendar Existing Changes",
+            "type": "boolean"
+          },
           "use_proactively": {
             "default": true,
             "title": "Use Proactively",
@@ -16166,6 +16333,11 @@
           "calendar_event_writes": {
             "default": false,
             "title": "Calendar Event Writes",
+            "type": "boolean"
+          },
+          "calendar_existing_changes": {
+            "default": false,
+            "title": "Calendar Existing Changes",
             "type": "boolean"
           },
           "configured": {
@@ -16225,6 +16397,7 @@
           "configured",
           "connected",
           "calendar_event_writes",
+          "calendar_existing_changes",
           "connection_id",
           "revision",
           "use_proactively",
@@ -21817,6 +21990,85 @@
           "created_at"
         ],
         "title": "ResponsibilityView",
+        "type": "object"
+      },
+      "ReviewedCalendarEvent": {
+        "additionalProperties": false,
+        "properties": {
+          "calendar_id": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "title": "Calendar Id",
+            "type": "string"
+          },
+          "current_attendees": {
+            "description": "All email addresses on the current meeting, including its organizer if listed as an attendee.",
+            "items": {
+              "maxLength": 254,
+              "minLength": 3,
+              "pattern": "^[^\\s@<>]+@[^\\s@<>]+$",
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Current Attendees",
+            "type": "array"
+          },
+          "current_start": {
+            "description": "Current start.date or start.dateTime from the exact event.",
+            "maxLength": 40,
+            "minLength": 1,
+            "title": "Current Start",
+            "type": "string"
+          },
+          "current_title": {
+            "description": "Current event summary exactly as read. Use an empty string for an untitled event.",
+            "maxLength": 1000,
+            "title": "Current Title",
+            "type": "string"
+          },
+          "etag": {
+            "description": "Exact quoted etag from a fresh event read.",
+            "maxLength": 1024,
+            "title": "Etag",
+            "type": "string"
+          },
+          "event_id": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "title": "Event Id",
+            "type": "string"
+          },
+          "send_updates": {
+            "description": "Google notification recipients: all attendees, external calendar guests only, or none.",
+            "enum": [
+              "all",
+              "externalOnly",
+              "none"
+            ],
+            "title": "Send Updates",
+            "type": "string"
+          },
+          "target": {
+            "enum": [
+              "event",
+              "instance",
+              "series"
+            ],
+            "title": "Target",
+            "type": "string"
+          }
+        },
+        "required": [
+          "calendar_id",
+          "send_updates",
+          "event_id",
+          "etag",
+          "target",
+          "current_title",
+          "current_start",
+          "current_attendees"
+        ],
+        "title": "ReviewedCalendarEvent",
         "type": "object"
       },
       "Revision": {
