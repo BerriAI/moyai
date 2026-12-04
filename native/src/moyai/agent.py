@@ -40,6 +40,7 @@ from pydantic_ai_harness import (
 from pydantic_ai_harness.ask_user import AskUserRequest, Question
 from pydantic_ai_harness.conversation_search import SnapshotHistorySource
 from pydantic_ai_harness.planning import PlanItem
+from pydantic_ai_harness.step_persistence import InMemoryStepStore
 from temporalio import workflow
 from temporalio.common import RetryPolicy
 
@@ -294,6 +295,15 @@ class WorkflowPlanning(Planning[RunScope]):
         ]
 
 
+class AgentStepPersistence(StepPersistence[RunScope]):
+    async def for_run(self, ctx: RunContext[RunScope]) -> AbstractCapability[RunScope]:
+        # A broker projecting a single guest operation is not a new agent run.
+        # Its causal graph and physical effects already have durable owners.
+        if ctx.deps.guest is not None:
+            return await StepPersistence.for_run(replace(self, store=InMemoryStepStore()), ctx)
+        return await super().for_run(ctx)
+
+
 class Authority(AbstractCapability[RunScope]):
     """The application's current-authority check, through the native operation API."""
 
@@ -512,7 +522,7 @@ def make_agent(
                 namespace=lambda ctx: ctx.deps.memory_namespace, injection_errors="raise",
             ),
             BotMemoryFiles(database, stores),
-            StepPersistence(store=stores.steps, capture_frontier=True),
+            AgentStepPersistence(store=stores.steps, capture_frontier=True),
             DurableConversationSearch(SnapshotHistorySource(stores.steps), scope="conversation"),
             PrivateHistoryRecall(database),
             SummarizingCompaction(max_fraction=0.75, keep_messages=20, receipts=True),

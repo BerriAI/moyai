@@ -24585,7 +24585,7 @@ export type AdvanceGuestModelResponses = {
 
 export type AdvanceGuestModelResponse = AdvanceGuestModelResponses[keyof AdvanceGuestModelResponses];
 
-export type ReadGuestWorkspaceData = {
+export type ExecuteGuestWorkspaceToolData = {
     body: GuestToolCallInput;
     path: {
         /**
@@ -24598,26 +24598,26 @@ export type ReadGuestWorkspaceData = {
         operation_id: string;
     };
     query?: never;
-    url: '/broker/native/guest/v2/{execution_id}/{operation_id}/workspace-read';
+    url: '/broker/native/guest/v2/{execution_id}/{operation_id}/workspace-tool';
 };
 
-export type ReadGuestWorkspaceErrors = {
+export type ExecuteGuestWorkspaceToolErrors = {
     /**
      * Validation Error
      */
     422: HttpValidationError;
 };
 
-export type ReadGuestWorkspaceError = ReadGuestWorkspaceErrors[keyof ReadGuestWorkspaceErrors];
+export type ExecuteGuestWorkspaceToolError = ExecuteGuestWorkspaceToolErrors[keyof ExecuteGuestWorkspaceToolErrors];
 
-export type ReadGuestWorkspaceResponses = {
+export type ExecuteGuestWorkspaceToolResponses = {
     /**
      * Successful Response
      */
     200: GuestToolResult;
 };
 
-export type ReadGuestWorkspaceResponse = ReadGuestWorkspaceResponses[keyof ReadGuestWorkspaceResponses];
+export type ExecuteGuestWorkspaceToolResponse = ExecuteGuestWorkspaceToolResponses[keyof ExecuteGuestWorkspaceToolResponses];
 
 export type InferBrokerNativeV1RoutePostData = {
     body?: never;

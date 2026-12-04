@@ -11,6 +11,7 @@ import argparse
 import asyncio
 import json
 import os
+import ssl
 import stat
 from contextlib import suppress
 from pathlib import Path
@@ -55,6 +56,7 @@ class GuestWorkerConfig(BaseModel):
 
     protocol: int = GUEST_PROTOCOL
     broker_url: str
+    broker_ca: str = ""
     execution_id: UUID
     incarnation: UUID
     broker_token: SecretStr
@@ -113,11 +115,13 @@ def read_bootstrap(path: Path) -> GuestWorkerConfig:
 
 
 async def run_guest(config: GuestWorkerConfig, *, bootstrap: Path | None = None) -> str:
-    async with httpx.AsyncClient(timeout=config.timeout_seconds, follow_redirects=False, trust_env=False) as http:
+    verify = ssl.create_default_context(cadata=config.broker_ca) if config.broker_ca else True
+    async with httpx.AsyncClient(timeout=config.timeout_seconds, follow_redirects=False, trust_env=False,
+                                 verify=verify) as http:
         broker = GuestClient(
             config.broker_url, str(config.execution_id), config.broker_token.get_secret_value(), client=http,
         )
-        agent = make_guest_agent(broker, workspace_reads=config.request.workspace_reads)
+        agent = make_guest_agent(broker, profile=config.request.profile)
         configure_guest_agent(agent)
         client = await Client.connect(
             config.temporal_address, namespace=config.temporal_namespace,

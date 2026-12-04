@@ -41037,9 +41037,9 @@
         "summary": "Advance"
       }
     },
-    "/broker/native/guest/v2/{execution_id}/{operation_id}/workspace-read": {
+    "/broker/native/guest/v2/{execution_id}/{operation_id}/workspace-tool": {
       "post": {
-        "operationId": "readGuestWorkspace",
+        "operationId": "executeGuestWorkspaceTool",
         "parameters": [
           {
             "in": "path",
@@ -41099,7 +41099,7 @@
             "GuestExecutionBearer": []
           }
         ],
-        "summary": "Workspace Read"
+        "summary": "Workspace Tool"
       }
     },
     "/broker/native/v1/{route}": {

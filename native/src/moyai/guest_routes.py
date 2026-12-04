@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import partial
 from typing import TYPE_CHECKING
 from uuid import UUID
 
@@ -21,7 +22,8 @@ from .guest_contracts import (
 )
 from .guest_execution import TOOL_RESULT
 from .guest_inference import GuestInference
-from .guest_workspace_tools import GuestWorkspaceReads
+from .guest_workspace_tools import GuestWorkspaceTools
+from .steering import prepare_guidance
 
 if TYPE_CHECKING:
     from .runtime import Runtime
@@ -29,8 +31,8 @@ if TYPE_CHECKING:
 
 def guest_routes(runtime: Runtime) -> APIRouter:
     router = APIRouter(prefix=GUEST_ROUTE_PREFIX + "/{execution_id}/{operation_id}")
-    reads = GuestWorkspaceReads(runtime)
-    inference = GuestInference(runtime, reads=reads)
+    workspace = GuestWorkspaceTools(runtime)
+    inference = GuestInference(runtime, workspace=workspace)
     bearer = HTTPBearer(auto_error=False, scheme_name="GuestExecutionBearer")
 
     async def scope(
@@ -59,7 +61,9 @@ def guest_routes(runtime: Runtime) -> APIRouter:
     @router.post("/next", operation_id="advanceGuestModel")
     async def advance(admitted: RunScope = Depends(scope)) -> GuestOperationRef:
         try:
-            return await runtime.database.guests.next_model(admitted, runtime.objects)
+            return await runtime.database.guests.next_model(
+                admitted, runtime.objects, prepare_guidance=partial(prepare_guidance, runtime),
+            )
         except PermissionError:
             raise HTTPException(409, "The execution frontier has unresolved work.") from None
 
@@ -74,13 +78,13 @@ def guest_routes(runtime: Runtime) -> APIRouter:
         except PermissionError:
             raise HTTPException(409, "The helper is outside the accepted execution frontier.") from None
 
-    @router.post("/workspace-read", operation_id="readGuestWorkspace")
-    async def workspace_read(body: GuestToolCallInput, admitted: RunScope = Depends(scope)) -> GuestToolResult:
+    @router.post("/workspace-tool", operation_id="executeGuestWorkspaceTool")
+    async def workspace_tool(body: GuestToolCallInput, admitted: RunScope = Depends(scope)) -> GuestToolResult:
         try:
-            part = await reads.execute(admitted, body.tool_call_id)
+            part = await workspace.execute(admitted, body.tool_call_id)
             return GuestToolResult(result=TOOL_RESULT.dump_json(part).decode())
         except PermissionError:
-            raise HTTPException(409, "The workspace read is outside the admitted execution.") from None
+            raise HTTPException(409, "The workspace tool is outside the admitted execution.") from None
 
     @router.post("/helper-result", operation_id="finishGuestHelper")
     async def helper_result(admitted: RunScope = Depends(scope)) -> GuestHelperResult:

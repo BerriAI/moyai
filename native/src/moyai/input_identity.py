@@ -1,9 +1,10 @@
 """Server-authored input identity shared by native tools and child admission."""
 
+from collections.abc import Sequence
 from contextvars import ContextVar
 
 from pydantic_ai import RunContext
-from pydantic_ai.messages import ModelRequest, TextContent, UserPromptPart
+from pydantic_ai.messages import ModelMessage, ModelRequest, TextContent, UserPromptPart
 
 from .contracts import RunScope
 
@@ -11,11 +12,15 @@ DELEGATED_INPUT: ContextVar[str | None] = ContextVar("moyai_delegated_input", de
 
 
 def input_identity(ctx: RunContext[RunScope]) -> str:
-    identity = DELEGATED_INPUT.get() or ctx.deps.turn_id
-    for message in ctx.messages:
+    return history_input_identity(ctx.messages, ctx.deps.turn_id, inherited=DELEGATED_INPUT.get())
+
+
+def history_input_identity(messages: Sequence[ModelMessage], parent_id: str, *, inherited: str | None = None) -> str:
+    identity = inherited or parent_id
+    for message in messages:
         if (
             isinstance(message, ModelRequest) and message.metadata
-            and message.metadata.get("moyai_parent_turn_id") == ctx.deps.turn_id
+            and message.metadata.get("moyai_parent_turn_id") == parent_id
         ):
             identity = message.metadata.get("moyai_input_id", identity)
         if isinstance(message, ModelRequest):
@@ -25,7 +30,7 @@ def input_identity(ctx: RunContext[RunScope]) -> str:
                 for content in part.content:
                     if (
                         isinstance(content, TextContent) and isinstance(content.metadata, dict)
-                        and content.metadata.get("moyai_parent_turn_id") == ctx.deps.turn_id
+                        and content.metadata.get("moyai_parent_turn_id") == parent_id
                     ):
                         identity = content.metadata.get("moyai_input_id", identity)
     return identity

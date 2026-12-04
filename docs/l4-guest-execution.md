@@ -2,8 +2,7 @@
 
 In this branch, new ordinary Lambda turns select the session VM in trusted
 preparation, before the first model call. The coordinator never retries them as
-central turns. This is **placement**, not a qualified cutover: the current broker
-and test image implement reasoning, synchronous helpers, and workspace reads.
+central turns. This is **placement**, not a qualified cutover: the qualified broker and test images implement reasoning, synchronous helpers, shell, and workspace file tools.
 They do not implement the full ordinary-chat contract. The launcher reports
 that missing capability and preserves the message instead of silently running
 a reduced agent. No user preference can bypass this check.
@@ -93,20 +92,54 @@ returns only the terminal operation ID.
 
 ## Current executable surface
 
-The original worker protocol exposes reasoning and synchronous self-delegation.
-The `workspace-reads-v1` profile also supports the read operations of the pinned
-Coder filesystem capability. The model sees the real SDK schemas. The protected
-worker advances its graph and asks the broker for the result by parent operation
-and tool-call ID. The broker looks up the accepted arguments, attaches a read-only
-view of the recorded Lambda workspace, and advances the ordinary SDK agent through
-exactly one tool node. It never advances a model request node. The first retained
-result is authoritative across retries, including its SDK timestamp. A read cannot
-be upgraded to a command, write, or different file by changing the HTTP request.
+The worker can use synchronous self-delegation. The `workspace-reads-v1`
+profile exposes the read-only tools of the pinned Coder filesystem. The
+`workspace-tools-v1` profile adds its shell, write and edit tools. Both profiles
+use the ordinary agent's model preparation on the trusted broker, including
+run-scoped instructions, model settings and each tool's ordinary policy. The
+broker intersects the final request with the worker's executable definitions.
+It dispatches one provider call; it does not execute the resulting tool node or
+choose a successor. The guest SDK owns those transitions.
 
-The profiles describe capabilities of a pinned image and its broker. The ordinary
-launcher requires `ordinary-chat-v1` on both sides. Do not advertise that profile
-until the acceptance cases below pass: the current read adapter cannot safely
-execute arbitrary tools, resolve human decisions, or recover a replacement VM.
+For a tool call the worker sends just the parent operation and call ID. The
+broker loads the accepted arguments and recorded Lambda computer, then resumes
+one native SDK tool node. Reads get a read-only workspace even on a writable
+profile. Writes enter the same `Authority` / `ToolCaller` and effect dispatch
+path as ordinary tools. At the physical tool boundary the broker checks the
+SDK-validated arguments against a fresh validation of the retained raw model
+call. The effect receipt and dispatch claim use the original raw fingerprint;
+inserted defaults do not grant authority to change the arguments. A redelivery
+can retrieve the typed effect result even when the outer tool receipt was never
+published. Missing or uncertain dispatch evidence never authorizes another write.
+
+A one-node projection does not register a second persistent SDK graph. The
+broker does not store its transient SDK run ID as the VM's model history. The
+session VM and ledger, rather than the projection's request lifetime, own the
+turn and its operation IDs.
+
+`ordinary-chat-v1` remains a release contract. The broker implementation under
+qualification uses the ordinary agent's current definitions, including SDK tool
+and skill discovery. It rejects model-selected tools that were not offered. The
+protected worker serializes calls in model order; the broker refuses a call
+until each earlier call in the same batch has a receipt. Neither change expands
+an existing workspace-only credential.
+
+A single-tool projection keeps the original provider response in SDK history so
+ordinary approval hooks, including checks involving siblings, see the actual
+proposal. The broker retains the SDK's tool result, retries, capability reveals
+and accompanying media in encrypted storage. The worker receives a small graph
+acknowledgement; the next provider step gets the canonical parts in SDK order.
+An authenticated correction enters a new root model operation in the same
+transaction as its delivery receipt. Helpers inherit that input's authority. A
+correction that misses final settlement stays queued as a separate turn.
+
+For human input, the broker can return a waiting conversation only after every
+call has a retained disposition. It reconstructs the form from the original
+model calls and trusted SDK deferrals, keeping completed siblings. A saved
+external answer or denial is normalized with the SDK's `ExternalToolset`, which
+has no local executable handlers. A positive approval needs a new, scoped
+tool dispatch and is currently refused. These broker contract tests do not
+qualify the ordinary chat endpoint or a replacement VM.
 
 The image packager accepts `--guest-agent` for Ubuntu Lambda images. Both CPU
 architectures and workspace user profiles share the same Dockerfile and the
@@ -158,7 +191,11 @@ The trusted supervisor needs `MOYAI_GUEST_BROKER_URL` (the guest-reachable HTTPS
 broker), `MOYAI_GUEST_TEMPORAL_ADDRESS`, `MOYAI_GUEST_TEMPORAL_ADMIN_KEY` for the
 isolated service, and `MOYAI_GUEST_TEMPORAL_SIGNING_KEY`. An optional
 `MOYAI_GUEST_TEMPORAL_CA` PEM configures the private CA for both clients. The
-admin credential and signing key are secrets and are never sent to the VM. A
+admin credential and signing key are secrets and are never sent to the VM.
+`MOYAI_GUEST_BROKER_CA` trusts a private broker certificate without disabling
+hostname verification. The optional `MOYAI_GUEST_TEMPORAL_ADMIN_ADDRESS` lets
+the trusted provisioner reach the **same isolated Temporal service** through a
+separate private route. It is never sent to the guest. A
 cluster-internal coordinator address is not a guest broker URL. Do not direct
 guests at a coordinator with unrestricted access or give a protected VM an AWS
 execution role.
@@ -168,20 +205,24 @@ lease and revoke an incarnation. It still owns final answer/checkpoint settlemen
 revocation or a changed workspace between receipt and settlement cannot publish a
 stale answer. Normal completion stops only the agent, retaining the session VM.
 
-Remaining before `ordinary-chat-v1`:
+Remaining before advertising `ordinary-chat-v1` on either side:
 
-- Preserve the ordinary agent's dynamic instructions and existing shell, file
-  writes, browser, connector, skill, independent-chat and approval policies. Reuse
-  each SDK dispatch path with its accepted arguments, receipts and result type.
-- Exercise Stop and mid-task steering, deferred replies, history handoff and
-  credential renewal across guest and coordinator lifetimes.
-- Bind graph state to a verified filesystem checkpoint on a replacement VM.
-  Fence the old incarnation and uncertain effects; verify recovery during actual
-  VM termination and planned rollover. A worker-process restart is insufficient.
-- Exercise the normal authenticated chat endpoint with real model and Lambda
-  from the first text-only turn, then with a tool, helper and second user turn.
-  Verify the same VM, broker receipts and no central model activity. Qualify both
-  architectures and Ubuntu privilege profiles before rollout to product-dev.
+- Bind a positive human approval to the reviewed operation and verified
+  arguments on its new turn. Exercise mixed batches, changed permissions,
+  duplicate delivery, and an interruption between dispatch and publication.
+- Qualify dynamic connector discovery, permission changes, skills, media, and
+  browser control on a real installation. The workspace tools profile remains
+  limited to the pinned Coder functions; it cannot stand in for this proof.
+- Admit independent child chats through the ordinary delegation service with
+  separate session computers; carry child reports and mid-task guidance across
+  waits. Test Stop and credential renewal during actual guest execution.
+- Bind the guest graph and settled effect frontier to a verified filesystem
+  generation. Fence the old incarnation before granting a replacement access.
+  Test actual VM termination and planned rollover, including an uncertain write.
+- Qualify the normal authenticated chat endpoint from a text-only first turn
+  with no execution option, then a workspace write and helper on a second turn.
+  Verify the same VM, broker receipts, and absence of central agent activity.
+  Exercise the supported CPU and Ubuntu user combinations before promotion.
 
 ## Compatibility
 

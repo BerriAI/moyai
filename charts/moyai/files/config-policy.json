@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "fingerprint": "c199461ad84716cc59561ad756543d01414a6efe4c5143a8d02f96abb8a92e96",
+  "fingerprint": "fcec51134f1f106cb495483493246ec816726a4a8f3ba025368da0958596d1d9",
   "fields": [
     {"consumer": "product", "field": "agent_harness", "kind": "public", "names": ["AGENT_HARNESS"]},
     {"consumer": "product", "field": "agent_model", "kind": "public", "names": ["AGENT_MODEL"]},
@@ -226,9 +226,11 @@
     {"consumer": "native", "field": "gmail_push_subscription", "kind": "public", "names": ["MOYAI_GMAIL_PUSH_SUBSCRIPTION", "GMAIL_PUSH_SUBSCRIPTION"]},
     {"consumer": "native", "field": "gmail_watch_public_url", "kind": "public", "names": ["MOYAI_GMAIL_WATCH_PUBLIC_URL", "GMAIL_WATCH_PUBLIC_URL"]},
     {"consumer": "native", "field": "gmail_watch_topic", "kind": "public", "names": ["MOYAI_GMAIL_WATCH_TOPIC", "GMAIL_WATCH_TOPIC"]},
+    {"consumer": "native", "field": "guest_broker_ca", "kind": "public", "names": ["MOYAI_GUEST_BROKER_CA", "GUEST_BROKER_CA"]},
     {"consumer": "native", "field": "guest_broker_url", "kind": "public", "names": ["MOYAI_GUEST_BROKER_URL", "GUEST_BROKER_URL"]},
     {"consumer": "native", "field": "guest_execution_enabled", "kind": "public", "names": ["MOYAI_GUEST_EXECUTION_ENABLED", "GUEST_EXECUTION_ENABLED"]},
     {"consumer": "native", "field": "guest_temporal_address", "kind": "public", "names": ["MOYAI_GUEST_TEMPORAL_ADDRESS", "GUEST_TEMPORAL_ADDRESS"]},
+    {"consumer": "native", "field": "guest_temporal_admin_address", "kind": "public", "names": ["MOYAI_GUEST_TEMPORAL_ADMIN_ADDRESS", "GUEST_TEMPORAL_ADMIN_ADDRESS"]},
     {"consumer": "native", "field": "guest_temporal_admin_key", "kind": "credential", "names": ["MOYAI_GUEST_TEMPORAL_ADMIN_KEY", "GUEST_TEMPORAL_ADMIN_KEY"]},
     {"consumer": "native", "field": "guest_temporal_ca", "kind": "public", "names": ["MOYAI_GUEST_TEMPORAL_CA", "GUEST_TEMPORAL_CA"]},
     {"consumer": "native", "field": "guest_temporal_signing_key", "kind": "credential", "names": ["MOYAI_GUEST_TEMPORAL_SIGNING_KEY", "GUEST_TEMPORAL_SIGNING_KEY"]},

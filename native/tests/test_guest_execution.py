@@ -20,14 +20,14 @@ from moyai.guest_models import GuestExecution, GuestOperation, GuestRun
 from moyai.models import Effect, new_id
 
 
-async def start(runtime, active, *, workspace_reads=False):
+async def start(runtime, active, *, profile=None):
     _, _, prepared = active
     workspace = WorkspaceRef(provider="lambda", id="isolated-guest-test")
     await runtime.database.save_workspace_reference(prepared.scope, {
         "provider": workspace.provider, "id": workspace.id,
     })
     credential = await runtime.database.guests.start(
-        prepared.scope, workspace, messages=[ModelRequest.user_text_prompt(prepared.prompt)], workspace_reads=workspace_reads,
+        prepared.scope, workspace, messages=[ModelRequest.user_text_prompt(prepared.prompt)], profile=profile,
     )
     scope = await runtime.database.guests.resolve(
         credential.execution_id, credential.token.get_secret_value(), credential.model_operation_id,

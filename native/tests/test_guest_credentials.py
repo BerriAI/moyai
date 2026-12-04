@@ -226,6 +226,10 @@ async def test_supervisor_binds_bootstrap_and_revokes_before_remote_cleanup(runt
         assert path == "/agent/bootstrap"
         conf = GuestWorkerConfig.model_validate(body)
         assert conf.broker_token == credential.token and str(conf.incarnation) == credential.incarnation
+        # The actual command transport keeps an "uncertain" marker until its
+        # wait thread has persisted the exit code. Don't retire a running VM.
+        vm.request.side_effect = [health, {"state": "uncertain", "stdout": "", "stderr": ""}]
+        assert await supervisor.completed(scope) is None
         # A VM's claim is not an accepted broker result.
         raw = json.dumps({"protocol": 2, "terminal_operation_id": str(uuid4())}).encode()
         vm.request.side_effect = [

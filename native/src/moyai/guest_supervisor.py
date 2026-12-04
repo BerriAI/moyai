@@ -20,13 +20,12 @@ from .contracts import CompletedTurn, RunScope
 from .guest_agent import GuestRunInput
 from .guest_contracts import (
     GUEST_PROTOCOL,
-    ORDINARY_CHAT_PROFILE,
     SUPPORTED_GUEST_PROFILES,
-    WORKSPACE_READ_PROFILE,
     GuestAccessDenied,
     GuestBinding,
     GuestCompletion,
     GuestOperationConflict,
+    WorkspaceProfile,
 )
 from .guest_temporal import GuestNamespaces, GuestTokenIssuer
 from .guest_worker import GuestWorkerConfig, guest_tls, valid_broker_url
@@ -37,7 +36,7 @@ if TYPE_CHECKING:
     from .runtime import Runtime
 
 
-def require_profile(profile: str | None, supported: Collection[str] = SUPPORTED_GUEST_PROFILES) -> None:
+def require_profile(profile: WorkspaceProfile | None, supported: Collection[str] = SUPPORTED_GUEST_PROFILES) -> None:
     if profile is not None and profile not in supported:
         raise preparation_blocked("guest_profile_unavailable")
 
@@ -63,21 +62,23 @@ class GuestSupervisor:
     async def connect(cls, runtime: Runtime) -> Self:
         """Never borrow the coordinator's Temporal admin or pass it to a VM."""
         settings = runtime.settings
+        admin_address = settings.guest_temporal_admin_address or settings.guest_temporal_address
         if not (settings.guest_broker_enabled and settings.guest_temporal_address
                 and settings.guest_temporal_signing_key.get_secret_value()
                 and settings.guest_temporal_admin_key.get_secret_value() and valid_broker_url(settings.guest_broker_url)
                 and settings.guest_temporal_admin_key != settings.temporal_api_key
-                and settings.guest_temporal_address.strip().casefold() != settings.temporal_address.strip().casefold()
+                and all(address.strip().casefold() != settings.temporal_address.strip().casefold()
+                        for address in (admin_address, settings.guest_temporal_address))
                 and not settings.lambda_execution_role_arn and runtime.product_inference is not None):
             raise preparation_blocked("guest_configuration_missing")
         admin = await Client.connect(
-            settings.guest_temporal_address, lazy=True,
+            admin_address, lazy=True,
             tls=guest_tls(settings.guest_temporal_ca),
             api_key=settings.guest_temporal_admin_key.get_secret_value(),
         )
         return cls.for_runtime(runtime, namespace_admin=admin)
 
-    async def _computer(self, workspace: WorkspaceRef, *, profile: str | None = None) -> LambdaVM:
+    async def _computer(self, workspace: WorkspaceRef, *, profile: WorkspaceProfile | None = None) -> LambdaVM:
         settings = self.control.settings
         if (workspace.provider != "lambda" or not settings.guest_broker_enabled
                 or settings.lambda_execution_role_arn or not settings.guest_temporal_address):
@@ -98,7 +99,7 @@ class GuestSupervisor:
         return vm
 
     async def launch_or_refresh(self, scope: RunScope, workspace: WorkspaceRef,
-                                messages: list[ModelMessage], *, profile: str | None = None) -> GuestBinding:
+                                messages: list[ModelMessage], *, profile: WorkspaceProfile | None = None) -> GuestBinding:
         """An ambiguous bootstrap reply is retried with the same admitted process ID."""
         # start validates the recorded workspace and original conversation on
         # retries. No caller-supplied workspace receives credentials otherwise.
@@ -107,17 +108,17 @@ class GuestSupervisor:
         require_profile(profile)
         vm = await self._computer(workspace, profile=profile)
         credential = await self.executions.start(scope, workspace, messages=messages,
-                                                 workspace_reads=profile in {WORKSPACE_READ_PROFILE, ORDINARY_CHAT_PROFILE})
+                                                 profile=profile)
         binding = GuestBinding(credential.execution_id, credential.incarnation, credential.model_operation_id)
         admitted = replace(scope, guest=binding)
         namespace, namespace_id = await self.namespaces.ensure(admitted)
         credential = await self.executions.renew(admitted)
         config = GuestWorkerConfig(
-            broker_url=self.broker_url, execution_id=UUID(binding.execution_id), incarnation=UUID(binding.incarnation),
+            broker_url=self.broker_url, broker_ca=self.control.settings.guest_broker_ca, execution_id=UUID(binding.execution_id), incarnation=UUID(binding.incarnation),
             broker_token=credential.token, temporal_address=self.control.settings.guest_temporal_address,
             temporal_namespace=namespace, temporal_namespace_id=namespace_id, temporal_token=self.issuer.issue(credential),
             temporal_ca=self.control.settings.guest_temporal_ca,
-            request=GuestRunInput(binding.operation_id, credential.root_id, "Continue the admitted task.", credential.workspace_reads),
+            request=GuestRunInput(binding.operation_id, credential.root_id, "Continue the admitted task.", credential.profile),
         )
         await vm.request("/agent/bootstrap", config.private_payload())
         return binding
@@ -129,7 +130,10 @@ class GuestSupervisor:
         workspace = await self.executions.workspace(scope)
         vm = await self._computer(workspace)
         receipt = await vm.request("/command/read", {"id": UUID(scope.guest.incarnation).hex})
-        if receipt.get("state") == "running":
+        # /command/read returns its durable pre-completion marker while the
+        # supervisor still owns the process. A lost process raises instead.
+        # Neither observation is authority to start another agent.
+        if receipt.get("state") in {"running", "uncertain"}:
             return None
         if receipt.get("state") != "done" or receipt.get("exit_code") != 0:
             raise GuestOperationConflict()

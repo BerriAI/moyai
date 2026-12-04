@@ -114,9 +114,13 @@ async def launch_guest(prepared: PreparedTurn) -> GuestBinding:
     from .runtime import current
 
     runtime = current()
-    messages = admitted_messages(prepared)
     supervisor = await runtime.guest_supervisor()
     require_profile(ORDINARY_CHAT_PROFILE)
+    if prepared.deferred_results is None:
+        messages = admitted_messages(prepared)
+    else:
+        from .guest_resume import resolved_input
+        messages = await resolved_input(prepared, runtime.models[prepared.scope.model])
     async with heartbeating("Starting the protected agent on the session computer."):
         ref = await session_computer(runtime, supervisor.control, prepared)
         return await supervisor.launch_or_refresh(

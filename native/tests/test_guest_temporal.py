@@ -103,7 +103,7 @@ async def test_guest_sdk_advances_after_brokered_read_and_replays_without_a_seco
     def broker(request: httpx.Request) -> httpx.Response:
         operation, action = request.url.path.rsplit('/', 2)[-2:]
         actions.append((operation, action))
-        if action == 'workspace-read':
+        if action == 'workspace-tool':
             assert request.content == b'{"tool_call_id":"file"}'
             body = {'result': TypeAdapter(ToolReturnPart).dump_json(ToolReturnPart(
                 'read_file', 'one result', tool_call_id='file',
@@ -120,13 +120,13 @@ async def test_guest_sdk_advances_after_brokered_read_and_replays_without_a_seco
         return httpx.Response(200, json=body)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(broker)) as http:
-        agent = make_guest_agent(GuestClient('https://broker.test', 'execution', 'test-only', client=http), workspace_reads=True)
+        agent = make_guest_agent(GuestClient('https://broker.test', 'execution', 'test-only', client=http), profile="workspace-reads-v1")
         configure_guest_agent(agent)
         GuestTurnWorkflow.__pydantic_ai_agents__ = [agent]
         async with await WorkflowEnvironment.start_local(plugins=[PydanticAIPlugin()]) as env:
             async with Worker(env.client, task_queue='guest-read-test', workflows=[GuestTurnWorkflow]):
-                handle = await env.client.start_workflow(GuestTurnWorkflow.run, GuestRunInput('first','root','Read',True),
+                handle = await env.client.start_workflow(GuestTurnWorkflow.run, GuestRunInput('first','root','Read','workspace-reads-v1'),
                                                          id='read-test', task_queue='guest-read-test', execution_timeout=timedelta(seconds=25))
                 assert await asyncio.wait_for(handle.result(), timeout=30) == 'last'
             await Replayer(workflows=[GuestTurnWorkflow], plugins=[PydanticAIPlugin()]).replay_workflow(await handle.fetch_history())
-    assert actions == [('first','model'),('first','workspace-read'),('first','next'),('last','model')]
+    assert actions == [('first','model'),('first','workspace-tool'),('first','next'),('last','model')]

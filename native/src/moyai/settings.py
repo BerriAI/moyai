@@ -68,6 +68,8 @@ class Settings(KubernetesSandboxConfig):
     temporal_tls: bool = Field(default=False, validation_alias="TEMPORAL_TLS")
     guest_execution_enabled: bool | None = Field(default=None, validation_alias="MOYAI_GUEST_EXECUTION_ENABLED")
     guest_broker_url: str = Field(default="", validation_alias="MOYAI_GUEST_BROKER_URL")
+    guest_broker_ca: str = Field(default="", validation_alias="MOYAI_GUEST_BROKER_CA")
+    guest_temporal_admin_address: str = Field(default="", validation_alias="MOYAI_GUEST_TEMPORAL_ADMIN_ADDRESS")
     guest_temporal_address: str = Field(default="", validation_alias="MOYAI_GUEST_TEMPORAL_ADDRESS")
     guest_temporal_admin_key: SecretStr = Field(default=SecretStr(""), validation_alias="MOYAI_GUEST_TEMPORAL_ADMIN_KEY")
     guest_temporal_ca: str = Field(default="", validation_alias="MOYAI_GUEST_TEMPORAL_CA")

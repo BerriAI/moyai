@@ -15,11 +15,11 @@ from typing import Any
 
 import httpx2 as httpx
 from pydantic import BaseModel, TypeAdapter
-from pydantic_ai import Agent, RunContext
+from pydantic_ai import Agent, DeferredToolRequests, RunContext
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
 from pydantic_ai.capabilities.abstract import WrapRunHandler, WrapToolExecuteHandler
 from pydantic_ai.durable_exec.temporal import TemporalDurability
-from pydantic_ai.exceptions import ToolFailed
+from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, ToolFailed
 from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart, ToolReturnPart
 from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.run import AgentRunResult
@@ -32,17 +32,19 @@ from temporalio.exceptions import ApplicationError
 from .guest_agent_spec import AGENT_NAME, INSTRUCTIONS, helper_task, task_helpers
 from .guest_contracts import (
     GUEST_ROUTE_PREFIX,
+    ORDINARY_CHAT_PROFILE,
     GuestHelperResult,
     GuestHelperStart,
     GuestModelResult,
     GuestOperationRef,
     GuestToolCallInput,
     GuestToolResult,
+    WorkspaceProfile,
 )
 
 _CHILD: ContextVar[str | None] = ContextVar("moyai_guest_child", default=None)
 _INITIAL_OPERATION = "x-moyai-guest-initial-operation"
-_agent: Agent[GuestRunInput, str] | None = None
+_agent: Agent[GuestRunInput, str | DeferredToolRequests] | None = None
 
 
 @dataclass(frozen=True)
@@ -50,7 +52,7 @@ class GuestRunInput:
     initial_operation_id: str
     run_id: str
     prompt: str
-    workspace_reads: bool = False
+    profile: WorkspaceProfile | None = None
 
 
 def response_operation(response: ModelResponse) -> str:
@@ -82,9 +84,9 @@ class GuestClient:
 
 
 class GuestModel(Model):
-    def __init__(self, client: GuestClient, *, workspace_reads: bool = False):
+    def __init__(self, client: GuestClient, *, profile: WorkspaceProfile | None = None):
         super().__init__()
-        self.workspace_reads = workspace_reads
+        self.workspace_profile = profile
         self.client = client
 
     @property
@@ -110,11 +112,11 @@ class GuestModel(Model):
             )).id
         result = await self.client.post(operation, "model", GuestModelResult)
         response = TypeAdapter(ModelResponse).validate_json(result.response)
-        if self.workspace_reads:
+        if self.workspace_profile:
             # Only the broker speaks to the model. The local SDK graph needs a
             # callable reference, never a copy of the broker's trusted handlers.
             response = replace(response, parts=[
-                replace(part, tool_name="perform_workspace_read", args={})
+                replace(part, tool_name="perform_workspace_tool", args={})
                 if isinstance(part, ToolCallPart) and part.tool_name != "delegate_task" else part
                 for part in response.parts
             ])
@@ -176,44 +178,57 @@ class GuestAuthority(AbstractCapability[GuestRunInput]):
 
 
 class WorkspaceGuestAuthority(GuestAuthority):
-    @durable_operation("workspace_read")
-    async def read(self, operation: str, call_id: str) -> GuestToolResult:
-        return await self.client.post(operation, "workspace-read", GuestToolResult,
+    @durable_operation("workspace_tool")
+    async def execute(self, operation: str, call_id: str) -> GuestToolResult:
+        return await self.client.post(operation, "workspace-tool", GuestToolResult,
                                       body=GuestToolCallInput(tool_call_id=call_id))
 
     @cached_property
-    def read_toolset(self) -> AbstractToolset[GuestRunInput]:
-        async def perform_workspace_read(ctx: RunContext[GuestRunInput]) -> str:
+    def workspace_toolset(self) -> AbstractToolset[GuestRunInput]:
+        async def perform_workspace_tool(ctx: RunContext[GuestRunInput]) -> str:
             response = next((m for m in reversed(ctx.messages) if isinstance(m, ModelResponse)), None)
             if response is None or not ctx.tool_call_id:
-                raise ApplicationError("The workspace read has no parent response.", non_retryable=True)
-            value = await self.read(response_operation(response), ctx.tool_call_id)
+                raise ApplicationError("The workspace tool has no parent response.", non_retryable=True)
+            value = await self.execute(response_operation(response), ctx.tool_call_id)
             part = TypeAdapter(ToolReturnPart).validate_json(value.result)
             if part.tool_call_id != ctx.tool_call_id or not isinstance(part.content, str):
-                raise ApplicationError("The workspace read has no matching receipt.", non_retryable=True)
+                raise ApplicationError("The workspace tool has no matching receipt.", non_retryable=True)
+            waiting = (part.metadata or {}).get('moyai_guest_waiting')
+            if waiting == 'external':
+                raise CallDeferred()
+            if waiting == 'approval':
+                raise ApprovalRequired()
             if part.outcome != "success":
                 raise ToolFailed(part.content)
             return part.content
 
-        return FunctionToolset(tools=[perform_workspace_read], id="moyai_guest_reads").with_metadata(temporal=False)
+        return FunctionToolset(tools=[perform_workspace_tool], id="moyai_guest_workspace").with_metadata(temporal=False)
 
     def get_toolset(self) -> AbstractToolset[GuestRunInput]:
-        return self.read_toolset
+        return self.workspace_toolset
+
+    async def prepare_tools(self, ctx: RunContext[GuestRunInput], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+        if ctx.deps.profile == ORDINARY_CHAT_PROFILE:
+            # The proxy represents tools with different SDK scheduling policies.
+            # Executing in model order preserves all original sequential barriers.
+            return [replace(tool, sequential=True) for tool in tool_defs]
+        return tool_defs
 
     async def wrap_tool_execute(self, ctx: RunContext[GuestRunInput], *, call: ToolCallPart,
                                 tool_def: ToolDefinition, args: dict[str, Any], handler: WrapToolExecuteHandler) -> Any:
-        if call.tool_name == "perform_workspace_read":
+        if call.tool_name == "perform_workspace_tool":
             return await handler(args)
         return await super().wrap_tool_execute(ctx, call=call, tool_def=tool_def, args=args, handler=handler)
 
 
-def make_guest_agent(client: GuestClient, *, workspace_reads: bool = False) -> Agent[GuestRunInput, str]:
-    model = GuestModel(client, workspace_reads=workspace_reads)
+def make_guest_agent(client: GuestClient, *, profile: WorkspaceProfile | None = None) -> Agent[GuestRunInput, str | DeferredToolRequests]:
+    model = GuestModel(client, profile=profile)
     return Agent(
         model, name=AGENT_NAME, deps_type=GuestRunInput, instructions=INSTRUCTIONS,
+        output_type=[str, DeferredToolRequests],
         metadata=lambda ctx: {_INITIAL_OPERATION: _CHILD.get() or ctx.deps.initial_operation_id},
         capabilities=[
-            WorkspaceGuestAuthority(client) if workspace_reads else GuestAuthority(client), task_helpers(),
+            WorkspaceGuestAuthority(client) if profile else GuestAuthority(client), task_helpers(),
             TemporalDurability(
                 activity_config={
                     "start_to_close_timeout": timedelta(minutes=10),
@@ -226,7 +241,7 @@ def make_guest_agent(client: GuestClient, *, workspace_reads: bool = False) -> A
     )
 
 
-def configure_guest_agent(agent: Agent[GuestRunInput, str]) -> None:
+def configure_guest_agent(agent: Agent[GuestRunInput, str | DeferredToolRequests]) -> None:
     """Install this process's one agent, following the trusted worker pattern.
 
     Temporal reimports the workflow module inside its sandbox. The explicitly
@@ -237,7 +252,7 @@ def configure_guest_agent(agent: Agent[GuestRunInput, str]) -> None:
     _agent = agent
 
 
-def current_guest_agent() -> Agent[GuestRunInput, str]:
+def current_guest_agent() -> Agent[GuestRunInput, str | DeferredToolRequests]:
     if _agent is None:
         raise RuntimeError("Configure the guest agent before starting its worker.")
     return _agent

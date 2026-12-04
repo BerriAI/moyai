@@ -7,16 +7,18 @@ trusted broker resolves them to an admitted RunScope.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal
+from typing import Final, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 GUEST_PROTOCOL = 2
 # These are image/broker compatibility contracts, not user feature flags.
-WORKSPACE_READ_PROFILE = "workspace-reads-v1"
-ORDINARY_CHAT_PROFILE = "ordinary-chat-v1"
-SUPPORTED_GUEST_PROFILES = (WORKSPACE_READ_PROFILE,)
+WORKSPACE_READ_PROFILE: Final = "workspace-reads-v1"
+WORKSPACE_TOOLS_PROFILE: Final = "workspace-tools-v1"
+WorkspaceProfile = Literal["workspace-reads-v1", "workspace-tools-v1", "ordinary-chat-v1"]
+ORDINARY_CHAT_PROFILE: Final = "ordinary-chat-v1"
+SUPPORTED_GUEST_PROFILES = (WORKSPACE_READ_PROFILE, WORKSPACE_TOOLS_PROFILE)
 
 GUEST_ROUTE_PREFIX = "/broker/native/guest/v2"
 
@@ -37,7 +39,7 @@ class GuestCredential(BaseModel):
     expires_at: str
     root_id: str
     model_operation_id: str
-    workspace_reads: bool = False
+    profile: WorkspaceProfile | None = None
     protocol: Literal[2] = GUEST_PROTOCOL
 
 

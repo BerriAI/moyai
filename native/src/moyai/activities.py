@@ -20,6 +20,7 @@ from .images import hydrate
 from .lifecycle_tracing import scope_attributes, task_state
 from .maintenance_workspace import MAINTENANCE_ACTIVITIES
 from .runtime import current
+from .steering import prepare_guidance
 from .workspace_recovery import prepare_workspace
 
 
@@ -185,18 +186,7 @@ async def stopped_turn(turn_id: str, conversation: str | None) -> None:
 
 @activity.defn(name="moyai_prepare_steering_v1")
 async def prepare_steering(parent_id: str, turn_id: str) -> SteeringInput:
-    runtime = current()
-    prepared = await runtime.database.prepare_steering(parent_id, turn_id)
-    prepared.images = await runtime.database.input_images(turn_id)
-    await hydrate(runtime, prepared)
-    from .skill_invocations import has_invocations
-    if has_invocations(prepared.prompt):
-        try:
-            parent = await runtime.admission.prepare(parent_id)
-            prepared.prompt = await runtime.skill_invocations.expand(prepared.prompt, parent.scope, input_turn_id=turn_id)
-        except HTTPException as error:
-            raise ApplicationError(str(error.detail), type="SkillUnavailable", non_retryable=True) from error
-    return prepared
+    return await prepare_guidance(current(), parent_id, turn_id)
 
 
 @activity.defn(name="moyai_steering_receipt_v1")

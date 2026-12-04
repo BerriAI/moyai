@@ -62,7 +62,6 @@ with workflow.unsafe.imports_passed_through():
     from .history_handoff import VERSION as HISTORY_VERSION
     from .history_handoff import AgentCheckpoint, CheckpointSave, HistoryHandoff, HistoryLimits
     from .images import prompt_content
-    from .input_identity import identified_prompt
     from .live_events import public_event_sink
     from .maintenance_workspace import VERSION as MAINTENANCE_WORKSPACE_VERSION
     from .maintenance_workspace import MaintenanceResume, wait_reason
@@ -70,6 +69,7 @@ with workflow.unsafe.imports_passed_through():
     from .request_limits import unlimited_model_requests
     from .responsibility_contracts import ResponsibilityDecision
     from .runtime import current
+    from .steering import guidance_request
     from .workspace_recovery import VERSION as WORKSPACE_CHECKPOINT_VERSION
 
 
@@ -144,6 +144,7 @@ class TurnWorkflow(PydanticAIWorkflow):
         self.enqueued_agent_mail: set[int] = set()
         self.mail_handlers: set[int] = set()
         self.mail_closing = False
+        self.guest_placement = False
         self.finished = False
         self.steered: set[str] = set(handoff.steered) if handoff else set()
         self.pending_steering: list[str] = list(handoff.pending_steering) if handoff else []
@@ -355,6 +356,10 @@ class TurnWorkflow(PydanticAIWorkflow):
         if self.handing_off:
             return
         self.steered.add(turn_id)
+        if self.guest_placement:
+            # The root guest consumes the persisted input at its next model boundary.
+            self.pending_steering.remove(turn_id)
+            return
         try:
             value = await workflow.execute_activity(
                 "moyai_prepare_steering_v1",
@@ -366,23 +371,18 @@ class TurnWorkflow(PydanticAIWorkflow):
                 self.pending_steering.remove(turn_id)
             workflow.logger.warning("Steering preparation did not settle; the saved input remains pending.")
             return
-        await workflow.wait_condition(lambda: self.agent_run is not None or self.finished)
+        await workflow.wait_condition(lambda: self.agent_run is not None or self.finished or self.guest_placement)
+        if self.guest_placement:
+            self.pending_steering.remove(turn_id)
+            return
         if self.handing_off:
             self.steered.discard(turn_id)
             return
         enqueue_id = None
         if not self.finished and self.agent_run is not None:
             try:
-                content = prompt_content(value.prompt, value.images) or ""
-                if workflow.patched("moyai-steering-part-identity-v1"):
-                    content = identified_prompt(content, value.turn_id, self.turn_id)
                 enqueue_id = self.agent_run.enqueue(
-                    ModelRequest(
-                        parts=[UserPromptPart(content=content)],
-                        metadata={
-                            "moyai_input_id": value.turn_id, "moyai_parent_turn_id": self.turn_id,
-                        },
-                    ),
+                    guidance_request(value, self.turn_id, identify=workflow.patched("moyai-steering-part-identity-v1")),
                     priority=value.mode,
                 )
             except UserError:
@@ -505,6 +505,7 @@ class TurnWorkflow(PydanticAIWorkflow):
             if keep_computer:
                 keepalive = asyncio.create_task(self.keep_computer_alive(prepared.scope))
             if prepared.execution == "lambda_guest":
+                self.guest_placement = True
                 if resumed is not None:
                     # A coordinator checkpoint cannot resume a guest graph by
                     # entering agent.iter here, even after an interrupted rollout.
