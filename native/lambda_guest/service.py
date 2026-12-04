@@ -6,10 +6,8 @@ only incarnation-scoped broker and Temporal credentials in /run, never host keys
 import ctypes
 import hashlib
 import hmac
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
-from pathlib import Path
 import shutil
 import signal
 import subprocess
@@ -18,6 +16,9 @@ import tempfile
 import threading
 import time
 import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from uuid import UUID
 
 import checkpoint
 
@@ -40,9 +41,12 @@ TRANSPORT_TOKEN = Path("/run/moyai-transport-token")
 
 
 def identity(value):
-    if not isinstance(value, str) or len(value) != 32 or any(c not in "0123456789abcdef" for c in value):
+    if not isinstance(value, str) or len(value) != 32:
         raise ValueError("Invalid operation identity")
-    return value
+    canonical = UUID(hex=value).hex
+    if value != canonical:
+        raise ValueError("Invalid operation identity")
+    return canonical
 
 
 def atomic(path, value):
@@ -141,7 +145,7 @@ def receipt(job_id, value):
 
 def perform(path, body):
     global BUSY
-    job_id = body["id"]
+    job_id = identity(body["id"])
     directory = ROOT / "operations" / job_id
     try:
         if path == "/initialize":
@@ -237,11 +241,44 @@ def stop_process(job_id):
             pass
 
 
-def command(body, *, protected=False):
+def workspace_process(body, stdio):
+    argv = body["command"]
+    if not isinstance(argv, list) or not argv or not all(isinstance(arg, str) for arg in argv):
+        raise ValueError("Workspace commands require an argument vector")
+    if WORKSPACE is not None:
+        return subprocess.Popen(
+            WORKSPACE.command(argv, body.get("env", {})), cwd="/", env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin"},
+            **stdio,
+        )
+    # Legacy images are themselves the workspace. They cannot host an agent.
+    return subprocess.Popen(
+        argv, cwd="/workspace", env={**os.environ, **body.get("env", {})}, **stdio,
+    )
+
+
+def agent_argv(config_path):
+    return [sys.executable, "-m", "moyai.guest_worker", str(config_path)]
+
+
+def agent_process(config_path, stdio):
+    from workspace_runtime import AGENT_UID
+
+    if WORKSPACE is None:
+        raise RuntimeError("The agent requires an isolated workspace")
+    return subprocess.Popen(
+        agent_argv(config_path), cwd="/home/agent",
+        env={"PATH": os.environ["PATH"], "PYTHONPATH": "/opt/moyai-agent",
+             "PYTHONNOUSERSITE": "1", "HOME": "/home/agent"},
+        user=AGENT_UID, group=AGENT_UID, extra_groups=(), **stdio,
+    )
+
+
+def command(body, *, agent_config=None):
     job_id = identity(body["id"])
     directory = ROOT / "commands" / job_id
     fingerprint = hashlib.sha256(json.dumps(
-        [body, "protected-agent"] if protected else body, sort_keys=True,
+        [{"id": job_id, "command": agent_argv(agent_config)}, "protected-agent"] if agent_config is not None else body,
+        sort_keys=True,
     ).encode()).hexdigest()
     saved = directory / "receipt.json"
     if saved.exists():
@@ -251,30 +288,10 @@ def command(body, *, protected=False):
         return value
     directory.mkdir(parents=True, exist_ok=True)
     atomic(saved, {"fingerprint": fingerprint, "state": "uncertain"})
-    argv = body["command"]
-    environment = {**os.environ, **body.get("env", {})}
-    process_user = {}
-    working_dir = "/workspace"
-    if protected:
-        from workspace_runtime import AGENT_UID
-
-        if WORKSPACE is None:
-            raise RuntimeError("The agent requires an isolated workspace")
-        environment = {
-            "PATH": os.environ["PATH"], "PYTHONPATH": "/opt/moyai-agent",
-            "PYTHONNOUSERSITE": "1", "HOME": "/home/agent",
-        }
-        process_user = {"user": AGENT_UID, "group": AGENT_UID, "extra_groups": ()}
-        working_dir = "/home/agent"
-    elif WORKSPACE is not None:
-        argv = WORKSPACE.command(argv, body.get("env", {}))
-        environment = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin"}
     with (directory / "stdout").open("wb") as stdout, (directory / "stderr").open("wb") as stderr:
+        stdio = {"stdin": subprocess.DEVNULL, "stdout": stdout, "stderr": stderr, "start_new_session": True}
         try:
-            process = subprocess.Popen(
-                argv, cwd=working_dir, env=environment, **process_user,
-                stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr, start_new_session=True,
-            )
+            process = agent_process(agent_config, stdio) if agent_config is not None else workspace_process(body, stdio)
         except FileNotFoundError:
             atomic(saved, {"fingerprint": fingerprint, "state": "done", "exit_code": 127})
             return {"state": "done"}
@@ -294,8 +311,9 @@ def command(body, *, protected=False):
 
 def bootstrap_agent(body):
     """Push scoped credentials through authenticated control, not command env."""
-    from moyai.guest_worker import GuestWorkerConfig
     from workspace_runtime import AGENT_UID
+
+    from moyai.guest_worker import GuestWorkerConfig
 
     if WORKSPACE is None:
         raise RuntimeError("The agent requires an isolated workspace")
@@ -326,9 +344,7 @@ def bootstrap_agent(body):
             temporary.replace(path)
         finally:
             temporary.unlink(missing_ok=True)
-    return command({
-        "id": job_id, "command": [sys.executable, "-m", "moyai.guest_worker", str(path)],
-    }, protected=True)
+    return command({"id": job_id}, agent_config=path)
 
 
 def dispatch(path, body):
@@ -491,8 +507,9 @@ def prepare():
     if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0):
         raise OSError(ctypes.get_errno(), "Could not own guest processes")
     if protected:
-        from moyai.guest_contracts import GUEST_PROTOCOL, SUPPORTED_GUEST_PROFILES
         from workspace_runtime import AGENT_UID, PodmanWorkspace
+
+        from moyai.guest_contracts import GUEST_PROTOCOL, SUPPORTED_GUEST_PROFILES
 
         if image["guest_protocol"] != GUEST_PROTOCOL:
             raise RuntimeError("Guest runner and image protocol do not match")

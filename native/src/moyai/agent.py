@@ -299,9 +299,10 @@ class AgentStepPersistence(StepPersistence[RunScope]):
     async def for_run(self, ctx: RunContext[RunScope]) -> AbstractCapability[RunScope]:
         # A broker projecting a single guest operation is not a new agent run.
         # Its causal graph and physical effects already have durable owners.
-        if ctx.deps.guest is not None:
-            return await StepPersistence.for_run(replace(self, store=InMemoryStepStore()), ctx)
-        return await super().for_run(ctx)
+        capability = await super().for_run(ctx)
+        if ctx.deps.guest is not None and isinstance(capability, StepPersistence):
+            return replace(capability, store=InMemoryStepStore())
+        return capability
 
 
 class Authority(AbstractCapability[RunScope]):
