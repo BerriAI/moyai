@@ -104,6 +104,7 @@ class PersonalOAuthView(BaseModel):
     name: str
     configured: bool
     connected: bool
+    calendar_event_writes: bool = False
     connection_id: str | None
     revision: int = 0
     use_proactively: bool | None = None
@@ -114,11 +115,13 @@ class PersonalOAuthView(BaseModel):
 class PersonalOAuthRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     use_proactively: bool = True
+    calendar_event_writes: bool = False
 
 
 class AuthorizationMaterial(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
     verifier: str
+    calendar_event_writes: bool = Field(default=False, exclude_if=lambda value: not value)
     client_id: str
     use_proactively: bool
     authorization_revision: int = Field(ge=1)
@@ -239,6 +242,8 @@ def routes(runtime: Runtime, actor) -> APIRouter:
             PersonalOAuthView(
                 provider=provider, name=name, configured=bool(await client_identity(service(), provider)),
                 connected=bool(rows.get(provider) and rows[provider].enabled),
+                calendar_event_writes=bool(provider == "google_calendar" and rows.get(provider) and rows[provider].enabled
+                                           and ConnectionPolicy.model_validate_json(rows[provider].policy).calendar_event_writes),
                 connection_id=rows[provider].id if rows.get(provider) and rows[provider].enabled else None,
                 revision=rows[provider].revision if rows.get(provider) else 0,
                 use_proactively=(
@@ -259,6 +264,9 @@ def routes(runtime: Runtime, actor) -> APIRouter:
         user: User = Depends(actor),
     ) -> PersonalOAuthStart:
         require_individual(request)
+        calendar_event_writes = body.calendar_event_writes if body else False
+        if calendar_event_writes and provider != "google_calendar":
+            raise HTTPException(422, "Meeting changes require a Calendar connection.")
         client = await client_identity(service(), provider)
         if not client:
             raise HTTPException(409, f"{PROVIDERS[provider]} is not enabled on this Moyai deployment yet.")
@@ -301,7 +309,7 @@ def routes(runtime: Runtime, actor) -> APIRouter:
                 connection_id=identity, connection_revision=revision,
                 expires_at=int(time.time()) + 600,
                 encrypted=security.seal(AuthorizationMaterial(
-                    verifier=verifier, client_id=client,
+                    verifier=verifier, client_id=client, calendar_event_writes=calendar_event_writes,
                     use_proactively=(
                         body.use_proactively if body is not None else
                         True if created is not None else ConnectionPolicy.model_validate_json(account.policy).use_proactively
@@ -309,7 +317,9 @@ def routes(runtime: Runtime, actor) -> APIRouter:
                     authorization_revision=authorization_revision,
                 ).model_dump()),
             ))
-        return PersonalOAuthStart(url=await authorization_url(service(), provider, state, verifier))
+        return PersonalOAuthStart(url=await authorization_url(
+            service(), provider, state, verifier, calendar_event_writes=calendar_event_writes,
+        ))
 
     def result(provider: OAuthProvider, status: str) -> RedirectResponse:
         return RedirectResponse(
@@ -353,6 +363,7 @@ def routes(runtime: Runtime, actor) -> APIRouter:
         try:
             tokens = await exchange(
                 service(), provider, material.client_id, code=code, verifier=material.verifier,
+                calendar_event_writes=material.calendar_event_writes,
             )
             await current(request, user)
         except ConnectorError:
@@ -384,9 +395,14 @@ def routes(runtime: Runtime, actor) -> APIRouter:
                     available if policy.attention_tools is None else available.intersection(policy.attention_tools)
                 )
             if google:
-                account.read_only = True
+                policy.calendar_event_writes = material.calendar_event_writes and tokens.get("calendar_event_writes") is True
+                account.read_only = not policy.calendar_event_writes
                 policy.oauth_account = digest(material.client_id + ":" + tokens["subject"])
-                policy.allowed_tools = sorted(declared_reads(provider, policy) or [])
+                allowed = set(declared_reads(provider, policy) or [])
+                if policy.calendar_event_writes:
+                    allowed.add("create_event")
+                    policy.require_approval = True
+                policy.allowed_tools = sorted(allowed)
             else:
                 # Until a provider's stable user identity is available, reconnect
                 # starts fresh discovery state without copying old private summaries.

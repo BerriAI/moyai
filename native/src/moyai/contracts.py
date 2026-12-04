@@ -169,7 +169,8 @@ class RunScope:
                     (shared_slack and grant.kind == "github" and grant.policy.get("oauth"))
                     or (
                         private_google and grant.kind in {"gmail", "google_calendar"}
-                        and grant.read_only and grant.policy.get("oauth") is True
+                        and (grant.read_only or (grant.kind == "google_calendar" and grant.policy.get("calendar_event_writes") is True))
+                        and grant.policy.get("oauth") is True
                         and grant.policy.get("product") is None
                     )
                 )

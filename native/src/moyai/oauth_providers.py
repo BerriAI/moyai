@@ -29,11 +29,11 @@ async def client_identity(service: ProductConnections, provider: OAuthProvider) 
 
 
 async def authorization_url(
-    service: ProductConnections, provider: OAuthProvider, state: str, verifier: str,
+    service: ProductConnections, provider: OAuthProvider, state: str, verifier: str, *, calendar_event_writes: bool = False,
 ) -> str:
     if provider in ("gmail", "google_calendar"):
         from app.google_apps import authorization_url as google_authorization_url
-        return await source_database(google_authorization_url, service.connectors, provider, state, verifier)
+        return await source_database(google_authorization_url, service.connectors, provider, state, verifier, calendar_event_writes=calendar_event_writes)
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
     return await source_database(
         service.connectors.authorization_url, provider, state, code_challenge=challenge, personal=True,
@@ -42,7 +42,7 @@ async def authorization_url(
 
 async def exchange(
     service: ProductConnections, provider: OAuthProvider, identity: str, *,
-    code: str = "", verifier: str = "", previous: dict | None = None,
+    code: str = "", verifier: str = "", previous: dict | None = None, calendar_event_writes: bool = False,
 ) -> dict:
     """Reuse canonical exchange/verification without reading an organization token."""
     if not identity or await client_identity(service, provider) != identity:
@@ -50,11 +50,13 @@ async def exchange(
     if previous is not None and not previous.get("refresh_token"):
         raise ConnectorError("This connection expired. Connect your account again.", dispatched=False)
 
+    calendar_event_writes = previous.get("calendar_event_writes") is True if previous is not None else calendar_event_writes
+
     async def redeem(connectors):
         value = await connectors.exchange(
             provider, code=code or None, code_verifier=verifier or None,
             refresh_token=previous["refresh_token"] if previous else None,
-            personal=True,
+            personal=True, **({"calendar_event_writes": True} if calendar_event_writes else {}),
         )
         if (
             not isinstance(value.get("access_token"), str) or not value["access_token"].strip()
@@ -69,6 +71,11 @@ async def exchange(
             value["refresh_token"] = previous["refresh_token"]
         if previous and provider in {"gmail", "google_calendar"} and value.get("subject") != previous.get("subject"):
             raise ConnectorError("The Google account changed. Connect it again.", dispatched=False)
+        if calendar_event_writes:
+            from app.google_apps import CALENDAR_EVENTS_SCOPE
+            if provider != "google_calendar" or CALENDAR_EVENTS_SCOPE not in value.get("scope", "").split():
+                raise ConnectorError("Google did not grant event editing access.", dispatched=False)
+            value["calendar_event_writes"] = True
         label = await connectors.verify(provider, value)
         return {**value, "client_id": identity, "label": label}
 

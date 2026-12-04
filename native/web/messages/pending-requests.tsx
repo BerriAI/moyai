@@ -4,6 +4,7 @@ import { Button } from "@/components/ui/button"
 import { createSessionAnswer, type ApprovalReply, type PendingRequests as Pending } from "../generated/api"
 import { ProductCredentialRequest } from "./product-credentials"
 import { QuestionChoices } from "./question-choices"
+import { CalendarApprovalDetails, calendarApprovalTitle } from "./calendar-approval"
 import { AutomationApprovalDetails } from "./automation-approval"
 import { BrowserLoginCard, browserLoginMetadata, type LoginOutcome } from "./browser-login"
 
@@ -107,7 +108,7 @@ export function PendingRequests({ pending, turnId, sessionId, submitted, onAccep
           if (value.trim()) setValues(previous => ({ ...previous, [key]: [] }))
         }} />
     }))}
-    {pending.approvals.map(call => <fieldset key={call.tool_call_id} className={questions.length ? "question-approval" : undefined}><legend>{call.automation_approval?.title ?? `Allow ${call.tool_name.replaceAll("_", " ")}?`}</legend><AutomationApprovalDetails call={call} /><div className="question-options">{[true, false].map(value => <Button key={String(value)} type="button" disabled={disabled} variant={approvals[call.tool_call_id] === value ? "secondary" : "outline"} onClick={() => setApprovals(previous => ({ ...previous, [call.tool_call_id]: value }))}>{value ? "Allow this action" : "Decline"}</Button>)}</div></fieldset>)}
+    {pending.approvals.map(call => <fieldset key={call.tool_call_id} className={questions.length ? "question-approval" : undefined}><legend>{calendarApprovalTitle(call.calendar_change) ?? call.automation_approval?.title ?? `Allow ${call.tool_name.replaceAll("_", " ")}?`}</legend>{call.calendar_change ? <CalendarApprovalDetails change={call.calendar_change} /> : <AutomationApprovalDetails call={call} />}<div className="question-options">{[true, false].map(value => <Button key={String(value)} type="button" disabled={disabled} variant={approvals[call.tool_call_id] === value ? "secondary" : "outline"} onClick={() => setApprovals(previous => ({ ...previous, [call.tool_call_id]: value }))}>{value ? "Allow this action" : "Decline"}</Button>)}</div></fieldset>)}
     {credentials.length > 0 && <p>Resolve secure access above before continuing with these answers.</p>}
     {error && <p className="error" role="alert">{error}</p>}
     {submitted && <div className={questions.length ? "question-form-actions" : undefined}><Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => void refreshSubmitted()}>Refresh conversation</Button></div>}

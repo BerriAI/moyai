@@ -9649,6 +9649,44 @@
         "title": "BrowserTabs",
         "type": "object"
       },
+      "CalendarEventCreate": {
+        "additionalProperties": false,
+        "properties": {
+          "calendar_id": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "title": "Calendar Id",
+            "type": "string"
+          },
+          "event_id": {
+            "description": "Choose a new UUID without hyphens. Keep this ID for verification and retries.",
+            "pattern": "^[a-f0-9]{32}$",
+            "title": "Event Id",
+            "type": "string"
+          },
+          "meeting": {
+            "$ref": "#/components/schemas/NewCalendarMeeting"
+          },
+          "send_updates": {
+            "description": "Google notification recipients: all attendees, external calendar guests only, or none.",
+            "enum": [
+              "all",
+              "externalOnly",
+              "none"
+            ],
+            "title": "Send Updates",
+            "type": "string"
+          }
+        },
+        "required": [
+          "calendar_id",
+          "send_updates",
+          "event_id",
+          "meeting"
+        ],
+        "title": "CalendarEventCreate",
+        "type": "object"
+      },
       "CalendarHintReceipt": {
         "properties": {
           "received": {
@@ -10297,6 +10335,11 @@
               }
             ],
             "title": "Attention Tools"
+          },
+          "calendar_event_writes": {
+            "default": false,
+            "title": "Calendar Event Writes",
+            "type": "boolean"
           },
           "gateway": {
             "anyOf": [
@@ -14897,6 +14940,40 @@
         "title": "MeUser",
         "type": "object"
       },
+      "MeetingPeriod": {
+        "additionalProperties": false,
+        "description": "Exclusive end. Use two YYYY-MM-DD dates or two RFC3339 timestamps with offsets.",
+        "properties": {
+          "end": {
+            "maxLength": 40,
+            "title": "End",
+            "type": "string"
+          },
+          "start": {
+            "maxLength": 40,
+            "title": "Start",
+            "type": "string"
+          },
+          "time_zone": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Time Zone"
+          }
+        },
+        "required": [
+          "start",
+          "end"
+        ],
+        "title": "MeetingPeriod",
+        "type": "object"
+      },
       "MemoryInput": {
         "additionalProperties": false,
         "properties": {
@@ -15091,6 +15168,78 @@
           "request_key"
         ],
         "title": "Mutation",
+        "type": "object"
+      },
+      "NewCalendarMeeting": {
+        "additionalProperties": false,
+        "properties": {
+          "attendees": {
+            "anyOf": [
+              {
+                "items": {
+                  "maxLength": 254,
+                  "minLength": 3,
+                  "pattern": "^[^\\s@<>]+@[^\\s@<>]+$",
+                  "type": "string"
+                },
+                "maxItems": 20,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Attendees"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "maxLength": 4000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description"
+          },
+          "location": {
+            "anyOf": [
+              {
+                "maxLength": 1000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Location"
+          },
+          "period": {
+            "$ref": "#/components/schemas/MeetingPeriod"
+          },
+          "recurrence": {
+            "items": {
+              "maxLength": 1024,
+              "pattern": "^(RRULE|RDATE|EXDATE|EXRULE)[:;][^\\r\\n]+$",
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Recurrence",
+            "type": "array"
+          },
+          "summary": {
+            "maxLength": 1000,
+            "minLength": 1,
+            "title": "Summary",
+            "type": "string"
+          }
+        },
+        "required": [
+          "summary",
+          "period"
+        ],
+        "title": "NewCalendarMeeting",
         "type": "object"
       },
       "NewMessage": {
@@ -15816,6 +15965,17 @@
               }
             ]
           },
+          "calendar_change": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CalendarEventCreate"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "readOnly": true
+          },
           "id": {
             "anyOf": [
               {
@@ -15885,7 +16045,8 @@
           "provider_name",
           "provider_details",
           "part_kind",
-          "automation_approval"
+          "automation_approval",
+          "calendar_change"
         ],
         "title": "PendingToolCall",
         "type": "object"
@@ -15945,6 +16106,11 @@
       "PersonalOAuthRequest": {
         "additionalProperties": false,
         "properties": {
+          "calendar_event_writes": {
+            "default": false,
+            "title": "Calendar Event Writes",
+            "type": "boolean"
+          },
           "use_proactively": {
             "default": true,
             "title": "Use Proactively",
@@ -15996,6 +16162,11 @@
               }
             ],
             "title": "Attention Status"
+          },
+          "calendar_event_writes": {
+            "default": false,
+            "title": "Calendar Event Writes",
+            "type": "boolean"
           },
           "configured": {
             "title": "Configured",
@@ -16053,6 +16224,7 @@
           "name",
           "configured",
           "connected",
+          "calendar_event_writes",
           "connection_id",
           "revision",
           "use_proactively",
