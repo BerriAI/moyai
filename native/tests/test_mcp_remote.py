@@ -189,6 +189,9 @@ async def test_mcp_rejects_compressed_responses_before_decoding():
 @pytest.mark.parametrize("error,isolated", [
     (httpx2.ConnectError("private endpoint/token"), True),
     (TimeoutError("private timeout"), True),
+    (httpx2.ProxyError("egress denied"), False),
+    (ExceptionGroup("proxy", [httpx2.ReadError("upstream"), httpx2.ProxyError("denied")]), False),
+    (HTTPException(401, "local session expired"), False),
     (ExceptionGroup("private", [httpx2.ReadError("secret"), TimeoutError()]), True),
     (PermissionError("revoked"), False), (HTTPException(403, "revoked"), False),
     (ValueError("bad configuration"), False), (RuntimeError("bug"), False),
@@ -222,11 +225,15 @@ async def test_optional_mcp_only_isolates_remote_discovery_errors(monkeypatch, s
     failing.assert_awaited_once()
 
 
-async def test_mcp_recorded_status_does_not_probe_and_recovery_keeps_policy(monkeypatch):
+@pytest.mark.parametrize("kind", ["mcp", "github", "slack", "linear", "notion"])
+async def test_mcp_recorded_status_does_not_probe_and_recovery_keeps_policy(monkeypatch, kind):
     security = Security(Fernet.generate_key())
-    grant = Grant("abcdefgh-source", "mcp", 1, security.seal("test"), read_only=False, policy={
-        "allowed_tools": ["read", "write"], "mcp": {"url": "https://example.com/mcp"},
+    grant = Grant("abcdefgh-source", kind, 1, security.seal("test"), read_only=False, policy={
+        "allowed_tools": ["read", "write"], "mcp": {"url": "https://example.com/mcp"} if kind == "mcp" else None,
     })
+    factory_path = "moyai.mcp_remote.remote_mcp_toolset"
+    if kind != "mcp":
+        factory_path = f"pydantic_ai_harness.{kind}._capability.MCPToolset"
     ctx, authorize = context(grants=[grant]), AsyncMock()
     monkeypatch.setattr("moyai.runtime.current", lambda: SimpleNamespace(
         database=SimpleNamespace(authorize_scope=authorize),
@@ -246,17 +253,17 @@ async def test_mcp_recorded_status_does_not_probe_and_recovery_keeps_policy(monk
         transport=httpx2.MockTransport(offline),
     )
     factory = Mock(side_effect=AssertionError("Recorded status must not construct MCP"))
-    monkeypatch.setattr("moyai.mcp_remote.remote_mcp_toolset", lambda *args, **kwargs: provider)
+    monkeypatch.setattr(factory_path, lambda *args, **kwargs: provider)
     source = connection_tools(security).get_toolset()
     tools = await source.for_run(ctx)
     async with tools:
         tools = await tools.for_run_step(ctx)
         definitions = await tools.get_tools(ctx)
-    status = definitions["mcp_abcdefgh_connection_unavailable"]
+    status = definitions[f"{kind}_abcdefgh_connection_unavailable"]
     assert status.tool_def.kind == "function" and not status.tool_def.defer_loading
     assert len(requests) == 1
-    monkeypatch.setattr("moyai.mcp_remote.remote_mcp_toolset", factory)
-    tools = await connection_tools(security).get_toolset().for_run(ctx)
+    monkeypatch.setattr(factory_path, factory)
+    tools = await (connection_tools(security).get_toolset() if kind == "mcp" else source).for_run(ctx)
     async with tools:
         tools = await tools.for_run_step(ctx)
         assert "did not retry" in await tools.call_tool(status.tool_def.name, {}, ctx, status)
@@ -271,18 +278,18 @@ async def test_mcp_recorded_status_does_not_probe_and_recovery_keeps_policy(monk
     recovered.add_function(lambda: "fresh", name="read", metadata={"annotations": {"readOnlyHint": True}})
     recovered.add_function(lambda: "saved", name="write")
     recovered.add_function(lambda: "hidden", name="excluded")
-    monkeypatch.setattr("moyai.mcp_remote.remote_mcp_toolset", lambda *args, **kwargs: recovered)
+    monkeypatch.setattr(factory_path, lambda *args, **kwargs: recovered)
     ctx = replace(ctx, deps=replace(ctx.deps, turn_id="recovered"))
     tools = await source.for_run(ctx)
     async with tools:
         tools = await tools.for_run_step(ctx)
         definitions = await tools.get_tools(ctx)
-        assert set(definitions) == {"mcp_abcdefgh_read", "mcp_abcdefgh_write"}
-        write = definitions["mcp_abcdefgh_write"]
+        assert set(definitions) == {f"{kind}_abcdefgh_read", f"{kind}_abcdefgh_write"}
+        write = definitions[f"{kind}_abcdefgh_write"]
         with pytest.raises(ApprovalRequired):
             await tools.call_tool(write.tool_def.name, {}, ctx, write)
         assert await tools.call_tool(write.tool_def.name, {}, replace(ctx, tool_call_approved=True), write) == "saved"
-        assert await tools.call_tool("mcp_abcdefgh_read", {}, ctx, definitions["mcp_abcdefgh_read"]) == "fresh"
+        assert await tools.call_tool(f"{kind}_abcdefgh_read", {}, ctx, definitions[f"{kind}_abcdefgh_read"]) == "fresh"
         authorize.side_effect = [None, PermissionError("revoked after dispatch")]
         with pytest.raises(PermissionError, match="revoked after dispatch"):
-            await tools.call_tool("mcp_abcdefgh_read", {}, ctx, definitions["mcp_abcdefgh_read"])
+            await tools.call_tool(f"{kind}_abcdefgh_read", {}, ctx, definitions[f"{kind}_abcdefgh_read"])

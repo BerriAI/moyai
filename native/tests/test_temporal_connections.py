@@ -15,7 +15,7 @@ from temporalio import activity, workflow
 from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Replayer
 
-from moyai.connections import SERVICES
+from moyai.connections import HOSTED_MCP_SERVICES
 from moyai.contracts import NewMessage, NewSession
 from moyai.models import Connection, Turn, new_id
 from moyai.product_connections import ProductGitHubToolset
@@ -239,7 +239,7 @@ async def test_connections_resolve_in_activities_and_replay_without_provider_acc
 
             monkeypatch.setattr("moyai.mcp_remote.remote_mcp_toolset", remote_tools)
         else:
-            monkeypatch.setitem(SERVICES, kind, Provider)
+            monkeypatch.setitem(HOSTED_MCP_SERVICES, kind, Provider)
         unseal = runtime.security.unseal
 
         def decrypt(value):
@@ -410,7 +410,7 @@ async def test_large_connection_catalog_preserves_all_tools_selection_and_replay
         return Provider
 
     for kind in counts:
-        monkeypatch.setitem(SERVICES, kind, provider(kind))
+        monkeypatch.setitem(HOSTED_MCP_SERVICES, kind, provider(kind))
     async with runtime.database.sessions.begin() as db:
         connections = [Connection(
             id=new_id(), owner_id=actor.id, kind=kind, name=f"Account {index}",
