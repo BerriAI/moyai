@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "fingerprint": "676be216f021af7f803069f79c76c6da5b9af8cb74b6a175ca7c1d3fbb320b74",
+  "fingerprint": "74478ee0ec6e70b549dbe70e058e050d45cfc239e3c6d6b8f1b9a70b84ce877d",
   "fields": [
     {"consumer": "product", "field": "agent_harness", "kind": "public", "names": ["AGENT_HARNESS"]},
     {"consumer": "product", "field": "agent_model", "kind": "public", "names": ["AGENT_MODEL"]},
@@ -226,6 +226,7 @@
     {"consumer": "native", "field": "gmail_push_subscription", "kind": "public", "names": ["MOYAI_GMAIL_PUSH_SUBSCRIPTION", "GMAIL_PUSH_SUBSCRIPTION"]},
     {"consumer": "native", "field": "gmail_watch_public_url", "kind": "public", "names": ["MOYAI_GMAIL_WATCH_PUBLIC_URL", "GMAIL_WATCH_PUBLIC_URL"]},
     {"consumer": "native", "field": "gmail_watch_topic", "kind": "public", "names": ["MOYAI_GMAIL_WATCH_TOPIC", "GMAIL_WATCH_TOPIC"]},
+    {"consumer": "native", "field": "guest_execution_enabled", "kind": "public", "names": ["MOYAI_GUEST_EXECUTION_ENABLED", "GUEST_EXECUTION_ENABLED"]},
     {"consumer": "native", "field": "history_continue_bytes", "kind": "public", "names": ["MOYAI_HISTORY_CONTINUE_BYTES", "HISTORY_CONTINUE_BYTES"]},
     {"consumer": "native", "field": "history_continue_events", "kind": "public", "names": ["MOYAI_HISTORY_CONTINUE_EVENTS", "HISTORY_CONTINUE_EVENTS"]},
     {"consumer": "native", "field": "http_shutdown_seconds", "kind": "public", "names": ["MOYAI_HTTP_SHUTDOWN_SECONDS", "HTTP_SHUTDOWN_SECONDS"]},
