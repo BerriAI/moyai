@@ -24,12 +24,30 @@ from pydantic_ai.durable_exec.temporal import PydanticAIPlugin
 from temporalio.client import Client
 from temporalio.common import WorkflowIDReusePolicy
 from temporalio.exceptions import WorkflowAlreadyStartedError
+from temporalio.service import TLSConfig
 from temporalio.worker import Worker
 
 from .guest_agent import GuestClient, GuestRunInput, configure_guest_agent, make_guest_agent
 from .guest_contracts import GUEST_PROTOCOL, GuestCompletion
 from .guest_workflow import GuestTurnWorkflow
 from .temporal_identity import verify_namespace_id
+
+
+def valid_broker_url(url: str, *, loopback: bool = False) -> bool:
+    try:
+        broker = urlsplit(url)
+        if (not broker.hostname or broker.username is not None or broker.password is not None
+                or broker.query or broker.fragment or any(char.isspace() for char in url)):
+            return False
+        if loopback:
+            return broker.hostname in {"127.0.0.1", "localhost", "::1"} and broker.scheme in {"http", "https"}
+        return broker.scheme == "https"
+    except ValueError:
+        return False
+
+
+def guest_tls(ca: str, *, enabled: bool = True) -> bool | TLSConfig:
+    return TLSConfig(server_root_ca_cert=ca.encode()) if ca else enabled
 
 
 class GuestWorkerConfig(BaseModel):
@@ -45,26 +63,23 @@ class GuestWorkerConfig(BaseModel):
     temporal_namespace_id: UUID
     temporal_token: SecretStr
     temporal_tls: bool = True
+    temporal_ca: str = ""
     local_rehearsal: bool = False
     request: GuestRunInput
     timeout_seconds: int = Field(default=600, ge=10, le=840)
 
     @model_validator(mode="after")
     def scoped_configuration(self) -> GuestWorkerConfig:
-        broker = urlsplit(self.broker_url)
-        if self.protocol != GUEST_PROTOCOL or broker.username or broker.password or broker.query or broker.fragment:
+        if self.protocol != GUEST_PROTOCOL or not valid_broker_url(self.broker_url, loopback=self.local_rehearsal):
             raise ValueError("Unsupported guest bootstrap configuration.")
         if self.temporal_namespace != f"moyai-guest-{self.execution_id}":
             raise ValueError("The guest requires its own provisioned namespace.")
         if self.local_rehearsal:
             address = self.temporal_address.rsplit(":", 1)[0]
-            if address not in {"127.0.0.1", "localhost", "[::1]"} or broker.hostname not in {
-                "127.0.0.1", "localhost", "::1",
-            } or broker.scheme not in {"http", "https"}:
+            if address not in {"127.0.0.1", "localhost", "[::1]"}:
                 raise ValueError("A local guest rehearsal requires loopback endpoints.")
         elif (
             not self.temporal_tls or not self.temporal_token.get_secret_value()
-            or broker.scheme != "https" or not broker.hostname
         ):
             raise ValueError("Guest execution requires TLS and namespace-scoped Temporal credentials.")
         if len(self.broker_token.get_secret_value()) < 32:
@@ -102,11 +117,12 @@ async def run_guest(config: GuestWorkerConfig, *, bootstrap: Path | None = None)
         broker = GuestClient(
             config.broker_url, str(config.execution_id), config.broker_token.get_secret_value(), client=http,
         )
-        agent = make_guest_agent(broker)
+        agent = make_guest_agent(broker, workspace_reads=config.request.workspace_reads)
         configure_guest_agent(agent)
         client = await Client.connect(
             config.temporal_address, namespace=config.temporal_namespace,
-            api_key=config.temporal_token.get_secret_value() or None, tls=config.temporal_tls,
+            api_key=config.temporal_token.get_secret_value() or None,
+            tls=guest_tls(config.temporal_ca, enabled=config.temporal_tls),
             plugins=[PydanticAIPlugin()],
         )
         await verify_namespace_id(client, config.temporal_namespace_id)

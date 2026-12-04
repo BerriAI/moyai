@@ -35,6 +35,7 @@ AGENT_DIRECTORY = Path("/run/moyai")
 WORKSPACE = None
 CHECKPOINT_ROOT = Path("/")
 AGENT_PROTOCOL = None
+AGENT_PROFILES = ()
 TRANSPORT_TOKEN = Path("/run/moyai-transport-token")
 
 
@@ -337,7 +338,7 @@ def dispatch(path, body):
             diagnostics = checkpoint.BASELINE.with_suffix(".diagnostics.json")
             return {
                 "version": 1, "bootstrapped": BOOTSTRAPPED,
-                "protected_agent": WORKSPACE is not None, "guest_protocol": AGENT_PROTOCOL,
+                "protected_agent": WORKSPACE is not None, "guest_protocol": AGENT_PROTOCOL, "guest_profiles": AGENT_PROFILES,
                 "image_baseline": json.loads(diagnostics.read_text()) if diagnostics.exists() else None,
             }
         if not BOOTSTRAPPED:
@@ -482,7 +483,7 @@ def bind_transport(token):
 
 def prepare():
     """Enforce the image's Unix identity before accepting any workspace work."""
-    global WORKSPACE, CHECKPOINT_ROOT, AGENT_PROTOCOL
+    global WORKSPACE, CHECKPOINT_ROOT, AGENT_PROTOCOL, AGENT_PROFILES
     image = json.loads(Path("/etc/moyai-workspace.json").read_text())
     protected = "guest_protocol" in image
     if os.geteuid() != (0 if protected else image["uid"]):
@@ -490,12 +491,13 @@ def prepare():
     if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0):
         raise OSError(ctypes.get_errno(), "Could not own guest processes")
     if protected:
-        from moyai.guest_contracts import GUEST_PROTOCOL
+        from moyai.guest_contracts import GUEST_PROTOCOL, SUPPORTED_GUEST_PROFILES
         from workspace_runtime import AGENT_UID, PodmanWorkspace
 
         if image["guest_protocol"] != GUEST_PROTOCOL:
             raise RuntimeError("Guest runner and image protocol do not match")
         AGENT_PROTOCOL = GUEST_PROTOCOL
+        AGENT_PROFILES = SUPPORTED_GUEST_PROFILES
         WORKSPACE = PodmanWorkspace(image["uid"])
         # Use the workspace as the archive root for inventory, extraction and
         # resolved-path checks. The supervisor filesystem is never a target.

@@ -126,12 +126,15 @@ class GuestNamespaces:
             row.namespace_id = str(namespace_id)
         return name, namespace_id
 
-    async def delete_retired(self) -> None:
+    async def delete_retired(self, *, execution_id: str | None = None) -> None:
         """Cleanup is retryable; retained tombstones prohibit namespace reuse."""
         async with self.database.sessions() as db:
-            rows = list(await db.scalars(select(GuestNamespace).where(
+            query = select(GuestNamespace).where(
                 GuestNamespace.retired_at.is_not(None), GuestNamespace.namespace_deleted_at.is_(None),
-            ).limit(100)))
+            )
+            if execution_id is not None:
+                query = query.where(GuestNamespace.execution_id == execution_id)
+            rows = list(await db.scalars(query.limit(100)))
         for row in rows:
             try:
                 described = await self.client.workflow_service.describe_namespace(

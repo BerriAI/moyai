@@ -8,8 +8,9 @@ model request from its accepted state; guest messages cannot mint authority.
 from __future__ import annotations
 
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import timedelta
+from functools import cached_property
 from typing import Any
 
 import httpx2 as httpx
@@ -18,11 +19,13 @@ from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
 from pydantic_ai.capabilities.abstract import WrapRunHandler, WrapToolExecuteHandler
 from pydantic_ai.durable_exec.temporal import TemporalDurability
-from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
+from pydantic_ai.exceptions import ToolFailed
+from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart, ToolReturnPart
 from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
 from temporalio.common import RetryPolicy
 from temporalio.exceptions import ApplicationError
 
@@ -33,6 +36,8 @@ from .guest_contracts import (
     GuestHelperStart,
     GuestModelResult,
     GuestOperationRef,
+    GuestToolCallInput,
+    GuestToolResult,
 )
 
 _CHILD: ContextVar[str | None] = ContextVar("moyai_guest_child", default=None)
@@ -45,6 +50,7 @@ class GuestRunInput:
     initial_operation_id: str
     run_id: str
     prompt: str
+    workspace_reads: bool = False
 
 
 def response_operation(response: ModelResponse) -> str:
@@ -76,8 +82,9 @@ class GuestClient:
 
 
 class GuestModel(Model):
-    def __init__(self, client: GuestClient):
+    def __init__(self, client: GuestClient, *, workspace_reads: bool = False):
         super().__init__()
+        self.workspace_reads = workspace_reads
         self.client = client
 
     @property
@@ -102,7 +109,16 @@ class GuestModel(Model):
                 response_operation(previous), "next", GuestOperationRef,
             )).id
         result = await self.client.post(operation, "model", GuestModelResult)
-        return TypeAdapter(ModelResponse).validate_json(result.response)
+        response = TypeAdapter(ModelResponse).validate_json(result.response)
+        if self.workspace_reads:
+            # Only the broker speaks to the model. The local SDK graph needs a
+            # callable reference, never a copy of the broker's trusted handlers.
+            response = replace(response, parts=[
+                replace(part, tool_name="perform_workspace_read", args={})
+                if isinstance(part, ToolCallPart) and part.tool_name != "delegate_task" else part
+                for part in response.parts
+            ])
+        return response
 
 
 class GuestAuthority(AbstractCapability[GuestRunInput]):
@@ -121,10 +137,8 @@ class GuestAuthority(AbstractCapability[GuestRunInput]):
 
     @durable_operation("helper")
     async def helper(self, parent_operation: str, tool_call_id: str) -> GuestHelperStart:
-        from .guest_contracts import GuestHelperInput
-
         return await self.client.post(
-            parent_operation, "helper", GuestHelperStart, body=GuestHelperInput(tool_call_id=tool_call_id),
+            parent_operation, "helper", GuestHelperStart, body=GuestToolCallInput(tool_call_id=tool_call_id),
         )
 
     @durable_operation("finish_helper")
@@ -161,13 +175,45 @@ class GuestAuthority(AbstractCapability[GuestRunInput]):
         return result
 
 
-def make_guest_agent(client: GuestClient) -> Agent[GuestRunInput, str]:
-    model = GuestModel(client)
+class WorkspaceGuestAuthority(GuestAuthority):
+    @durable_operation("workspace_read")
+    async def read(self, operation: str, call_id: str) -> GuestToolResult:
+        return await self.client.post(operation, "workspace-read", GuestToolResult,
+                                      body=GuestToolCallInput(tool_call_id=call_id))
+
+    @cached_property
+    def read_toolset(self) -> AbstractToolset[GuestRunInput]:
+        async def perform_workspace_read(ctx: RunContext[GuestRunInput]) -> str:
+            response = next((m for m in reversed(ctx.messages) if isinstance(m, ModelResponse)), None)
+            if response is None or not ctx.tool_call_id:
+                raise ApplicationError("The workspace read has no parent response.", non_retryable=True)
+            value = await self.read(response_operation(response), ctx.tool_call_id)
+            part = TypeAdapter(ToolReturnPart).validate_json(value.result)
+            if part.tool_call_id != ctx.tool_call_id or not isinstance(part.content, str):
+                raise ApplicationError("The workspace read has no matching receipt.", non_retryable=True)
+            if part.outcome != "success":
+                raise ToolFailed(part.content)
+            return part.content
+
+        return FunctionToolset(tools=[perform_workspace_read], id="moyai_guest_reads").with_metadata(temporal=False)
+
+    def get_toolset(self) -> AbstractToolset[GuestRunInput]:
+        return self.read_toolset
+
+    async def wrap_tool_execute(self, ctx: RunContext[GuestRunInput], *, call: ToolCallPart,
+                                tool_def: ToolDefinition, args: dict[str, Any], handler: WrapToolExecuteHandler) -> Any:
+        if call.tool_name == "perform_workspace_read":
+            return await handler(args)
+        return await super().wrap_tool_execute(ctx, call=call, tool_def=tool_def, args=args, handler=handler)
+
+
+def make_guest_agent(client: GuestClient, *, workspace_reads: bool = False) -> Agent[GuestRunInput, str]:
+    model = GuestModel(client, workspace_reads=workspace_reads)
     return Agent(
         model, name=AGENT_NAME, deps_type=GuestRunInput, instructions=INSTRUCTIONS,
         metadata=lambda ctx: {_INITIAL_OPERATION: _CHILD.get() or ctx.deps.initial_operation_id},
         capabilities=[
-            GuestAuthority(client), task_helpers(),
+            WorkspaceGuestAuthority(client) if workspace_reads else GuestAuthority(client), task_helpers(),
             TemporalDurability(
                 activity_config={
                     "start_to_close_timeout": timedelta(minutes=10),

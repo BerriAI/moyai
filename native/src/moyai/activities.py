@@ -2,20 +2,19 @@
 
 from __future__ import annotations
 
-import asyncio
-from contextlib import suppress
-
 from fastapi import HTTPException
 from opentelemetry.trace import get_current_span
 from temporalio import activity
 from temporalio.exceptions import ApplicationError
 
 from .active_workspace import active_workspace_boundary
+from .activity_heartbeat import heartbeating
 from .agent_messages import read_agent_mail, read_agent_mail_v2
 from .answer_settlement import SNAPSHOT_WARNING
 from .computer_keepalive import keep_computer_alive
 from .contracts import CompletedTurn, PreparedTurn, RunScope, SteeringInput
 from .dot_sync import SyncInput
+from .guest_lifecycle import GUEST_ACTIVITIES, assign_execution
 from .history_handoff import HISTORY_ACTIVITIES
 from .images import hydrate
 from .lifecycle_tracing import scope_attributes, task_state
@@ -25,13 +24,15 @@ from .workspace_recovery import prepare_workspace
 
 
 @activity.defn(name="moyai_prepare_turn_v1")
-async def prepare_turn(turn_id: str, recover_workspace: bool = False) -> PreparedTurn:
-    async def heartbeat():
-        while True:
-            activity.heartbeat("Verifying task authority and preparing the saved computer.")
-            await asyncio.sleep(10)
+async def prepare_turn(turn_id: str, recover_workspace: bool = False, place_execution: bool = False) -> PreparedTurn:
+    async with heartbeating("Verifying task authority and preparing the saved computer.", enabled=recover_workspace):
+        prepared = await _prepare_turn(turn_id, recover_workspace)
+    if place_execution:
+        assign_execution(prepared, current().settings.sandbox_provider)
+    return prepared
 
-    heartbeats = asyncio.create_task(heartbeat()) if recover_workspace and activity.in_activity() else None
+
+async def _prepare_turn(turn_id: str, recover_workspace: bool) -> PreparedTurn:
     try:
         runtime = current()
         prepared = await runtime.admission.prepare(turn_id)
@@ -81,11 +82,6 @@ async def prepare_turn(turn_id: str, recover_workspace: bool = False) -> Prepare
         raise ApplicationError(str(error.detail), type="SkillUnavailable", non_retryable=True) from error
     except PermissionError as error:
         raise ApplicationError(str(error), type="PermissionDenied", non_retryable=True) from error
-    finally:
-        if heartbeats:
-            heartbeats.cancel()
-            with suppress(asyncio.CancelledError):
-                await heartbeats
 
 
 @activity.defn(name="moyai_save_answer_v1")
@@ -136,29 +132,19 @@ async def _dot_sync_input(
 ) -> SyncInput:
     from .dot_sync import prepare
 
-    async def heartbeat():
-        while True:
-            activity.heartbeat("Reading the selected accounts.")
-            await asyncio.sleep(10)
-
-    heartbeats = asyncio.create_task(heartbeat()) if activity.in_activity() else None
     try:
-        if include_gmail_watch:
-            return await prepare(
-                current().database, scope, include_calendar=True, include_calendar_watch=True, include_gmail_watch=True,
-            )
-        if include_calendar_watch:
-            return await prepare(current().database, scope, include_calendar=True, include_calendar_watch=True)
-        if include_calendar:
-            return await prepare(current().database, scope, include_calendar=True)
-        return await prepare(current().database, scope)
+        async with heartbeating("Reading the selected accounts."):
+            if include_gmail_watch:
+                return await prepare(
+                    current().database, scope, include_calendar=True, include_calendar_watch=True, include_gmail_watch=True,
+                )
+            if include_calendar_watch:
+                return await prepare(current().database, scope, include_calendar=True, include_calendar_watch=True)
+            if include_calendar:
+                return await prepare(current().database, scope, include_calendar=True)
+            return await prepare(current().database, scope)
     except PermissionError as error:
         raise ApplicationError(str(error), type="PermissionDenied", non_retryable=True) from error
-    finally:
-        if heartbeats is not None:
-            heartbeats.cancel()
-            with suppress(asyncio.CancelledError):
-                await heartbeats
 
 
 @activity.defn(name="moyai_save_computer_v1")
@@ -224,7 +210,7 @@ ACTIVITIES = [
     active_workspace_boundary,
     prepare_turn, save_answer, save_computer, settle_answer, fail_turn, stopped_turn,
     prepare_steering, steering_receipt, keep_computer_alive, preserve_failed_workspace,
-    *HISTORY_ACTIVITIES, *MAINTENANCE_ACTIVITIES,
+    *HISTORY_ACTIVITIES, *MAINTENANCE_ACTIVITIES, *GUEST_ACTIVITIES,
     read_agent_mail, read_agent_mail_v2,
 ]
 

@@ -6,6 +6,7 @@ VM may report progress, but only the broker's retained results settle a turn.
 from __future__ import annotations
 
 import base64
+from collections.abc import Collection
 from dataclasses import replace
 from typing import TYPE_CHECKING, Self
 from uuid import UUID
@@ -14,16 +15,31 @@ from pydantic_ai.messages import ModelMessage
 from pydantic_ai.workspaces import WorkspaceRef
 from temporalio.client import Client
 
+from .continuations.product_continuation_errors import preparation_blocked
 from .contracts import CompletedTurn, RunScope
 from .guest_agent import GuestRunInput
-from .guest_contracts import GUEST_PROTOCOL, GuestAccessDenied, GuestBinding, GuestCompletion, GuestOperationConflict
+from .guest_contracts import (
+    GUEST_PROTOCOL,
+    ORDINARY_CHAT_PROFILE,
+    SUPPORTED_GUEST_PROFILES,
+    WORKSPACE_READ_PROFILE,
+    GuestAccessDenied,
+    GuestBinding,
+    GuestCompletion,
+    GuestOperationConflict,
+)
 from .guest_temporal import GuestNamespaces, GuestTokenIssuer
-from .guest_worker import GuestWorkerConfig
+from .guest_worker import GuestWorkerConfig, guest_tls, valid_broker_url
 from .lambda_control import LambdaControl, LambdaVM
 from .storage import ObjectStore
 
 if TYPE_CHECKING:
     from .runtime import Runtime
+
+
+def require_profile(profile: str | None, supported: Collection[str] = SUPPORTED_GUEST_PROFILES) -> None:
+    if profile is not None and profile not in supported:
+        raise preparation_blocked("guest_profile_unavailable")
 
 
 class GuestSupervisor:
@@ -37,18 +53,33 @@ class GuestSupervisor:
     def for_runtime(cls, runtime: Runtime, *, namespace_admin: Client) -> Self:
         """The caller supplies a trusted, separately provisioned namespace admin."""
         settings = runtime.settings
-        if not (settings.guest_execution_enabled and settings.guest_temporal_address
+        if not (settings.guest_broker_enabled and settings.guest_temporal_address
                 and settings.guest_temporal_signing_key.get_secret_value()):
             raise GuestAccessDenied()
-        broker_url = (runtime.product_config.legacy_settings().broker_base_url
-                      if runtime.product_config and runtime.product_config.product_mode == "existing"
-                      else settings.public_url)
         return cls(LambdaControl(settings), GuestNamespaces(runtime.database, namespace_admin),
-                   GuestTokenIssuer(settings.guest_temporal_signing_key), runtime.objects, broker_url=broker_url)
+                   GuestTokenIssuer(settings.guest_temporal_signing_key), runtime.objects, broker_url=settings.guest_broker_url)
 
-    async def _computer(self, workspace: WorkspaceRef) -> LambdaVM:
+    @classmethod
+    async def connect(cls, runtime: Runtime) -> Self:
+        """Never borrow the coordinator's Temporal admin or pass it to a VM."""
+        settings = runtime.settings
+        if not (settings.guest_broker_enabled and settings.guest_temporal_address
+                and settings.guest_temporal_signing_key.get_secret_value()
+                and settings.guest_temporal_admin_key.get_secret_value() and valid_broker_url(settings.guest_broker_url)
+                and settings.guest_temporal_admin_key != settings.temporal_api_key
+                and settings.guest_temporal_address.strip().casefold() != settings.temporal_address.strip().casefold()
+                and not settings.lambda_execution_role_arn and runtime.product_inference is not None):
+            raise preparation_blocked("guest_configuration_missing")
+        admin = await Client.connect(
+            settings.guest_temporal_address, lazy=True,
+            tls=guest_tls(settings.guest_temporal_ca),
+            api_key=settings.guest_temporal_admin_key.get_secret_value(),
+        )
+        return cls.for_runtime(runtime, namespace_admin=admin)
+
+    async def _computer(self, workspace: WorkspaceRef, *, profile: str | None = None) -> LambdaVM:
         settings = self.control.settings
-        if (workspace.provider != "lambda" or not settings.guest_execution_enabled
+        if (workspace.provider != "lambda" or not settings.guest_broker_enabled
                 or settings.lambda_execution_role_arn or not settings.guest_temporal_address):
             raise GuestAccessDenied()
         image = await self.control.image_version(settings.lambda_image, settings.lambda_image_version)
@@ -62,17 +93,21 @@ class GuestSupervisor:
         if not (vm.transport_token and health.get("guest_protocol") == GUEST_PROTOCOL
                 and health.get("protected_agent") is True and health.get("bootstrapped") is True):
             raise GuestAccessDenied()
+        profiles = health.get("guest_profiles")
+        require_profile(profile, profiles if isinstance(profiles, list) else ())
         return vm
 
     async def launch_or_refresh(self, scope: RunScope, workspace: WorkspaceRef,
-                                messages: list[ModelMessage]) -> GuestBinding:
+                                messages: list[ModelMessage], *, profile: str | None = None) -> GuestBinding:
         """An ambiguous bootstrap reply is retried with the same admitted process ID."""
         # start validates the recorded workspace and original conversation on
         # retries. No caller-supplied workspace receives credentials otherwise.
-        if not self.control.settings.guest_execution_enabled or workspace.provider != "lambda":
+        if not self.control.settings.guest_broker_enabled or workspace.provider != "lambda":
             raise GuestAccessDenied()
-        credential = await self.executions.start(scope, workspace, messages=messages)
-        vm = await self._computer(workspace)
+        require_profile(profile)
+        vm = await self._computer(workspace, profile=profile)
+        credential = await self.executions.start(scope, workspace, messages=messages,
+                                                 workspace_reads=profile in {WORKSPACE_READ_PROFILE, ORDINARY_CHAT_PROFILE})
         binding = GuestBinding(credential.execution_id, credential.incarnation, credential.model_operation_id)
         admitted = replace(scope, guest=binding)
         namespace, namespace_id = await self.namespaces.ensure(admitted)
@@ -81,7 +116,8 @@ class GuestSupervisor:
             broker_url=self.broker_url, execution_id=UUID(binding.execution_id), incarnation=UUID(binding.incarnation),
             broker_token=credential.token, temporal_address=self.control.settings.guest_temporal_address,
             temporal_namespace=namespace, temporal_namespace_id=namespace_id, temporal_token=self.issuer.issue(credential),
-            request=GuestRunInput(binding.operation_id, credential.root_id, "Continue the admitted task."),
+            temporal_ca=self.control.settings.guest_temporal_ca,
+            request=GuestRunInput(binding.operation_id, credential.root_id, "Continue the admitted task.", credential.workspace_reads),
         )
         await vm.request("/agent/bootstrap", config.private_payload())
         return binding
@@ -112,5 +148,8 @@ class GuestSupervisor:
             raise GuestAccessDenied()
         # Revoke first, even if AWS or the worker cannot be reached.
         workspace = await self.executions.retire(scope)
+        await self.stop_worker(scope.guest, workspace)
+
+    async def stop_worker(self, binding: GuestBinding, workspace: WorkspaceRef) -> None:
         vm = await self._computer(workspace)
-        await vm.request("/agent/stop", {"id": UUID(scope.guest.incarnation).hex})
+        await vm.request("/agent/stop", {"id": UUID(binding.incarnation).hex})

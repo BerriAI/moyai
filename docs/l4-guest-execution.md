@@ -1,10 +1,12 @@
 # L4 guest execution protocol
 
-This is the first executable guest slice on top of the recovery foundation. It
-provides server-owned operation admission and a separate SDK worker for model
-reasoning and synchronous task-scoped helpers. Ordinary chat execution remains
-on the existing trusted worker. `MOYAI_GUEST_EXECUTION_ENABLED` defaults to false;
-turn/session admission does not yet select this runner.
+In this branch, new ordinary Lambda turns select the session VM in trusted
+preparation, before the first model call. The coordinator never retries them as
+central turns. This is **placement**, not a qualified cutover: the current broker
+and test image implement reasoning, synchronous helpers, and workspace reads.
+They do not implement the full ordinary-chat contract. The launcher reports
+that missing capability and preserves the message instead of silently running
+a reduced agent. No user preference can bypass this check.
 
 ## Target for ordinary Lambda chats
 
@@ -91,14 +93,20 @@ returns only the terminal operation ID.
 
 ## Current executable surface
 
-The worker currently exposes model reasoning and synchronous self-delegation.
-Its tool definitions are obtained from the actual Harness toolset. It does not
-expose shell, filesystem, browser, connector, human-question or persistent-chat
-tools. Unknown or unresolved calls cannot advance the accepted frontier.
+The original worker protocol exposes reasoning and synchronous self-delegation.
+The `workspace-reads-v1` profile also supports the read operations of the pinned
+Coder filesystem capability. The model sees the real SDK schemas. The protected
+worker advances its graph and asks the broker for the result by parent operation
+and tool-call ID. The broker looks up the accepted arguments, attaches a read-only
+view of the recorded Lambda workspace, and advances the ordinary SDK agent through
+exactly one tool node. It never advances a model request node. The first retained
+result is authoritative across retries, including its SDK timestamp. A read cannot
+be upgraded to a command, write, or different file by changing the HTTP request.
 
-This small surface is an integration stage, not a replacement for the ordinary
-Moyai agent. It avoids importing the privileged capability composition into a
-root-enabled guest or duplicating its authorization policy.
+The profiles describe capabilities of a pinned image and its broker. The ordinary
+launcher requires `ordinary-chat-v1` on both sides. Do not advertise that profile
+until the acceptance cases below pass: the current read adapter cannot safely
+execute arbitrary tools, resolve human decisions, or recover a replacement VM.
 
 The image packager accepts `--guest-agent` for Ubuntu Lambda images. Both CPU
 architectures and workspace user profiles share the same Dockerfile and the
@@ -138,24 +146,42 @@ execution references. A worker reporting success supplies an operation ID;
 the broker checks its accepted history before returning a `CompletedTurn`.
 Stopping revokes broker authority before attempting remote process cleanup.
 
-## Remaining integration before enabling session admission
+## Deployment prerequisites and release acceptance
 
-- Connect the runner to the existing submit-once command supervisor and trusted
-  `TurnWorkflow` lifecycle, including Stop, steering and cleanup.
-- Connect namespace provisioning, scoped credential issuance, refresh and
-  retirement to the trusted turn lifecycle. Credential building blocks exist;
-  the broker's fifteen-minute lease still requires a live trusted owner.
-- Add ordinary tools through the existing trusted capability/dispatch
-  implementations, retaining operation-specific approvals and evidence origin.
-- Bind accepted graph/results/helper state to a verified filesystem generation
-  before replacement-VM recovery or planned rollover. No new code here accepts
-  a filesystem checkpoint or claims it restores process/browser memory.
-- Qualify cross-namespace access denial, old-incarnation races, actual Lambda
-  replacement, ARM/x86 images, root/nonroot profiles and planned lifetime rollover.
+For a Lambda installation, guest broker routes are enabled by default. An
+operator can explicitly deny guest traffic with `MOYAI_GUEST_EXECUTION_ENABLED=false`;
+this blocks new Lambda chat execution without changing its placement. Existing
+session workspace references take precedence over the installation default.
+Old Temporal histories without a recorded placement keep their existing behavior.
 
-Local process-kill/replay tests cannot substitute for these VM and deployment
-checks. Guest mode must remain unavailable to ordinary session admission until
-the complete supported surface and recovery contract are qualified.
+The trusted supervisor needs `MOYAI_GUEST_BROKER_URL` (the guest-reachable HTTPS
+broker), `MOYAI_GUEST_TEMPORAL_ADDRESS`, `MOYAI_GUEST_TEMPORAL_ADMIN_KEY` for the
+isolated service, and `MOYAI_GUEST_TEMPORAL_SIGNING_KEY`. An optional
+`MOYAI_GUEST_TEMPORAL_CA` PEM configures the private CA for both clients. The
+admin credential and signing key are secrets and are never sent to the VM. A
+cluster-internal coordinator address is not a guest broker URL. Do not direct
+guests at a coordinator with unrestricted access or give a protected VM an AWS
+execution role.
+
+The coordinator uses Temporal activities to launch, check the result, renew the
+lease and revoke an incarnation. It still owns final answer/checkpoint settlement;
+revocation or a changed workspace between receipt and settlement cannot publish a
+stale answer. Normal completion stops only the agent, retaining the session VM.
+
+Remaining before `ordinary-chat-v1`:
+
+- Preserve the ordinary agent's dynamic instructions and existing shell, file
+  writes, browser, connector, skill, independent-chat and approval policies. Reuse
+  each SDK dispatch path with its accepted arguments, receipts and result type.
+- Exercise Stop and mid-task steering, deferred replies, history handoff and
+  credential renewal across guest and coordinator lifetimes.
+- Bind graph state to a verified filesystem checkpoint on a replacement VM.
+  Fence the old incarnation and uncertain effects; verify recovery during actual
+  VM termination and planned rollover. A worker-process restart is insufficient.
+- Exercise the normal authenticated chat endpoint with real model and Lambda
+  from the first text-only turn, then with a tool, helper and second user turn.
+  Verify the same VM, broker receipts and no central model activity. Qualify both
+  architectures and Ubuntu privilege profiles before rollout to product-dev.
 
 ## Compatibility
 

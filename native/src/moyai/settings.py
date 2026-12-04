@@ -66,8 +66,11 @@ class Settings(KubernetesSandboxConfig):
     worker_adoption_bridge: bool = Field(default=False, validation_alias="MOYAI_WORKER_ADOPTION_BRIDGE")
     temporal_api_key: SecretStr = Field(default=SecretStr(""), validation_alias="TEMPORAL_API_KEY")
     temporal_tls: bool = Field(default=False, validation_alias="TEMPORAL_TLS")
-    guest_execution_enabled: bool = Field(default=False, validation_alias="MOYAI_GUEST_EXECUTION_ENABLED")
+    guest_execution_enabled: bool | None = Field(default=None, validation_alias="MOYAI_GUEST_EXECUTION_ENABLED")
+    guest_broker_url: str = Field(default="", validation_alias="MOYAI_GUEST_BROKER_URL")
     guest_temporal_address: str = Field(default="", validation_alias="MOYAI_GUEST_TEMPORAL_ADDRESS")
+    guest_temporal_admin_key: SecretStr = Field(default=SecretStr(""), validation_alias="MOYAI_GUEST_TEMPORAL_ADMIN_KEY")
+    guest_temporal_ca: str = Field(default="", validation_alias="MOYAI_GUEST_TEMPORAL_CA")
     guest_temporal_signing_key: SecretStr = Field(
         default=SecretStr(""), validation_alias="MOYAI_GUEST_TEMPORAL_SIGNING_KEY",
     )
@@ -336,4 +339,9 @@ class Settings(KubernetesSandboxConfig):
             or (origin.scheme == "http" and origin.hostname in {"localhost", "127.0.0.1", "::1"})
         ):
             raise ValueError("The model gateway must use HTTPS or an explicit loopback test endpoint.")
+
+    @property
+    def guest_broker_enabled(self) -> bool:
+        """Lambda serves its guests by default. An operator refusal never changes placement."""
+        return self.sandbox_provider == "lambda" if self.guest_execution_enabled is None else self.guest_execution_enabled
 

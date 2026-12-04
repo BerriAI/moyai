@@ -20,14 +20,14 @@ from moyai.guest_models import GuestExecution, GuestOperation, GuestRun
 from moyai.models import Effect, new_id
 
 
-async def start(runtime, active):
+async def start(runtime, active, *, workspace_reads=False):
     _, _, prepared = active
     workspace = WorkspaceRef(provider="lambda", id="isolated-guest-test")
     await runtime.database.save_workspace_reference(prepared.scope, {
         "provider": workspace.provider, "id": workspace.id,
     })
     credential = await runtime.database.guests.start(
-        prepared.scope, workspace, messages=[ModelRequest.user_text_prompt(prepared.prompt)],
+        prepared.scope, workspace, messages=[ModelRequest.user_text_prompt(prepared.prompt)], workspace_reads=workspace_reads,
     )
     scope = await runtime.database.guests.resolve(
         credential.execution_id, credential.token.get_secret_value(), credential.model_operation_id,
@@ -362,3 +362,26 @@ async def test_guest_helper_cannot_select_detached_or_independent_work(runtime, 
     )
     with pytest.raises(GuestOperationConflict):
         await service.helper(delegate)
+
+
+async def test_worker_receipt_poll_is_needed_only_after_a_root_terminal_candidate(runtime, active):
+    _, scope, _ = await start(runtime, active)
+    guests = runtime.database.guests
+    assert not await guests.root_ready(scope)
+    await guests.bind_model(scope, 'c' * 64)
+    result = await guests.publish_model(scope, runtime.objects, ModelResponse(parts=[
+        ToolCallPart('delegate_task', {'agent_name':'self','task':'Help.'}, tool_call_id='help'),
+    ], finish_reason='tool_call'))
+    assert not await guests.root_ready(scope)
+    helper = replace(scope, guest=replace(scope.guest, operation_id=result.calls[0].id))
+    _, child = await guests.helper(helper)
+    nested = replace(scope, guest=replace(scope.guest, operation_id=child.id))
+    await guests.bind_model(nested, 'c' * 64)
+    await guests.publish_model(nested, runtime.objects, ModelResponse(parts=[TextPart('helper')], finish_reason='stop'))
+    await guests.finish_helper(nested, runtime.objects)
+    assert not await guests.root_ready(scope)
+    successor = await guests.next_model(scope, runtime.objects)
+    final = replace(scope, guest=replace(scope.guest, operation_id=successor.id))
+    await guests.bind_model(final, 'd' * 64)
+    await guests.publish_model(final, runtime.objects, ModelResponse(parts=[TextPart('finished')], finish_reason='stop'))
+    assert await guests.root_ready(scope)

@@ -404,6 +404,10 @@ def workspace_image() -> modal.Image:
     )
 
 
+def agent_instructions() -> str:
+    return (PACKAGE_ROOT / "instructions.md").read_text()
+
+
 def make_agent(
     settings: Settings, database: Database, stores: NativeStores, objects: ObjectStore,
     *, models: dict[str, Model] | None = None,
@@ -450,7 +454,7 @@ def make_agent(
         deps_type=RunScope,
         output_type=[str, DeferredToolRequests],
         retries=2,
-        instructions=(PACKAGE_ROOT / "instructions.md").read_text(),
+        instructions=agent_instructions(),
         metadata=(lambda ctx: {
             "moyai_session_id": ctx.deps.session_id,
             "moyai_turn_id": ctx.deps.turn_id,

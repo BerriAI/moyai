@@ -13,6 +13,11 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 GUEST_PROTOCOL = 2
+# These are image/broker compatibility contracts, not user feature flags.
+WORKSPACE_READ_PROFILE = "workspace-reads-v1"
+ORDINARY_CHAT_PROFILE = "ordinary-chat-v1"
+SUPPORTED_GUEST_PROFILES = (WORKSPACE_READ_PROFILE,)
+
 GUEST_ROUTE_PREFIX = "/broker/native/guest/v2"
 
 
@@ -32,6 +37,7 @@ class GuestCredential(BaseModel):
     expires_at: str
     root_id: str
     model_operation_id: str
+    workspace_reads: bool = False
     protocol: Literal[2] = GUEST_PROTOCOL
 
 
@@ -45,10 +51,21 @@ class GuestOperationRef(BaseModel):
     tool_call_id: str | None = None
 
 
-class GuestHelperInput(BaseModel):
+class GuestToolCallInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     tool_call_id: str = Field(min_length=1, max_length=250)
+
+
+class GuestHelperInput(GuestToolCallInput):
+    """Existing public helper request schema."""
+
+
+class GuestToolResult(BaseModel):
+    model_config = ConfigDict(frozen=True, json_schema_serialization_defaults_required=True)
+
+    # SDK-encoded ToolReturnPart, produced and retained by the trusted broker.
+    result: str
 
 
 class GuestHelperStart(BaseModel):

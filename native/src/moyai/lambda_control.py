@@ -173,7 +173,7 @@ class LambdaControl:
         launch = record["request"]
         if launch.get("executionRoleArn"):
             pinned = await self.image_version(launch["imageIdentifier"], launch["imageVersion"])
-            if self.settings.guest_execution_enabled or pinned.get("additionalOsCapabilities"):
+            if self.settings.guest_broker_enabled or pinned.get("additionalOsCapabilities"):
                 raise ValueError("Protected guest images must not receive an AWS execution role")
         if record.get("vm_id"):
             vm = await self.get(f"lambda:{region}:{record['vm_id']}")

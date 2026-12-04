@@ -23,6 +23,7 @@ from .storage import ObjectStore, encrypted_converter
 from .stores import NativeStores
 
 if TYPE_CHECKING:
+    from .guest_supervisor import GuestSupervisor
     from .automations.product_automations import ProductAutomationService
     from .billing.product_billing_routes import ProductBillingService
     from .continuations.product_continuation import ProductContinuationService
@@ -57,6 +58,7 @@ class Runtime:
                 require_startable(product_config)
             settings = Settings.model_validate({**settings.model_dump(), **product_config.native_overrides()})
         self.product_config = product_config
+        self._guest_supervisor: GuestSupervisor | None = None
         self.settings = settings
         configure_modal_runtime(settings)
         self.security = Security(settings.master_key)
@@ -264,6 +266,13 @@ class Runtime:
     @property
     def product_store(self):
         return self.product.store_proxy if self.product else None
+
+    async def guest_supervisor(self) -> GuestSupervisor:
+        from .guest_supervisor import GuestSupervisor
+
+        if self._guest_supervisor is None:
+            self._guest_supervisor = await GuestSupervisor.connect(self)
+        return self._guest_supervisor
 
     async def connect(self) -> Client:
         if self.client is None:

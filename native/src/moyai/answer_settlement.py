@@ -165,6 +165,19 @@ class AnswerSettlement:
         fingerprint = hashlib.sha256(json.dumps(result_identity, sort_keys=True).encode()).hexdigest()
         checkpointing = checkpoint_workspace and bool(workspace and workspace.get("provider") in {"modal", "lambda", "kubernetes"})
         async with self.database.sessions.begin() as db:
+            product_allowed = True
+            if scope.guest is not None:
+                # The VM can be retired after the broker verified its result but
+                # before this activity runs. Recheck with the same lock as Stop
+                # and guest retirement; an already accepted receipt stays final.
+                try:
+                    await self.database.fence_scope(db, scope)
+                except PermissionError:
+                    product_allowed = False
+                except HTTPException as error:
+                    if error.status_code not in {401, 403, 404}:
+                        raise
+                    product_allowed = False
             turn = await db.get(Turn, scope.turn_id)
             session = await db.get(Session, scope.session_id)
             if turn is None or session is None:
@@ -173,7 +186,6 @@ class AnswerSettlement:
                 if turn.result_fingerprint != fingerprint:
                     raise ValueError("The completed result for this turn is immutable.")
                 return bool(turn.result_accepted)
-            product_allowed = True
             try:
                 await self.database.bot_execution.authorize(db, turn, scope=scope, lock=True)
             except PermissionError:

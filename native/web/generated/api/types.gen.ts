@@ -7694,6 +7694,8 @@ export type GoalView = {
 
 /**
  * GuestHelperInput
+ *
+ * Existing public helper request schema.
  */
 export type GuestHelperInput = {
     /**
@@ -7766,6 +7768,26 @@ export type GuestOperationRef = {
      * Tool Call Id
      */
     tool_call_id: string | null;
+};
+
+/**
+ * GuestToolCallInput
+ */
+export type GuestToolCallInput = {
+    /**
+     * Tool Call Id
+     */
+    tool_call_id: string;
+};
+
+/**
+ * GuestToolResult
+ */
+export type GuestToolResult = {
+    /**
+     * Result
+     */
+    result: string;
 };
 
 /**
@@ -24562,6 +24584,40 @@ export type AdvanceGuestModelResponses = {
 };
 
 export type AdvanceGuestModelResponse = AdvanceGuestModelResponses[keyof AdvanceGuestModelResponses];
+
+export type ReadGuestWorkspaceData = {
+    body: GuestToolCallInput;
+    path: {
+        /**
+         * Execution Id
+         */
+        execution_id: string;
+        /**
+         * Operation Id
+         */
+        operation_id: string;
+    };
+    query?: never;
+    url: '/broker/native/guest/v2/{execution_id}/{operation_id}/workspace-read';
+};
+
+export type ReadGuestWorkspaceErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ReadGuestWorkspaceError = ReadGuestWorkspaceErrors[keyof ReadGuestWorkspaceErrors];
+
+export type ReadGuestWorkspaceResponses = {
+    /**
+     * Successful Response
+     */
+    200: GuestToolResult;
+};
+
+export type ReadGuestWorkspaceResponse = ReadGuestWorkspaceResponses[keyof ReadGuestWorkspaceResponses];
 
 export type InferBrokerNativeV1RoutePostData = {
     body?: never;

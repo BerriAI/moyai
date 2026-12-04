@@ -16,12 +16,14 @@ from .models import new_id
 
 if TYPE_CHECKING:
     from .contracts import RunScope
+    from .guest_workspace_tools import GuestWorkspaceReads
     from .runtime import Runtime
 
 
 class GuestInference:
-    def __init__(self, runtime: Runtime):
+    def __init__(self, runtime: Runtime, *, reads: GuestWorkspaceReads | None = None):
         self.runtime = runtime
+        self.reads = reads
         self.pending: dict[str, asyncio.Task[GuestModelResult]] = {}
 
     async def request(self, scope: RunScope) -> GuestModelResult:
@@ -65,11 +67,19 @@ class GuestInference:
             last = messages[-1]
             if not isinstance(last, ModelRequest):
                 raise GuestAccessDenied()
-            messages[-1] = replace(last, instructions=INSTRUCTIONS)
+            tools = await helper_definitions(model, depth=depth)
+            instructions = INSTRUCTIONS
+            if await runtime.database.guests.workspace_reads_enabled(scope):
+                from .agent import agent_instructions
+                if self.reads is None:
+                    raise GuestAccessDenied()
+                tools.extend(await self.reads.definitions(scope))
+                instructions = agent_instructions() + "\n\n" + INSTRUCTIONS
+            messages[-1] = replace(last, instructions=instructions)
             async with asyncio.timeout(runtime.settings.model_timeout_seconds):
                 response = await model.request(
                     messages, None, ModelRequestParameters(
-                        function_tools=await helper_definitions(model, depth=depth),
+                        function_tools=tools,
                     ),
                 )
                 await activity.result(response)
