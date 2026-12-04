@@ -117,7 +117,7 @@ class BotExecution:
         """Publish the input receipt, native turn and authority in one transaction."""
         body.validate_event(actor.id)
         async with self.database._admission_session(None) as db:
-            admitted = await self.admit(db, actor, bot_id, body, session_id=session_id)
+            admitted = await self.admit(db, actor, bot_id, body, session_id=session_id, received_at=received_at)
             if isinstance(admitted, Turn):
                 return admitted
             return await self.database.admission.submit(
@@ -260,13 +260,13 @@ class BotExecution:
 
     async def admit(
         self, db: AsyncSession, actor: User, bot_id: str, body: NewMessage, *,
-        session_id: str | None = None, automation_generated: bool = False,
+        session_id: str | None = None, automation_generated: bool = False, received_at: str | None = None,
     ) -> AdmittedBotInput | Turn:
         """Called inside the existing turn admission transaction, never after it."""
         if body.connections or body.model is not None or body.source != {"kind": "web"}:
             raise HTTPException(422, "Bot accounts, models, and message provenance are assigned by the server.")
-        if body.reply_to is not None:
-            raise HTTPException(409, "Answer the bot's pending question through its question controls.")
+        if body.reply_to is not None and (automation_generated or body.attachments):
+            raise HTTPException(409, "Answer the bot's question with text or use its question controls.")
         await self.database.bots._actor(db, actor)
         authorized = await db.scalar(update(User).where(
             User.id == actor.id, User.enabled.is_(True), User.auth_version == actor.auth_version,
@@ -297,6 +297,33 @@ class BotExecution:
             ):
                 raise HTTPException(409, "This bot request identity belongs to another conversation.")
             return turn
+        if body.reply_to is not None:
+            # Recover accepted replies before current-chat admission. _resume
+            # rechecks the original grant and live bot authority for fresh answers.
+            from .product_requester import original_requester
+            from .questions import pending_questions, text_results
+
+            previous = await db.get(Turn, body.reply_to)
+            link = await db.get(BotSession, previous.session_id) if previous else None
+            if (
+                previous is None or link is None or link.bot_id != bot.id
+                or link.role not in {"coordinator", "child"}
+                or (previous.session_id != session_id if session_id else link.role != "coordinator")
+            ):
+                raise HTTPException(409, "That question is no longer available in this bot chat.")
+            await self.database.allowed_session(db, previous.session_id, actor, access="contributor")
+            if link.role == "child":
+                await self.require_child(db, link)
+            requester = await original_requester(self.database, db, actor, previous)
+            if previous.status == "waiting" and bot.state != "active":
+                raise HTTPException(409, "Resume this bot before answering its question.")
+            pending = pending_questions(self.database, previous)
+            if pending is None:
+                raise HTTPException(409, "This bot request has no pending question.")
+            return await self.database._resume(
+                requester, previous.session_id, previous.id, body.request_key, text_results(pending, body.prompt),
+                fingerprint, transaction=db, reply=body, received_at=received_at,
+            )
         if bot.state != "active":
             raise HTTPException(409, "Resume this bot before sending a message.")
         session = await self.coordinator(db, actor, bot)

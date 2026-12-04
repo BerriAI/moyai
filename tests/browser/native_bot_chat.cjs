@@ -10,7 +10,7 @@ after(async () => { await browser?.close(); await fixture?.close(); });
 async function open(t, options = {}) {
   fixture.reset();
   const state = {
-    status: 200, sessionStatus: 200, postStatus: 202, inputs: [], inputPaths: [], unexpected: [], turns: [], messages: [], opens: 0,
+    status: 200, sessionStatus: 200, dropNextResponse: false, inputs: [], inputPaths: [], unexpected: [], turns: [], messages: [], opens: 0,
     role: options.role ?? "coordinator", canSend: options.readOnly !== true,
     bot: { id: "release-bot", owner_id: "creator", name: "Release helper", description: "Keep the release on track.",
       avatar: "moyai", state: "active", revision: 1, shared: true, can_archive: false,
@@ -43,15 +43,17 @@ async function open(t, options = {}) {
       if (path.endsWith("/messages")) {
         state.inputPaths.push(path);
         state.inputs.push(request.postDataJSON());
-        if (state.postStatus !== 202) return json({ detail: "Admission temporarily unavailable." }, state.postStatus);
         const body = state.inputs.at(-1);
-        const turn = { id: `turn-${state.inputs.length}`, actor_id: "viewer", session_id: state.session.id,
+        const accepted = state.turns.find(turn => turn.request_key === body.request_key);
+        if (accepted) return json(accepted, 202);
+        const turn = { id: `turn-${state.inputs.length}`, request_key: body.request_key, actor_id: "viewer", session_id: state.session.id,
           status: "queued", mode: "when_idle", model: "bot-model", connections: ["bot-grant"], usage: {},
           error: null, created_at: new Date().toISOString(), accepted_at: null, finished_at: null,
           parent_turn: null, enqueue_id: null };
         state.turns.unshift(turn);
         state.messages.push({ id: state.messages.length + 1, turn_id: turn.id, author_id: "viewer",
           author_name: "Sam Reviewer", is_self: true, role: "user", content: body.prompt, attachments: [] });
+        if (state.dropNextResponse) { state.dropNextResponse = false; return route.abort("failed"); }
         return json(turn, 202);
       }
       return json(state.bot);
@@ -62,6 +64,7 @@ async function open(t, options = {}) {
       if (path === "/api/sessions/bot-chat") return json({
         session: state.session, bot: { bot: state.bot, role: state.role, can_send: state.canSend && state.bot.state === "active" },
         turns: state.turns, messages: state.messages, transcript_version: String(state.messages.length), pending: null,
+        can_answer: Boolean(state.session.active_turn), can_reply_with_text: Boolean(state.session.active_turn),
       });
       if (path.endsWith("/messages") && request.method() === "POST") {
         state.unexpected.push(path); return json({ detail: "Use the bot endpoint." }, 409);
@@ -103,17 +106,26 @@ for (const width of [1440, 768, 320]) test(`Shared bot uses its own admission an
   assert.deepEqual(state.unexpected, []);
 });
 
-test("Direct bot links retain bot authority; retries retain the draft and key", async t => {
+for (const original of [undefined, "question-a"]) test(`A direct bot chat retains its ${original ?? "ordinary message"} draft and retry key when a new question arrives`, async t => {
   const { page, state, input } = await open(t, { direct: true });
-  state.postStatus = 503;
+  async function ask(id) {
+    Object.assign(state.session, { status: "waiting", active_turn: id });
+    state.turns.unshift({ id, actor_id: "viewer", status: "waiting", connections: [], usage: {} });
+    await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  }
+  if (original) { await ask(original); await page.getByRole("button", { name: "Answer question", exact: true }).waitFor(); }
+  state.dropNextResponse = true;
   await input.fill("Retry the release check.");
   await input.press("Enter");
-  await page.getByRole("alert").filter({ hasText: "Admission temporarily unavailable" }).waitFor();
+  await page.locator('.composer-wrap [role="alert"]').waitFor();
   assert.equal(await input.innerText(), "Retry the release check.");
-  state.postStatus = 202;
+  await ask("question-b");
+  await page.getByText(original ? /This draft is for an earlier question/ : /This draft will be queued/).waitFor();
   await input.press("Enter");
-  await page.locator(".message.user").filter({ hasText: "Retry the release check." }).waitFor();
+  await input.filter({ hasText: "Retry the release check." }).waitFor({ state: "hidden" });
+  if (!original) await page.getByLabel("Queued messages").getByText("Retry the release check.", { exact: true }).waitFor();
   assert.equal(state.inputs[0].request_key, state.inputs[1].request_key);
+  assert.deepEqual(state.inputs.map(body => body.reply_to), [original, original]);
   assert.equal(state.opens, 0);
   assert.deepEqual(state.unexpected, []);
 });
