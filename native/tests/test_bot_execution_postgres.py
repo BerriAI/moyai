@@ -20,6 +20,36 @@ from moyai.models import Turn
 __all__ = ["postgres_database"]
 
 
+@pytest.mark.parametrize(("bot_limit", "parent_limit", "message"), [
+    (2, 1, "This task"),
+    (1, 2, "This bot"),
+])
+async def test_child_capacity_serializes_admission_and_releases_after_stop(
+    postgres_database, bot_limit, parent_limit, message,
+):
+    database, actor = postgres_database
+    database.settings.bot_active_child_limit = bot_limit
+    database.settings.bot_parent_active_child_limit = parent_limit
+    runtime = SimpleNamespace(database=database, admission=database.admission)
+    bot = (await create(runtime, actor)).bot
+    _, prepared = await active_bot(runtime, actor, bot.id)
+    service = DelegationService(database)
+    outcomes = await asyncio.wait_for(asyncio.gather(
+        *(service.start(prepared.scope, f"child-{i}", f"assignment {i}") for i in range(2)),
+        return_exceptions=True,
+    ), timeout=15)
+    accepted_index, = [i for i, row in enumerate(outcomes) if isinstance(row, dict)]
+    accepted = outcomes[accepted_index]
+    rejected = outcomes[1 - accepted_index]
+    assert isinstance(rejected, HTTPException) and rejected.status_code == 429 and message in rejected.detail
+    assert await service.start(prepared.scope, f"child-{accepted_index}", f"assignment {accepted_index}") == accepted
+    async with database.sessions() as db:
+        assert await db.scalar(select(func.count()).select_from(BotSession).where(BotSession.role == "child")) == 1
+    await database.stop(actor, accepted["session_id"])
+    replacement = await service.start(prepared.scope, "replacement", "Replacement assignment")
+    assert replacement["session_id"] != accepted["session_id"]
+
+
 async def test_last_web_queue_slot_serializes_senders_and_preserves_retries(postgres_database):
     database, owner = postgres_database
     database.settings.bot_web_queue_limit = 2

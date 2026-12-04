@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "fingerprint": "a80a613e5904c84de395d58b71b310b40355643b822fec529f1bb6d07205deb7",
+  "fingerprint": "65fcc83a435a391b1741a659e872800c8a2dee5193f64137b174c6b4a5e2e0f7",
   "fields": [
     {"consumer": "product", "field": "agent_harness", "kind": "public", "names": ["AGENT_HARNESS"]},
     {"consumer": "product", "field": "agent_model", "kind": "public", "names": ["AGENT_MODEL"]},
@@ -209,6 +209,8 @@
     {"consumer": "native", "field": "artifact_region", "kind": "public", "names": ["MOYAI_ARTIFACT_REGION", "ARTIFACT_REGION"]},
     {"consumer": "native", "field": "artifact_secret_access_key", "kind": "credential", "names": ["OBJECT_STORAGE_SECRET_ACCESS_KEY", "ARTIFACT_SECRET_ACCESS_KEY"]},
     {"consumer": "native", "field": "artifact_session_token", "kind": "credential", "names": ["OBJECT_STORAGE_SESSION_TOKEN", "ARTIFACT_SESSION_TOKEN"]},
+    {"consumer": "native", "field": "bot_active_child_limit", "kind": "public", "names": ["MOYAI_BOT_ACTIVE_CHILD_LIMIT", "BOT_ACTIVE_CHILD_LIMIT"]},
+    {"consumer": "native", "field": "bot_parent_active_child_limit", "kind": "public", "names": ["MOYAI_BOT_PARENT_ACTIVE_CHILD_LIMIT", "BOT_PARENT_ACTIVE_CHILD_LIMIT"]},
     {"consumer": "native", "field": "bot_web_queue_limit", "kind": "public", "names": ["MOYAI_BOT_WEB_QUEUE_LIMIT", "BOT_WEB_QUEUE_LIMIT"]},
     {"consumer": "native", "field": "bot_web_sender_queue_limit", "kind": "public", "names": ["MOYAI_BOT_WEB_SENDER_QUEUE_LIMIT", "BOT_WEB_SENDER_QUEUE_LIMIT"]},
     {"consumer": "native", "field": "calendar_watch_public_url", "kind": "public", "names": ["MOYAI_CALENDAR_WATCH_PUBLIC_URL", "CALENDAR_WATCH_PUBLIC_URL"]},

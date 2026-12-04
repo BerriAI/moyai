@@ -88,6 +88,8 @@ class Settings(KubernetesSandboxConfig):
     temporal_dispatch_concurrency: int = Field(default=10, ge=1, le=1000, validation_alias="TEMPORAL_DISPATCH_CONCURRENCY")
     bot_web_queue_limit: int = Field(default=64, ge=1, validation_alias="MOYAI_BOT_WEB_QUEUE_LIMIT")
     bot_web_sender_queue_limit: int = Field(default=16, ge=1, validation_alias="MOYAI_BOT_WEB_SENDER_QUEUE_LIMIT")
+    bot_active_child_limit: int = Field(default=32, ge=1, validation_alias="MOYAI_BOT_ACTIVE_CHILD_LIMIT")
+    bot_parent_active_child_limit: int = Field(default=8, ge=1, validation_alias="MOYAI_BOT_PARENT_ACTIVE_CHILD_LIMIT")
     temporal_dispatch_batch_size: int = Field(default=200, ge=1, le=10000, validation_alias="TEMPORAL_DISPATCH_BATCH_SIZE")
     modal_app: str = Field(
         default="moyai-pydantic",
