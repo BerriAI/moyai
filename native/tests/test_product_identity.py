@@ -180,7 +180,8 @@ async def test_existing_signed_google_identity_exact_id_and_live_roles(product):
     principal = await product.adapter.authenticate(request(cookie), admin=True)
     assert principal.id == "google:admin-sub" and principal.role == "admin" and principal.individual
     assert principal.method == "oidc" and principal.csrf_token == csrf
-    assert set(asdict(principal.grant)) == {"user_id", "authority_version"}
+    assert set(asdict(principal.grant)) == {"user_id", "authority_version", "connected"}
+    assert principal.grant.connected is None
     assert cookie not in repr(principal) and csrf not in repr(principal)
     UserRoles(product.store, product.settings).change(
         RoleChange(email=principal.email, role="member", revision=0),
