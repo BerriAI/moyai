@@ -16,7 +16,7 @@ from pydantic_ai.workspaces import WorkspaceRef
 from temporalio.client import Client
 
 from .continuations.product_continuation_errors import preparation_blocked
-from .contracts import CompletedTurn, RunScope
+from .contracts import CompletedTurn, PreparedTurn, RunScope
 from .guest_agent import GuestRunInput
 from .guest_contracts import (
     GUEST_PROTOCOL,
@@ -27,6 +27,7 @@ from .guest_contracts import (
     GuestOperationConflict,
     WorkspaceProfile,
 )
+from .guest_resume import HumanDecisions
 from .guest_temporal import GuestNamespaces, GuestTokenIssuer
 from .guest_worker import GuestWorkerConfig, guest_tls, valid_broker_url
 from .lambda_control import LambdaControl, LambdaVM
@@ -99,7 +100,8 @@ class GuestSupervisor:
         return vm
 
     async def launch_or_refresh(self, scope: RunScope, workspace: WorkspaceRef,
-                                messages: list[ModelMessage], *, profile: WorkspaceProfile | None = None) -> GuestBinding:
+                                messages: list[ModelMessage], *, profile: WorkspaceProfile | None = None,
+                                resume: PreparedTurn | None = None) -> GuestBinding:
         """An ambiguous bootstrap reply is retried with the same admitted process ID."""
         # start validates the recorded workspace and original conversation on
         # retries. No caller-supplied workspace receives credentials otherwise.
@@ -108,7 +110,7 @@ class GuestSupervisor:
         require_profile(profile)
         vm = await self._computer(workspace, profile=profile)
         credential = await self.executions.start(scope, workspace, messages=messages,
-                                                 profile=profile)
+                                                 profile=profile, resume=resume, objects=self.objects)
         binding = GuestBinding(credential.execution_id, credential.incarnation, credential.model_operation_id)
         admitted = replace(scope, guest=binding)
         namespace, namespace_id = await self.namespaces.ensure(admitted)
@@ -118,7 +120,8 @@ class GuestSupervisor:
             broker_token=credential.token, temporal_address=self.control.settings.guest_temporal_address,
             temporal_namespace=namespace, temporal_namespace_id=namespace_id, temporal_token=self.issuer.issue(credential),
             temporal_ca=self.control.settings.guest_temporal_ca,
-            request=GuestRunInput(binding.operation_id, credential.root_id, "Continue the admitted task.", credential.profile),
+            request=GuestRunInput(binding.operation_id, credential.root_id, "Continue the admitted task.", credential.profile,
+                                  tuple(HumanDecisions.load(resume).approved) if resume else ()),
         )
         await vm.request("/agent/bootstrap", config.private_payload())
         return binding

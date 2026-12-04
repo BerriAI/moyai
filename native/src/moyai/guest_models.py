@@ -50,7 +50,7 @@ class GuestOperation(Base):
     # The parent is the accepted model response, or the prior model frontier.
     parent_id: Mapped[str] = mapped_column(String(36), default="")
     slot: Mapped[str] = mapped_column(String(250))
-    kind: Mapped[Literal["model", "tool", "helper"]] = mapped_column(String(20))
+    kind: Mapped[Literal["model", "tool", "helper", "resume"]] = mapped_column(String(20))
     name: Mapped[str] = mapped_column(String(250))
     arguments: Mapped[str | None] = mapped_column(Text, nullable=True)
     fingerprint: Mapped[str | None] = mapped_column(String(64), nullable=True)

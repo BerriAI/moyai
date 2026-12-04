@@ -8,6 +8,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 from pydantic_ai import DeferredToolRequests
+from pydantic_ai.exceptions import ToolFailed
 from pydantic_ai.messages import (
     ModelRequest,
     ModelRequestPart,
@@ -15,6 +16,7 @@ from pydantic_ai.messages import (
     TextContent,
     ToolAvailabilityDeltaPart,
     ToolCallPart,
+    ToolReturn,
     ToolReturnPart,
     UserPromptPart,
 )
@@ -106,6 +108,20 @@ class GuestToolReceipt:
     def observed_at(self, timestamp: datetime) -> GuestToolReceipt:
         return replace(self, returned=replace(self.returned, timestamp=timestamp),
                        content=replace(self.content, timestamp=timestamp) if self.content else None)
+
+    def as_external_result(self) -> ToolReturn | ToolFailed | RetryPromptPart:
+        """Replay a settled physical result through ExternalToolset, without calling the tool."""
+        if self.deferred is not None:
+            raise GuestOperationConflict()
+        part = self.returned
+        if isinstance(part, RetryPromptPart):
+            return part
+        if part.outcome == 'failed' and isinstance(part.content, str):
+            return ToolFailed(part.content)
+        if part.outcome != 'success':
+            raise GuestOperationConflict()
+        return ToolReturn(part.content, metadata=part.metadata, content=self.content.content if self.content else None,
+                          tools=self.reveal.tools_added if self.reveal else None)
 
     def worker_ack(self) -> ToolReturnPart:
         # The guest needs a graph acknowledgement, not a second copy of a screenshot

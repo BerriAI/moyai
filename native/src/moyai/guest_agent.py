@@ -26,6 +26,7 @@ from pydantic_ai.run import AgentRunResult
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
+from temporalio import activity
 from temporalio.common import RetryPolicy
 from temporalio.exceptions import ApplicationError
 
@@ -53,6 +54,7 @@ class GuestRunInput:
     run_id: str
     prompt: str
     profile: WorkspaceProfile | None = None
+    approved_calls: tuple[str, ...] = ()
 
 
 def response_operation(response: ModelResponse) -> str:
@@ -81,6 +83,21 @@ class GuestClient:
             )
         response.raise_for_status()
         return result.model_validate_json(response.content)
+
+
+class GuestInputActivities:
+    """These activities run on the session VM, under its scoped broker credential."""
+
+    def __init__(self, client: GuestClient):
+        self.client = client
+
+    @activity.defn(name='moyai_guest_approved_tool_v1')
+    async def execute(self, root: str, call_id: str) -> None:
+        await self.client.post(root, 'approved-tool', GuestOperationRef, body=GuestToolCallInput(tool_call_id=call_id))
+
+    @activity.defn(name='moyai_guest_resolved_input_v1')
+    async def finish(self, root: str) -> str:
+        return (await self.client.post(root, 'resolved-input', GuestOperationRef)).id
 
 
 class GuestModel(Model):

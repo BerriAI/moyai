@@ -22,6 +22,7 @@ from .guest_contracts import (
 )
 from .guest_execution import TOOL_RESULT
 from .guest_inference import GuestInference
+from .guest_resolution import GuestResumptions
 from .guest_workspace_tools import GuestWorkspaceTools
 from .steering import prepare_guidance
 
@@ -33,6 +34,7 @@ def guest_routes(runtime: Runtime) -> APIRouter:
     router = APIRouter(prefix=GUEST_ROUTE_PREFIX + "/{execution_id}/{operation_id}")
     workspace = GuestWorkspaceTools(runtime)
     inference = GuestInference(runtime, workspace=workspace)
+    resumptions = GuestResumptions(runtime, workspace)
     bearer = HTTPBearer(auto_error=False, scheme_name="GuestExecutionBearer")
 
     async def scope(
@@ -85,6 +87,20 @@ def guest_routes(runtime: Runtime) -> APIRouter:
             return GuestToolResult(result=TOOL_RESULT.dump_json(part).decode())
         except PermissionError:
             raise HTTPException(409, "The workspace tool is outside the admitted execution.") from None
+
+    @router.post('/approved-tool', operation_id='executeGuestApprovedTool')
+    async def approved(body: GuestToolCallInput, admitted: RunScope = Depends(scope)) -> GuestOperationRef:
+        try:
+            return await resumptions.execute(admitted, body.tool_call_id)
+        except PermissionError:
+            raise HTTPException(409, 'The reviewed action could not be admitted.') from None
+
+    @router.post('/resolved-input', operation_id='finishGuestApprovedInput')
+    async def resolved(admitted: RunScope = Depends(scope)) -> GuestOperationRef:
+        try:
+            return await resumptions.finish(admitted)
+        except PermissionError:
+            raise HTTPException(409, 'The reviewed actions have unresolved work.') from None
 
     @router.post("/helper-result", operation_id="finishGuestHelper")
     async def helper_result(admitted: RunScope = Depends(scope)) -> GuestHelperResult:

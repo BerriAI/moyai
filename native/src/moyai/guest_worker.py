@@ -28,7 +28,13 @@ from temporalio.exceptions import WorkflowAlreadyStartedError
 from temporalio.service import TLSConfig
 from temporalio.worker import Worker
 
-from .guest_agent import GuestClient, GuestRunInput, configure_guest_agent, make_guest_agent
+from .guest_agent import (
+    GuestClient,
+    GuestInputActivities,
+    GuestRunInput,
+    configure_guest_agent,
+    make_guest_agent,
+)
 from .guest_contracts import GUEST_PROTOCOL, GuestCompletion
 from .guest_workflow import GuestTurnWorkflow
 from .temporal_identity import verify_namespace_id
@@ -144,9 +150,11 @@ async def run_guest(config: GuestWorkerConfig, *, bootstrap: Path | None = None)
         renewal = asyncio.create_task(refresh()) if bootstrap is not None else None
         GuestTurnWorkflow.__pydantic_ai_agents__ = [agent]
         workflow_id = f"guest/{config.execution_id}"
+        input_activities = GuestInputActivities(broker)
         try:
             async with Worker(
                 client, task_queue="moyai-guest-v2", workflows=[GuestTurnWorkflow],
+                activities=[input_activities.execute, input_activities.finish],
                 max_concurrent_activities=16, max_cached_workflows=1,
             ):
                 try:

@@ -24449,6 +24449,40 @@ export type RegistrationAuthGithubRegisterGetResponses = {
     200: unknown;
 };
 
+export type ExecuteGuestApprovedToolData = {
+    body: GuestToolCallInput;
+    path: {
+        /**
+         * Execution Id
+         */
+        execution_id: string;
+        /**
+         * Operation Id
+         */
+        operation_id: string;
+    };
+    query?: never;
+    url: '/broker/native/guest/v2/{execution_id}/{operation_id}/approved-tool';
+};
+
+export type ExecuteGuestApprovedToolErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ExecuteGuestApprovedToolError = ExecuteGuestApprovedToolErrors[keyof ExecuteGuestApprovedToolErrors];
+
+export type ExecuteGuestApprovedToolResponses = {
+    /**
+     * Successful Response
+     */
+    200: GuestOperationRef;
+};
+
+export type ExecuteGuestApprovedToolResponse = ExecuteGuestApprovedToolResponses[keyof ExecuteGuestApprovedToolResponses];
+
 export type StartGuestHelperData = {
     body: GuestHelperInput;
     path: {
@@ -24584,6 +24618,40 @@ export type AdvanceGuestModelResponses = {
 };
 
 export type AdvanceGuestModelResponse = AdvanceGuestModelResponses[keyof AdvanceGuestModelResponses];
+
+export type FinishGuestApprovedInputData = {
+    body?: never;
+    path: {
+        /**
+         * Execution Id
+         */
+        execution_id: string;
+        /**
+         * Operation Id
+         */
+        operation_id: string;
+    };
+    query?: never;
+    url: '/broker/native/guest/v2/{execution_id}/{operation_id}/resolved-input';
+};
+
+export type FinishGuestApprovedInputErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type FinishGuestApprovedInputError = FinishGuestApprovedInputErrors[keyof FinishGuestApprovedInputErrors];
+
+export type FinishGuestApprovedInputResponses = {
+    /**
+     * Successful Response
+     */
+    200: GuestOperationRef;
+};
+
+export type FinishGuestApprovedInputResponse = FinishGuestApprovedInputResponses[keyof FinishGuestApprovedInputResponses];
 
 export type ExecuteGuestWorkspaceToolData = {
     body: GuestToolCallInput;

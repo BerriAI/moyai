@@ -137,9 +137,13 @@ For human input, the broker can return a waiting conversation only after every
 call has a retained disposition. It reconstructs the form from the original
 model calls and trusted SDK deferrals, keeping completed siblings. A saved
 external answer or denial is normalized with the SDK's `ExternalToolset`, which
-has no local executable handlers. A positive approval needs a new, scoped
-tool dispatch and is currently refused. These broker contract tests do not
-qualify the ordinary chat endpoint or a replacement VM.
+has no executable handlers. For a positive approval the broker verifies the
+saved decision, prepared input, original call and arguments. The resumed VM
+dispatches approved calls in their original order through the shared effect
+ledger, under the current permissions. Its first model request cannot start
+until every approved action has a retained result. Denied siblings never
+dispatch. A lost reply can recover a committed result without repeating the
+action. An unresolved physical effect cannot be retried on that basis.
 
 The image packager accepts `--guest-agent` for Ubuntu Lambda images. Both CPU
 architectures and workspace user profiles share the same Dockerfile and the
@@ -207,9 +211,10 @@ stale answer. Normal completion stops only the agent, retaining the session VM.
 
 Remaining before advertising `ordinary-chat-v1` on either side:
 
-- Bind a positive human approval to the reviewed operation and verified
-  arguments on its new turn. Exercise mixed batches, changed permissions,
-  duplicate delivery, and an interruption between dispatch and publication.
+- Qualify approval, denial and Stop through the authenticated chat endpoint
+  against the production candidate. The local broker tests cover mixed
+  decisions, requester revocation and loss before receipt publication; a
+  real Temporal worker test also covers activity retry and history replay.
 - Qualify dynamic connector discovery, permission changes, skills, media, and
   browser control on a real installation. The workspace tools profile remains
   limited to the pinned Coder functions; it cannot stand in for this proof.

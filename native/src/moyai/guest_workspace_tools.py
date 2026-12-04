@@ -11,7 +11,14 @@ from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.capabilities.abstract import WrapToolValidateHandler
 from pydantic_ai.durable_exec._toolset import CallToolResult, unwrap_tool_call_result, wrap_tool_call_result
 from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, ToolFailed
-from pydantic_ai.messages import ModelRequestPart, RetryPromptPart, ToolCallPart, ToolReturnPart
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelRequestPart,
+    ModelResponse,
+    RetryPromptPart,
+    ToolCallPart,
+    ToolReturnPart,
+)
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, CombinedToolset
 from pydantic_ai.usage import RunUsage
@@ -26,9 +33,11 @@ from .guest_contracts import (
     WORKSPACE_READ_PROFILE,
     WORKSPACE_TOOLS_PROFILE,
     GuestOperationConflict,
+    GuestOperationRef,
     WorkspaceProfile,
 )
 from .guest_execution import MODEL_RESPONSE
+from .guest_resume import HumanDecisions
 from .guest_tool_receipts import GuestToolReceipt
 from .input_identity import input_identity
 from .remote_providers import backend
@@ -159,14 +168,24 @@ class GuestWorkspaceTools:
     async def execute(self, parent: RunScope, call_id: str) -> ToolReturnPart:
         guests, objects = self.runtime.database.guests, self.runtime.objects
         profile = await guests.workspace_profile(parent)
-        ordinary = profile == ORDINARY_CHAT_PROFILE
-        tools = None if ordinary else self.tools(profile)
         scope, operation, parent_result = await guests.selected_call(parent, objects, call_id, kind="tool")
-        cached = await guests.tool_result(scope, objects)
-        if cached is not None:
-            return cached.worker_ack()
         response = MODEL_RESPONSE.validate_json(parent_result.response)
         messages, depth = await guests.model_input(parent)
+        receipt = await self.project(scope, operation, response, messages, depth, profile)
+        return receipt.worker_ack()
+
+    async def project(self, scope: RunScope, operation: GuestOperationRef, response: ModelResponse,
+                      messages: list[ModelMessage], depth: int, profile: WorkspaceProfile | None, *,
+                      decisions: HumanDecisions | None = None) -> GuestToolReceipt:
+        guests, objects = self.runtime.database.guests, self.runtime.objects
+        call_id = operation.tool_call_id
+        if not call_id:
+            raise GuestOperationConflict()
+        cached = await guests.tool_result(scope, objects)
+        if cached is not None:
+            return cached
+        ordinary = profile == ORDINARY_CHAT_PROFILE
+        tools = None if ordinary else self.tools(profile)
         ctx = await self.context(scope, read_only=True)
         is_read = operation.name in await self.reads.get_tools(ctx)
         if not is_read:
@@ -177,10 +196,11 @@ class GuestWorkspaceTools:
                 raise GuestOperationConflict()
         selection = SelectedToolCall(call_id)
         siblings = {call.tool_call_id for call in response.tool_calls if call.tool_call_id != call_id}
-        run_id = parent.root_run_id if depth == 0 else operation.run_id
+        run_id = scope.root_run_id if depth == 0 else operation.run_id
         # Resume only the model-selected tool, never a coordinator model step.
         async with self.runtime.agent.iter(
-            None, message_history=[*messages, response],
+            None, message_history=decisions.conversation.messages if decisions else [*messages, response],
+            deferred_tool_results=decisions.replies if decisions else None,
             model=self.runtime.models[scope.model], deps=scope, run_id=run_id,
             conversation_id=scope.conversation_id,
             workspace=ctx.workspace, capabilities=[selection] if is_read else [selection, FenceWorkspaceMutation(self.runtime, sdk_result=ordinary)],
@@ -191,6 +211,16 @@ class GuestWorkspaceTools:
             node = await run.next(initial)
             if not Agent.is_call_tools_node(node):
                 raise GuestOperationConflict()
+            if decisions is not None:
+                # The SDK's public deferred node has already matched all human
+                # replies to the original response. Dispatch this approval only;
+                # the other calls have their own immutable operations or results.
+                selected = decisions.approved.get(call_id)
+                if not ordinary or selected is None or selected.tool_name != operation.name or not node.tool_call_results:
+                    raise GuestOperationConflict()
+                node.tool_call_results = {key: value if key == call_id else 'skip'
+                                          for key, value in node.tool_call_results.items()}
+                siblings.clear()
             # The native policy hooks consult ctx.messages, which must retain every
             # sibling call. Select the node's work without rewriting that history.
             successor = await run.next(node)
@@ -203,5 +233,4 @@ class GuestWorkspaceTools:
                 receipt = GuestToolReceipt.waiting(run.result.output, selected, response.timestamp)
             else:
                 raise GuestOperationConflict()
-        saved = await guests.retain_tool_result(scope, objects, receipt.observed_at(response.timestamp))
-        return saved.worker_ack()
+        return await guests.retain_tool_result(scope, objects, receipt.observed_at(response.timestamp))
