@@ -8,10 +8,10 @@ python=/app/.venv/bin/python
 fail() { printf '%s\n' "$1" >&2; exit 1; }
 usage() {
     printf '%s\n' \
-        'Usage: sh moyai.sh configure [--from-env] [--secrets-from-env] [--topology standalone|split] [--temporal external|bundled]' \
+        'Usage: sh moyai.sh configure [--from-env] [--secrets-from-env] [--temporal external|bundled]' \
         '       sh moyai.sh up [--timeout SECONDS]' \
         '       sh moyai.sh status|validate|check|password|recover-setup' \
-        '       sh moyai.sh pause|resume|maintenance-status  (split installations)' \
+        '       sh moyai.sh pause|resume|maintenance-status' \
         '       sh moyai.sh upgrade registry/image@sha256:digest'
 }
 
@@ -138,9 +138,6 @@ case "$action" in
         ;;
     pause|resume|maintenance-status)
         [ "$#" -eq 0 ] || { usage; exit 1; }
-        if compose config --services | grep -qx app; then
-            fail 'Coordinated maintenance commands require the split topology.'
-        fi
         if [ "$action" = maintenance-status ]; then action=status; fi
         command_in_image "$action"
         ;;

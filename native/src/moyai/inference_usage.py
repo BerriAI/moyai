@@ -603,8 +603,11 @@ class InferenceUsageTransport(httpx.AsyncBaseTransport):
                     return admitted
             except Exception as error:
                 # OpenAI wraps transport exceptions. Preserve safe admission
-                # classification for the Temporal inbound interceptor.
-                context.admission_error = error
+                # classification for the Temporal inbound interceptor. A gateway
+                # that could not renew a sign-in credential is retried instead.
+                from .gateway_login import Unreachable
+                if not isinstance(error, Unreachable):
+                    context.admission_error = error
                 raise
         else:
             if context.scope.bot is not None:

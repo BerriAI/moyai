@@ -42,9 +42,6 @@ server instead, set `MOYAI_TEMPORAL_MODE=bundled`; setup prepares its persistent
 database and namespace. No separately configured Temporal service or database
 password is required.
 
-Set `MOYAI_INSTALL_TOPOLOGY=split` for all four application roles, or leave it
-unset for standalone. The same command handles either choice.
-
 The application generates and retains its own missing signing/encryption keys
 during setup. Subsequent starts retain the saved configuration and data
 destinations. To change them, edit the configuration deliberately and follow
@@ -109,7 +106,6 @@ export LITELLM_API_KEY=YOUR_MODEL_KEY
 export AGENT_MODEL=YOUR_RESPONSES_MODEL
 export MODAL_TOKEN_ID=YOUR_MODAL_ID
 export MODAL_TOKEN_SECRET=YOUR_MODAL_SECRET
-export MOYAI_INSTALL_TOPOLOGY=split
 sh moyai.sh up
 ```
 
@@ -121,7 +117,7 @@ For Lambda, replace the Modal token exports with `SANDBOX_PROVIDER=lambda` and
 the Lambda settings above. Use an EC2 instance role or pod workload identity;
 the host's AWS CLI login is not automatically available inside a container.
 
-For split-topology Slack, export `SLACK_CLIENT_ID`, `SLACK_CLIENT_SECRET`,
+For Slack, export `SLACK_CLIENT_ID`, `SLACK_CLIENT_SECRET`,
 `SLACK_SIGNING_SECRET`, `SLACK_BOT_ENABLED=true`, `SLACK_SESSION_USERS`, and
 `GOOGLE_ALLOWED_DOMAINS` (approved Slack members' email domains for identity linking)
 before first configuration. The installer retains these settings and treats
@@ -135,7 +131,7 @@ steps](../../docs/aws-lambda-microvms.md#slack-and-checkpointrestore-acceptance)
 To generate and inspect configuration before startup:
 
 ```sh
-sh moyai.sh configure --from-env --secrets-from-env --topology split --temporal bundled
+sh moyai.sh configure --from-env --secrets-from-env --temporal bundled
 sh moyai.sh up
 ```
 
@@ -173,19 +169,12 @@ OAuth callbacks with the prefix. Keep Cloudflare provider endpoints such as
 `/cdn-cgi/access/logout` at the hostname root. Changing an existing installation's
 public URL/path requires an explicit migration.
 
-### Choose the topology
+### Application roles
 
-Before the first `sh moyai.sh up`, leave `MOYAI_INSTALL_TOPOLOGY` unset or export
-`MOYAI_INSTALL_TOPOLOGY=standalone` for one application container with an embedded
-worker and dispatcher. The helper selects `compose.yaml`. This mode uses the
-fresh native application's account and conversation model.
-
-Export `MOYAI_INSTALL_TOPOLOGY=split` for the API, coordinator, broker, and worker
-as separate containers. The helper selects `compose.split.yaml`. This mode
-prepares both canonical product and native execution schemas and uses the
-product's identity, storage, and accounting adapters. It starts the coordinator
-before the other roles and resumes execution
-only after all four report the same release identity.
+The API, coordinator, broker, and worker run as separate containers; the helper
+selects `compose.split.yaml`. Setup prepares both canonical product and native
+execution schemas. The coordinator starts before the other roles, and execution
+resumes only after all four report the same release identity.
 The proxy exposes broker routing before activation, while browser and webhook
 requests receive maintenance HTTP 503. Activation checks the public
 `/broker/health` route against the internal broker's build and owner before
@@ -194,10 +183,10 @@ balancer during this check. If Cloudflare Access protects the public origin,
 configure `CLOUDFLARE_ACCESS_CLIENT_ID` and `CLOUDFLARE_ACCESS_CLIENT_SECRET`
 with permission to reach the broker routes.
 
-These modes have different identity/schema contracts. Changing the topology
-variable or `COMPOSE_FILE` does not migrate an existing standalone installation
-into the split topology. Use a new installation or an explicitly verified
-migration.
+Earlier releases also offered one application container
+(`MOYAI_INSTALL_TOPOLOGY=standalone`). That layout is retired: this release
+refuses to start such an installation, and its data is not migrated. Keep its
+previous image, or install fresh.
 
 ### Choose Temporal
 
@@ -216,7 +205,7 @@ Temporal schemas, and registers the namespace. Its database volume survives
 container restarts. Temporal remains internal to the Compose network.
 
 If you prepare `.env` manually instead of using automatic configuration, select
-the topology's Compose file in `COMPOSE_FILE`, append `:compose.temporal.yaml`
+`compose.split.yaml` in `COMPOSE_FILE`, append `:compose.temporal.yaml`
 for bundled Temporal, and supply its database password yourself.
 
 ### Start
@@ -228,7 +217,7 @@ docker compose logs setup
 ```
 
 The helper first validates configuration and any existing installation's image
-and data destination. It then waits for service health and, in split mode, the
+and data destination. It then waits for service health and the
 activation job's successful completion. It does not treat a running activation
 job as completed. A final HTTP/readiness check reports the application URL and
 explicitly states that model execution has not been checked.
@@ -305,7 +294,7 @@ digest and current bundle for recovery.
 sh moyai.sh upgrade ghcr.io/berriai/moyai@sha256:THE_CANDIDATE_DIGEST
 ```
 
-For split mode, the helper requests a generation-bound drain from the live worker, waits for
+The helper requests a generation-bound drain from the live worker, waits for
 safe saved boundaries, stops ingress and the four old owners, prepares schemas
 with the new image, and starts matching new roles. It resumes only after their
 health identities match and the public broker route reaches the new broker.
@@ -346,21 +335,13 @@ not invent their original intent. These retry rules do not retry an uncertain
 schema migration.
 
 `sh moyai.sh maintenance-status` reads the native maintenance generation and
-counts. `sh moyai.sh pause` requests a coordinated drain. These commands, along
-with `resume`, apply to split installations.
+counts. `sh moyai.sh pause` requests a coordinated drain.
 
 Use the candidate bundle's Compose, proxy configuration, and upgrade helper
 together. Starting the proxy with `--no-deps` during replacement avoids rerunning
 setup and activation jobs after execution has resumed. If public broker
 verification fails after schema preparation, fix the route and use the candidate
 image's `resume` command; it rechecks routing before opening ingress.
-
-For standalone mode, finish all work first. The same helper stops ingress and
-the application, verifies that the application released its runtime lock, and
-refuses to migrate while unfinished turns or uncertain effects/requests remain.
-If that check fails before migration, restart the old image and settle the work.
-Standalone replicas are unsupported; the shared runtime lock prevents a second
-container in the installation from starting.
 
 The execution worker contains four Temporal pollers. Their sequential shutdown
 shares a total 240-second grace allowance; HTTP shutdown has 270 seconds and

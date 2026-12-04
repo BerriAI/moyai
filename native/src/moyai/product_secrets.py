@@ -265,7 +265,7 @@ class ProductSecrets:
         if (principal.role == "admin") != admin:
             raise HTTPException(403, "Your product role changed. Refresh before saving.")
         if principal.individual:
-            if principal.kind == "entra":
+            if principal.kind in {"entra", "litellm", "account"}:
                 saved_role = connection.execute("SELECT revision FROM account_roles WHERE user_id=?", (principal.id,)).fetchone()
             else:
                 saved_role = connection.execute("SELECT revision FROM user_roles WHERE email=?", (principal.email,)).fetchone()

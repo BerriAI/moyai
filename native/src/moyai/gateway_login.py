@@ -20,6 +20,7 @@ from urllib.parse import urlencode, urlsplit
 
 import httpx
 import jwt
+from app.db import database as source_io
 from app.oidc_sso import SignInRedirect
 from app.public_url import app_path, base_path, cookie_name
 from cryptography.fernet import InvalidToken
@@ -41,6 +42,7 @@ COOKIE = "moyai_gateway_login"
 FLOW_SECONDS = 600
 RENEW_BEFORE_SECONDS = 60
 SIGN_IN_AGAIN = "Sign in to LiteLLM Gateway again to keep using models."
+Unreachable = httpx.HTTPError  # The gateway did not answer a renewal; the grant is kept and the call retried.
 
 
 def origin(database: Database) -> str:
@@ -94,7 +96,7 @@ async def _grant(database: Database, saved: dict[str, Any], grant: dict[str, str
     return {
         **saved, "access_token": issued["access_token"], "refresh_token": issued["refresh_token"],
         "bound": issued.get("token_type") == "DPoP", "expires_at": int(time.time()) + int(issued["expires_in"]),
-        "user_id": issued["user_id"], "team_id": issued.get("team_id"),
+        "user_id": issued["user_id"], "team_id": issued.get("team_id"), "user_role": issued.get("user_role"),
     }
 
 
@@ -159,7 +161,7 @@ async def sign_out(database: Database, user_id: str) -> None:
 
 def routes(runtime: Runtime, session_cookie: str, *, enabled: bool) -> APIRouter:
     router = APIRouter()
-    settings, database, security = runtime.settings, runtime.database, runtime.security
+    settings, database, security, product = runtime.settings, runtime.database, runtime.security, runtime.product
     callback_url = settings.public_url.rstrip("/") + "/auth/litellm/callback"
     flow_cookie = cookie_name(COOKIE, settings.public_url)
     flow_path = app_path(settings.public_url, "/auth/litellm")
@@ -213,21 +215,47 @@ def routes(runtime: Runtime, session_cookie: str, *, enabled: bool) -> APIRouter
         except (httpx.HTTPError, ValueError, KeyError, TypeError):
             return finished("/?signin=failed")
         username = ("litellm:" + saved["user_id"])[:200]
-        async with database.sessions.begin() as db:
-            user = await db.scalar(select(User).where(User.username == username))
-            if user is None:
-                user = User(username=username, display_name=saved["user_id"][:200], password="", role="member")
-                db.add(user)
-                await db.flush()
-            elif not user.enabled:
-                return finished("/?signin=failed")
-            row = await db.get(GatewayCredential, user.id)
-            if row is None:
-                db.add(GatewayCredential(user_id=user.id, encrypted=security.seal(saved)))
-            else:
-                row.encrypted, row.revision = security.seal(saved), row.revision + 1
-            token, _csrf = security.issue_session(user.id, user.auth_version)
+        identity = {"issuer": saved["issuer"], "sub": saved["user_id"], "name": saved["user_id"][:160]}
+        # A gateway that states the person's role decides it at every sign-in; an older one leaves it to Moyai.
+        role = saved["user_role"] and ("admin" if saved["user_role"] == "proxy_admin" else "member")
+        principal = None
+        try:
+            if product is not None:
+                if len(saved["user_id"]) > 255:
+                    raise ValueError("A product account ID is never shortened.")
+                # The product owns its accounts: enroll the person there, then mirror them for this core.
+                account = await source_io(product.store_proxy.oidc_identity, "litellm", identity)
+                if role:
+                    await source_io(product.roles.follow, account, role, "LiteLLM Gateway")
+                principal = await product.identity.current(account)
+            async with database.sessions.begin() as db:
+                if product is not None and principal is not None:
+                    user = await product.identity.project_native_user(db, principal)
+                else:
+                    user = await db.scalar(select(User).where(User.username == username))
+                    if user is None:
+                        user = User(username=username, display_name=saved["user_id"][:200], password="", role="member")
+                        db.add(user)
+                        await db.flush()
+                    elif not user.enabled:
+                        return finished("/?signin=failed")
+                    user.role = role or user.role
+                row = await db.get(GatewayCredential, user.id)
+                if row is None:
+                    db.add(GatewayCredential(user_id=user.id, encrypted=security.seal(saved)))
+                else:
+                    row.encrypted, row.revision = security.seal(saved), row.revision + 1
+                user_id, version = user.id, user.auth_version
+        except (ValueError, HTTPException):
+            return finished("/?signin=failed")
         response = finished("/")
+        if product is not None and principal is not None:
+            # Signing out raises the version, which ends every product session of this person.
+            product.security.new_session(
+                response, principal.role, identity={**identity, "epoch": version}, method="litellm", oidc_bound=True,
+            )
+            return response
+        token, _csrf = security.issue_session(user_id, version)
         response.set_cookie(
             session_cookie, token, httponly=True, samesite="strict", secure=settings.secure_cookies,
             max_age=7 * 86400, path=base_path(settings.public_url) or "/",

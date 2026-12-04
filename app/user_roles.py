@@ -57,19 +57,44 @@ class UserRoles:
         from .oidc_identity import resolve_in
         user_id = resolve_in(conn, info['method'], info['identity'], require_binding=True)
         user = conn.execute('SELECT kind,email FROM users WHERE id=?', (user_id,)).fetchone()
-        if user['kind'] == 'entra':
+        if user['kind'] in {'entra', 'litellm', 'account'}:
             row = conn.execute('SELECT role FROM account_roles WHERE user_id=?', (user_id,)).fetchone()
             return (row['role'] if row else 'member'), user_id
         return (self.role_in(conn, user['email']) if self.eligible(user['email']) else 'member'), user['email']
 
     def entra_people(self, conn):
-        if not self.settings.entra_enabled() or self.settings.cloudflare_access_login:
+        """Accounts without a verified email: Microsoft Entra, LiteLLM Gateway and username sign-ins."""
+        if self.settings.cloudflare_access_login:
             return []
-        return conn.execute("SELECT u.id AS user_id,'' AS email,u.name,u.updated_at AS last_seen,"
-                            "COALESCE(r.role,'member') AS role,COALESCE(r.revision,0) AS revision "
-                            "FROM users u JOIN entra_identities e ON e.user_id=u.id "
-                            "LEFT JOIN account_roles r ON r.user_id=u.id WHERE u.kind='entra' AND e.issuer=?",
-                            (self.settings.entra_issuer,)).fetchall()
+        people = "SELECT u.id AS user_id,'' AS email,u.name,u.updated_at AS last_seen," \
+                 "COALESCE(r.role,'member') AS role,COALESCE(r.revision,0) AS revision FROM users u "
+        roles = "LEFT JOIN account_roles r ON r.user_id=u.id WHERE "
+        rows = conn.execute(people + "JOIN entra_identities e ON e.user_id=u.id " + roles + "u.kind='entra' AND e.issuer=?",
+                            (self.settings.entra_issuer,)).fetchall() if self.settings.entra_enabled() else []
+        for kind, enabled in (("litellm", self.settings.moyai_gateway_login), ("account", self.settings.password_login_enabled)):
+            # A schema from before account_roles (revision 24) has none of these people; do not read that table for it.
+            if enabled and conn.execute("SELECT 1 FROM users WHERE kind=? LIMIT 1", (kind,)).fetchone():
+                rows += conn.execute(people + roles + "u.kind=?", (kind,)).fetchall()
+        return rows
+
+    @staticmethod
+    def assign_in(conn, user_id, previous, role, revision, actor):
+        stamp = now()
+        conn.execute('INSERT INTO account_roles(user_id,role,revision,updated_by,updated_at) VALUES(?,?,?,?,?) '
+                     'ON CONFLICT(user_id) DO UPDATE SET role=excluded.role,revision=excluded.revision,'
+                     'updated_by=excluded.updated_by,updated_at=excluded.updated_at',
+                     (user_id, role, revision, actor, stamp))
+        conn.execute('INSERT INTO user_role_audit(email,previous_role,role,actor,created_at) VALUES(?,?,?,?,?)',
+                     (user_id, previous, role, actor, stamp))
+
+    def follow(self, user_id, role, source):
+        """Take the role the person's own identity source states for them; no administrator acts here."""
+        with self.store.connect() as conn:
+            conn.begin_write()
+            saved = conn.execute('SELECT role,revision FROM account_roles WHERE user_id=?', (user_id,)).fetchone()
+            previous, revision = (saved['role'], saved['revision']) if saved else ('member', 0)
+            if previous != role:
+                self.assign_in(conn, user_id, previous, role, revision + 1, source)
 
     def admins_in(self, conn):
         admins = set(self.settings.identity_admins())
@@ -120,7 +145,7 @@ class UserRoles:
             # Serialize authorization, the last-admin check, and the write. Two
             # concurrent demotions must never remove both remaining admins.
             conn.begin_write()
-            if actor.get('oidc_bound') and self.settings.entra_enabled():
+            if actor.get('oidc_bound') and (self.settings.entra_enabled() or actor.get('method') in {'litellm', 'account'}):
                 try:
                     current_role, actor_label = self.bound_role_and_actor_in(conn, actor)
                 except ValueError:
@@ -147,13 +172,7 @@ class UserRoles:
                 revision = person['revision']
                 if person['role'] != body.role:
                     revision += 1
-                    stamp = now()
-                    conn.execute('INSERT INTO account_roles(user_id,role,revision,updated_by,updated_at) VALUES(?,?,?,?,?) '
-                                 'ON CONFLICT(user_id) DO UPDATE SET role=excluded.role,revision=excluded.revision,'
-                                 'updated_by=excluded.updated_by,updated_at=excluded.updated_at',
-                                 (body.user_id, body.role, revision, actor_label, stamp))
-                    conn.execute('INSERT INTO user_role_audit(email,previous_role,role,actor,created_at) VALUES(?,?,?,?,?)',
-                                 (body.user_id, person['role'], body.role, actor_label, stamp))
+                    self.assign_in(conn, body.user_id, person['role'], body.role, revision, actor_label)
                 return {'email': person['email'], 'role': body.role, 'revision': revision}
             previous = conn.execute('SELECT * FROM user_roles WHERE email=?', (body.email,)).fetchone()
             revision = previous['revision'] if previous else 0

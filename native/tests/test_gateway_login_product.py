@@ -1,0 +1,188 @@
+"""Login via LiteLLM Gateway and username accounts on the product app, with its accounts in real PostgreSQL."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+
+import httpx
+import psycopg
+import pytest_asyncio
+from app.schema_migrations import migrate
+from pydantic_ai.models.test import TestModel as LocalTestModel
+from test_gateway_login import GATEWAY, MOYAI, Gateway, saved_credential, sign_in
+from test_product_deployment import configured
+from test_product_deployment import environment as deployment_environment
+from test_product_deployment import isolated_postgres as postgres_fixture
+
+from moyai.api import create_app
+from moyai.product_resources import ProductResources
+from moyai.product_start import prepare_native_schema
+from moyai.runtime import Runtime
+from moyai.settings import Settings
+
+environment = deployment_environment
+isolated_postgres = postgres_fixture
+ACCOUNT = "litellm:" + hashlib.sha256(GATEWAY.encode()).hexdigest() + ":alice"
+PASSWORD = "synthetic-bootstrap-password"
+
+
+@pytest_asyncio.fixture
+async def product(isolated_postgres):
+    config = configured({
+        **isolated_postgres, "MOYAI_PUBLIC_URL": MOYAI, "LITELLM_API_BASE": GATEWAY + "/v1",
+        "MOYAI_GATEWAY_LOGIN": "true", "WORKSPACE_PASSWORD": PASSWORD,
+    })
+    source = config.legacy_settings()
+    with psycopg.connect(config.database_url, autocommit=True) as db:
+        db.execute("CREATE SCHEMA moyai")
+    await asyncio.to_thread(migrate, source.model_copy(update={"moyai_database_initialize": True}))
+    runtime = Runtime(Settings(_env_file=None), product_config=config)
+    coordinator = ProductResources(source.model_copy(update={"moyai_runtime_role": "coordinator"}), runtime.database.engine)
+    gateway = Gateway()
+    runtime.database.gateway_login_transport = httpx.MockTransport(gateway)
+    try:
+        await prepare_native_schema(config, apply=True)
+        await coordinator.start()
+        await coordinator.admit_role()
+        await runtime.start(models={runtime.settings.default_model: LocalTestModel()})
+        transport = httpx.ASGITransport(app=create_app(runtime, run_dispatcher=False))
+        yield runtime, gateway, lambda: httpx.AsyncClient(transport=transport, base_url=MOYAI, headers={"Origin": MOYAI})
+    finally:
+        await runtime.close()
+        await coordinator.close()
+
+
+async def test_signing_in_creates_one_product_member_whom_an_administrator_can_promote(product):
+    _, gateway, browser = product
+    async with browser() as alice, browser() as again, browser() as admin:
+        assert (await alice.get("/api/auth/config")).json()["gateway_enabled"]
+        assert (await sign_in(alice, gateway)).headers["location"] == "/"
+        me = (await alice.get("/api/me")).json()
+        assert me["user"] == {"id": ACCOUNT, "name": "alice", "role": "member", "individual": True}
+        await sign_in(again, gateway)
+        assert (await again.get("/api/me")).json()["user"]["id"] == ACCOUNT
+
+        accepted = await admin.post("/api/login", json={"password": PASSWORD})
+        admin.headers["X-CSRF-Token"] = accepted.json()["csrf"]
+        listed = [user for user in (await admin.get("/api/settings/users")).json()["users"] if user["id"] == ACCOUNT]
+        assert [(user["role"], user["revision"]) for user in listed] == [("member", 0)]
+        promoted = await admin.put("/api/settings/users/role", json={"user_id": ACCOUNT, "role": "admin", "revision": 0})
+        assert promoted.status_code == 200, promoted.text
+        assert (await alice.get("/api/me")).json()["user"]["role"] == "admin"
+
+        alice.headers["X-CSRF-Token"] = (await alice.get("/api/me")).json()["csrf"]
+        private = await alice.post("/api/sessions", json={"visibility": "private"})
+        assert private.status_code < 300, private.text
+
+
+async def test_signing_out_ends_every_session_of_that_person_and_revokes_the_gateway_grant(product):
+    runtime, gateway, browser = product
+    async with browser() as alice, browser() as elsewhere:
+        await sign_in(elsewhere, gateway)
+        await sign_in(alice, gateway)
+        session = dict(alice.cookies)
+        alice.headers["X-CSRF-Token"] = (await alice.get("/api/me")).json()["csrf"]
+        assert (await alice.post("/api/logout")).status_code == 200
+        alice.cookies.update(session)
+        assert (await alice.get("/api/me")).status_code == 401
+        assert (await elsewhere.get("/api/me")).status_code == 401
+    assert gateway.revoked == [{"token": "refresh-2", "client_id": "client-1"}]
+    assert (await saved_credential(runtime))[1] == {}
+
+    async with browser() as alice:
+        await sign_in(alice, gateway)
+        assert (await alice.get("/api/me")).json()["user"]["id"] == ACCOUNT
+
+
+async def test_an_account_stops_working_when_the_deployment_turns_gateway_sign_in_off(product):
+    runtime, gateway, browser = product
+    async with browser() as alice:
+        await sign_in(alice, gateway)
+        assert (await alice.get("/api/me")).status_code == 200
+        runtime.product.settings.moyai_gateway_login = False
+        assert (await alice.get("/api/me")).status_code == 401
+
+
+async def administrator(client: httpx.AsyncClient, **login) -> None:
+    accepted = await client.post("/api/login", json={"password": PASSWORD, **login})
+    assert accepted.status_code == 200, accepted.text
+    client.headers["X-CSRF-Token"] = accepted.json()["csrf"]
+
+
+async def test_an_administrator_gives_a_person_a_username_and_password_of_their_own(product):
+    _, _, browser = product
+    secret, replacement = "a first private password", "a second private password"
+    async with browser() as admin, browser() as bob, browser() as elsewhere:
+        await administrator(admin)
+        created = await admin.post("/api/settings/users", json={
+            "username": "bob", "display_name": "Bob Builder", "password": secret, "role": "member",
+        })
+        assert created.status_code == 201, created.text
+        assert (await admin.post("/api/settings/users", json={
+            "username": "bob", "display_name": "Impostor", "password": secret,
+        })).status_code == 409
+        assert (await bob.post("/api/login", json={"username": "bob", "password": "not the password"})).status_code == 401
+        assert (await bob.post("/api/login", json={"username": "nobody", "password": secret})).status_code == 401
+
+        await administrator(bob, username="bob", password=secret)
+        await administrator(elsewhere, username="bob", password=secret)
+        me = (await bob.get("/api/me")).json()["user"]
+        assert me == {"id": "account:bob", "name": "Bob Builder", "role": "member", "individual": True}
+        assert (await bob.post("/api/sessions", json={"visibility": "private"})).status_code < 300
+        assert (await bob.post("/api/settings/users", json={
+            "username": "mallory", "display_name": "Mallory", "password": secret,
+        })).status_code == 403
+
+        listed, = [user for user in (await admin.get("/api/settings/users")).json()["users"] if user["id"] == "account:bob"]
+        assert (listed["username"], listed["display_name"], listed["role"], listed["enabled"]) == ("bob", "Bob Builder", "member", True)
+        promoted = await admin.patch("/api/settings/users/account:bob", json={"role": "admin", "display_name": "Robert"})
+        assert promoted.status_code == 200, promoted.text
+        me = (await bob.get("/api/me")).json()["user"]
+        assert (me["name"], me["role"]) == ("Robert", "admin")
+
+        reset = await admin.patch("/api/settings/users/account:bob", json={"password": replacement})
+        assert reset.status_code == 200, reset.text
+        assert (await bob.get("/api/me")).status_code == 401
+        assert (await elsewhere.get("/api/me")).status_code == 401
+        assert (await bob.post("/api/login", json={"username": "bob", "password": secret})).status_code == 401
+        await administrator(bob, username="bob", password=replacement)
+
+        assert (await bob.delete("/api/settings/users/account:bob")).status_code == 409
+        assert (await admin.delete("/api/settings/users/account:bob")).status_code == 200
+        assert (await bob.get("/api/me")).status_code == 401
+        assert (await bob.post("/api/login", json={"username": "bob", "password": replacement})).status_code == 401
+        listed, = [user for user in (await admin.get("/api/settings/users")).json()["users"] if user["id"] == "account:bob"]
+        assert not listed["enabled"]
+
+
+async def test_only_username_accounts_are_edited_and_only_while_password_sign_in_is_on(product):
+    runtime, gateway, browser = product
+    async with browser() as admin, browser() as alice:
+        await administrator(admin)
+        await sign_in(alice, gateway)
+        edit = await admin.patch("/api/settings/users/" + ACCOUNT, json={"password": "a first private password"})
+        assert edit.status_code == 409
+        runtime.product.settings.password_login_enabled = False
+        assert not (await alice.get("/api/auth/config")).json()["password_enabled"]
+        assert (await alice.post("/api/login", json={"username": "bob", "password": "a first private password"})).status_code == 403
+
+
+async def test_a_gateway_that_states_the_persons_role_decides_it_at_every_sign_in(product):
+    _, gateway, browser = product
+
+    async def role(stated: str | None) -> str:
+        gateway.user_role = stated
+        async with browser() as alice:
+            await sign_in(alice, gateway)
+            return (await alice.get("/api/me")).json()["user"]["role"]
+
+    assert await role("proxy_admin") == "admin"
+    assert await role(None) == "admin"
+    assert await role("internal_user") == "member"
+    async with browser() as admin:
+        await administrator(admin)
+        activity = (await admin.get("/api/settings/users")).json()["activity"]
+    assert [(entry["previous_role"], entry["role"], entry["actor"]) for entry in activity] == [
+        ("admin", "member", "LiteLLM Gateway"), ("member", "admin", "LiteLLM Gateway"),
+    ]

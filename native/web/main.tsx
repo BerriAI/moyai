@@ -370,15 +370,15 @@ function Login({ onLogin }: { onLogin: (me: Me) => void }) {
       const form = new FormData(event.currentTarget)
       try {
         const { data: result } = await loginWithPassword({ body: {
-          ...(form.has("username") ? { username: String(form.get("username")) } : {}),
+          ...(form.get("username") ? { username: String(form.get("username")) } : {}),
           password: String(form.get("password") ?? ""),
         } })
         if (result.csrf) setCsrf(result.csrf)
         onLogin((await getMe()).data)
       } catch (reason) { setError(String(reason)) } finally { setBusy(false) }
     }}>
-      {config.mode === "standalone" && <label>Username<Input name="username" autoComplete="username" required autoFocus disabled={busy} /></label>}
-      <label>{config.mode === "existing" ? "Workspace password" : "Password"}<Input name="password" type="password" autoComplete="current-password" required autoFocus={config.mode === "existing" && !config.google_enabled && !config.okta_enabled && !config.entra_enabled} disabled={busy} /></label>
+      <label>Username<Input name="username" autoComplete="username" required={config.mode === "standalone"} autoFocus={config.mode === "standalone"} disabled={busy} placeholder={config.mode === "existing" ? "Leave blank to use the workspace password" : undefined} /></label>
+      <label>Password<Input name="password" type="password" autoComplete="current-password" required autoFocus={config.mode === "existing" && !config.google_enabled && !config.okta_enabled && !config.entra_enabled} disabled={busy} /></label>
       <Button type="submit" disabled={busy}>{busy ? "Signing in…" : "Sign in"}</Button>
     </form>}
     {config?.access_enabled && <><p>Your organization uses Cloudflare Access. Continue through your organization’s sign-in to open Moyai.</p><Button onClick={() => location.reload()}>Continue to workspace</Button></>}
