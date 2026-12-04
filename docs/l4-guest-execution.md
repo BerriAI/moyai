@@ -6,6 +6,27 @@ reasoning and synchronous task-scoped helpers. Ordinary chat execution remains
 on the existing trusted worker. `MOYAI_GUEST_EXECUTION_ENABLED` defaults to false;
 turn/session admission does not yet select this runner.
 
+## Target for ordinary Lambda chats
+
+Selecting Lambda for a session must place its main agent loop in the
+session's VM from the first model request, including turns that never use a
+shell. Synchronous helpers run there with their parent. An independent child
+chat gets its own session VM. Users do not select a second execution mode.
+The central services still admit turns, authorize operations, retain results,
+and coordinate recovery; they do not execute the new Lambda chat's agent loop.
+
+A release can test this path on a limited set of sessions before cutover.
+That is a rollout mechanism, not a permanent user preference. Existing
+central workflow histories finish on their compatible worker. After cutover,
+new Lambda work that cannot start or recover its guest must report that state
+without silently starting a second agent centrally.
+
+Release acceptance starts at the ordinary chat submission endpoint. Test both
+a text-only turn and a turn that uses the computer and a synchronous helper.
+Correlate the session VM and its protected worker receipt with the broker's
+accepted root and helper operations. A successful command in Lambda proves
+where the shell ran; by itself it does not identify where the agent ran.
+
 ## Trust and reuse
 
 The guest factory uses the pinned `Agent`, `TemporalDurability` and `SubAgents`.
