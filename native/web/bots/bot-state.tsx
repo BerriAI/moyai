@@ -49,7 +49,7 @@ export function useBotRead<T>(
   }
 }
 
-export function useBotWrite(onAccessLost?: () => void) {
+export function useBotWrite(onAccessLost?: () => void, onConflict?: () => void) {
   const [busy, setBusy] = useState(false), [error, setError] = useState("")
   const live = useRef(true), pending = useRef(false)
   useEffect(() => { live.current = true; return () => { live.current = false } }, [])
@@ -64,6 +64,7 @@ export function useBotWrite(onAccessLost?: () => void) {
       if (live.current && csrfToken() === auth) {
         setError(message(reason))
         if (reason instanceof ApiError && [401, 403, 404].includes(reason.status)) onAccessLost?.()
+        if (reason instanceof ApiError && reason.status === 409) onConflict?.()
       }
     } finally {
       pending.current = false
