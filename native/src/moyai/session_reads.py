@@ -18,6 +18,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import load_only
 
 from .api_views import (
+    BotQuestion,
     PendingRequests,
     SavedActivity,
     SessionDetail,
@@ -31,6 +32,7 @@ from .failed_action_attempts import failed_action_attempt
 from .failure_diagnostics import failure_details
 from .models import Effect, Event, Message, Session, SessionPreference, SessionRead, Turn, User
 from .product_requester import can_answer
+from .questions import can_reply_with_text
 
 if TYPE_CHECKING:
     from .runtime import Runtime
@@ -55,7 +57,7 @@ class SessionReads:
             raise HTTPException(401, "Your session expired.")
         if runtime.product_identity is not None:
             await runtime.product_identity.require_request_current(request)
-        await runtime.database.session(user, session_id, access="viewer")
+        await runtime.database.session(user, session_id, access="viewer", metadata_only=True)
 
     async def detail(
         self, session_id: str, request: Request, user: User, *, resolve: bool = False,
@@ -112,6 +114,16 @@ class SessionReads:
                 result["session"]["chat_role"] = member.role if member else "owner"
             if row.surface == "bot":
                 result["bot"] = await runtime.database.bot_execution.conversation(db, user, session_id)
+                if result["bot"].role == "coordinator" and result["bot"].can_send:
+                    from .bot_questions import requester_questions
+                    saved, result["more_bot_questions"] = await requester_questions(
+                        runtime.database, db, user, Turn.session_id == session_id, limit=3,
+                    )
+                    result["bot_questions"] = [
+                        BotQuestion(turn_id=key, pending=PendingRequests.model_validate(value, from_attributes=True),
+                                    can_reply_with_text=can_reply_with_text(value))
+                        for key, value in saved.items()
+                    ]
             if include_messages:
                 from .models import MessageSource
                 version = (await db.execute(select(
@@ -185,7 +197,6 @@ class SessionReads:
                         runtime.product_automations, request.state.product_principal.grant,
                         result["bot"].bot.id, PendingRequests.model_validate(result["pending"]),
                     )
-                from .questions import can_reply_with_text
                 result["can_reply_with_text"] = (
                     (row.surface != "bot" or result["bot"].can_send)
                     and can_reply_with_text(conversation.deferred_tool_requests)
@@ -209,6 +220,8 @@ class SessionReads:
             result['transcript_version'] += ':' + hashlib.sha256(
                 json.dumps(mention_names, sort_keys=True).encode(),
             ).hexdigest()
+        if result.get("bot_questions"):
+            await self._require_current(session_id, request, user)
         return SessionDetail.model_validate(result)
 
     async def progress(

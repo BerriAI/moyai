@@ -403,9 +403,17 @@ class ProductDrainService:
             if state is None:
                 return
             generation, paused = state.generation, state.paused
-            turns = list(await db.scalars(select(Turn).where(
+            query = select(Turn.id, Turn.workflow_id, Turn.status).where(
                 Turn.status.in_(["starting", "running", "saving", "waiting"]),
-            ).order_by(Turn.created_at, Turn.id).limit(100)))
+            )
+            if paused:
+                query = query.where(~select(ProductDrainReceipt.turn_id).where(
+                    ProductDrainReceipt.turn_id == Turn.id,
+                    ProductDrainReceipt.generation == generation,
+                    ProductDrainReceipt.phase == "parked",
+                    ProductDrainReceipt.resumed_generation.is_(None),
+                ).exists())
+            turns = (await db.execute(query.order_by(Turn.created_at, Turn.id).limit(100))).all()
             receipts = {
                 r.turn_id: r for r in await db.scalars(select(ProductDrainReceipt).where(
                     ProductDrainReceipt.turn_id.in_([t.id for t in turns]),

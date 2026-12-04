@@ -1259,12 +1259,18 @@ class Database:
                 await self._check_product_turn(db, existing, product_grant)
                 return existing
             previous = await db.get(Turn, previous_id)
+            parked = False
+            if session.surface == "bot" and previous is not None and session.active_turn != previous.id:
+                from .bot_questions import parked_question
+                parked = bool(await db.scalar(select(Turn.id).where(
+                    Turn.id == previous_id, parked_question(),
+                )))
             membership = None
             if session.surface == chat_sharing.SURFACE and previous is not None:
                 membership = await chat_sharing.require(db, session, actor.id, "contributor", turn=previous)
             if (
                 previous is None or previous.actor_id != actor.id or previous.session_id != session.id
-                or previous.status != "waiting" or session.active_turn != previous.id
+                or previous.status != "waiting" or (session.active_turn != previous.id and not parked)
                 or previous.preparation is None
             ):
                 raise HTTPException(409, "The pending request changed.")
@@ -1285,6 +1291,14 @@ class Database:
                 (g.id, g.revision) for g in original.scope.grants
             ]:
                 raise HTTPException(403, "Access changed while waiting. This approval cannot restore it.")
+            if parked:
+                if bot_control is not None or peer_control is not None:
+                    raise HTTPException(409, "Answer this question in its original web chat.")
+                from .bot_questions import answer
+                return await answer(
+                    self, db, actor, session, previous, request_key, results, fingerprint,
+                    reply=reply, received_at=received_at,
+                )
             bot_input = await self.bot_execution.continuation(
                 db, previous, session, source="approval", request_key=request_key, fingerprint=fingerprint,
             )

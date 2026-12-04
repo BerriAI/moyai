@@ -40,7 +40,9 @@ class BotPromiseExecution:
             if turn is None or receipt is None or turn.actor_id != row.created_by or identity in seen:
                 break
             seen.add(identity)
-            if receipt.source == "approval":
+            if receipt.source == "answer":
+                await self.database.bot_execution.saved(db, turn)
+            if receipt.source in {"approval", "answer"}:
                 if receipt.parent_turn_id is None:
                     break
                 identity = receipt.parent_turn_id
