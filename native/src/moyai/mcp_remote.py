@@ -164,6 +164,9 @@ def remote_discovery_failure(error: BaseException) -> bool:
         or str(error) in {"Failed to initialize server session", "Server session was closed unexpectedly"}
     ):
         return error.__cause__ is not None and remote_discovery_failure(error.__cause__)
+    # A proxy can reject egress before the request reaches the provider.
+    if isinstance(error, httpx2.ProxyError):
+        return False
     return isinstance(error, (
         httpx2.TransportError, httpx2.HTTPStatusError, MCPError, TimeoutError,
         BrokenResourceError, ClosedResourceError, EndOfStream,
