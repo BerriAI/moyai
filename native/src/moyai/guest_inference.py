@@ -4,13 +4,20 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
+from functools import partial
 from typing import TYPE_CHECKING
 
 from pydantic_ai.messages import ModelRequest
 from pydantic_ai.models import ModelRequestParameters
 
 from .guest_agent_spec import INSTRUCTIONS, helper_definitions
-from .guest_contracts import GuestAccessDenied, GuestModelResult, GuestOperationConflict
+from .guest_checkpoints import GuestCheckpoints
+from .guest_contracts import (
+    ORDINARY_CHAT_PROFILE,
+    GuestAccessDenied,
+    GuestModelResult,
+    GuestOperationConflict,
+)
 from .inference_usage import INFERENCE_ACTIVITY, InferenceActivity
 from .models import new_id
 
@@ -68,6 +75,24 @@ class GuestInference:
             if not isinstance(last, ModelRequest):
                 raise GuestAccessDenied()
             profile = await runtime.database.guests.workspace_profile(scope)
+            if profile == ORDINARY_CHAT_PROFILE and depth == 0:
+                from temporalio.exceptions import ApplicationError
+
+                from .guest_supervisor import capture_guest_files
+                from .lambda_control import LambdaControl
+                from .maintenance_workspace import wait_reason
+                # Only at a root model boundary; an unfinished helper or a human
+                # control lease cannot authorize a graph/files recovery point.
+                # Keep image capture outside the model provider's timeout.
+                try:
+                    await GuestCheckpoints(runtime.database).capture(
+                        scope, partial(capture_guest_files, LambdaControl(runtime.settings)),
+                    )
+                except ApplicationError as error:
+                    # An active human lease is allowed to coexist with reasoning.
+                    # Do not record a recovery point or relax dispatch admission.
+                    if wait_reason(error) not in {"workspace_in_use", "workspace_uncertain_effect"}:
+                        raise
             async with asyncio.timeout(runtime.settings.model_timeout_seconds):
                 if profile is None:
                     messages[-1] = replace(last, instructions=INSTRUCTIONS)

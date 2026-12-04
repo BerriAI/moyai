@@ -162,6 +162,14 @@ The host writes renewed credentials atomically under `/run/moyai`; the agent
 can read them but cannot replace them. Packaging or successfully starting the
 transport does not qualify session admission or replacement recovery.
 
+At an ordinary root model step, the trusted broker can pair a verified
+filesystem checkpoint with the current root operation, its input, the guest
+incarnation, Temporal namespace UUID and workspace revision. The broker checks
+the same state again after the upload. A stopped turn, changed permissions,
+unfinished tool, human control lease or uncertain effect cannot publish or
+reuse that pair. A matching pair identifies files for that point in the task;
+it does not start a replacement worker or prove that its workflow can resume.
+
 The bootstrap file must be private and, outside explicit loopback rehearsal,
 live under `/run/moyai`, outside filesystem checkpoints. The namespace name and
 recorded namespace UUID are checked; nonlocal operation requires TLS and a

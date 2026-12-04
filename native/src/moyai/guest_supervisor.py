@@ -42,6 +42,36 @@ def require_profile(profile: WorkspaceProfile | None, supported: Collection[str]
         raise preparation_blocked("guest_profile_unavailable")
 
 
+async def protected_computer(control: LambdaControl, workspace: WorkspaceRef, *, profile: WorkspaceProfile | None = None) -> LambdaVM:
+    settings = control.settings
+    if (workspace.provider != "lambda" or not settings.guest_broker_enabled
+            or settings.lambda_execution_role_arn or not settings.guest_temporal_address):
+        raise GuestAccessDenied()
+    image = await control.image_version(settings.lambda_image, settings.lambda_image_version)
+    vm = await control.get(workspace.id)
+    if (not image.get("imageArn") or image["imageArn"] != vm.vm.get("imageArn")
+            or vm.vm.get("imageVersion") != settings.lambda_image_version
+            or image.get("additionalOsCapabilities") != ["ALL"] or vm.vm.get("executionRoleArn")):
+        raise GuestAccessDenied()
+    await vm.running()
+    health = await vm.request("/health", {})
+    if not (vm.transport_token and health.get("guest_protocol") == GUEST_PROTOCOL
+            and health.get("protected_agent") is True and health.get("bootstrapped") is True):
+        raise GuestAccessDenied()
+    profiles = health.get("guest_profiles")
+    require_profile(profile, profiles if isinstance(profiles, list) else ())
+    return vm
+
+
+async def capture_guest_files(control: LambdaControl, workspace: WorkspaceRef) -> str:
+    vm = await protected_computer(control, workspace)
+    files, _timings = await vm.checkpoint()
+    manifest = await control.manifest(files)
+    if (manifest["image"], manifest["image_version"]) != (vm.vm["imageArn"], vm.vm["imageVersion"]):
+        raise GuestOperationConflict()
+    return files
+
+
 class GuestSupervisor:
     def __init__(self, control: LambdaControl, namespaces: GuestNamespaces, issuer: GuestTokenIssuer,
                  objects: ObjectStore, *, broker_url: str):
@@ -79,26 +109,6 @@ class GuestSupervisor:
         )
         return cls.for_runtime(runtime, namespace_admin=admin)
 
-    async def _computer(self, workspace: WorkspaceRef, *, profile: WorkspaceProfile | None = None) -> LambdaVM:
-        settings = self.control.settings
-        if (workspace.provider != "lambda" or not settings.guest_broker_enabled
-                or settings.lambda_execution_role_arn or not settings.guest_temporal_address):
-            raise GuestAccessDenied()
-        image = await self.control.image_version(settings.lambda_image, settings.lambda_image_version)
-        vm = await self.control.get(workspace.id)
-        if (not image.get("imageArn") or image["imageArn"] != vm.vm.get("imageArn")
-                or vm.vm.get("imageVersion") != settings.lambda_image_version
-                or image.get("additionalOsCapabilities") != ["ALL"] or vm.vm.get("executionRoleArn")):
-            raise GuestAccessDenied()
-        await vm.running()
-        health = await vm.request("/health", {})
-        if not (vm.transport_token and health.get("guest_protocol") == GUEST_PROTOCOL
-                and health.get("protected_agent") is True and health.get("bootstrapped") is True):
-            raise GuestAccessDenied()
-        profiles = health.get("guest_profiles")
-        require_profile(profile, profiles if isinstance(profiles, list) else ())
-        return vm
-
     async def launch_or_refresh(self, scope: RunScope, workspace: WorkspaceRef,
                                 messages: list[ModelMessage], *, profile: WorkspaceProfile | None = None,
                                 resume: PreparedTurn | None = None) -> GuestBinding:
@@ -108,7 +118,7 @@ class GuestSupervisor:
         if not self.control.settings.guest_broker_enabled or workspace.provider != "lambda":
             raise GuestAccessDenied()
         require_profile(profile)
-        vm = await self._computer(workspace, profile=profile)
+        vm = await protected_computer(self.control, workspace, profile=profile)
         credential = await self.executions.start(scope, workspace, messages=messages,
                                                  profile=profile, resume=resume, objects=self.objects)
         binding = GuestBinding(credential.execution_id, credential.incarnation, credential.model_operation_id)
@@ -131,7 +141,7 @@ class GuestSupervisor:
         if scope.guest is None:
             raise GuestAccessDenied()
         workspace = await self.executions.workspace(scope)
-        vm = await self._computer(workspace)
+        vm = await protected_computer(self.control, workspace)
         receipt = await vm.request("/command/read", {"id": UUID(scope.guest.incarnation).hex})
         # /command/read returns its durable pre-completion marker while the
         # supervisor still owns the process. A lost process raises instead.
@@ -158,5 +168,5 @@ class GuestSupervisor:
         await self.stop_worker(scope.guest, workspace)
 
     async def stop_worker(self, binding: GuestBinding, workspace: WorkspaceRef) -> None:
-        vm = await self._computer(workspace)
+        vm = await protected_computer(self.control, workspace)
         await vm.request("/agent/stop", {"id": UUID(binding.incarnation).hex})
