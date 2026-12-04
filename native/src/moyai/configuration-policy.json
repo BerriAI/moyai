@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "fingerprint": "17885dd85d01449bfba4b3486722bada0aafa2aa00b6c4426fa2c5b599be9045",
+  "fingerprint": "0ce07597280fbea40358cb9351993fe6564f8dc057e53238ed690942d62d5fb9",
   "fields": [
     {"consumer": "product", "field": "agent_harness", "kind": "public", "names": ["AGENT_HARNESS"]},
     {"consumer": "product", "field": "agent_model", "kind": "public", "names": ["AGENT_MODEL"]},
@@ -108,6 +108,7 @@
     {"consumer": "product", "field": "moyai_database_pool_size", "kind": "public", "names": ["MOYAI_DATABASE_POOL_SIZE"]},
     {"consumer": "product", "field": "moyai_database_schema", "kind": "public", "names": ["MOYAI_DATABASE_SCHEMA"]},
     {"consumer": "product", "field": "moyai_database_url", "kind": "credential", "names": ["MOYAI_DATABASE_URL"]},
+    {"consumer": "product", "field": "moyai_gateway_login", "kind": "public", "names": ["MOYAI_GATEWAY_LOGIN"]},
     {"consumer": "product", "field": "moyai_native_encryption_key", "kind": "credential", "names": ["MOYAI_NATIVE_ENCRYPTION_KEY"]},
     {"consumer": "product", "field": "moyai_native_key_format", "kind": "public", "names": ["MOYAI_NATIVE_KEY_FORMAT"]},
     {"consumer": "product", "field": "moyai_native_object_format", "kind": "public", "names": ["MOYAI_NATIVE_OBJECT_FORMAT"]},

@@ -963,7 +963,7 @@ class Store:
         """Only call with the server-verified session, never request JSON."""
         if info.get('method') == 'cloudflare':
             return self.access_identity(info['identity'])
-        if info.get('method') in {'google', 'okta', 'entra'}:
+        if info.get('method') in {'google', 'okta', 'entra', 'litellm', 'account'}:
             if info.get('oidc_bound'):
                 return self.oidc_actor(info)
             return self.oidc_identity(info['method'], info['identity'])
@@ -987,7 +987,7 @@ class Store:
         with self.connect() as conn:
             conn.begin_write()
             user_id = enroll_in(conn, provider, identity, now(), link_info=link_info)
-            if provider != 'entra':
+            if provider not in {'entra', 'litellm', 'account'}:
                 self.reconcile_email_in(conn, identity['email'])
             return user_id
 

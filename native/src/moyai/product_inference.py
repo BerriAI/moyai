@@ -364,6 +364,9 @@ class ProductInferenceService:
                 request, actor_id=scope.payer_id, email=payer.email,
                 organization=self.settings.moyai_customer_org_alias,
             )
+            if self.database.settings.gateway_login:
+                from .gateway_login import authorize_request
+                await authorize_request(request, self.database, scope.payer_id)
             request.headers["x-litellm-call-id"] = request_id
             request.headers["x-litellm-spend-logs-metadata"] = json.dumps({"moyai_request_id": request_id})
             capture.admission = admission
@@ -375,7 +378,7 @@ class ProductInferenceService:
             admission.monitor = asyncio.create_task(self._monitor(current))
             return admission
         except BaseException:
-            # admit() never performs HTTP. Even a lost commit acknowledgement
+            # admit() sends nothing to the model. Even a lost commit acknowledgement
             # here is known-unsent. Best-effort evidence may clear ONLY this
             # allocated request; if SQL is unavailable its barrier stays intact.
             async def cleanup() -> None:

@@ -11,14 +11,40 @@ Historical private ownership, personal credentials and Slack identity links keep
 their original account IDs. Native projections are created only after canonical
 authentication succeeds.
 
+## Usernames and passwords
+
+In Helm and Docker installations, sign in with the workspace password (leave the
+username blank) to get started. An administrator can then give each person their
+own username and password under **Settings > Users > Add user**, and later rename
+them, reset the password, change their role or disable them. Resetting a password
+or disabling someone ends all of their sessions and stops their running work.
+Passwords are hashed. These accounts are individual accounts, like those from an
+identity provider. `PASSWORD_LOGIN_ENABLED=false` turns off both the workspace
+password and these accounts; they are also unavailable while Cloudflare Access
+sign-in is on.
+
+Accounts without a verified email (these, LiteLLM Gateway and Microsoft sign-ins)
+keep their roles in a table added by schema revision 24. An installation that has
+not applied that offline migration cannot add them yet.
+
 ## Login via LiteLLM Gateway
 
-In standalone mode, `MOYAI_GATEWAY_LOGIN=true` adds **Login via LiteLLM Gateway** to
-the sign-in page. A person signs in on the gateway at `LITELLM_API_BASE`, picks a
-team, and returns as a Moyai member named after their gateway user. Their model
-calls then run as that user and team, so the gateway's own model access, budgets
-and rate limits apply to them. People who sign in with a password keep using
-`LITELLM_API_KEY`.
+`MOYAI_GATEWAY_LOGIN=true` adds **Login via LiteLLM Gateway** to the sign-in page. A
+person signs in on the gateway at `LITELLM_API_BASE`, picks a team, and returns as a
+Moyai member named after their gateway user. Their model calls then run as that
+user and team, so the gateway's own model access, budgets and rate limits apply to
+them. People who sign in another way keep using `LITELLM_API_KEY`.
+
+Their role follows the gateway: at every sign-in a gateway proxy admin becomes a
+Moyai administrator and anyone else a member, so a role edited in Moyai lasts until
+that person next signs in. A gateway from before it reported roles leaves the role
+to Moyai, where an administrator sets it.
+
+In Helm and Docker installations the person is an individual account, listed
+under **Settings > Users**.
+The account belongs to that gateway: the same user ID on a different gateway is a
+different account. Set the variable for every role. It is unavailable while
+Cloudflare Access sign-in is on.
 
 Set it up once:
 
@@ -36,8 +62,8 @@ request. A credential that cannot be renewed fails the request; it never falls
 back to `LITELLM_API_KEY`. Signing out ends all of that person's sessions and
 revokes the gateway grant.
 
-This is not available in existing-product mode yet, and it does not change MCP or
-skills, which still use a personal LiteLLM Gateway connection.
+It does not change MCP or skills, which still use a personal LiteLLM Gateway
+connection.
 
 ## Google and Cloudflare
 

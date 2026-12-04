@@ -101,12 +101,11 @@ From the deployment directory, with the required settings exported:
 sh moyai.sh up
 ```
 
-Choose the topology and Temporal option before the first startup:
+An installation runs the API, coordinator, broker and worker as four containers
+from the same image. Choose the Temporal option before the first startup:
 
 | Setting | Behavior |
 | --- | --- |
-| `MOYAI_INSTALL_TOPOLOGY=standalone` | One application container with an embedded worker and dispatcher; this is the default. |
-| `MOYAI_INSTALL_TOPOLOGY=split` | API, coordinator, broker and worker as four containers using the same image. |
 | `MOYAI_TEMPORAL_MODE=external` | Connect to Temporal Cloud or your existing server using its address, namespace and TLS/API-key settings. |
 | `MOYAI_TEMPORAL_MODE=bundled` | Start the included persistent Temporal server and database; setup generates the internal database password. |
 
@@ -119,7 +118,7 @@ model and computer access.
 Keep the deployment configuration and persistent volumes, and keep credentials
 exported for later starts. Existing installations must use the documented
 [migration and upgrade procedures](deploy/docker/README.md#maintenance-upgrades).
-The local quickstart's data is not automatically migrated into this topology.
+The local quickstart's data is not automatically migrated into an installation.
 
 ### Option 3: Develop from source
 
