@@ -19,13 +19,13 @@ from pydantic_ai.capabilities import AbstractCapability, Instrumentation, SetToo
 from pydantic_ai.capabilities.abstract import WrapToolExecuteHandler
 from pydantic_ai.durable_exec.temporal import TemporalDurability, TemporalRunContext
 from pydantic_ai.exceptions import CallDeferred, ModelRetry, ToolFailed
-from pydantic_ai.messages import ToolCallPart
+from pydantic_ai.messages import ModelResponse, ToolCallPart
 from pydantic_ai.models import Model, ModelRequestContext
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
 from pydantic_ai.profiles.openai import OpenAIModelProfile
 from pydantic_ai.providers.litellm import LiteLLMProvider
-from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.tools import Tool, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
 from pydantic_ai.workspaces import WorkspaceRef
 from pydantic_ai_harness import (
@@ -45,6 +45,7 @@ from temporalio.common import RetryPolicy
 
 from . import private_instructions
 from .artifacts import artifact_capability
+from .bot_account_contracts import BotAccountProvider
 from .bot_inbox_tools import BotInboxTools
 from .bot_instructions import BotInstructions
 from .bot_memory import BotAwareMemory, BotMemoryStore
@@ -164,10 +165,28 @@ class DurableQuestions(AskUser[RunScope]):
                     **(error.metadata or {}), "moyai_question_required": False,
                 }) from None
 
+        async def request_bot_account(ctx: RunContext[RunScope], provider: BotAccountProvider,
+                                      reason: Annotated[str, Field(min_length=1, max_length=500)],
+                                      connection_id: Annotated[str, Field(min_length=1, max_length=36)] | None = None) -> str:
+            """Ask the original requester for personal read access needed to finish this task.
+
+            Name the provider and explain the read. Omit connection_id unless the exact account is known.
+            Request one account per turn. Never ask for passwords or tokens in chat.
+            """
+            if not ctx.deps.bot_account_requests or ctx.deps.background_agents:
+                raise ToolFailed("Personal account consent is unavailable for this task.")
+            reply = next((message for message in reversed(ctx.messages) if isinstance(message, ModelResponse)), None)
+            if reply is None or len(reply.tool_calls) != 1:
+                raise ModelRetry("Request one account on its own, then wait for the requester.")
+            raise CallDeferred()
+
+        async def prepare_account(ctx: RunContext[RunScope], definition: ToolDefinition) -> ToolDefinition | None:
+            return definition if ctx.deps.bot_account_requests and not ctx.deps.background_agents else None
+
         # Retain the SDK's validation, events and result shape. Optional intent
         # belongs to the persisted deferred call, never a browser-only timer.
         return FunctionToolset(
-            tools=[ask_user_question], id="moyai_questions"
+            tools=[ask_user_question, Tool(request_bot_account, prepare=prepare_account, sequential=True)], id="moyai_questions"
         ).with_metadata(temporal=False)
 
     def get_toolset(self) -> AbstractToolset[RunScope]:

@@ -20,6 +20,7 @@ from sqlalchemy.orm import load_only
 from sqlalchemy.sql.elements import ColumnElement
 from sqlalchemy.sql.selectable import Exists
 
+from .bot_account_contracts import account_request
 from .bot_execution_models import BotInputReceipt, BotSession
 from .contracts import NewMessage, PreparedTurn, RunScope
 from .models import Event, Message, Session, Turn, User, now
@@ -55,15 +56,18 @@ async def eligible(
         not scope.bot_questions or scope.bot is None or scope.delegation_depth
         or scope.delegation_generated or scope.swarm_id or scope.background_agents
         or scope.bot.slack is not None or scope.bot.peer is not None or scope.bot.promise is not None
-        or not can_reply_with_text(pending) or optional_questions(pending)
-        or pending is None or pending.calls[0].args_as_dict().get("required", True) is not True
+        or pending is None or not (
+            (can_reply_with_text(pending) and not optional_questions(pending)
+             and pending.calls[0].args_as_dict().get("required", True) is True)
+            or (scope.bot_account_requests and account_request(pending) is not None)
+        )
     ):
         return False
     owner = await db.get(BotSession, scope.session_id)
     source = await db.get(BotInputReceipt, scope.bot.input_id)
     return bool(
         owner and owner.role == "coordinator" and owner.audience == "web"
-        and source and source.source in {"web", "answer"}
+        and source and source.source in {"web", "answer", "account_consent"}
     )
 
 

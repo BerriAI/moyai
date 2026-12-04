@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import load_only
 
 from .bot_authority import (
+    BotConnectionAuthority,
     BotConversationScope,
     BotExecutionAuthority,
     BotMemoryScope,
@@ -458,15 +459,24 @@ class BotExecution:
                 ))
 
     async def continuation(
-        self, db: AsyncSession, previous: Turn, session: Session, *, source: Literal["approval", "delegation", "answer"],
-        request_key: str, fingerprint: str,
+        self, db: AsyncSession, previous: Turn, session: Session, *, source: Literal["approval", "delegation", "answer", "account_consent"],
+        request_key: str, fingerprint: str, approved_resource: BotConnectionAuthority | None = None,
     ) -> AdmittedBotInput | None:
         """Copy bounded authority with explicit parent provenance in the caller's transaction."""
         original = await self.authorize(db, previous, lock=True)
         if original is None:
             return None
         authority, grants = original
-        if source == "answer":
+        if (source == "account_consent") != (approved_resource is not None):
+            raise PermissionError("Account continuation requires exactly one reviewed grant.")
+        if approved_resource is not None:
+            resolved = await self.database.bot_resources.resolve(db, authority.bot_id, [approved_resource])
+            if (authority.slack or authority.peer or authority.promise or resolved[0].giver_id != previous.actor_id
+                    or not resolved[0].grant.read_only or approved_resource in authority.resources):
+                raise PermissionError("Account consent requires the original web requester's private read grant.")
+            authority = replace(authority, resources=[*authority.resources, approved_resource])
+            grants = [*grants, resolved[0].grant]
+        if source in {"account_consent", "answer"}:
             await self._check_budget(db, authority.bot_id)
         binding = await db.get(BotTurnAuthority, previous.id)
         parent = await db.get(BotSession, previous.session_id)
@@ -564,6 +574,10 @@ class BotExecution:
             if parent is None or parent_binding is None or parent.actor_id != turn.actor_id:
                 raise PermissionError("A bot continuation requires its original parent.")
             parent_authority = AUTHORITY.validate_json(self.database.security.unseal(parent_binding.authority))
+            if receipt.source == "account_consent":
+                from .bot_account_decisions import saved_grant
+                approved = await saved_grant(self.database, db, turn, parent, receipt)
+                parent_authority = replace(parent_authority, resources=[*parent_authority.resources, approved])
             if (
                 replace(parent_authority, input_id=authority.input_id) != authority
                 or self.database.security.unseal(parent_binding.instructions)
@@ -573,7 +587,7 @@ class BotExecution:
             if receipt.source == "approval":
                 if parent.session_id != turn.session_id or parent.status != "resumed" or not turn.deferred_results:
                     raise PermissionError("The bot approval has no resumed parent.")
-            elif receipt.source == "answer":
+            elif receipt.source in {"answer", "account_consent"}:
                 from .bot_questions import saved_answer
                 if receipt.fingerprint != turn.request_fingerprint:
                     raise PermissionError("The bot answer receipt changed.")

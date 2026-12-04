@@ -117,6 +117,15 @@ def _bot_questions_enabled(prepared: PreparedTurn, checkpoint_workspace: bool) -
     )
 
 
+def _enable_web_questions(prepared: PreparedTurn, checkpoint_workspace: bool, fresh: bool) -> None:
+    if fresh:
+        prepared.scope.bot_questions = _bot_questions_enabled(prepared, checkpoint_workspace)
+    prepared.scope.bot_account_requests = bool(
+        fresh and prepared.scope.bot_questions and prepared.scope.bot_account_requests
+        and workflow.patched("moyai-web-bot-account-consent-v1")
+    )
+
+
 @workflow.defn(name="MoyaiPydanticTurnV1")
 class TurnWorkflow(PydanticAIWorkflow):
     __pydantic_ai_agents__: Sequence[AbstractAgent[Any, Any]] = ()
@@ -450,8 +459,7 @@ class TurnWorkflow(PydanticAIWorkflow):
                 )
             if prepared is None:
                 raise ValueError("Turn preparation returned no authorized input.")
-            if resumed is None:
-                prepared.scope.bot_questions = _bot_questions_enabled(prepared, checkpoint_workspace)
+            _enable_web_questions(prepared, checkpoint_workspace, resumed is None)
             if prepared.scope.discovery and resumed is None and workflow.patched(DOT_SYNC_VERSION):
                 sync_activity = "moyai_dot_sync_input_v1"
                 if workflow.patched(DOT_CALENDAR_SYNC_VERSION):

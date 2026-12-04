@@ -1291,6 +1291,11 @@ class Database:
                 (g.id, g.revision) for g in original.scope.grants
             ]:
                 raise HTTPException(403, "Access changed while waiting. This approval cannot restore it.")
+            from .bot_account_contracts import ACCOUNT_TOOL
+            from .questions import pending_questions
+            pending = pending_questions(self, previous)
+            if pending and any(call.tool_name == ACCOUNT_TOOL for call in pending.calls):
+                raise HTTPException(409, "Use the account review controls to decide this request.")
             if parked:
                 if bot_control is not None or peer_control is not None:
                     raise HTTPException(409, "Answer this question in its original web chat.")

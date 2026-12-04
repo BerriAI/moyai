@@ -187,75 +187,86 @@ class BotResources:
             return [await self._view(db, row, can_share=False, actor_id=actor.id, bot_name=name) for row, name in rows]
 
     async def add(self, actor: User, bot_id: str, body: BotConnectionAdd) -> BotConnectionAccess:
-        return await self._give(actor, bot_id, body, personal=False)
+        async with self.database.sessions.begin() as db:
+            bot = await self.database.bots.require(db, actor, bot_id, "configure", lock=True)
+            return await self._give_in(db, actor, bot, body, personal=False)
 
     async def give_personal(self, actor: User, bot_id: str, body: BotPersonalConnectionGrant) -> BotConnectionAccess:
-        grant = BotConnectionAdd(**body.model_dump(), read_only=True, require_approval=True, slack_allowed=False)
-        return await self._give(actor, bot_id, grant, personal=True)
-
-    async def _give(self, actor: User, bot_id: str, body: BotConnectionAdd, *, personal: bool) -> BotConnectionAccess:
         async with self.database.sessions.begin() as db:
-            bots = self.database.bots
-            bot = await bots.require(db, actor, bot_id, "use" if personal else "configure", lock=True)
-            if bot.state == "archived":
-                raise HTTPException(409, "Unarchive this bot before adding access.")
-            if not body.acknowledge_access:
-                raise HTTPException(409, "Confirm that people using this bot can ask it to use this connection.")
-            native = await db.get(Connection, body.connection_id, populate_existing=True, with_for_update={"read": True})
-            sources = await self.database.resolve_grants(db, actor.id, [body.connection_id])
-            if len(sources) != 1 or sources[0].id != body.connection_id:
-                raise HTTPException(422, "Choose one exact connected account, not a provider name.")
-            source = sources[0]
-            if source.revision != body.connection_revision:
-                raise HTTPException(409, "The connection changed. Refresh and review its current access.")
-            policy = ConnectionPolicy.model_validate(source.policy)
-            if personal:
-                # The same live resolver supplies execution authority. A shared
-                # account in the giver's catalog does not prove that they own it.
-                owned = (
-                    native.owner_id == actor.id and not native.shared and policy.product is None
-                    if native is not None else
-                    self.database.product_connections is not None and policy.product is not None
-                    and policy.product.get("personal_owner") == actor.id
-                )
-                if not owned or source.kind not in PERSONAL_CONNECTION_KINDS:
-                    raise HTTPException(403, "Choose a private connected account you own that can be shared with a bot.")
-            if (source.read_only and not body.read_only) or (policy.require_approval and not body.require_approval):
-                raise HTTPException(422, "Bot access cannot relax the connection's existing restrictions.")
-            if body.allowed_tools is not None and any(not policy.allows(name) for name in body.allowed_tools):
-                raise HTTPException(422, "Choose only tools already permitted by the connection.")
-            row = await db.scalar(select(BotConnectionGrant).where(
-                BotConnectionGrant.bot_id == bot.id, BotConnectionGrant.connection_id == source.id,
-            ))
-            if row is not None and not row.revoked:
-                raise HTTPException(409, "This account is already granted. Remove its existing grant before replacing it.")
-            # A purely additive personal grant first appears on the next fresh
-            # admission. Older tasks and continuations retain their sealed IDs.
-            await bots._advance(db, bot, body.revision, authority=not personal)
-            if row is None:
-                row = BotConnectionGrant(bot_id=bot.id, connection_id=source.id)
-                db.add(row)
-            else:
-                row.revision += 1
-            reference = policy.product or {}
-            repository = reference.get("repository_id")
-            row.name = native.name if native else (
-                f"{source.kind.title()} · Repository {repository}" if repository else source.kind.title()
+            bot = await self.database.bots.require(db, actor, bot_id, "use", lock=True)
+            return await self.give_personal_in(db, actor, bot, body)
+
+    async def give_personal_in(
+        self, db: AsyncSession, actor: User, bot: Bot, body: BotPersonalConnectionGrant,
+    ) -> BotConnectionAccess:
+        """Caller holds the bot lock and commits the grant with any follow-on work."""
+        grant = BotConnectionAdd(**body.model_dump(include=set(BotPersonalConnectionGrant.model_fields)),
+                                 read_only=True, require_approval=True, slack_allowed=False)
+        return await self._give_in(db, actor, bot, grant, personal=True)
+
+    async def _give_in(
+        self, db: AsyncSession, actor: User, bot: Bot, body: BotConnectionAdd, *, personal: bool,
+    ) -> BotConnectionAccess:
+        bots = self.database.bots
+        if bot.state == "archived":
+            raise HTTPException(409, "Unarchive this bot before adding access.")
+        if not body.acknowledge_access:
+            raise HTTPException(409, "Confirm that people using this bot can ask it to use this connection.")
+        native = await db.get(Connection, body.connection_id, populate_existing=True, with_for_update={"read": True})
+        sources = await self.database.resolve_grants(db, actor.id, [body.connection_id])
+        if len(sources) != 1 or sources[0].id != body.connection_id:
+            raise HTTPException(422, "Choose one exact connected account, not a provider name.")
+        source = sources[0]
+        if source.revision != body.connection_revision:
+            raise HTTPException(409, "The connection changed. Refresh and review its current access.")
+        policy = ConnectionPolicy.model_validate(source.policy)
+        if personal:
+            # The same live resolver supplies execution authority. A shared
+            # account in the giver's catalog does not prove that they own it.
+            owned = (
+                native.owner_id == actor.id and not native.shared and policy.product is None
+                if native is not None else
+                self.database.product_connections is not None and policy.product is not None
+                and policy.product.get("personal_owner") == actor.id
             )
-            product = getattr(actor, "product_grant", None)
-            row.giver_id, row.giver_auth_version = actor.id, actor.auth_version
-            row.giver_product_version = product.authority_version if isinstance(product, ProductGrant) else None
-            row.connection_revision, row.source_fingerprint = source.revision, self._fingerprint(source)
-            row.kind, row.read_only = source.kind, body.read_only
-            row.require_approval = body.require_approval
-            row.slack_allowed = body.slack_allowed
-            # Capture existing limits too, so the UI displays the effective grant.
-            tools = body.allowed_tools if body.allowed_tools is not None else policy.allowed_tools
-            row.allowed_tools = json.dumps(tools) if tools is not None else None
-            row.revoked, row.updated_at = False, now()
-            await db.flush()
-            bots._change(db, actor, bot, "grant_personal_connection" if personal else "grant_connection", body.model_dump_json())
-            return await self._view(db, row, can_share=False, actor_id=actor.id)
+            if not owned or source.kind not in PERSONAL_CONNECTION_KINDS:
+                raise HTTPException(403, "Choose a private connected account you own that can be shared with a bot.")
+        if (source.read_only and not body.read_only) or (policy.require_approval and not body.require_approval):
+            raise HTTPException(422, "Bot access cannot relax the connection's existing restrictions.")
+        if body.allowed_tools is not None and any(not policy.allows(name) for name in body.allowed_tools):
+            raise HTTPException(422, "Choose only tools already permitted by the connection.")
+        row = await db.scalar(select(BotConnectionGrant).where(
+            BotConnectionGrant.bot_id == bot.id, BotConnectionGrant.connection_id == source.id,
+        ))
+        if row is not None and not row.revoked:
+            raise HTTPException(409, "This account is already granted. Remove its existing grant before replacing it.")
+        # A purely additive personal grant first appears on the next fresh
+        # admission. Older tasks and continuations retain their sealed IDs.
+        await bots._advance(db, bot, body.revision, authority=not personal)
+        if row is None:
+            row = BotConnectionGrant(bot_id=bot.id, connection_id=source.id)
+            db.add(row)
+        else:
+            row.revision += 1
+        reference = policy.product or {}
+        repository = reference.get("repository_id")
+        row.name = native.name if native else (
+            f"{source.kind.title()} · Repository {repository}" if repository else source.kind.title()
+        )
+        product = getattr(actor, "product_grant", None)
+        row.giver_id, row.giver_auth_version = actor.id, actor.auth_version
+        row.giver_product_version = product.authority_version if isinstance(product, ProductGrant) else None
+        row.connection_revision, row.source_fingerprint = source.revision, self._fingerprint(source)
+        row.kind, row.read_only = source.kind, body.read_only
+        row.require_approval = body.require_approval
+        row.slack_allowed = body.slack_allowed
+        # Capture existing limits too, so the UI displays the effective grant.
+        tools = body.allowed_tools if body.allowed_tools is not None else policy.allowed_tools
+        row.allowed_tools = json.dumps(tools) if tools is not None else None
+        row.revoked, row.updated_at = False, now()
+        await db.flush()
+        bots._change(db, actor, bot, "grant_personal_connection" if personal else "grant_connection", body.model_dump_json())
+        return await self._view(db, row, can_share=False, actor_id=actor.id)
 
     async def revoke(
         self, actor: User, bot_id: str, grant_id: str, body: BotConnectionRevoke,
