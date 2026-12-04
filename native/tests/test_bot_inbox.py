@@ -21,13 +21,14 @@ from test_bot_restart import restart
 from test_bots import create, person
 from test_dispatch_capacity import postgres_database
 
-from moyai.bot_contracts import BotMemberEdit, BotMemberRemove, BotPermissions
+from moyai.bot_contracts import BotControl, BotMemberEdit, BotMemberRemove, BotPermissions
 from moyai.bot_deletion import BotDeletionService
 from moyai.bot_execution_models import BotSession
 from moyai.bot_inbox import BotInboxService, create_notice
 from moyai.bot_inbox_contracts import BotInboxEdit, BotNoticeInput
 from moyai.bot_inbox_tools import BotInboxTools
 from moyai.bot_models import Bot, BotInboxNotice, BotInboxPreference
+from moyai.contracts import NewMessage, NewSession
 from moyai.links import LinkInput, save_link
 from moyai.models import Session, SessionLink, Turn
 from moyai.questions import text_results
@@ -167,6 +168,41 @@ async def test_waiting_requests_only_appear_for_the_original_requester(runtime, 
     with pytest.raises(HTTPException) as denied:
         await BotInboxService(runtime).edit(actor, bot.id, item.id, BotInboxEdit(revision=0, state="dismissed"))
     assert denied.value.status_code == 404
+
+
+@pytest.mark.parametrize("permission,action", [(True, None), (False, "restart"), (False, "pause")])
+async def test_targeted_text_answers_only_the_requesters_ordinary_bot_question(runtime, actor, permission, action):
+    bot = (await create(runtime, actor)).bot
+    member = await person(runtime)
+    await share(runtime, actor, bot, member)
+    turn, prepared = await active_bot(runtime, actor, bot.id)
+    await waiting(runtime, prepared, permission=permission)
+    submit = runtime.database.bot_execution.submit
+    body = NewMessage(prompt="Green", request_key="text-answer", reply_to=turn.id)
+    separate = await submit(actor, bot.id, NewMessage(prompt="A different task", request_key="new-task"))
+    assert separate.status == "queued" and not separate.deferred_results
+    if permission:
+        with pytest.raises(HTTPException) as mixed:
+            await submit(actor, bot.id, body)
+        assert mixed.value.status_code == 409
+        assert (await listing(runtime, actor, bot.id)).items[0].turn_id == turn.id
+    else:
+        resumed = await submit(actor, bot.id, body)
+        assert resumed.deferred_results and resumed.actor_id == actor.id
+        bot = await runtime.database.bots.read(actor, bot.id)
+        await runtime.database.bots.control(actor, bot.id, BotControl(revision=bot.revision, action=action))
+        for target in (None, turn.session_id):
+            assert (await submit(actor, bot.id, body, session_id=target)).id == resumed.id
+    foreign = await runtime.database.create_session(actor, NewSession())
+    for sender, target, change, status in (
+        (member, turn.session_id, {}, {403}),
+        (actor, foreign.id, {}, {404, 409}),
+        (actor, turn.session_id, {"prompt": "Blue"}, {409}),
+        (actor, turn.session_id, {"request_key": "fresh-answer"}, {409}),
+    ):
+        with pytest.raises(HTTPException) as denied:
+            await submit(sender, bot.id, body.model_copy(update=change), session_id=target)
+        assert denied.value.status_code in status
 
 
 async def test_snooze_dismiss_and_reopen_never_settle_a_question_and_answer_removes_it(runtime, actor):
