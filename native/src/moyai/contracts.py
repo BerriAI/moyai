@@ -84,6 +84,9 @@ class RunScope:
     bot: BotExecutionAuthority | None = None
     # Workflow version selects settlement of new human web questions only.
     bot_questions: bool = False
+    bot_account_requests: bool = False
+    # Frozen when a human web turn is prepared. Historical workflows lack the tool.
+    can_propose_bots: bool = False
     # Added only by the trusted guest broker after resolving its opaque token.
     # A guest must never receive or supply this credential-bearing RunScope.
     guest: GuestBinding | None = None

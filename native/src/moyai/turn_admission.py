@@ -350,6 +350,13 @@ class TurnAdmission:
                 db, actor.id, json.loads(turn.connections), shared_session=context.visibility == "shared",
                 surface=context.surface,
             )
+            from .bot_execution_models import BotInputReceipt, BotSession
+            account_requests = False
+            if bot is not None and not member and not delegation:
+                receipt = await db.get(BotInputReceipt, bot[0].input_id)
+                owner = await db.get(BotSession, session.id)
+                account_requests = bool(receipt and receipt.source in {"web", "answer", "account_consent"}
+                                        and owner and owner.role == "coordinator" and owner.audience == "web")
             scope = RunScope(
                 session.id, turn.id, actor.id, turn.model, grants, session.visibility,
                 "automation" if context.surface == "automation" else session.surface,
@@ -359,7 +366,7 @@ class TurnAdmission:
                 delegation_depth=delegation.depth if delegation else 0,
                 delegation_generated=generated_delegation is not None,
                 execution_context=context if bot or delegation or context.surface == "automation" or session.surface == chat_sharing.SURFACE else None,
-                bot=bot[0] if bot is not None else None,
+                bot=bot[0] if bot is not None else None, bot_account_requests=account_requests,
             )
             goal = await self.database.goals.authorize(db, turn)
             if goal is not None:
@@ -511,6 +518,8 @@ class TurnAdmission:
                     "Moyai verified request metadata (context, not permission):\n"
                     + json.dumps(attribution, ensure_ascii=False) + "\n\n" + prompt
                 )
+            from .bot_creation_proposals import requester_chat
+            scope.can_propose_bots = await requester_chat(self.database, db, scope, session)
             prepared = PreparedTurn(
                 scope=scope,
                 prompt=prompt,

@@ -2820,6 +2820,82 @@ export type BotAccessStatus = {
 };
 
 /**
+ * BotAccountDecline
+ */
+export type BotAccountDecline = {
+    /**
+     * Action
+     */
+    action: 'decline';
+    /**
+     * Tool Call Id
+     */
+    tool_call_id: string;
+};
+
+/**
+ * BotAccountGrant
+ */
+export type BotAccountGrant = {
+    /**
+     * Acknowledge Access
+     */
+    acknowledge_access?: boolean;
+    /**
+     * Action
+     */
+    action: 'grant';
+    /**
+     * Connection Id
+     */
+    connection_id: string;
+    /**
+     * Connection Revision
+     */
+    connection_revision: number;
+    /**
+     * Revision
+     */
+    revision: number;
+    /**
+     * Tool Call Id
+     */
+    tool_call_id: string;
+};
+
+/**
+ * BotAccountRequest
+ */
+export type BotAccountRequest = {
+    /**
+     * Connection Id
+     */
+    connection_id?: string | null;
+    /**
+     * Provider
+     */
+    provider: 'linear' | 'notion' | 'github' | 'google_calendar' | 'gmail' | 'slack';
+    /**
+     * Reason
+     */
+    reason: string;
+};
+
+/**
+ * BotAccountResolution
+ */
+export type BotAccountResolution = {
+    /**
+     * Status
+     */
+    status: 'granted' | 'declined';
+    /**
+     * Turn Id
+     */
+    turn_id: string | null;
+};
+
+/**
  * BotAutomationPolicyEdit
  */
 export type BotAutomationPolicyEdit = {
@@ -3120,6 +3196,28 @@ export type BotCreate = {
      * Request Key
      */
     request_key: string;
+};
+
+/**
+ * BotDefinition
+ */
+export type BotDefinition = {
+    /**
+     * Avatar
+     */
+    avatar?: 'moyai' | 'spark' | 'code' | 'compass';
+    /**
+     * Description
+     */
+    description?: string;
+    /**
+     * Instructions
+     */
+    instructions?: string;
+    /**
+     * Name
+     */
+    name: string;
 };
 
 /**
@@ -9020,6 +9118,7 @@ export type PendingEffect = {
  * PendingRequests
  */
 export type PendingRequests = {
+    readonly account_request: BotAccountRequest | null;
     /**
      * Approvals
      */
@@ -9057,6 +9156,7 @@ export type PendingToolCall = {
         [key: string]: JsonValue;
     } | null;
     automation_approval: AutomationApproval | null;
+    readonly bot_creation: BotDefinition | null;
     readonly calendar_change: CalendarEventCreate | null;
     /**
      * Id
@@ -17834,6 +17934,51 @@ export type CreateBotSessionMessageResponses = {
 };
 
 export type CreateBotSessionMessageResponse = CreateBotSessionMessageResponses[keyof CreateBotSessionMessageResponses];
+
+export type DecideBotAccountRequestData = {
+    /**
+     * Body
+     */
+    body: ({
+        action: 'grant';
+    } & BotAccountGrant) | ({
+        action: 'decline';
+    } & BotAccountDecline);
+    path: {
+        /**
+         * Bot Id
+         */
+        bot_id: string;
+        /**
+         * Session Id
+         */
+        session_id: string;
+        /**
+         * Turn Id
+         */
+        turn_id: string;
+    };
+    query?: never;
+    url: '/api/bots/{bot_id}/sessions/{session_id}/turns/{turn_id}/account';
+};
+
+export type DecideBotAccountRequestErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type DecideBotAccountRequestError = DecideBotAccountRequestErrors[keyof DecideBotAccountRequestErrors];
+
+export type DecideBotAccountRequestResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotAccountResolution;
+};
+
+export type DecideBotAccountRequestResponse = DecideBotAccountRequestResponses[keyof DecideBotAccountRequestResponses];
 
 export type GetBotSettingsData = {
     body?: never;

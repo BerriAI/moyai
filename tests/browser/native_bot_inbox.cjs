@@ -145,17 +145,31 @@ for (const status of [403, 404]) test(`inbox invalidation aborts a pending succe
   assert.equal(state.writes.length, 1, "retrying the read must not replay the mutation");
 });
 
-for (const theme of ["dark", "light"]) for (const width of [1440, 768, 320]) test(`a later inbox page answers its own question and stays settled after a failed refresh at ${width}px in ${theme}`, async t => {
+for (const account of [false, true]) for (const theme of ["dark", "light"]) for (const width of [1440, 768, 320]) test(`a later inbox page resolves its own ${account ? "account request" : "question"} and stays settled after a failed refresh at ${width}px in ${theme}`, async t => {
   const { page, state } = await open(t, "bots/bot-one/inbox?view=all", width, theme);
   state.next = "notice:older";
   const questions = [{ header: "Choice", question: "Continue this older task?", multi_select: false, options: [{ label: "Yes" }] }];
   state.older = [{ ...items()[0], id: "notice:old", title: "Earlier question", state: "dismissed", session_id: "older-session", turn_id: "older-turn",
-    pending_question: { calls: [{ tool_call_id: "ask", tool_name: "ask_user_question", args: { questions } }],
+    pending_question: account ? { calls: [{ tool_call_id: "account-call", tool_name: "request_bot_account", args: {} }],
+      approvals: [], metadata: {}, questions: [], account_request: { provider: "github", reason: "Read this older task.", connection_id: null } }
+      : { calls: [{ tool_call_id: "ask", tool_name: "ask_user_question", args: { questions } }],
       approvals: [], metadata: {}, questions: [{ id: "ask", questions }] } }];
+  if (account) await page.route(/\/api\/bots\/bot-one\/sessions\/older-session\//, route => {
+    state.answers.push(route.request().postDataJSON());
+    return route.fulfill({ json: { status: "declined", turn_id: null } });
+  });
   await page.getByRole("button", { name: "Refresh inbox" }).click();
   await page.getByRole("link", { name: "Older items" }).click();
   const row = page.getByRole("article", { name: "Earlier question" }), respond = row.locator("summary");
   await respond.focus(); await page.keyboard.press("Enter");
+  if (account) {
+    await row.getByText(/Read this older task/).waitFor();
+    state.error = 503; await row.getByRole("button", { name: "Decline", exact: true }).click();
+    await row.getByText("Decision sent.", { exact: true }).waitFor();
+    await row.getByRole("button", { name: "Refresh request" }).click();
+    assert.equal(await row.getByRole("button", { name: "Decline", exact: true }).count(), 0);
+    assert.deepEqual(state.answers, [{ action: "decline", tool_call_id: "account-call" }]);
+  } else {
   const custom = row.getByRole("textbox", { name: "Custom answer for Choice", exact: true });
   await custom.fill("Continue safely."); await respond.click(); await respond.click();
   assert.equal(await custom.inputValue(), "Continue safely.");
@@ -165,6 +179,7 @@ for (const theme of ["dark", "light"]) for (const width of [1440, 768, 320]) tes
   await row.locator("form").evaluate(form => form.requestSubmit());
   assert.deepEqual(state.answers.map(({ path, body }) => [path, body.turn_id, body.answers.ask.answers[0].custom_answer]),
     [["/api/sessions/older-session/answers", "older-turn", "Continue safely."]]);
+  }
   assert.equal(state.reads.at(-1).view, "all"); assert.equal(state.reads.at(-1).before, "notice:older");
   assert.match(page.url(), /before=notice%3Aolder$/);
   state.error = 0;
