@@ -2625,6 +2625,11 @@
             "title": "Entra Enabled",
             "type": "boolean"
           },
+          "gateway_enabled": {
+            "default": false,
+            "title": "Gateway Enabled",
+            "type": "boolean"
+          },
           "google_enabled": {
             "title": "Google Enabled",
             "type": "boolean"
@@ -2652,7 +2657,8 @@
           "google_enabled",
           "entra_enabled",
           "okta_enabled",
-          "access_enabled"
+          "access_enabled",
+          "gateway_enabled"
         ],
         "title": "AuthConfig",
         "type": "object"
@@ -27556,6 +27562,24 @@
           }
         },
         "summary": "Identities"
+      }
+    },
+    "/api/auth/litellm/start": {
+      "post": {
+        "operationId": "startGatewaySignIn",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SignInRedirect"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Start"
       }
     },
     "/api/auth/okta/start": {

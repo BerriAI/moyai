@@ -613,6 +613,9 @@ class InferenceUsageTransport(httpx.AsyncBaseTransport):
                 request, actor_id=context.scope.payer_id,
                 organization=context.database.settings.customer_org_alias,
             )
+            if context.database.settings.gateway_login:
+                from .gateway_login import authorize_request
+                await authorize_request(request, context.database, context.scope.actor_id)
             await capture.persist()
         # No await between this observation and the underlying outbound attempt.
         # The broker supplies its own ingress time; never accept a client clock.

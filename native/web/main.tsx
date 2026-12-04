@@ -16,7 +16,7 @@ import { ShareChat } from "./navigation/share-chat"
 import "./style.css"
 import "./product-shell.css"
 import { csrfToken, setCsrf } from "./api"
-import { createBotSessionMessage, getMe, listPullRequestStatuses, startGoogleSignIn, startOktaSignIn, startEntraSignIn, type Me, type PullRequestStatus } from "./generated/api"
+import { createBotSessionMessage, getMe, listPullRequestStatuses, startGoogleSignIn, startOktaSignIn, startEntraSignIn, startGatewaySignIn, type Me, type PullRequestStatus } from "./generated/api"
 import { cancelQueuedTurn, createSession, createSessionMessage, getAuthConfig, getSession, listConnections, listSessions, loginWithPassword, logout, retrySlackDelivery, steerQueuedTurn, stopSession, updateQueuedTurn, type AuthConfig, type ConnectionView } from "./generated/api"
 import { listHistorySessions, searchHistory } from "./generated/api"
 import { downloadDebugTrace } from "./debug-trace"
@@ -343,6 +343,7 @@ function Login({ onLogin }: { onLogin: (me: Me) => void }) {
   return <main className="center"><section className="login" aria-labelledby="login-title">
     <h1 id="login-title">Welcome to Moyai</h1><p className="muted">Sign in to your workspace.</p>
     {!busy && !error && signInResult === "cancelled" && <p role="status">Sign-in was cancelled. You can try again.</p>}
+    {!busy && !error && signInResult === "failed" && <p role="status">Sign-in did not complete. Try again.</p>}
     {!config && !error && <p role="status">Loading sign-in options…</p>}
     {config?.google_enabled && <Button variant="outline" disabled={busy} onClick={async () => {
       setBusy(true); setError("")
@@ -359,6 +360,11 @@ function Login({ onLogin }: { onLogin: (me: Me) => void }) {
       try { const { data: result } = await startEntraSignIn({ body: { return_to: "/" } }); navigateAuth(result.url) }
       catch (reason) { setError(String(reason)); setBusy(false) }
     }}>Sign in with Microsoft</Button>}
+    {config?.gateway_enabled && <Button variant="outline" disabled={busy} onClick={async () => {
+      setBusy(true); setError("")
+      try { const { data: result } = await startGatewaySignIn(); navigateAuth(result.url) }
+      catch (reason) { setError(String(reason)); setBusy(false) }
+    }}>Login via LiteLLM Gateway</Button>}
     {config?.password_enabled && <form className="login-password" onSubmit={async event => {
       event.preventDefault(); setBusy(true); setError("")
       const form = new FormData(event.currentTarget)
@@ -376,7 +382,7 @@ function Login({ onLogin }: { onLogin: (me: Me) => void }) {
       <Button type="submit" disabled={busy}>{busy ? "Signing in…" : "Sign in"}</Button>
     </form>}
     {config?.access_enabled && <><p>Your organization uses Cloudflare Access. Continue through your organization’s sign-in to open Moyai.</p><Button onClick={() => location.reload()}>Continue to workspace</Button></>}
-    {config && !config.password_enabled && !config.google_enabled && !config.okta_enabled && !config.entra_enabled && !config.access_enabled && <p>No sign-in method is enabled. Contact your workspace administrator.</p>}
+    {config && !config.password_enabled && !config.google_enabled && !config.okta_enabled && !config.entra_enabled && !config.access_enabled && !config.gateway_enabled && <p>No sign-in method is enabled. Contact your workspace administrator.</p>}
     {error && <p className="error" role="alert">{error}</p>}
     {!config && error && <Button variant="outline" onClick={() => setRetry(value => value + 1)}>Retry sign-in options</Button>}
   </section></main>

@@ -64,6 +64,7 @@ class AuthConfig(ApiView):
     entra_enabled: bool = False
     okta_enabled: bool
     access_enabled: bool
+    gateway_enabled: bool = False
 
 
 class LoginResult(ApiView):

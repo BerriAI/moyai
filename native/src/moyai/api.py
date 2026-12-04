@@ -25,6 +25,7 @@ from pydantic_ai.run import AgentRunResultEvent
 from sqlalchemy import func, select, update
 from temporalio.service import RPCError
 
+from . import gateway_login
 from .api_views import (
     AuthConfig,
     ConnectionCheck,
@@ -384,6 +385,8 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
     if runtime.product is not None:
         from .product_auth import routes as product_auth_routes
         app.include_router(product_auth_routes(runtime, actor))
+    gateway_sign_in = runtime.product is None and runtime.settings.gateway_login
+    app.include_router(gateway_login.routes(runtime, session_cookie, enabled=gateway_sign_in))
     if runtime.product_connections is not None:
         from .product_connections import routes as product_connection_routes
         app.include_router(product_connection_routes(runtime.product_connections, runtime=runtime))
@@ -553,6 +556,8 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
 
     @app.post("/api/logout", operation_id="logout")
     async def logout(response: Response, user: User = Depends(actor)) -> LogoutResult:
+        if gateway_sign_in:
+            await gateway_login.sign_out(runtime.database, user.id)
         response.delete_cookie(runtime.product.security.session_cookie if runtime.product is not None else session_cookie,
                                path=base_path(runtime.settings.public_url) or "/")
         if runtime.product is not None and runtime.product.settings.cloudflare_access_login:
@@ -575,6 +580,7 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
             okta_enabled=bool(product and product.settings.okta_enabled()
                               and not product.settings.cloudflare_access_login),
             access_enabled=bool(product and product.settings.cloudflare_access_login),
+            gateway_enabled=gateway_sign_in,
         )
 
     @app.get("/api/me", operation_id="getMe")
