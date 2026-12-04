@@ -34,6 +34,7 @@ export function PersonalConnections({ userId, individual, children }: { userId: 
   const [state, setState] = useState<{ userId: string; rows?: PersonalOAuthView[]; error?: string }>({ userId })
   const [busy, setBusy] = useState<{ provider: PersonalOAuthView["provider"]; action: "connect" | "disconnect" | "attention" } | null>(null)
   const [calendarWrites, setCalendarWrites] = useState<boolean | null>(null)
+  const [calendarExisting, setCalendarExisting] = useState<boolean | null>(null)
   const [proactive, setProactive] = useState<Partial<Record<PersonalOAuthView["provider"], boolean>>>({})
   const [disconnect, setDisconnect] = useState<PersonalOAuthView | null>(null)
   const [notice, setNotice] = useState("")
@@ -49,7 +50,7 @@ export function PersonalConnections({ userId, individual, children }: { userId: 
     )
     return () => { generation.current++; controller.abort() }
   }, [userId, individual, revision])
-  useEffect(() => { setNotice(""); setProactive({}); setCalendarWrites(null) }, [userId, individual])
+  useEffect(() => { setNotice(""); setProactive({}); setCalendarWrites(null); setCalendarExisting(null) }, [userId, individual])
   useEffect(() => {
     const clear = () => {
       generation.current++; setState({ userId }); setDisconnect(null); setNotice("")
@@ -90,7 +91,8 @@ export function PersonalConnections({ userId, individual, children }: { userId: 
         const { data } = await startPersonalConnection({
           path: { provider: row.provider },
           body: { use_proactively: proactive[row.provider] ?? row.use_proactively ?? false,
-            ...(row.provider === "google_calendar" && (calendarWrites ?? row.calendar_event_writes) ? { calendar_event_writes: true } : {}) },
+            ...(row.provider === "google_calendar" && (calendarWrites ?? row.calendar_event_writes) ? { calendar_event_writes: true } : {}),
+            ...(row.provider === "google_calendar" && (calendarExisting ?? row.calendar_existing_changes) ? { calendar_existing_changes: true } : {}) },
         })
         if (!current()) return
         const destination = new URL(data.url)
@@ -146,7 +148,7 @@ export function PersonalConnections({ userId, individual, children }: { userId: 
       {!rows && !state.error && <p role="status">Loading your apps…</p>}
       {rows && <div className="ns-records">{rows.map(row => {
         const Icon = row.provider === "github" ? Github : row.provider === "gmail" ? Mail : row.provider === "google_calendar" ? CalendarDays : Link2
-        const readOnly = row.provider === "gmail" || (row.provider === "google_calendar" && !row.calendar_event_writes)
+        const readOnly = row.provider === "gmail" || (row.provider === "google_calendar" && !row.calendar_event_writes && !row.calendar_existing_changes)
         return <article className="ns-record" key={row.provider}>
           <Icon className="ns-record-icon" aria-hidden="true" />
           <div className="ns-record-copy">
@@ -158,7 +160,10 @@ export function PersonalConnections({ userId, individual, children }: { userId: 
               <label htmlFor="personal-calendar-event-writes"><Switch id="personal-calendar-event-writes"
                 checked={calendarWrites ?? row.calendar_event_writes ?? false} disabled={busy !== null || !row.configured}
                 onCheckedChange={setCalendarWrites} />Allow meeting creation</label>
-              <p className="ns-help">{row.connected ? "Reconnect to apply this choice. " : ""}You review each new meeting before Moyai sends it to Google.</p>
+              <label htmlFor="personal-calendar-existing"><Switch id="personal-calendar-existing"
+                checked={calendarExisting ?? row.calendar_existing_changes ?? false} disabled={busy !== null || !row.configured}
+                onCheckedChange={setCalendarExisting} />Allow meeting edits and cancellations</label>
+              <p className="ns-help">{row.connected ? "Reconnect to apply these choices. " : ""}You review each change before Moyai sends it to Google.</p>
             </div>}
             {typeof row.use_proactively === "boolean" && <div className="ns-google-attention">
               <label htmlFor={`proactive-${row.provider}`}><Switch id={`proactive-${row.provider}`}

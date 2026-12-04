@@ -5502,6 +5502,55 @@ export type CalendarEventCreate = {
 };
 
 /**
+ * CalendarEventEdit
+ */
+export type CalendarEventEdit = {
+    /**
+     * Calendar Id
+     */
+    calendar_id: string;
+    changes: CalendarMeetingEdits;
+    /**
+     * Current Attendees
+     *
+     * All email addresses on the current meeting, including its organizer if listed as an attendee.
+     */
+    current_attendees: Array<string>;
+    /**
+     * Current Start
+     *
+     * Current start.date or start.dateTime from the exact event.
+     */
+    current_start: string;
+    /**
+     * Current Title
+     *
+     * Current event summary exactly as read. Use an empty string for an untitled event.
+     */
+    current_title: string;
+    /**
+     * Etag
+     *
+     * Exact quoted etag from a fresh event read.
+     */
+    etag: string;
+    /**
+     * Event Id
+     */
+    event_id: string;
+    /**
+     * Send Updates
+     *
+     * Google notification recipients: all attendees, external calendar guests only, or none.
+     */
+    send_updates: 'all' | 'externalOnly' | 'none';
+    /**
+     * Target
+     */
+    target: 'event' | 'instance' | 'series';
+};
+
+/**
  * CalendarHintReceipt
  */
 export type CalendarHintReceipt = {
@@ -5509,6 +5558,29 @@ export type CalendarHintReceipt = {
      * Received
      */
     received: boolean;
+};
+
+/**
+ * CalendarMeetingEdits
+ */
+export type CalendarMeetingEdits = {
+    /**
+     * Attendees
+     */
+    attendees?: Array<string> | null;
+    /**
+     * Description
+     */
+    description?: string | null;
+    /**
+     * Location
+     */
+    location?: string | null;
+    period?: MeetingPeriod | null;
+    /**
+     * Summary
+     */
+    summary?: string | null;
 };
 
 /**
@@ -9157,7 +9229,10 @@ export type PendingToolCall = {
     } | null;
     automation_approval: AutomationApproval | null;
     readonly bot_creation: BotDefinition | null;
-    readonly calendar_change: CalendarEventCreate | null;
+    /**
+     * Calendar Change
+     */
+    readonly calendar_change: CalendarEventCreate | CalendarEventEdit | ReviewedCalendarEvent | null;
     /**
      * Id
      */
@@ -9237,6 +9312,10 @@ export type PersonalOAuthRequest = {
      */
     calendar_event_writes?: boolean;
     /**
+     * Calendar Existing Changes
+     */
+    calendar_existing_changes?: boolean;
+    /**
      * Use Proactively
      */
     use_proactively?: boolean;
@@ -9265,6 +9344,10 @@ export type PersonalOAuthView = {
      * Calendar Event Writes
      */
     calendar_event_writes: boolean;
+    /**
+     * Calendar Existing Changes
+     */
+    calendar_existing_changes: boolean;
     /**
      * Configured
      */
@@ -12430,6 +12513,54 @@ export type ResponsibilityView = {
      * Watermark
      */
     watermark: number;
+};
+
+/**
+ * ReviewedCalendarEvent
+ */
+export type ReviewedCalendarEvent = {
+    /**
+     * Calendar Id
+     */
+    calendar_id: string;
+    /**
+     * Current Attendees
+     *
+     * All email addresses on the current meeting, including its organizer if listed as an attendee.
+     */
+    current_attendees: Array<string>;
+    /**
+     * Current Start
+     *
+     * Current start.date or start.dateTime from the exact event.
+     */
+    current_start: string;
+    /**
+     * Current Title
+     *
+     * Current event summary exactly as read. Use an empty string for an untitled event.
+     */
+    current_title: string;
+    /**
+     * Etag
+     *
+     * Exact quoted etag from a fresh event read.
+     */
+    etag: string;
+    /**
+     * Event Id
+     */
+    event_id: string;
+    /**
+     * Send Updates
+     *
+     * Google notification recipients: all attendees, external calendar guests only, or none.
+     */
+    send_updates: 'all' | 'externalOnly' | 'none';
+    /**
+     * Target
+     */
+    target: 'event' | 'instance' | 'series';
 };
 
 /**
