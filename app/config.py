@@ -195,7 +195,8 @@ class Settings(KubernetesSandboxConfig):
                 'WORKSPACE_ACCESS_CLIENT_SECRET': self.cloudflare_access_client_secret}
 
     def person_login_enabled(self) -> bool:
-        return self.google_enabled() or self.okta_enabled() or self.entra_enabled() or self.cloudflare_access_login
+        return (self.google_enabled() or self.okta_enabled() or self.entra_enabled() or self.moyai_gateway_login
+                or self.cloudflare_access_login)
 
     workspace_password: str = ""
     workspace_member_password: str = ""
@@ -258,6 +259,7 @@ class Settings(KubernetesSandboxConfig):
     encryption_key: str = ""
     litellm_api_base: str = ""
     litellm_api_key: str = ""
+    moyai_gateway_login: bool = False
     moyai_customer_org_alias: str = Field(default="", max_length=200, pattern=r"^[\x20-\x7E]*$")
     litellm_spend_recovery_enabled: bool = True
     model_context_limits: dict[str, ModelContextLimits] = Field(default_factory=dict)

@@ -141,6 +141,11 @@ class Security:
                         or info.get("client_id") != self.settings.entra_client_id.lower() or not identity.get("oid")):
                     return None
                 role = "member"
+            elif method in {"litellm", "account"}:
+                enabled = self.settings.moyai_gateway_login if method == "litellm" else self.settings.password_login_enabled
+                if not enabled or not info.get("oidc_bound") or not info.get("identity", {}).get("sub"):
+                    return None
+                role = "member"
             elif method == "local":
                 if not self.local_preview():
                     return None
@@ -151,8 +156,9 @@ class Security:
                     info.get("password_tag", ""), digest(self.settings.workspace_member_password))
             ):
                 return None
-            if (self.user_roles and self.settings.entra_enabled() and info.get("oidc_bound")
-                    and method in {"google", "okta", "entra"}):
+            if self.user_roles and info.get("oidc_bound") and (
+                    method in {"litellm", "account"}
+                    or self.settings.entra_enabled() and method in {"google", "okta", "entra"}):
                 try:
                     role = self.user_roles.bound_role(info)
                 except ValueError:
@@ -251,7 +257,7 @@ class Security:
         if identity:
             if oidc_bound:
                 info["oidc_bound"] = True
-            info.update(identity=identity, client_id=(self.settings.entra_client_id.lower() if method == "entra" else getattr(self.settings, method + "_client_id")))
+            info.update(identity=identity, client_id=(self.settings.entra_client_id.lower() if method == "entra" else getattr(self.settings, method + "_client_id", "")))
         elif role == "member":
             info["password_tag"] = digest(self.settings.workspace_member_password)
         self.set_session_cookie(response, info)

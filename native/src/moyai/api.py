@@ -385,7 +385,9 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
     if runtime.product is not None:
         from .product_auth import routes as product_auth_routes
         app.include_router(product_auth_routes(runtime, actor))
-    gateway_sign_in = runtime.product is None and runtime.settings.gateway_login
+    gateway_sign_in = runtime.settings.gateway_login and not (
+        runtime.product is not None and runtime.product.settings.cloudflare_access_login
+    )
     app.include_router(gateway_login.routes(runtime, session_cookie, enabled=gateway_sign_in))
     if runtime.product_connections is not None:
         from .product_connections import routes as product_connection_routes
@@ -531,9 +533,11 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
     @app.post("/api/login", operation_id="loginWithPassword")
     async def login(body: Login, request: Request, response: Response) -> LoginResult:
         if runtime.product is not None:
-            from .product_auth import password_login
+            from .product_auth import account_login, password_login
+            password = body.password.get_secret_value()
             return LoginResult.model_validate(
-                await password_login(runtime, body.password.get_secret_value(), request, response)
+                await account_login(runtime, body.username, password, request, response) if body.username
+                else await password_login(runtime, password, request, response)
             )
         await runtime.database.limit_login(
             request.client.host if request.client else "unknown", body.username
@@ -555,9 +559,11 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
         return LoginResult(csrf=csrf)
 
     @app.post("/api/logout", operation_id="logout")
-    async def logout(response: Response, user: User = Depends(actor)) -> LogoutResult:
+    async def logout(request: Request, response: Response, user: User = Depends(actor)) -> LogoutResult:
         if gateway_sign_in:
             await gateway_login.sign_out(runtime.database, user.id)
+            # Signing out ended this person's product authority on purpose; do not answer 401 for it.
+            request.state.product_identity_grant = None
         response.delete_cookie(runtime.product.security.session_cookie if runtime.product is not None else session_cookie,
                                path=base_path(runtime.settings.public_url) or "/")
         if runtime.product is not None and runtime.product.settings.cloudflare_access_login:
@@ -566,14 +572,11 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
 
     @app.get("/api/auth/config", operation_id="getAuthConfig")
     async def auth_config() -> AuthConfig:
+        from .product_auth import accounts_enabled
         product = runtime.product
         return AuthConfig(
             mode="existing" if product is not None else "standalone",
-            password_enabled=bool(
-                product.settings.password_login_enabled
-                and (product.settings.workspace_password or product.settings.workspace_member_password)
-                and not product.settings.cloudflare_access_login
-            ) if product is not None else True,
+            password_enabled=accounts_enabled(runtime) if product is not None else True,
             google_enabled=bool(product and product.settings.google_enabled()
                                 and not product.settings.cloudflare_access_login),
             entra_enabled=bool(product and product.settings.entra_enabled() and not product.settings.cloudflare_access_login),

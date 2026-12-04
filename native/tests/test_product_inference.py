@@ -1019,3 +1019,64 @@ async def test_restricted_contributor_computer_and_inference_use_the_saved_membe
     with pytest.raises(InferenceAdmissionError):
         await perform(ctx, logical="stale")
     assert len(ctx.calls) == 1 and len(await requests(ctx)) == 1
+
+
+async def test_broker_sends_the_request_as_the_person_who_signed_in_through_the_gateway(inference):
+    import time
+
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from test_gateway_login import GATEWAY, Gateway, opened_proof
+
+    from moyai.gateway_login_models import GatewayCredential
+
+    ctx, database = inference, inference.product.database
+    database.settings.gateway_login, database.settings.gateway_url = True, "https://gateway.invalid/v1"
+    gateway = Gateway()
+    gateway.issued = 1
+    database.gateway_login_transport = httpx.MockTransport(gateway)
+    await perform(ctx, logical="deployment-key")
+    assert ctx.calls[-1]["authorization"] == "Bearer synthetic-inference-key"
+
+    saved = {
+        "client_id": "client-1", "issuer": GATEWAY, "access_token": "access-1", "refresh_token": "refresh-1",
+        "bound": True, "expires_at": int(time.time()) + 600, "user_id": "alice", "team_id": "team-a",
+        "key": ec.generate_private_key(ec.SECP256R1()).private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption(),
+        ).decode(),
+    }
+
+    async def save(**changes):
+        async with database.sessions.begin() as db:
+            await db.merge(GatewayCredential(
+                user_id=ctx.scope.payer_id, encrypted=database.security.seal({**saved, **changes}),
+            ))
+
+    await save()
+    await perform(ctx, logical="signed-in")
+    assert ctx.calls[-1]["authorization"] == "DPoP access-1"
+    opened_proof(SimpleNamespace(headers=ctx.calls[-1]), "POST", GATEWAY + "/v1/responses", "access-1")
+
+    async def attempt(logical):
+        activity = InferenceActivity(database, ctx.scope, logical + "/1", logical_identity=logical)
+        token = INFERENCE_ACTIVITY.set(activity)
+        try:
+            async with httpx2.AsyncClient(transport=InferenceUsageTransport(
+                httpx2.MockTransport(lambda request: ctx.calls.append(request)), require_admission=True,
+            )) as client:
+                with pytest.raises((httpx.HTTPStatusError, PermissionError)):
+                    await client.post(
+                        "https://gateway.invalid/v1/responses", headers={"authorization": "Bearer synthetic-inference-key"},
+                        json={"model": "test", "input": "hello"},
+                    )
+        finally:
+            INFERENCE_ACTIVITY.reset(token)
+        return activity
+
+    await save(expires_at=0)
+    sent, gateway.down = len(ctx.calls), True
+    assert (await attempt("gateway-down")).admission_error is None
+    gateway.down, gateway.refuse_token = False, True
+    assert isinstance((await attempt("refused")).admission_error, PermissionError)
+    assert len(ctx.calls) == sent
+    assert [row.status for row in await requests(ctx)][-2:] == ["not_dispatched", "not_dispatched"]

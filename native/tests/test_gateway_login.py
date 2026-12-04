@@ -54,6 +54,7 @@ class Gateway:
         self.issued = 0
         self.refuse_token = False
         self.down = False
+        self.user_role: str | None = None
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
@@ -84,6 +85,7 @@ class Gateway:
         return httpx.Response(200, json={
             "access_token": f"access-{self.issued}", "refresh_token": f"refresh-{self.issued}",
             "token_type": self.token_type, "expires_in": self.expires_in, "user_id": "alice", "team_id": "team-a",
+            **({"user_role": self.user_role} if self.user_role else {}),
         })
 
 
@@ -251,3 +253,10 @@ async def test_signing_out_revokes_the_grant_and_never_falls_back_to_the_deploym
         await sign_in(client, gateway)
         assert (await client.get("/api/me")).status_code == 200
     assert (await model_request(runtime, row.user_id)).headers["authorization"] == "DPoP access-2"
+
+
+async def test_a_gateway_proxy_admin_signs_in_as_an_administrator(runtime, gateway):
+    gateway.user_role = "proxy_admin"
+    async with browser(runtime) as client:
+        await sign_in(client, gateway)
+        assert (await client.get("/api/me")).json()["user"]["role"] == "admin"
