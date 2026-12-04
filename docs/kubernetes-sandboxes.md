@@ -5,6 +5,12 @@ Moyai can allocate one Kubernetes Job per active computer, using EKS's
 Helm chart; existing Modal and Lambda computers retain their original providers.
 This does not provision or upgrade an EKS cluster.
 
+For the full topology and component choices, start with
+[AWS deployment architecture](aws-architecture.md). This backend replaces Modal
+computers with EKS Jobs; it does not use the separate Lambda MicroVM backend.
+The signed v0.2.1 EKS path has live execution/recovery evidence, while ECR-only
+distribution and AWS-only model routing remain unvalidated.
+
 ## Prerequisites
 
 - EKS 1.36 or later with Auto Mode and a working `isolated-sandbox` RuntimeClass.

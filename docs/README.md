@@ -7,6 +7,10 @@
 | [Using Moyai](usage.md) | Chat, computer, files, Settings, connections and Slack |
 | [GitLab](gitlab.md) | Selected-project setup, native MR workflows, reviews and capability boundaries |
 | [Architecture](architecture.md) | Execution ownership, service roles and storage boundaries |
+| [AWS architecture and infrastructure choices](aws-architecture.md) | AWS-only target, selectable components and verified deployment limits |
+| [EKS sandbox computers](kubernetes-sandboxes.md) | Isolated Kubernetes Jobs, prerequisites, installation and recovery |
+| [Lambda MicroVM computers](aws-lambda-microvms.md) | Separate AWS sandbox backend and lifecycle |
+| [Helm installation](../charts/moyai/README.md) | Signed charts, EKS presets and fresh Kubernetes installations |
 | [Docker installation](../deploy/docker/README.md) | Versioned standalone or split services and upgrades |
 | Managed operations | Deployment workflows and runbooks are maintained in a private repository |
 | [Deployment contract](pydantic-deployment.md) | Runtime configuration, schema receipts and maintenance interfaces |

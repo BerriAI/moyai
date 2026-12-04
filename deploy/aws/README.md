@@ -1,4 +1,9 @@
-# Deploy Moyai on AWS
+# Deploy Moyai on EC2 with Lambda MicroVM computers
+
+This is the EC2/Lambda quickstart. For EKS-hosted application and agent computers,
+use the [AWS architecture guide](../../docs/aws-architecture.md) and
+[EKS sandbox installation](../../docs/kubernetes-sandboxes.md). The infrastructure
+below does not provision EKS or select the Kubernetes computer backend.
 
 This quickstart provisions a **new, single-instance installation** in your AWS
 account. Moyai, Temporal, its LiteLLM gateway, Bedrock inference, storage and

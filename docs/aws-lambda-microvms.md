@@ -1,9 +1,15 @@
 # Native Pydantic + Temporal on AWS Lambda MicroVMs
 
-For a new AWS installation, start with the [Terraform quickstart](../deploy/aws/README.md).
+For a new EC2 application installation with Lambda MicroVM computers, start with
+the [Terraform quickstart](../deploy/aws/README.md).
 It provisions the application infrastructure and uses an AWS-hosted LiteLLM
 gateway with Bedrock, then guides Slack setup and both recovery checks. The
 instructions below also support existing EC2/EKS installations.
+
+To run the computers themselves inside an EKS cluster, use
+[EKS sandbox Jobs](kubernetes-sandboxes.md) instead. The
+[AWS architecture guide](aws-architecture.md) compares these separate backends
+and the other infrastructure choices.
 
 `SANDBOX_PROVIDER=lambda` selects an AWS Lambda MicroVM for new native computers.
 Pydantic AI Harness and Temporal still own model calls, tools and durable

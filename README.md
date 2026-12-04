@@ -3,7 +3,8 @@
 Moyai is a shared AI workspace for coding and connected-service tasks. Chat with
 an agent, steer its work, answer questions, inspect its computer, and keep the
 resulting files and history. Pydantic AI and Harness provide the agent; Temporal
-runs durable execution, Modal or AWS Lambda MicroVMs provide its computer, and LiteLLM supplies models.
+runs durable execution, Modal, EKS-hosted Kubernetes Jobs or AWS Lambda MicroVMs
+provide its computer, and LiteLLM supplies models.
 
 The application has one Python installation, one lockfile, and one React frontend.
 An existing deployment keeps its users, permissions, historical sessions,
@@ -22,10 +23,15 @@ model, and session data are synthetic; the task is an unsent demo draft.*
 Try Moyai on your laptop with Docker, or deploy it on a server so it stays
 available when your laptop is off. The local quickstart manages SQLite, encrypted
 file storage and a local Temporal development server automatically. You only
-need a model gateway, an enabled Responses-capable model, and Modal credentials.
-Agents execute in Modal computers; Docker hosts the Moyai application.
+need a model gateway, an enabled Responses-capable model, and Modal credentials
+for this default quickstart. Agents execute in Modal computers; Docker hosts the
+Moyai application.
 
-For AWS ARM64 computers, follow the [native Lambda MicroVM setup](docs/aws-lambda-microvms.md).
+For computers inside your EKS cluster, use the
+[EKS sandbox guide](docs/kubernetes-sandboxes.md). Modal is optional in that mode.
+The [AWS architecture guide](docs/aws-architecture.md) maps the selectable
+infrastructure components and the remaining AWS-only qualification work.
+[Lambda MicroVMs](docs/aws-lambda-microvms.md) are a separate AWS backend.
 Modal remains the default for the quickstart below.
 
 ### Option 1: Try locally with Docker
@@ -91,9 +97,9 @@ above. From an existing checkout, you can alternatively copy `.env.example` to
 
 Use the [Docker installation guide](deploy/docker/README.md) for a persistent
 server deployment. Bring PostgreSQL, private S3-compatible storage, a reachable
-HTTPS origin, and the model/Modal settings above. The guide includes a complete
-environment example and instructions to obtain a release bundle or build one
-from a checkout.
+HTTPS origin, and model and computer-provider settings (Modal by default).
+The guide includes a complete environment example and instructions to obtain a
+release bundle or build one from a checkout.
 
 From the deployment directory, with the required settings exported:
 
@@ -156,6 +162,9 @@ development. Preserve `.data` and its generated encryption key across restarts.
   member computers, and durable Pause/Resume/time controls on Pydantic AI.
 - [Architecture](docs/architecture.md): how requests move through the system and
   which data belongs to each service.
+- [AWS architecture and infrastructure choices](docs/aws-architecture.md):
+  EKS-hosted computers, optional backends, and AWS-only deployment boundaries.
+- [Helm installation](charts/moyai/README.md): signed charts and EKS presets.
 - [Lens tracing](docs/tracing.md): export native runs and join them to gateway
   model calls, with replay-safe context propagation.
 - [Full Linux computers](docs/modal-runtime.md): select Modal's VM runtime for

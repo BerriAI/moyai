@@ -9,6 +9,8 @@ This guide describes the public runtime interfaces for self-hosted installations
 Managed deployment workflows and operator runbooks live in a private repository. See
 [Docker installation](../deploy/docker/README.md) for self-hosting and
 [schema migrations](schema-migrations.md) for canonical receipts.
+For EKS hosting, computer backends and AWS-only boundaries, see
+[AWS architecture and infrastructure choices](aws-architecture.md).
 
 ## Configuration contract
 

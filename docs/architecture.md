@@ -1,8 +1,9 @@
 # Architecture and execution
 
-Moyai composes Pydantic AI **2.55.0**, Harness **0.55.0**, Temporal, Modal and
-LiteLLM. Versions are pinned in the root `uv.lock`. The application supplies
-identity, authorization, admission, presentation, accounting and storage policy.
+Moyai composes Pydantic AI **2.55.0**, Harness **0.55.0**, Temporal, a selected
+computer provider, and LiteLLM. Versions are pinned in the root `uv.lock`.
+The application supplies identity, authorization, admission, presentation,
+accounting and storage policy.
 
 ```mermaid
 flowchart LR
@@ -12,13 +13,19 @@ flowchart LR
   Coordinator --> Temporal[Temporal workflows]
   Temporal --> Worker[Worker: Pydantic AI and Harness]
   Worker --> Model[LiteLLM Responses API]
-  Worker --> Computer[Modal computer]
+  Worker --> Computer[Computer: Modal, EKS Job or Lambda MicroVM]
   Worker --> Services[Authorized connected services]
   Worker --> DB
   Worker --> Objects[(Private object storage)]
   Broker[Broker: shared ownership and accounting] --> DB
   DB --> API
 ```
+
+Modal is the quickstart default, not a required service for every deployment.
+The [AWS architecture guide](aws-architecture.md) maps application hosting,
+computer providers, storage, Temporal and model routing. Selecting EKS computers
+does not automatically move the other components to AWS. Existing computers keep
+their original provider when the installation default changes.
 
 ## A turn
 

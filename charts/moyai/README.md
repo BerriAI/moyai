@@ -40,6 +40,9 @@ databases, buckets and queues.
 
 ## EKS-native sandbox backend
 
+See [AWS architecture and infrastructure choices](../../docs/aws-architecture.md)
+for the complete topology, optional providers and AWS-only qualification limits.
+
 Enable `kubernetesSandbox.enabled` to run computers as isolated Kubernetes Jobs.
 This requires EKS 1.36+, Auto Mode sandboxes, enforced network policy, and a
 digest-pinned workspace image. Modal remains the default. See the
@@ -48,7 +51,8 @@ values overlay, capacity controls, and local/EKS qualification steps.
 
 ## Install
 
-After a Moyai release publishes this chart, verify its OCI signature and both
+The [v0.2.1 release](https://github.com/BerriAI/moyai/releases/tag/v0.2.1)
+publishes this chart with a signed EKS preset. Verify its OCI signature and both
 image signatures using the exact publisher identity, issuer, source SHA and
 release tag documented in that release. Install the verified local archive.
 Keep the expected identity anchored in your trusted release policy; do not
@@ -64,8 +68,8 @@ The preset is `moyai/files/eks-values.yaml` inside the signed chart. It enables
 Kubernetes computers and pins the application and workspace images by digest;
 apply it last. A standalone values attachment or checksum alone does not
 establish its authenticity. Keep installation-specific destinations and Secret
-references in `product-dev.yaml`. Availability of source version 0.2.1 does not
-mean its release artifacts have been published.
+references in `product-dev.yaml`. For other versions, confirm that the release
+actually includes signed artifacts; a source version alone is not publication.
 
 A release chart pins the image digest built from the same revision. For a source
 checkout, build/push its Docker image and explicitly set image.digest. An older
