@@ -47,12 +47,13 @@ async def notice(runtime, prepared, kind="report", call_id="report", url=None):
     )
 
 
-async def waiting(runtime, prepared, *, permission=False):
+async def waiting(runtime, prepared, *, permission=False, optional=False):
     call = ToolCallPart("ask_user_question", {"questions": [{
         "header": "Color", "question": "Blue or green?", "options": [{"label": "Blue"}, {"label": "Green"}],
     }]}, tool_call_id="color")
     approval = ToolCallPart("write_file", {"path": "release.txt"}, tool_call_id="write")
-    pending = DeferredToolRequests(calls=[call], approvals=[approval] if permission else [])
+    pending = DeferredToolRequests(calls=[call], approvals=[approval] if permission else [],
+                                   metadata={"color": {"moyai_question_required": False}} if optional else {})
     conversation = Conversation(
         conversation_id=prepared.scope.conversation_id,
         messages=[ModelResponse(parts=[call, *([approval] if permission else [])])],
@@ -311,16 +312,25 @@ async def test_final_recheck_discards_answered_or_revoked_requests(runtime, acto
     assert (await listing(runtime, actor)).items == []
 
 
-async def test_http_contract_bounds_cache_and_checkpoint_reads(runtime, actor):
+@pytest.mark.parametrize("parked", [False, True])
+async def test_http_contract_bounds_cache_and_checkpoint_reads(runtime, actor, parked):
     bot = (await create(runtime, actor)).bot
-    _, prepared = await active_bot(runtime, actor, bot.id)
-    await notice(runtime, prepared)
+    turn, prepared = await active_bot(runtime, actor, bot.id)
+    if parked:
+        prepared.scope.bot_questions = True
+        await waiting(runtime, prepared)
+        await runtime.database.settle(turn.id)
+    else:
+        await notice(runtime, prepared)
     statements = []
     def capture(_conn, _cursor, statement, _parameters, _context, _executemany):
         statements.append(statement)
     event.listen(runtime.database.engine.sync_engine, "before_cursor_execute", capture)
     try:
         async with sign_in(runtime) as client:
+            if parked:
+                detail = await client.get(f"/api/sessions/{turn.session_id}?include_activity=false")
+                assert [q["turn_id"] for q in detail.json()["bot_questions"]] == [turn.id]
             for path in ("/api/bot-inbox", f"/api/bots/{bot.id}/inbox"):
                 response = await client.get(path)
                 assert response.status_code == 200, response.text
