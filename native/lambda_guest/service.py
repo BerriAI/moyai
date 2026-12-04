@@ -250,9 +250,11 @@ def workspace_process(body, stdio):
             WORKSPACE.command(argv, body.get("env", {})), cwd="/", env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin"},
             **stdio,
         )
-    # Legacy images are themselves the workspace. They cannot host an agent.
+    # A legacy VM is itself the workspace. Run as its image user; neither a
+    # requested program nor its descendants may gain privileges through exec.
     return subprocess.Popen(
-        argv, cwd="/workspace", env={**os.environ, **body.get("env", {})}, **stdio,
+        ["/usr/bin/setpriv", "--no-new-privs", "--", *argv], cwd="/workspace",
+        env={**os.environ, **body.get("env", {})}, **stdio,
     )
 
 
@@ -521,12 +523,13 @@ def prepare():
         CHECKPOINT_ROOT = WORKSPACE.prepare()
         AGENT_DIRECTORY.mkdir(mode=0o710, parents=True, exist_ok=True)
         os.chown(AGENT_DIRECTORY, 0, AGENT_UID)
-    elif image["uid"] != 0:
+    else:
         if ctypes.CDLL(None, use_errno=True).prctl(38, 1, 0, 0, 0):
             raise OSError(ctypes.get_errno(), "Could not disable privilege escalation")
-        checkpoint.SCOPES = ("home/moyai", "workspace")
-        checkpoint.BASELINE = ROOT / "base.json"
-        os.environ.update(HOME="/home/moyai", USER="moyai", LOGNAME="moyai")
+        if image["uid"] != 0:
+            checkpoint.SCOPES = ("home/moyai", "workspace")
+            checkpoint.BASELINE = ROOT / "base.json"
+            os.environ.update(HOME="/home/moyai", USER="moyai", LOGNAME="moyai")
     ROOT.mkdir(parents=True, exist_ok=True, mode=0o700)
     if not checkpoint.BASELINE.exists():
         if BOOTSTRAPPED:
