@@ -23,12 +23,15 @@ class BotPermissions(BotOutput):
     can_share: bool = False
 
 
-class BotCreate(BotInput):
-    request_key: str = Field(min_length=1, max_length=100)
+class BotDefinition(BotInput):
     name: str = Field(min_length=1, max_length=100)
     description: str = Field(default="", max_length=1000)
     avatar: BotAvatar = "moyai"
     instructions: str = Field(default="", max_length=32000)
+
+
+class BotCreate(BotDefinition):
+    request_key: str = Field(min_length=1, max_length=100)
 
 
 class BotEdit(BotInput):

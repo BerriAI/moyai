@@ -5263,6 +5263,153 @@
         "title": "BotAccessStatus",
         "type": "object"
       },
+      "BotAccountDecline": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "const": "decline",
+            "title": "Action",
+            "type": "string"
+          },
+          "tool_call_id": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Tool Call Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "action",
+          "tool_call_id"
+        ],
+        "title": "BotAccountDecline",
+        "type": "object"
+      },
+      "BotAccountGrant": {
+        "additionalProperties": false,
+        "properties": {
+          "acknowledge_access": {
+            "default": false,
+            "title": "Acknowledge Access",
+            "type": "boolean"
+          },
+          "action": {
+            "const": "grant",
+            "title": "Action",
+            "type": "string"
+          },
+          "connection_id": {
+            "maxLength": 36,
+            "minLength": 1,
+            "title": "Connection Id",
+            "type": "string"
+          },
+          "connection_revision": {
+            "minimum": 1.0,
+            "title": "Connection Revision",
+            "type": "integer"
+          },
+          "revision": {
+            "minimum": 1.0,
+            "title": "Revision",
+            "type": "integer"
+          },
+          "tool_call_id": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Tool Call Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "revision",
+          "connection_id",
+          "connection_revision",
+          "action",
+          "tool_call_id"
+        ],
+        "title": "BotAccountGrant",
+        "type": "object"
+      },
+      "BotAccountRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "connection_id": {
+            "anyOf": [
+              {
+                "maxLength": 36,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Connection Id"
+          },
+          "provider": {
+            "anyOf": [
+              {
+                "enum": [
+                  "linear",
+                  "notion",
+                  "github",
+                  "google_calendar",
+                  "gmail"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "slack",
+                "type": "string"
+              }
+            ],
+            "title": "Provider"
+          },
+          "reason": {
+            "maxLength": 500,
+            "minLength": 1,
+            "title": "Reason",
+            "type": "string"
+          }
+        },
+        "required": [
+          "provider",
+          "reason"
+        ],
+        "title": "BotAccountRequest",
+        "type": "object"
+      },
+      "BotAccountResolution": {
+        "additionalProperties": false,
+        "properties": {
+          "status": {
+            "enum": [
+              "granted",
+              "declined"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Turn Id"
+          }
+        },
+        "required": [
+          "status",
+          "turn_id"
+        ],
+        "title": "BotAccountResolution",
+        "type": "object"
+      },
       "BotAutomationPolicyEdit": {
         "additionalProperties": false,
         "properties": {
@@ -5745,10 +5892,49 @@
           }
         },
         "required": [
-          "request_key",
-          "name"
+          "name",
+          "request_key"
         ],
         "title": "BotCreate",
+        "type": "object"
+      },
+      "BotDefinition": {
+        "additionalProperties": false,
+        "properties": {
+          "avatar": {
+            "default": "moyai",
+            "enum": [
+              "moyai",
+              "spark",
+              "code",
+              "compass"
+            ],
+            "title": "Avatar",
+            "type": "string"
+          },
+          "description": {
+            "default": "",
+            "maxLength": 1000,
+            "title": "Description",
+            "type": "string"
+          },
+          "instructions": {
+            "default": "",
+            "maxLength": 32000,
+            "title": "Instructions",
+            "type": "string"
+          },
+          "name": {
+            "maxLength": 100,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "title": "BotDefinition",
         "type": "object"
       },
       "BotDelete": {
@@ -8929,8 +9115,8 @@
           }
         },
         "required": [
-          "request_key",
           "name",
+          "request_key",
           "token"
         ],
         "title": "BotTemplateLinkCopy",
@@ -16047,6 +16233,17 @@
       },
       "PendingRequests": {
         "properties": {
+          "account_request": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BotAccountRequest"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "readOnly": true
+          },
           "approvals": {
             "items": {
               "$ref": "#/components/schemas/PendingToolCall"
@@ -16085,6 +16282,7 @@
           "calls",
           "approvals",
           "metadata",
+          "account_request",
           "questions"
         ],
         "title": "PendingRequests",
@@ -16119,6 +16317,17 @@
                 "type": "null"
               }
             ]
+          },
+          "bot_creation": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BotDefinition"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "readOnly": true
           },
           "calendar_change": {
             "anyOf": [
@@ -16208,7 +16417,8 @@
           "provider_details",
           "part_kind",
           "automation_approval",
-          "calendar_change"
+          "calendar_change",
+          "bot_creation"
         ],
         "title": "PendingToolCall",
         "type": "object"
@@ -30381,6 +30591,88 @@
           }
         },
         "summary": "Session Message"
+      }
+    },
+    "/api/bots/{bot_id}/sessions/{session_id}/turns/{turn_id}/account": {
+      "post": {
+        "operationId": "decideBotAccountRequest",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "bot_id",
+            "required": true,
+            "schema": {
+              "title": "Bot Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "turn_id",
+            "required": true,
+            "schema": {
+              "title": "Turn Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "discriminator": {
+                  "mapping": {
+                    "decline": "#/components/schemas/BotAccountDecline",
+                    "grant": "#/components/schemas/BotAccountGrant"
+                  },
+                  "propertyName": "action"
+                },
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/BotAccountGrant"
+                  },
+                  {
+                    "$ref": "#/components/schemas/BotAccountDecline"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotAccountResolution"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Decide Account Request"
       }
     },
     "/api/bots/{bot_id}/settings": {

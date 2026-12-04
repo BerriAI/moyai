@@ -7,12 +7,13 @@ import { QuestionChoices } from "./question-choices"
 import { CalendarApprovalDetails, calendarApprovalTitle } from "./calendar-approval"
 import { AutomationApprovalDetails } from "./automation-approval"
 import { BrowserLoginCard, browserLoginMetadata, type LoginOutcome } from "./browser-login"
+import { BotAccountRequest } from "../bots/bot-account-request"
 
 function metadataText(value: { [key: string]: unknown } | undefined, key: string): string | undefined {
   const item = value?.[key]
   return typeof item === "string" ? item : undefined
 }
-export function PendingRequests({ pending, turnId, sessionId, submitted, onAccepted, onDone, onOpenComputer, submitAnswer }: { pending: Pending; turnId: string; sessionId: string; submitted: boolean; onAccepted: () => void; onDone: () => Promise<void>; onOpenComputer: () => void; submitAnswer?: (body: ApprovalReply) => Promise<unknown> }) {
+export function PendingRequests({ pending, turnId, sessionId, submitted, onAccepted, onDone, onOpenComputer, submitAnswer, botId, userId }: { pending: Pending; turnId: string; sessionId: string; submitted: boolean; onAccepted: () => void; onDone: () => Promise<void>; onOpenComputer: () => void; submitAnswer?: (body: ApprovalReply) => Promise<unknown>; botId?: string; userId?: string }) {
   const [values, setValues] = useState<Record<string, string[]>>({})
   const [custom, setCustom] = useState<Record<string, string>>({})
   const [approvals, setApprovals] = useState<Record<string, boolean>>({})
@@ -75,6 +76,11 @@ export function PendingRequests({ pending, turnId, sessionId, submitted, onAccep
     onAccepted()
     await refreshSubmitted()
   }
+  if (pending.account_request) return botId && userId && pending.calls[0]
+    ? <BotAccountRequest key={pending.calls[0].tool_call_id} request={pending.account_request}
+      botId={botId} userId={userId} sessionId={sessionId} turnId={turnId} toolCallId={pending.calls[0].tool_call_id}
+      submitted={submitted} onAccepted={onAccepted} onDone={onDone} />
+    : null
   return <>
     {credentials.map(call => {
       const requestId = metadataText(pending.metadata[call.tool_call_id], "request_id")
@@ -108,7 +114,24 @@ export function PendingRequests({ pending, turnId, sessionId, submitted, onAccep
           if (value.trim()) setValues(previous => ({ ...previous, [key]: [] }))
         }} />
     }))}
-    {pending.approvals.map(call => <fieldset key={call.tool_call_id} className={questions.length ? "question-approval" : undefined}><legend>{calendarApprovalTitle(call.calendar_change) ?? call.automation_approval?.title ?? `Allow ${call.tool_name.replaceAll("_", " ")}?`}</legend>{call.calendar_change ? <CalendarApprovalDetails change={call.calendar_change} /> : <AutomationApprovalDetails call={call} />}<div className="question-options">{[true, false].map(value => <Button key={String(value)} type="button" disabled={disabled} variant={approvals[call.tool_call_id] === value ? "secondary" : "outline"} onClick={() => setApprovals(previous => ({ ...previous, [call.tool_call_id]: value }))}>{value ? "Allow this action" : "Decline"}</Button>)}</div></fieldset>)}
+    {pending.approvals.map(call => <fieldset key={call.tool_call_id} className={questions.length ? "question-approval" : undefined}>
+      <legend>{call.bot_creation ? "Create this private bot?" : calendarApprovalTitle(call.calendar_change) ?? call.automation_approval?.title ?? `Allow ${call.tool_name.replaceAll("_", " ")}?`}</legend>
+      {call.bot_creation ? <div className="automation-approval">
+        <p><strong>{call.bot_creation.name}</strong></p>
+        {call.bot_creation.description && <p>{call.bot_creation.description}</p>}
+        <p>You will own this bot and pay for its usage. It starts with its own chat and memory and no connected accounts, secrets, or invited members.</p>
+        <dl>
+          <dt>Avatar</dt><dd>{call.bot_creation.avatar}</dd>
+          <dt>Instructions</dt><dd className="automation-approval-prompt" tabIndex={0} role="region" aria-label="Proposed bot instructions">{call.bot_creation.instructions || "No custom instructions"}</dd>
+        </dl>
+        <p>You have seven days to accept this proposal.</p>
+      </div> : call.calendar_change ? <CalendarApprovalDetails change={call.calendar_change} /> : <AutomationApprovalDetails call={call} />}
+      <div className="question-options">{[true, false].map(value => <Button key={String(value)} type="button" disabled={disabled}
+        variant={approvals[call.tool_call_id] === value ? "secondary" : "outline"}
+        onClick={() => setApprovals(previous => ({ ...previous, [call.tool_call_id]: value }))}>
+        {value ? "Allow this action" : "Decline"}
+      </Button>)}</div>
+    </fieldset>)}
     {credentials.length > 0 && <p>Resolve secure access above before continuing with these answers.</p>}
     {error && <p className="error" role="alert">{error}</p>}
     {submitted && <div className={questions.length ? "question-form-actions" : undefined}><Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => void refreshSubmitted()}>Refresh conversation</Button></div>}

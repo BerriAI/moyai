@@ -846,9 +846,9 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, for
           {active && ["starting", "running", "saving"].includes(active.status) && <div className="working live-action" role="status"><span className="running-dot" /><span>{active.status === "saving" ? "Saving the response…" : active.status === "starting" ? "Starting…" : reconnecting ? "Reconnecting to live progress…" : currentTool ? `${toolLabel(currentTool.name)}…` : "Working…"}</span>{!sideMode && <Button type="button" variant="ghost" size="sm" onClick={() => addTab("activity")}>Activity</Button>}</div>}
           {view.pending && active && (view.can_answer ?? (active.is_self ?? active.actor_id === me.user.id)) && <>
             {view.question_deadline && <p className="notice">Optional question. If unanswered, Moyai will continue using its judgment after {new Date(view.question_deadline).toLocaleTimeString([], { hour: "numeric", minute: "2-digit", second: "2-digit" })}.</p>}
-            <PendingRequests key={active.id} pending={view.pending} turnId={active.id} sessionId={id} submitted={requestAnswered} onAccepted={() => acceptAnswer(active.id)} onDone={load} onOpenComputer={() => sideMode ? sessionActions.openComputer(id) : addTab("computer")} />
+            <PendingRequests key={active.id} pending={view.pending} turnId={active.id} sessionId={id} botId={bot?.id} userId={me.user.id} submitted={requestAnswered} onAccepted={() => acceptAnswer(active.id)} onDone={load} onOpenComputer={() => sideMode ? sessionActions.openComputer(id) : addTab("computer")} />
           </>}
-          <BotQuestions questions={botQuestions} sessionId={id} answered={answeredRequests}
+          <BotQuestions questions={botQuestions} sessionId={id} botId={bot?.id} userId={me.user.id} answered={answeredRequests}
             onAccepted={acceptAnswer} onDone={load}
             onOpenComputer={() => sideMode ? sessionActions.openComputer(id) : addTab("computer")} />
           {moreBotQuestions && bot && <p className="notice">More questions are waiting.{" "}
