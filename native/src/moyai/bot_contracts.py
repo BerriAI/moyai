@@ -223,14 +223,17 @@ class BotMemberRemove(BotInput):
     user_id: str = Field(min_length=1, max_length=512)
 
 
-class BotConnectionAdd(BotInput):
+class BotPersonalConnectionGrant(BotInput):
     revision: int = Field(ge=1)
     connection_id: str = Field(min_length=1, max_length=36)
     connection_revision: int = Field(ge=1)
+    acknowledge_access: bool = False
+
+
+class BotConnectionAdd(BotPersonalConnectionGrant):
     read_only: bool = True
     require_approval: bool = True
     allowed_tools: list[str] | None = Field(default=None, max_length=200)
-    acknowledge_access: bool = False
     slack_allowed: bool = False
 
     @model_validator(mode="after")
@@ -250,6 +253,7 @@ class BotConnectionRevoke(BotInput):
 class BotConnectionAccess(BotOutput):
     id: str
     bot_id: str
+    bot_name: str | None = None
     connection_id: str
     name: str
     kind: str
@@ -270,6 +274,8 @@ class BotConnections(BotOutput):
     bot_id: str
     revision: int
     can_add: bool
+    can_give_personal: bool
+    personal_connection_kinds: list[str]
     items: list[BotConnectionAccess]
 
 
