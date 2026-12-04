@@ -7,10 +7,17 @@ let fixture, browser;
 before(async () => { fixture = await settingsFixture(); browser = await chromium.launch(); });
 after(async () => { await browser?.close(); await fixture?.close(); });
 
+function question(turn_id, can_reply_with_text = true) {
+  const questions = [{ header: "Choice", question: `Reply to ${turn_id}?`, multi_select: false, options: [{ label: "Yes" }, { label: "No" }] }];
+  return { turn_id, can_reply_with_text, pending: { calls: [{ tool_call_id: turn_id, tool_name: "ask_user_question", args: { questions } }],
+    approvals: [], metadata: {}, questions: [{ id: turn_id, questions }] } };
+}
+
 async function open(t, options = {}) {
   fixture.reset();
   const state = {
     status: 200, sessionStatus: 200, dropNextResponse: false, inputs: [], inputPaths: [], unexpected: [], turns: [], messages: [], opens: 0,
+    botQuestions: [], moreBotQuestions: false, answers: [], answerRefreshError: false,
     role: options.role ?? "coordinator", canSend: options.readOnly !== true,
     bot: { id: "release-bot", owner_id: "creator", name: "Release helper", description: "Keep the release on track.",
       avatar: "moyai", state: "active", revision: 1, shared: true, can_archive: false,
@@ -59,11 +66,17 @@ async function open(t, options = {}) {
       return json(state.bot);
     }
     if (path.startsWith("/api/sessions/bot-chat")) {
+      if (path.endsWith("/answers")) {
+        state.answers.push(request.postDataJSON());
+        if (state.answerRefreshError) state.sessionStatus = 503;
+        return json({ ok: true });
+      }
       if (state.sessionStatus !== 200) return json({ detail: "Conversation access removed." }, state.sessionStatus);
       if (path.endsWith("/peer-requests")) return json({ items: [], next_before: null });
       if (path === "/api/sessions/bot-chat") return json({
         session: state.session, bot: { bot: state.bot, role: state.role, can_send: state.canSend && state.bot.state === "active" },
         turns: state.turns, messages: state.messages, transcript_version: String(state.messages.length), pending: null,
+        bot_questions: state.botQuestions, more_bot_questions: state.moreBotQuestions,
         can_answer: Boolean(state.session.active_turn), can_reply_with_text: Boolean(state.session.active_turn),
       });
       if (path.endsWith("/messages") && request.method() === "POST") {
@@ -106,10 +119,15 @@ for (const width of [1440, 768, 320]) test(`Shared bot uses its own admission an
   assert.deepEqual(state.unexpected, []);
 });
 
-for (const original of [undefined, "question-a"]) test(`A direct bot chat retains its ${original ?? "ordinary message"} draft and retry key when a new question arrives`, async t => {
+for (const parked of [false, true]) for (const original of [undefined, "question-a"]) test(`A direct bot chat retains its ${original ?? "ordinary message"} draft and retry key when a new ${parked ? "parked" : "active"} question arrives`, async t => {
   const { page, state, input } = await open(t, { direct: true });
   async function ask(id) {
-    Object.assign(state.session, { status: "waiting", active_turn: id });
+    if (parked) {
+      state.botQuestions = [question(id)];
+      Object.assign(state.session, { status: "running", active_turn: "worker" });
+      if (!state.turns.some(turn => turn.id === "worker")) state.turns.push({ id: "worker", actor_id: "other", status: "running", connections: [], usage: {} });
+    }
+    else Object.assign(state.session, { status: "waiting", active_turn: id });
     state.turns.unshift({ id, actor_id: "viewer", status: "waiting", connections: [], usage: {} });
     await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
   }
@@ -120,7 +138,7 @@ for (const original of [undefined, "question-a"]) test(`A direct bot chat retain
   await page.locator('.composer-wrap [role="alert"]').waitFor();
   assert.equal(await input.innerText(), "Retry the release check.");
   await ask("question-b");
-  await page.getByText(original ? /This draft is for an earlier question/ : /This draft will be queued/).waitFor();
+  await page.getByText(original ? /This draft is for an earlier question/ : parked ? /New messages will be queued separately/ : /This draft will be queued/).waitFor();
   await input.press("Enter");
   await input.filter({ hasText: "Retry the release check." }).waitFor({ state: "hidden" });
   if (!original) await page.getByLabel("Queued messages").getByText("Retry the release check.", { exact: true }).waitFor();
@@ -128,6 +146,48 @@ for (const original of [undefined, "question-a"]) test(`A direct bot chat retain
   assert.deepEqual(state.inputs.map(body => body.reply_to), [original, original]);
   assert.equal(state.opens, 0);
   assert.deepEqual(state.unexpected, []);
+});
+
+for (const width of [1440, 768, 320]) test(`Parked question forms settle independently and preserve drafts outside the queue at ${width}px`, async t => {
+  const { page, state, input } = await open(t, { width });
+  const refresh = () => page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  const cards = page.getByRole("region", { name: "Questions for you", exact: true });
+  Object.assign(state.session, { status: "running", active_turn: "worker" });
+  state.turns.push({ id: "worker", actor_id: "other", status: "running", connections: [], usage: {} });
+  state.botQuestions = [question("form-only", false)]; await refresh();
+  await cards.getByText("Reply to form-only?", { exact: true }).waitFor();
+  assert.equal(await page.getByRole("button", { name: "Answer question", exact: true }).count(), 0);
+  state.botQuestions = [question("first")]; state.moreBotQuestions = true; await refresh();
+  const overflow = page.getByRole("link", { name: "View all in Needs you", exact: true }); await overflow.waitFor();
+  assert.equal(await overflow.getAttribute("href"), "#bots/release-bot/inbox?view=all");
+  assert.equal(await page.getByRole("button", { name: "Answer question", exact: true }).count(), 0);
+  await input.fill("Queued independently"); await input.press("Enter");
+  await page.getByLabel("Queued messages").getByText("Queued independently", { exact: true }).waitFor();
+  assert.equal(state.inputs[0].reply_to, undefined);
+  assert.equal(await page.getByLabel("Queued messages").locator(".question-form").count(), 0);
+  state.botQuestions.push(question("second")); state.moreBotQuestions = false; await refresh();
+  await cards.getByText("Reply to second?", { exact: true }).waitFor();
+  assert.equal(await page.getByRole("button", { name: "Answer question", exact: true }).count(), 0);
+  state.botQuestions = [question("first")]; await refresh();
+  await cards.getByText("Reply to second?", { exact: true }).waitFor({ state: "hidden" });
+  await input.fill("Keep my first answer draft.");
+  state.botQuestions.push(question("second")); state.moreBotQuestions = true; await refresh();
+  const first = cards.locator('[data-bot-question-turn="first"]'), second = cards.locator('[data-bot-question-turn="second"]');
+  const custom = second.getByRole("textbox", { name: "Custom answer for Choice", exact: true });
+  await custom.fill("Keep the second form draft.");
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  state.answerRefreshError = true;
+  await first.getByRole("button", { name: "Yes", exact: true }).click();
+  await page.getByText(/This question was already answered/).waitFor();
+  await custom.press("Enter"); await second.getByRole("alert").waitFor();
+  assert.deepEqual(state.answers.map(answer => [answer.turn_id, answer.answers[answer.turn_id].answers[0].custom_answer]),
+    [["first", null], ["second", "Keep the second form draft."]]);
+  for (const form of await cards.locator("form").all()) await form.evaluate(node => node.requestSubmit());
+  assert.equal(state.answers.length, 2);
+  await input.press("Enter"); assert.equal(state.inputs.length, 1);
+  await page.getByRole("button", { name: "Queue as a separate message", exact: true }).click();
+  await input.filter({ hasText: "Keep my first answer draft." }).waitFor({ state: "hidden" });
+  assert.deepEqual([state.inputs[1].reply_to, state.inputs[1].prompt], [undefined, "Keep my first answer draft."]);
 });
 
 test("Pause disables new work without dropping the draft; use revocation clears the chat", async t => {
