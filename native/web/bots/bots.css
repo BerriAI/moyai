@@ -134,6 +134,8 @@
 .bot-inbox-summary { white-space: pre-wrap; line-height: 1.6; max-height: 240px; overflow-y: auto; }
 .bot-inbox-state { margin-top: 12px; }
 .bot-inbox-summary:focus-visible { outline: 2px solid var(--ui-primary); outline-offset: 3px; }
+.bot-inbox-question > summary { cursor: pointer; min-height: 36px; padding-block: 8px; }
+.bot-inbox-question > summary:focus-visible { outline: 2px solid var(--ui-primary); outline-offset: 3px; }
 .bot-access-request > p, .bot-access-request form { max-width: 640px; }
 .bot-access-request form { display: grid; gap: 16px; justify-items: start; }
 .bot-access-request .ns-field { width: 100%; }

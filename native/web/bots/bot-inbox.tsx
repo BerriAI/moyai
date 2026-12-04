@@ -2,10 +2,11 @@ import { useEffect, useRef, useState } from "react"
 import { ArrowLeft, ExternalLink, Inbox } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import {
-  getBotInbox, listBotInbox, updateBotInboxItem,
+  createSessionAnswer, getBotInbox, listBotInbox, updateBotInboxItem,
   type BotInboxEdit, type BotInboxItem, type ListBotInboxData,
 } from "../generated/api"
-import { ApiError } from "../api"
+import { ApiError, csrfToken } from "../api"
+import { PendingRequests } from "../messages/pending-requests"
 import { ReadNotice, ReadState, useBotRead, useBotWrite } from "./bot-state"
 
 const views = [
@@ -50,7 +51,7 @@ export function BotInboxPage({ route, botId }: { route: string; botId?: string }
       <p>Decisions, permission requests, pull requests and reports from your bots.</p>
     </div><Button variant="outline" asChild><a href="#bots"><ArrowLeft />All bots</a></Button></header>}
     {botId && <p ref={heading} tabIndex={-1}>Decisions, permission requests, pull requests and reports from this bot.</p>}
-    <p className="bot-inbox-explanation">Snooze and dismiss apply only to your inbox. Answer or approve in the original conversation.</p>
+    <p className="bot-inbox-explanation">Snooze and dismiss apply only to your inbox. Answer questions here or open the original conversation for other requests. Answers appear in shared conversation history.</p>
     <div className="bot-work-filters" role="group" aria-label="Filter inbox">
       {views.map(item => <Button key={item.value} variant={view === item.value ? "secondary" : "ghost"}
         aria-pressed={view === item.value} onClick={() => { location.hash = destination(item.value) }}>{item.label}</Button>)}
@@ -70,7 +71,7 @@ export function BotInboxPage({ route, botId }: { route: string; botId?: string }
       {before && <Button variant="outline" asChild><a href={destination()}>Newest items</a></Button>}
       {read.data?.next_cursor && <Button variant="outline" asChild><a href={destination(view, read.data.next_cursor)}>Older items</a></Button>}
     </div>
-    <p className="bot-hint">Requests appear for the person who can answer them. Reports and attached PRs are visible to people who can use the bot. Slack work stays in its original thread.</p>
+    <p className="bot-hint">Response controls appear only for the person who can answer. Reports and attached PRs are visible to people who can use the bot. Slack work stays in its original thread.</p>
   </section>
 }
 
@@ -78,6 +79,11 @@ function InboxItem({ item, onChanged, onRefresh, onAccessLost }: {
   item: BotInboxItem; onChanged: (state: BotInboxEdit["state"]) => void; onRefresh: () => void; onAccessLost: () => void
 }) {
   const write = useBotWrite(onAccessLost)
+  const [submitted, setSubmitted] = useState(false)
+  const live = useRef(true), auth = useRef(csrfToken())
+  useEffect(() => { live.current = true; return () => { live.current = false } }, [])
+  const current = () => live.current && auth.current === csrfToken()
+  const inlineQuestion = Boolean(item.pending_question && item.turn_id)
   const request = item.kind === "decision" || item.kind === "permission"
   const edit = (state: BotInboxEdit["state"]) => void write.run(async () => {
     try {
@@ -99,12 +105,27 @@ function InboxItem({ item, onChanged, onRefresh, onAccessLost }: {
     {item.state !== "open" && <p className="bot-inbox-state">{item.state === "snoozed" && item.snoozed_until
       ? `Snoozed until ${new Date(item.snoozed_until).toLocaleString()}` : "Dismissed for you"}</p>}
     <div className="bot-actions">
-      <Button variant={request ? "default" : "outline"} asChild><a href={`#${item.session_id}`}>{request ? "Respond in chat" : "Open conversation"}</a></Button>
+      <Button variant={request && !inlineQuestion ? "default" : "outline"} asChild><a href={`#${item.session_id}`}>{request && !inlineQuestion ? "Respond in chat" : "Open conversation"}</a></Button>
       {item.url && <Button variant="outline" asChild><a href={item.url} target="_blank" rel="noopener noreferrer">View PR<ExternalLink /></a></Button>}
       {item.state === "open" && <Button variant="ghost" disabled={write.busy} onClick={() => edit("snoozed")}>Snooze 1 day</Button>}
       {item.state !== "dismissed" && <Button variant="ghost" disabled={write.busy} onClick={() => edit("dismissed")}>Dismiss</Button>}
       {item.state !== "open" && <Button variant="ghost" disabled={write.busy} onClick={() => edit("open")}>Reopen</Button>}
     </div>
+    {item.pending_question && item.turn_id && <details className="bot-inbox-question">
+      <summary>Respond</summary>
+      <PendingRequests key={`${item.session_id}:${item.turn_id}`} pending={item.pending_question}
+        turnId={item.turn_id} sessionId={item.session_id} submitted={submitted}
+        onAccepted={() => { if (current()) setSubmitted(true) }}
+        onDone={async () => { if (current()) onRefresh() }}
+        onOpenComputer={() => { location.hash = item.session_id }}
+        submitAnswer={async body => {
+          try { await createSessionAnswer({ path: { session_id: item.session_id }, body }) }
+          catch (error) {
+            if (current() && error instanceof ApiError && [401, 403, 404].includes(error.status)) onAccessLost()
+            throw error
+          }
+        }} />
+    </details>}
     {write.error && <p role="alert">{write.error}</p>}
   </article></li>
 }
