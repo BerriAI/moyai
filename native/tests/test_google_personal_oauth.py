@@ -946,6 +946,7 @@ async def test_native_calendar_discovery_and_web_approval_resume_the_reviewed_ch
     from moyai import runtime as worker_runtime
     from moyai.connection_catalog import ConnectionToolSearch, connection_search
     from moyai.connections import connection_tools
+    from moyai.delegation import DelegationService
     from moyai.effects import EffectReceipts
 
     client, backend = google_oauth
@@ -963,6 +964,11 @@ async def test_native_calendar_discovery_and_web_approval_resume_the_reviewed_ch
     bot = (await create(runtime, actor)).bot
     await runtime.database.bot_resources.add(actor, bot.id, access(account, read_only=False))
     turn, prepared = await active_bot(runtime, actor, bot.id)
+    if not create_meeting:
+        child = await DelegationService(runtime.database).start(prepared.scope, "calendar-child", "Propose the requested meeting change.")
+        turn = await runtime.database.claim_next()
+        prepared = await runtime.admission.prepare(turn.id)
+        assert turn.session_id == child["session_id"] and prepared.scope.delegation_generated
     allowed = set(prepared.scope.grants[0].policy["allowed_tools"])
     assert allowed.intersection({"create_event", "edit_event", "cancel_event"}) == ({"create_event"} if create_meeting else {"edit_event", "cancel_event"})
     name = f"google_calendar_{account.id[:8]}_{operation}"
