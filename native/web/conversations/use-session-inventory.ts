@@ -34,6 +34,10 @@ export function useSessionInventory(me: Me | null, updates: SessionUpdates, watc
   viewNow.current = view
   const sessionsNow = useRef(sessions)
   sessionsNow.current = sessions
+  // A surface change affects the optional catalog, not the sidebar read or its
+  // access-denial fence. The next refresh samples the current surface.
+  const watchAccountsNow = useRef(watchPersonalAccounts)
+  watchAccountsNow.current = watchPersonalAccounts
 
   // Refresh errors belong to the inventory. A successful mutation must not become
   // a failed send/rename merely because its subsequent inventory read failed.
@@ -83,7 +87,10 @@ export function useSessionInventory(me: Me | null, updates: SessionUpdates, watc
           if (current() && reason instanceof ApiError && [401, 403, 404].includes(reason.status)) setSessions([])
           throw reason
         }),
-        watchPersonalAccounts && listConnections({ signal }).then(({ data: accounts }) => { if (current()) setConnections(accounts) }),
+        watchAccountsNow.current && listConnections({ signal }).then(
+          ({ data: accounts }) => { if (current() && watchAccountsNow.current) setConnections(accounts) },
+          reason => { if (watchAccountsNow.current) throw reason },
+        ),
         listSessionFolders({ signal }).then(({ data: groups }) => { if (current()) setFolders(groups) }),
       ])
       if (!current()) return
@@ -97,7 +104,7 @@ export function useSessionInventory(me: Me | null, updates: SessionUpdates, watc
     } finally {
       if (request === version.current) setState(previous => ({ ...previous, loading: false }))
     }
-  }, [view, pageCount, updates, watchPersonalAccounts])
+  }, [view, pageCount, updates])
 
   useEffect(() => {
     const clear = () => {
