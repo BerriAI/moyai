@@ -6,7 +6,7 @@ VM may report progress, but only the broker's retained results settle a turn.
 from __future__ import annotations
 
 import base64
-from collections.abc import Collection
+from collections.abc import Awaitable, Callable, Collection
 from dataclasses import replace
 from typing import TYPE_CHECKING, Self
 from uuid import UUID
@@ -48,6 +48,23 @@ if TYPE_CHECKING:
 def require_profile(profile: WorkspaceProfile | None, supported: Collection[str] = SUPPORTED_GUEST_PROFILES) -> None:
     if profile is not None and profile not in supported:
         raise preparation_blocked("guest_profile_unavailable")
+
+
+async def allocate_guest_vm(
+    control: LambdaControl, identity: str, *, before_retry: Callable[[], Awaitable[None]],
+    checkpoint: str | None = None,
+) -> LambdaVM:
+    """Reuse each durable launch until AWS confirms it is gone and the caller still owns the work."""
+    attempt = 0
+    while True:
+        name = identity if attempt == 0 else f"{identity}:retry:{attempt}"
+        try:
+            return await control.create(name, checkpoint=checkpoint)
+        except WorkspaceUnavailableError:
+            if attempt >= 2 or not await control.launch_terminated(name):
+                raise
+        await before_retry()
+        attempt += 1
 
 
 def supervisor_admin_address(settings: Settings) -> str:
@@ -210,23 +227,13 @@ class GuestSupervisor:
     async def _replace(self, scope: RunScope) -> GuestBinding:
         saved = await self.checkpoints.for_replacement(scope)
         profile = await self.executions.workspace_profile(scope)
-        # Publish/retry one provider launch per immutable recovery point. The
-        # restored host receives no broker or namespace grant before adoption.
-        # The provider can terminate a restore attempt before its first boot.
-        # Retries walk the same bounded sequence across activity redelivery.
-        # An unobserved, suspended or terminating launch retains its slot.
-        for attempt in range(3):
-            name = saved.frontier.identity if attempt == 0 else f"{saved.frontier.identity}:retry:{attempt}"
-            try:
-                vm = await self.control.create(name, checkpoint=saved.files)
-                break
-            except WorkspaceUnavailableError:
-                if attempt == 2 or not await self.control.launch_terminated(name):
-                    raise
-                if await self.checkpoints.for_replacement(scope) != saved:
-                    raise GuestOperationConflict() from None
-        else:
-            raise AssertionError("A restore attempt must return or raise.")
+        async def check_frontier() -> None:
+            if await self.checkpoints.for_replacement(scope) != saved:
+                raise GuestOperationConflict()
+
+        vm = await allocate_guest_vm(
+            self.control, saved.frontier.identity, checkpoint=saved.files, before_retry=check_frontier,
+        )
         ref = WorkspaceRef(provider="lambda", id=vm.id)
         try:
             await protected_computer(self.control, ref, profile=profile, observed=vm)

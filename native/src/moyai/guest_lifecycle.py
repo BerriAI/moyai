@@ -75,9 +75,15 @@ async def session_computer(runtime: Runtime, control: LambdaControl, prepared: P
 
 
 async def _allocate_computer(runtime: Runtime, control: LambdaControl, scope: RunScope) -> WorkspaceRef:
-    # LambdaControl's durable launch registry reconciles concurrent deliveries
-    # and ambiguous AWS replies. The session owns this VM across later turns.
-    vm = await control.create(f"guest:{scope.session_id}:{scope.workspace_key}:{scope.turn_id}")
+    from .guest_supervisor import allocate_guest_vm, terminate_unowned
+
+    async def check_turn() -> None:
+        async with runtime.database.sessions.begin() as db:
+            await runtime.database.fence_scope(db, scope)
+
+    vm = await allocate_guest_vm(
+        control, f"guest:{scope.session_id}:{scope.workspace_key}:{scope.turn_id}", before_retry=check_turn,
+    )
     ref = WorkspaceRef(provider="lambda", id=vm.id)
     try:
         async with runtime.database.sessions.begin() as db:
@@ -94,8 +100,6 @@ async def _allocate_computer(runtime: Runtime, control: LambdaControl, scope: Ru
     except (PermissionError, HTTPException) as error:
         if isinstance(error, HTTPException) and error.status_code not in {401, 403, 404}:
             raise
-        from .guest_supervisor import terminate_unowned
-
         await terminate_unowned(runtime.database, scope.session_id, vm)
         raise
     return ref

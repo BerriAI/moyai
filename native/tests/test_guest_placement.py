@@ -10,7 +10,7 @@ import pytest
 from pydantic import TypeAdapter
 from pydantic_ai.durable_exec.temporal import PydanticAIPlugin
 from pydantic_ai.messages import ModelResponse, TextPart
-from pydantic_ai.workspaces import WorkspaceRef
+from pydantic_ai.workspaces import WorkspaceRef, WorkspaceUnavailableError
 from temporalio.client import WorkflowFailureError
 from temporalio.converter import DataConverter
 from temporalio.testing import WorkflowEnvironment
@@ -142,13 +142,38 @@ async def test_unready_lambda_chat_never_schedules_central_model(runtime, active
         ).replay_workflow(history)
 
 
+@pytest.mark.parametrize("provider_observation", ["terminated", "unconfirmed", "stopped"])
+async def test_first_allocation_retries_only_confirmed_loss_of_an_active_turn(runtime, active, actor, provider_observation):
+    prepared = active[2]
+    control, vm = AsyncMock(), AsyncMock()
+    vm.id = "lambda:us-east-1:recovered-at-boot"
+    control.create.side_effect = [WorkspaceUnavailableError("boot failed"), vm]
+
+    async def observe(_name):
+        if provider_observation == "stopped":
+            await runtime.database.stop(actor, prepared.scope.session_id)
+        return provider_observation != "unconfirmed"
+
+    control.launch_terminated.side_effect = observe
+    if provider_observation == "terminated":
+        assert (await session_computer(runtime, control, prepared)).id == vm.id
+        first, second = control.create.await_args_list
+        assert second.args == (first.args[0] + ":retry:1",)
+        assert (await session_computer(runtime, control, prepared)).id == vm.id
+        assert control.create.await_count == 2
+    else:
+        with pytest.raises(PermissionError if provider_observation == "stopped" else WorkspaceUnavailableError):
+            await session_computer(runtime, control, prepared)
+        assert control.create.await_count == 1
+
+
 async def test_stop_during_allocation_reconciles_the_unowned_vm(runtime, active, actor):
     entered, resume = asyncio.Event(), asyncio.Event()
     prepared = active[2]
     vm = AsyncMock()
     vm.id = "lambda:us-east-1:stop-before-attach"
 
-    async def create(name):
+    async def create(name, *, checkpoint):
         entered.set()
         await resume.wait()
         return vm
