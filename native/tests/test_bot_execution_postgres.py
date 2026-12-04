@@ -50,6 +50,25 @@ async def test_child_capacity_serializes_admission_and_releases_after_stop(
     assert replacement["session_id"] != accepted["session_id"]
 
 
+async def test_bot_child_limit_counts_other_parents_but_keeps_other_bots_available(postgres_database):
+    db, actor = postgres_database
+    db.settings.bot_active_child_limit = 1
+    runtime = SimpleNamespace(database=db, admission=db.admission)
+    source = (await create(runtime, actor)).bot
+    _, parent = await active_bot(runtime, actor, source.id)
+    service = DelegationService(db)
+    child = await service.start(parent.scope, "child", "Child assignment")
+    child_turn = await db.claim_next()
+    assert child_turn.session_id == child["session_id"]
+    nested_parent = await db.admission.prepare(child_turn.id)
+    with pytest.raises(HTTPException, match="This bot") as at_capacity:
+        await service.start(nested_parent.scope, "nested", "Nested assignment")
+    assert at_capacity.value.status_code == 429
+    independent = (await create(runtime, actor, key="separate")).bot
+    _, other_parent = await active_bot(runtime, actor, independent.id)
+    assert (await service.start(other_parent.scope, "child", "Independent assignment"))["session_id"] != child["session_id"]
+
+
 async def test_last_web_queue_slot_serializes_senders_and_preserves_retries(postgres_database):
     database, owner = postgres_database
     database.settings.bot_web_queue_limit = 2
