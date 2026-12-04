@@ -2914,6 +2914,10 @@ export type BotConnectionAccess = {
      */
     bot_id: string;
     /**
+     * Bot Name
+     */
+    bot_name: string | null;
+    /**
      * Can Revoke
      */
     can_revoke: boolean;
@@ -3046,9 +3050,17 @@ export type BotConnections = {
      */
     can_add: boolean;
     /**
+     * Can Give Personal
+     */
+    can_give_personal: boolean;
+    /**
      * Items
      */
     items: Array<BotConnectionAccess>;
+    /**
+     * Personal Connection Kinds
+     */
+    personal_connection_kinds: Array<string>;
     /**
      * Revision
      */
@@ -3940,6 +3952,28 @@ export type BotPermissionsOutput = {
      * Can Use
      */
     can_use: boolean;
+};
+
+/**
+ * BotPersonalConnectionGrant
+ */
+export type BotPersonalConnectionGrant = {
+    /**
+     * Acknowledge Access
+     */
+    acknowledge_access?: boolean;
+    /**
+     * Connection Id
+     */
+    connection_id: string;
+    /**
+     * Connection Revision
+     */
+    connection_revision: number;
+    /**
+     * Revision
+     */
+    revision: number;
 };
 
 /**
@@ -16592,6 +16626,36 @@ export type AddBotConnectionResponses = {
 };
 
 export type AddBotConnectionResponse = AddBotConnectionResponses[keyof AddBotConnectionResponses];
+
+export type GivePersonalBotConnectionData = {
+    body: BotPersonalConnectionGrant;
+    path: {
+        /**
+         * Bot Id
+         */
+        bot_id: string;
+    };
+    query?: never;
+    url: '/api/bots/{bot_id}/connections/personal';
+};
+
+export type GivePersonalBotConnectionErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type GivePersonalBotConnectionError = GivePersonalBotConnectionErrors[keyof GivePersonalBotConnectionErrors];
+
+export type GivePersonalBotConnectionResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotConnectionAccess;
+};
+
+export type GivePersonalBotConnectionResponse = GivePersonalBotConnectionResponses[keyof GivePersonalBotConnectionResponses];
 
 export type RevokeBotConnectionData = {
     body: BotConnectionRevoke;

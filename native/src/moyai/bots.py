@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 from fastapi import HTTPException
 from sqlalchemy import delete, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql.elements import ColumnElement
 
 from .bot_contracts import (
     BotAutomationPolicyEdit,
@@ -128,12 +129,19 @@ class Bots:
             raise HTTPException(409, "This bot changed. Refresh it before saving.")
         await db.refresh(bot)
 
+    @staticmethod
+    def visible_to(actor_id: str) -> ColumnElement[bool]:
+        membership = select(BotMembership.bot_id).where(
+            BotMembership.user_id == actor_id,
+            or_(BotMembership.can_use, BotMembership.can_configure, BotMembership.can_share),
+        )
+        return or_(Bot.owner_id == actor_id, Bot.id.in_(membership))
+
     async def list(self, actor: User, *, archived: bool = False) -> list[BotSummary]:
         async with self.database.sessions.begin() as db:
             await self._actor(db, actor)
-            membership = select(BotMembership.bot_id).where(BotMembership.user_id == actor.id)
             rows = list(await db.scalars(select(Bot).where(
-                or_(Bot.owner_id == actor.id, Bot.id.in_(membership)),
+                self.visible_to(actor.id),
                 (Bot.state == "archived") if archived else (Bot.state.in_(["active", "paused", "deleting"])),
                 or_(Bot.state != "deleting", Bot.owner_id == actor.id),
             ).order_by(Bot.updated_at.desc(), Bot.id)))

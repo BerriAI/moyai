@@ -5414,6 +5414,17 @@
             "title": "Bot Id",
             "type": "string"
           },
+          "bot_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Bot Name"
+          },
           "can_revoke": {
             "title": "Can Revoke",
             "type": "boolean"
@@ -5479,6 +5490,7 @@
         "required": [
           "id",
           "bot_id",
+          "bot_name",
           "connection_id",
           "name",
           "kind",
@@ -5605,11 +5617,22 @@
             "title": "Can Add",
             "type": "boolean"
           },
+          "can_give_personal": {
+            "title": "Can Give Personal",
+            "type": "boolean"
+          },
           "items": {
             "items": {
               "$ref": "#/components/schemas/BotConnectionAccess"
             },
             "title": "Items",
+            "type": "array"
+          },
+          "personal_connection_kinds": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Personal Connection Kinds",
             "type": "array"
           },
           "revision": {
@@ -5621,6 +5644,8 @@
           "bot_id",
           "revision",
           "can_add",
+          "can_give_personal",
+          "personal_connection_kinds",
           "items"
         ],
         "title": "BotConnections",
@@ -7105,6 +7130,39 @@
           "can_share"
         ],
         "title": "BotPermissions",
+        "type": "object"
+      },
+      "BotPersonalConnectionGrant": {
+        "additionalProperties": false,
+        "properties": {
+          "acknowledge_access": {
+            "default": false,
+            "title": "Acknowledge Access",
+            "type": "boolean"
+          },
+          "connection_id": {
+            "maxLength": 36,
+            "minLength": 1,
+            "title": "Connection Id",
+            "type": "string"
+          },
+          "connection_revision": {
+            "minimum": 1.0,
+            "title": "Connection Revision",
+            "type": "integer"
+          },
+          "revision": {
+            "minimum": 1.0,
+            "title": "Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "revision",
+          "connection_id",
+          "connection_revision"
+        ],
+        "title": "BotPersonalConnectionGrant",
         "type": "object"
       },
       "BotPromiseClose": {
@@ -28095,6 +28153,55 @@
           }
         },
         "summary": "Add Connection"
+      }
+    },
+    "/api/bots/{bot_id}/connections/personal": {
+      "post": {
+        "operationId": "givePersonalBotConnection",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "bot_id",
+            "required": true,
+            "schema": {
+              "title": "Bot Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BotPersonalConnectionGrant"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotConnectionAccess"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Give Personal Connection"
       }
     },
     "/api/bots/{bot_id}/connections/{grant_id}/revoke": {
