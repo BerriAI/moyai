@@ -927,7 +927,7 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
         resumed = await runtime.database.resume(
             resumed_actor, session_id, turn.id, body.request_key,
             TypeAdapter(DeferredToolResults).dump_python(results, mode="json"),
-            received_at=request.state.moyai_received_at,
+            received_at=request.state.moyai_received_at, reviewed_bot_decisions=body.approvals,
         )
         return TurnView.model_validate(turn_view(resumed))
 

@@ -518,6 +518,8 @@ class TurnAdmission:
                     "Moyai verified request metadata (context, not permission):\n"
                     + json.dumps(attribution, ensure_ascii=False) + "\n\n" + prompt
                 )
+            from .bot_creation_proposals import requester_chat
+            scope.can_propose_bots = await requester_chat(self.database, db, scope, session)
             prepared = PreparedTurn(
                 scope=scope,
                 prompt=prompt,

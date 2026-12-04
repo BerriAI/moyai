@@ -1189,6 +1189,7 @@ class Database:
     async def resume(
         self, actor: User, session_id: str, previous_id: str,
         request_key: str, results: dict[str, Any], *, received_at: str | None = None,
+        reviewed_bot_decisions: dict[str, bool] | None = None,
     ) -> Turn:
         admitted_at = now()
         fingerprint = hashlib.sha256(json.dumps(
@@ -1197,7 +1198,7 @@ class Database:
         try:
             return await self._resume(
                 actor, session_id, previous_id, request_key, results, fingerprint,
-                received_at=received_at, admitted_at=admitted_at,
+                received_at=received_at, admitted_at=admitted_at, reviewed_bot_decisions=reviewed_bot_decisions,
             )
         except (IntegrityError, HTTPException) as error:
             if isinstance(error, HTTPException) and error.status_code != 409:
@@ -1219,7 +1220,7 @@ class Database:
         *, received_at: str | None = None, admitted_at: str | None = None,
         transaction: AsyncSession | None = None, reply: NewMessage | None = None,
         bot_control: BotSlackResume | None = None,
-        peer_control: BotPeerResume | None = None,
+        peer_control: BotPeerResume | None = None, reviewed_bot_decisions: dict[str, bool] | None = None,
     ) -> Turn:
         if bot_control is not None and peer_control is not None:
             raise PermissionError("A response must have exactly one input source.")
@@ -1296,13 +1297,17 @@ class Database:
             pending = pending_questions(self, previous)
             if pending and any(call.tool_name == ACCOUNT_TOOL for call in pending.calls):
                 raise HTTPException(409, "Use the account review controls to decide this request.")
+            from .bot_creation_proposals import apply_decisions
+            creation_outcome = await apply_decisions(
+                self, db, actor, session, previous, original.scope, results, reviewed_bot_decisions,
+            )
             if parked:
                 if bot_control is not None or peer_control is not None:
                     raise HTTPException(409, "Answer this question in its original web chat.")
                 from .bot_questions import answer
                 return await answer(
                     self, db, actor, session, previous, request_key, results, fingerprint,
-                    reply=reply, received_at=received_at,
+                    reply=reply, received_at=received_at, creation_outcome=creation_outcome,
                 )
             bot_input = await self.bot_execution.continuation(
                 db, previous, session, source="approval", request_key=request_key, fingerprint=fingerprint,
