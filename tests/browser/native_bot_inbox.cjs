@@ -116,6 +116,31 @@ test("inbox conflict refreshes without silently retrying a write", async t => {
   assert.equal(state.writes[1].body.revision, 3);
 });
 
+for (const status of [403, 404]) test(`inbox invalidation aborts a pending successful read after ${status}`, async t => {
+  const { page, state } = await open(t);
+  const gate = Promise.withResolvers();
+  state.gate = gate.promise;
+  t.after(() => gate.resolve());
+  const reading = page.waitForRequest(/\/api\/bot-inbox(?:\?|$)/);
+  await page.getByRole("button", { name: "Refresh inbox", exact: true }).click();
+  const pending = await reading;
+  const aborted = page.waitForEvent("requestfailed", { predicate: request => request === pending, timeout: 5000 });
+  state.writeError = status;
+  await page.getByRole("article", { name: "Item decision", exact: true }).getByRole("button", { name: "Dismiss", exact: true }).click();
+  const denial = page.getByRole("alert").filter({ hasText: "Your access changed." });
+  await denial.waitFor();
+  gate.resolve();
+  await aborted;
+  assert.equal(await page.getByRole("article").count(), 0);
+  assert.equal(await denial.count(), 1);
+  assert.equal(state.writes.length, 1);
+  state.gate = undefined;
+  state.writeError = 0;
+  await page.getByRole("button", { name: "Try again", exact: true }).click();
+  await page.getByRole("article", { name: "Item decision", exact: true }).waitFor();
+  assert.equal(state.writes.length, 1, "retrying the read must not replay the mutation");
+});
+
 test("inbox pagination and filters restore through browser history", async t => {
   const { page, state } = await open(t);
   state.next = "notice:older";
