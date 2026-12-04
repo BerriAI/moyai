@@ -3,6 +3,7 @@
 import asyncio
 from types import SimpleNamespace
 
+import pytest
 from fastapi import HTTPException
 from sqlalchemy import func, select
 from test_bot_execution import active_bot, share
@@ -17,6 +18,41 @@ from moyai.delegation import DelegationService
 from moyai.models import Turn
 
 __all__ = ["postgres_database"]
+
+
+async def test_last_web_queue_slot_serializes_senders_and_preserves_retries(postgres_database):
+    database, owner = postgres_database
+    database.settings.bot_web_queue_limit = 2
+    database.settings.bot_web_sender_queue_limit = 1
+    runtime = SimpleNamespace(database=database)
+    bot = (await create(runtime, owner)).bot
+    member = await person(runtime)
+    await share(runtime, owner, bot, member)
+    await database.bot_execution.open(owner, bot.id)
+    first = NewMessage(prompt="First", request_key="first")
+    original = await database.bot_execution.submit(owner, bot.id, first)
+    other = NewMessage(prompt="Second", request_key="second")
+    with pytest.raises(HTTPException, match="You have too many") as sender_limit:
+        await database.bot_execution.submit(owner, bot.id, other)
+    assert sender_limit.value.status_code == 429
+
+    messages = [other, NewMessage(prompt="Third", request_key="third")]
+    results = await asyncio.wait_for(asyncio.gather(
+        *(database.bot_execution.submit(member, bot.id, message) for message in messages),
+        return_exceptions=True,
+    ), timeout=15)
+    admitted = [turn for turn in results if isinstance(turn, Turn)]
+    denied = [error for error in results if isinstance(error, HTTPException)]
+    assert len(admitted) == len(denied) == 1
+    assert denied[0].status_code == 429 and "queue is full" in denied[0].detail
+    assert (await database.bot_execution.submit(owner, bot.id, first)).id == original.id
+    async with database.sessions() as db:
+        assert await db.scalar(select(func.count()).select_from(BotInputReceipt)) == 2
+
+    independent = (await create(runtime, owner, key="independent")).bot
+    assert (await database.bot_execution.submit(owner, independent.id, other)).session_id != original.session_id
+    assert (await database.claim_next()).id == original.id
+    assert (await database.bot_execution.submit(owner, bot.id, other)).id != original.id
 
 
 async def test_only_one_competing_answer_can_claim_a_parked_question(postgres_database):
