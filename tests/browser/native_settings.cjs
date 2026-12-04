@@ -264,6 +264,21 @@ for(const provider of ['github','linear','notion','google_calendar','gmail'])tes
   const request=fixture.state.requests.find(r=>r.path===`/api/personal-connections/${provider}/oauth`);
   assert.deepEqual(request.body,{use_proactively:false});
 });
+test('Calendar requests meeting creation only after the user opts in',async t=>{
+  fixture.reset();
+  const row=fixture.state.personalApps.find(item=>item.provider==='google_calendar');
+  row.configured=true;
+  const page=await open(t,'connections');
+  const app=page.getByRole('region',{name:'Your apps'}).getByRole('article').filter({has:page.getByRole('heading',{name:row.name,exact:true})});
+  const choice=app.getByRole('switch',{name:'Allow meeting creation',exact:true});
+  assert.equal(await choice.getAttribute('aria-checked'),'false');
+  await choice.click();
+  await page.route('https://provider.example.test/**',route=>route.fulfill({contentType:'text/html',body:'<h1>Fixture provider consent</h1>'}));
+  await app.getByRole('button',{name:`Connect personal ${row.name}`,exact:true}).click();
+  await page.waitForURL('https://provider.example.test/authorize?provider=google_calendar');
+  const request=fixture.state.requests.find(r=>r.path==='/api/personal-connections/google_calendar/oauth');
+  assert.deepEqual(request.body,{use_proactively:true,calendar_event_writes:true});
+});
 test('Connected Google app toggles attention with revision and displays pending/off states',async t=>{
   fixture.reset();const row=fixture.state.personalApps.find(item=>item.provider==='gmail');
   Object.assign(row,{configured:true,connected:true,connection_id:'gmail-owner',revision:3,attention_status:'active'});

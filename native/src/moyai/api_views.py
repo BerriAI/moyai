@@ -6,8 +6,10 @@ These are the source of the generated frontend types (native/web/generated/api).
 from __future__ import annotations
 
 import json
+import re
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
+from app import google_calendar_changes
 from app.automation_definitions import Timing
 from pydantic import MISSING, BaseModel, ConfigDict, Field, JsonValue, RootModel, computed_field
 from pydantic_ai.messages import ToolCallPart
@@ -272,6 +274,17 @@ class PendingToolCall(ApiView):
     provider_details: dict[str, JsonValue] | None = None
     part_kind: str
     automation_approval: AutomationApproval | None = None
+
+    @computed_field
+    @property
+    def calendar_change(self) -> google_calendar_changes.CalendarEventCreate | None:
+        if not re.fullmatch(r"google_calendar_[a-f0-9]{8}_create_event", self.tool_name):
+            return None
+        try:
+            args = ToolCallPart(self.tool_name, self.args, tool_call_id=self.tool_call_id).args_as_dict()
+            return google_calendar_changes.CalendarEventCreate.model_validate(args)
+        except ValueError:
+            return None
 
     @computed_field
     @property

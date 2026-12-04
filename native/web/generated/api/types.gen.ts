@@ -5479,6 +5479,29 @@ export type BrowserTabs = {
 };
 
 /**
+ * CalendarEventCreate
+ */
+export type CalendarEventCreate = {
+    /**
+     * Calendar Id
+     */
+    calendar_id: string;
+    /**
+     * Event Id
+     *
+     * Choose a new UUID without hyphens. Keep this ID for verification and retries.
+     */
+    event_id: string;
+    meeting: NewCalendarMeeting;
+    /**
+     * Send Updates
+     *
+     * Google notification recipients: all attendees, external calendar guests only, or none.
+     */
+    send_updates: 'all' | 'externalOnly' | 'none';
+};
+
+/**
  * CalendarHintReceipt
  */
 export type CalendarHintReceipt = {
@@ -5836,6 +5859,10 @@ export type ConnectionPolicy = {
      * Attention Tools
      */
     attention_tools?: Array<string> | null;
+    /**
+     * Calendar Event Writes
+     */
+    calendar_event_writes?: boolean;
     gateway?: GatewayConfigInput | null;
     gateway_discovery?: GatewayDiscoveryInput | null;
     mcp?: RemoteMcpConfigInput | null;
@@ -8568,6 +8595,26 @@ export type MeUser = {
 };
 
 /**
+ * MeetingPeriod
+ *
+ * Exclusive end. Use two YYYY-MM-DD dates or two RFC3339 timestamps with offsets.
+ */
+export type MeetingPeriod = {
+    /**
+     * End
+     */
+    end: string;
+    /**
+     * Start
+     */
+    start: string;
+    /**
+     * Time Zone
+     */
+    time_zone?: string | null;
+};
+
+/**
  * MemoryInput
  */
 export type MemoryInput = {
@@ -8667,6 +8714,33 @@ export type Mutation = {
      * Revision
      */
     revision: number;
+};
+
+/**
+ * NewCalendarMeeting
+ */
+export type NewCalendarMeeting = {
+    /**
+     * Attendees
+     */
+    attendees?: Array<string> | null;
+    /**
+     * Description
+     */
+    description?: string | null;
+    /**
+     * Location
+     */
+    location?: string | null;
+    period: MeetingPeriod;
+    /**
+     * Recurrence
+     */
+    recurrence?: Array<string>;
+    /**
+     * Summary
+     */
+    summary: string;
 };
 
 /**
@@ -9083,6 +9157,7 @@ export type PendingToolCall = {
     } | null;
     automation_approval: AutomationApproval | null;
     readonly bot_creation: BotDefinition | null;
+    readonly calendar_change: CalendarEventCreate | null;
     /**
      * Id
      */
@@ -9158,6 +9233,10 @@ export type PersonalOAuthDisconnected = {
  */
 export type PersonalOAuthRequest = {
     /**
+     * Calendar Event Writes
+     */
+    calendar_event_writes?: boolean;
+    /**
      * Use Proactively
      */
     use_proactively?: boolean;
@@ -9182,6 +9261,10 @@ export type PersonalOAuthView = {
      * Attention Status
      */
     attention_status: 'disabled' | 'unavailable' | 'paused' | 'pending' | 'active' | null;
+    /**
+     * Calendar Event Writes
+     */
+    calendar_event_writes: boolean;
     /**
      * Configured
      */

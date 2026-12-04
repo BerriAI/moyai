@@ -1,4 +1,4 @@
-"""Google's OAuth library for personal, read-only Workspace connections."""
+"""Google's OAuth library for personal Workspace connections."""
 
 from __future__ import annotations
 
@@ -130,9 +130,20 @@ def _token_response(response: Response) -> Response:
     return response
 
 
+CALENDAR_EVENTS_SCOPE = "https://www.googleapis.com/auth/calendar.events"
+
+
+def requested_scopes(provider: GoogleProvider, calendar_event_writes: bool) -> tuple[str, ...]:
+    if calendar_event_writes:
+        if provider != "google_calendar":
+            raise ConnectorError("Meeting changes require a Calendar connection.", dispatched=False)
+        return (SCOPES[provider][0], CALENDAR_EVENTS_SCOPE)
+    return SCOPES[provider]
+
+
 def flow(
     connectors: GoogleConnectors, provider: GoogleProvider, verifier: str = "",
-    *, http_adapter: BaseAdapter | None = None,
+    *, http_adapter: BaseAdapter | None = None, calendar_event_writes: bool = False,
 ) -> OAuthFlow:
     client_id, client_secret = connectors.oauth_client(provider, personal=True)
     if not client_id or not client_secret or provider not in GOOGLE_PROVIDERS:
@@ -142,7 +153,7 @@ def flow(
             "client_id": client_id, "client_secret": client_secret,
             "auth_uri": "https://accounts.google.com/o/oauth2/v2/auth", "token_uri": TOKEN_URL,
         }},
-        scopes=[*IDENTITY_SCOPES, *SCOPES[provider]],
+        scopes=[*IDENTITY_SCOPES, *requested_scopes(provider, calendar_event_writes)],
         redirect_uri=connectors.redirect_uri(provider),
         code_verifier=verifier or None,
     ))
@@ -154,9 +165,9 @@ def flow(
 
 
 def authorization_url(
-    connectors: GoogleConnectors, provider: GoogleProvider, state: str, verifier: str,
+    connectors: GoogleConnectors, provider: GoogleProvider, state: str, verifier: str, *, calendar_event_writes: bool = False,
 ) -> str:
-    oauth = flow(connectors, provider, verifier)
+    oauth = flow(connectors, provider, verifier, calendar_event_writes=calendar_event_writes)
     try:
         url, _ = oauth.authorization_url(
             state=state, access_type="offline", prompt="consent select_account",
@@ -193,7 +204,7 @@ def _failure(error: Exception) -> ConnectorError:
             code="authentication_required", dispatched=False, status_code=status,
         )
     return ConnectorError(
-        "Google could not confirm read-only offline access. Try connecting again.",
+        "Google could not confirm the requested offline access. Try connecting again.",
         code="invalid_response", dispatched=False, status_code=status,
     )
 
@@ -201,11 +212,11 @@ def _failure(error: Exception) -> ConnectorError:
 async def exchange(
     connectors: GoogleConnectors, provider: GoogleProvider, *, code: str | None = None,
     refresh_token: str | None = None, code_verifier: str | None = None,
-    http_adapter: BaseAdapter | None = None,
+    http_adapter: BaseAdapter | None = None, calendar_event_writes: bool = False,
 ) -> GoogleCredentials:
     """The SDK owns code exchange/refresh; native OAuth owns state and storage."""
     def redeem() -> GoogleCredentials:
-        oauth = flow(connectors, provider, code_verifier or "", http_adapter=http_adapter)
+        oauth = flow(connectors, provider, code_verifier or "", http_adapter=http_adapter, calendar_event_writes=calendar_event_writes)
         try:
             if refresh_token:
                 client_id, client_secret = connectors.oauth_client(provider, personal=True)
@@ -225,7 +236,7 @@ async def exchange(
             if scopes is None:
                 raise InvalidScopeError()
             granted = set(scopes.split() if isinstance(scopes, str) else scopes)
-            if not set(SCOPES[provider]).issubset(granted):
+            if not set(requested_scopes(provider, calendar_event_writes)).issubset(granted):
                 raise InvalidScopeError()
             refresh = validated.refresh_token or refresh_token
             if not refresh:

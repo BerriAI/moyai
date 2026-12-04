@@ -799,3 +799,201 @@ async def test_goal_continuation_does_not_inherit_later_google_connection(runtim
         assert len(continuations) == 1
         assert json.loads(continuations[0].connections) == selected
         assert (await db.get(Goal, dot_id)).status == "active"
+
+
+async def test_calendar_event_write_opt_in_is_bound_to_oauth_state_and_reconnect(runtime, actor, google_oauth):
+    client, backend = google_oauth
+    denied = await client.post("/api/personal-connections/gmail/oauth", json={"calendar_event_writes": True})
+    assert denied.status_code == 422
+    url = "/api/personal-connections/google_calendar/oauth"
+    start = await client.post(url, json={"calendar_event_writes": True, "use_proactively": True})
+    params = parse_qs(urlsplit(start.json()["url"]).query)
+    scopes = set(params["scope"][0].split())
+    assert google_apps.CALENDAR_EVENTS_SCOPE in scopes and google_apps.SCOPES["google_calendar"][1] not in scopes
+    authorize(backend, "google_calendar")
+    backend.queue[0]["scope"] = " ".join(scopes)
+    result = await finish(client, params, "google_calendar")
+    assert "personal_connection=success" in result.headers["location"]
+    row = next(v for v in (await client.get("/api/personal-connections")).json() if v["provider"] == "google_calendar")
+    assert row["calendar_event_writes"]
+    grant, = await runtime.product_connections.resolve_grants(actor.id, [row["connection_id"]])
+    from moyai.attention_policy import attention_reads
+    assert not grant.read_only and grant.policy["calendar_event_writes"] and grant.policy["require_approval"]
+    assert set(grant.policy["allowed_tools"]) == {"calendars", "events", "event", "create_event"}
+    assert attention_reads(grant) == {"calendars", "events", "event"}
+    # The refreshed SDK request must use the original explicitly accepted scope.
+    async with runtime.database.sessions() as db:
+        saved = await db.get(OAuthCredential, row["connection_id"])
+        tokens = json.loads(runtime.security.unseal(saved.encrypted))
+    authorize(backend, "google_calendar")
+    backend.queue[0]["scope"] = " ".join(scopes)
+    renewed = await oauth_providers.exchange(runtime.product_connections, "google_calendar", CLIENT_ID, previous=tokens)
+    assert renewed["calendar_event_writes"] and set(parse_qs(backend.requests[-2].body)["scope"][0].split()) == scopes
+    await connect(client, backend, "google_calendar")
+    downgraded, = await runtime.product_connections.resolve_grants(actor.id, [row["connection_id"]])
+    assert downgraded.read_only and downgraded.revision != grant.revision
+    assert not downgraded.policy.get("calendar_event_writes") and "create_event" not in downgraded.policy["allowed_tools"]
+
+
+@pytest.mark.parametrize("outcome", ["confirmed", "unknown", "revoked", "stopped_before", "stopped_after", "overlapping"])
+async def test_calendar_bot_change_is_reviewed_and_dispatched_once(runtime, actor, google_oauth, monkeypatch, outcome):
+    from app import google_calendar_changes
+    from pydantic_ai.exceptions import ToolFailed
+    from test_bot_execution import active_bot
+    from test_bot_resources import access
+    from test_bots import create
+
+    from moyai.bot_contracts import BotConnectionRevoke
+    from moyai.effects import EffectReceipts, logical_effect_id
+    from moyai.models import Effect
+
+    client, backend = google_oauth
+    response = await client.post("/api/personal-connections/google_calendar/oauth", json={"calendar_event_writes": True})
+    params = parse_qs(urlsplit(response.json()["url"]).query)
+    authorize(backend, "google_calendar")
+    backend.queue[0]["scope"] = params["scope"][0]
+    assert "personal_connection=success" in (await finish(client, params, "google_calendar")).headers["location"]
+    async with runtime.database.sessions() as db:
+        account = await db.get(Connection, personal_oauth.connection_id(actor.id, "google_calendar"))
+    calendar_bot, pr_bot = (await create(runtime, actor, "cal")).bot, (await create(runtime, actor, "pr")).bot
+    added = await runtime.database.bot_resources.add(actor, calendar_bot.id, access(account, read_only=False))
+    _, prepared = await active_bot(runtime, actor, calendar_bot.id)
+    scope = prepared.scope
+    grant, = scope.grants
+    assert grant.kind == "google_calendar" and not grant.read_only
+    assert not (await runtime.database.bot_resources.list(actor, pr_bot.id)).items
+    _, pr_prepared = await active_bot(runtime, actor, pr_bot.id, "independent-pr")
+    assert all(g.id != grant.id for g in pr_prepared.scope.grants)
+    ctx = RunContext(deps=scope, model=TestModel(), usage=RunUsage(), run_id=scope.root_run_id, tool_call_id="calendar-event")
+    toolset = runtime.product_connections.toolset(scope, grant)
+    tool = (await toolset.get_tools(ctx))["create_event"]
+    assert tool.tool_def.kind == "unapproved"
+    args = {"calendar_id": "primary", "send_updates": "none", "event_id": "a" * 32,
+            "meeting": {"summary": "Demo", "period": {"start": "2026-12-15", "end": "2026-12-16"}}}
+    calls = []
+    in_flight, acknowledge = asyncio.Event(), asyncio.Event()
+
+    async def provider(name, arguments, token, *, authorize_dispatch):
+        if outcome == "revoked":
+            await runtime.database.bot_resources.revoke(actor, calendar_bot.id, added.id, BotConnectionRevoke(revision=added.revision))
+        if outcome == "stopped_before":
+            await runtime.database.stop(actor, scope.session_id)
+        await authorize_dispatch()
+        calls.append(name)
+        if outcome == "stopped_after":
+            await runtime.database.stop(actor, scope.session_id)
+        if outcome == "overlapping":
+            in_flight.set()
+            await acknowledge.wait()
+        if outcome == "unknown":
+            raise ConnectorError("No acknowledgement", dispatched=True)
+        return {"calendar_id": "primary", "event_id": arguments["event_id"], "etag": '"v1"', "status": "confirmed"}
+    monkeypatch.setattr(google_calendar_changes, "call", provider)
+    name = f"google_calendar_{grant.id[:8]}_create_event"
+    identity = logical_effect_id(scope.turn_id, scope.root_run_id, ctx.tool_call_id)
+    await EffectReceipts(runtime.database).reserve(scope, identity, name, args)
+    async def execute(arguments=args):
+        return await toolset.call_tool("create_event", arguments, ctx, tool)
+    with pytest.raises((ToolFailed, PermissionError)):
+        await execute()
+    ctx.tool_call_approved = True
+    with pytest.raises(ToolFailed, match="different arguments"):
+        await execute({**args, "send_updates": "all"})
+    if outcome == "confirmed":
+        receipt = await execute()
+        assert receipt["event_id"] == args["event_id"] and await execute() == receipt
+    elif outcome == "overlapping":
+        first = asyncio.create_task(execute())
+        try:
+            await asyncio.wait_for(in_flight.wait(), timeout=3)
+            with pytest.raises(ToolFailed, match="already attempted"):
+                await execute()
+        finally:
+            acknowledge.set()
+            receipt = await first
+        assert await execute() == receipt
+    elif outcome == "stopped_after":
+        assert (await execute())["event_id"] == args["event_id"]
+    else:
+        with pytest.raises((PermissionError, HTTPException, ToolFailed)):
+            await execute()
+        with pytest.raises((PermissionError, HTTPException, ToolFailed)):
+            await execute()
+    assert calls == ([] if outcome in {"revoked", "stopped_before"} else ["google_calendar_create_event"])
+    async with runtime.database.sessions() as db:
+        row = await db.get(Effect, identity)
+        if outcome in {"confirmed", "overlapping", "stopped_after"}:
+            assert row.state == "confirmed"
+        elif outcome in {"unknown", "revoked"}:
+            assert row.state == "pending"
+        else:
+            assert not row.dispatch_token and not row.resolution
+        if outcome == "unknown":
+            assert json.loads(runtime.security.unseal(row.resolution)) == {"calendar_dispatch": grant.id}
+
+
+async def test_native_calendar_discovery_and_web_approval_resume_the_reviewed_change(runtime, actor, google_oauth, monkeypatch):
+    from app import google_calendar_changes
+    from pydantic import TypeAdapter
+    from pydantic_ai import Agent, ConversationTypeAdapter, DeferredToolRequests, DeferredToolResults
+    from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart, ToolReturnPart
+    from pydantic_ai.models.function import FunctionModel
+    from test_bot_execution import active_bot
+    from test_bot_resources import access
+    from test_bots import create
+
+    from moyai import runtime as worker_runtime
+    from moyai.connection_catalog import ConnectionToolSearch, connection_search
+    from moyai.connections import connection_tools
+    from moyai.effects import EffectReceipts
+
+    client, backend = google_oauth
+    started = await client.post("/api/personal-connections/google_calendar/oauth", json={"calendar_event_writes": True})
+    params = parse_qs(urlsplit(started.json()["url"]).query)
+    authorize(backend, "google_calendar")
+    backend.queue[0]["scope"] = params["scope"][0]
+    assert "personal_connection=success" in (await finish(client, params, "google_calendar")).headers["location"]
+    async with runtime.database.sessions() as db:
+        account = await db.get(Connection, personal_oauth.connection_id(actor.id, "google_calendar"))
+    bot = (await create(runtime, actor)).bot
+    await runtime.database.bot_resources.add(actor, bot.id, access(account, read_only=False))
+    turn, prepared = await active_bot(runtime, actor, bot.id)
+    name = f"google_calendar_{account.id[:8]}_create_event"
+    args = {"calendar_id": "primary", "event_id": "b" * 32, "send_updates": "all", "meeting": {
+        "summary": "Review release", "period": {"start": "2026-12-22", "end": "2026-12-23"}, "attendees": ["qa@example.test"],
+    }}
+    def model(messages, info):
+        if any(isinstance(part, ToolReturnPart) and part.tool_name == name for message in messages for part in message.parts):
+            return ModelResponse(parts=[TextPart("Reviewed meeting created.")])
+        if name not in {tool.name for tool in info.function_tools}:
+            return ModelResponse(parts=[ToolCallPart("search_tools", {"queries": [name]}, tool_call_id="discover")])
+        return ModelResponse(parts=[ToolCallPart(name, args, tool_call_id="meeting")])
+    calls = []
+    async def provider(name, arguments, token, *, authorize_dispatch):
+        await authorize_dispatch()
+        calls.append(arguments)
+        return {"calendar_id": "primary", "event_id": arguments["event_id"], "etag": '"v1"', "status": "confirmed"}
+    monkeypatch.setattr(google_calendar_changes, "call", provider)
+    monkeypatch.setattr(worker_runtime, "_runtime", runtime)
+    agent = Agent(FunctionModel(model), output_type=[str, DeferredToolRequests], capabilities=[
+        EffectReceipts(runtime.database), connection_tools(runtime.database.security), ConnectionToolSearch(strategy=connection_search),
+    ])
+    run = await agent.run("Schedule the release review", deps=prepared.scope, run_id=prepared.scope.root_run_id,
+                          conversation_id=prepared.scope.conversation_id)
+    assert not calls and run.output.approvals[0].tool_name == name
+    assert await runtime.database.save_result(prepared.scope, conversation=ConversationTypeAdapter.dump_json(run.conversation).decode(),
+                                              output="", workspace=None, usage={}, deferred=True)
+    await runtime.database.settle(turn.id)
+    saved = (await client.get(f"/api/sessions/{turn.session_id}")).json()["pending"]["approvals"][0]["calendar_change"]
+    assert saved["meeting"]["attendees"] == args["meeting"]["attendees"] and saved["send_updates"] == "all"
+    decision = {"turn_id": turn.id, "request_key": "approve-release", "approvals": {"meeting": True}}
+    endpoint = f"/api/sessions/{turn.session_id}/answers"
+    accepted = await client.post(endpoint, json=decision)
+    assert accepted.status_code == 202, accepted.text
+    assert accepted.json()["id"] == (await client.post(endpoint, json=decision)).json()["id"]
+    followup = await runtime.database.claim_next()
+    continued = await runtime.admission.prepare(followup.id)
+    result = await agent.run(deps=continued.scope, run_id=continued.scope.root_run_id,
+                             conversation=ConversationTypeAdapter.validate_json(continued.conversation),
+                             deferred_tool_results=TypeAdapter(DeferredToolResults).validate_python(continued.deferred_results))
+    assert result.output == "Reviewed meeting created." and calls == [args]

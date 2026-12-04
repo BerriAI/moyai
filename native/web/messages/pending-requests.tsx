@@ -4,6 +4,7 @@ import { Button } from "@/components/ui/button"
 import { createSessionAnswer, type ApprovalReply, type PendingRequests as Pending } from "../generated/api"
 import { ProductCredentialRequest } from "./product-credentials"
 import { QuestionChoices } from "./question-choices"
+import { CalendarApprovalDetails, calendarApprovalTitle } from "./calendar-approval"
 import { AutomationApprovalDetails } from "./automation-approval"
 import { BrowserLoginCard, browserLoginMetadata, type LoginOutcome } from "./browser-login"
 import { BotAccountRequest } from "../bots/bot-account-request"
@@ -114,7 +115,7 @@ export function PendingRequests({ pending, turnId, sessionId, submitted, onAccep
         }} />
     }))}
     {pending.approvals.map(call => <fieldset key={call.tool_call_id} className={questions.length ? "question-approval" : undefined}>
-      <legend>{call.bot_creation ? "Create this private bot?" : call.automation_approval?.title ?? `Allow ${call.tool_name.replaceAll("_", " ")}?`}</legend>
+      <legend>{call.bot_creation ? "Create this private bot?" : calendarApprovalTitle(call.calendar_change) ?? call.automation_approval?.title ?? `Allow ${call.tool_name.replaceAll("_", " ")}?`}</legend>
       {call.bot_creation ? <div className="automation-approval">
         <p><strong>{call.bot_creation.name}</strong></p>
         {call.bot_creation.description && <p>{call.bot_creation.description}</p>}
@@ -124,7 +125,7 @@ export function PendingRequests({ pending, turnId, sessionId, submitted, onAccep
           <dt>Instructions</dt><dd className="automation-approval-prompt" tabIndex={0} role="region" aria-label="Proposed bot instructions">{call.bot_creation.instructions || "No custom instructions"}</dd>
         </dl>
         <p>You have seven days to accept this proposal.</p>
-      </div> : <AutomationApprovalDetails call={call} />}
+      </div> : call.calendar_change ? <CalendarApprovalDetails change={call.calendar_change} /> : <AutomationApprovalDetails call={call} />}
       <div className="question-options">{[true, false].map(value => <Button key={String(value)} type="button" disabled={disabled}
         variant={approvals[call.tool_call_id] === value ? "secondary" : "outline"}
         onClick={() => setApprovals(previous => ({ ...previous, [call.tool_call_id]: value }))}>

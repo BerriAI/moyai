@@ -37,6 +37,7 @@ class ConnectionPolicy(BaseModel):
     require_approval: bool = True
     oauth: bool = False
     oauth_account: str = ""
+    calendar_event_writes: bool = Field(default=False, exclude_if=lambda value: not value)
     use_proactively: bool = False
     attention_tools: list[str] | None = Field(default=None, max_length=200, exclude_if=lambda value: value is None)
     product: dict[str, object] | None = None

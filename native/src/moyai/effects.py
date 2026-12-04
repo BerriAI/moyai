@@ -41,7 +41,7 @@ AUTOMATION_EFFECTS = {
 SCOPED_AUTOMATION_EFFECTS = {
     "automation_grant", "automation_self_update", "automation_claim_item", "automation_webhook_setup",
 }
-SERVICE_PREFIXES = ("github_", "gitlab_", "linear_", "notion_", "slack_", "mcp_")
+SERVICE_PREFIXES = ("github_", "gitlab_", "linear_", "notion_", "slack_", "mcp_", "google_calendar_")
 SHELL_RECOVERY_VERSION = "moyai-shell-readiness-v1"
 SHELL_READINESS_SUPPORTED = "moyai_shell_readiness_supported"
 EFFECT_RESULTS_VERSION = "moyai-effect-results-v1"

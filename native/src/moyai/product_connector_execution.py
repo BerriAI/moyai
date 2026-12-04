@@ -97,6 +97,8 @@ class CanonicalConnectorExecution:
         _, write, model, _ = TOOLS[name]
         args = model.model_validate(arguments).model_dump()
         if grant.kind in {"gmail", "google_calendar"}:
+            if write:
+                raise ToolFailed("A Calendar mutation must use its approved, journaled tool call.")
             # Google SDK clients own their transport, so fence both dispatch and
             # result release here rather than the legacy HTTP request wrapper.
             from app import gmail_tools, google_calendar_tools
