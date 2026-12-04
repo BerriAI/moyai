@@ -58,7 +58,7 @@ release tag documented in that release. Install the verified local archive.
 Keep the expected identity anchored in your trusted release policy; do not
 accept any identity presented by a downloaded receipt.
 
-For a release with the signed EKS preset:
+For example, the signed `0.2.1` release installs EKS session computers with:
 
     helm install product-dev ./verified/moyai-0.2.1.tgz \
       --namespace moyai-product-dev -f product-dev.yaml \
@@ -68,8 +68,9 @@ The preset is `moyai/files/eks-values.yaml` inside the signed chart. It enables
 Kubernetes computers and pins the application and workspace images by digest;
 apply it last. A standalone values attachment or checksum alone does not
 establish its authenticity. Keep installation-specific destinations and Secret
-references in `product-dev.yaml`. Availability of source version 0.2.1 does not
-mean its release artifacts have been published.
+references in `product-dev.yaml`. For Lambda session computers, use the
+[Lambda overlay](docs/lambda-guest.md) with a verified release containing it;
+the `0.2.1` archive predates that overlay.
 
 A release chart pins the image digest built from the same revision. For a source
 checkout, build/push its Docker image and explicitly set image.digest. An older
@@ -223,8 +224,8 @@ to `oci://ghcr.io/berriai/charts/moyai`. A GitHub version release and Helm chart
 work together: the release records the source and artifacts; Helm installs the
 Kubernetes resources. Chart version `X.Y.Z` matches release tag `vX.Y.Z`, while
 the packaged `appVersion` records the full source SHA. Bump `Chart.yaml` for every
-publication. Existing versions are immutable; 0.2.1 supersedes 0.2.0 rather than
-replacing its bytes.
+publication. Existing versions are immutable. A source chart version alone
+does not establish that a signed archive has been published.
 
 The signed release contract covers the chart OCI digest and both image digests
 using keyless Cosign. This is distinct from Helm's PGP `.prov` / `helm --verify`
