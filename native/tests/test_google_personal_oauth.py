@@ -1021,3 +1021,45 @@ async def test_native_calendar_discovery_and_web_approval_resume_the_reviewed_ch
                              conversation=ConversationTypeAdapter.validate_json(continued.conversation),
                              deferred_tool_results=TypeAdapter(DeferredToolResults).validate_python(continued.deferred_results))
     assert result.output == "Reviewed change completed." and calls == [args]
+
+
+async def test_in_chat_read_consent_cannot_acquire_calendar_writes(runtime, actor, google_oauth):
+    from pydantic_ai import Conversation, ConversationTypeAdapter, DeferredToolRequests
+    from pydantic_ai.messages import ModelResponse, ToolCallPart
+    from test_bot_execution import active_bot
+    from test_bots import create
+
+    from moyai.bot_account_contracts import BotAccountGrant
+    from moyai.bot_account_decisions import decide
+
+    client, backend = google_oauth
+    start = await client.post("/api/personal-connections/google_calendar/oauth",
+                              json={"calendar_event_writes": True, "calendar_existing_changes": True})
+    params = parse_qs(urlsplit(start.json()["url"]).query)
+    authorize(backend, "google_calendar")
+    backend.queue[0]["scope"] = params["scope"][0]
+    assert "personal_connection=success" in (await finish(client, params, "google_calendar")).headers["location"]
+    account = next(row for row in (await client.get("/api/personal-connections")).json() if row["provider"] == "google_calendar")
+    bot = (await create(runtime, actor)).bot
+    turn, prepared = await active_bot(runtime, actor, bot.id)
+    assert prepared.scope.bot_account_requests
+    # TurnWorkflow enables question parking on fresh bot coordinator runs.
+    prepared.scope.bot_questions = True
+    call = ToolCallPart("request_bot_account", {"provider": "google_calendar", "reason": "Read my calendar",
+                                               "connection_id": account["connection_id"]}, tool_call_id="read-calendar")
+    conversation = Conversation(conversation_id=prepared.scope.conversation_id, messages=[ModelResponse(parts=[call])],
+                                deferred_tool_requests=DeferredToolRequests(calls=[call]))
+    assert await runtime.database.save_result(prepared.scope, conversation=ConversationTypeAdapter.dump_json(conversation).decode(),
+                                              output="", workspace=None, usage={}, deferred=True)
+    await runtime.database.settle(turn.id)
+    await decide(runtime.database, actor, bot.id, turn.session_id, turn.id, BotAccountGrant(
+        action="grant", tool_call_id=call.tool_call_id, revision=bot.revision, connection_id=account["connection_id"],
+        connection_revision=account["revision"], acknowledge_access=True,
+    ))
+    followup = await runtime.database.claim_next()
+    scope = (await runtime.admission.prepare(followup.id)).scope
+    grant, = scope.grants
+    assert grant.read_only and grant.id == account["connection_id"]
+    ctx = RunContext(deps=scope, model=TestModel(), usage=RunUsage(), run_id=scope.root_run_id)
+    tools = await runtime.product_connections.toolset(scope, grant).get_tools(ctx)
+    assert set(tools) == {"calendars", "events", "event"}
