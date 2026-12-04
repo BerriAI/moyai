@@ -11,6 +11,34 @@ Historical private ownership, personal credentials and Slack identity links keep
 their original account IDs. Native projections are created only after canonical
 authentication succeeds.
 
+## Login via LiteLLM Gateway
+
+In standalone mode, `MOYAI_GATEWAY_LOGIN=true` adds **Login via LiteLLM Gateway** to
+the sign-in page. A person signs in on the gateway at `LITELLM_API_BASE`, picks a
+team, and returns as a Moyai member named after their gateway user. Their model
+calls then run as that user and team, so the gateway's own model access, budgets
+and rate limits apply to them. People who sign in with a password keep using
+`LITELLM_API_KEY`.
+
+Set it up once:
+
+1. Set `PUBLIC_URL` to this deployment's HTTPS URL. The callback is
+   `PUBLIC_URL/auth/litellm/callback`.
+2. On the gateway, a proxy admin sets the `moyai_url` UI setting to the same URL
+   (or connects Moyai from the gateway dashboard). The gateway refuses the sign-in
+   until this is done.
+
+The gateway issues a credential that expires in ten minutes, is limited to its
+inference routes and is bound to a key generated here (DPoP, RFC 9449). Moyai
+stores the credential, its rotating refresh token and the key encrypted, renews
+the credential before each model call that needs it, and signs every model
+request. A credential that cannot be renewed fails the request; it never falls
+back to `LITELLM_API_KEY`. Signing out ends all of that person's sessions and
+revokes the gateway grant.
+
+This is not available in existing-product mode yet, and it does not change MCP or
+skills, which still use a personal LiteLLM Gateway connection.
+
 ## Google and Cloudflare
 
 Keep existing Google OIDC settings and `PUBLIC_URL/auth/google/callback` registered
