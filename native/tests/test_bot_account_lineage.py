@@ -118,5 +118,13 @@ async def test_requester_decides_once_while_other_work_can_finish(runtime, actor
             authority, grants = await database.bot_execution.authorize(db, resumed)
             assert [item.id for item in grants] == [account.id]
             assert resumed.actor_id == requester.id and authority.payer_id == actor.id
+        # A follow-up proposal can create a private bot without transferring the account just granted.
+        from test_bot_creation_proposals import propose, respond
+        assert prepared_again.scope.can_propose_bots
+        await propose(runtime, prepared_again)
+        await respond(runtime, requester, resumed)
+        created, = [item for item in await database.bots.list(requester) if item.id != bot.id]
+        assert created.owner_id == requester.id and not created.shared
+        assert not (await database.bot_resources.list(requester, created.id)).items
     else:
         assert first.turn_id is None and not (await database.bot_resources.list(requester, bot.id)).items
