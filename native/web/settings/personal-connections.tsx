@@ -90,7 +90,7 @@ export function PersonalConnections({ userId, individual, children }: { userId: 
         const { data } = await startPersonalConnection({
           path: { provider: row.provider },
           body: { use_proactively: proactive[row.provider] ?? row.use_proactively ?? false,
-            ...(row.provider === "google_calendar" ? { calendar_event_writes: calendarWrites ?? row.calendar_event_writes ?? false } : {}) },
+            ...(row.provider === "google_calendar" && (calendarWrites ?? row.calendar_event_writes) ? { calendar_event_writes: true } : {}) },
         })
         if (!current()) return
         const destination = new URL(data.url)
