@@ -66,7 +66,7 @@ def test_fresh_install_passes_actual_application_configuration_validation(tmp_pa
     def run(command, **kwargs):
         if command[:3] == ["sh", "moyai.sh", "configure"]:
             environment = {**kwargs["env"], "MOYAI_BUILD_SHA": "a" * 40}
-            configured, overlay = prepare(environment, image=values["moyai_image"], topology="split", temporal="bundled", secrets_from_env=False)
+            configured, overlay = prepare(environment, image=values["moyai_image"], temporal="bundled", secrets_from_env=False)
             write_configuration(tmp_path, configured, overlay)
         return ""
 
