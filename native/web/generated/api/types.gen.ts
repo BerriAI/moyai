@@ -1469,6 +1469,10 @@ export type AuthConfig = {
      */
     entra_enabled: boolean;
     /**
+     * Gateway Enabled
+     */
+    gateway_enabled: boolean;
+    /**
      * Google Enabled
      */
     google_enabled: boolean;
@@ -16245,6 +16249,22 @@ export type ListLinkedSignInsResponses = {
 };
 
 export type ListLinkedSignInsResponse = ListLinkedSignInsResponses[keyof ListLinkedSignInsResponses];
+
+export type StartGatewaySignInData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/auth/litellm/start';
+};
+
+export type StartGatewaySignInResponses = {
+    /**
+     * Successful Response
+     */
+    200: SignInRedirect;
+};
+
+export type StartGatewaySignInResponse = StartGatewaySignInResponses[keyof StartGatewaySignInResponses];
 
 export type StartOktaSignInData = {
     body: SignInStart;

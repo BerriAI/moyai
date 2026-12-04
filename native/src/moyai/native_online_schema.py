@@ -72,7 +72,8 @@ BOT_SHARED_MEMORY_VERSION = "2026-12-01-bot-shared-memory-v52"
 CHAT_SHARING_VERSION = "2026-12-01-chat-sharing-v59"
 RECOVERY_RESULTS_VERSION = "2026-12-03-recovery-results-v60"
 GUEST_EXECUTION_VERSION = "2026-12-03-guest-execution-v61"
-GUEST_NAMESPACE_VERSION = "2026-12-03-guest-namespace-v62"
+GATEWAY_LOGIN_VERSION = "2026-12-04-gateway-login-v62"
+GUEST_NAMESPACE_VERSION = "2026-12-04-guest-namespace-v63"
 BOT_SHARED_COORDINATOR_VERSION = "2026-12-01-bot-shared-coordinator-v53"
 BOT_SLACK_POLICY_VERSION = "2026-12-01-bot-slack-policy-v54"
 BOT_AUTOMATION_POLICY_VERSION = "2026-12-01-bot-automation-policy-v55"
@@ -1014,6 +1015,16 @@ def _guest_execution_tables(metadata: MetaData, schema: str) -> None:
     )
 
 
+def _gateway_login_tables(metadata: MetaData, schema: str) -> None:
+    Table(
+        "moyai_gateway_credentials", metadata,
+        Column("user_id", String(512), ForeignKey(f"{schema}.moyai_users.id"), primary_key=True),
+        Column("encrypted", Text, nullable=False),
+        Column("revision", Integer, nullable=False),
+        schema=schema,
+    )
+
+
 def _guest_namespace_tables(metadata: MetaData, schema: str) -> None:
     Table(
         "moyai_guest_namespaces", metadata,
@@ -1120,7 +1131,9 @@ EXPANSIONS = (
     Expansion(RECOVERY_RESULTS_VERSION, GUEST_EXECUTION_VERSION, frozenset({
         "moyai_guest_executions", "moyai_guest_runs", "moyai_guest_operations",
     }), (), _guest_execution_tables),
-    Expansion(GUEST_EXECUTION_VERSION, GUEST_NAMESPACE_VERSION, frozenset({
+    Expansion(GUEST_EXECUTION_VERSION, GATEWAY_LOGIN_VERSION, frozenset({"moyai_gateway_credentials"}), (),
+              _gateway_login_tables),
+    Expansion(GATEWAY_LOGIN_VERSION, GUEST_NAMESPACE_VERSION, frozenset({
         "moyai_guest_namespaces",
     }), (), _guest_namespace_tables),
 )

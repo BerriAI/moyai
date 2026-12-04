@@ -239,8 +239,9 @@ Remaining before advertising `ordinary-chat-v1` on either side:
 
 ## Compatibility
 
-Schema v61 adds only the guest binding tables through both registered migration
-paths. Protocol 28 requires all managed brokers/workers to understand the guest
+Schema v61 adds the guest binding tables. Schema v63 adds the guest namespace
+table after the shipped v62 gateway login migration. Both use the offline and
+online migration registries. Protocol 28 requires all managed brokers/workers to understand the guest
 scope fence. Existing histories have no guest binding and retain their execution
 path. The guest workflow has its own name and activity registration contract.
 

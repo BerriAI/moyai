@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "fingerprint": "fcec51134f1f106cb495483493246ec816726a4a8f3ba025368da0958596d1d9",
+  "fingerprint": "05001ef4d50245f058aefc045b311a4524f978d1c824f313713616905a4fd75a",
   "fields": [
     {"consumer": "product", "field": "agent_harness", "kind": "public", "names": ["AGENT_HARNESS"]},
     {"consumer": "product", "field": "agent_model", "kind": "public", "names": ["AGENT_MODEL"]},
@@ -221,6 +221,7 @@
     {"consumer": "native", "field": "default_model", "kind": "public", "names": ["MOYAI_MODEL", "AGENT_MODEL", "DEFAULT_MODEL"]},
     {"consumer": "native", "field": "encryption_key", "kind": "credential", "names": ["ENCRYPTION_KEY"]},
     {"consumer": "native", "field": "gateway_key", "kind": "credential", "names": ["LITELLM_API_KEY", "GATEWAY_KEY"]},
+    {"consumer": "native", "field": "gateway_login", "kind": "public", "names": ["MOYAI_GATEWAY_LOGIN", "GATEWAY_LOGIN"]},
     {"consumer": "native", "field": "gateway_url", "kind": "public", "names": ["LITELLM_API_BASE", "GATEWAY_URL"]},
     {"consumer": "native", "field": "gmail_push_service_account", "kind": "public", "names": ["MOYAI_GMAIL_PUSH_SERVICE_ACCOUNT", "GMAIL_PUSH_SERVICE_ACCOUNT"]},
     {"consumer": "native", "field": "gmail_push_subscription", "kind": "public", "names": ["MOYAI_GMAIL_PUSH_SUBSCRIPTION", "GMAIL_PUSH_SUBSCRIPTION"]},

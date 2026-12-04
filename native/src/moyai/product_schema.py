@@ -105,7 +105,8 @@ BOT_TASK_ASSIGNEE_SCHEMA_VERSION = "2026-12-01-bot-task-assignees-v58"
 CHAT_SHARING_SCHEMA_VERSION = "2026-12-01-chat-sharing-v59"
 RECOVERY_RESULTS_SCHEMA_VERSION = "2026-12-03-recovery-results-v60"
 GUEST_EXECUTION_SCHEMA_VERSION = "2026-12-03-guest-execution-v61"
-GUEST_NAMESPACE_SCHEMA_VERSION = "2026-12-03-guest-namespace-v62"
+GATEWAY_LOGIN_SCHEMA_VERSION = "2026-12-04-gateway-login-v62"
+GUEST_NAMESPACE_SCHEMA_VERSION = "2026-12-04-guest-namespace-v63"
 PRODUCT_SCHEMA_VERSION = GUEST_NAMESPACE_SCHEMA_VERSION
 RECEIPTS = "moyai_app_schema_versions"
 GRANT_TABLE = "moyai_product_turn_authority"
@@ -244,6 +245,7 @@ MIGRATIONS = (
     (GUEST_EXECUTION_SCHEMA_VERSION, frozenset({
         "moyai_guest_executions", "moyai_guest_runs", "moyai_guest_operations",
     })),
+    (GATEWAY_LOGIN_SCHEMA_VERSION, frozenset({"moyai_gateway_credentials"})),
     (GUEST_NAMESPACE_SCHEMA_VERSION, frozenset({"moyai_guest_namespaces"})),
 )
 
@@ -381,6 +383,7 @@ def application_metadata(schema: str, *, version: str = PRODUCT_SCHEMA_VERSION) 
         "bot_execution_models",
         "bot_slack_models",
         "guest_models",
+        "gateway_login_models",
     ):
         import_module(f"{__package__}.{module}")
     included = frozenset().union(*(item[1] for item in MIGRATIONS[:versions.index(version) + 1]))

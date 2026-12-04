@@ -40,6 +40,7 @@ class Settings(KubernetesSandboxConfig):
     administrator: str = Field(default="admin", validation_alias="MOYAI_ADMIN_USER")
     gateway_url: str = Field(default="", validation_alias="LITELLM_API_BASE")
     gateway_key: SecretStr = Field(default=SecretStr(""), validation_alias="LITELLM_API_KEY")
+    gateway_login: bool = Field(default=False, validation_alias="MOYAI_GATEWAY_LOGIN")
     trace_endpoint: str = Field(default="", validation_alias="LITELLM_TRACE_ENDPOINT")
     trace_api_key: SecretStr = Field(default=SecretStr(""), validation_alias="LITELLM_TRACE_API_KEY")
     trace_include_content: bool = Field(default=False, validation_alias="LITELLM_TRACE_INCLUDE_CONTENT")
