@@ -15,11 +15,13 @@ from moyai.bot_contracts import (
     BotMemberEdit,
     BotMemberRemove,
     BotPermissions,
+    BotPersonalConnectionGrant,
 )
 from moyai.bot_execution_models import BotRuntimeState
 from moyai.bot_models import Bot, BotChange, BotMembership, BotSharedCoordinator, BotSharedMemory
 from moyai.bot_resource_models import BotConnectionGrant
 from moyai.bot_resources import BotConnectionAuthority
+from moyai.contracts import NewMessage
 from moyai.models import Connection, User
 
 bridge = product_connections.bridge
@@ -94,6 +96,74 @@ async def test_giver_can_revoke_after_losing_bot_access_but_cannot_read_bot(runt
     assert await runtime.database.bot_resources.given(giver) == []
     with pytest.raises(PermissionError, match="revoked"):
         await resolved(runtime, bot.id, grant)
+
+
+async def test_member_consent_preserves_old_inputs_and_remains_revocable(runtime, actor):
+    database = runtime.database
+    bot = (await create(runtime, actor)).bot
+    giver = await person(runtime)
+    await database.bots.set_member(actor, bot.id, BotMemberEdit(
+        revision=1, username=giver.username, permissions=BotPermissions(can_use=True), acknowledge_history=True,
+    ))
+    source = await connection(runtime, giver)
+    old = await database.bot_execution.submit(actor, bot.id, NewMessage(prompt="Before consent", request_key="old"))
+    assert (await database.claim_next()).id == old.id
+    body = BotPersonalConnectionGrant(
+        revision=2, connection_id=source.id, connection_revision=source.revision, acknowledge_access=True,
+    )
+    resources = database.bot_resources
+    grant = await resources.give_personal(giver, bot.id, body)
+    assert grant.giver_id == giver.id and grant.connection_id == source.id and grant.read_only
+    assert grant.require_approval and not grant.slack_allowed
+    with pytest.raises(HTTPException) as duplicate:
+        await resources.give_personal(giver, bot.id, body.model_copy(update={"revision": 3}))
+    assert duplicate.value.status_code == 409
+    fresh = await database.bot_execution.submit(actor, bot.id, NewMessage(prompt="After consent", request_key="new"))
+    async with database.sessions.begin() as db:
+        assert (await database.bot_execution.authorize(db, old))[1] == []
+        assert [item.id for item in (await database.bot_execution.authorize(db, fresh))[1]] == [source.id]
+        assert (await db.get(Bot, bot.id)).revision == 3
+        assert [(row.id, row.revision) for row in await db.scalars(select(BotConnectionGrant))] == [(grant.id, 1)]
+        assert await resources.capture(db, bot.id, audience="slack:other") == []
+    await resources.revoke(giver, bot.id, grant.id, BotConnectionRevoke(revision=1))
+    async with database.sessions.begin() as db:
+        assert (await database.bot_execution.authorize(db, old))[1] == []
+        with pytest.raises(PermissionError, match="revoked"):
+            await database.bot_execution.authorize(db, fresh)
+
+
+@pytest.mark.parametrize("invalid,status", [
+    ("foreign", 403), ("shared", 403), ("ack", 409), ("account_revision", 409), ("litellm", 403), ("mcp", 403),
+])
+async def test_personal_consent_denials_do_not_mutate_authority(runtime, actor, invalid, status):
+    database = runtime.database
+    bot, giver = (await create(runtime, actor)).bot, await person(runtime)
+    await database.bots.set_member(actor, bot.id, BotMemberEdit(
+        revision=1, username=giver.username, permissions=BotPermissions(can_use=True), acknowledge_history=True,
+    ))
+    source = await connection(runtime, actor if invalid == "foreign" else giver)
+    if invalid == "shared":
+        async with database.sessions.begin() as db:
+            await db.execute(update(Connection).where(Connection.id == source.id).values(shared=True))
+    if invalid in {"litellm", "mcp"}:
+        policy = {"gateway" if invalid == "litellm" else "mcp": {"url": "https://account.example.test/"}}
+        async with database.sessions.begin() as db:
+            await db.execute(update(Connection).where(Connection.id == source.id).values(
+                kind=invalid, policy=json.dumps(policy),
+            ))
+            assert (await database.resolve_grants(db, giver.id, [source.id]))[0].kind == invalid
+    async with database.sessions() as db:
+        revision = (await db.get(Bot, bot.id)).authority_revision
+    with pytest.raises(HTTPException) as denied:
+        await database.bot_resources.give_personal(giver, bot.id, BotPersonalConnectionGrant(
+            revision=2, connection_id=source.id,
+            connection_revision=source.revision + (invalid == "account_revision"), acknowledge_access=invalid != "ack",
+        ))
+    assert denied.value.status_code == status
+    async with database.sessions() as db:
+        assert not list(await db.scalars(select(BotConnectionGrant)))
+        saved = await db.get(Bot, bot.id)
+        assert saved.revision == 2 and saved.authority_revision == revision
 
 
 @pytest.mark.parametrize("permission", ["use", "configure", "share"])
@@ -262,6 +332,12 @@ async def test_canonical_grants_reject_provider_aliases_and_track_upstream_revoc
     with pytest.raises(HTTPException) as refused:
         await runtime.database.bot_resources.add(owner, bot.id, body)
     assert refused.value.status_code == 422
+    for selection, status in (("linear", 422), (canonical.id, 403)):
+        with pytest.raises(HTTPException) as refused:
+            await runtime.database.bot_resources.give_personal(owner, bot.id, BotPersonalConnectionGrant(
+                revision=1, connection_id=selection, connection_revision=canonical.revision, acknowledge_access=True,
+            ))
+        assert refused.value.status_code == status
     grant = await runtime.database.bot_resources.add(
         owner, bot.id, body.model_copy(update={"connection_id": canonical.id}),
     )
