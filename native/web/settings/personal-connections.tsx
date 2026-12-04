@@ -91,10 +91,8 @@ export function PersonalConnections({ userId, individual, children }: { userId: 
         const { data } = await startPersonalConnection({
           path: { provider: row.provider },
           body: { use_proactively: proactive[row.provider] ?? row.use_proactively ?? false,
-            ...(row.provider === "google_calendar" ? {
-              calendar_event_writes: calendarWrites ?? row.calendar_event_writes ?? false,
-              calendar_existing_changes: calendarExisting ?? row.calendar_existing_changes ?? false,
-            } : {}) },
+            ...(row.provider === "google_calendar" && (calendarWrites ?? row.calendar_event_writes) ? { calendar_event_writes: true } : {}),
+            ...(row.provider === "google_calendar" && (calendarExisting ?? row.calendar_existing_changes) ? { calendar_existing_changes: true } : {}) },
         })
         if (!current()) return
         const destination = new URL(data.url)
