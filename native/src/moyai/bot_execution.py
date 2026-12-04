@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Literal
 
 from fastapi import HTTPException
 from pydantic import TypeAdapter
-from sqlalchemy import and_, or_, select, update
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import load_only
 
@@ -345,7 +345,27 @@ class BotExecution:
             ):
                 raise HTTPException(409, "This bot conversation no longer accepts web messages.")
             await self.require_child(db, link)
+        if source == "web":
+            await self._check_web_queue(db, bot.id, actor.id)
         return await self.capture(db, actor, bot, session, body, source=source, fingerprint=fingerprint)
+
+    async def _check_web_queue(self, db: AsyncSession, bot_id: str, sender_id: str) -> None:
+        """The caller holds the bot lock and has already recovered exact retries and replies."""
+        settings = self.database.settings
+        queued = (
+            select(BotInputReceipt.sender_id)
+            .join(Turn, Turn.id == BotInputReceipt.turn_id)
+            .where(BotInputReceipt.bot_id == bot_id, BotInputReceipt.source == "web", Turn.status == "queued")
+            .limit(settings.bot_web_queue_limit)
+            .subquery()
+        )
+        total, sender = (await db.execute(
+            select(func.count(), func.count().filter(queued.c.sender_id == sender_id)).select_from(queued)
+        )).one()
+        if total >= settings.bot_web_queue_limit:
+            raise HTTPException(429, "This bot's message queue is full. Try again after a queued message starts.")
+        if sender >= settings.bot_web_sender_queue_limit:
+            raise HTTPException(429, "You have too many messages queued for this bot. Try again after one starts.")
 
     async def _check_budget(self, db: AsyncSession, bot_id: str) -> None:
         from .bot_usage import BotBudgetReached, BotUsageService
