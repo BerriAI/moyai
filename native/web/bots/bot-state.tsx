@@ -8,7 +8,7 @@ export const message = (error: unknown) => error instanceof Error ? error.messag
 /** Cancel on navigation; confirmed permission loss clears protected content. */
 export function useBotRead<T>(
   key: string, read: (signal: AbortSignal) => Promise<T>,
-  { clearOnError = false, pollMs = 15000 }: { clearOnError?: boolean; pollMs?: number } = {},
+  { clearOnError = false, pollMs = 15000, poll = true }: { clearOnError?: boolean; pollMs?: number; poll?: boolean } = {},
 ) {
   const loader = useRef(read)
   loader.current = read
@@ -17,10 +17,11 @@ export function useBotRead<T>(
   const [state, setState] = useState<{ key: string; data?: T; error?: string; status?: number }>({ key })
   useEffect(() => {
     const auth = csrfToken()
-    const stop = pollVisible(async signal => {
+    const load = async (signal: AbortSignal) => {
       const data = await loader.current(signal)
       if (!signal.aborted && auth === csrfToken()) setState({ key, data })
-    }, () => pollMs, error => {
+    }
+    const failed = (error: unknown) => {
       if (auth === csrfToken()) setState(previous => ({
         key,
         data: clearOnError || (error instanceof ApiError && [401, 403, 404].includes(error.status))
@@ -28,10 +29,13 @@ export function useBotRead<T>(
         error: message(error),
         status: error instanceof ApiError ? error.status : undefined,
       }))
-    })
+    }
+    const controller = new AbortController()
+    const stop = poll ? pollVisible(load, () => pollMs, failed) : () => controller.abort()
+    if (!poll) void load(controller.signal).catch(error => { if (!controller.signal.aborted) failed(error) })
     cancel.current = stop
     return () => { stop(); if (cancel.current === stop) cancel.current = undefined }
-  }, [key, version, clearOnError, pollMs])
+  }, [key, version, clearOnError, pollMs, poll])
   const invalidate = () => {
     // The poller's cleanup aborts in-flight reads even when clear keeps the same key.
     cancel.current?.()

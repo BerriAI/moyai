@@ -160,6 +160,8 @@ class AnswerSettlement:
             result_identity["background_agents"] = scope.background_agents
         if deferred and scope.bot_questions:
             result_identity["bot_questions"] = True
+        if deferred and scope.bot_account_requests:
+            result_identity["bot_account_requests"] = True
         fingerprint = hashlib.sha256(json.dumps(result_identity, sort_keys=True).encode()).hexdigest()
         checkpointing = checkpoint_workspace and bool(workspace and workspace.get("provider") in {"modal", "lambda", "kubernetes"})
         async with self.database.sessions.begin() as db:
@@ -241,6 +243,7 @@ class AnswerSettlement:
                 if turn.preparation is not None:
                     prepared = TypeAdapter(PreparedTurn).validate_json(self.database.security.unseal(turn.preparation))
                     prepared.scope.bot_questions = parking
+                    prepared.scope.bot_account_requests = parking and scope.bot_account_requests
                     if parking:
                         prepared.checkpoint_waiting = True
                     turn.preparation = self.database.security.seal(TypeAdapter(PreparedTurn).dump_json(prepared))

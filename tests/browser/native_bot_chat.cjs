@@ -28,6 +28,7 @@ async function open(t, options = {}) {
       archived: false, deleted: false, workspace: null, save_warning: null, updated_at: "2026-11-28T20:00:00Z" },
   };
   const page = await browser.newPage({ viewport: { width: options.width ?? 1440, height: 1000 }, reducedMotion: "reduce" });
+  await page.addInitScript(theme => localStorage.setItem("moyai-appearance", theme), options.theme ?? "dark");
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));
   t.after(async () => { await page.close(); assert.deepEqual(errors, []); });
@@ -207,6 +208,64 @@ test("Pause disables new work without dropping the draft; use revocation clears 
   await input.waitFor({ state: "hidden" });
   assert.equal((await page.locator("body").innerText()).includes("A preserved draft."), false);
   assert.equal(state.inputs.length, 0);
+});
+
+for (const theme of ["dark", "light"]) for (const width of [1440, 768, 320]) test(`Account consent selects the requested account and requires fresh review at ${width}px in ${theme}`, async t => {
+  const { page, state, input } = await open(t, { width, theme });
+  const refresh = () => page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  const calls = [], reads = [];
+  let revision = 1;
+  const request = { turn_id: "consent-turn", can_reply_with_text: false, pending: { approvals: [], questions: [], metadata: {},
+    calls: [{ tool_call_id: "account-call", tool_name: "request_bot_account", args: {} }],
+    account_request: { provider: "github", reason: "Read the private release notes.", connection_id: "requested" } } };
+  await page.route(/\/api\/bots\/release-bot\/connections$/, route => {
+    reads.push("grants"); return route.fulfill({ json: { bot_id: state.bot.id, revision, can_add: false,
+      can_give_personal: true, personal_connection_kinds: ["github", "slack"], items: [] } });
+  });
+  await page.route(/\/api\/connections$/, route => {
+    reads.push("accounts"); return route.fulfill({ json: ["requested", "different", "slack"].map(id => ({
+      id, name: id, owner_id: "viewer", kind: id === "slack" ? "slack" : "github", enabled: true, shared: false,
+      read_only: true, revision: 4, policy: { require_approval: true, allowed_tools: null }, source: null, attention: null,
+    })) });
+  });
+  await page.route(/\/api\/bots\/release-bot\/sessions\/bot-chat\//, route => {
+    const body = route.request().postDataJSON();
+    if (!body?.action) return route.fallback();
+    calls.push(body);
+    if (body.revision !== revision) return route.fulfill({ status: 409, json: { detail: "Bot changed." } });
+    state.sessionStatus = 503;
+    return route.fulfill({ json: { status: "granted", turn_id: "resumed" } });
+  });
+  state.botQuestions = [request]; await refresh();
+  const card = page.getByRole("region", { name: "Account access requested", exact: true });
+  await card.getByText(/Read the private release notes/).waitFor();
+  await input.fill("Yes, please."); await input.press("Enter");
+  await page.locator(".message.user").filter({ hasText: "Yes, please." }).waitFor();
+  assert.equal(state.inputs[0].reply_to, undefined); assert.deepEqual(calls, []); assert.deepEqual(reads, []);
+  await card.getByRole("button", { name: "Review account access" }).click();
+  const dialog = page.getByRole("dialog", { name: "Give personal read access" });
+  async function select() {
+    await dialog.getByRole("combobox").click();
+    assert.deepEqual(await page.getByRole("option").allTextContents(), ["requested · github"]);
+    await page.getByRole("option", { name: "requested · github" }).click();
+    await dialog.getByRole("checkbox", { name: "I understand", exact: false }).check();
+  }
+  await select(); await refresh();
+  assert.deepEqual(reads, ["grants", "accounts"]);
+  await dialog.getByText(/Bot members can see the connection name/).waitFor();
+  assert.ok(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth && el.getBoundingClientRect().right <= innerWidth));
+  revision++;
+  await dialog.getByRole("button", { name: "Grant access", exact: true }).click();
+  await dialog.getByRole("button", { name: "Review latest connections" }).click();
+  assert.equal(await dialog.getByRole("button", { name: "Grant access" }).isEnabled(), false);
+  await select(); await dialog.getByRole("button", { name: "Grant access" }).click();
+  await dialog.waitFor({ state: "hidden" }); await page.getByText("Decision sent.", { exact: true }).waitFor();
+  await page.getByRole("button", { name: "Refresh request" }).click();
+  assert.deepEqual(calls, [1, 2].map(revision => ({ action: "grant", tool_call_id: "account-call", revision,
+    connection_id: "requested", connection_revision: 4, acknowledge_access: true })));
+  state.sessionStatus = 200; state.botQuestions = []; await refresh();
+  await page.getByText("Decision sent.", { exact: true }).waitFor({ state: "hidden" });
+  assert.equal(await page.getByText(/Read the private release notes/).count(), 0);
 });
 
 test("Managed child replies use their own bot session endpoint and retain human attribution", async t => {

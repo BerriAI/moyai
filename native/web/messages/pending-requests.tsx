@@ -6,12 +6,13 @@ import { ProductCredentialRequest } from "./product-credentials"
 import { QuestionChoices } from "./question-choices"
 import { AutomationApprovalDetails } from "./automation-approval"
 import { BrowserLoginCard, browserLoginMetadata, type LoginOutcome } from "./browser-login"
+import { BotAccountRequest } from "../bots/bot-account-request"
 
 function metadataText(value: { [key: string]: unknown } | undefined, key: string): string | undefined {
   const item = value?.[key]
   return typeof item === "string" ? item : undefined
 }
-export function PendingRequests({ pending, turnId, sessionId, submitted, onAccepted, onDone, onOpenComputer, submitAnswer }: { pending: Pending; turnId: string; sessionId: string; submitted: boolean; onAccepted: () => void; onDone: () => Promise<void>; onOpenComputer: () => void; submitAnswer?: (body: ApprovalReply) => Promise<unknown> }) {
+export function PendingRequests({ pending, turnId, sessionId, submitted, onAccepted, onDone, onOpenComputer, submitAnswer, botId, userId }: { pending: Pending; turnId: string; sessionId: string; submitted: boolean; onAccepted: () => void; onDone: () => Promise<void>; onOpenComputer: () => void; submitAnswer?: (body: ApprovalReply) => Promise<unknown>; botId?: string; userId?: string }) {
   const [values, setValues] = useState<Record<string, string[]>>({})
   const [custom, setCustom] = useState<Record<string, string>>({})
   const [approvals, setApprovals] = useState<Record<string, boolean>>({})
@@ -74,6 +75,11 @@ export function PendingRequests({ pending, turnId, sessionId, submitted, onAccep
     onAccepted()
     await refreshSubmitted()
   }
+  if (pending.account_request) return botId && userId && pending.calls[0]
+    ? <BotAccountRequest key={pending.calls[0].tool_call_id} request={pending.account_request}
+      botId={botId} userId={userId} sessionId={sessionId} turnId={turnId} toolCallId={pending.calls[0].tool_call_id}
+      submitted={submitted} onAccepted={onAccepted} onDone={onDone} />
+    : null
   return <>
     {credentials.map(call => {
       const requestId = metadataText(pending.metadata[call.tool_call_id], "request_id")

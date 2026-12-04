@@ -13,6 +13,7 @@ from pydantic import MISSING, BaseModel, ConfigDict, Field, JsonValue, RootModel
 from pydantic_ai.messages import ToolCallPart
 from pydantic_ai_harness.ask_user import AskUserRequest
 
+from .bot_account_contracts import ACCOUNT_TOOL, BotAccountRequest
 from .bot_contracts import BotConversation
 from .connection_attention_models import ConnectionAttentionView
 from .gateway_config import GatewayConfig, GatewayDiscovery
@@ -276,6 +277,18 @@ class PendingRequests(ApiView):
     approvals: list[PendingToolCall]
     # Per tool_call_id metadata; its shape depends on the tool (e.g. browser sign-in).
     metadata: dict[str, dict[str, JsonValue]]
+
+    @computed_field
+    @property
+    def account_request(self) -> BotAccountRequest | None:
+        if self.approvals or len(self.calls) != 1 or self.calls[0].tool_name != ACCOUNT_TOOL:
+            return None
+        call = self.calls[0]
+        try:
+            args = ToolCallPart(call.tool_name, call.args, tool_call_id=call.tool_call_id).args_as_dict()
+            return BotAccountRequest.model_validate(args)
+        except ValueError:
+            return None
 
     @computed_field
     @property

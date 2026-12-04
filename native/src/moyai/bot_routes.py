@@ -16,6 +16,8 @@ from .bot_access_contracts import (
     BotAccessStatus,
 )
 from .bot_access_requests import BotAccessRequestsService
+from .bot_account_contracts import BotAccountDecision, BotAccountResolution
+from .bot_account_decisions import decide as decide_account
 from .bot_contracts import (
     BotAutomationPolicyEdit,
     BotAutomationPolicyView,
@@ -382,6 +384,11 @@ def routes(runtime, actor) -> APIRouter:
         bot_id: str, body: BotPersonalConnectionGrant, user: User = Depends(actor),
     ) -> BotConnectionAccess:
         return await resources.give_personal(user, bot_id, body)
+
+    @router.post("/api/bots/{bot_id}/sessions/{session_id}/turns/{turn_id}/account", operation_id="decideBotAccountRequest")
+    async def decide_account_request(bot_id: str, session_id: str, turn_id: str, body: BotAccountDecision,
+                                     user: User = Depends(actor)) -> BotAccountResolution:
+        return await decide_account(runtime.database, user, bot_id, session_id, turn_id, body)
 
     @router.post("/api/bots/{bot_id}/connections/{grant_id}/revoke", operation_id="revokeBotConnection")
     async def revoke_connection(
