@@ -67,6 +67,13 @@ def requires_receipt(tool: ToolDefinition) -> bool:
     )
 
 
+def with_effect_result(tool: ToolDefinition) -> ToolDefinition:
+    """Describe the workflow's recoverable result on a tool that reserves a receipt."""
+    if not requires_receipt(tool):
+        return tool
+    return replace(tool, metadata={**(tool.metadata or {}), EFFECT_RESULTS_VERSION: True})
+
+
 def effect_id(ctx: RunContext[RunScope], call: ToolCallPart) -> str:
     return logical_effect_id(ctx.deps.turn_id, str(ctx.run_id), call.tool_call_id)
 
@@ -213,10 +220,7 @@ class EffectReceipts(AbstractCapability[RunScope]):
             for tool in tool_defs
         ]
         if not workflow.in_workflow() or workflow.patched(EFFECT_RESULTS_VERSION):
-            tools = [
-                replace(tool, metadata={**(tool.metadata or {}), EFFECT_RESULTS_VERSION: True})
-                if requires_receipt(tool) else tool for tool in tools
-            ]
+            tools = [with_effect_result(tool) for tool in tools]
         return tools
 
     async def wrap_tool_execute(

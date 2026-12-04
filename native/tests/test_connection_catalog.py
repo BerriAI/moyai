@@ -16,6 +16,7 @@ from pydantic_core import ValidationError
 from moyai.connection_catalog import CatalogToolset, ConnectionCatalog, connection_search
 from moyai.connections import MCPConnectionCatalogToolset
 from moyai.contracts import ExecutionContext, Grant, RunScope
+from moyai.effects import EFFECT_RESULTS_VERSION
 from moyai.product_connections import ProductCatalogToolset
 from moyai.product_identity import ProductGrant
 
@@ -190,6 +191,21 @@ async def test_catalog_change_fails_closed_and_invalidates_discovery():
     async with CatalogToolset(catalog, ctx, factory) as refreshed:
         tool = (await refreshed.get_tools(ctx))["operation"]
         assert not tool.tool_def.metadata["annotations"]["readOnlyHint"]
+
+
+@pytest.mark.parametrize(("read_only", "extra"), [
+    (True, {EFFECT_RESULTS_VERSION: True}),
+    (False, {EFFECT_RESULTS_VERSION: False}),
+    (False, {EFFECT_RESULTS_VERSION: True, "provider_revision": 2}),
+])
+async def test_effect_marker_cannot_hide_connector_metadata_changes(read_only, extra):
+    ctx, native = context(), FunctionToolset()
+    native.add_function(lambda: "ok", name="mcp_source_action", metadata={"annotations": {"readOnlyHint": read_only}})
+    async with CatalogToolset(ConnectionCatalog(), ctx, lambda _: native) as catalog:
+        definition = (await catalog.get_tools(ctx))["mcp_source_action"].tool_def
+        recorded = replace(definition, metadata={**definition.metadata, **extra})
+        with pytest.raises(ToolFailed, match="definition changed"):
+            await catalog.get_tool_for_tool_def(recorded, ctx)
 
 
 async def test_concurrent_discovery_and_cancelled_owner_do_not_poison_cache():
