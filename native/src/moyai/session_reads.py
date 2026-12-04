@@ -186,7 +186,10 @@ class SessionReads:
                         result["bot"].bot.id, PendingRequests.model_validate(result["pending"]),
                     )
                 from .questions import can_reply_with_text
-                result["can_reply_with_text"] = row.surface != "bot" and can_reply_with_text(conversation.deferred_tool_requests)
+                result["can_reply_with_text"] = (
+                    (row.surface != "bot" or result["bot"].can_send)
+                    and can_reply_with_text(conversation.deferred_tool_requests)
+                )
                 async with runtime.database.sessions() as db:
                     deadline = await db.scalar(select(Event).where(
                         Event.identity == f"optional-question:{active_turn.id}",
