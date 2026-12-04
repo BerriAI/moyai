@@ -2,19 +2,31 @@
 
 import asyncio
 import socket
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import httpx2
 import pytest
+from cryptography.fernet import Fernet
+from fastapi import HTTPException
 from pydantic import ValidationError
+from pydantic_ai.exceptions import ApprovalRequired
+from pydantic_ai.toolsets import CombinedToolset, FunctionToolset
+from test_connection_catalog import context
 
+from moyai.connections import connection_tools
+from moyai.contracts import Grant
 from moyai.mcp_remote import (
     BoundedMCPStream,
     MCPHTTPTransport,
     MCPResponseBudget,
+    OptionalMCPToolset,
     RemoteMCPConfig,
     remote_mcp_toolset,
     validate_mcp_endpoint,
 )
+from moyai.security import Security
 
 
 @pytest.mark.parametrize("url", [
@@ -69,11 +81,12 @@ async def test_mcp_dns_is_pinned_with_original_host_and_tls_identity(monkeypatch
     assert observed[0].headers["authorization"] == "Bearer test-token"
 
 
-@pytest.mark.parametrize("addresses", [
-    ["127.0.0.1"], ["169.254.169.254"], ["::1"], ["::ffff:127.0.0.1"],
-    ["93.184.216.34", "10.0.0.1"], [],
+@pytest.mark.parametrize("addresses,error", [
+    (["127.0.0.1"], PermissionError), (["169.254.169.254"], PermissionError),
+    (["::1"], PermissionError), (["::ffff:127.0.0.1"], PermissionError),
+    (["93.184.216.34", "10.0.0.1"], PermissionError), ([], httpx2.ConnectError),
 ])
-async def test_mcp_dns_denies_private_mixed_and_empty_answers(monkeypatch, addresses):
+async def test_mcp_dns_denies_private_mixed_and_empty_answers(monkeypatch, addresses, error):
     async def resolve(host, port, **kwargs):
         return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port)) for ip in addresses]
 
@@ -83,7 +96,7 @@ async def test_mcp_dns_denies_private_mixed_and_empty_answers(monkeypatch, addre
     calls = []
     transport.transport = httpx2.MockTransport(lambda request: calls.append(request) or httpx2.Response(200))
     async with httpx2.AsyncClient(transport=transport) as client:
-        with pytest.raises(httpx2.ConnectError, match="restricted"):
+        with pytest.raises(error):
             await client.get("https://gateway.example.com/mcp")
     assert calls == []
 
@@ -111,7 +124,7 @@ async def test_mcp_rechecks_destination_on_each_request_and_authority_after_dns(
         await client.get("https://gateway.example.com/mcp")
         with pytest.raises(PermissionError, match="revoked"):
             await client.get("https://gateway.example.com/mcp")
-        with pytest.raises(httpx2.ConnectError, match="configured origin"):
+        with pytest.raises(PermissionError, match="configured origin"):
             await client.get("https://attacker.example.com/mcp")
     assert len(sends) == 1
     assert lookups == ["gateway.example.com", "gateway.example.com"]
@@ -170,3 +183,106 @@ async def test_mcp_rejects_compressed_responses_before_decoding():
     async with httpx2.AsyncClient(transport=transport) as client:
         with pytest.raises(httpx2.ReadError, match="uncompressed"):
             await client.get("http://127.0.0.1:12345/mcp")
+
+
+@pytest.mark.parametrize("stage", ["get_tools", "call_tool"])
+@pytest.mark.parametrize("error,isolated", [
+    (httpx2.ConnectError("private endpoint/token"), True),
+    (TimeoutError("private timeout"), True),
+    (ExceptionGroup("private", [httpx2.ReadError("secret"), TimeoutError()]), True),
+    (PermissionError("revoked"), False), (HTTPException(403, "revoked"), False),
+    (ValueError("bad configuration"), False), (RuntimeError("bug"), False),
+    (asyncio.CancelledError(), False),
+    (ExceptionGroup("mixed", [httpx2.ReadError("secret"), PermissionError("revoked")]), False),
+])
+async def test_optional_mcp_only_isolates_remote_discovery_errors(monkeypatch, stage, error, isolated):
+    provider, healthy = FunctionToolset(), FunctionToolset()
+    provider.add_function(lambda: "remote", name="remote")
+    healthy.add_function(lambda: "healthy", name="healthy")
+    failing = AsyncMock(side_effect=error)
+    monkeypatch.setattr(provider, stage, failing)
+    ctx = context()
+    optional = OptionalMCPToolset(provider, "source", "mcp_source", AsyncMock())
+    tools = CombinedToolset([optional, healthy]) if isolated else optional
+    async with tools:
+        if isolated and stage != "call_tool":
+            definitions = await tools.get_tools(ctx)
+            assert set(definitions) == {"healthy", "mcp_source_connection_unavailable"}
+            assert await tools.call_tool("healthy", {}, ctx, definitions["healthy"]) == "healthy"
+            status = definitions["mcp_source_connection_unavailable"]
+            result = await tools.call_tool(status.tool_def.name, {}, ctx, status)
+            assert "private" not in str(status.tool_def) + result and "secret" not in result
+            assert "No fresh source result" in result
+            await tools.get_tools(ctx)
+        else:
+            with pytest.raises(type(error)) as caught:
+                definitions = await tools.get_tools(ctx)
+                await tools.call_tool("remote", {}, ctx, definitions["remote"])
+            assert caught.value is error
+    failing.assert_awaited_once()
+
+
+async def test_mcp_recorded_status_does_not_probe_and_recovery_keeps_policy(monkeypatch):
+    security = Security(Fernet.generate_key())
+    grant = Grant("abcdefgh-source", "mcp", 1, security.seal("test"), read_only=False, policy={
+        "allowed_tools": ["read", "write"], "mcp": {"url": "https://example.com/mcp"},
+    })
+    ctx, authorize = context(grants=[grant]), AsyncMock()
+    monkeypatch.setattr("moyai.runtime.current", lambda: SimpleNamespace(
+        database=SimpleNamespace(authorize_scope=authorize),
+        settings=SimpleNamespace(mcp_allowed_origins=[]),
+    ))
+    provider = remote_mcp_toolset(
+        RemoteMCPConfig(url="https://example.com/mcp"), "", [], identity="remote",
+    )
+    # Keep the installed MCP/FastMCP startup and exception wrapping real.
+    requests = []
+
+    async def offline(request):
+        requests.append(request)
+        raise httpx2.ConnectError("private endpoint/token", request=request)
+
+    provider.client.transport.httpx_client_factory = lambda **kwargs: httpx2.AsyncClient(
+        transport=httpx2.MockTransport(offline),
+    )
+    factory = Mock(side_effect=AssertionError("Recorded status must not construct MCP"))
+    monkeypatch.setattr("moyai.mcp_remote.remote_mcp_toolset", lambda *args, **kwargs: provider)
+    source = connection_tools(security).get_toolset()
+    tools = await source.for_run(ctx)
+    async with tools:
+        tools = await tools.for_run_step(ctx)
+        definitions = await tools.get_tools(ctx)
+    status = definitions["mcp_abcdefgh_connection_unavailable"]
+    assert status.tool_def.kind == "function" and not status.tool_def.defer_loading
+    assert len(requests) == 1
+    monkeypatch.setattr("moyai.mcp_remote.remote_mcp_toolset", factory)
+    tools = await connection_tools(security).get_toolset().for_run(ctx)
+    async with tools:
+        tools = await tools.for_run_step(ctx)
+        assert "did not retry" in await tools.call_tool(status.tool_def.name, {}, ctx, status)
+        authorize.side_effect = PermissionError("revoked")
+        with pytest.raises(PermissionError, match="revoked"):
+            await tools.call_tool(status.tool_def.name, {}, ctx, status)
+        with pytest.raises(PermissionError, match="revoked"):
+            await tools.get_tools(ctx)
+    factory.assert_not_called()
+    authorize.side_effect = None
+    recovered = FunctionToolset()
+    recovered.add_function(lambda: "fresh", name="read", metadata={"annotations": {"readOnlyHint": True}})
+    recovered.add_function(lambda: "saved", name="write")
+    recovered.add_function(lambda: "hidden", name="excluded")
+    monkeypatch.setattr("moyai.mcp_remote.remote_mcp_toolset", lambda *args, **kwargs: recovered)
+    ctx = replace(ctx, deps=replace(ctx.deps, turn_id="recovered"))
+    tools = await source.for_run(ctx)
+    async with tools:
+        tools = await tools.for_run_step(ctx)
+        definitions = await tools.get_tools(ctx)
+        assert set(definitions) == {"mcp_abcdefgh_read", "mcp_abcdefgh_write"}
+        write = definitions["mcp_abcdefgh_write"]
+        with pytest.raises(ApprovalRequired):
+            await tools.call_tool(write.tool_def.name, {}, ctx, write)
+        assert await tools.call_tool(write.tool_def.name, {}, replace(ctx, tool_call_approved=True), write) == "saved"
+        assert await tools.call_tool("mcp_abcdefgh_read", {}, ctx, definitions["mcp_abcdefgh_read"]) == "fresh"
+        authorize.side_effect = [None, PermissionError("revoked after dispatch")]
+        with pytest.raises(PermissionError, match="revoked after dispatch"):
+            await tools.call_tool("mcp_abcdefgh_read", {}, ctx, definitions["mcp_abcdefgh_read"])
