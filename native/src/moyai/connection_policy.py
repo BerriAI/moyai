@@ -42,6 +42,7 @@ class ConnectionPolicy(BaseModel):
     attention_tools: list[str] | None = Field(default=None, max_length=200, exclude_if=lambda value: value is None)
     product: dict[str, object] | None = None
     mcp: RemoteMCPConfig | None = None
+    gateway_login: bool = Field(default=False, exclude_if=lambda value: not value)
     gateway: GatewayConfig | None = None
     gateway_discovery: GatewayDiscovery | None = None
 

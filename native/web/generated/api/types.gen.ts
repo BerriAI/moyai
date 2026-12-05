@@ -5941,6 +5941,10 @@ export type ConnectionPolicy = {
     calendar_event_writes?: boolean;
     gateway?: GatewayConfigInput | null;
     gateway_discovery?: GatewayDiscoveryInput | null;
+    /**
+     * Gateway Login
+     */
+    gateway_login?: boolean;
     mcp?: RemoteMcpConfigInput | null;
     /**
      * Oauth
@@ -5980,6 +5984,10 @@ export type ConnectionPolicyView = {
     attention_tools: Array<string> | null;
     gateway: GatewayConfigOutput | null;
     gateway_discovery: GatewayDiscoveryOutput | null;
+    /**
+     * Gateway Login
+     */
+    gateway_login?: boolean;
     mcp: RemoteMcpConfigOutput | null;
     /**
      * Oauth

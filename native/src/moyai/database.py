@@ -583,6 +583,8 @@ class Database:
                 or (row.kind == "litellm" and (row.shared or row.owner_id != actor_id))
             ):
                 raise HTTPException(403, "A selected connection is no longer available.")
+            if policy.get("gateway_login") and (not self.settings.gateway_login or shared_session or surface != "web"):
+                raise HTTPException(403, "Gateway sign-in is personal to a private web chat.")
             slack_github = surface == "slack" and row.kind == "github" and policy.get("oauth") and owner
             if shared_session and not row.shared and not slack_github:
                 raise HTTPException(403, "Use a private conversation for a personal connection.")
@@ -686,6 +688,12 @@ class Database:
             )
         ):
             raise PermissionError("Personal GitHub in Slack requires a direct request from its owner.")
+        if any(grant.policy.get("gateway_login") for grant in scope.grants) and (
+            context != ExecutionContext("private", "web") or scope.bot or scope.delegation_depth or scope.delegation_generated
+            or scope.goal_generation is not None or scope.swarm_id or scope.responsibility_id or scope.attention
+            or await self.human_origin(db, scope) is None
+        ):
+            raise PermissionError("Gateway sign-in requires a direct private web request.")
         if scope.execution_context is not None and scope.execution_context != context:
             raise PermissionError("This execution's original policy context changed.")
         if context != ExecutionContext(session.visibility, session.surface):
