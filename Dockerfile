@@ -1,4 +1,4 @@
-FROM ghcr.io/astral-sh/uv:0.11.17 AS uv
+FROM ghcr.io/astral-sh/uv:0.13.13 AS uv
 FROM node:26-bookworm-slim@sha256:5df79989ed685e09f0a98019db4cebfb22fb9df1a53c0161664a011f7ff6b0f1 AS native-ui
 WORKDIR /build
 COPY package.json package-lock.json ./
@@ -43,7 +43,8 @@ COPY native/skills ./native/skills
 COPY native/instructions.md native/desktop.py native/browser_guest.py native/browser_driver.py native/ocu_guest.py native/hatch_build.py ./native/
 # Clear build caches in the same layer that creates them.
 RUN uv sync --frozen --no-dev --no-editable \
-    && uv cache clean
+    && uv cache clean \
+    && rm -rf /root/.cache/uv
 COPY render_start.py build_workspace_image.py docker_start.py docker_healthcheck.py ./
 ENV PYTHONPATH=/app
 RUN /app/.venv/bin/python -c "from moyai.product_deployment import check_runtime_dependencies; check_runtime_dependencies()"
