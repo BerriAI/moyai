@@ -40,6 +40,46 @@ PROTOCOL = "moyai-native-online-v1"
 FROM_VERSION = "2026-10-18-message-sources-v21"
 TO_VERSION = "2026-10-17-goals-v22"
 AUTOMATION_CHAT_VERSION = "2026-10-19-automation-chats-v23"
+PRIVATE_AUTOMATION_VERSION = "2026-11-21-private-automations-v24"
+SLACK_WEB_VERSION = "2026-11-21-slack-web-v25"
+SKILL_LEARNING_VERSION = "2026-11-21-skill-learning-v26"
+PERSONAL_OAUTH_VERSION = "2026-11-23-personal-oauth-v27"
+RESPONSIBILITY_VERSION = "2026-11-23-responsibilities-v28"
+RESPONSIBILITY_WORKFLOW_VERSION = "2026-11-24-responsibility-workflows-v29"
+PERSONAL_DOT_VERSION = "2026-11-24-personal-dot-v30"
+DOT_DISCOVERY_VERSION = "2026-11-24-dot-discovery-v31"
+DOT_SLACK_VERSION = "2026-11-24-dot-slack-v32"
+SLACK_APPS_VERSION = "2026-11-25-slack-apps-v33"
+OAUTH_AUTHORIZATION_VERSION = "2026-11-25-oauth-authorization-v34"
+DOT_CANONICAL_ITEM_VERSION = "2026-11-26-dot-canonical-items-v35"
+DOT_SYNC_PROBE_VERSION = "2026-11-28-dot-sync-probe-v36"
+BOT_VERSION = "2026-11-28-bots-v37"
+BOT_RESOURCE_VERSION = "2026-11-28-bot-resources-v38"
+BOT_EXECUTION_VERSION = "2026-11-28-bot-execution-v39"
+BOT_SLACK_VERSION = "2026-11-28-bot-slack-v40"
+BOT_SLACK_EXECUTION_VERSION = "2026-11-28-bot-slack-execution-v41"
+BOT_SLACK_RUNTIME_VERSION = "2026-11-30-bot-slack-runtime-v42"
+BOT_MODELS_VERSION = "2026-11-30-bot-models-v43"
+BOT_USAGE_VERSION = "2026-11-30-bot-usage-v44"
+BOT_INBOX_VERSION = "2026-11-30-bot-inbox-v45"
+DOT_CALENDAR_WATCH_VERSION = "2026-11-30-dot-calendar-watch-v46"
+DOT_GMAIL_WATCH_VERSION = "2026-11-30-dot-gmail-watch-v47"
+BOT_ACCESS_REQUEST_VERSION = "2026-11-30-bot-access-requests-v48"
+BOT_PEER_VERSION = "2026-11-30-bot-peers-v49"
+BOT_PEER_REQUEST_VERSION = "2026-11-30-bot-peer-requests-v50"
+BOT_TEMPLATE_VERSION = "2026-11-30-bot-templates-v51"
+BOT_SHARED_MEMORY_VERSION = "2026-12-01-bot-shared-memory-v52"
+CHAT_SHARING_VERSION = "2026-12-01-chat-sharing-v59"
+RECOVERY_RESULTS_VERSION = "2026-12-03-recovery-results-v60"
+GUEST_EXECUTION_VERSION = "2026-12-03-guest-execution-v61"
+GATEWAY_LOGIN_VERSION = "2026-12-04-gateway-login-v62"
+GUEST_NAMESPACE_VERSION = "2026-12-04-guest-namespace-v63"
+BOT_SHARED_COORDINATOR_VERSION = "2026-12-01-bot-shared-coordinator-v53"
+BOT_SLACK_POLICY_VERSION = "2026-12-01-bot-slack-policy-v54"
+BOT_AUTOMATION_POLICY_VERSION = "2026-12-01-bot-automation-policy-v55"
+BOT_TASK_VERSION = "2026-12-01-bot-tasks-v56"
+BOT_PROMISE_VERSION = "2026-12-01-bot-promises-v57"
+BOT_TASK_ASSIGNEE_VERSION = "2026-12-01-bot-task-assignees-v58"
 LEDGER = "moyai_native_online_migrations"
 ADDED = frozenset({"moyai_goals", "moyai_goal_turns", "moyai_goal_receipts"})
 PARENTS = ("moyai_sessions", "moyai_turns", "moyai_users")
@@ -135,10 +175,967 @@ def _automation_chat_tables(metadata: MetaData, schema: str) -> None:
     )
 
 
+def _private_automation_columns(metadata: MetaData, schema: str) -> None:
+    metadata.tables[f"{schema}.moyai_product_automation_turns"].append_column(
+        Column("visibility", String(20), nullable=True),
+    )
+
+
+def _slack_web_tables(metadata: MetaData, schema: str) -> None:
+    # Frozen v25 send receipts and signed input authority.
+    Table(
+        "moyai_slack_web_links", metadata,
+        Column("session_id", String(36), ForeignKey(f"{schema}.moyai_sessions.id"), primary_key=True),
+        Column("owner_id", String(512), nullable=False),
+        Column("owner_authority", String(64), nullable=False),
+        Column("requester_id", String(512), nullable=False),
+        Column("team_id", String(100), nullable=False),
+        Column("channel_id", String(100), nullable=False),
+        Column("connection_authority", String(64), nullable=False),
+        Column("status", String(30), nullable=False),
+        Column("thread_ts", String(50), nullable=True),
+        Column("created_at", String(40), nullable=False), schema=schema,
+    )
+    Table(
+        "moyai_slack_web_turns", metadata,
+        Column("turn_id", String(36), ForeignKey(f"{schema}.moyai_turns.id"), primary_key=True),
+        Column("requester_id", String(512), nullable=False),
+        Column("authority_version", String(64), nullable=False), schema=schema,
+    )
+
+
+def _skill_learning_tables(metadata: MetaData, schema: str) -> None:
+    # Freeze v26 independently of future ORM definitions.
+    Table(
+        "moyai_skill_learning_preferences", metadata,
+        Column("scope_key", String(512), primary_key=True),
+        Column("enabled", Boolean, nullable=False),
+        Column("revision", Integer, nullable=False),
+        Column("updated_at", String(40), nullable=False), schema=schema,
+    )
+    Table(
+        "moyai_skill_learning_jobs", metadata,
+        Column("turn_id", String(36), ForeignKey(f"{schema}.moyai_turns.id"), primary_key=True),
+        Column("session_id", String(36), ForeignKey(f"{schema}.moyai_sessions.id"), nullable=False, index=True),
+        Column("actor_id", String(512), ForeignKey(f"{schema}.moyai_users.id"), nullable=False),
+        Column("scope_key", String(512), nullable=False, index=True),
+        Column("authority_version", String(64), nullable=False),
+        Column("preferences_revision", Integer, nullable=False),
+        Column("input_fingerprint", String(64), nullable=False),
+        Column("workflow_id", String(200), nullable=False, unique=True),
+        Column("model", String(200), nullable=False),
+        Column("status", String(20), nullable=False, index=True),
+        Column("snapshot", Text, nullable=True),
+        Column("snapshot_fingerprint", String(64), nullable=True),
+        Column("saved_count", Integer, nullable=False),
+        Column("available_at", String(40), nullable=False, index=True),
+        Column("created_at", String(40), nullable=False),
+        Column("updated_at", String(40), nullable=False), schema=schema,
+    )
+    Table(
+        "moyai_learned_skills", metadata,
+        Column("skill_id", String(32), primary_key=True),
+        Column("scope_key", String(512), nullable=False, index=True),
+        Column("topic_hash", String(64), nullable=False),
+        Column("revision", Integer, nullable=False),
+        Column("source_turn_id", String(36), ForeignKey(f"{schema}.moyai_turns.id"), nullable=False),
+        Column("evidence", Text, nullable=False),
+        Column("updated_at", String(40), nullable=False),
+        UniqueConstraint("scope_key", "topic_hash", name="learned_skill_topic"), schema=schema,
+    )
+
+
+def _personal_oauth_tables(metadata: MetaData, schema: str) -> None:
+    Table(
+        "moyai_oauth_credentials", metadata,
+        Column("connection_id", String(36), ForeignKey(f"{schema}.moyai_connections.id"), primary_key=True),
+        Column("encrypted", Text, nullable=False),
+        Column("revision", Integer, nullable=False), schema=schema,
+    )
+    Table(
+        "moyai_oauth_authorizations", metadata,
+        Column("state_hash", String(64), primary_key=True),
+        Column("owner_id", String(512), ForeignKey(f"{schema}.moyai_users.id"), nullable=False, index=True),
+        Column("provider", String(40), nullable=False),
+        Column("session_hash", String(64), nullable=False),
+        Column("auth_version", Integer, nullable=False),
+        Column("connection_id", String(36), ForeignKey(f"{schema}.moyai_connections.id"), nullable=False),
+        Column("connection_revision", Integer, nullable=False),
+        Column("expires_at", Integer, nullable=False),
+        Column("encrypted", Text, nullable=False), schema=schema,
+    )
+
+
+def _responsibility_tables(metadata: MetaData, schema: str) -> None:
+    Table(
+        "moyai_responsibility_completions", metadata,
+        Column("sequence", Integer, primary_key=True, autoincrement=False),
+        Column("session_id", String(36), ForeignKey(f"{schema}.moyai_sessions.id"), primary_key=True, index=True),
+        Column("turn_id", String(36), ForeignKey(f"{schema}.moyai_turns.id"), nullable=False, unique=True),
+        Column("message_id", Integer, ForeignKey(f"{schema}.moyai_messages.id"), nullable=False), schema=schema,
+    )
+    Table(
+        "moyai_responsibilities", metadata,
+        Column("id", String(36), primary_key=True),
+        Column("owner_id", String(512), ForeignKey(f"{schema}.moyai_users.id"), nullable=False, index=True),
+        Column("auth_version", Integer, nullable=False),
+        Column("product_grant", Text, nullable=True),
+        Column("request_key", String(100), nullable=False),
+        Column("fingerprint", String(64), nullable=False),
+        Column("source_session_id", String(36), ForeignKey(f"{schema}.moyai_sessions.id"), nullable=False),
+        Column("objective", Text, nullable=False),
+        Column("model", String(200), nullable=False),
+        Column("status", String(30), nullable=False),
+        Column("generation", Integer, nullable=False),
+        Column("watermark", Integer, nullable=False),
+        Column("interval_seconds", Integer, nullable=False),
+        Column("max_evaluations", Integer, nullable=False),
+        Column("evaluations", Integer, nullable=False),
+        Column("active_turn_id", String(36), nullable=True),
+        Column("reason", Text, nullable=False),
+        Column("next_check_at", String(40), nullable=False),
+        Column("created_at", String(40), nullable=False),
+        Column("updated_at", String(40), nullable=False),
+        UniqueConstraint("owner_id", "request_key", name="responsibility_request"),
+        Index("moyai_responsibility_due", "status", "next_check_at"), schema=schema,
+    )
+    Table(
+        "moyai_responsibility_assignments", metadata,
+        Column("turn_id", String(36), ForeignKey(f"{schema}.moyai_turns.id"), primary_key=True),
+        Column("responsibility_id", String(36), ForeignKey(f"{schema}.moyai_responsibilities.id"), nullable=False, index=True),
+        Column("generation", Integer, nullable=False),
+        Column("through_sequence", Integer, nullable=False),
+        Column("evidence", Text, nullable=False),
+        Column("reconciled", Boolean, nullable=False),
+        Column("expires_at", String(40), nullable=False), schema=schema,
+    )
+    Table(
+        "moyai_responsibility_findings", metadata,
+        Column("turn_id", String(36), ForeignKey(f"{schema}.moyai_responsibility_assignments.turn_id"), primary_key=True),
+        Column("responsibility_id", String(36), ForeignKey(f"{schema}.moyai_responsibilities.id"), nullable=False, index=True),
+        Column("decision", Text, nullable=False),
+        Column("fingerprint", String(64), nullable=False),
+        Column("created_at", String(40), nullable=False),
+        Column("read_at", String(40), nullable=True),
+        UniqueConstraint("responsibility_id", "fingerprint", name="responsibility_finding_evidence"), schema=schema,
+    )
+
+
+def _responsibility_wake_tables(metadata: MetaData, schema: str) -> None:
+    Table(
+        "moyai_responsibility_wakes", metadata,
+        Column("id", String(200), primary_key=True),
+        Column("responsibility_id", String(36), nullable=False, index=True),
+        Column("generation", Integer, nullable=False),
+        Column("created_at", String(40), nullable=False), schema=schema,
+    )
+
+
+def _personal_dot_tables(metadata: MetaData, schema: str) -> None:
+    Table(
+        "moyai_personal_dots", metadata,
+        Column("owner_id", String(512), ForeignKey(f"{schema}.moyai_users.id"), primary_key=True),
+        Column("session_id", String(36), ForeignKey(f"{schema}.moyai_sessions.id"), nullable=False, unique=True),
+        Column("checkpoint_cursor", Integer, nullable=False),
+        Column("created_at", String(40), nullable=False), schema=schema,
+    )
+    Table(
+        "moyai_dot_attention_turns", metadata,
+        Column("turn_id", String(36), ForeignKey(f"{schema}.moyai_turns.id"), primary_key=True),
+        Column("automation_id", String(32), ForeignKey(f"{schema}.moyai_product_automation_bindings.id"), nullable=False),
+        Column("generation", Integer, nullable=False),
+        Column("destination_session_id", String(36), ForeignKey(f"{schema}.moyai_sessions.id"), nullable=False),
+        Column("grants_key", String(64), nullable=False),
+        Column("outcome", String(20), nullable=True), schema=schema,
+    )
+    Table(
+        "moyai_dot_notifications", metadata,
+        Column("turn_id", String(36), ForeignKey(f"{schema}.moyai_dot_attention_turns.turn_id"), primary_key=True),
+        Column("session_id", String(36), ForeignKey(f"{schema}.moyai_sessions.id"), nullable=False, index=True),
+        Column("message_id", Integer, ForeignKey(f"{schema}.moyai_messages.id"), nullable=False, unique=True),
+        Column("fingerprint", String(64), nullable=False),
+        Column("content", Text, nullable=False),
+        Column("created_at", String(40), nullable=False),
+        UniqueConstraint("session_id", "fingerprint", name="dot_notification_evidence"), schema=schema,
+    )
+
+
+def _dot_discovery_tables(metadata: MetaData, schema: str) -> None:
+    Table(
+        "moyai_dot_discovery_turns", metadata,
+        Column("turn_id", String(36), ForeignKey(f"{schema}.moyai_dot_attention_turns.turn_id"), primary_key=True),
+        Column("snapshot", Text, nullable=True),
+        Column("sources", Text, nullable=False), schema=schema,
+    )
+    Table(
+        "moyai_dot_items", metadata,
+        Column("id", String(64), primary_key=True),
+        Column("owner_id", String(512), ForeignKey(f"{schema}.moyai_users.id"), nullable=False, index=True),
+        Column("connection_id", String(36), ForeignKey(f"{schema}.moyai_connections.id"), nullable=False),
+        Column("account_key", String(64), nullable=False),
+        Column("source_key", String(64), nullable=False),
+        Column("source_version", Text, nullable=False),
+        Column("content", Text, nullable=False),
+        Column("state", String(20), nullable=False),
+        Column("owner_controlled", Boolean, nullable=False),
+        Column("owner_revision", Integer, nullable=False),
+        Column("revision", Integer, nullable=False),
+        Column("snoozed_until", String(40), nullable=True),
+        Column("created_at", String(40), nullable=False),
+        Column("last_seen_at", String(40), nullable=False),
+        UniqueConstraint("owner_id", "source_key", name="dot_item_source"), schema=schema,
+    )
+
+
+def _dot_slack_tables(metadata: MetaData, schema: str) -> None:
+    Table(
+        "moyai_dot_slack_preferences", metadata,
+        Column("owner_id", String(512), ForeignKey(f"{schema}.moyai_users.id"), primary_key=True),
+        Column("session_id", String(36), ForeignKey(f"{schema}.moyai_sessions.id"), nullable=False),
+        Column("revision", Integer, nullable=False),
+        Column("enabled", Boolean, nullable=False),
+        Column("recipient", Text, nullable=True),
+        Column("destination_key", String(201), nullable=True, unique=True),
+        Column("started_ts", String(40), nullable=True),
+        Column("updated_at", String(40), nullable=False), schema=schema,
+    )
+    Table(
+        "moyai_dot_slack_conversations", metadata,
+        Column("session_id", String(36), ForeignKey(f"{schema}.moyai_sessions.id"), primary_key=True),
+        Column("dot_session_id", String(36), ForeignKey(f"{schema}.moyai_sessions.id"), nullable=False, index=True),
+        Column("notification_turn_id", String(36), ForeignKey(f"{schema}.moyai_dot_notifications.turn_id"),
+               nullable=True, unique=True), schema=schema,
+    )
+
+
+SLACK_APP_COLUMNS = (
+    ("moyai_deliveries", "slack_app"),
+    ("moyai_dot_slack_preferences", "slack_app"),
+    ("moyai_product_slack_bindings", "slack_app"),
+    ("moyai_slack_threads", "slack_app"),
+    ("moyai_slack_web_links", "slack_app"),
+)
+
+
+def _slack_app_columns(metadata: MetaData, schema: str) -> None:
+    for table, column in SLACK_APP_COLUMNS:
+        metadata.tables[f"{schema}.{table}"].append_column(Column(column, String(8), nullable=True))
+
+
+def _oauth_authorization_columns(metadata: MetaData, schema: str) -> None:
+    metadata.tables[f"{schema}.moyai_oauth_credentials"].append_column(
+        Column("authorization_revision", Integer, nullable=True),
+    )
+
+
+def _dot_canonical_item_tables(metadata: MetaData, schema: str) -> None:
+    Table(
+        "moyai_dot_canonical_items", metadata,
+        Column("id", String(64), primary_key=True),
+        Column("owner_id", String(512), ForeignKey(f"{schema}.moyai_users.id"), nullable=False, index=True),
+        Column("connection_id", String(512), nullable=False),
+        Column("account_key", String(64), nullable=False),
+        Column("source_key", String(64), nullable=False),
+        Column("source_version", Text, nullable=False),
+        Column("content", Text, nullable=False),
+        Column("state", String(20), nullable=False),
+        Column("owner_controlled", Boolean, nullable=False),
+        Column("owner_revision", Integer, nullable=False),
+        Column("revision", Integer, nullable=False),
+        Column("snoozed_until", String(40), nullable=True),
+        Column("created_at", String(40), nullable=False),
+        Column("last_seen_at", String(40), nullable=False),
+        UniqueConstraint("owner_id", "source_key", name="dot_canonical_item_source"), schema=schema,
+    )
+
+
+def _dot_sync_probe_columns(metadata: MetaData, schema: str) -> None:
+    metadata.tables[f"{schema}.moyai_dot_discovery_turns"].append_column(
+        Column("sync_probe", Text, nullable=True),
+    )
+
+
+def _bot_tables(metadata: MetaData, schema: str) -> None:
+    # Frozen v36 inventory. Execution/admission records belong to a later step.
+    Table(
+        "moyai_bots", metadata,
+        Column("id", String(36), primary_key=True),
+        Column("owner_id", String(512), ForeignKey(f"{schema}.moyai_users.id"), nullable=False, index=True),
+        Column("request_key", String(100), nullable=False),
+        Column("request_fingerprint", String(64), nullable=False),
+        Column("name", String(100), nullable=False),
+        Column("description", String(1000), nullable=False),
+        Column("avatar", String(20), nullable=False),
+        Column("instructions", Text, nullable=False),
+        Column("state", String(20), nullable=False),
+        Column("revision", Integer, nullable=False),
+        Column("authority_revision", Integer, nullable=False),
+        Column("created_at", String(40), nullable=False),
+        Column("updated_at", String(40), nullable=False, index=True),
+        UniqueConstraint("owner_id", "request_key", name="bot_creation_identity"), schema=schema,
+    )
+    Table(
+        "moyai_bot_memberships", metadata,
+        Column("bot_id", String(36), ForeignKey(f"{schema}.moyai_bots.id"), primary_key=True),
+        Column("user_id", String(512), ForeignKey(f"{schema}.moyai_users.id"), primary_key=True),
+        Column("can_use", Boolean, nullable=False),
+        Column("can_configure", Boolean, nullable=False),
+        Column("can_share", Boolean, nullable=False),
+        Column("granted_by", String(512), ForeignKey(f"{schema}.moyai_users.id"), nullable=False),
+        Column("created_at", String(40), nullable=False),
+        Column("updated_at", String(40), nullable=False), schema=schema,
+    )
+    Table(
+        "moyai_bot_changes", metadata,
+        Column("bot_id", String(36), ForeignKey(f"{schema}.moyai_bots.id"), primary_key=True),
+        Column("revision", Integer, primary_key=True, autoincrement=False),
+        Column("actor_id", String(512), ForeignKey(f"{schema}.moyai_users.id"), nullable=False),
+        Column("action", String(30), nullable=False),
+        Column("detail", Text, nullable=False),
+        Column("created_at", String(40), nullable=False), schema=schema,
+    )
+
+
+def _bot_resource_tables(metadata: MetaData, schema: str) -> None:
+    Table(
+        "moyai_bot_connection_grants", metadata,
+        Column("id", String(36), primary_key=True),
+        Column("bot_id", String(36), ForeignKey(f"{schema}.moyai_bots.id"), nullable=False, index=True),
+        Column("connection_id", String(36), nullable=False),
+        Column("connection_revision", Integer, nullable=False),
+        Column("source_fingerprint", String(64), nullable=False),
+        Column("giver_id", String(512), ForeignKey(f"{schema}.moyai_users.id"), nullable=False, index=True),
+        Column("giver_auth_version", Integer, nullable=False),
+        Column("giver_product_version", String(64), nullable=True),
+        Column("name", String(150), nullable=False),
+        Column("kind", String(40), nullable=False),
+        Column("read_only", Boolean, nullable=False),
+        Column("require_approval", Boolean, nullable=False),
+        Column("allowed_tools", Text, nullable=True),
+        Column("revision", Integer, nullable=False),
+        Column("revoked", Boolean, nullable=False),
+        Column("created_at", String(40), nullable=False),
+        Column("updated_at", String(40), nullable=False),
+        UniqueConstraint("bot_id", "connection_id", name="bot_connection_identity"), schema=schema,
+    )
+
+
+def _bot_execution_tables(metadata: MetaData, schema: str) -> None:
+    Table(
+        "moyai_bot_runtime", metadata,
+        Column("bot_id", String(36), ForeignKey(f"{schema}.moyai_bots.id"), primary_key=True),
+        Column("session_id", String(36), ForeignKey(f"{schema}.moyai_sessions.id"), nullable=True, unique=True),
+        Column("payer_id", String(512), ForeignKey(f"{schema}.moyai_users.id"), nullable=False),
+        Column("payer_auth_version", Integer, nullable=False),
+        Column("payer_product_version", String(64), nullable=True),
+        Column("model", String(200), nullable=False),
+        Column("generation", Integer, nullable=False),
+        Column("created_at", String(40), nullable=False), schema=schema,
+    )
+    Table(
+        "moyai_bot_sessions", metadata,
+        Column("session_id", String(36), ForeignKey(f"{schema}.moyai_sessions.id"), primary_key=True),
+        Column("bot_id", String(36), ForeignKey(f"{schema}.moyai_bots.id"), nullable=False, index=True),
+        Column("role", String(20), nullable=False),
+        Column("audience", String(200), nullable=False),
+        Column("generation", Integer, nullable=False),
+        Column("parent_session_id", String(36), ForeignKey(f"{schema}.moyai_sessions.id"), nullable=True),
+        Column("created_at", String(40), nullable=False), schema=schema,
+    )
+    Table(
+        "moyai_bot_inputs", metadata,
+        Column("id", String(36), primary_key=True),
+        Column("bot_id", String(36), ForeignKey(f"{schema}.moyai_bots.id"), nullable=False, index=True),
+        Column("sender_id", String(512), ForeignKey(f"{schema}.moyai_users.id"), nullable=False),
+        Column("source", String(20), nullable=False),
+        Column("parent_turn_id", String(36), ForeignKey(f"{schema}.moyai_turns.id"), nullable=True),
+        Column("request_key", String(200), nullable=False),
+        Column("fingerprint", String(64), nullable=False),
+        Column("turn_id", String(36), ForeignKey(f"{schema}.moyai_turns.id"), nullable=True, unique=True),
+        Column("created_at", String(40), nullable=False),
+        UniqueConstraint("bot_id", "sender_id", "source", "request_key", name="bot_input_identity"), schema=schema,
+    )
+    Table(
+        "moyai_bot_turn_authority", metadata,
+        Column("turn_id", String(36), ForeignKey(f"{schema}.moyai_turns.id"), primary_key=True),
+        Column("bot_id", String(36), ForeignKey(f"{schema}.moyai_bots.id"), nullable=False, index=True),
+        Column("input_id", String(36), ForeignKey(f"{schema}.moyai_bot_inputs.id"), nullable=False),
+        Column("authority", Text, nullable=False),
+        Column("instructions", Text, nullable=False),
+        Column("created_at", String(40), nullable=False), schema=schema,
+    )
+
+
+def _bot_slack_tables(metadata: MetaData, schema: str) -> None:
+    Table(
+        "moyai_bot_slack_apps", metadata,
+        Column("bot_id", String(36), ForeignKey(f"{schema}.moyai_bots.id"), primary_key=True),
+        Column("id", String(36), nullable=False, unique=True),
+        Column("app_id", String(100), nullable=False, unique=True),
+        Column("client_id", String(200), nullable=False),
+        Column("credentials", Text, nullable=False),
+        Column("installation", Text, nullable=True),
+        Column("team_id", String(100), nullable=True),
+        Column("bot_user_id", String(100), nullable=True),
+        Column("revision", Integer, nullable=False),
+        Column("generation", Integer, nullable=False),
+        Column("channels", Text, nullable=False),
+        Column("updated_at", String(40), nullable=False), schema=schema,
+    )
+    Table(
+        "moyai_bot_slack_authorizations", metadata,
+        Column("state_hash", String(64), primary_key=True),
+        Column("bot_id", String(36), ForeignKey(f"{schema}.moyai_bot_slack_apps.bot_id"), nullable=False, index=True),
+        Column("owner_id", String(512), ForeignKey(f"{schema}.moyai_users.id"), nullable=False),
+        Column("auth_version", Integer, nullable=False),
+        Column("product_version", String(64), nullable=True),
+        Column("session_hash", String(64), nullable=False),
+        Column("app_revision", Integer, nullable=False),
+        Column("expires_at", Integer, nullable=False), schema=schema,
+    )
+
+
+def _bot_slack_execution_tables(metadata: MetaData, schema: str) -> None:
+    metadata.tables[f"{schema}.moyai_bot_connection_grants"].append_column(
+        Column("slack_allowed", Boolean, nullable=True),
+    )
+    Table(
+        "moyai_bot_slack_threads", metadata,
+        Column("id", String(36), primary_key=True),
+        Column("installation_id", String(36), ForeignKey(f"{schema}.moyai_bot_slack_apps.id"),
+               nullable=False, index=True),
+        Column("generation", Integer, nullable=False),
+        Column("app_id", String(100), nullable=False),
+        Column("team_id", String(100), nullable=False),
+        Column("channel_id", String(100), nullable=False),
+        Column("thread_ts", String(50), nullable=False),
+        Column("session_id", String(36), ForeignKey(f"{schema}.moyai_sessions.id"), nullable=False, unique=True),
+        Column("created_at", String(40), nullable=False),
+        UniqueConstraint("installation_id", "generation", "channel_id", "thread_ts",
+                         name="bot_slack_thread_identity"), schema=schema,
+    )
+
+
+def _bot_slack_runtime_tables(metadata: MetaData, schema: str) -> None:
+    Table(
+        "moyai_bot_slack_inbox_schedule", metadata,
+        Column("inbox_id", String(64), ForeignKey(f"{schema}.moyai_slack_inbox.id"), primary_key=True),
+        Column("checked_at", String(40), nullable=False),
+        Column("next_attempt", String(40), nullable=False, index=True), schema=schema,
+    )
+    Table(
+        "moyai_bot_slack_turn_sources", metadata,
+        Column("turn_id", String(36), ForeignKey(f"{schema}.moyai_turns.id"), primary_key=True),
+        Column("inbox_id", String(64), ForeignKey(f"{schema}.moyai_slack_inbox.id"), nullable=False, index=True),
+        Column("stage_checked_at", String(40), nullable=False),
+        Column("stage_next_attempt", String(40), nullable=False, index=True), schema=schema,
+    )
+
+
+def _bot_model_tables(metadata: MetaData, schema: str) -> None:
+    Table(
+        "moyai_bot_model_defaults", metadata,
+        Column("bot_id", String(36), ForeignKey(f"{schema}.moyai_bots.id"), primary_key=True),
+        Column("coordinator_model", String(200), nullable=False),
+        Column("child_model", String(200), nullable=True),
+        schema=schema,
+    )
+
+
+def _bot_usage_tables(metadata: MetaData, schema: str) -> None:
+    Table(
+        "moyai_bot_model_budgets", metadata,
+        Column("bot_id", String(36), ForeignKey(f"{schema}.moyai_bots.id"), primary_key=True),
+        Column("limit_usd", String(100), nullable=True), schema=schema,
+    )
+
+
+def _bot_inbox_tables(metadata: MetaData, schema: str) -> None:
+    Table(
+        "moyai_bot_inbox_notices", metadata,
+        Column("id", String(64), primary_key=True),
+        Column("bot_id", String(36), ForeignKey(f"{schema}.moyai_bots.id"), nullable=False, index=True),
+        Column("session_id", String(36), ForeignKey(f"{schema}.moyai_sessions.id"), nullable=False, index=True),
+        Column("turn_id", String(36), ForeignKey(f"{schema}.moyai_turns.id"), nullable=False),
+        Column("actor_id", String(512), ForeignKey(f"{schema}.moyai_users.id"), nullable=False),
+        Column("link_id", String(36), nullable=True, index=True),
+        Column("fingerprint", String(64), nullable=False),
+        Column("content", Text, nullable=False),
+        Column("created_at", String(40), nullable=False), schema=schema,
+    )
+    Table(
+        "moyai_bot_inbox_preferences", metadata,
+        Column("user_id", String(512), ForeignKey(f"{schema}.moyai_users.id"), primary_key=True),
+        Column("item_key", String(100), primary_key=True),
+        Column("bot_id", String(36), ForeignKey(f"{schema}.moyai_bots.id"), nullable=False, index=True),
+        Column("state", String(20), nullable=False),
+        Column("snoozed_until", String(40), nullable=True),
+        Column("revision", Integer, nullable=False),
+        Column("updated_at", String(40), nullable=False), schema=schema,
+    )
+
+
+def _dot_calendar_watch_tables(metadata: MetaData, schema: str) -> None:
+    Table(
+        "moyai_dot_calendar_watches", metadata,
+        Column("id", String(36), primary_key=True),
+        Column("connection_id", String(36), ForeignKey(f"{schema}.moyai_connections.id"), nullable=False, index=True),
+        Column("automation_id", String(32), ForeignKey(f"{schema}.moyai_product_automation_bindings.id"), nullable=False),
+        Column("generation", Integer, nullable=False),
+        Column("connection_revision", Integer, nullable=False),
+        Column("account_key", String(64), nullable=False),
+        Column("calendar_key", String(64), nullable=False),
+        Column("content", Text, nullable=False),
+        Column("state", String(20), nullable=False),
+        Column("last_message", String(32), nullable=False),
+        Column("expires_at", String(40), nullable=False, index=True),
+        Column("created_at", String(40), nullable=False),
+        schema=schema,
+    )
+
+
+def _dot_gmail_watch_tables(metadata: MetaData, schema: str) -> None:
+    Table(
+        "moyai_dot_gmail_watches", metadata,
+        Column("connection_id", String(36), ForeignKey(f"{schema}.moyai_connections.id"), primary_key=True),
+        Column("automation_id", String(32), ForeignKey(f"{schema}.moyai_product_automation_bindings.id"), nullable=False),
+        Column("generation", Integer, nullable=False),
+        Column("connection_revision", Integer, nullable=False),
+        Column("account_key", String(64), nullable=False),
+        Column("mailbox_key", String(64), nullable=False, index=True),
+        Column("attempt_key", String(36), nullable=False),
+        Column("content", Text, nullable=False),
+        Column("state", String(20), nullable=False),
+        Column("last_history", String(32), nullable=False),
+        Column("expires_at", String(40), nullable=False),
+        Column("retry_after", String(40), nullable=False),
+        schema=schema,
+    )
+
+
+def _bot_access_request_tables(metadata: MetaData, schema: str) -> None:
+    Table(
+        "moyai_bot_access_requests", metadata,
+        Column("id", String(36), primary_key=True),
+        Column("bot_id", String(36), nullable=False, index=True),
+        Column("requester_id", String(512), ForeignKey(f"{schema}.moyai_users.id"), nullable=False, index=True),
+        Column("state", String(20), nullable=False),
+        Column("reason", Text, nullable=False),
+        Column("revision", Integer, nullable=False),
+        Column("created_at", String(40), nullable=False),
+        Column("updated_at", String(40), nullable=False),
+        UniqueConstraint("bot_id", "requester_id", name="bot_access_request_identity"), schema=schema,
+    )
+
+
+def _bot_peer_tables(metadata: MetaData, schema: str) -> None:
+    Table(
+        "moyai_bot_peer_grants", metadata,
+        Column("id", String(36), primary_key=True),
+        Column("source_bot_id", String(36), ForeignKey(f"{schema}.moyai_bots.id"), nullable=False, index=True),
+        Column("target_bot_id", String(36), ForeignKey(f"{schema}.moyai_bots.id"), nullable=False, index=True),
+        Column("granted_by", String(512), ForeignKey(f"{schema}.moyai_users.id"), nullable=False),
+        Column("revision", Integer, nullable=False),
+        Column("revoked", Boolean, nullable=False),
+        Column("created_at", String(40), nullable=False),
+        Column("updated_at", String(40), nullable=False),
+        UniqueConstraint("source_bot_id", "target_bot_id", name="bot_peer_identity"), schema=schema,
+    )
+
+
+def _bot_peer_request_tables(metadata: MetaData, schema: str) -> None:
+    Table(
+        "moyai_bot_peer_requests", metadata,
+        Column("id", String(36), primary_key=True),
+        Column("source_bot_id", String(36), ForeignKey(f"{schema}.moyai_bots.id"), nullable=False, index=True),
+        Column("target_bot_id", String(36), nullable=False, index=True),
+        Column("requested_by", String(512), ForeignKey(f"{schema}.moyai_users.id"), nullable=False),
+        Column("state", String(20), nullable=False, index=True),
+        Column("reason", Text, nullable=False),
+        Column("fingerprint", String(64), nullable=False),
+        Column("revision", Integer, nullable=False),
+        Column("created_at", String(40), nullable=False),
+        Column("updated_at", String(40), nullable=False),
+        UniqueConstraint("source_bot_id", "target_bot_id", name="bot_peer_request_identity"), schema=schema,
+    )
+
+
+def _bot_template_tables(metadata: MetaData, schema: str) -> None:
+    Table(
+        "moyai_bot_templates", metadata,
+        Column("id", String(36), primary_key=True),
+        Column("owner_id", String(512), ForeignKey(f"{schema}.moyai_users.id"), nullable=False, index=True),
+        Column("source_bot_id", String(36), ForeignKey(f"{schema}.moyai_bots.id"), nullable=False, index=True),
+        Column("turn_id", String(36), ForeignKey(f"{schema}.moyai_turns.id"), nullable=False, unique=True),
+        Column("request_key", String(100), nullable=False),
+        Column("request_fingerprint", String(64), nullable=False),
+        Column("visibility", String(20), nullable=False, index=True),
+        Column("content", Text, nullable=True),
+        Column("generated_fingerprint", String(64), nullable=True),
+        Column("revision", Integer, nullable=False),
+        Column("created_at", String(40), nullable=False),
+        Column("updated_at", String(40), nullable=False, index=True),
+        UniqueConstraint("owner_id", "request_key", name="bot_template_request_identity"), schema=schema,
+    )
+    Table(
+        "moyai_bot_template_changes", metadata,
+        Column("template_id", String(36), ForeignKey(f"{schema}.moyai_bot_templates.id"), primary_key=True),
+        Column("revision", Integer, primary_key=True, autoincrement=False),
+        Column("actor_id", String(512), ForeignKey(f"{schema}.moyai_users.id"), nullable=False),
+        Column("action", String(30), nullable=False),
+        Column("detail", Text, nullable=False),
+        Column("created_at", String(40), nullable=False), schema=schema,
+    )
+
+
+def _bot_shared_memory_tables(metadata: MetaData, schema: str) -> None:
+    Table(
+        "moyai_bot_shared_memory", metadata,
+        Column("bot_id", String(36), ForeignKey(f"{schema}.moyai_bots.id"), primary_key=True),
+        Column("created_at", String(40), nullable=False),
+        schema=schema,
+    )
+
+
+def _chat_sharing_tables(metadata: MetaData, schema: str) -> None:
+    Table("moyai_chat_memberships", metadata,
+          Column("session_id", String(36), ForeignKey(f"{schema}.moyai_sessions.id"), primary_key=True),
+          Column("user_id", String(512), ForeignKey(f"{schema}.moyai_users.id"), primary_key=True, index=True),
+          Column("role", String(20), nullable=False), Column("revision", Integer, nullable=False), schema=schema)
+    Table("moyai_chat_turn_memberships", metadata,
+          Column("turn_id", String(36), ForeignKey(f"{schema}.moyai_turns.id"), primary_key=True),
+          Column("revision", Integer, nullable=False), schema=schema)
+
+
+def _bot_shared_coordinator_tables(metadata: MetaData, schema: str) -> None:
+    Table(
+        "moyai_bot_shared_coordinators", metadata,
+        Column("bot_id", String(36), ForeignKey(f"{schema}.moyai_bots.id"), primary_key=True),
+        Column("created_at", String(40), nullable=False), schema=schema,
+    )
+    Table(
+        "moyai_bot_slack_subscriptions", metadata,
+        Column("id", String(36), primary_key=True),
+        Column("installation_id", String(36), ForeignKey(f"{schema}.moyai_bot_slack_apps.id"), nullable=False, index=True),
+        Column("generation", Integer, nullable=False),
+        Column("app_id", String(100), nullable=False),
+        Column("team_id", String(100), nullable=False),
+        Column("channel_id", String(100), nullable=False),
+        Column("thread_ts", String(50), nullable=False),
+        Column("created_at", String(40), nullable=False),
+        UniqueConstraint(
+            "installation_id", "generation", "channel_id", "thread_ts", name="bot_slack_subscription_identity",
+        ), schema=schema,
+    )
+    Table(
+        "moyai_bot_slack_turn_routes", metadata,
+        Column("turn_id", String(36), ForeignKey(f"{schema}.moyai_turns.id"), primary_key=True),
+        Column("subscription_id", String(36), ForeignKey(f"{schema}.moyai_bot_slack_subscriptions.id"), nullable=False, index=True),
+        schema=schema,
+    )
+
+
+def _bot_slack_policy_tables(metadata: MetaData, schema: str) -> None:
+    Table(
+        "moyai_bot_slack_policies", metadata,
+        Column("bot_id", String(36), ForeignKey(f"{schema}.moyai_bots.id"), primary_key=True),
+        Column("sender_policy", String(30), nullable=False),
+        Column("revision", Integer, nullable=False),
+        Column("updated_at", String(40), nullable=False), schema=schema,
+    )
+
+
+def _bot_automation_policy_tables(metadata: MetaData, schema: str) -> None:
+    Table(
+        "moyai_bot_automation_policies", metadata,
+        Column("bot_id", String(36), ForeignKey(f"{schema}.moyai_bots.id"), primary_key=True),
+        Column("auto_approve", Boolean, nullable=False), schema=schema,
+    )
+
+
+def _bot_task_tables(metadata: MetaData, schema: str) -> None:
+    Table(
+        "moyai_bot_task_boards", metadata,
+        Column("bot_id", String(36), ForeignKey(f"{schema}.moyai_bots.id"), primary_key=True),
+        Column("visibility", String(20), nullable=False),
+        Column("next_number", Integer, nullable=False), schema=schema,
+    )
+    Table(
+        "moyai_bot_tasks", metadata,
+        Column("id", String(36), primary_key=True),
+        Column("bot_id", String(36), ForeignKey(f"{schema}.moyai_bot_task_boards.bot_id"), nullable=False, index=True),
+        Column("number", Integer, nullable=False),
+        Column("title", String(200), nullable=False),
+        Column("description", Text, nullable=False),
+        Column("status", String(20), nullable=False),
+        Column("priority", String(20), nullable=False),
+        Column("folder", String(100), nullable=False),
+        Column("tags", Text, nullable=False),
+        Column("version", Integer, nullable=False),
+        Column("deleted", Boolean, nullable=False),
+        Column("claimed_session_id", String(36), ForeignKey(f"{schema}.moyai_sessions.id"), nullable=True),
+        Column("created_by", String(512), ForeignKey(f"{schema}.moyai_users.id"), nullable=False),
+        Column("created_at", String(40), nullable=False),
+        Column("updated_at", String(40), nullable=False),
+        UniqueConstraint("bot_id", "number", name="bot_task_number"), schema=schema,
+    )
+    Table(
+        "moyai_bot_task_dependencies", metadata,
+        Column("task_id", String(36), ForeignKey(f"{schema}.moyai_bot_tasks.id"), primary_key=True),
+        Column("depends_on_id", String(36), ForeignKey(f"{schema}.moyai_bot_tasks.id"), primary_key=True), schema=schema,
+    )
+    Table(
+        "moyai_bot_task_changes", metadata,
+        Column("id", String(36), primary_key=True),
+        Column("bot_id", String(36), ForeignKey(f"{schema}.moyai_bot_task_boards.bot_id"), nullable=False, index=True),
+        Column("task_id", String(36), ForeignKey(f"{schema}.moyai_bot_tasks.id"), nullable=False, index=True),
+        Column("version", Integer, nullable=False),
+        Column("actor_id", String(512), ForeignKey(f"{schema}.moyai_users.id"), nullable=False),
+        Column("operation_key", String(64), nullable=False),
+        Column("fingerprint", String(64), nullable=False),
+        Column("action", String(20), nullable=False),
+        Column("source_session_id", String(36), ForeignKey(f"{schema}.moyai_sessions.id"), nullable=True),
+        Column("detail", Text, nullable=False),
+        Column("created_at", String(40), nullable=False),
+        UniqueConstraint("bot_id", "actor_id", "operation_key", name="bot_task_operation"),
+        UniqueConstraint("task_id", "version", name="bot_task_change_version"), schema=schema,
+    )
+
+
+def _bot_promise_tables(metadata: MetaData, schema: str) -> None:
+    Table(
+        "moyai_bot_promises", metadata,
+        Column("id", String(36), primary_key=True),
+        Column("bot_id", String(36), ForeignKey(f"{schema}.moyai_bots.id"), nullable=False, index=True),
+        Column("task_id", String(36), ForeignKey(f"{schema}.moyai_bot_tasks.id"), nullable=False, index=True),
+        Column("outcome", Text, nullable=False),
+        Column("owed_to", Text, nullable=False),
+        Column("due_at", String(40), nullable=False),
+        Column("state", String(20), nullable=False),
+        Column("note", Text, nullable=False),
+        Column("redates", Integer, nullable=False),
+        Column("version", Integer, nullable=False),
+        Column("schedule_revision", Integer, nullable=False),
+        Column("sync_revision", Integer, nullable=False),
+        Column("synced_revision", Integer, nullable=False),
+        Column("created_by", String(512), ForeignKey(f"{schema}.moyai_users.id"), nullable=False),
+        Column("source_turn_id", String(36), ForeignKey(f"{schema}.moyai_turns.id"), nullable=False),
+        Column("authority", Text, nullable=False),
+        Column("last_wake_status", String(30), nullable=True),
+        Column("created_at", String(40), nullable=False),
+        Column("updated_at", String(40), nullable=False), schema=schema,
+    )
+    Table(
+        "moyai_bot_promise_changes", metadata,
+        Column("id", String(36), primary_key=True),
+        Column("bot_id", String(36), ForeignKey(f"{schema}.moyai_bots.id"), nullable=False, index=True),
+        Column("promise_id", String(36), ForeignKey(f"{schema}.moyai_bot_promises.id"), nullable=False, index=True),
+        Column("actor_id", String(512), ForeignKey(f"{schema}.moyai_users.id"), nullable=False),
+        Column("operation_key", String(64), nullable=False),
+        Column("fingerprint", String(64), nullable=False),
+        Column("version", Integer, nullable=False),
+        Column("action", String(20), nullable=False),
+        Column("detail", Text, nullable=False),
+        Column("created_at", String(40), nullable=False),
+        UniqueConstraint("bot_id", "actor_id", "operation_key", name="bot_promise_operation"),
+        UniqueConstraint("promise_id", "version", name="bot_promise_change_version"), schema=schema,
+    )
+    Table(
+        "moyai_bot_promise_wakes", metadata,
+        Column("id", String(36), primary_key=True),
+        Column("promise_id", String(36), ForeignKey(f"{schema}.moyai_bot_promises.id"), nullable=False, index=True),
+        Column("occurrence", String(100), nullable=False),
+        Column("schedule_revision", Integer, nullable=False),
+        Column("reason", String(20), nullable=False),
+        Column("status", String(20), nullable=False),
+        Column("turn_id", String(36), ForeignKey(f"{schema}.moyai_turns.id"), nullable=True, unique=True),
+        Column("created_at", String(40), nullable=False),
+        UniqueConstraint("promise_id", "occurrence", name="bot_promise_occurrence"), schema=schema,
+    )
+
+
+def _bot_task_assignee_tables(metadata: MetaData, schema: str) -> None:
+    Table(
+        "moyai_bot_task_assignees", metadata,
+        Column("task_id", String(36), ForeignKey(f"{schema}.moyai_bot_tasks.id"), primary_key=True),
+        Column("user_id", String(512), ForeignKey(f"{schema}.moyai_users.id"), nullable=False, index=True),
+        schema=schema,
+    )
+
+
+def _recovery_result_columns(metadata: MetaData, schema: str) -> None:
+    metadata.tables[f"{schema}.moyai_effects"].append_column(Column("dispatch_token", String(36), nullable=True))
+    metadata.tables[f"{schema}.moyai_effects"].append_column(Column("result_object", String(64), nullable=True))
+    metadata.tables[f"{schema}.moyai_product_inference_requests"].append_column(
+        Column("request_fingerprint", String(64), nullable=True),
+    )
+    metadata.tables[f"{schema}.moyai_product_inference_requests"].append_column(
+        Column("result_object", String(64), nullable=True),
+    )
+
+
+def _guest_execution_tables(metadata: MetaData, schema: str) -> None:
+    Table(
+        "moyai_guest_executions", metadata,
+        Column("id", String(36), primary_key=True),
+        Column("turn_id", String(36), ForeignKey(f"{schema}.moyai_turns.id"), nullable=False, unique=True),
+        Column("session_id", String(36), ForeignKey(f"{schema}.moyai_sessions.id"), nullable=False, index=True),
+        Column("incarnation", String(36), nullable=False),
+        Column("token_hash", String(64), nullable=False),
+        Column("credential", Text, nullable=False),
+        Column("scope", Text, nullable=False),
+        Column("workspace", Text, nullable=False),
+        Column("expires_at", String(40), nullable=False),
+        Column("retired_at", String(40), nullable=True),
+        Column("protocol", Integer, nullable=False),
+        Column("created_at", String(40), nullable=False),
+        schema=schema,
+    )
+    Table(
+        "moyai_guest_runs", metadata,
+        Column("id", String(36), primary_key=True),
+        Column("execution_id", String(36), ForeignKey(f"{schema}.moyai_guest_executions.id"), nullable=False, index=True),
+        Column("parent_operation_id", String(36), nullable=False),
+        Column("depth", Integer, nullable=False),
+        Column("head_id", String(36), nullable=False),
+        UniqueConstraint("execution_id", "parent_operation_id"), schema=schema,
+    )
+    Table(
+        "moyai_guest_operations", metadata,
+        Column("id", String(36), primary_key=True),
+        Column("run_id", String(36), ForeignKey(f"{schema}.moyai_guest_runs.id"), nullable=False, index=True),
+        Column("parent_id", String(36), nullable=False),
+        Column("slot", String(250), nullable=False),
+        Column("kind", String(20), nullable=False),
+        Column("name", String(250), nullable=False),
+        Column("arguments", Text, nullable=True),
+        Column("fingerprint", String(64), nullable=True),
+        Column("result_object", String(64), nullable=True),
+        UniqueConstraint("run_id", "parent_id", "slot"), schema=schema,
+    )
+
+
+def _gateway_login_tables(metadata: MetaData, schema: str) -> None:
+    Table(
+        "moyai_gateway_credentials", metadata,
+        Column("user_id", String(512), ForeignKey(f"{schema}.moyai_users.id"), primary_key=True),
+        Column("encrypted", Text, nullable=False),
+        Column("revision", Integer, nullable=False),
+        schema=schema,
+    )
+
+
+def _guest_namespace_tables(metadata: MetaData, schema: str) -> None:
+    Table(
+        "moyai_guest_namespaces", metadata,
+        Column("execution_id", String(36), ForeignKey(f"{schema}.moyai_guest_executions.id"), primary_key=True),
+        Column("namespace", String(255), nullable=False, unique=True),
+        Column("namespace_id", String(36), nullable=True),
+        Column("retired_at", String(40), nullable=True),
+        Column("namespace_deleted_at", String(40), nullable=True),
+        Column("created_at", String(40), nullable=False),
+        schema=schema,
+    )
+
+
 EXPANSIONS = (
     Expansion(FROM_VERSION, TO_VERSION, ADDED, (), _goal_tables),
     Expansion(TO_VERSION, AUTOMATION_CHAT_VERSION, frozenset({"moyai_product_automation_turns"}), (),
               _automation_chat_tables),
+    Expansion(AUTOMATION_CHAT_VERSION, PRIVATE_AUTOMATION_VERSION, frozenset(),
+              (("moyai_product_automation_turns", "visibility"),), _private_automation_columns),
+    Expansion(PRIVATE_AUTOMATION_VERSION, SLACK_WEB_VERSION,
+              frozenset({"moyai_slack_web_links", "moyai_slack_web_turns"}), (), _slack_web_tables),
+    Expansion(SLACK_WEB_VERSION, SKILL_LEARNING_VERSION, frozenset({
+        "moyai_skill_learning_preferences", "moyai_skill_learning_jobs", "moyai_learned_skills",
+    }), (), _skill_learning_tables),
+    Expansion(SKILL_LEARNING_VERSION, PERSONAL_OAUTH_VERSION,
+              frozenset({"moyai_oauth_credentials", "moyai_oauth_authorizations"}), (), _personal_oauth_tables),
+    Expansion(PERSONAL_OAUTH_VERSION, RESPONSIBILITY_VERSION, frozenset({
+        "moyai_responsibilities", "moyai_responsibility_assignments", "moyai_responsibility_findings",
+        "moyai_responsibility_completions",
+    }), (), _responsibility_tables),
+    Expansion(RESPONSIBILITY_VERSION, RESPONSIBILITY_WORKFLOW_VERSION,
+              frozenset({"moyai_responsibility_wakes"}), (), _responsibility_wake_tables),
+    Expansion(RESPONSIBILITY_WORKFLOW_VERSION, PERSONAL_DOT_VERSION, frozenset({
+        "moyai_personal_dots", "moyai_dot_attention_turns", "moyai_dot_notifications",
+    }), (), _personal_dot_tables),
+    Expansion(PERSONAL_DOT_VERSION, DOT_DISCOVERY_VERSION,
+              frozenset({"moyai_dot_discovery_turns", "moyai_dot_items"}), (), _dot_discovery_tables),
+    Expansion(DOT_DISCOVERY_VERSION, DOT_SLACK_VERSION,
+              frozenset({"moyai_dot_slack_preferences", "moyai_dot_slack_conversations"}), (), _dot_slack_tables),
+    Expansion(DOT_SLACK_VERSION, SLACK_APPS_VERSION, frozenset(), SLACK_APP_COLUMNS, _slack_app_columns),
+    Expansion(SLACK_APPS_VERSION, OAUTH_AUTHORIZATION_VERSION, frozenset(),
+              (("moyai_oauth_credentials", "authorization_revision"),), _oauth_authorization_columns),
+    Expansion(OAUTH_AUTHORIZATION_VERSION, DOT_CANONICAL_ITEM_VERSION,
+              frozenset({"moyai_dot_canonical_items"}), (), _dot_canonical_item_tables),
+    Expansion(DOT_CANONICAL_ITEM_VERSION, DOT_SYNC_PROBE_VERSION, frozenset(),
+              (("moyai_dot_discovery_turns", "sync_probe"),), _dot_sync_probe_columns),
+    Expansion(DOT_SYNC_PROBE_VERSION, BOT_VERSION,
+              frozenset({"moyai_bots", "moyai_bot_memberships", "moyai_bot_changes"}), (), _bot_tables),
+    Expansion(BOT_VERSION, BOT_RESOURCE_VERSION,
+              frozenset({"moyai_bot_connection_grants"}), (), _bot_resource_tables),
+    Expansion(BOT_RESOURCE_VERSION, BOT_EXECUTION_VERSION, frozenset({
+        "moyai_bot_runtime", "moyai_bot_sessions", "moyai_bot_inputs", "moyai_bot_turn_authority",
+    }), (), _bot_execution_tables),
+    Expansion(BOT_EXECUTION_VERSION, BOT_SLACK_VERSION, frozenset({
+        "moyai_bot_slack_apps", "moyai_bot_slack_authorizations",
+    }), (), _bot_slack_tables),
+    Expansion(BOT_SLACK_VERSION, BOT_SLACK_EXECUTION_VERSION, frozenset({"moyai_bot_slack_threads"}),
+              (("moyai_bot_connection_grants", "slack_allowed"),), _bot_slack_execution_tables),
+    Expansion(BOT_SLACK_EXECUTION_VERSION, BOT_SLACK_RUNTIME_VERSION, frozenset({
+        "moyai_bot_slack_inbox_schedule", "moyai_bot_slack_turn_sources",
+    }), (), _bot_slack_runtime_tables),
+    Expansion(BOT_SLACK_RUNTIME_VERSION, BOT_MODELS_VERSION, frozenset({"moyai_bot_model_defaults"}),
+              (), _bot_model_tables),
+    Expansion(BOT_MODELS_VERSION, BOT_USAGE_VERSION, frozenset({"moyai_bot_model_budgets"}),
+              (), _bot_usage_tables),
+    Expansion(BOT_USAGE_VERSION, BOT_INBOX_VERSION,
+              frozenset({"moyai_bot_inbox_notices", "moyai_bot_inbox_preferences"}), (), _bot_inbox_tables),
+    Expansion(BOT_INBOX_VERSION, DOT_CALENDAR_WATCH_VERSION,
+              frozenset({"moyai_dot_calendar_watches"}), (), _dot_calendar_watch_tables),
+    Expansion(DOT_CALENDAR_WATCH_VERSION, DOT_GMAIL_WATCH_VERSION,
+              frozenset({"moyai_dot_gmail_watches"}), (), _dot_gmail_watch_tables),
+    Expansion(DOT_GMAIL_WATCH_VERSION, BOT_ACCESS_REQUEST_VERSION,
+              frozenset({"moyai_bot_access_requests"}), (), _bot_access_request_tables),
+    Expansion(BOT_ACCESS_REQUEST_VERSION, BOT_PEER_VERSION,
+              frozenset({"moyai_bot_peer_grants"}), (), _bot_peer_tables),
+    Expansion(BOT_PEER_VERSION, BOT_PEER_REQUEST_VERSION,
+              frozenset({"moyai_bot_peer_requests"}), (), _bot_peer_request_tables),
+    Expansion(BOT_PEER_REQUEST_VERSION, BOT_TEMPLATE_VERSION,
+              frozenset({"moyai_bot_templates", "moyai_bot_template_changes"}), (), _bot_template_tables),
+    Expansion(BOT_TEMPLATE_VERSION, BOT_SHARED_MEMORY_VERSION,
+              frozenset({"moyai_bot_shared_memory"}), (), _bot_shared_memory_tables),
+    Expansion(BOT_SHARED_MEMORY_VERSION, BOT_SHARED_COORDINATOR_VERSION, frozenset({
+        "moyai_bot_shared_coordinators", "moyai_bot_slack_subscriptions", "moyai_bot_slack_turn_routes",
+    }), (), _bot_shared_coordinator_tables),
+    Expansion(BOT_SHARED_COORDINATOR_VERSION, BOT_SLACK_POLICY_VERSION,
+              frozenset({"moyai_bot_slack_policies"}), (), _bot_slack_policy_tables),
+    Expansion(BOT_SLACK_POLICY_VERSION, BOT_AUTOMATION_POLICY_VERSION,
+              frozenset({"moyai_bot_automation_policies"}), (), _bot_automation_policy_tables),
+    Expansion(BOT_AUTOMATION_POLICY_VERSION, BOT_TASK_VERSION, frozenset({
+        "moyai_bot_task_boards", "moyai_bot_tasks", "moyai_bot_task_dependencies", "moyai_bot_task_changes",
+    }), (), _bot_task_tables),
+    Expansion(BOT_TASK_VERSION, BOT_PROMISE_VERSION, frozenset({
+        "moyai_bot_promises", "moyai_bot_promise_changes", "moyai_bot_promise_wakes",
+    }), (), _bot_promise_tables),
+    Expansion(BOT_PROMISE_VERSION, BOT_TASK_ASSIGNEE_VERSION,
+              frozenset({"moyai_bot_task_assignees"}), (), _bot_task_assignee_tables),
+    Expansion(BOT_TASK_ASSIGNEE_VERSION, CHAT_SHARING_VERSION,
+              frozenset({"moyai_chat_memberships", "moyai_chat_turn_memberships"}), (), _chat_sharing_tables),
+    Expansion(CHAT_SHARING_VERSION, RECOVERY_RESULTS_VERSION, frozenset(), (
+        ("moyai_effects", "dispatch_token"), ("moyai_effects", "result_object"),
+        ("moyai_product_inference_requests", "request_fingerprint"),
+        ("moyai_product_inference_requests", "result_object"),
+    ), _recovery_result_columns),
+    Expansion(RECOVERY_RESULTS_VERSION, GUEST_EXECUTION_VERSION, frozenset({
+        "moyai_guest_executions", "moyai_guest_runs", "moyai_guest_operations",
+    }), (), _guest_execution_tables),
+    Expansion(GUEST_EXECUTION_VERSION, GATEWAY_LOGIN_VERSION, frozenset({"moyai_gateway_credentials"}), (),
+              _gateway_login_tables),
+    Expansion(GATEWAY_LOGIN_VERSION, GUEST_NAMESPACE_VERSION, frozenset({
+        "moyai_guest_namespaces",
+    }), (), _guest_namespace_tables),
 )
 
 

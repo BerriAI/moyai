@@ -40,6 +40,11 @@ SCHEDULES = {
 @pytest.mark.parametrize("name", SCHEMAS)
 def test_json_schema_matches_original_public_contract(name):
     schema = getattr(definitions, name).model_json_schema()
+    timing = schema if name == "Timing" else schema.get("$defs", {}).get("Timing")
+    if timing is not None:
+        for field in ("start_at", "end_at"):
+            assert timing["properties"].pop(field)["default"] is None
+            assert field not in timing.get("required", [])
     # The separately authorized native-session trigger extension changes only
     # this bound; every other part of the extracted contract stays identical.
     event = schema.get("$defs", {}).get("EventTrigger")
@@ -50,10 +55,28 @@ def test_json_schema_matches_original_public_contract(name):
     # Chat continuation adds one optional destination; retain the original contract otherwise.
     definition = schema if name == "Definition" else schema.get("$defs", {}).get("Definition")
     if definition is not None:
+        kind = definition["properties"].pop("kind")
+        assert kind["enum"] == ["task", "attention"] and kind["default"] == "task"
+        assert "kind" not in definition.get("required", [])
+        attention = definition["properties"].pop("attention_mode")
+        assert attention["enum"] == ["focused", "discovery"] and attention["default"] == "focused"
+        sources = definition["properties"].pop("attention_sources")
+        assert sources["maxItems"] == 4
+        assert "attention_mode" not in definition.get("required", [])
+        assert "attention_sources" not in definition.get("required", [])
+        schema["$defs"].pop("AttentionSource")
         destination = definition["properties"].pop("session_id")
         assert destination["default"] is None
         assert "session_id" not in definition.get("required", [])
+        bot = definition["properties"].pop("bot_id")
+        assert bot["default"] is None
+        assert bot["anyOf"][0]["pattern"] == destination["anyOf"][0]["pattern"]
+        assert "bot_id" not in definition.get("required", [])
         assert definition["properties"].pop("gitlab_project_id")["default"] is None
+        visibility = definition["properties"].pop("visibility")
+        assert visibility["enum"] == ["private", "shared"] and visibility["default"] == "shared"
+        assert definition["properties"].pop("connection_ids")["maxItems"] == 30
+        assert "connection_ids" not in definition.get("required", [])
         plugins = definition["properties"]["plugins"]
         assert "gitlab" in plugins["items"]["enum"]
         plugins["items"]["enum"].remove("gitlab")
@@ -88,6 +111,48 @@ def test_temporal_schedule_conversion_matches_original(frequency):
     assert hashlib.sha256(rendered.encode()).hexdigest() == SCHEDULES[frequency]
 
 
+@pytest.mark.parametrize("bounds", [
+    {"start_at": "2026-12-01T09:00:00"},
+    {"end_at": "2026-12-03T18:00:00"},
+    {"start_at": "2026-12-03T18:00:00Z", "end_at": "2026-12-03T18:00:00Z"},
+    {"start_at": "2026-12-04T18:00:00Z", "end_at": "2026-12-03T18:00:00Z"},
+    {"frequency": "once", "run_at": "2026-12-01T09:00:00Z", "start_at": "2026-12-02T09:00:00Z"},
+])
+def test_schedule_windows_reject_ambiguous_or_impossible_instants(bounds):
+    with pytest.raises(ValidationError):
+        definitions.Timing.model_validate(bounds)
+
+
+@pytest.mark.parametrize("frequency", SCHEDULES)
+def test_schedule_windows_preserve_timezone_instants_in_temporal(frequency):
+    from datetime import UTC, datetime, timedelta
+
+    timing = definitions.Timing.model_validate({
+        "frequency": frequency, "cron": "17 9-18 * * *", "run_at": "2026-11-01T01:30:00-08:00",
+        "timezone": "America/Los_Angeles",
+        "start_at": "2026-11-01T01:30:00-07:00", "end_at": "2026-11-01T01:30:00-08:00",
+    })
+    spec = timing.spec()
+    assert spec.start_at == datetime(2026, 11, 1, 8, 30, tzinfo=UTC)
+    assert spec.end_at == datetime(2026, 11, 1, 9, 30, tzinfo=UTC)
+    assert timing.within_window(spec.start_at) and timing.within_window(spec.end_at)
+    assert not timing.within_window(spec.start_at - timedelta(microseconds=1))
+    assert not timing.within_window(spec.end_at + timedelta(microseconds=1))
+
+
+def test_absent_schedule_windows_preserve_persisted_definition_digest():
+    from moyai.automations.product_automations import definition_digest, definition_payload
+
+    definition = definitions.Definition(name="Existing schedule", prompt="Read the queue")
+    # Frozen from main 592b3904, before Timing knew about schedule bounds.
+    old_digest = "170061811f356e329a541f0883fadf2efcc7b1d0f7cfc81c003ea0cbb1608f22"
+    timing = definition_payload(definition)["triggers"][0]["schedule"]
+    assert "start_at" not in timing and "end_at" not in timing
+    assert definition_digest(definition) == old_digest
+    definition.triggers[0].schedule.end_at = definitions.Timing(end_at="2027-01-01T00:00:00Z").end_at
+    assert definition_digest(definition) != old_digest
+
+
 def test_legacy_draft_upgrade_keeps_defaults_and_shared_definition_semantics():
     draft = definitions.Definition.model_validate({
         "name": " Daily check ", "prompt": " Read the queue ", "timing": {"frequency": "daily"},
@@ -97,7 +162,7 @@ def test_legacy_draft_upgrade_keeps_defaults_and_shared_definition_semantics():
     assert draft.triggers[0].schedule.frequency == "daily"
     assert draft.harness == "hermes" and draft.mode == "modal"
     assert draft.max_runs_per_hour == 50 and not draft.queue_events
-    assert "visibility" not in draft.model_dump()
+    assert draft.visibility == "shared" and draft.connection_ids == []
     assert draft.self_management.allowed() == []
     assert definitions.Definition.model_validate_json(draft.model_dump_json()) == draft
     event = definitions.Definition.model_validate({
@@ -123,7 +188,7 @@ def test_gitlab_definitions_retain_origin_and_separate_project_identity():
 
 
 def test_optional_gitlab_fields_preserve_old_automation_digest():
-    from moyai.product_automations import _digest, definition_digest, definition_payload
+    from moyai.automations.product_automations import _digest, definition_digest, definition_payload
 
     definition = definitions.Definition(
         name="Existing GitHub", prompt="Read the issue",
@@ -131,7 +196,10 @@ def test_optional_gitlab_fields_preserve_old_automation_digest():
             "provider": "github", "event": "issues", "repository": "team/project", "repository_id": 42,
         }}],
     )
-    old_payload = definition.model_dump(mode="json", exclude={"session_id", "gitlab_project_id"})
+    old_payload = definition.model_dump(
+        mode="json", exclude={"session_id", "bot_id", "gitlab_project_id", "visibility", "connection_ids", "kind",
+                             "attention_mode", "attention_sources"},
+    )
     old_payload["triggers"][0]["event"].pop("gitlab_origin")
     assert definition_payload(definition) == old_payload
     assert definition_digest(definition) == _digest(old_payload)
@@ -165,7 +233,7 @@ def test_gitlab_events_match_permanent_project_and_origin_but_keep_legacy_path_f
     ("Timing", {"frequency": "once", "run_at": "2027-02-01T18:37:00"}),
     ("Trigger", {"id": "both", "schedule": {}, "event": {"provider": "slack", "event": "message.posted"}}),
     ("Trigger", {"id": "neither"}),
-    ("Definition", {"name": "Task", "prompt": "Work", "visibility": "private"}),
+    ("Definition", {"name": "Task", "prompt": "Work", "visibility": "public"}),
     ("Definition", {"name": "Task", "prompt": "Work", "metadata": {"": "invalid"}}),
     ("Definition", {"name": "Task", "prompt": "Work", "repo_url": "https://attacker.invalid/repo"}),
     ("Launch", {"revision": 1, "client_id": "arbitrary:key"}),

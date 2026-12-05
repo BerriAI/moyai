@@ -345,7 +345,7 @@ class Credentials:
                 'can_manage': admin if row['scope'] == 'organization' else row['owner_id'] == user_id}
 
     def permitted(self, secret, run, actor_id, *, connection=None):
-        if not actor_id or secret['revoked_at']:
+        if not actor_id or secret['revoked_at'] or secret['scope'] == 'bot':
             return False
         # Lifetime bounds every source of reachability, including shared access.
         if secret['lifetime'] == 'session' and secret['root_id'] != self.root(run, connection=connection):
@@ -355,7 +355,7 @@ class Credentials:
     def list_secrets(self, user_id, admin=False, root_id=''):
         rows = self.store.rows("SELECT * FROM provider_secrets WHERE revoked_at='' ORDER BY created_at DESC")
         return [self.metadata(row, user_id, admin) for row in rows
-                if ((row['scope'] == 'organization' or self.same_requester(row['owner_id'], user_id))
+                if ((row['scope'] == 'organization' or row['scope'] != 'bot' and self.same_requester(row['owner_id'], user_id))
                     and (not root_id or row['lifetime'] != 'session' or row['root_id'] == root_id))]
 
     def inventory(self, run, args):
@@ -453,7 +453,7 @@ class Credentials:
     def insert_secret(self, conn, body, user_id, admin, root_id='', *, authorized_native_root=None):
         if body.scope == 'organization' and not admin:
             raise HTTPException(403, 'Only an administrator can save organization credentials.')
-        if body.scope != 'organization' and not user_id.startswith(('google:', 'cloudflare:', 'okta:')) and not self.security.local_preview():
+        if body.scope != 'organization' and not user_id.startswith(('google:', 'cloudflare:', 'okta:', 'entra:', 'litellm:', 'account:')) and not self.security.local_preview():
             raise HTTPException(403, 'Use an individual organization sign-in to save personal credentials.')
         root_id = root_id or body.root_id if body.lifetime == 'session' else ''
         if body.lifetime == 'session' and not root_id:
@@ -1103,7 +1103,7 @@ class Credentials:
                 # An administrator can make a shared credential personal only to themselves.
                 values['owner_id'] = user_id
                 values['client_id'] = 'ownership-' + secret_id
-                if not user_id.startswith(('google:', 'cloudflare:', 'okta:')) and not self.security.local_preview():
+                if not user_id.startswith(('google:', 'cloudflare:', 'okta:', 'entra:', 'litellm:', 'account:')) and not self.security.local_preview():
                     raise HTTPException(403, 'Use an individual organization sign-in to save personal credentials.')
             if values['lifetime'] == 'session':
                 if not authorized_native_root or values['root_id'] != authorized_native_root:

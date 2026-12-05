@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import json
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
 
@@ -89,9 +90,28 @@ class CanonicalConnectorExecution:
     async def tool(self, scope: RunScope, grant: Grant, name: str, arguments: dict[str, Any]) -> Any:
         """Execute a selected canonical tool without exposing helper rebinding."""
         service = self.connections
+        account_actor = scope.actor_id
+        if scope.bot is not None:
+            async with service.database.sessions.begin() as db:
+                account_actor = await service.database.bot_execution.connection_giver(db, scope, grant)
         _, write, model, _ = TOOLS[name]
         args = model.model_validate(arguments).model_dump()
-        if grant.policy["product"].get("access") == "bot" and name in {"slack_channel", "slack_thread"}:
+        if grant.kind in {"gmail", "google_calendar"}:
+            if write:
+                raise ToolFailed("A Calendar mutation must use its approved, journaled tool call.")
+            # Google SDK clients own their transport, so fence both dispatch and
+            # result release here rather than the legacy HTTP request wrapper.
+            from app import gmail_tools, google_calendar_tools
+            try:
+                credentials = await service.credentials(scope, grant, write=write)
+                await service.check(scope, grant, write=write)
+                adapter = gmail_tools if grant.kind == "gmail" else google_calendar_tools
+                result = await adapter.call(name, args, credentials["access_token"])
+            except ConnectorError as error:
+                raise ToolFailed(json.dumps(error.receipt(write=write))) from None
+            await service.check(scope, grant, write=write)
+            return result
+        if (grant.policy.get("product") or {}).get("access") == "bot" and name in {"slack_channel", "slack_thread"}:
             args["as_bot"] = True
         bot_only = grant.kind == "slack" and (name in {"slack_me", "slack_send"} or args.get("as_bot") is True)
         if bot_only:
@@ -105,7 +125,7 @@ class CanonicalConnectorExecution:
         else:
             credentials = await service.credentials(scope, grant, write=write)
             bot_token = None
-        invocation = _Invocation(service.connectors, lambda: service.check(scope, grant), recheck=not write)
+        invocation = _Invocation(service.connectors, lambda: service.check(scope, grant, write=write), recheck=not write)
 
         async def operate(bound: Any) -> Any:
             async def selected_credentials(_provider: str):
@@ -139,11 +159,11 @@ class CanonicalConnectorExecution:
             bound.slack_identities.check_requester = lambda *_args, **_kwargs: None
             try:
                 if name == "linear_my_issues":
-                    return await bound.my_linear_issues({"active_user_id": scope.actor_id}, args)
+                    return await bound.my_linear_issues({"active_user_id": account_actor}, args)
                 if grant.kind == "slack" and args.get("as_bot"):
                     await invocation.check()
                 result = await bound.call(
-                    name, args, run={"id": scope.session_id, "active_user_id": scope.actor_id}
+                    name, args, run={"id": scope.session_id, "active_user_id": account_actor}
                     if name in {"slack_me", "slack_send"} else None,
                 )
             except ConnectorError as error:

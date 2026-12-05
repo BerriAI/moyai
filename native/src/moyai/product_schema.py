@@ -67,7 +67,47 @@ SLACK_TURN_SOURCE_SCHEMA_VERSION = "2026-10-17-slack-turn-source-v20"
 MESSAGE_SOURCE_SCHEMA_VERSION = "2026-10-18-message-sources-v21"
 GOAL_SCHEMA_VERSION = "2026-10-17-goals-v22"
 AUTOMATION_CHAT_SCHEMA_VERSION = "2026-10-19-automation-chats-v23"
-PRODUCT_SCHEMA_VERSION = AUTOMATION_CHAT_SCHEMA_VERSION
+PRIVATE_AUTOMATION_SCHEMA_VERSION = "2026-11-21-private-automations-v24"
+SLACK_WEB_SCHEMA_VERSION = "2026-11-21-slack-web-v25"
+SKILL_LEARNING_SCHEMA_VERSION = "2026-11-21-skill-learning-v26"
+PERSONAL_OAUTH_SCHEMA_VERSION = "2026-11-23-personal-oauth-v27"
+RESPONSIBILITY_SCHEMA_VERSION = "2026-11-23-responsibilities-v28"
+RESPONSIBILITY_WORKFLOW_SCHEMA_VERSION = "2026-11-24-responsibility-workflows-v29"
+PERSONAL_DOT_SCHEMA_VERSION = "2026-11-24-personal-dot-v30"
+DOT_DISCOVERY_SCHEMA_VERSION = "2026-11-24-dot-discovery-v31"
+DOT_SLACK_SCHEMA_VERSION = "2026-11-24-dot-slack-v32"
+SLACK_APPS_SCHEMA_VERSION = "2026-11-25-slack-apps-v33"
+OAUTH_AUTHORIZATION_SCHEMA_VERSION = "2026-11-25-oauth-authorization-v34"
+DOT_CANONICAL_ITEM_SCHEMA_VERSION = "2026-11-26-dot-canonical-items-v35"
+DOT_SYNC_PROBE_SCHEMA_VERSION = "2026-11-28-dot-sync-probe-v36"
+BOT_SCHEMA_VERSION = "2026-11-28-bots-v37"
+BOT_RESOURCE_SCHEMA_VERSION = "2026-11-28-bot-resources-v38"
+BOT_EXECUTION_SCHEMA_VERSION = "2026-11-28-bot-execution-v39"
+BOT_SLACK_SCHEMA_VERSION = "2026-11-28-bot-slack-v40"
+BOT_SLACK_EXECUTION_SCHEMA_VERSION = "2026-11-28-bot-slack-execution-v41"
+BOT_SLACK_RUNTIME_SCHEMA_VERSION = "2026-11-30-bot-slack-runtime-v42"
+BOT_MODELS_SCHEMA_VERSION = "2026-11-30-bot-models-v43"
+BOT_USAGE_SCHEMA_VERSION = "2026-11-30-bot-usage-v44"
+BOT_INBOX_SCHEMA_VERSION = "2026-11-30-bot-inbox-v45"
+DOT_CALENDAR_WATCH_SCHEMA_VERSION = "2026-11-30-dot-calendar-watch-v46"
+DOT_GMAIL_WATCH_SCHEMA_VERSION = "2026-11-30-dot-gmail-watch-v47"
+BOT_ACCESS_REQUEST_SCHEMA_VERSION = "2026-11-30-bot-access-requests-v48"
+BOT_PEER_SCHEMA_VERSION = "2026-11-30-bot-peers-v49"
+BOT_PEER_REQUEST_SCHEMA_VERSION = "2026-11-30-bot-peer-requests-v50"
+BOT_TEMPLATE_SCHEMA_VERSION = "2026-11-30-bot-templates-v51"
+BOT_SHARED_MEMORY_SCHEMA_VERSION = "2026-12-01-bot-shared-memory-v52"
+BOT_SHARED_COORDINATOR_SCHEMA_VERSION = "2026-12-01-bot-shared-coordinator-v53"
+BOT_SLACK_POLICY_SCHEMA_VERSION = "2026-12-01-bot-slack-policy-v54"
+BOT_AUTOMATION_POLICY_SCHEMA_VERSION = "2026-12-01-bot-automation-policy-v55"
+BOT_TASK_SCHEMA_VERSION = "2026-12-01-bot-tasks-v56"
+BOT_PROMISE_SCHEMA_VERSION = "2026-12-01-bot-promises-v57"
+BOT_TASK_ASSIGNEE_SCHEMA_VERSION = "2026-12-01-bot-task-assignees-v58"
+CHAT_SHARING_SCHEMA_VERSION = "2026-12-01-chat-sharing-v59"
+RECOVERY_RESULTS_SCHEMA_VERSION = "2026-12-03-recovery-results-v60"
+GUEST_EXECUTION_SCHEMA_VERSION = "2026-12-03-guest-execution-v61"
+GATEWAY_LOGIN_SCHEMA_VERSION = "2026-12-04-gateway-login-v62"
+GUEST_NAMESPACE_SCHEMA_VERSION = "2026-12-04-guest-namespace-v63"
+PRODUCT_SCHEMA_VERSION = GUEST_NAMESPACE_SCHEMA_VERSION
 RECEIPTS = "moyai_app_schema_versions"
 GRANT_TABLE = "moyai_product_turn_authority"
 GRANT_TRIGGER = "moyai_product_grant_immutable"
@@ -148,17 +188,96 @@ MIGRATIONS = (
     (MESSAGE_SOURCE_SCHEMA_VERSION, frozenset({"moyai_message_sources", "moyai_delivery_schedule"})),
     (GOAL_SCHEMA_VERSION, frozenset({"moyai_goals", "moyai_goal_turns", "moyai_goal_receipts"})),
     (AUTOMATION_CHAT_SCHEMA_VERSION, frozenset({"moyai_product_automation_turns"})),
+    (PRIVATE_AUTOMATION_SCHEMA_VERSION, frozenset()),
+    (SLACK_WEB_SCHEMA_VERSION, frozenset({"moyai_slack_web_links", "moyai_slack_web_turns"})),
+    (SKILL_LEARNING_SCHEMA_VERSION, frozenset({
+        "moyai_skill_learning_preferences", "moyai_skill_learning_jobs", "moyai_learned_skills",
+    })),
+    (PERSONAL_OAUTH_SCHEMA_VERSION, frozenset({"moyai_oauth_credentials", "moyai_oauth_authorizations"})),
+    (RESPONSIBILITY_SCHEMA_VERSION, frozenset({
+        "moyai_responsibilities", "moyai_responsibility_assignments", "moyai_responsibility_findings",
+        "moyai_responsibility_completions",
+    })),
+    (RESPONSIBILITY_WORKFLOW_SCHEMA_VERSION, frozenset({"moyai_responsibility_wakes"})),
+    (PERSONAL_DOT_SCHEMA_VERSION, frozenset({
+        "moyai_personal_dots", "moyai_dot_attention_turns", "moyai_dot_notifications",
+    })),
+    (DOT_DISCOVERY_SCHEMA_VERSION, frozenset({"moyai_dot_discovery_turns", "moyai_dot_items"})),
+    (DOT_SLACK_SCHEMA_VERSION, frozenset({"moyai_dot_slack_preferences", "moyai_dot_slack_conversations"})),
+    (SLACK_APPS_SCHEMA_VERSION, frozenset()),
+    (OAUTH_AUTHORIZATION_SCHEMA_VERSION, frozenset()),
+    (DOT_CANONICAL_ITEM_SCHEMA_VERSION, frozenset({"moyai_dot_canonical_items"})),
+    (DOT_SYNC_PROBE_SCHEMA_VERSION, frozenset()),
+    (BOT_SCHEMA_VERSION, frozenset({"moyai_bots", "moyai_bot_memberships", "moyai_bot_changes"})),
+    (BOT_RESOURCE_SCHEMA_VERSION, frozenset({"moyai_bot_connection_grants"})),
+    (BOT_EXECUTION_SCHEMA_VERSION, frozenset({
+        "moyai_bot_runtime", "moyai_bot_sessions", "moyai_bot_inputs", "moyai_bot_turn_authority",
+    })),
+    (BOT_SLACK_SCHEMA_VERSION, frozenset({"moyai_bot_slack_apps", "moyai_bot_slack_authorizations"})),
+    (BOT_SLACK_EXECUTION_SCHEMA_VERSION, frozenset({"moyai_bot_slack_threads"})),
+    (BOT_SLACK_RUNTIME_SCHEMA_VERSION, frozenset({
+        "moyai_bot_slack_inbox_schedule", "moyai_bot_slack_turn_sources",
+    })),
+    (BOT_MODELS_SCHEMA_VERSION, frozenset({"moyai_bot_model_defaults"})),
+    (BOT_USAGE_SCHEMA_VERSION, frozenset({"moyai_bot_model_budgets"})),
+    (BOT_INBOX_SCHEMA_VERSION, frozenset({"moyai_bot_inbox_notices", "moyai_bot_inbox_preferences"})),
+    (DOT_CALENDAR_WATCH_SCHEMA_VERSION, frozenset({"moyai_dot_calendar_watches"})),
+    (DOT_GMAIL_WATCH_SCHEMA_VERSION, frozenset({"moyai_dot_gmail_watches"})),
+    (BOT_ACCESS_REQUEST_SCHEMA_VERSION, frozenset({"moyai_bot_access_requests"})),
+    (BOT_PEER_SCHEMA_VERSION, frozenset({"moyai_bot_peer_grants"})),
+    (BOT_PEER_REQUEST_SCHEMA_VERSION, frozenset({"moyai_bot_peer_requests"})),
+    (BOT_TEMPLATE_SCHEMA_VERSION, frozenset({"moyai_bot_templates", "moyai_bot_template_changes"})),
+    (BOT_SHARED_MEMORY_SCHEMA_VERSION, frozenset({"moyai_bot_shared_memory"})),
+    (BOT_SHARED_COORDINATOR_SCHEMA_VERSION, frozenset({
+        "moyai_bot_shared_coordinators", "moyai_bot_slack_subscriptions", "moyai_bot_slack_turn_routes",
+    })),
+    (BOT_SLACK_POLICY_SCHEMA_VERSION, frozenset({"moyai_bot_slack_policies"})),
+    (BOT_AUTOMATION_POLICY_SCHEMA_VERSION, frozenset({"moyai_bot_automation_policies"})),
+    (BOT_TASK_SCHEMA_VERSION, frozenset({
+        "moyai_bot_task_boards", "moyai_bot_tasks", "moyai_bot_task_dependencies", "moyai_bot_task_changes",
+    })),
+    (BOT_PROMISE_SCHEMA_VERSION, frozenset({
+        "moyai_bot_promises", "moyai_bot_promise_changes", "moyai_bot_promise_wakes",
+    })),
+    (BOT_TASK_ASSIGNEE_SCHEMA_VERSION, frozenset({"moyai_bot_task_assignees"})),
+    (CHAT_SHARING_SCHEMA_VERSION, frozenset({"moyai_chat_memberships", "moyai_chat_turn_memberships"})),
+    (RECOVERY_RESULTS_SCHEMA_VERSION, frozenset()),
+    (GUEST_EXECUTION_SCHEMA_VERSION, frozenset({
+        "moyai_guest_executions", "moyai_guest_runs", "moyai_guest_operations",
+    })),
+    (GATEWAY_LOGIN_SCHEMA_VERSION, frozenset({"moyai_gateway_credentials"})),
+    (GUEST_NAMESPACE_SCHEMA_VERSION, frozenset({"moyai_guest_namespaces"})),
 )
 
 # Existing tables can gain reviewed plain nullable columns without changing
 # their historical manifests. Register each (table, column) at its first
 # migration version, alongside a frozen online expansion. No entries are
 # needed for columns introduced with their table.
-COLUMN_MIGRATIONS: dict[str, frozenset[tuple[str, str]]] = {}
+COLUMN_MIGRATIONS: dict[str, frozenset[tuple[str, str]]] = {
+    RECOVERY_RESULTS_SCHEMA_VERSION: frozenset({
+        ("moyai_effects", "dispatch_token"), ("moyai_effects", "result_object"),
+        ("moyai_product_inference_requests", "request_fingerprint"),
+        ("moyai_product_inference_requests", "result_object"),
+    }),
+    DOT_SYNC_PROBE_SCHEMA_VERSION: frozenset({("moyai_dot_discovery_turns", "sync_probe")}),
+    BOT_SLACK_EXECUTION_SCHEMA_VERSION: frozenset({("moyai_bot_connection_grants", "slack_allowed")}),
+    OAUTH_AUTHORIZATION_SCHEMA_VERSION: frozenset({("moyai_oauth_credentials", "authorization_revision")}),
+    PRIVATE_AUTOMATION_SCHEMA_VERSION: frozenset({("moyai_product_automation_turns", "visibility")}),
+    SLACK_APPS_SCHEMA_VERSION: frozenset({
+        ("moyai_deliveries", "slack_app"),
+        ("moyai_dot_slack_preferences", "slack_app"),
+        ("moyai_product_slack_bindings", "slack_app"),
+        ("moyai_slack_threads", "slack_app"),
+        ("moyai_slack_web_links", "slack_app"),
+    }),
+}
 
 
 class ProductSchemaError(RuntimeError):
     pass
+
+
+
 
 
 def _schema(value: str | None) -> str:
@@ -219,20 +338,35 @@ def application_metadata(schema: str, *, version: str = PRODUCT_SCHEMA_VERSION) 
     if version not in versions:
         raise ProductSchemaError("Unknown native application migration version.")
     for module in (
-        "settings_models", "inference_usage", "pr_publications", "product_automation_models", "product_inference",
-        "product_automation_context_models",
-        "product_continuation_models",
+        "preferences.settings_models", "inference_usage", "pr_publications", "automations.product_automation_models", "product_inference",
+        "automations.product_automation_context_models",
+        "continuations.product_continuation_models",
         "product_slack_models",
         "product_memory_models",
-        "product_automation_access_models",
+        "automations.product_automation_access_models",
         "product_credential_models",
         "product_memory_review_models",
+        "product_skill_learning_models",
+        "oauth_models",
         "product_drain_models",
         "product_github_models",
-        "billing_storage_models",
+        "billing.billing_storage_models",
         "swarm_models",
         "delegation_models",
         "goal_models",
+        "responsibility_models",
+        "dot_models",
+        "bot_models",
+        "bot_task_models",
+        "bot_promise_models",
+        "bot_usage",
+        "bot_resource_models",
+        "bot_peer_models",
+        "bot_template_models",
+        "bot_execution_models",
+        "bot_slack_models",
+        "guest_models",
+        "gateway_login_models",
     ):
         import_module(f"{__package__}.{module}")
     included = frozenset().union(*(item[1] for item in MIGRATIONS[:versions.index(version) + 1]))
@@ -297,8 +431,8 @@ async def _verify(
                 "SELECT relkind::text FROM pg_class WHERE oid=to_regclass(:name)"
             ), {"name": f'"{schema}"."{table.name}"'})
             if kind == "v":
-                from .billing_storage import Storage, _state
-                from .billing_storage_cutover import verify_consolidated
+                from .billing.billing_storage import Storage, _state
+                from .billing.billing_storage_cutover import verify_consolidated
                 source = await connection.scalar(text(
                     f'SELECT source_schema FROM "{schema}".moyai_billing_storage WHERE id=1'
                 ))

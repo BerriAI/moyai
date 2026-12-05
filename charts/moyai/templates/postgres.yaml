@@ -1,4 +1,5 @@
 {{- if .Values.postgresql.enabled }}
+{{- $labels := include "moyai.extraLabels" (dict "root" . "workload" "postgresql") | fromJson }}
 apiVersion: v1
 kind: Service
 metadata:
@@ -15,6 +16,9 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: {{ include "moyai.name" . }}-postgres
+  {{- with $labels }}
+  labels: {{ . | toJson }}
+  {{- end }}
 spec:
   replicas: 1
   strategy:
@@ -26,9 +30,13 @@ spec:
     metadata:
       labels:
         app: {{ include "moyai.name" . }}-postgres
+        {{- with $labels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
     spec:
       automountServiceAccountToken: false
       imagePullSecrets: {{ .Values.imagePullSecrets | toJson }}
+      {{- include "moyai.podPlacement" (dict "root" . "workload" "postgresql") | nindent 6 }}
       terminationGracePeriodSeconds: 60
       securityContext:
         seccompProfile:
@@ -36,6 +44,7 @@ spec:
       containers:
         - name: postgres
           image: {{ .Values.postgresql.image }}
+          args: ["-c", "max_connections={{ .Values.postgresql.maxConnections }}"]
           env:
             - name: POSTGRES_USER
               value: postgres

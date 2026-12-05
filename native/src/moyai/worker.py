@@ -20,12 +20,15 @@ from temporalio.worker import (
 
 from .activities import ACTIVITIES
 from .agent_messages import MailDispatch, dispatch_mail
+from .bot_promise_workflow import BotPromiseWorkflow, dispatch_promises, promise_step
 from .dispatch_wakeups import DispatchWakeups
 from .execution import ExecutionAuthority
 from .models import Turn
+from .preferences.settings_runtime import SETTINGS_ACTIVITIES, SETTINGS_WORKFLOWS, settings_worker_identity
 from .product_drain import ProductDrainError, drain_checkpoint
+from .responsibility_dispatch import ResponsibilityDispatch, dispatch_responsibilities
+from .responsibility_workflow import ResponsibilityWorkflow, responsibility_step
 from .runtime import Runtime, configure
-from .settings_runtime import SETTINGS_ACTIVITIES, SETTINGS_WORKFLOWS, settings_worker_identity
 from .swarm_runtime import SWARM_ACTIVITIES, SwarmWorkflow, dispatch_missions
 from .worker_capacity import ActivityCapacity, WorkerPools
 from .workflow import TurnWorkflow
@@ -37,15 +40,24 @@ def make_worker(runtime: Runtime) -> WorkerPools:
     if runtime.client is None:
         raise RuntimeError("Connect to Temporal before creating the worker.")
     configure(runtime)
-    TurnWorkflow.__pydantic_ai_agents__ = [runtime.agent]
+    TurnWorkflow.__pydantic_ai_agents__ = [
+        runtime.agent, runtime.responsibility_agent, runtime.attention_agent,
+        runtime.discovery_agent, runtime.dot_judgment_agent, runtime.dot_context_agent,
+    ]
     product_workflows = []
     product_activities = []
     if runtime.product_automations is not None:
-        from .product_automations import PRODUCT_AUTOMATION_ACTIVITIES, PRODUCT_AUTOMATION_WORKFLOWS
+        from .automations.product_automations import (
+            PRODUCT_AUTOMATION_ACTIVITIES,
+            PRODUCT_AUTOMATION_WORKFLOWS,
+        )
         product_workflows.extend(PRODUCT_AUTOMATION_WORKFLOWS)
         product_activities.extend(PRODUCT_AUTOMATION_ACTIVITIES)
-    interceptors: list[Interceptor] = [ExecutionAuthority(runtime.database), ActivityCapacity()]
-    agent_plugins = [AgentPlugin(runtime.agent)]
+    interceptors: list[Interceptor] = [ExecutionAuthority(runtime.database, runtime.objects), ActivityCapacity()]
+    agent_plugins = [AgentPlugin(agent) for agent in (
+        runtime.agent, runtime.responsibility_agent, runtime.attention_agent,
+        runtime.discovery_agent, runtime.dot_judgment_agent, runtime.dot_context_agent,
+    )]
     identity = settings_worker_identity()
     review = getattr(runtime, "product_memory_review", None)
     if review is not None:
@@ -61,8 +73,24 @@ def make_worker(runtime: Runtime) -> WorkerPools:
         interceptors.append(ReviewAuthority(review))
         agent_plugins.append(AgentPlugin(review.agent))
         identity += "-memory-review-v1-"
+    learning = getattr(runtime, "product_skill_learning", None)
+    if learning is not None:
+        from .product_memory_review import ReviewAuthority
+        from .product_skill_learning import AGENT_NAME as LEARNING_AGENT
+        from .product_skill_learning import WORKER_MARKER
+        from .skill_learning_workflow import (
+            SKILL_LEARNING_ACTIVITIES,
+            SKILL_LEARNING_WORKFLOWS,
+            SkillLearningWorkflow,
+        )
+        SkillLearningWorkflow.__pydantic_ai_agents__ = [learning.agent]
+        product_workflows.extend(SKILL_LEARNING_WORKFLOWS)
+        product_activities.extend(SKILL_LEARNING_ACTIVITIES)
+        interceptors.append(ReviewAuthority(learning, LEARNING_AGENT))
+        agent_plugins.append(AgentPlugin(learning.agent))
+        identity += WORKER_MARKER
     drain = getattr(runtime, "product_drain", None)
-    activities = [*ACTIVITIES, drain_checkpoint, *SETTINGS_ACTIVITIES, *product_activities, *SWARM_ACTIVITIES]
+    activities = [*ACTIVITIES, drain_checkpoint, responsibility_step, promise_step, *SETTINGS_ACTIVITIES, *product_activities, *SWARM_ACTIVITIES]
     activity_pools = ("control", "model", "tools")
     # WorkerPools starts all poller shutdowns concurrently, so each active
     # operation gets the shared process budget without multiplying that budget.
@@ -82,7 +110,7 @@ def make_worker(runtime: Runtime) -> WorkerPools:
         runtime.client,
         identity=identity,
         task_queue=runtime.settings.temporal_queue,
-        workflows=[TurnWorkflow, SwarmWorkflow, *SETTINGS_WORKFLOWS, *product_workflows],
+        workflows=[TurnWorkflow, SwarmWorkflow, ResponsibilityWorkflow, BotPromiseWorkflow, *SETTINGS_WORKFLOWS, *product_workflows],
         activities=activities,
         interceptors=interceptors,
         max_concurrent_activities=runtime.settings.temporal_worker_activities,
@@ -110,6 +138,7 @@ class DispatchState:
     starting_through: tuple[str, str] | None = None
     backlog: bool = False
     mail: MailDispatch = field(default_factory=MailDispatch)
+    responsibilities: ResponsibilityDispatch = field(default_factory=ResponsibilityDispatch)
 
 
 async def dispatch_once(runtime: Runtime, state: DispatchState | None = None) -> int:
@@ -212,6 +241,13 @@ async def dispatch_once(runtime: Runtime, state: DispatchState | None = None) ->
         raise
     except Exception:
         logger.warning("Swarm coordination dispatch remains pending.", exc_info=True)
+    try:
+        async with asyncio.timeout(2):
+            await dispatch_responsibilities(runtime, state.responsibilities)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.warning("Responsibility wake delivery remains pending.", exc_info=True)
     if runtime.product_automations is not None:
         try:
             # Keep automation RPC outages from delaying manual input/Stop.
@@ -221,6 +257,13 @@ async def dispatch_once(runtime: Runtime, state: DispatchState | None = None) ->
                 await runtime.product_automations.dispatch_pending(limit=5)
         except TimeoutError:
             logger.warning("Automation synchronization remains pending.")
+    try:
+        async with asyncio.timeout(2):
+            await dispatch_promises(runtime)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.warning("Promise synchronization remains pending.", exc_info=True)
     review = getattr(runtime, "product_memory_review", None)
     if review is not None:
         try:
@@ -232,6 +275,15 @@ async def dispatch_once(runtime: Runtime, state: DispatchState | None = None) ->
             raise
         except Exception:  # noqa: BLE001 - background review cannot fail manual dispatch
             logger.warning("Memory-review synchronization remains pending.")
+    learning = getattr(runtime, "product_skill_learning", None)
+    if learning is not None:
+        try:
+            async with asyncio.timeout(3):
+                await learning.dispatch_pending(runtime, limit=5)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - learning cannot delay ordinary dispatch
+            logger.warning("Skill-learning synchronization remains pending.")
     return dispatched
 
 
@@ -243,9 +295,11 @@ async def dispatcher(
     slack = getattr(runtime, "product_slack", None)
     # Answer settlement already commits a dispatch hint. Fan it out on the
     # coordinator's existing listener; Slack retains its own durable scan/event.
-    async with wakeups or DispatchWakeups(
-        runtime.settings, observers=(slack.delivery_wakeup,) if slack is not None else (),
-    ) as listener:
+    async with (
+        wakeups or DispatchWakeups(
+            runtime.settings, observers=(slack.delivery_wakeup,) if slack is not None else (),
+        ) as listener,
+    ):
         while stop is None or not stop.is_set():
             # Clear before reading durable rows, so a commit during/after the
             # scan cannot be lost between deciding to wait and actually waiting.
@@ -272,7 +326,9 @@ async def reconcile_workflows(runtime: Runtime, *, stop: asyncio.Event | None = 
     execution authority. It only settles stale application status records.
     """
     from .background_stop import pause
+    from .bot_deletion import BotDeletionService
 
+    deletion = BotDeletionService(runtime)
     while stop is None or not stop.is_set():
         try:
             client = await runtime.connect()
@@ -293,6 +349,7 @@ async def reconcile_workflows(runtime: Runtime, *, stop: asyncio.Event | None = 
                         "Inspect the saved activity before repeating an action.",
                         only_unsettled=True,
                     )
+            await deletion.reconcile()
         except asyncio.CancelledError:
             raise
         except Exception:

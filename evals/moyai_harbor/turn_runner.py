@@ -5,7 +5,7 @@ import json
 import os
 import traceback
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import asdict
 from importlib import import_module
 from pathlib import Path
@@ -16,10 +16,26 @@ from uuid import uuid4
 import boto3
 import httpx
 import sqlalchemy
-from app.credentials import SaveSecret
 from botocore.config import Config
 from cryptography.fernet import Fernet
 from moto.server import ThreadedMotoServer
+from moyai.continuations.product_continuation_schema import (
+    install_source_continuation_fence,
+    verify_source_continuation_fence,
+)
+from moyai.models import SlackThread, Turn
+from moyai.product_config import (
+    NATIVE_KEY_FORMAT,
+    NATIVE_OBJECT_FORMAT,
+    load_product_config,
+)
+from moyai.product_schema import migrate_product_schema
+from moyai.runtime import Runtime, configure
+from moyai.settings import Settings
+from moyai.storage import encrypted_converter
+from moyai.stores import NativeStores
+from moyai.worker import dispatcher, make_worker
+from moyai.workflow import TurnWorkflow
 from pydantic import SecretStr
 from pydantic_ai import ConversationTypeAdapter, RunContext, RunUsage
 from pydantic_ai.capabilities.abstract import leaf_capabilities
@@ -28,24 +44,9 @@ from pydantic_ai.messages import RetryPromptPart, ToolCallPart, ToolReturnPart
 from temporalio.client import WorkflowFailureError
 from temporalio.testing import WorkflowEnvironment
 
-from moyai.models import SlackThread, Turn
-from moyai.product_config import (
-    NATIVE_KEY_FORMAT,
-    NATIVE_OBJECT_FORMAT,
-    load_product_config,
-)
-from moyai.product_continuation_schema import (
-    install_source_continuation_fence,
-    verify_source_continuation_fence,
-)
-from moyai.product_schema import migrate_product_schema
-from moyai.runtime import Runtime, configure
-from moyai.settings import Settings
-from moyai.storage import encrypted_converter
-from moyai.stores import NativeStores
-from moyai.worker import make_worker
-from moyai.workflow import TurnWorkflow
+from app.credentials import SaveSecret
 
+from .lifecycle import harbor_lifecycle
 from .slack_fixture import route_slack_clients
 from .workspace import HarborWorkspace
 
@@ -62,6 +63,17 @@ OBJECT_STORAGE_BUCKET = "synthetic-bucket"
 OBJECT_STORAGE_REGION = "us-east-1"
 OBJECT_STORAGE_ACCESS_KEY_ID = "synthetic-key-id"
 OBJECT_STORAGE_SECRET_ACCESS_KEY = "synthetic-secret"
+
+
+@asynccontextmanager
+async def trial_dispatch(runtime: Runtime):
+    """Run the native dispatcher so admitted child work can actually execute."""
+    task = asyncio.create_task(dispatcher(runtime), name="harbor-native-dispatch")
+    try:
+        yield
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 def conversation_trace(conversation_json: str | None, security: Any) -> list[dict[str, Any]]:
@@ -99,7 +111,6 @@ def product_environment(
     gateway_key = os.getenv("LITELLM_API_KEY") or os.environ["LITELLM_GATEWAY_ADMIN_KEY"]
     return {
         "MOYAI_CORE": "pydantic",
-        "MOYAI_PRODUCT_MODE": "existing",
         "MOYAI_RUNTIME_ROLE": "standalone",
         "MOYAI_PRODUCT_LOCAL_REHEARSAL": "true",
         "MOYAI_DATABASE_URL": database_url,
@@ -234,7 +245,7 @@ async def run_runtime_turn(
     if product_config is None:
         raise RuntimeError("Could not load the eval's existing-product configuration.")
     settings = Settings.model_validate(product_config.native_overrides())
-    provisioner = NativeStores(settings.model_copy(update={"product_mode": "standalone"}))
+    provisioner = NativeStores(settings)
     try:
         await provisioner.start(provision=True)
     finally:
@@ -248,46 +259,56 @@ async def run_runtime_turn(
     )
     runtime = Runtime(settings, product_config=product_config)
     try:
-        async with await WorkflowEnvironment.start_local(
-            plugins=[PydanticAIPlugin()],
-            data_converter=encrypted_converter(runtime.security, runtime.objects),
-        ) as temporal:
-            runtime.client = temporal.client
-            await workspace.environment.upload_dir(EVALS.parent / "native" / "skills", "/workspace/skills")
-            await runtime.start(workspace=workspace, skills_directory="skills")
-            assert runtime.product_connections is not None
-            assert runtime.product_slack is not None
-            configure(runtime)
-            bot_credentials = {
-                "access_token": "synthetic-slack-user-token",
-                "bot": {
-                    "access_token": SLACK_BOT_TOKEN,
-                    "bot_user_id": BOT_USER,
-                    "team": {"id": TEAM},
-                    "scope": "channels:read,channels:history,groups:history,chat:write,users:read,users:read.email",
-                },
-            }
-            runtime.product_connections.connectors.save("slack", bot_credentials, "Eval Slack")
-            seed_credentials(runtime, credentials)
-            async with make_worker(runtime):
-                result = await execute_turn(
-                    case, trial=trial, thread=thread, runtime=runtime, temporal=temporal,
-                    workspace=workspace,
-                )
-                result["credential_tool_calls"] = {
-                    name: any(call["name"] == name for call in result["tool_trace"])
-                    for name in CREDENTIAL_TOOLS
-                }
-                result.pop("turn_id")
-                return result
+        with harbor_lifecycle(workspace):
+            return await run_isolated_worker(
+                runtime, workspace, case, trial, thread, credentials,
+            )
     finally:
         await runtime.close()
+
+
+async def run_isolated_worker(
+    runtime: Runtime, workspace: HarborWorkspace, case: dict[str, Any], trial: int,
+    thread: list[dict[str, Any]], credentials: dict[str, str],
+) -> dict[str, Any]:
+    async with await WorkflowEnvironment.start_local(
+        plugins=[PydanticAIPlugin()],
+        data_converter=encrypted_converter(runtime.security, runtime.objects),
+    ) as temporal:
+        runtime.client = temporal.client
+        await workspace.environment.upload_dir(EVALS.parent / "native" / "skills", "/workspace/skills")
+        await runtime.start(workspace=workspace, skills_directory="skills")
+        assert runtime.product_connections is not None
+        assert runtime.product_slack is not None
+        configure(runtime)
+        bot_credentials = {
+            "access_token": "synthetic-slack-user-token",
+            "bot": {
+                "access_token": SLACK_BOT_TOKEN,
+                "bot_user_id": BOT_USER,
+                "team": {"id": TEAM},
+                "scope": "channels:read,channels:history,groups:history,chat:write,users:read,users:read.email",
+            },
+        }
+        runtime.product_connections.connectors.save("slack", bot_credentials, "Eval Slack")
+        seed_credentials(runtime, credentials)
+        async with make_worker(runtime):
+            result = await execute_turn(
+                case, trial=trial, thread=thread, runtime=runtime, temporal=temporal,
+                workspace=workspace,
+            )
+            result["credential_tool_calls"] = {
+                name: any(call["name"] == name for call in result["tool_trace"])
+                for name in CREDENTIAL_TOOLS
+            }
+            result.pop("turn_id")
+            return result
 
 
 async def offered_tool_names(
     runtime: Runtime, turn_id: str, workspace: HarborWorkspace,
 ) -> list[str]:
-    prepared = await runtime.database.prepare(turn_id)
+    prepared = await runtime.admission.prepare(turn_id)
     context = RunContext(
         deps=prepared.scope,
         model=runtime.models[prepared.scope.model],
@@ -417,28 +438,29 @@ async def execute_turn(
             )
             execution_error = ""
             execution_traceback = ""
-            try:
-                await asyncio.wait_for(handle.result(), timeout=float(os.getenv("MOYAI_EVAL_TURN_TIMEOUT", "300")))
-            except TimeoutError:
-                execution_error = "TimeoutError: The eval turn exceeded its execution deadline."
-                # Only stop this trial's owned workflow, before the surrounding
-                # worker/database are torn down. Never repeat its pending actions.
-                await handle.cancel()
+            async with trial_dispatch(runtime):
                 try:
-                    await asyncio.wait_for(handle.result(), timeout=30)
-                except WorkflowFailureError:
-                    pass  # A terminal cancelled/failed workflow is settled.
+                    await asyncio.wait_for(handle.result(), timeout=float(os.getenv("MOYAI_EVAL_TURN_TIMEOUT", "300")))
                 except TimeoutError:
-                    await handle.terminate(reason="Harbor eval cancellation did not settle within 30 seconds.")
-            except WorkflowFailureError as error:
-                # A failed workflow is terminal; its saved tool evidence is
-                # still useful. Transport errors must not imply completion.
-                execution_error = f"{type(error).__name__}: {error}"
-                execution_traceback = traceback.format_exc()
-                for key in ("LITELLM_API_KEY", "LITELLM_GATEWAY_ADMIN_KEY"):
-                    if value := os.getenv(key):
-                        execution_error = execution_error.replace(value, "[redacted]")
-                        execution_traceback = execution_traceback.replace(value, "[redacted]")
+                    execution_error = "TimeoutError: The eval turn exceeded its execution deadline."
+                    # Only stop this trial's owned workflow, before the surrounding
+                    # worker/database are torn down. Never repeat its pending actions.
+                    await handle.cancel()
+                    try:
+                        await asyncio.wait_for(handle.result(), timeout=30)
+                    except WorkflowFailureError:
+                        pass  # A terminal cancelled/failed workflow is settled.
+                    except TimeoutError:
+                        await handle.terminate(reason="Harbor eval cancellation did not settle within 30 seconds.")
+                except WorkflowFailureError as error:
+                    # A failed workflow is terminal; its saved tool evidence is
+                    # still useful. Transport errors must not imply completion.
+                    execution_error = f"{type(error).__name__}: {error}"
+                    execution_traceback = traceback.format_exc()
+                    for key in ("LITELLM_API_KEY", "LITELLM_GATEWAY_ADMIN_KEY"):
+                        if value := os.getenv(key):
+                            execution_error = execution_error.replace(value, "[redacted]")
+                            execution_traceback = execution_traceback.replace(value, "[redacted]")
             for _ in range(4):
                 await service.pump(delivery)
             async with runtime.database.sessions() as db:

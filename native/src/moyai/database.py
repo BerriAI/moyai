@@ -7,25 +7,24 @@ import hashlib
 import json
 import re
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from cryptography.fernet import InvalidToken
 from fastapi import HTTPException
 from pydantic import TypeAdapter
-from pydantic_ai import Conversation, ConversationTypeAdapter
-from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserPromptPart
-from sqlalchemy import and_, delete, event, func, or_, select, text, update
-from sqlalchemy import insert as sql_insert
+from sqlalchemy import and_, delete, func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import defer
 
+from . import chat_sharing
 from .answer_settlement import AnswerSettlement
+from .automations.product_automation_models import ProductAutomationTurn
 from .contracts import (
     ExecutionContext,
     Grant,
@@ -37,15 +36,13 @@ from .contracts import (
     RunScope,
     SteeringInput,
 )
-from .delegation_authority import DelegatedAuthority, saved_authority, session_context
+from .delegation_authority import session_context
 from .delegation_models import DelegatedSession, DelegatedTurn
 from .dispatch_wakeups import notify_dispatch
-from .failed_action_attempts import settle_failed_action_attempts
 from .goal_models import Goal
 from .goals import Goals
 from .goals import dispatchable as goal_dispatchable
 from .models import (
-    Base,
     ComputerOperation,
     Connection,
     Event,
@@ -53,8 +50,6 @@ from .models import (
     Message,
     ProductTurnAuthority,
     Session,
-    SessionFolder,
-    SessionPreference,
     Turn,
     TurnImage,
     Upload,
@@ -62,20 +57,25 @@ from .models import (
     new_id,
     now,
 )
+from .oauth_models import OAuthCredential
 from .postgres import create_engine
-from .product_automation_models import ProductAutomationTurn
+from .preferences.settings_models import SettingAutomationRun
 from .product_identity import ProductGrant, ProductIdentityAdapter
-from .security import Security, password_hash
+from .security import Security
 from .settings import Settings
-from .settings_models import SettingAutomationRun
 from .swarm_models import SwarmMember
 from .swarm_service import SwarmService, dispatchable
+from .turn_admission import TurnAdmission
 
 if TYPE_CHECKING:
+    from .bot_peer_responses import BotPeerResume
+    from .bot_slack_controls import BotSlackResume
     from .product_connections import ProductConnections
     from .product_drain import ProductDrainService
     from .product_inference import ProductInferenceService
     from .product_memory_review import ProductMemoryReviewService
+    from .product_skill_learning import SkillLearningService
+    from .tracing import LensTracing
 
 
 def grant_fingerprint(grants: list[Grant]) -> str:
@@ -93,28 +93,28 @@ class Database:
     def __init__(self, settings: Settings, security: Security):
         self.settings = settings
         self.security = security
+        self.tracing: LensTracing | None = None
         self.performance_tasks: set[asyncio.Task[None]] = set()
         from .performance import DispatchRecorder
         self.dispatch_timings = DispatchRecorder(self)
         self.product_identity: ProductIdentityAdapter | None = None
         self.slack_access: Any = None
+        self.slack_dot_installation: Callable[[AsyncSession], Awaitable[dict[str, Any]]] | None = None
         self.slack_prefetch: Any = None
         self.slack_mentions: Any = None
         self.product_connections: ProductConnections | None = None
         self.product_drain: ProductDrainService | None = None
         self.product_inference: ProductInferenceService | None = None
         self.product_memory_review: ProductMemoryReviewService | None = None
-        self.product_mode = getattr(settings, "product_mode", "standalone")
+        self.product_skill_learning: SkillLearningService | None = None
         self.execution_schema = getattr(settings, "database_schema", None)
         self.native_schema_mode = getattr(settings, "native_schema_mode", "auto")
         if self.execution_schema and not re.fullmatch(r"[a-z][a-z0-9_]{0,62}", self.execution_schema):
             raise ValueError("Invalid native database schema.")
         if self.native_schema_mode not in {"auto", "bootstrap", "verify"}:
             raise ValueError("Unsupported native schema mode.")
-        if self.product_mode == "existing" and (
-            not settings.postgres_url or not self.execution_schema or self.native_schema_mode != "verify"
-        ):
-            raise ValueError("Existing-product mode requires PostgreSQL, an explicit native schema and verify mode.")
+        if not settings.postgres_url or not self.execution_schema or self.native_schema_mode != "verify":
+            raise ValueError("The native database requires PostgreSQL, an explicit native schema and verify mode.")
         connect_args = {}
         if self.execution_schema:
             if not settings.postgres_url:
@@ -129,60 +129,40 @@ class Database:
         self.answers = AnswerSettlement(self)
         self.swarms = SwarmService(self)
         self.goals = Goals(self)
-        if settings.sqlalchemy_url.startswith("sqlite"):
-            @event.listens_for(self.engine.sync_engine, "connect")
-            def configure_sqlite(connection, _record):
-                cursor = connection.cursor()
-                cursor.execute("PRAGMA foreign_keys=ON")
-                cursor.execute("PRAGMA busy_timeout=5000")
-                cursor.close()
+        from .responsibilities import Responsibilities
+        self.responsibilities = Responsibilities(self)
+        from .dot import Dots
+        self.dots = Dots(self)
+        from .bots import Bots
+        self.bots = Bots(self)
+        from .bot_tasks import BotTasks
+        self.bot_tasks = BotTasks(self)
+        from .bot_promises import BotPromises
+        self.bot_promises = BotPromises(self)
+        from .bot_templates import BotTemplates
+        self.bot_templates = BotTemplates(self)
+        from .bot_resources import BotResources
+        self.bot_resources = BotResources(self)
+        from .bot_peers import BotPeers
+        self.bot_peers = BotPeers(self)
+        from .bot_peer_requests import BotPeerRequests
+        self.bot_peer_requests = BotPeerRequests(self)
+        from .bot_execution import BotExecution
+        self.bot_execution = BotExecution(self)
+        from .bot_slack_installations import BotSlackInstallations
+        self.bot_slack = BotSlackInstallations(self)
+        from .bot_slack_inputs import BotSlackInputs
+        self.bot_slack_inputs = BotSlackInputs(self)
+        self.admission = TurnAdmission(self)
+        from .guest_execution import GuestExecutions
+        self.guests = GuestExecutions(self)
 
     async def start(self) -> None:
-        if self.product_authority_enabled and (
-            not self.settings.postgres_url or not self.execution_schema or self.native_schema_mode != "verify"
-        ):
-            raise RuntimeError("Product authority requires explicit PostgreSQL schema verification, not bootstrap.")
-        if self.native_schema_mode == "verify" or self.product_mode == "existing":
-            from .product_schema import verify_product_schema
-            if self.product_mode == "existing" and self.product_identity is None:
-                raise RuntimeError("Configure canonical product identity before starting the native database.")
-            await verify_product_schema(self.engine, schema=self.execution_schema or "")
-            return  # No create_all, local state directory, folder backfill or admin bootstrap.
-        self.settings.data_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        async with self.engine.begin() as conn:
-            if self.settings.postgres_url:
-                if self.execution_schema and not await conn.scalar(text(
-                    "SELECT 1 FROM pg_namespace WHERE nspname=:schema"
-                ), {"schema": self.execution_schema}):
-                    raise RuntimeError("The explicit native schema is missing; provision it first.")
-                await conn.execute(text("SELECT pg_advisory_xact_lock(hashtext('moyai-native-schema-v1'))"))
-            else:
-                await conn.exec_driver_sql("BEGIN IMMEDIATE")
-            await conn.run_sync(Base.metadata.create_all)
-            # Adopt folder names saved by the original native API. This is
-            # additive and runs under the schema lock on both supported DBs.
-            existing = select(SessionFolder.id).where(
-                SessionFolder.user_id == SessionPreference.user_id,
-                SessionFolder.name == SessionPreference.folder,
-            ).exists()
-            legacy = (await conn.execute(select(
-                SessionPreference.user_id, SessionPreference.folder,
-            ).where(SessionPreference.folder != "", ~existing).distinct())).all()
-            for user_id, name in legacy:
-                await conn.execute(sql_insert(SessionFolder).values(id=new_id(), user_id=user_id, name=name))
-        password = self.settings.workspace_password.get_secret_value()
-        if password:
-            async with self.sessions.begin() as db:
-                existing = await db.scalar(select(User).where(User.username == self.settings.administrator))
-                if existing is None:
-                    encoded = await asyncio.to_thread(password_hash, password)
-                    insert = postgres_insert if self.settings.postgres_url else sqlite_insert
-                    await db.execute(insert(User).values(
-                        username=self.settings.administrator,
-                        display_name="Administrator",
-                        password=encoded,
-                        role="admin",
-                    ).on_conflict_do_nothing(index_elements=["username"]))
+        """Verify the provisioned schema. Nothing is created, backfilled or seeded here."""
+        from .product_schema import verify_product_schema
+        if self.product_identity is None:
+            raise RuntimeError("Configure canonical product identity before starting the native database.")
+        await verify_product_schema(self.engine, schema=self.execution_schema or "")
 
     async def close(self) -> None:
         if self.performance_tasks:
@@ -191,7 +171,7 @@ class Database:
 
     @property
     def product_authority_enabled(self) -> bool:
-        return self.product_mode == "existing" or self.product_identity is not None
+        return True
 
     def _identity(self) -> ProductIdentityAdapter:
         if self.product_identity is None:
@@ -213,6 +193,8 @@ class Database:
         binding = await db.get(ProductTurnAuthority, turn.id)
         if binding is None or binding.actor_id != turn.actor_id:
             raise PermissionError("This task has no admitted product authority; submit a new authorized request.")
+        from .slack_web import check_turn
+        await check_turn(self, db, turn)
         return ProductGrant(binding.actor_id, binding.authority_version)
 
     async def _check_product_turn(
@@ -274,9 +256,11 @@ class Database:
 
     async def allowed_session(
         self, db: AsyncSession, session_id: str, actor: User, *, metadata_only: bool = False,
+        access: chat_sharing.Role = "owner",
     ) -> Session:
         """Authorize a fresh reader or input, including its current source audience."""
-        session = await self.execution_session(db, session_id, actor, metadata_only=metadata_only)
+        await self.responsibilities.ordinary_chat(db, session_id)
+        session = await self.execution_session(db, session_id, actor, metadata_only=metadata_only, access=access)
         await self.check_source_audience(db, session, actor, metadata_only=metadata_only)
         member = await db.get(SwarmMember, session_id)
         if member is not None and member.mission_id != session_id:
@@ -295,6 +279,7 @@ class Database:
 
     async def execution_session(
         self, db: AsyncSession, session_id: str, actor: User, *, metadata_only: bool = False,
+        turn: Turn | None = None, access: chat_sharing.Role = "owner",
     ) -> Session:
         """Local session checks for work whose saved turn authority is revalidated by the caller.
 
@@ -305,7 +290,20 @@ class Database:
         session = await db.get(Session, session_id, options=SESSION_METADATA if metadata_only else ())
         if session is None or session.deleted:
             raise HTTPException(404, "Conversation not found.")
-        if session.visibility == "private" and session.owner_id != actor.id:
+        await self.responsibilities.read_authority(db, actor, session)
+        if session.surface == "bot" and turn is not None:
+            # Runtime callers supply the persisted input, never an arbitrary
+            # reader's scope. A peer's initiating human need not be a member.
+            if turn.actor_id != actor.id or turn.session_id != session_id:
+                raise PermissionError("This execution does not belong to the original requester.")
+            bot = await self.bot_execution.authorize(db, turn)
+        else:
+            bot = await self.bot_execution.require_session(db, actor, session_id) if session.surface == "bot" else None
+        if bot is None and session.surface == "bot":
+            raise HTTPException(404, "Conversation not found.")
+        if session.surface == chat_sharing.SURFACE:
+            await chat_sharing.require(db, session, actor.id, "contributor" if turn else access, turn=turn)
+        elif bot is None and session.visibility == "private" and session.owner_id != actor.id:
             link = await db.get(DelegatedSession, session.id)
             if link is None or not await self.same_person(db, actor, session.owner_id):
                 raise HTTPException(404, "Conversation not found.")
@@ -319,6 +317,13 @@ class Database:
     async def check_source_audience(
         self, db: AsyncSession, session: Session, actor: User, *, metadata_only: bool = False,
     ) -> None:
+        if session.surface == "bot":
+            from .bot_execution_models import BotSession
+            bot = await db.get(BotSession, session.id)
+            if bot is None or bot.audience != "web":
+                # Web bot sharing does not establish membership in a Slack
+                # channel/DM, including for managed children of that source.
+                raise HTTPException(404, "Open this bot conversation in its original Slack thread.")
         delegated = await db.get(DelegatedSession, session.id)
         member = await db.get(SwarmMember, session.id) if session.surface == "slack" else None
         parent_id = delegated.parent_session_id if delegated else member.mission_id if member else None
@@ -356,20 +361,25 @@ class Database:
             grant = await self._actor_product_grant(transaction, actor)
             if grant is not None:
                 principal = await self._identity().authorize_admission(transaction, grant)
-                if body.visibility == "private" and not principal.individual:
+                if body.visibility in {"private", "restricted"} and not principal.individual:
                     raise HTTPException(403, "Private sessions require an individual organization sign-in.")
             session = Session(
                 id=new_id(), owner_id=actor.id, title=body.title,
-                visibility=body.visibility, model=model,
+                visibility="private" if body.visibility == "restricted" else body.visibility, model=model,
+                surface=chat_sharing.SURFACE if body.visibility == "restricted" else "web",
             )
             transaction.add(session)
         return session
 
     async def list_sessions(self, actor: User, *, archived: bool = False, deleted: bool = False) -> list[Session]:
+        from .responsibilities import ordinary_session
         async with self.sessions() as db:
             query = select(Session).where(
                 Session.deleted.is_(deleted),
-                or_(Session.owner_id == actor.id, Session.visibility == "shared"),
+                Session.surface != "bot",
+                ordinary_session(),
+                or_(Session.owner_id == actor.id, Session.visibility == "shared",
+                    (Session.surface == chat_sharing.SURFACE) & chat_sharing.membership_filter(actor.id)),
             ).order_by(Session.updated_at.desc()).limit(100)
             if not deleted:
                 query = query.where(
@@ -391,7 +401,7 @@ class Database:
                             continue
                         await self.check_source_audience(db, session, actor)
                     else:
-                        await self.allowed_session(db, session.id, actor)
+                        await self.allowed_session(db, session.id, actor, access="viewer")
                 except HTTPException as error:
                     if error.status_code != 404:
                         raise
@@ -399,17 +409,18 @@ class Database:
                     visible.append(session)
             return visible
 
-    async def session(self, actor: User, session_id: str, *, metadata_only: bool = False) -> Session:
+    async def session(self, actor: User, session_id: str, *, metadata_only: bool = False,
+                      access: chat_sharing.Role = "owner") -> Session:
         await self.prefetch_session_audiences(actor, [session_id])
         async with self.sessions() as db:
-            return await self.allowed_session(db, session_id, actor, metadata_only=metadata_only)
+            return await self.allowed_session(db, session_id, actor, metadata_only=metadata_only, access=access)
 
     async def messages(self, actor: User, session_id: str, *, after: int = 0) -> list[dict[str, Any]]:
         from .message_sources import public_messages, source_view
 
         await self.prefetch_session_audiences(actor, [session_id])
         async with self.sessions() as db:
-            await self.allowed_session(db, session_id, actor, metadata_only=True)
+            await self.allowed_session(db, session_id, actor, metadata_only=True, access="viewer")
             rows = list((await db.scalars(select(Message).where(
                 Message.session_id == session_id, Message.id > after
             ).order_by(Message.id).limit(200))).all())
@@ -440,10 +451,14 @@ class Database:
                     files = [{"id": item.id, "name": item.name, "media_type": item.media_type, "size": item.size}
                              for file in source["files"] if (item := originals.get(file.get("upload_id")))]
                 author = authors.get(row.author_id or "")
+                author_name = author.display_name if author else None
+                if source and source.get("kind") == "bot":
+                    author_name = f"{source['bot_name']} · requested by {author_name or 'Former member'}"
                 result.append({
                     "id": row.id, "turn_id": row.turn_id, "role": row.role,
-                    "author_id": row.author_id, "author_name": author.display_name if author else None,
-                    "is_self": identities.get(row.author_id or "", False), "content": content,
+                    "author_id": row.author_id, "author_name": author_name,
+                    "is_self": (source or {}).get("kind") != "bot" and identities.get(row.author_id or "", False),
+                    "content": content,
                     "sent_as_goal": row.role == "user" and bool(
                         (source or {}).get("sent_as_goal") or (goal and row.turn_id == goal.source_turn_id)
                     ),
@@ -479,212 +494,10 @@ class Database:
             return await self.product_identity.personal_memory_owner(db, actor.id) == author_id
         return False
 
-    async def submit(
-        self, actor: User, session_id: str, body: NewMessage, *, db: AsyncSession | None = None,
-        swarm_generated: bool = False,
-        automation_generated: bool = False,
-        delegated_authority: DelegatedAuthority | None = None,
-        received_at: str | None = None,
-    ) -> Turn:
-        admitted_at = now()
-        body.validate_event(actor.id)
-        # Preserve transport receipts admitted before clarification replies
-        # acquired an explicit target.
-        fingerprint = hashlib.sha256(body.model_dump_json(
-            exclude={"reply_to"} if body.reply_to is None else None,
-        ).encode()).hexdigest()
-        if db is not None:
-            # Do not recover a conflicting receipt in an independent transaction.
-            # The caller must roll back/retry its complete occurrence admission.
-            return await self._submit(
-                actor, session_id, body, fingerprint, db=db, swarm_generated=swarm_generated,
-                automation_generated=automation_generated,
-                delegated_authority=delegated_authority,
-                received_at=received_at, admitted_at=admitted_at,
-            )
-        if swarm_generated or automation_generated or delegated_authority is not None:
-            raise ValueError("Generated input requires its admission transaction.")
-        try:
-            return await self._submit(
-                actor, session_id, body, fingerprint, received_at=received_at, admitted_at=admitted_at,
-            )
-        except IntegrityError:
-            # Two requests can race the first lookup. The database's unique identity decides.
-            async with self.sessions() as lookup:
-                await self.allowed_session(lookup, session_id, actor)
-                existing = await lookup.scalar(select(Turn).where(
-                    Turn.session_id == session_id, Turn.actor_id == actor.id,
-                    Turn.request_key == body.request_key,
-                ))
-                if existing and existing.request_fingerprint == fingerprint:
-                    provenance = await lookup.get(ProductAutomationTurn, existing.id)
-                    if provenance is None or provenance.origin_turn_id != existing.id:
-                        return existing
-            raise HTTPException(409, "A conflicting request was submitted.") from None
-
-    async def _submit(
-        self, actor: User, session_id: str, body: NewMessage, fingerprint: str,
-        *, db: AsyncSession | None = None, received_at: str | None = None,
-        swarm_generated: bool = False, admitted_at: str | None = None,
-        automation_generated: bool = False,
-        delegated_authority: DelegatedAuthority | None = None,
-    ) -> Turn:
-        if db is None and not swarm_generated and not automation_generated and delegated_authority is None:
-            await self.prefetch_session_audiences(actor, [session_id])
-        async with self._admission_session(db) as transaction:
-            product_grant = await self._actor_product_grant(transaction, actor)
-            # Account changes and admission must serialize across API/worker
-            # processes. An authorization check before this transaction can
-            # become stale while a scheduled or interactive request waits.
-            authorized = await transaction.scalar(update(User).where(
-                User.id == actor.id, User.enabled.is_(True), User.auth_version == actor.auth_version,
-            ).values(auth_version=User.auth_version).returning(User.id))
-            if authorized is None:
-                raise HTTPException(401, "Your access changed. Sign in again.")
-            mission = await self.swarms.admit(transaction, actor, session_id, body, generated=swarm_generated)
-            session = await (self.execution_session if swarm_generated or delegated_authority is not None
-                             else self.allowed_session)(transaction, session_id, actor)
-            locked = await transaction.scalar(update(Session).where(
-                Session.id == session_id, Session.deleted.is_(False),
-            ).values(revision=Session.revision + 1).returning(Session.id))
-            if locked is None:
-                raise HTTPException(404, "Conversation not found.")
-            await transaction.refresh(session)
-            await settle_failed_action_attempts(transaction, session_id)
-            existing = await transaction.scalar(select(Turn).where(
-                Turn.session_id == session_id, Turn.actor_id == actor.id,
-                Turn.request_key == body.request_key,
-            ))
-            if existing:
-                provenance = await transaction.get(ProductAutomationTurn, existing.id)
-                generated_origin = bool(provenance and provenance.origin_turn_id == existing.id)
-                if existing.request_fingerprint != fingerprint or generated_origin != automation_generated:
-                    raise HTTPException(409, "This request identity already belongs to another message.")
-                if self.product_authority_enabled:
-                    await self._check_product_turn(transaction, existing, product_grant)
-                return existing
-            model = body.model or session.model
-            if model not in self.settings.models:
-                raise HTTPException(422, "Choose an enabled model.")
-            context = delegated_authority.context if delegated_authority else await self.execution_context(transaction, session)
-            if automation_generated:
-                context = ExecutionContext("shared", "automation")
-            if context.surface == "slack" and body.connections and self.product_connections is None:
-                raise HTTPException(
-                    403, "Use a private web conversation for connected accounts. "
-                    "Slack account export policies are not configured."
-                )
-            from .skill_invocations import gateway_connection_ids
-            selections = list(dict.fromkeys([
-                *body.connections, *gateway_connection_ids(body.prompt),
-            ]))
-            grants = await self.resolve_grants(
-                transaction, actor.id, selections, shared_session=context.visibility == "shared",
-                surface=context.surface,
-            )
-            if delegated_authority is not None and grants != delegated_authority.grants:
-                raise PermissionError("Connection access changed before delegation.")
-            selected_ids = [grant.id for grant in grants]
-            proposed = RunScope(
-                session.id, "", actor.id, model, grants, session.visibility, session.surface
-            )
-            if session.workspace and session.workspace_scope != proposed.workspace_key:
-                raise HTTPException(
-                    409, "Select this computer's original account context, "
-                    "or start a new conversation for the changed accounts."
-                )
-            active = await transaction.get(Turn, session.active_turn) if session.active_turn else None
-            if body.reply_to is not None and (
-                active is None or active.id != body.reply_to or active.status != "waiting"
-            ):
-                raise HTTPException(409, "That question is no longer waiting. Review the current conversation.")
-            if active and active.status == "waiting" and (body.reply_to or body.mode == "asap"):
-                from .questions import can_reply_with_text, pending_questions, text_results
-                pending = pending_questions(self, active)
-                eligible = (
-                    not swarm_generated and not automation_generated and active.actor_id == actor.id
-                    and active.model == model and not body.attachments
-                    and set(json.loads(active.connections)) == set(selected_ids)
-                    and can_reply_with_text(pending)
-                )
-                if body.reply_to and not eligible:
-                    raise HTTPException(409, "Use the question form with the original model and account context.")
-                if eligible and pending is not None:
-                    return await self._resume(
-                        actor, session_id, active.id, body.request_key,
-                        text_results(pending, body.prompt), fingerprint,
-                        received_at=received_at, admitted_at=admitted_at, transaction=transaction, reply=body,
-                    )
-            turn_id = new_id()
-            turn = Turn(
-                id=turn_id, session_id=session_id, actor_id=actor.id,
-                request_key=body.request_key, request_fingerprint=fingerprint,
-                prompt=self.security.seal(body.prompt),
-                model=model, mode=body.mode, connections=json.dumps(selected_ids),
-                workflow_id=f"moyai-turn-{turn_id}",
-            )
-            if body.mode == "asap" and session.active_turn and not automation_generated:
-                active = await transaction.get(Turn, session.active_turn)
-                same_authority = True
-                if active and self.product_authority_enabled:
-                    binding = await transaction.get(ProductTurnAuthority, active.id)
-                    same_authority = bool(
-                        binding and product_grant and binding.actor_id == product_grant.user_id
-                        and binding.authority_version == product_grant.authority_version
-                    )
-                if (
-                    active and active.status == "running" and active.actor_id == actor.id
-                    and active.model == model
-                    and set(json.loads(active.connections)) == set(selected_ids)
-                    and same_authority
-                    and (self.product_drain is None or await self.product_drain.admit(transaction))
-                ):
-                    turn.parent_turn = active.id
-                    turn.status = "steering"
-            transaction.add(turn)
-            await transaction.flush()
-            if automation_generated:
-                transaction.add(ProductAutomationTurn(turn_id=turn.id, origin_turn_id=turn.id))
-            if turn.status == "steering":
-                await self._record_guidance(transaction, turn, session.revision)
-            from .performance import admission
-            admission(
-                transaction, turn, received_at or admitted_at or turn.created_at,
-                source="http" if received_at else "admission", surface=session.surface,
-            )
-            self._bind_product_grant(transaction, turn, product_grant)
-            await self.swarms.bind(transaction, mission, turn, generated=swarm_generated)
-            if not automation_generated:
-                await self.goals.bind(transaction, turn)
-            for position, image_id in enumerate(body.attachments):
-                # Reserve the upload's destination atomically before publishing
-                # it into a conversation, including concurrent first attachment.
-                image = await transaction.scalar(update(Upload).where(
-                    Upload.id == image_id, Upload.owner_id == actor.id,
-                    or_(Upload.session_id.is_(None), Upload.session_id == session_id),
-                ).values(session_id=session_id).returning(Upload.id))
-                if image is None:
-                    raise HTTPException(404, "A file is unavailable in this conversation.")
-                transaction.add(TurnImage(turn_id=turn.id, upload_id=image_id, position=position))
-            transaction.add(Message(
-                session_id=session_id, turn_id=turn_id, author_id=None if swarm_generated or automation_generated else actor.id,
-                role="system" if swarm_generated or automation_generated else "user", content=self.security.seal(body.authored_text),
-                identity=f"{'automation' if automation_generated else 'swarm' if swarm_generated else 'user'}:{turn_id}",
-            ))
-            from .message_sources import record_source
-            if not automation_generated:
-                await record_source(self, transaction, f"{'swarm' if swarm_generated else 'user'}:{turn_id}", body)
-            session.updated_at = now()
-            if session.title == "New conversation":
-                from .skill_mentions import display_text
-                authored = display_text(body.authored_text).strip()
-                session.title = authored.splitlines()[0][:100] if authored else "Attachment conversation"
-            session.model = model
-        return turn
-
     async def admit_automation(
         self, db: AsyncSession, *, grant: ProductGrant, title: str, prompt: str,
         model: str, request_key: str, connections: list[str] | None = None, session_id: str | None = None,
+        visibility: Literal["private", "shared"] = "shared",
     ) -> tuple[Session, Turn]:
         """Admit using the original owner grant in the caller's occurrence transaction.
 
@@ -713,27 +526,30 @@ class Database:
                 raise HTTPException(401, "The automation owner must be enrolled before enabling it.")
             cast(Any, actor).product_grant = grant
             if session_id:
-                session = await self.automation_session(db, actor.id, session_id)
+                session = await self.automation_session(db, actor.id, session_id, visibility=visibility)
             else:
                 session = await self.create_session(actor, NewSession(
-                    title=title, model=model, visibility="shared",
+                    title=title, model=model, visibility=visibility,
                 ), db=db)
                 session.surface = "automation"
-            turn = await self.submit(actor, session.id, NewMessage(
+            turn = await self.admission.submit(actor, session.id, NewMessage(
                 prompt=prompt, model=model, request_key=request_key, connections=connections or [],
             ), db=db, automation_generated=True)
             await db.flush()
             return session, turn
 
-    async def automation_session(self, db: AsyncSession, owner_id: str, session_id: str) -> Session:
+    async def automation_session(
+        self, db: AsyncSession, owner_id: str, session_id: str, *, visibility: str = "shared",
+    ) -> Session:
+        await self.responsibilities.ordinary_chat(db, session_id)
         session = await db.scalar(select(Session).where(Session.id == session_id).with_for_update())
         if (
             session is None or session.deleted or session.archived or session.owner_id != owner_id
-            or session.visibility != "shared" or session.surface != "web"
+            or visibility not in {"private", "shared"} or session.visibility != visibility or session.surface != "web"
             or await db.get(DelegatedSession, session_id) is not None
             or await db.get(SwarmMember, session_id) is not None
         ):
-            raise HTTPException(409, "Choose an active shared chat you own. Private, Slack and delegated chats cannot receive scheduled runs.")
+            raise HTTPException(409, "Choose an active web chat you own with the automation's visibility.")
         return session
 
     async def resolve_grants(
@@ -746,40 +562,66 @@ class Database:
             )
         if self.product_authority_enabled and ids:
             raise HTTPException(503, "Canonical product connections are not configured.")
-        return await self.native_grants(db, actor_id, ids, shared_session=shared_session)
+        return await self.native_grants(db, actor_id, ids, shared_session=shared_session, surface=surface)
 
     async def native_grants(
         self, db: AsyncSession, actor_id: str, ids: list[str], *, shared_session: bool = False,
-        kinds: frozenset[str] | None = None,
+        kinds: frozenset[str] | None = None, surface: str = "web",
     ) -> list[Grant]:
         """Resolve stored native grants on the caller's admission transaction."""
         grants: list[Grant] = []
         for connection_id in dict.fromkeys(ids):
             row = await db.get(Connection, connection_id)
+            policy = json.loads(row.policy) if row is not None else {}
+            owner = actor_id
+            if row is not None and policy.get("oauth"):
+                from .personal_oauth import connection_owner
+                owner = await connection_owner(self, db, actor_id, row.kind, surface)
             if (
-                row is None or not row.enabled or (not row.shared and row.owner_id != actor_id)
+                row is None or not row.enabled or (not row.shared and row.owner_id != owner)
                 or (kinds is not None and row.kind not in kinds)
                 or (row.kind == "litellm" and (row.shared or row.owner_id != actor_id))
             ):
                 raise HTTPException(403, "A selected connection is no longer available.")
-            if shared_session and not row.shared:
+            slack_github = surface == "slack" and row.kind == "github" and policy.get("oauth") and owner
+            if shared_session and not row.shared and not slack_github:
                 raise HTTPException(403, "Use a private conversation for a personal connection.")
+            if policy.get("oauth") and (
+                row.shared or owner is None or row.owner_id != owner
+                or await db.get(OAuthCredential, row.id) is None
+                or (
+                    surface == "automation" and row.kind not in {"gmail", "google_calendar"}
+                    and not (policy.get("use_proactively") and policy.get("attention_tools"))
+                )
+            ):
+                raise HTTPException(403, "This personal OAuth connection is unavailable.")
             grants.append(Grant(
                 id=row.id, kind=row.kind, revision=row.revision,
-                credential=row.credential, read_only=row.read_only, policy=json.loads(row.policy),
+                credential=row.credential, read_only=row.read_only, policy=policy,
             ))
         return grants
 
     async def execution_context(self, db: AsyncSession, session: Session, *, turn_id: str | None = None) -> ExecutionContext:
-        if turn_id and await db.get(ProductAutomationTurn, turn_id) is not None:
+        from .bot_execution_models import BotSession
+        if session.surface == chat_sharing.SURFACE:
+            return ExecutionContext("shared", "web")
+        if session.surface == "bot":
+            bot = await db.get(BotSession, session.id, populate_existing=True)
+            if bot is None or session.visibility != "private":
+                raise PermissionError("Bot execution requires persistent ownership.")
+            return ExecutionContext("bot", "bot")
+        automated = await db.get(ProductAutomationTurn, turn_id) if turn_id else None
+        if automated is not None:
             turn = await db.get(Turn, turn_id)
+            visibility = automated.visibility or "shared"
             if (
-                session.deleted or session.archived or session.visibility != "shared"
+                session.deleted or session.archived or session.visibility != visibility
+                or visibility not in {"private", "shared"}
                 or turn is None or session.owner_id != turn.actor_id
                 or session.surface not in {"web", "automation"}
             ):
-                raise PermissionError("Scheduled work requires its original shared chat.")
-            return ExecutionContext("shared", "automation")
+                raise PermissionError("Scheduled work requires its original chat visibility and owner.")
+            return ExecutionContext(cast(Literal["private", "shared"], visibility), "automation")
         return await session_context(self, db, session)
 
     async def human_origin(self, db: AsyncSession, scope: RunScope) -> str | None:
@@ -829,7 +671,21 @@ class Database:
 
     async def scope_grants(self, db: AsyncSession, scope: RunScope, session: Session) -> list[Grant]:
         """Resolve under persisted execution policy, never private-child presentation."""
+        turn = await db.get(Turn, scope.turn_id)
+        if turn is None or turn.session_id != session.id:
+            raise PermissionError("The execution's original turn is unavailable.")
+        bot = await self.bot_execution.authorize(db, turn, scope=scope)
+        if bot is not None:
+            return bot[1]
         context = await self.execution_context(db, session, turn_id=scope.turn_id)
+        if (
+            context.surface == "slack" and any(grant.policy.get("oauth") for grant in scope.grants)
+            and (
+                scope.delegation_depth or scope.delegation_generated or scope.swarm_id
+                or scope.goal_generation is not None or await self.human_origin(db, scope) is None
+            )
+        ):
+            raise PermissionError("Personal GitHub in Slack requires a direct request from its owner.")
         if scope.execution_context is not None and scope.execution_context != context:
             raise PermissionError("This execution's original policy context changed.")
         if context != ExecutionContext(session.visibility, session.surface):
@@ -856,7 +712,7 @@ class Database:
                 return []
             while len(claimed_turns) < limit:
                 before = len(claimed_turns)
-                candidates = (await db.scalars(select(Turn).join(
+                candidates = (await db.execute(select(Turn, Session.surface).join(
                     Session, Session.id == Turn.session_id
                 ).where(
                     Turn.status == "queued",
@@ -868,9 +724,17 @@ class Database:
                   .with_for_update(of=Session, skip_locked=True))).all()
                 if not candidates:
                     break
-                for turn in candidates:
+                for turn, surface in candidates:
                     if turn.session_id in claimed_sessions:
                         continue
+                    if surface == chat_sharing.SURFACE:
+                        chat = await db.get(Session, turn.session_id, options=SESSION_METADATA)
+                        assert chat is not None  # The joined session row is locked above.
+                        try:
+                            await chat_sharing.require(db, chat, turn.actor_id, "contributor", turn=turn)
+                        except HTTPException:
+                            turn.status, turn.finished_at, turn.error = "stopped", now(), "Chat permission changed before dispatch."
+                            continue
                     claimed = await db.scalar(update(Session).where(
                         Session.id == turn.session_id,
                         or_(Session.active_turn.is_(None), Session.active_turn == turn.id),
@@ -903,11 +767,13 @@ class Database:
             turn = await db.get(Turn, turn_id)
             if turn is None or turn.actor_id != actor.id:
                 raise HTTPException(404, "Message not found.")
+            await self.bot_execution.ordinary(db, turn.session_id)
+            await self.responsibilities.editable_input(db, turn)
             await self._check_product_turn(db, turn, actor_grant)
             await db.execute(update(Session).where(
                 Session.id == turn.session_id,
             ).values(revision=Session.revision + 1))
-            session = await self.allowed_session(db, turn.session_id, actor)
+            session = await self.allowed_session(db, turn.session_id, actor, access="contributor")
             await self.swarms.authorize(db, turn)
             await db.refresh(turn)
             if turn.status in {"steering", "signal_sent", "accepted"}:
@@ -973,132 +839,6 @@ class Database:
                 Turn.status.in_(["starting", "running", "saving"])
             ).order_by(Turn.created_at).limit(100))).all())
 
-    async def prepare(self, turn_id: str, *, picked_up_at: str | None = None) -> PreparedTurn:
-        picked_up_at = picked_up_at or now()
-        async with self.sessions.begin() as db:
-            turn = await db.get(Turn, turn_id)
-            if turn is None:
-                raise ValueError("Unknown turn.")
-            actor = await db.get(User, turn.actor_id)
-            if actor is None or not actor.enabled:
-                raise PermissionError("The requester no longer has access.")
-            product_grant = await self._saved_product_grant(db, turn)
-            if self.product_authority_enabled:
-                try:
-                    # Source lock precedes native row locks, as in admission.
-                    await self._identity().authorize_admission(db, product_grant)
-                except HTTPException as error:
-                    if error.status_code in {401, 403}:
-                        raise PermissionError("The task's admitted product authority was revoked.") from error
-                    raise
-                locked_actor = await db.scalar(update(User).where(
-                    User.id == actor.id, User.enabled.is_(True), User.auth_version == actor.auth_version,
-                ).values(auth_version=User.auth_version).returning(User.id))
-                if locked_actor is None:
-                    raise PermissionError("The requester changed before preparation.")
-                cast(Any, actor).product_grant = product_grant
-            session = await self.execution_session(db, turn.session_id, actor)
-            member = await self.swarms.authorize(db, turn)
-            delegation = await db.get(DelegatedSession, session.id)
-            generated_delegation = await db.get(DelegatedTurn, turn.id) if delegation else None
-            locked = await db.scalar(update(Session).where(
-                Session.id == turn.session_id, Session.active_turn == turn.id,
-                Session.deleted.is_(False), Session.status.in_(["queued", "running"]),
-            ).values(revision=Session.revision + 1).returning(Session.id))
-            if locked is None:
-                raise PermissionError("This turn is no longer authorized to execute.")
-            await db.refresh(turn)
-            await db.refresh(session)
-            if session.active_turn != turn.id or turn.status not in ("starting", "running"):
-                raise PermissionError("This turn is no longer authorized to execute.")
-            context = await self.execution_context(db, session, turn_id=turn.id)
-            grants = await self.resolve_grants(
-                db, actor.id, json.loads(turn.connections), shared_session=context.visibility == "shared",
-                surface=context.surface,
-            )
-            scope = RunScope(
-                session.id, turn.id, actor.id, turn.model, grants, session.visibility,
-                "automation" if context.surface == "automation" else session.surface,
-                product_grant=product_grant,
-                swarm_id=member.mission_id if member else None,
-                swarm_name=member.name if member else None,
-                delegation_depth=delegation.depth if delegation else 0,
-                delegation_generated=generated_delegation is not None,
-                execution_context=context if delegation or context.surface == "automation" else None,
-            )
-            goal = await self.goals.authorize(db, turn)
-            if goal is not None:
-                scope.goal_generation = goal.generation
-            if scope.delegation_generated and delegation is not None:
-                inherited = (await saved_authority(self, db, delegation)).grants
-                if inherited != grants:
-                    raise PermissionError("The delegated task's original account permissions changed.")
-                grants = scope.grants = inherited
-            if context.surface == "slack" and grants and self.product_connections is None:
-                raise PermissionError("Connected accounts are not enabled for Slack delivery.")
-            if session.workspace and session.workspace_scope != scope.workspace_key:
-                raise PermissionError(
-                    "This computer belongs to a different account context. "
-                    "Start a new conversation for the changed account selection."
-                )
-            if turn.preparation:
-                prepared = TypeAdapter(PreparedTurn).validate_json(self.security.unseal(turn.preparation))
-                if self.product_authority_enabled and prepared.scope.product_grant != product_grant:
-                    raise PermissionError("The prepared task's original product authority changed.")
-                if [(g.id, g.revision) for g in prepared.scope.grants] != [
-                    (g.id, g.revision) for g in grants
-                ]:
-                    raise PermissionError("Connection access changed during preparation.")
-                if delegation or context.surface == "automation":
-                    prepared.scope.execution_context = context
-                return prepared
-            if turn.deferred_results:
-                from .delegation import resumed_agents
-                scope.background_agents = list(await resumed_agents(self, db, scope))
-                scope.background_delegation = bool(scope.background_agents)
-            conversation = None
-            if (
-                session.last_actor_id == actor.id and session.last_model == turn.model
-                and session.last_grants == grant_fingerprint(grants)
-                and session.conversation
-            ):
-                conversation = self.security.unseal(session.conversation).decode()
-            elif session.conversation:
-                from .message_sources import public_messages
-
-                public = list(await db.scalars(select(Message).where(
-                    Message.session_id == session.id, Message.turn_id != turn.id,
-                    Message.created_at < turn.created_at,
-                ).order_by(Message.id)))
-                projected = await public_messages(self, db, public)
-                history = []
-                for message in public:
-                    content, _ = projected[message.id]
-                    if message.role == "assistant":
-                        history.append(ModelResponse(parts=[TextPart(content=content)]))
-                    else:
-                        history.append(ModelRequest(parts=[UserPromptPart(
-                            content=f"Earlier public message by {message.author_id}:\n{content}"
-                        )], metadata={"moyai_public_turn": message.turn_id}))
-                conversation = ConversationTypeAdapter.dump_json(
-                    Conversation(messages=history, conversation_id=scope.conversation_id)
-                ).decode()
-            turn.status = "running"
-            turn.accepted_at = turn.accepted_at or now()
-            session.status = "running"
-            prepared = PreparedTurn(
-                scope=scope,
-                prompt=self.security.unseal(turn.prompt).decode(),
-                conversation=conversation,
-                workspace=json.loads(session.workspace) if session.workspace else None,
-                deferred_results=json.loads(self.security.unseal(turn.deferred_results))
-                if turn.deferred_results else None,
-            )
-            turn.preparation = self.security.seal(TypeAdapter(PreparedTurn).dump_json(prepared))
-            from .performance import evidence
-            db.add(Event(**evidence(session.id, turn.id, "worker", picked_up_at)))
-            return prepared
-
     async def authorize_scope(
         self, scope: RunScope, *, input_id: str | None = None, db: AsyncSession | None = None,
     ) -> list[Grant]:
@@ -1115,7 +855,9 @@ class Database:
             cast(Any, actor).product_grant = scope.product_grant
             await self.swarms.authorize(db, turn, scope=scope)
             await self.goals.authorize(db, turn)
-            session = await self.execution_session(db, scope.session_id, actor)
+            await self.responsibilities.authorize(db, turn, scope=scope)
+            await self.dots.authorize(db, turn, scope=scope)
+            session = await self.execution_session(db, scope.session_id, actor, turn=turn)
             if (
                 session.active_turn != turn.id or session.status != "running" or turn.status != "running"
                 or turn.actor_id != actor.id or turn.session_id != session.id
@@ -1128,7 +870,27 @@ class Database:
                 pending = await self.latest_guidance(db, turn.id)
                 if pending and pending != input_id:
                     raise GuidanceChanged("New guidance arrived before this action was dispatched.")
+            if scope.guest is not None:
+                await self.guests.authorize(db, scope)
             return current
+
+    async def fence_scope(
+        self, db: AsyncSession, scope: RunScope, *, input_id: str | None = None,
+    ) -> None:
+        """Serialize dispatch with Stop, then recheck all live authority.
+
+        The no-op update is also a write fence in SQLite, where SELECT FOR
+        UPDATE does not lock rows. Keep external I/O outside this transaction.
+        """
+        await self.authorize_scope(scope, db=db)
+        live = await db.scalar(update(Session).where(
+            Session.id == scope.session_id, Session.active_turn == scope.turn_id,
+            Session.status == "running", Session.deleted.is_(False),
+        ).values(status=Session.status).returning(Session.id))
+        db.expire_all()
+        await self.authorize_scope(scope, input_id=input_id, db=db)
+        if live is None:
+            raise PermissionError("This execution has been stopped or superseded.")
 
     @staticmethod
     def guidance_order():
@@ -1146,6 +908,13 @@ class Database:
         ).limit(1))
 
     async def save_workspace_reference(self, scope: RunScope, reference: dict[str, Any]) -> None:
+        if scope.guest is not None:
+            # A guest operation may observe its recorded computer. Only the
+            # trusted lifecycle can allocate or replace that computer.
+            recorded = await self.guests.workspace(scope)
+            if reference != {"provider": recorded.provider, "id": recorded.id}:
+                raise PermissionError("A guest operation cannot change its session computer.")
+            return
         await self.authorize_scope(scope)
         async with self.sessions.begin() as db:
             await db.execute(update(Session).where(
@@ -1190,31 +959,35 @@ class Database:
             return None  # Durable native Stop dispatch reconciles every member.
         async with self._admission_session(None) as db:
             session = await self.allowed_session(db, session_id, actor)
-            if not await self.same_person(db, actor, session.owner_id) and actor.role != "admin":
+            bot = await self.bot_execution.require_session(db, actor, session_id)
+            if bot is None and not await self.same_person(db, actor, session.owner_id) and actor.role != "admin":
                 raise HTTPException(403, "Only the conversation owner or an administrator can stop it.")
-            workflow_id = None
-            if session.active_turn:
-                turn = await db.get(Turn, session.active_turn)
-                if turn:
-                    workflow_id = turn.workflow_id
-            await db.execute(update(Session).where(
-                Session.id == session_id
-            ).values(status="stopped"))
-            goal = await db.get(Goal, session_id, populate_existing=True)
-            if goal is not None and goal.status == "active":
-                self.goals.change(goal, "paused", "Paused by Stop.")
-            await db.execute(update(Turn).where(
-                Turn.session_id == session_id,
-                Turn.status.in_(["queued", "starting", "running", "waiting", "steering",
-                                 "signal_sent", "accepted"]),
-            ).values(status="stopped", finished_at=now()))
-            # Keep ownership until execution/cleanup acknowledges Stop; don't admit competing work.
-            return workflow_id
+            return await self._stop_in(db, session)
+
+    async def _stop_in(self, db: AsyncSession, session: Session) -> str | None:
+        """Persist Stop after the caller authorizes its web or signed source."""
+        workflow_id = None
+        if session.active_turn:
+            turn = await db.get(Turn, session.active_turn)
+            if turn:
+                workflow_id = turn.workflow_id
+        await db.execute(update(Session).where(Session.id == session.id).values(status="stopped"))
+        goal = await db.get(Goal, session.id, populate_existing=True)
+        if goal is not None and goal.status == "active":
+            self.goals.change(goal, "paused", "Paused by Stop.")
+        await db.execute(update(Turn).where(
+            Turn.session_id == session.id,
+            Turn.status.in_(["queued", "starting", "running", "waiting", "steering", "signal_sent", "accepted"]),
+        ).values(status="stopped", finished_at=now()))
+        # Execution/cleanup retains ownership until it acknowledges Stop.
+        return workflow_id
 
     async def delete_session(self, actor: User, session_id: str) -> None:
         """Hide a session and fence work atomically; the existing Stop dispatcher cancels execution."""
         await self.prefetch_session_audiences(actor, [session_id])
         async with self._admission_session(None) as db:
+            await self.bot_execution.ordinary(db, session_id)
+            await self.responsibilities.ordinary_chat(db, session_id)
             member = await self.swarms.member(db, session_id)
             # Keep the mission-before-session lock order and commit the deletion
             # together with its team-wide attention fence.
@@ -1236,22 +1009,28 @@ class Database:
                 await self.swarms.stop_in(
                     db, mission, "attention", "A team conversation was deleted. Restore it before resuming.",
                 )
-            session.deleted = True
-            goal = await db.get(Goal, session_id, populate_existing=True)
-            if goal is not None and goal.status == "active":
-                self.goals.change(goal, "paused", "The conversation was deleted.")
-            session.updated_at = now()
-            # An answer already being saved retains its confirmed outcome.
-            if session.status != "saving":
-                session.status = "stopped"
-            await db.execute(update(Turn).where(
-                Turn.session_id == session_id,
-                Turn.status.in_(["queued", "starting", "running", "waiting", "steering", "signal_sent", "accepted"]),
-            ).values(status="stopped", finished_at=now()))
+            await self._delete_session_in(db, session)
+
+    async def _delete_session_in(self, db: AsyncSession, session: Session) -> None:
+        """Authorized caller holds the session lock; Stop retains execution ownership."""
+        session.deleted = True
+        goal = await db.get(Goal, session.id, populate_existing=True)
+        if goal is not None and goal.status == "active":
+            self.goals.change(goal, "paused", "The conversation was deleted.")
+        session.updated_at = now()
+        # An answer already being saved retains its confirmed outcome.
+        if session.status != "saving":
+            session.status = "stopped"
+        await db.execute(update(Turn).where(
+            Turn.session_id == session.id,
+            Turn.status.in_(["queued", "starting", "running", "waiting", "steering", "signal_sent", "accepted"]),
+        ).values(status="stopped", finished_at=now()))
 
     async def restore_session(self, actor: User, session_id: str) -> None:
         await self.prefetch_session_audiences(actor, [session_id], deleted=True)
         async with self.sessions.begin() as db:
+            await self.bot_execution.ordinary(db, session_id)
+            await self.responsibilities.ordinary_chat(db, session_id)
             owned = await db.get(Session, session_id)
             if owned is None or not await self.same_person(db, actor, owned.owner_id):
                 raise HTTPException(404, "Conversation not found.")
@@ -1276,6 +1055,8 @@ class Database:
         await self.answers.stopped(turn_id, conversation)
 
     async def pending_steering(self) -> list[tuple[Turn, Turn]]:
+        from .guest_models import GuestExecution
+
         async with self.sessions() as db:
             cutoff = (datetime.now(UTC) - timedelta(seconds=5)).isoformat()
             children = await db.scalars(select(Turn).where(or_(
@@ -1283,7 +1064,10 @@ class Database:
                 and_(Turn.status == "signal_sent", or_(
                     Turn.accepted_at.is_(None), Turn.accepted_at < cutoff,
                 )),
-            )).order_by(
+            ), ~select(GuestExecution.id).where(
+                GuestExecution.turn_id == Turn.parent_turn, GuestExecution.retired_at.is_(None),
+                GuestExecution.expires_at > now(),
+            ).exists()).order_by(
                 self.guidance_order().asc().nulls_first(), Turn.created_at, Turn.id,
             ).limit(100))
             result = []
@@ -1343,9 +1127,13 @@ class Database:
                 turn.parent_turn = None
                 turn.accepted_at = None
             else:
-                turn.status = "accepted"
-                turn.enqueue_id = enqueue_id
-                turn.accepted_at = now()
+                self.mark_steering_accepted(turn, enqueue_id)
+
+    @staticmethod
+    def mark_steering_accepted(turn: Turn, enqueue_id: str) -> None:
+        turn.status = "accepted"
+        turn.enqueue_id = enqueue_id
+        turn.accepted_at = now()
 
     async def _fence_steering(self, db: AsyncSession, turn_id: str) -> Turn | None:
         """Session before Turn, matching admission, promotion, Stop and settlement."""
@@ -1360,6 +1148,7 @@ class Database:
     async def resume(
         self, actor: User, session_id: str, previous_id: str,
         request_key: str, results: dict[str, Any], *, received_at: str | None = None,
+        reviewed_bot_decisions: dict[str, bool] | None = None,
     ) -> Turn:
         admitted_at = now()
         fingerprint = hashlib.sha256(json.dumps(
@@ -1368,13 +1157,13 @@ class Database:
         try:
             return await self._resume(
                 actor, session_id, previous_id, request_key, results, fingerprint,
-                received_at=received_at, admitted_at=admitted_at,
+                received_at=received_at, admitted_at=admitted_at, reviewed_bot_decisions=reviewed_bot_decisions,
             )
         except (IntegrityError, HTTPException) as error:
             if isinstance(error, HTTPException) and error.status_code != 409:
                 raise
             async with self.sessions() as db:
-                await self.allowed_session(db, session_id, actor)
+                await self.allowed_session(db, session_id, actor, access="contributor")
                 existing = await db.scalar(select(Turn).where(
                     Turn.session_id == session_id, Turn.actor_id == actor.id, Turn.request_key == request_key
                 ))
@@ -1389,17 +1178,38 @@ class Database:
         request_key: str, results: dict[str, Any], fingerprint: str,
         *, received_at: str | None = None, admitted_at: str | None = None,
         transaction: AsyncSession | None = None, reply: NewMessage | None = None,
+        bot_control: BotSlackResume | None = None,
+        peer_control: BotPeerResume | None = None, reviewed_bot_decisions: dict[str, bool] | None = None,
     ) -> Turn:
+        if bot_control is not None and peer_control is not None:
+            raise PermissionError("A response must have exactly one input source.")
         if transaction is None:
             await self.prefetch_session_audiences(actor, [session_id])
         async with self._admission_session(transaction) as db:
+            if await self.responsibilities.worker_session(db, session_id):
+                raise HTTPException(409, "Responsibility evidence reviews cannot be resumed as conversations.")
             product_grant = await self._actor_product_grant(db, actor)
             locked_actor = await db.scalar(update(User).where(
                 User.id == actor.id, User.enabled.is_(True), User.auth_version == actor.auth_version,
             ).values(auth_version=User.auth_version).returning(User.id))
             if locked_actor is None:
                 raise HTTPException(401, "Your access changed. Sign in again.")
-            session = await self.allowed_session(db, session_id, actor)
+            if bot_control is not None:
+                from .bot_slack_controls import BotSlackControls
+                if transaction is None:
+                    raise PermissionError("Slack controls must commit with their signed input.")
+                session = await BotSlackControls(self).resume_session(
+                    db, bot_control, actor, session_id, previous_id, request_key, results, reply,
+                )
+            elif peer_control is not None:
+                from .bot_peer_responses import BotPeerResponses
+                if transaction is None or reply is not None:
+                    raise PermissionError("Peer responses must commit with their verified human input.")
+                session = await BotPeerResponses(self).resume_session(
+                    db, peer_control, actor, session_id, previous_id, results,
+                )
+            else:
+                session = await self.allowed_session(db, session_id, actor, access="contributor")
             existing = await db.scalar(select(Turn).where(
                 Turn.session_id == session_id, Turn.actor_id == actor.id, Turn.request_key == request_key
             ))
@@ -1409,9 +1219,18 @@ class Database:
                 await self._check_product_turn(db, existing, product_grant)
                 return existing
             previous = await db.get(Turn, previous_id)
+            parked = False
+            if session.surface == "bot" and previous is not None and session.active_turn != previous.id:
+                from .bot_questions import parked_question
+                parked = bool(await db.scalar(select(Turn.id).where(
+                    Turn.id == previous_id, parked_question(),
+                )))
+            membership = None
+            if session.surface == chat_sharing.SURFACE and previous is not None:
+                membership = await chat_sharing.require(db, session, actor.id, "contributor", turn=previous)
             if (
                 previous is None or previous.actor_id != actor.id or previous.session_id != session.id
-                or previous.status != "waiting" or session.active_turn != previous.id
+                or previous.status != "waiting" or (session.active_turn != previous.id and not parked)
                 or previous.preparation is None
             ):
                 raise HTTPException(409, "The pending request changed.")
@@ -1432,6 +1251,26 @@ class Database:
                 (g.id, g.revision) for g in original.scope.grants
             ]:
                 raise HTTPException(403, "Access changed while waiting. This approval cannot restore it.")
+            from .bot_account_contracts import ACCOUNT_TOOL
+            from .questions import pending_questions
+            pending = pending_questions(self, previous)
+            if pending and any(call.tool_name == ACCOUNT_TOOL for call in pending.calls):
+                raise HTTPException(409, "Use the account review controls to decide this request.")
+            from .bot_creation_proposals import apply_decisions
+            creation_outcome = await apply_decisions(
+                self, db, actor, session, previous, original.scope, results, reviewed_bot_decisions,
+            )
+            if parked:
+                if bot_control is not None or peer_control is not None:
+                    raise HTTPException(409, "Answer this question in its original web chat.")
+                from .bot_questions import answer
+                return await answer(
+                    self, db, actor, session, previous, request_key, results, fingerprint,
+                    reply=reply, received_at=received_at, creation_outcome=creation_outcome,
+                )
+            bot_input = await self.bot_execution.continuation(
+                db, previous, session, source="approval", request_key=request_key, fingerprint=fingerprint,
+            )
             turn_id = new_id()
             turn = Turn(
                 id=turn_id, session_id=session.id, actor_id=actor.id,
@@ -1449,12 +1288,27 @@ class Database:
             await handoff_login_control(self, db, actor, previous, results)
             db.add(turn)
             await db.flush()
+            if membership is not None:
+                db.add(chat_sharing.ChatTurnMembership(turn_id=turn.id, revision=membership.revision))
             from .performance import admission
             admission(
                 db, turn, received_at or admitted_at or turn.created_at,
                 source="http" if received_at else "admission", surface=session.surface,
             )
             self._bind_product_grant(db, turn, product_grant)
+            if bot_input is not None:
+                await self.bot_execution.bind(db, turn, bot_input)
+            if self.product_authority_enabled:
+                from .product_slack_models import SlackWebTurn
+                source = await db.get(SlackWebTurn, previous.id)
+                raw = getattr(actor, "slack_web_grant", None)
+                if raw is None and source is not None:
+                    raw = ProductGrant(source.requester_id, source.authority_version)
+                if raw is not None:
+                    await self._identity().authorize_admission(db, raw)
+                    db.add(SlackWebTurn(
+                        turn_id=turn.id, requester_id=raw.user_id, authority_version=raw.authority_version,
+                    ))
             if reply is not None:
                 db.add(Message(
                     session_id=session.id, turn_id=turn.id, author_id=actor.id,
@@ -1479,6 +1333,8 @@ class Database:
                 ]
                 await bind_background_resume(self, db, previous, turn, original.scope)
             if automated is not None:
-                db.add(ProductAutomationTurn(turn_id=turn.id, origin_turn_id=automated.origin_turn_id))
+                db.add(ProductAutomationTurn(
+                    turn_id=turn.id, origin_turn_id=automated.origin_turn_id, visibility=automated.visibility,
+                ))
             previous.status = "resumed"
             return turn

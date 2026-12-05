@@ -23,9 +23,8 @@ from sqlalchemy import and_, case, column, false, func, or_, select, table
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import aliased
 
-from .database import SESSION_METADATA
 from .delegation_models import DelegatedSession
-from .models import Message, Session, SessionPreference, SessionRead, Turn, User
+from .models import ChatMembership, Message, Session, SessionPreference, SessionRead, Turn, User
 from .product_files import routes as file_routes
 from .product_history import (
     MAX_MESSAGE_CHARS,
@@ -173,6 +172,17 @@ class ProductReadService:
         if current.auth_version != reader.user.auth_version:
             raise HTTPException(401, "Your session expired.")
 
+    def my_identity(self, reader: Reader, value):
+        """Navigation attribution only; every result still passes its live audience check."""
+        matches = value == reader.user.id
+        schema = getattr(self.identity, "schema", None)
+        if schema and reader.principal is not None and reader.principal.individual:
+            users = table("users", column("id"), column("kind"), column("linked_user_id"), schema=schema)
+            matches = or_(matches, value.in_(select(users.c.id).where(
+                users.c.kind == "slack", users.c.linked_user_id == reader.user.id,
+            )))
+        return matches
+
     def private_candidate(self, reader: Reader, session=Session):
         """SQL candidates only; native_recheck validates the live identity link/audience."""
         private = reader.principal is None or reader.principal.individual
@@ -188,9 +198,18 @@ class ProductReadService:
         child = select(delegation.session_id).where(delegation.session_id == session.id).exists()
         return or_(ownership if private else false(), and_(child, or_(ownership, linked)))
 
-    def visible(self, reader: Reader, *, deleted: bool = False):
-        access = or_(self.private_candidate(reader), Session.visibility == "shared")
-        clauses = [Session.deleted.is_(deleted), access]
+    def visible(self, reader: Reader, *, deleted: bool = False, include_bots: bool = False):
+        from .chat_sharing import SURFACE, membership_filter
+        from .responsibilities import ordinary_session
+        access = or_(self.private_candidate(reader), Session.visibility == "shared",
+                     (Session.surface == SURFACE) & membership_filter(reader.user.id))
+        # Bot history lives in Bots. An explicit detail read may be a shared
+        # bot user's deep link; native_recheck still verifies its live use ACL.
+        if include_bots and not deleted:
+            access = or_(access, Session.surface == "bot")
+        clauses = [Session.deleted.is_(deleted), access, ordinary_session()]
+        if not include_bots:
+            clauses.append(Session.surface != "bot")
         if not deleted:
             root = aliased(Session)
             membership = select(SwarmMember.session_id).where(SwarmMember.session_id == Session.id)
@@ -206,8 +225,9 @@ class ProductReadService:
     def native_query(self, reader: Reader):
         preference = and_(SessionPreference.session_id == Session.id, SessionPreference.user_id == reader.user.id)
         read = and_(SessionRead.session_id == Session.id, SessionRead.user_id == reader.user.id)
+        owned = self.my_identity(reader, Session.owner_id)
         participated = select(Turn.id).where(
-            Turn.session_id == Session.id, Turn.actor_id == reader.user.id,
+            Turn.session_id == Session.id, self.my_identity(reader, Turn.actor_id),
         ).exists()
         unread = select(Message.id).where(
             Message.session_id == Session.id, Message.id > SessionRead.message_id,
@@ -222,16 +242,19 @@ class ProductReadService:
             Session.status, Session.active_turn, Session.archived, Session.deleted, Session.created_at,
             Session.updated_at, SessionPreference.pinned, SessionPreference.folder,
             SessionRead.unread.label("marked_unread"), unread.label("new_messages"),
-            or_(Session.owner_id == reader.user.id, self.private_candidate(reader)).label("created_by_me"),
-            (and_(Session.owner_id != reader.user.id, participated)).label("participated"),
+            ChatMembership.role.label("member_role"),
+            owned.label("created_by_me"),
+            and_(~owned, participated).label("participated"),
             parent.id.label("parent_session_id"),
         ).outerjoin(SessionPreference, preference).outerjoin(SessionRead, read).outerjoin(
+            ChatMembership, and_(ChatMembership.session_id == Session.id, ChatMembership.user_id == reader.user.id),
+        ).outerjoin(
             DelegatedSession, DelegatedSession.session_id == Session.id,
         ).outerjoin(parent, and_(
             parent.id == DelegatedSession.parent_session_id, parent.deleted.is_(False), parent_access,
         ))
         if self.continuations is not None:
-            from .product_continuation_models import ProductContinuation
+            from .continuations.product_continuation_models import ProductContinuation
             query = query.add_columns(ProductContinuation.source_session_id).outerjoin(
                 ProductContinuation, and_(
                     ProductContinuation.native_session_id == Session.id,
@@ -258,7 +281,6 @@ class ProductReadService:
                                   memberships.c.owner_id == folders.c.owner_id),
             ).where(memberships.c.run_id == original, memberships.c.owner_id == reader.user.id).limit(1).scalar_subquery()
             linked = select(users.c.id).where(users.c.kind == "slack", users.c.linked_user_id == reader.user.id)
-            owned = or_(Session.owner_id == reader.user.id, Session.owner_id.in_(linked))
             old_participation = select(old_messages.c.run_id).join(
                 roots, roots.c.run_id == old_messages.c.run_id,
             ).where(
@@ -284,19 +306,31 @@ class ProductReadService:
         view = dict(row)
         marked = view.pop("marked_unread")
         new_messages = view.pop("new_messages")
+        member_role = view.pop("member_role")
         view.setdefault("parent_session_id", None)
         view.update({
             "source_format": "moyai-native-v1", "execution_engine": "pydantic-v1",
             "read_only": False, "pinned": bool(view["pinned"]), "folder": view["folder"] or "",
             "unread": bool(marked or new_messages), "workspace": None, "save_warning": None,
             "capabilities": {
-                "read": not view["deleted"], "continue": not view["deleted"],
-                "rename": not view["deleted"], "move": not view["deleted"], "pin": not view["deleted"],
+                "read": not view["deleted"], "continue": not view["deleted"] and view["surface"] != "bot",
+                "rename": not view["deleted"] and view["surface"] != "bot",
+                "move": not view["deleted"] and view["surface"] != "bot",
+                "pin": not view["deleted"] and view["surface"] != "bot",
             },
         })
+        if view["surface"] == "restricted_web":
+            view.update(surface="web", visibility="restricted")
+            owner = bool(view["created_by_me"]) and not view["deleted"]
+            view["capabilities"]["rename"] = owner
+            view["capabilities"]["continue"] = owner or (member_role == "contributor" and not view["deleted"])
         return sourced(view, "native")
 
-    async def native_recheck(self, reader: Reader, ids: list[str], *, deleted: bool = False) -> set[str]:
+    async def native_recheck(
+        self, reader: Reader, ids: list[str], *, deleted: bool = False, include_bots: bool = False,
+    ) -> set[str]:
+        from .database import SESSION_METADATA
+
         await self.current(reader)
         await self.runtime.database.prefetch_session_audiences(reader.user, ids, deleted=deleted)
         mapped: dict[str, str] = {}
@@ -310,7 +344,7 @@ class ProductReadService:
                 DelegatedSession, DelegatedSession.session_id == Session.id,
             ).outerjoin(
                 member, member.session_id == Session.id,
-            ).where(self.visible(reader, deleted=deleted), Session.id.in_(ids)))).mappings().all()
+            ).where(self.visible(reader, deleted=deleted, include_bots=include_bots), Session.id.in_(ids)))).mappings().all()
             valid = {row["id"] for row in rows}
             for row in rows:
                 # Ordinary web sessions have no inherited/provider audience.
@@ -327,13 +361,13 @@ class ProductReadService:
                             raise HTTPException(404, "Conversation not found.")
                         await self.runtime.database.check_source_audience(db, session, reader.user, metadata_only=True)
                     else:
-                        await self.runtime.database.allowed_session(db, session_id, reader.user, metadata_only=True)
+                        await self.runtime.database.allowed_session(db, session_id, reader.user, metadata_only=True, access="viewer")
                 except HTTPException as error:
                     if error.status_code != 404:
                         raise
                     valid.discard(session_id)
             if self.continuations and self.history and reader.principal and not deleted:
-                from .product_continuation_models import ProductContinuation
+                from .continuations.product_continuation_models import ProductContinuation
                 mapped = dict((await db.execute(select(
                     ProductContinuation.native_session_id, ProductContinuation.source_session_id,
                 ).where(
@@ -414,7 +448,7 @@ class ProductReadService:
                         continue
                     try:
                         try:
-                            await self.runtime.database.allowed_session(db, row["session_id"], reader.user)
+                            await self.runtime.database.allowed_session(db, row["session_id"], reader.user, access="viewer")
                         except HTTPException as error:
                             if error.status_code != 404:
                                 raise
@@ -437,7 +471,7 @@ class ProductReadService:
                 candidates.update({r["id"]: self.native_view(r) | {"match": matches[r["id"]]} for r in rows})
         historical_limited = False
         if self.continuations and self.history and reader.principal:
-            from .product_continuation_models import ProductContinuation
+            from .continuations.product_continuation_models import ProductContinuation
             earlier = await self.history.search(reader.principal, query, limit=MAX_PAGE, continued_only=True)
             historical_limited = earlier["has_more"]
             async with self.runtime.database.sessions() as db:
@@ -666,13 +700,13 @@ class ProductReadService:
             async with self.runtime.database.sessions() as db:
                 await prepare_history_query(db)
                 row = (await db.execute(self.native_query(reader).where(
-                    self.visible(reader), Session.id == run_id,
+                    self.visible(reader, include_bots=True), Session.id == run_id,
                 ))).mappings().first()
-            if row is None or run_id not in await self.native_recheck(reader, [run_id]):
+            if row is None or run_id not in await self.native_recheck(reader, [run_id], include_bots=True):
                 raise HTTPException(404, "Conversation not found.")
             result = {"session": self.native_view(row)}
             async with self.runtime.database.sessions() as db:
-                result["session"]["can_manage"] = await self.runtime.database.same_person(db, reader.user, row["owner_id"])
+                result["session"]["can_manage"] = row["surface"] != "bot" and await self.runtime.database.same_person(db, reader.user, row["owner_id"])
                 result["session"]["capabilities"]["rename"] = result["session"]["can_manage"]
         await self.current(reader)
         return result
@@ -759,7 +793,7 @@ def routes(runtime: Runtime, actor) -> APIRouter:
     if service.history is not None:
         router.include_router(legacy_routes(service.history))
     if service.continuations is not None:
-        from .product_continuation_routes import continuation_routes
+        from .continuations.product_continuation_routes import continuation_routes
         router.include_router(continuation_routes(runtime, reader))
     if service.files is not None:
         router.include_router(file_routes(service.files))

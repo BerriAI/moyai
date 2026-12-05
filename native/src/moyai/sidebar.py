@@ -105,7 +105,7 @@ def routes(runtime, actor) -> APIRouter:
     async def read_session(session_id: str, body: ReadThrough, user: User = Depends(actor)) -> SessionReadResult:
         async with runtime.database.sessions.begin() as db:
             await lock_sidebar(db, user.id)
-            await runtime.database.allowed_session(db, session_id, user)
+            await runtime.database.allowed_session(db, session_id, user, access="viewer")
             latest = await db.scalar(select(func.max(Message.id)).where(Message.session_id == session_id)) or 0
             row = await db.get(SessionRead, (user.id, session_id))
             if row is None:

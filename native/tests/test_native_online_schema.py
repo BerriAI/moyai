@@ -28,6 +28,45 @@ from moyai.native_online_schema import (
 )
 from moyai.product_schema import (
     AUTOMATION_CHAT_SCHEMA_VERSION,
+    BOT_ACCESS_REQUEST_SCHEMA_VERSION,
+    BOT_AUTOMATION_POLICY_SCHEMA_VERSION,
+    BOT_EXECUTION_SCHEMA_VERSION,
+    BOT_INBOX_SCHEMA_VERSION,
+    BOT_MODELS_SCHEMA_VERSION,
+    BOT_PEER_REQUEST_SCHEMA_VERSION,
+    BOT_PEER_SCHEMA_VERSION,
+    BOT_PROMISE_SCHEMA_VERSION,
+    BOT_RESOURCE_SCHEMA_VERSION,
+    BOT_SCHEMA_VERSION,
+    BOT_SHARED_COORDINATOR_SCHEMA_VERSION,
+    BOT_SHARED_MEMORY_SCHEMA_VERSION,
+    BOT_SLACK_EXECUTION_SCHEMA_VERSION,
+    BOT_SLACK_RUNTIME_SCHEMA_VERSION,
+    BOT_SLACK_SCHEMA_VERSION,
+    BOT_TASK_ASSIGNEE_SCHEMA_VERSION,
+    BOT_TASK_SCHEMA_VERSION,
+    BOT_TEMPLATE_SCHEMA_VERSION,
+    BOT_USAGE_SCHEMA_VERSION,
+    CHAT_SHARING_SCHEMA_VERSION,
+    DOT_CALENDAR_WATCH_SCHEMA_VERSION,
+    DOT_CANONICAL_ITEM_SCHEMA_VERSION,
+    DOT_DISCOVERY_SCHEMA_VERSION,
+    DOT_GMAIL_WATCH_SCHEMA_VERSION,
+    DOT_SLACK_SCHEMA_VERSION,
+    DOT_SYNC_PROBE_SCHEMA_VERSION,
+    GATEWAY_LOGIN_SCHEMA_VERSION,
+    GUEST_EXECUTION_SCHEMA_VERSION,
+    GUEST_NAMESPACE_SCHEMA_VERSION,
+    OAUTH_AUTHORIZATION_SCHEMA_VERSION,
+    PERSONAL_DOT_SCHEMA_VERSION,
+    PERSONAL_OAUTH_SCHEMA_VERSION,
+    PRIVATE_AUTOMATION_SCHEMA_VERSION,
+    RECOVERY_RESULTS_SCHEMA_VERSION,
+    RESPONSIBILITY_SCHEMA_VERSION,
+    RESPONSIBILITY_WORKFLOW_SCHEMA_VERSION,
+    SKILL_LEARNING_SCHEMA_VERSION,
+    SLACK_APPS_SCHEMA_VERSION,
+    SLACK_WEB_SCHEMA_VERSION,
     _manifest,
     application_metadata,
     migrate_product_schema,
@@ -76,7 +115,7 @@ def test_frozen_expansion_matches_the_real_v22_tables_and_indexes():
 async def test_automation_chat_expansion_preserves_history_and_matches_offline_schema(product_database, before):
     product = product_database
     await migrate_product_schema(product.source, schema=product.schema, source_schema="moyai", version=before)
-    value = plan("moyai", product.schema, "native-online-test", from_version=before)
+    value = plan("moyai", product.schema, "native-online-test", from_version=before, to_version=AUTOMATION_CHAT_SCHEMA_VERSION)
     assert value["to_version"] == AUTOMATION_CHAT_SCHEMA_VERSION
     frozen = _metadata(product.schema, version=AUTOMATION_CHAT_SCHEMA_VERSION)
     actual = application_metadata(product.schema, version=AUTOMATION_CHAT_SCHEMA_VERSION)
@@ -106,6 +145,252 @@ async def test_automation_chat_expansion_preserves_history_and_matches_offline_s
         )).fetchone() == (0,)
     await verify_product_schema(product.source, schema=product.schema, version=before)
     await verify_product_schema(product.source, schema=product.schema, version=AUTOMATION_CHAT_SCHEMA_VERSION)
+
+
+async def test_private_automation_expansion_preserves_existing_shared_turns_and_receipts(product_database):
+    from sqlalchemy import text
+
+    from moyai.automations.product_automation_models import ProductAutomationTurn
+    from moyai.models import Session, Turn, User
+
+    product = product_database
+    await migrate_product_schema(
+        product.source, schema=product.schema, source_schema="moyai", version=AUTOMATION_CHAT_SCHEMA_VERSION,
+    )
+    async with product.database.sessions.begin() as db:
+        user = User(username="schedule-owner", display_name="Owner", password="synthetic")
+        db.add(user)
+        await db.flush()
+        session = Session(owner_id=user.id, model="test")
+        db.add(session)
+        await db.flush()
+        turn = Turn(session_id=session.id, actor_id=user.id, request_key="before-private",
+                    request_fingerprint="a" * 64, prompt="Old shared schedule", model="test",
+                    workflow_id="old-shared-schedule")
+        db.add(turn)
+        await db.flush()
+        turn_id = turn.id
+        await db.execute(text(
+            f'INSERT INTO "{product.schema}".moyai_product_automation_turns (turn_id,origin_turn_id) VALUES (:id,:id)'
+        ), {"id": turn_id})
+    value = plan("moyai", product.schema, "private-automation-test", from_version=AUTOMATION_CHAT_SCHEMA_VERSION,
+                 to_version=PRIVATE_AUTOMATION_SCHEMA_VERSION)
+    assert value["to_version"] == PRIVATE_AUTOMATION_SCHEMA_VERSION
+    with psycopg.connect(product.settings.postgres_url, autocommit=True) as connection:
+        receipts = sql.Identifier(product.schema, "moyai_app_schema_versions")
+        original = connection.execute(sql.SQL("SELECT * FROM {}").format(receipts)).fetchall()
+        assert apply(connection, value, guard=lambda _: None)["status"] == "applied"
+        assert apply(connection, value, guard=lambda _: None)["status"] == "already_applied"
+        assert set(original) <= set(connection.execute(sql.SQL("SELECT * FROM {}").format(receipts)).fetchall())
+    await verify_product_schema(product.source, schema=product.schema, version=PRIVATE_AUTOMATION_SCHEMA_VERSION)
+    async with product.database.sessions() as db:
+        provenance = await db.get(ProductAutomationTurn, turn_id)
+        assert provenance.visibility is None and provenance.origin_turn_id == turn_id
+        context = await product.database.execution_context(db, await db.get(Session, session.id), turn_id=turn_id)
+        assert context.visibility == "shared" and context.surface == "automation"
+    assert _manifest(_metadata(product.schema, version=PRIVATE_AUTOMATION_SCHEMA_VERSION)) == _manifest(
+        application_metadata(product.schema, version=PRIVATE_AUTOMATION_SCHEMA_VERSION),
+    )
+
+
+async def test_slack_web_expansion_preserves_existing_receipts(product_database):
+    product = product_database
+    await migrate_product_schema(
+        product.source, schema=product.schema, source_schema="moyai", version=PRIVATE_AUTOMATION_SCHEMA_VERSION,
+    )
+    value = plan("moyai", product.schema, "native-online-test", from_version=PRIVATE_AUTOMATION_SCHEMA_VERSION,
+                 to_version=SLACK_WEB_SCHEMA_VERSION)
+    assert value["to_version"] == SLACK_WEB_SCHEMA_VERSION
+    frozen = _metadata(product.schema, version=SLACK_WEB_SCHEMA_VERSION)
+    actual = application_metadata(product.schema, version=SLACK_WEB_SCHEMA_VERSION)
+    assert _manifest(frozen) == _manifest(actual) and _indexes(frozen) == _indexes(actual)
+    with psycopg.connect(product.settings.postgres_url, autocommit=True) as connection:
+        receipts = sql.Identifier(product.schema, "moyai_app_schema_versions")
+        original = connection.execute(sql.SQL("SELECT * FROM {}").format(receipts)).fetchall()
+        assert apply(connection, value, guard=lambda _: None)["status"] == "applied"
+        assert apply(connection, value, guard=lambda _: None)["status"] == "already_applied"
+        assert set(original) <= set(connection.execute(sql.SQL("SELECT * FROM {}").format(receipts)).fetchall())
+    await verify_product_schema(product.source, schema=product.schema, version=SLACK_WEB_SCHEMA_VERSION)
+
+
+@pytest.mark.parametrize("before,target", [
+    (SLACK_WEB_SCHEMA_VERSION, SKILL_LEARNING_SCHEMA_VERSION),
+    (SKILL_LEARNING_SCHEMA_VERSION, PERSONAL_OAUTH_SCHEMA_VERSION),
+    (PERSONAL_OAUTH_SCHEMA_VERSION, RESPONSIBILITY_SCHEMA_VERSION),
+    (RESPONSIBILITY_SCHEMA_VERSION, RESPONSIBILITY_WORKFLOW_SCHEMA_VERSION),
+    (RESPONSIBILITY_WORKFLOW_SCHEMA_VERSION, PERSONAL_DOT_SCHEMA_VERSION),
+    (DOT_DISCOVERY_SCHEMA_VERSION, DOT_SLACK_SCHEMA_VERSION),
+    (DOT_SLACK_SCHEMA_VERSION, SLACK_APPS_SCHEMA_VERSION),
+    (SLACK_APPS_SCHEMA_VERSION, OAUTH_AUTHORIZATION_SCHEMA_VERSION),
+    (OAUTH_AUTHORIZATION_SCHEMA_VERSION, DOT_CANONICAL_ITEM_SCHEMA_VERSION),
+    (DOT_CANONICAL_ITEM_SCHEMA_VERSION, DOT_SYNC_PROBE_SCHEMA_VERSION),
+    (DOT_SYNC_PROBE_SCHEMA_VERSION, BOT_SCHEMA_VERSION),
+    (BOT_SCHEMA_VERSION, BOT_RESOURCE_SCHEMA_VERSION),
+    (BOT_RESOURCE_SCHEMA_VERSION, BOT_EXECUTION_SCHEMA_VERSION),
+    (BOT_EXECUTION_SCHEMA_VERSION, BOT_SLACK_SCHEMA_VERSION),
+    (BOT_SLACK_SCHEMA_VERSION, BOT_SLACK_EXECUTION_SCHEMA_VERSION),
+    (BOT_SLACK_EXECUTION_SCHEMA_VERSION, BOT_SLACK_RUNTIME_SCHEMA_VERSION),
+    (BOT_SLACK_RUNTIME_SCHEMA_VERSION, BOT_MODELS_SCHEMA_VERSION),
+    (BOT_MODELS_SCHEMA_VERSION, BOT_USAGE_SCHEMA_VERSION),
+    (BOT_USAGE_SCHEMA_VERSION, BOT_INBOX_SCHEMA_VERSION),
+    (BOT_INBOX_SCHEMA_VERSION, DOT_CALENDAR_WATCH_SCHEMA_VERSION),
+    (DOT_CALENDAR_WATCH_SCHEMA_VERSION, DOT_GMAIL_WATCH_SCHEMA_VERSION),
+    (DOT_GMAIL_WATCH_SCHEMA_VERSION, BOT_ACCESS_REQUEST_SCHEMA_VERSION),
+    (BOT_ACCESS_REQUEST_SCHEMA_VERSION, BOT_PEER_SCHEMA_VERSION),
+    (BOT_PEER_SCHEMA_VERSION, BOT_PEER_REQUEST_SCHEMA_VERSION),
+    (BOT_PEER_REQUEST_SCHEMA_VERSION, BOT_TEMPLATE_SCHEMA_VERSION),
+    (BOT_TEMPLATE_SCHEMA_VERSION, BOT_SHARED_MEMORY_SCHEMA_VERSION),
+    (BOT_SHARED_MEMORY_SCHEMA_VERSION, BOT_SHARED_COORDINATOR_SCHEMA_VERSION),
+    (BOT_AUTOMATION_POLICY_SCHEMA_VERSION, BOT_TASK_SCHEMA_VERSION),
+    (BOT_TASK_SCHEMA_VERSION, BOT_PROMISE_SCHEMA_VERSION),
+    (BOT_PROMISE_SCHEMA_VERSION, BOT_TASK_ASSIGNEE_SCHEMA_VERSION),
+    (BOT_TASK_ASSIGNEE_SCHEMA_VERSION, CHAT_SHARING_SCHEMA_VERSION),
+    (CHAT_SHARING_SCHEMA_VERSION, RECOVERY_RESULTS_SCHEMA_VERSION),
+    (RECOVERY_RESULTS_SCHEMA_VERSION, GUEST_EXECUTION_SCHEMA_VERSION),
+    (GUEST_EXECUTION_SCHEMA_VERSION, GATEWAY_LOGIN_SCHEMA_VERSION),
+    (GATEWAY_LOGIN_SCHEMA_VERSION, GUEST_NAMESPACE_SCHEMA_VERSION),
+])
+async def test_latest_expansions_match_runtime_and_preserve_receipts(product_database, before, target):
+    product = product_database
+    await migrate_product_schema(
+        product.source, schema=product.schema, source_schema="moyai", version=before,
+    )
+    value = plan("moyai", product.schema, "native-online-test", from_version=before, to_version=target)
+    assert value["to_version"] == target
+    frozen = _metadata(product.schema, version=target)
+    actual = application_metadata(product.schema, version=target)
+    assert _manifest(frozen) == _manifest(actual) and _indexes(frozen) == _indexes(actual)
+    with psycopg.connect(product.settings.postgres_url, autocommit=True) as connection:
+        receipts = sql.Identifier(product.schema, "moyai_app_schema_versions")
+        original = connection.execute(sql.SQL("SELECT * FROM {}").format(receipts)).fetchall()
+        assert apply(connection, value, guard=lambda _: None)["status"] == "applied"
+        assert apply(connection, value, guard=lambda _: None)["status"] == "already_applied"
+        assert set(original) <= set(connection.execute(sql.SQL("SELECT * FROM {}").format(receipts)).fetchall())
+    await verify_product_schema(product.source, schema=product.schema, version=target)
+
+
+@pytest.mark.parametrize("migration", ["online", "offline"])
+async def test_dot_sync_probe_preserves_legacy_discovery_rows_and_encrypted_plans(product_database, migration):
+    from uuid import uuid4
+
+    from sqlalchemy import text
+
+    from moyai.automations.product_automation_models import ProductAutomationBinding
+    from moyai.dot_models import DotAttentionTurn, DotDiscoveryTurn
+    from moyai.models import Session, Turn, User
+
+    product = product_database
+    await migrate_product_schema(
+        product.source, schema=product.schema, source_schema="moyai", version=DOT_CANONICAL_ITEM_SCHEMA_VERSION,
+    )
+    sources = product.database.security.seal("[]")
+    snapshot = product.database.security.seal('{"legacy":"completed-research"}')
+    turn_ids = []
+    async with product.database.sessions.begin() as db:
+        user = User(username="probe-owner", display_name="Owner", password="synthetic")
+        db.add(user)
+        await db.flush()
+        session = Session(owner_id=user.id, model="test")
+        binding = ProductAutomationBinding(
+            id=uuid4().hex, owner_id=user.id, authority_version="a" * 64,
+            source_revision=1, definition_digest="b" * 64,
+        )
+        db.add_all([session, binding])
+        await db.flush()
+        for index in range(3):
+            turn = Turn(
+                session_id=session.id, actor_id=user.id, request_key=f"legacy-probe-{index}",
+                request_fingerprint="c" * 64, prompt="synthetic", model="test",
+                workflow_id=f"legacy-probe-{index}",
+            )
+            db.add(turn)
+            await db.flush()
+            turn_ids.append(turn.id)
+            db.add(DotAttentionTurn(
+                turn_id=turn.id, automation_id=binding.id, generation=1,
+                destination_session_id=session.id, grants_key="d" * 64,
+            ))
+            await db.flush()
+            if index < 2:
+                # Exercise an actual v35 writer, which knows nothing about sync_probe.
+                await db.execute(text(
+                    f'INSERT INTO "{product.schema}".moyai_dot_discovery_turns (turn_id,snapshot,sources) '
+                    "VALUES (:id,:snapshot,:sources)"
+                ), {"id": turn.id, "snapshot": snapshot if index == 0 else None, "sources": sources})
+
+    value = plan(
+        "moyai", product.schema, "dot-sync-probe-test",
+        from_version=DOT_CANONICAL_ITEM_SCHEMA_VERSION, to_version=DOT_SYNC_PROBE_SCHEMA_VERSION,
+    )
+    with psycopg.connect(product.settings.postgres_url, autocommit=True) as connection:
+        receipt_table = sql.Identifier(product.schema, "moyai_app_schema_versions")
+        discovery_table = sql.Identifier(product.schema, "moyai_dot_discovery_turns")
+        old_receipts = connection.execute(sql.SQL("SELECT * FROM {}").format(receipt_table)).fetchall()
+        old_rows = connection.execute(sql.SQL("SELECT turn_id,snapshot,sources FROM {} ORDER BY turn_id").format(
+            discovery_table,
+        )).fetchall()
+        if migration == "online":
+            calls = 0
+
+            def fail_after_ddl(_):
+                nonlocal calls
+                calls += 1
+                if calls == 2:
+                    raise OnlineSchemaError("test_probe_guard_changed")
+
+            with pytest.raises(OnlineSchemaError, match="test_probe_guard_changed"):
+                apply(connection, value, guard=fail_after_ddl)
+            assert inspect(connection, value)["status"] == "planned"
+            assert apply(connection, value, guard=lambda _: None)["status"] == "applied"
+        else:
+            assert await migrate_product_schema(
+                product.source, schema=product.schema, source_schema="moyai", version=DOT_SYNC_PROBE_SCHEMA_VERSION,
+            ) == DOT_SYNC_PROBE_SCHEMA_VERSION
+        current_receipts = connection.execute(sql.SQL("SELECT * FROM {}").format(receipt_table)).fetchall()
+        assert set(old_receipts) <= set(current_receipts)
+        assert {row[0] for row in current_receipts} - {row[0] for row in old_receipts} == {
+            DOT_SYNC_PROBE_SCHEMA_VERSION,
+        }
+        assert connection.execute(sql.SQL(
+            "SELECT turn_id,snapshot,sources,sync_probe FROM {} ORDER BY turn_id"
+        ).format(discovery_table)).fetchall() == [(*row, None) for row in old_rows]
+        assert connection.execute(
+            "SELECT data_type,is_nullable,column_default FROM information_schema.columns "
+            "WHERE table_schema=%s AND table_name='moyai_dot_discovery_turns' AND column_name='sync_probe'",
+            (product.schema,),
+        ).fetchone() == ("text", "YES", None)
+        # An older writer can still insert after expansion, without a fake baseline.
+        connection.execute(sql.SQL(
+            "INSERT INTO {} (turn_id,snapshot,sources) VALUES (%s,NULL,%s)"
+        ).format(discovery_table), (turn_ids[2], sources))
+
+    payload = '{"candidate_cursor":"synthetic-candidate","accepted":false}'
+    encrypted = product.database.security.seal(payload)
+    async with product.database.sessions.begin() as db:
+        for identity in turn_ids:
+            row = await db.get(DotDiscoveryTurn, identity)
+            assert row is not None and row.sync_probe is None
+        row = await db.get(DotDiscoveryTurn, turn_ids[0])
+        assert row is not None
+        row.sync_probe = encrypted
+
+    if migration == "online":
+        with psycopg.connect(product.settings.postgres_url, autocommit=True) as connection:
+            assert apply(connection, value, guard=lambda _: None)["status"] == "already_applied"
+    else:
+        await migrate_product_schema(
+            product.source, schema=product.schema, source_schema="moyai", version=DOT_SYNC_PROBE_SCHEMA_VERSION,
+        )
+    for version in (DOT_CANONICAL_ITEM_SCHEMA_VERSION, DOT_SYNC_PROBE_SCHEMA_VERSION):
+        await verify_product_schema(product.source, schema=product.schema, version=version)
+    async with product.database.sessions() as db:
+        row = await db.get(DotDiscoveryTurn, turn_ids[0])
+        assert row is not None and row.sync_probe == encrypted and row.sync_probe != payload
+        assert product.database.security.unseal(row.sync_probe).decode() == payload
+        assert row.snapshot == snapshot and row.sources == sources
+        for identity in turn_ids[1:]:
+            row = await db.get(DotDiscoveryTurn, identity)
+            assert row is not None and row.sync_probe is None and row.sources == sources
 
 
 @pytest.mark.parametrize("change", ["sql", "digest", "prefix", "schema", "queue", "extra"])

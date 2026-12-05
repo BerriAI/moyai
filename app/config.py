@@ -21,7 +21,10 @@ MODEL_CATALOG: dict[str, str] = {
 }
 
 
-class Settings(BaseSettings):
+from .kubernetes_sandbox_config import KubernetesSandboxConfig
+
+
+class Settings(KubernetesSandboxConfig):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore", hide_input_in_errors=True)
 
     @classmethod
@@ -192,15 +195,44 @@ class Settings(BaseSettings):
                 'WORKSPACE_ACCESS_CLIENT_SECRET': self.cloudflare_access_client_secret}
 
     def person_login_enabled(self) -> bool:
-        return self.google_enabled() or self.okta_enabled() or self.cloudflare_access_login
+        return (self.google_enabled() or self.okta_enabled() or self.entra_enabled() or self.moyai_gateway_login
+                or self.cloudflare_access_login)
 
     workspace_password: str = ""
     workspace_member_password: str = ""
     password_login_enabled: bool = True
     google_client_id: str = ""
     google_client_secret: str = ""
+    google_apps_client_id: str = ""
+    google_apps_client_secret: str = Field(default="", repr=False)
     google_allowed_domains: str = ""
     google_admin_emails: str = ""
+    entra_tenant_id: str = ""
+    entra_client_id: str = ""
+    entra_client_secret: str = Field(default="", repr=False)
+
+    @model_validator(mode="after")
+    def entra_configuration(self):
+        from uuid import UUID
+        values = (self.entra_tenant_id, self.entra_client_id, self.entra_client_secret)
+        if any(values):
+            if not all(values):
+                raise ValueError("Set ENTRA_TENANT_ID, ENTRA_CLIENT_ID and ENTRA_CLIENT_SECRET together.")
+            try:
+                for value in values[:2]:
+                    if str(UUID(value)) != value.lower():
+                        raise ValueError
+            except ValueError:
+                raise ValueError("Use the directory tenant ID and application client ID from the Web registration.") from None
+        return self
+
+    @property
+    def entra_issuer(self) -> str:
+        return f"https://login.microsoftonline.com/{self.entra_tenant_id.lower()}/v2.0"
+
+    def entra_enabled(self) -> bool:
+        return bool(self.entra_tenant_id and self.entra_client_id and self.entra_client_secret)
+
     okta_issuer: str = ""
     okta_client_id: str = ""
     okta_client_secret: str = Field(default="", repr=False)
@@ -227,6 +259,7 @@ class Settings(BaseSettings):
     encryption_key: str = ""
     litellm_api_base: str = ""
     litellm_api_key: str = ""
+    moyai_gateway_login: bool = False
     moyai_customer_org_alias: str = Field(default="", max_length=200, pattern=r"^[\x20-\x7E]*$")
     litellm_spend_recovery_enabled: bool = True
     model_context_limits: dict[str, ModelContextLimits] = Field(default_factory=dict)
@@ -245,7 +278,7 @@ class Settings(BaseSettings):
     memory_review_backfill_limit: int = Field(default=50, ge=0, le=200)
     skill_learning_enabled: bool = True
     skill_learning_model: str = Field(default='', max_length=200)
-    skill_learning_idle_seconds: float = Field(default=60, ge=0, le=3600)
+    skill_learning_idle_seconds: float = Field(default=30, ge=0, le=3600)
     skill_learning_timeout_seconds: float = Field(default=60, ge=1, le=180)
     audio_transcription_model: str = "gpt-transcribe"
     audio_transcription_prompt: str = Field(default="", max_length=800)
@@ -276,7 +309,7 @@ class Settings(BaseSettings):
     agent_harness: str = 'deepagents-temporal'
     # Exact saved model IDs; other gateway/provider combinations must opt in.
     native_web_search_models: list[str] = Field(default_factory=lambda: [ASTRA])
-    sandbox_provider: Literal['modal', 'substrate', 'lambda'] = 'modal'
+    sandbox_provider: Literal['modal', 'substrate', 'lambda', 'kubernetes'] = 'modal'
     lambda_region: str = 'us-east-1'
     lambda_image: str = ''
     lambda_image_version: str = ''
@@ -338,9 +371,18 @@ class Settings(BaseSettings):
     gitlab_allow_loopback_http: bool = False
     linear_client_id: str = ""
     linear_client_secret: str = ""
+    github_client_id: str = ""
+    github_client_secret: str = ""
+    # Personal user access uses a classic OAuth App, independently of the
+    # installation-based GitHub App used by organization automation.
+    github_oauth_client_id: str = ""
+    github_oauth_client_secret: str = Field(default="", repr=False)
     slack_client_id: str = ""
     slack_client_secret: str = ""
     slack_signing_secret: str = ""
+    slack_dot_client_id: str = ""
+    slack_dot_client_secret: str = Field(default="", repr=False)
+    slack_dot_signing_secret: str = Field(default="", repr=False)
     slack_bot_enabled: bool = False
     slack_thread_chat_enabled: bool = True
     slack_dm_enabled: bool = True
@@ -627,6 +669,11 @@ class Settings(BaseSettings):
         return value
 
     def missing_sandbox(self, provider=None) -> list[str]:
+        if (provider or self.sandbox_provider) == "kubernetes":
+            required = {"KUBERNETES_SANDBOX_IMAGE": self.kubernetes_image,
+                        "KUBERNETES_SANDBOX_NAMESPACE": self.kubernetes_namespace,
+                        "OBJECT_STORAGE_BUCKET": self.object_storage_bucket}
+            return [key for key, value in required.items() if not value]
         if (provider or self.sandbox_provider) == 'lambda':
             required = {'LAMBDA_REGION': self.lambda_region, 'LAMBDA_IMAGE': self.lambda_image,
                         'LAMBDA_IMAGE_VERSION': self.lambda_image_version,

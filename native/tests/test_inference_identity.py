@@ -1,7 +1,20 @@
+from hashlib import sha256
+
 import httpx2
 import pytest
 
-from moyai.inference_identity import attribute_request
+from moyai.inference_identity import attribute_request, openai_user_id
+
+
+def test_openai_user_id_preserves_ids_through_64_characters():
+    for actor_id in ("google:123", "a" * 64):
+        assert openai_user_id(actor_id) == actor_id
+
+
+def test_openai_user_id_hashes_the_whole_long_id():
+    prefix = "a" * 64
+    for actor_id in (prefix + "1", prefix + "2", "litellm:" + "界" * 101):
+        assert openai_user_id(actor_id) == sha256(actor_id.encode("utf-8")).hexdigest()
 
 
 @pytest.mark.parametrize("organization", ["", "  ", "moyai", " moyai "])

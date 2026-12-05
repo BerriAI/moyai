@@ -2,6 +2,49 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "type": "object",
   "properties": {
+    "maintenance": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "name": {
+          "type": "string",
+          "maxLength": 63,
+          "pattern": "^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+        },
+        "operation": {
+          "enum": ["", "apply-upgrade", "recover-setup", "verify-checkpoint"]
+        },
+        "manifest": {"type": "string"},
+        "recipe": {"enum": ["", "source", "target"]},
+        "deadlineSeconds": {"type": "integer", "minimum": 1, "maximum": 86400}
+      }
+    },
+    "application": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "enum": [
+            "singlePod",
+            "externalFleets"
+          ]
+        },
+        "fleetIngress": {
+          "type": "string"
+        },
+        "labels": {
+          "$ref": "#/definitions/labelMap"
+        },
+        "suspended": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "mode",
+        "fleetIngress"
+      ],
+      "additionalProperties": false
+    },
     "publicUrl": {
       "type": "string",
       "pattern": "^https?://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9_-]+)*/?$"
@@ -31,6 +74,17 @@
       "type": "string",
       "minLength": 1
     },
+    "lambdaGuest": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "supervisorSecret": {
+          "type": "string",
+          "maxLength": 253,
+          "pattern": "^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
+        }
+      }
+    },
     "databaseSecret": {
       "type": "string",
       "minLength": 1
@@ -38,8 +92,25 @@
     "postgresql": {
       "type": "object",
       "properties": {
+        "maxConnections": {
+          "type": "integer",
+          "minimum": 20,
+          "maximum": 2000
+        },
         "enabled": {
           "type": "boolean"
+        },
+        "labels": {
+          "$ref": "#/definitions/labelMap"
+        },
+        "nodeSelector": {
+          "$ref": "#/definitions/labelMap"
+        },
+        "tolerations": {
+          "$ref": "#/definitions/tolerations"
+        },
+        "affinity": {
+          "$ref": "#/definitions/affinity"
         }
       }
     },
@@ -63,12 +134,170 @@
         "namespace": {
           "type": "string",
           "minLength": 1
+        },
+        "labels": {
+          "$ref": "#/definitions/labelMap"
+        },
+        "nodeSelector": {
+          "$ref": "#/definitions/labelMap"
+        },
+        "tolerations": {
+          "$ref": "#/definitions/tolerations"
+        },
+        "affinity": {
+          "$ref": "#/definitions/affinity"
+        },
+        "persistence": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": false,
+          "required": [
+            "host",
+            "port",
+            "database",
+            "visibilityDatabase",
+            "user",
+            "passwordSecretRef",
+            "tls"
+          ],
+          "properties": {
+            "host": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 253,
+              "pattern": "^[a-zA-Z0-9]([-a-zA-Z0-9]*[a-zA-Z0-9])?(\\.[a-zA-Z0-9]([-a-zA-Z0-9]*[a-zA-Z0-9])?)*$"
+            },
+            "port": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 65535
+            },
+            "database": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 63
+            },
+            "visibilityDatabase": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 63
+            },
+            "user": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 63,
+              "pattern": "^[^\u0000]+$"
+            },
+            "passwordSecretRef": {
+              "$ref": "#/definitions/secretRef"
+            },
+            "tls": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "caSecretRef"
+              ],
+              "properties": {
+                "caSecretRef": {
+                  "$ref": "#/definitions/secretRef"
+                }
+              }
+            }
+          }
         }
       }
     },
     "brokerUrl": {
       "type": "string",
       "pattern": "^$|^https?://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9_-]+)*/?$"
+    },
+    "kubernetesSandbox": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "namespace": {
+          "type": "string",
+          "pattern": "^$|^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$"
+        },
+        "createNamespace": {
+          "type": "boolean"
+        },
+        "externalFleet": {
+          "type": "string",
+          "pattern": "^$|^[a-z][a-z0-9_-]{0,63}$"
+        },
+        "image": {
+          "type": "string"
+        },
+        "architecture": {
+          "enum": [
+            "amd64",
+            "arm64"
+          ]
+        },
+        "cpu": {
+          "enum": [
+            2,
+            4,
+            8,
+            16,
+            32,
+            64
+          ]
+        },
+        "memoryGiB": {
+          "type": "integer",
+          "minimum": 4,
+          "maximum": 512
+        },
+        "maxActive": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10000
+        },
+        "idleTimeoutSeconds": {
+          "type": "integer",
+          "minimum": 60,
+          "maximum": 86400
+        },
+        "lifetimeSeconds": {
+          "type": "integer",
+          "minimum": 60,
+          "maximum": 86400
+        },
+        "startupTimeoutSeconds": {
+          "type": "integer",
+          "minimum": 30,
+          "maximum": 600
+        },
+        "checkpointPrefix": {
+          "type": "string",
+          "pattern": "^$|^[A-Za-z0-9_-]+(/[A-Za-z0-9_-]+)*$"
+        },
+        "extraEgress": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        }
+      }
+    },
+    "commonLabels": {
+      "$ref": "#/definitions/labelMap"
+    },
+    "nodeSelector": {
+      "$ref": "#/definitions/labelMap"
+    },
+    "tolerations": {
+      "$ref": "#/definitions/tolerations"
+    },
+    "affinity": {
+      "$ref": "#/definitions/affinity"
     }
   },
   "required": [
@@ -77,5 +306,83 @@
     "installationId",
     "runtimeSecret",
     "databaseSecret"
-  ]
+  ],
+  "definitions": {
+    "labelMap": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string",
+        "maxLength": 63,
+        "pattern": "^$|^[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$"
+      }
+    },
+    "tolerations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "operator": {
+            "enum": [
+              "Exists",
+              "Equal"
+            ]
+          },
+          "value": {
+            "type": "string"
+          },
+          "effect": {
+            "enum": [
+              "",
+              "NoSchedule",
+              "PreferNoSchedule",
+              "NoExecute"
+            ]
+          },
+          "tolerationSeconds": {
+            "type": "integer"
+          }
+        }
+      }
+    },
+    "affinity": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "nodeAffinity": {
+          "type": "object"
+        },
+        "podAffinity": {
+          "type": "object"
+        },
+        "podAntiAffinity": {
+          "type": "object"
+        }
+      }
+    },
+    "secretRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "key"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "maxLength": 253,
+          "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
+        },
+        "key": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 253,
+          "pattern": "^[-._a-zA-Z0-9]+$"
+        }
+      }
+    }
+  }
 }

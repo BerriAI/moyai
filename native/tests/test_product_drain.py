@@ -4,37 +4,22 @@ from __future__ import annotations
 
 import asyncio
 import os
-import shutil
-from contextlib import asynccontextmanager
-from pathlib import Path
 from types import SimpleNamespace
 
 import asyncpg
 import pytest
 import pytest_asyncio
 import test_product_authority as authority_fixtures
-from pydantic_ai.capabilities import LocalWorkspace
-from pydantic_ai.durable_exec.temporal import PydanticAIPlugin
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import create_async_engine
-from temporalio.client import WorkflowExecutionStatus
-from temporalio.testing import WorkflowEnvironment
-from temporalio.worker import Replayer
 
 from moyai.contracts import NewMessage, NewSession
 from moyai.inference_usage import InferenceUsage
 from moyai.models import Effect, Session, Turn, User, now
 from moyai.product_drain import ProductDrainError, ProductDrainService
 from moyai.product_drain_models import ProductDrainReceipt, ProductDrainState
-from moyai.product_identity import ProductIdentityAdapter
 from moyai.product_inference import ProductInferenceRequest
 from moyai.product_role_authority import ProductOwnershipLost, ProductRoleAuthority
-from moyai.runtime import Runtime
-from moyai.storage import encrypted_converter
-from moyai.stores import NativeStores
-from moyai.worker import make_worker
-from moyai.worker_capacity import ActivityCapacity
-from moyai.workflow import TurnWorkflow
 
 pytestmark = pytest.mark.skipif(
     not os.getenv("MOYAI_TEST_POSTGRES"), reason="Disposable local PostgreSQL required.",
@@ -171,7 +156,7 @@ async def test_checkpoint_retirement_requires_same_pause_and_saved_work(drain):
     with pytest.raises(ProductDrainError, match="pause changed"):
         await service.require_checkpoint_retirement("other")
     session = await drain.product.database.create_session(drain.product.actor, NewSession())
-    turn = await drain.product.database.submit(
+    turn = await drain.product.database.admission.submit(
         drain.product.actor, session.id, NewMessage(prompt="queued work", request_key="queued"),
     )
     # Queued inputs are preserved; an uncheckpointed running turn is unsafe.
@@ -307,7 +292,7 @@ async def test_included_input_does_not_hide_an_unsettled_effect(drain):
 
 async def accepted_steering(product, session, parent):
     """Use the real admission and durable steering acknowledgement transitions."""
-    child = await product.database.submit(product.actor, session.id, NewMessage(
+    child = await product.database.admission.submit(product.actor, session.id, NewMessage(
         prompt="Keep the same task, with this correction.", request_key="accepted-correction", mode="asap",
     ))
     assert child.status == "steering" and child.parent_turn == parent.id
@@ -564,35 +549,6 @@ async def test_checkpoint_is_idempotent_and_resume_preserves_generation_receipts
         assert receipts[0].resumed_generation == 3 and receipts[0].resumed_at
 
 
-@asynccontextmanager
-async def drain_runtime(drain, tmp_path, model):
-    """Real SDK/Temporal/PG stores with a controlled model, not live-provider proof."""
-    product = drain.product
-    settings = product.settings.model_copy(update={"product_mode": "standalone"})
-    provision = NativeStores(settings)
-    try:
-        await provision.start(provision=True)
-    finally:
-        await provision.close()
-    runtime = Runtime(settings)
-    runtime.product_identity = ProductIdentityAdapter(
-        product.adapter.settings, product.source, schema="moyai", native_engine=runtime.database.engine,
-    )
-    runtime.database.product_identity = runtime.product_identity
-    computer = tmp_path / "computer"
-    computer.mkdir()
-    shutil.copytree(Path(__file__).parents[1] / "skills", computer / "skills")
-    try:
-        await runtime.start(models={"test": model}, workspace=LocalWorkspace(computer), skills_directory="skills")
-        runtime.database.sessions = drain.first.authority.sessions(runtime.database.engine)
-        runtime.stores.bind_authority(drain.first.authority)
-        runtime.product_drain = drain.first.service
-        runtime.database.product_drain = drain.first.service
-        yield runtime
-    finally:
-        await runtime.close()
-
-
 async def wait_state(service, expected, *, timeout=15):
     async with asyncio.timeout(timeout):
         while True:
@@ -600,121 +556,3 @@ async def wait_state(service, expected, *, timeout=15):
             if value["state"] == expected:
                 return value
             await asyncio.sleep(.05)
-
-
-async def test_temporal_parks_before_prepare_then_resumes_without_repeating_model(drain, tmp_path):
-    from pydantic_ai.messages import ModelResponse, TextPart
-    from pydantic_ai.models.function import FunctionModel
-
-    service, product = drain.first.service, drain.product
-    await service.request(paused=False, expected_generation=0, request_key="initial")
-    _, turn, _ = await authority_fixtures.active_turn(product)
-    await service.request(paused=True, expected_generation=1, request_key="pause")
-    calls = []
-
-    def model(messages, info):
-        calls.append(True)
-        return ModelResponse(parts=[TextPart("Resumed exactly once.")])
-
-    async def stream(messages, info):
-        calls.append(True)
-        yield "Resumed exactly once."
-
-    async with drain_runtime(drain, tmp_path, FunctionModel(model, stream_function=stream)) as runtime:
-        converter = encrypted_converter(runtime.security, runtime.objects)
-        environment = await WorkflowEnvironment.start_local(plugins=[PydanticAIPlugin()], data_converter=converter)
-        async with environment:
-            runtime.client = environment.client
-            async with make_worker(runtime):
-                handle = await runtime.client.start_workflow(
-                    TurnWorkflow.run, turn.id, id=turn.workflow_id, task_queue=runtime.settings.temporal_queue,
-                )
-                state = await wait_state(service, "drained")
-                assert state["counts"]["parked"] == 1 and calls == []
-                assert (await handle.describe()).status == WorkflowExecutionStatus.RUNNING
-            # Polling restarts while the workflow is safely parked. It must not
-            # reinterpret the pause as Stop or execute the model before resume.
-            async with make_worker(runtime):
-                await service.request(paused=False, expected_generation=2, request_key="resume")
-                await service.notify(runtime)
-                assert (await asyncio.wait_for(handle.result(), 30))["status"] == "completed"
-                history = await handle.fetch_history()
-            assert calls == [True]
-            await Replayer(
-                interceptors=[ActivityCapacity()],
-                workflows=[TurnWorkflow], plugins=[PydanticAIPlugin()], data_converter=converter,
-            ).replay_workflow(history)
-            assert calls == [True]
-
-
-async def test_completed_deferred_workflow_gets_evidence_based_park_receipt(drain, tmp_path):
-    from scenarios import integration_model
-
-    product, service = drain.product, drain.first.service
-    await service.request(paused=False, expected_generation=0, request_key="initial")
-    _, turn, _ = await authority_fixtures.active_turn(product)
-    async with drain_runtime(drain, tmp_path, integration_model("question")) as runtime:
-        converter = encrypted_converter(runtime.security, runtime.objects)
-        environment = await WorkflowEnvironment.start_local(plugins=[PydanticAIPlugin()], data_converter=converter)
-        async with environment:
-            runtime.client = environment.client
-            async with make_worker(runtime):
-                handle = await runtime.client.start_workflow(
-                    TurnWorkflow.run, turn.id, id=turn.workflow_id, task_queue=runtime.settings.temporal_queue,
-                )
-                assert (await asyncio.wait_for(handle.result(), 30))["status"] == "waiting"
-                description = await handle.describe()
-                assert description.status == WorkflowExecutionStatus.COMPLETED
-                await service.request(paused=True, expected_generation=1, request_key="pause")
-                assert (await service.status())["state"] == "draining"
-                await service.notify(runtime)
-                state = await service.status()
-                assert state["state"] == "drained" and state["counts"]["parked"] == 1
-                async with product.database.sessions() as db:
-                    receipt = await db.get(ProductDrainReceipt, (turn.id, 2))
-                    assert receipt.boundary == "deferred_waiting"
-                    assert receipt.workflow_run_id == description.run_id
-                await service.request(paused=False, expected_generation=2, request_key="resume")
-                # Maintenance does not answer the user's question or start another model call.
-                assert (await handle.describe()).status == WorkflowExecutionStatus.COMPLETED
-
-
-async def test_active_parallel_batch_settles_before_parking_without_cancellation(drain, tmp_path):
-    from scenarios import integration_model
-    from test_effect_concurrency import ParallelChildren, install_agent
-
-    product, service = drain.product, drain.first.service
-    await service.request(paused=False, expected_generation=0, request_key="initial")
-    _, turn, _ = await authority_fixtures.active_turn(product)
-    async with drain_runtime(drain, tmp_path, integration_model("test")) as runtime:
-        scenario = ParallelChildren()
-        install_agent(runtime, scenario)
-        converter = encrypted_converter(runtime.security, runtime.objects)
-        environment = await WorkflowEnvironment.start_local(plugins=[PydanticAIPlugin()], data_converter=converter)
-        async with environment:
-            runtime.client = environment.client
-            async with make_worker(runtime):
-                handle = await runtime.client.start_workflow(
-                    TurnWorkflow.run, turn.id, id=turn.workflow_id, task_queue=runtime.settings.temporal_queue,
-                )
-                await asyncio.wait_for(scenario.shell_started.wait(), 20)
-                await service.request(paused=True, expected_generation=1, request_key="pause")
-                await service.notify(runtime)
-                assert (await service.status())["state"] == "draining"
-                assert scenario.active_shells == 1  # Pause is not cancellation.
-                scenario.release_shell.set()
-                await wait_state(service, "drained")
-                assert scenario.active_shells == 0 and sorted(scenario.executed) == list(range(5))
-                async with product.database.sessions() as db:
-                    rows = list(await db.scalars(select(Effect).where(Effect.turn_id == turn.id)))
-                    assert len(rows) == 5 and all(row.state == "confirmed" for row in rows)
-                assert (await handle.describe()).status == WorkflowExecutionStatus.RUNNING
-                await service.request(paused=False, expected_generation=2, request_key="resume")
-                await service.notify(runtime)
-                assert (await asyncio.wait_for(handle.result(), 30))["status"] == "completed"
-                history = await handle.fetch_history()
-            await Replayer(
-                interceptors=[ActivityCapacity()],
-                workflows=[TurnWorkflow], plugins=[PydanticAIPlugin()], data_converter=converter,
-            ).replay_workflow(history)
-            assert sorted(scenario.executed) == list(range(5))

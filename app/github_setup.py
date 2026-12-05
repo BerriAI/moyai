@@ -1,4 +1,4 @@
-"""Admin-only GitHub App manifest/installation flow; no per-user GitHub OAuth."""
+"""Admin-only GitHub App registration and installation; personal grants reuse this app."""
 import html
 import json
 import re
@@ -7,7 +7,7 @@ import time
 from typing import Annotated, Any, Literal
 from urllib.parse import urlencode
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, StrictInt, ValidationError
 
@@ -70,10 +70,36 @@ class GitHubRepositorySelection(GitHubSetupResponse):
 
 
 def json_body(model: type[BaseModel], *, required: bool = True) -> dict[str, Any]:
-    """Document a body the handler parses itself, keeping its size limit and friendly 422 text."""
+    """Document a manually parsed body; install_json_body_schemas registers nested models."""
     return {'requestBody': {'required': required, 'content': {'application/json': {
         'schema': model.model_json_schema(ref_template='#/components/schemas/{model}'),
     }}}}
+
+
+def install_json_body_schemas(app: FastAPI) -> None:
+    """Register Pydantic's nested definitions without enabling FastAPI body parsing."""
+    original_openapi = app.openapi
+
+    def openapi() -> dict[str, Any]:
+        document = original_openapi()
+        schemas = document.setdefault('components', {}).setdefault('schemas', {})
+        for path in document.get('paths', {}).values():
+            for operation in path.values():
+                if not isinstance(operation, dict):
+                    continue
+                for media in operation.get('requestBody', {}).get('content', {}).values():
+                    schema = media.get('schema', {})
+                    if not isinstance(schema, dict):
+                        continue
+                    definitions = schema.get('$defs', {})
+                    for name, definition in definitions.items():
+                        if name in schemas and schemas[name] != definition:
+                            raise ValueError(f'Conflicting OpenAPI body schema: {name}')
+                    schemas.update(definitions)
+                    schema.pop('$defs', None)
+        return document
+
+    app.openapi = openapi
 
 
 def routes(connectors, security, store, settings):
@@ -216,6 +242,7 @@ def routes(connectors, security, store, settings):
                     'description': 'Shared Moyai integration for code, PRs and ruleset required reviewers; agents cannot approve or merge PRs.',
                     'redirect_url': origin + '/oauth/github/app-callback',
                     'setup_url': origin + '/oauth/github/callback', 'setup_on_update': True,
+                    'callback_urls': [origin + '/oauth/github/callback'],
                     'hook_attributes': {'url': origin + '/hooks/github', 'active': False},
                     'public': False, 'request_oauth_on_install': False, 'default_events': [],
                     'default_permissions': MANIFEST_PERMISSIONS}
@@ -253,6 +280,9 @@ def routes(connectors, security, store, settings):
                 raise ConnectorError('The registered GitHub App has a different owner or permissions. An administrator must inspect it.')
             require_protection_permission(data.get('permissions'))
             config = {k: data[k] for k in ('id', 'slug', 'pem')}
+            # Retain the same registered app's user-authorization credentials.
+            # They remain encrypted in github_app, never in browser responses.
+            config.update({k: data[k] for k in ('client_id', 'client_secret') if data.get(k)})
             config.update(owner_id=owner['owner_id'], owner_login=owner['owner_login'])
             store.execute('DELETE FROM github_registration WHERE state_hash=?', (digest(state),))
             github.app_jwt(config)

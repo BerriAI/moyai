@@ -24,6 +24,27 @@ from temporalio.worker import (
 )
 
 ROUTING_VERSION = "moyai-activity-capacity-isolation-v1"
+CHAT_CONTROL_ROUTING_VERSION = "moyai-chat-control-capacity-v2"
+CHAT_CONTROL_OPERATIONS = (
+    "__capability__moyai_private_instructions__load",
+    "__capability__moyai_dot_instructions__load",
+    "__capability__moyai_commentary__save",
+    "__toolset__planning__call_tool",
+)
+PREPARATION_CONTROL_ROUTING_VERSION = "moyai-preparation-control-capacity-v1"
+PREPARATION_CONTROL_OPERATIONS = (
+    "__capability__moyai_dot_controls__available",
+    "__capability__moyai_bot_instructions__load",
+)
+DOT_CONTROL_ROUTING_VERSION = "moyai-dot-control-capacity-v1"
+DOT_CONTROL_OPERATIONS = (
+    "__capability__moyai_dot_controls__available",
+    "__toolset__moyai_dot_controls__call_tool",
+)
+BOT_INBOX_CONTROL_ROUTING_VERSION = "moyai-bot-inbox-control-capacity-v1"
+BOT_INBOX_CONTROL_OPERATIONS = ("__capability__moyai_bot_inbox__available",)
+BOT_TEMPLATE_CONTROL_ROUTING_VERSION = "moyai-bot-template-control-capacity-v1"
+BOT_TEMPLATE_CONTROL_OPERATIONS = ("__capability__moyai_bot_templates__draft",)
 WORKER_SHUTDOWN_VERSION = "moyai-worker-shared-drain-v1"
 DELEGATION_RETRY_VERSION = "moyai-delegation-receipt-retries-v1"
 ActivityPool = Literal["model", "tools", "control"]
@@ -46,6 +67,14 @@ async def finish_cleanup[Result](operation: Awaitable[Result]) -> Result:
 
 
 def activity_pool(name: str, args: Sequence[object] = ()) -> ActivityPool:
+    if name in {
+        "moyai_guest_launch_v1", "moyai_guest_result_v1", "moyai_guest_release_v1", "moyai_guest_observe_v1",
+        "moyai_active_workspace_boundary_v1", "moyai_dot_sync_input_v1",
+        "moyai_dot_sync_input_v2", "moyai_dot_sync_input_v3", "moyai_dot_sync_input_v4",
+    }:
+        # Cloud I/O must not occupy the control capacity needed for Stop.
+        # The workflow patches introduce these activities on their first use.
+        return "tools"
     if name.startswith("agent__"):
         if name.endswith((
             "__model_request", "__model_request_stream",
@@ -54,6 +83,11 @@ def activity_pool(name: str, args: Sequence[object] = ()) -> ActivityPool:
             return "model"
         if name.endswith((
             "__event_stream_handler", "__get_tools", "__get_instructions", "__validate_args",
+            # Introduced with its own capability patch; no old routing exists.
+            "__capability__moyai_product_automations_v1__monitor_available",
+            "__capability__moyai_session_context__render_local",
+            *CHAT_CONTROL_OPERATIONS, *DOT_CONTROL_OPERATIONS, *PREPARATION_CONTROL_OPERATIONS,
+            *BOT_INBOX_CONTROL_OPERATIONS, *BOT_TEMPLATE_CONTROL_OPERATIONS,
         )) or any(
             marker in name for marker in (
                 "__capability__step_persistence__", "__capability__moyai_effects__",
@@ -91,6 +125,30 @@ class CapacityOutbound(WorkflowOutboundInterceptor):
         # Old histories keep their exact queue. Explicit SDK/tool routing also
         # remains authoritative. New histories record this decision in Temporal.
         if input.task_queue in (None, queue) and workflow.patched(ROUTING_VERSION):
+            if (
+                input.activity.endswith(CHAT_CONTROL_OPERATIONS)
+                and not workflow.patched(CHAT_CONTROL_ROUTING_VERSION)
+            ):
+                # Existing split histories used tool capacity for these local
+                # database operations. Preserve their recorded queue on replay.
+                pool = "tools"
+            if input.activity.endswith((*PREPARATION_CONTROL_OPERATIONS, *DOT_CONTROL_OPERATIONS)):
+                # Both branches shipped a patch for Dot availability. Preserve
+                # the control queue when either recorded decision exists; older
+                # split histories with neither marker retain their tool queue.
+                preparation = input.activity.endswith(PREPARATION_CONTROL_OPERATIONS) and workflow.patched(
+                    PREPARATION_CONTROL_ROUTING_VERSION,
+                )
+                dot = input.activity.endswith(DOT_CONTROL_OPERATIONS) and workflow.patched(DOT_CONTROL_ROUTING_VERSION)
+                pool = "control" if preparation or dot else "tools"
+            if input.activity.endswith(BOT_INBOX_CONTROL_OPERATIONS):
+                # Tool availability is local admission work, needed even by
+                # ordinary chats. Retain the tool queue in prior inbox histories.
+                pool = "control" if workflow.patched(BOT_INBOX_CONTROL_ROUTING_VERSION) else "tools"
+            if input.activity.endswith(BOT_TEMPLATE_CONTROL_OPERATIONS):
+                # Every chat reads its local draft scope before a model call.
+                # Preserve the original tool queue for recorded histories.
+                pool = "control" if workflow.patched(BOT_TEMPLATE_CONTROL_ROUTING_VERSION) else "tools"
             input = replace(input, task_queue=f"{queue}-{pool}")
         if (
             input.activity in {

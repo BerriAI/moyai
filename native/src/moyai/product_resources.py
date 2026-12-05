@@ -45,6 +45,7 @@ class ProductResources:
         )
         from app.blob_storage import ObjectStorage
         from app.google_sso import GoogleSignIn
+        from app.oidc_sso import OIDCSignIn
         from app.okta_sso import OktaSignIn
         from app.security import Security
         from app.user_roles import UserRoles
@@ -57,6 +58,7 @@ class ProductResources:
         self.security = Security(settings, self.roles)
         self.google = GoogleSignIn(settings, self.security, self.store_proxy)
         self.okta = OktaSignIn(settings, self.security, self.store_proxy)
+        self.entra = OIDCSignIn(settings, self.security, self.store_proxy, "entra")
         self.identity = ProductIdentityAdapter(
             settings, self.engine, native_engine=self.native_engine,
             allow_shared_identities=True,
@@ -79,6 +81,7 @@ class ProductResources:
             # must leave the owner/pool reachable by Runtime.start's cleanup.
             self.store = Store(
                 settings.data_dir, settings.agent_model,
+                auto_link_identities=settings.slack_identity_linking_enabled,
                 object_storage=self.objects, database_url=settings.moyai_database_url,
                 database_schema=settings.moyai_database_schema, schema_mode="verify",
                 database_pool_size=settings.moyai_database_pool_size,

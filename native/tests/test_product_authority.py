@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
-import shutil
 from dataclasses import replace
-from pathlib import Path
 from uuid import uuid4
 
 import product_database_fixtures as database_fixtures
@@ -14,22 +12,16 @@ import pytest
 import pytest_asyncio
 from fastapi import HTTPException
 from pydantic import TypeAdapter
-from pydantic_ai.capabilities import LocalWorkspace
-from pydantic_ai.durable_exec.temporal import PydanticAIPlugin
-from scenarios import integration_model
 from sqlalchemy import String, func, inspect, select, text
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import create_async_engine
-from temporalio.testing import WorkflowEnvironment
-from temporalio.worker import Replayer
-from test_delegation_temporal import dispatching
 from test_product_identity import google_cookie, request
 
 from moyai.contracts import NewMessage, NewSession, PreparedTurn
 from moyai.database import Database
-from moyai.delegation_models import DelegatedSession
 from moyai.models import Message, ProductTurnAuthority, Session, Turn, User
+from moyai.preferences.settings_runtime import SettingsSkills
 from moyai.product_identity import ProductIdentityAdapter
 from moyai.product_schema import (
     AUTHORITY_SCHEMA_VERSION,
@@ -41,13 +33,6 @@ from moyai.product_schema import (
     migrate_product_schema,
     verify_product_schema,
 )
-from moyai.runtime import Runtime
-from moyai.settings_runtime import SettingsSkills
-from moyai.storage import encrypted_converter
-from moyai.stores import NativeStores
-from moyai.worker import make_worker
-from moyai.worker_capacity import ActivityCapacity
-from moyai.workflow import TurnWorkflow
 
 pytestmark = pytest.mark.skipif(
     not os.getenv("MOYAI_TEST_POSTGRES"), reason="Set a disposable local PostgreSQL URL.",
@@ -73,9 +58,9 @@ async def active_turn(product, *, private=False):
     session = await database.create_session(
         product.actor, NewSession(visibility="private") if private else NewSession(),
     )
-    turn = await database.submit(product.actor, session.id, NewMessage(prompt="Work", request_key=str(uuid4())))
+    turn = await database.admission.submit(product.actor, session.id, NewMessage(prompt="Work", request_key=str(uuid4())))
     assert (await database.claim_next()).id == turn.id
-    prepared = await database.prepare(turn.id)
+    prepared = await database.admission.prepare(turn.id)
     return session, turn, prepared
 
 
@@ -234,7 +219,7 @@ async def test_grant_survives_worker_restart_and_is_immutable(admitted_product):
     try:
         await worker.start()
         assert not hasattr(await worker.user(product.user_id), "product_grant")
-        again = await worker.prepare(turn.id)
+        again = await worker.admission.prepare(turn.id)
         assert again == prepared
         await worker.authorize_scope(again.scope)
         encoded = TypeAdapter(PreparedTurn).dump_json(again)
@@ -264,7 +249,7 @@ async def test_live_demotion_blocks_activity_retry_prepare_and_grant_replacement
         await SettingsSkills(product.database).catalog(prepared.scope)
     assert denied.value.status_code == 401
     with pytest.raises(PermissionError, match="revoked"):
-        await product.database.prepare(turn.id)
+        await product.database.admission.prepare(turn.id)
     fresh = await product.adapter.current(product.user_id)
     assert fresh.role == "member"
     with pytest.raises(HTTPException) as denied:
@@ -277,7 +262,7 @@ async def test_unbound_old_turn_and_automation_owner_lookup_fail_closed(admitted
     session = await product.database.create_session(product.actor, NewSession())
     mirror = await product.database.user(product.user_id)
     with pytest.raises(HTTPException) as denied:
-        await product.database.submit(mirror, session.id, NewMessage(prompt="Scheduled", request_key="old-task"))
+        await product.database.admission.submit(mirror, session.id, NewMessage(prompt="Scheduled", request_key="old-task"))
     assert denied.value.status_code == 401
     async with product.database.sessions.begin() as db:
         assert await db.scalar(select(func.count()).select_from(Turn)) == 0
@@ -289,7 +274,7 @@ async def test_unbound_old_turn_and_automation_owner_lookup_fail_closed(admitted
         db.add(old)
     assert (await product.database.claim_next()).id == old.id
     with pytest.raises(PermissionError, match="no admitted product authority"):
-        await product.database.prepare(old.id)
+        await product.database.admission.prepare(old.id)
     async with product.database.sessions() as db:
         assert await db.get(ProductTurnAuthority, old.id) is None
 
@@ -365,7 +350,7 @@ async def test_submit_waiting_on_canonical_writer_rechecks_before_creating_work(
             await writer.execute(text(
                 "SELECT pg_advisory_xact_lock(726941, 'moyai'::regnamespace::oid::int)"
             ))
-            pending = asyncio.create_task(product.database.submit(
+            pending = asyncio.create_task(product.database.admission.submit(
                 product.actor, session.id, NewMessage(prompt="Must be denied", request_key="race"),
             ))
             done, _ = await asyncio.wait({pending}, timeout=0.1)
@@ -383,66 +368,6 @@ async def test_submit_waiting_on_canonical_writer_rechecks_before_creating_work(
         if pending and not pending.done():
             pending.cancel()
             await asyncio.gather(pending, return_exceptions=True)
-
-
-async def test_product_grant_and_canonical_memory_run_in_real_temporal_and_replay(admitted_product, tmp_path):
-    """Controlled model with real PG stores/worker; not provider or actual-app proof."""
-    product = admitted_product
-    # Inject the adapter at its documented assembly boundary. This fixture only
-    # seeds canonical identity tables, not the entire historical product schema.
-    settings = product.settings.model_copy(update={"product_mode": "standalone"})
-    provision = NativeStores(settings)
-    try:
-        await provision.start(provision=True)
-    finally:
-        await provision.close()
-    runtime = Runtime(settings)
-    runtime.product_identity = ProductIdentityAdapter(
-        product.adapter.settings, product.source, schema="moyai", native_engine=runtime.database.engine,
-    )
-    runtime.database.product_identity = runtime.product_identity
-    workspace = tmp_path / "computer"
-    workspace.mkdir()
-    shutil.copytree(Path(__file__).parents[1] / "skills", workspace / "skills")
-    try:
-        await runtime.start(
-            models={"test": integration_model("tools")}, workspace=LocalWorkspace(workspace),
-            skills_directory="skills",
-        )
-        session, turn, prepared = await active_turn(product)
-        converter = encrypted_converter(runtime.security, runtime.objects)
-        environment = await WorkflowEnvironment.start_local(
-            plugins=[PydanticAIPlugin()], data_converter=converter,
-        )
-        async with environment:
-            runtime.client = environment.client
-            async with make_worker(runtime), dispatching(runtime):
-                execution = await runtime.client.start_workflow(
-                    TurnWorkflow.run, turn.id, id=turn.workflow_id, task_queue=settings.temporal_queue,
-                )
-                result = await asyncio.wait_for(execution.result(), timeout=45)
-                assert result["status"] == "completed"
-                history = await execution.fetch_history()
-            await Replayer(
-                interceptors=[ActivityCapacity()],
-                workflows=[TurnWorkflow], plugins=[PydanticAIPlugin()], data_converter=converter,
-            ).replay_workflow(history)
-        memory = await runtime.stores.memory.read(
-            prepared.scope.memory_namespace + "/main/MEMORY.md", max_chars=1000,
-        )
-        assert memory is not None
-        assert "native capability proof succeeded" in memory.content
-        assert (workspace / "proof.txt").is_file()
-        assert len(await runtime.stores.plan(session.id).get_items()) == 1
-        async with runtime.database.sessions() as db:
-            children = list(await db.scalars(select(DelegatedSession).where(DelegatedSession.parent_turn_id == turn.id)))
-        assert len(children) == 1
-        async with product.database.sessions() as db:
-            saved = await db.get(Turn, turn.id)
-            assert saved.result_accepted is True
-            assert (await db.get(ProductTurnAuthority, turn.id)).authority_version == product.principal.authority_version
-    finally:
-        await runtime.close()
 
 
 async def test_linked_provider_keeps_private_session_and_native_account(admitted_product):

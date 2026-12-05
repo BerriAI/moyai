@@ -116,6 +116,8 @@ def _public_message(
 
 
 def source_view(source: dict[str, Any] | None, *, session_id: str | None = None, message_id: int | None = None) -> dict[str, Any]:
+    if source and source.get("kind") == "bot":
+        return {"source": "bot"}
     if not source or source.get("kind") != "slack":
         return {}
     team, channel, stamp = (str(source.get(key, "")) for key in ("team_id", "channel_id", "message_ts"))

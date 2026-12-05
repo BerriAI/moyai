@@ -10,6 +10,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, PrivateAttr, model_validator
 
+from .bot_authority import BotExecutionAuthority, bot_grants_key, bot_memory_namespace
+from .guest_contracts import GuestBinding
 from .inbound_events import InboundEvent
 from .product_identity import ProductGrant
 
@@ -64,24 +66,63 @@ class RunScope:
     # Recorded by the workflow, so old activity inputs keep the original stream.
     workflow_public_events: bool = False
     goal_generation: int | None = None
+    responsibility_id: str | None = None
+    responsibility_generation: int | None = None
+    attention: bool = False
+    discovery: bool = False
+    attention_judgment: bool = False
+    discovery_repositories: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
+    # Initial scan focus is separate from the full owner-approved read authority.
+    # None preserves the historical two-phase attention workflow.
+    discovery_scan_accounts: list[str] | None = None
+    # Host-read scalar evidence for the SDK's deterministic output validator.
+    # Publication independently revalidates against the encrypted occurrence.
+    discovery_records: dict[str, list[dict[str, str | int | bool]]] = field(default_factory=dict)
+    # Notifications present when an ordinary Dot turn was prepared. Settlement
+    # records this cursor; later deliveries enter the next prepared input.
+    dot_notification_cursor: int | None = None
+    bot: BotExecutionAuthority | None = None
+    # Workflow version selects settlement of new human web questions only.
+    bot_questions: bool = False
+    bot_account_requests: bool = False
+    # Frozen when a human web turn is prepared. Historical workflows lack the tool.
+    can_propose_bots: bool = False
+    # Added only by the trusted guest broker after resolving its opaque token.
+    # A guest must never receive or supply this credential-bearing RunScope.
+    guest: GuestBinding | None = None
 
     @property
     def root_run_id(self) -> str:
         """One logical turn can contain several SDK runs across Temporal histories."""
-        return self.turn_id if not self.history_segment else f"{self.turn_id}:segment:{self.history_segment}"
+        identity = self.turn_id if not self.history_segment else f"{self.turn_id}:segment:{self.history_segment}"
+        return identity + ":judgment" if self.attention_judgment else identity
 
     @property
     def authority(self) -> ExecutionContext:
         return self.execution_context or ExecutionContext(self.visibility, self.surface)
 
     @property
+    def payer_id(self) -> str:
+        return self.bot.payer_id if self.bot is not None else self.actor_id
+
+    @property
     def grants_key(self) -> str:
+        if self.bot is not None:
+            return bot_grants_key(self.grants, self.bot.resources, self.bot.peers)
         return hashlib.sha256(json.dumps(
             sorted((grant.id, grant.revision) for grant in self.grants)
         ).encode()).hexdigest()
 
     @property
     def conversation_id(self) -> str:
+        if self.bot is not None:
+            if self.bot.conversation_scope == "bot":
+                return hashlib.sha256(json.dumps([
+                    "bot-shared-v1", self.bot.bot_id, self.session_id, self.model,
+                ]).encode()).hexdigest()
+            return hashlib.sha256(json.dumps([
+                "bot", self.bot.bot_id, self.bot.audience, self.session_id, self.model, self.grants_key,
+            ]).encode()).hexdigest()
         # Native history search must have the same privacy boundary as native
         # history reuse. A shared product session is not a shared working context.
         return hashlib.sha256(json.dumps([
@@ -90,6 +131,10 @@ class RunScope:
 
     @property
     def memory_namespace(self) -> str:
+        if self.surface == "restricted_web":
+            return f"restricted/{self.session_id}"
+        if self.bot is not None:
+            return bot_memory_namespace(self.bot.bot_id, self.bot.audience, self.grants_key, self.bot.memory_scope)
         # Harness memory paths require bounded ASCII segments. Preserve existing
         # native UUID namespaces; canonical product IDs can contain ":"/Unicode.
         actor_segment = self.actor_id if re.fullmatch(
@@ -101,9 +146,41 @@ class RunScope:
 
     @property
     def workspace_key(self) -> str:
+        if self.surface == "restricted_web":
+            return hashlib.sha256(json.dumps(["restricted", self.session_id, self.grants_key]).encode()).hexdigest()
+        if self.bot is not None:
+            if self.bot.conversation_scope == "bot":
+                return hashlib.sha256(json.dumps(["bot-shared-v1", self.bot.bot_id]).encode()).hexdigest()
+            return hashlib.sha256(json.dumps([
+                "bot", self.bot.bot_id, self.bot.audience, self.grants_key,
+            ]).encode()).hexdigest()
+        grants_key = self.grants_key
+        shared_slack = self.visibility == "shared" and self.authority.surface == "slack"
+        private_google = (
+            self.visibility == self.authority.visibility == "private"
+            and self.authority.surface in {"web", "automation"}
+        )
+        if shared_slack or private_google:
+            # GitHub OAuth credentials never enter the shared computer. Files
+            # and results requested here belong to the Slack conversation,
+            # while private Google read tokens also stay on the trusted worker.
+            # Changing those grants preserves the computer, not tool authority,
+            # history or memory: their keys still include every grant revision.
+            grants_key = hashlib.sha256(json.dumps(sorted(
+                (grant.id, grant.revision) for grant in self.grants
+                if not (
+                    (shared_slack and grant.kind == "github" and grant.policy.get("oauth"))
+                    or (
+                        private_google and grant.kind in {"gmail", "google_calendar"}
+                        and (grant.read_only or (grant.kind == "google_calendar" and grant.policy.get("calendar_event_writes") is True))
+                        and grant.policy.get("oauth") is True
+                        and grant.policy.get("product") is None
+                    )
+                )
+            )).encode()).hexdigest()
         return hashlib.sha256(json.dumps([
             self.visibility, self.actor_id if self.visibility == "private" else "shared",
-            self.grants_key,
+            grants_key,
         ]).encode()).hexdigest()
 
 
@@ -130,6 +207,8 @@ class PreparedTurn:
     # Result settlement intent, retained if a checkpoint activity is interrupted.
     checkpoint_workspace: bool = False
     checkpoint_waiting: bool = False
+    # Recorded by preparation, never inferred from worker settings during replay.
+    execution: Literal["central", "lambda_guest"] = "central"
 
 
 @dataclass
@@ -151,9 +230,15 @@ class CompletedTurn:
     checkpoint_workspace: bool = False
 
 
+@dataclass(frozen=True)
+class GuestObservation:
+    binding: GuestBinding
+    completed: CompletedTurn | None = None
+
+
 class NewSession(BaseModel):
     title: str = Field(default="New conversation", max_length=300)
-    visibility: Literal["private", "shared"] = "shared"
+    visibility: Literal["private", "shared", "restricted"] = "shared"
     model: str | None = None
 
 

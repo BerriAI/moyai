@@ -9,9 +9,33 @@ publicUrl: https://moyai.example.com
 # ClusterIP Service on port 8080 for an authenticated tunnel, never a public LB.
 brokerUrl: ""
 installationId: moyai
+# The default installer owns one pod. After an explicit maintenance adoption,
+# a release controller can own independently admitted fleets and stable ingress.
+# Changing this value alone does not initialize or migrate a fleet.
+application:
+  mode: singlePod
+  fleetIngress: ""
+  # Fresh dependency staging, or an already-drained maintenance window.
+  suspended: false
+  labels: {}
+# Render this transient Job separately with helm template --show-only
+# templates/maintenance.yaml. Never persist enabled=true in release values.
+maintenance:
+  enabled: false
+  name: ""
+  operation: ""
+  manifest: ""
+  recipe: ""
+  deadlineSeconds: 1800
+# Deployment and Pod labels only; never Service/Deployment selectors.
+commonLabels: {}
 # Existing Secret: provider credentials, storage bucket/region, gateway/model,
 # and optionally Cloudflare settings. Never put secrets in Helm values.
 runtimeSecret: moyai-runtime
+# Optional existing Secret for the worker that launches protected Lambda agents.
+# Keep both guest Temporal credentials out of the shared runtimeSecret.
+lambdaGuest:
+  supervisorSecret: ""
 # Existing Secret containing MOYAI_DATABASE_URL. Bundled PostgreSQL additionally
 # needs POSTGRES_PASSWORD, MOYAI_DB_PASSWORD and TEMPORAL_PASSWORD.
 databaseSecret: moyai-database
@@ -33,6 +57,31 @@ resources:
 nodeSelector: {}
 tolerations: []
 affinity: {}
+# Optional in-cluster computers. Requires EKS 1.36+ Auto Mode sandbox support.
+# The trusted application and the untrusted computers use different namespaces.
+kubernetesSandbox:
+  enabled: false
+  # Empty selects <release>-moyai-sandboxes.
+  namespace: ""
+  createNamespace: true
+  # Required in externalFleets mode: exact moyai.ai/fleet label of trusted roles.
+  # Their controller must mount the projected token described in the sandbox guide.
+  # serviceAccount.name must match the fleet's existing application account.
+  externalFleet: ""
+  # Full workspace image reference including @sha256:... (not the Moyai app image).
+  image: ""
+  architecture: amd64
+  cpu: 2
+  memoryGiB: 8
+  maxActive: 10
+  idleTimeoutSeconds: 600
+  lifetimeSeconds: 3600
+  startupTimeoutSeconds: 300
+  # Empty selects <installationId>/kubernetes within OBJECT_STORAGE_BUCKET.
+  checkpointPrefix: ""
+  # Explicit private destinations for package mirrors / private S3 endpoints.
+  # Entries are standard Kubernetes NetworkPolicy egress rules.
+  extraEgress: []
 proxy:
   image: nginx:1.28-alpine@sha256:a8b39bd9cf0f83869a2162827a0caf6137ddf759d50a171451b335cecc87d236
   resources:
@@ -45,6 +94,13 @@ ingress:
   tls: []
 postgresql:
   enabled: false
+  labels: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  # Size explicitly for overlapping role pools before enabling fleet releases.
+  # Changing this restarts bundled PostgreSQL; use the maintenance procedure.
+  maxConnections: 100
   image: postgres:18-alpine@sha256:77f585114c32fbca283dc835b0596f4e52b51b4c6662d7810b2f4084f60a1873
   persistence:
     existingClaim: ""
@@ -55,11 +111,18 @@ postgresql:
     limits: {memory: 2Gi}
 temporal:
   bundled: false
+  labels: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
   # Required for external Temporal. Namespace must already exist.
   address: ""
   namespace: moyai
   tls: true
-  # Bundled Temporal uses the bundled PostgreSQL; external TLS/API key is disabled.
+  # Null preserves bundled PostgreSQL persistence. An object selects independently
+  # provisioned remote PostgreSQL with verified TLS. See examples/remote-temporal.yaml.
+  persistence: null
+  # Bundled gRPC remains private plaintext; these settings concern SQL TLS only.
   image: temporalio/server:1.32.1@sha256:acecbab5b0b8ae9cf4012b508866ca97feda3709577bf157b537239f40029049
   adminImage: temporalio/admin-tools:1.32.1@sha256:9ef0dc5b063bf4ffd5c1512de72e0e73e225bd2c7006a18ce69bd592a8862a83
   resources:

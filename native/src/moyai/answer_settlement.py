@@ -26,11 +26,13 @@ from pydantic_ai.workspaces import WorkspaceRef
 from pydantic_ai_harness import ModalSandbox
 from sqlalchemy import delete, literal, select, update
 
+from .continuations.product_continuation_errors import preparation_blocked
 from .contracts import PreparedTurn, RunScope
 from .failed_action_attempts import settle_failed_action_attempts
 from .failure_diagnostics import FAILURE_KIND, safe_failure_metadata
+from .lifecycle_tracing import operation as operation_span
+from .lifecycle_tracing import scope_attributes, workspace_attributes
 from .models import ComputerOperation, Event, Message, Session, Turn, now
-from .product_continuation_errors import preparation_blocked
 from .workspace_recovery import (
     checkpoint,
     locked_scope,
@@ -49,7 +51,7 @@ SNAPSHOT_WARNING = (
 )
 # Stay within the existing Temporal activity deadlines, leaving time to settle
 # the saved answer. The workflow's existing keepalive covers this entire window.
-CHECKPOINT_BUDGET = {"modal": 165, "lambda": 1000}
+CHECKPOINT_BUDGET = {"modal": 165, "lambda": 1000, "kubernetes": 1000}
 
 
 def transient_checkpoint_error(error: Exception) -> bool:
@@ -89,9 +91,9 @@ class ProviderSnapshots:
         self.database = database
 
     async def capture(self, reference: WorkspaceRef, *, require_live: bool) -> str:
-        if reference.provider == "lambda":
-            from .lambda_control import LambdaControl
-            vm = await LambdaControl(self.database.settings).get(reference.id)
+        if reference.provider in {"lambda", "kubernetes"}:
+            from .remote_providers import control as provider_control
+            vm = await provider_control(self.database.settings, reference.provider).get(reference.id)
             await vm.running()
             identity, _ = await vm.checkpoint()
             return identity
@@ -108,7 +110,7 @@ class AnswerSettlement:
             await self.settle(turn_id)
             return
         ref = TypeAdapter(WorkspaceRef).validate_python(reference)
-        if ref.provider not in {"modal", "lambda"}:
+        if ref.provider not in {"modal", "lambda", "kubernetes"}:
             # Local workspaces are used only by deterministic supplementary tests.
             await self.settle(turn_id)
             return
@@ -128,7 +130,11 @@ class AnswerSettlement:
                         )
                         await asyncio.sleep(2 ** attempt)
                 # Older workflows retain their historical capture behavior.
-                image = await self.snapshots.capture(ref, require_live=False)
+                with operation_span(
+                    self.database, "moyai.computer.checkpoint",
+                    attributes={"moyai.checkpoint.source": "legacy", **workspace_attributes(reference)},
+                ):
+                    image = await self.snapshots.capture(ref, require_live=False)
         except Exception:
             logger.warning(
                 "Computer snapshot settlement failed; the answer remains saved. turn=%s provider=%s",
@@ -152,9 +158,26 @@ class AnswerSettlement:
             result_identity["checkpoint_workspace"] = True
         if deferred and scope.background_delegation:
             result_identity["background_agents"] = scope.background_agents
+        if deferred and scope.bot_questions:
+            result_identity["bot_questions"] = True
+        if deferred and scope.bot_account_requests:
+            result_identity["bot_account_requests"] = True
         fingerprint = hashlib.sha256(json.dumps(result_identity, sort_keys=True).encode()).hexdigest()
-        checkpointing = checkpoint_workspace and bool(workspace and workspace.get("provider") in {"modal", "lambda"})
+        checkpointing = checkpoint_workspace and bool(workspace and workspace.get("provider") in {"modal", "lambda", "kubernetes"})
         async with self.database.sessions.begin() as db:
+            product_allowed = True
+            if scope.guest is not None:
+                # The VM can be retired after the broker verified its result but
+                # before this activity runs. Recheck with the same lock as Stop
+                # and guest retirement; an already accepted receipt stays final.
+                try:
+                    await self.database.fence_scope(db, scope)
+                except PermissionError:
+                    product_allowed = False
+                except HTTPException as error:
+                    if error.status_code not in {401, 403, 404}:
+                        raise
+                    product_allowed = False
             turn = await db.get(Turn, scope.turn_id)
             session = await db.get(Session, scope.session_id)
             if turn is None or session is None:
@@ -163,7 +186,18 @@ class AnswerSettlement:
                 if turn.result_fingerprint != fingerprint:
                     raise ValueError("The completed result for this turn is immutable.")
                 return bool(turn.result_accepted)
-            product_allowed = True
+            try:
+                await self.database.bot_execution.authorize(db, turn, scope=scope, lock=True)
+            except PermissionError:
+                product_allowed = False
+            except HTTPException as error:
+                if error.status_code not in {401, 403, 404}:
+                    raise
+                product_allowed = False
+            try:
+                await self.database.responsibilities.authorize(db, turn, scope=scope, publication=True)
+            except (PermissionError, HTTPException):
+                product_allowed = False
             if self.database.product_authority_enabled:
                 try:
                     await self.database._check_product_turn(db, turn, scope.product_grant)
@@ -172,6 +206,20 @@ class AnswerSettlement:
                 except HTTPException as error:
                     if error.status_code not in {401, 403}:
                         raise
+                    product_allowed = False
+            if scope.attention:
+                from .dot import validate_decision
+                if workspace or deferred or checkpoint_workspace:
+                    raise PermissionError("Attention checks cannot save computers or wait for action approvals.")
+                if scope.discovery:
+                    from .dot_contracts import DotJudgment
+                    DotJudgment.model_validate_json(output)
+                else:
+                    validate_decision(output, conversation, scope.grants)
+                try:
+                    await self.database.authorize_scope(scope, db=db)
+                    await self.database.dots.authorize(db, turn, scope=scope, publication=True)
+                except (PermissionError, HTTPException):
                     product_allowed = False
             # This is the first write in the transaction. Stop fences the same
             # session row first, so whichever transaction wins decides publication.
@@ -184,8 +232,7 @@ class AnswerSettlement:
                 conversation=self.database.security.seal(conversation),
                 workspace=json.dumps(workspace) if workspace else session.workspace,
                 workspace_scope=scope.workspace_key if workspace else session.workspace_scope,
-                last_actor_id=scope.actor_id, last_model=scope.model,
-                last_grants=scope.grants_key,
+                last_actor_id=scope.actor_id, last_model=scope.model, last_grants=scope.grants_key,
                 revision=Session.revision + 1, updated_at=now(),
                 status="waiting" if deferred and not checkpointing else "saving",
             ).returning(Session.id))
@@ -198,8 +245,24 @@ class AnswerSettlement:
             if accepted is None:
                 turn.result_accepted = False
                 return False
+            await self.database.dots.saved_checkpoint(db, scope)
             turn.result_accepted = True
             turn.status = "waiting" if deferred and not checkpointing else "saving"
+            if deferred and scope.bot_questions:
+                from .bot_questions import eligible
+                from .questions import pending_questions
+                parking = await eligible(db, scope, pending_questions(self.database, turn))
+                if turn.preparation is not None:
+                    prepared = TypeAdapter(PreparedTurn).validate_json(self.database.security.unseal(turn.preparation))
+                    prepared.scope.bot_questions = parking
+                    prepared.scope.bot_account_requests = parking and scope.bot_account_requests
+                    if parking:
+                        prepared.checkpoint_waiting = True
+                    turn.preparation = self.database.security.seal(TypeAdapter(PreparedTurn).dump_json(prepared))
+                elif parking:
+                    raise ValueError("A parked question requires its original preparation.")
+                if parking:
+                    turn.status = session.status = "saving"
             completed_agents: set[str] = set()
             if scope.agent_messages:
                 from .agent_messages import acknowledge_mail, receipts
@@ -225,18 +288,28 @@ class AnswerSettlement:
                 prepared.checkpoint_waiting = deferred
                 turn.preparation = self.database.security.seal(TypeAdapter(PreparedTurn).dump_json(prepared))
                 session.snapshot = pending_checkpoint(scope, workspace, conversation, fingerprint)
+            if scope.guest is not None:
+                # The same session fence guards guest model input and answer settlement.
+                # A signal without an accepted model input is safe to queue as a follow-up.
+                await db.execute(update(Turn).where(
+                    Turn.parent_turn == turn.id, Turn.status.in_(("steering", "signal_sent")),
+                ).values(status="queued", parent_turn=None, accepted_at=None))
             await db.execute(update(Turn).where(
                 Turn.parent_turn == turn.id, Turn.status == "accepted"
             ).values(status="included", finished_at=now()))
-            if not deferred:
+            if scope.attention:
+                await self.database.dots.publication(db, turn, scope, output=output, conversation=conversation)
+            if not deferred and scope.responsibility_id is None and not scope.attention:
                 existing = await db.scalar(select(Message.id).where(Message.identity == f"answer:{turn.id}"))
                 if existing is None:
                     db.add(Message(
                         session_id=session.id, turn_id=turn.id, role="assistant",
                         content=self.database.security.seal(output), identity=f"answer:{turn.id}",
                     ))
-                if self.database.product_memory_review is not None:
+                if self.database.product_memory_review is not None and not scope.attention and scope.bot is None:
                     await self.database.product_memory_review.enqueue_in(db, turn, session)
+                if self.database.product_skill_learning is not None and not scope.attention and scope.bot is None:
+                    await self.database.product_skill_learning.enqueue_in(db, turn, session)
                 await db.flush()
                 await settle_failed_action_attempts(db, session.id, accepted_turn_id=turn.id)
             return True
@@ -270,12 +343,18 @@ class AnswerSettlement:
                 session.snapshot = saved.model_dump_json()
             await db.execute(delete(ComputerOperation).where(ComputerOperation.session_id == session.id))
             lease_seconds = (
-                database.settings.lambda_checkpoint_timeout + 120 if reference["provider"] == "lambda" else 240
+                database.settings.lambda_checkpoint_timeout + 120 if reference["provider"] in {"lambda", "kubernetes"} else 240
             )
             db.add(ComputerOperation(session_id=session.id, identity=identity, expires_at=int(time.time()) + lease_seconds))
             expected, revision = session.snapshot, session.revision
         try:
-            image = await self.snapshots.capture(TypeAdapter(WorkspaceRef).validate_python(reference), require_live=True)
+            with operation_span(database, "moyai.computer.checkpoint", attributes={
+                **scope_attributes(prepared.scope), **workspace_attributes(reference),
+                "moyai.checkpoint.source": "current",
+            }):
+                image = await self.snapshots.capture(
+                    TypeAdapter(WorkspaceRef).validate_python(reference), require_live=True,
+                )
             # A returned image is evidence, but publication still needs current
             # authority and the exact source. Stop/revocation cannot resurrect it.
             async with database.sessions.begin() as db:
@@ -293,7 +372,7 @@ class AnswerSettlement:
                 ):
                     raise PermissionError("The computer's project context changed during capture.")
                 session.snapshot = saved.model_copy(update={"image_id": image}).model_dump_json()
-                self._settle_answer(turn, session)
+                await self._settle_answer(db, turn, session)
             return True
         finally:
             async with database.sessions.begin() as db:
@@ -318,10 +397,10 @@ class AnswerSettlement:
             session = await db.get(Session, turn.session_id)
             if session is None or session.active_turn != turn.id or turn.status != "saving":
                 return
-            self._settle_answer(turn, session, snapshot=snapshot, warning=warning)
+            await self._settle_answer(db, turn, session, snapshot=snapshot, warning=warning)
 
-    def _settle_answer(
-        self, turn: Turn, session: Session | None, *, snapshot: str | None = None, warning: str | None = None,
+    async def _settle_answer(
+        self, db, turn: Turn, session: Session | None, *, snapshot: str | None = None, warning: str | None = None,
     ) -> None:
         """Later cleanup cannot downgrade a published answer to failure or Stop."""
         prepared = TypeAdapter(PreparedTurn).validate_json(
@@ -335,6 +414,9 @@ class AnswerSettlement:
                 session.status = "stopped" if stopped else "waiting"
                 if stopped:
                     session.active_turn = None
+                elif prepared.scope.bot_questions:
+                    from .bot_questions import release
+                    await release(self.database, db, turn, session, prepared.scope)
             return
         turn.status = "completed"
         if session is not None and session.active_turn == turn.id:
@@ -346,6 +428,7 @@ class AnswerSettlement:
             # clear a later Stop/deletion or publish a late computer image.
             session.status = "stopped" if stopped else "idle"
             session.active_turn = None
+        await self.database.responsibilities.completed(db, turn, session)
 
     async def fail(
         self, turn_id: str, message: str, *, only_unsettled: bool = False,
@@ -372,8 +455,8 @@ class AnswerSettlement:
                 return
             session = await db.get(Session, session_id)
             if turn.status == "saving" and turn.result_accepted:
-                self._settle_answer(
-                    turn, session,
+                await self._settle_answer(
+                    db, turn, session,
                     warning="The answer was saved, but computer snapshot settlement was interrupted.",
                 )
                 return
@@ -393,6 +476,7 @@ class AnswerSettlement:
                 session.active_turn = None
                 session.status = "failed"
                 session.updated_at = turn.finished_at or now()
+            await self.database.responsibilities.worker_changed(db, turn)
 
     async def stopped(self, turn_id: str, conversation: str | None = None) -> None:
         async with self.database._admission_session(None) as db:
@@ -409,8 +493,8 @@ class AnswerSettlement:
             if session is None or session.active_turn != turn.id:
                 return
             if turn.status == "saving" and turn.result_accepted:
-                self._settle_answer(
-                    turn, session,
+                await self._settle_answer(
+                    db, turn, session,
                     warning="The answer was saved before Stop interrupted computer snapshot settlement.",
                 )
                 return
@@ -423,8 +507,10 @@ class AnswerSettlement:
                         self.database.security.unseal(turn.preparation)
                     )
                     session.last_grants = prepared.scope.grants_key
+                    await self.database.dots.saved_checkpoint(db, prepared.scope)
             turn.status = "stopped"
             turn.finished_at = now()
             session.active_turn = None
             session.status = "stopped"
             session.updated_at = turn.finished_at or now()
+            await self.database.responsibilities.worker_changed(db, turn)

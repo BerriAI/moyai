@@ -15,10 +15,11 @@ import modal
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 from sqlalchemy import select, update
 
+from .chat_sharing import requester_lost_access
+from .continuations.product_continuation_errors import preparation_blocked
 from .contracts import PreparedTurn, RunScope
-from .models import ComputerLease, ComputerOperation, Effect, Session, Turn, User
+from .models import ComputerLease, ComputerOperation, Effect, Event, Session, Turn, User
 from .performance import ComputerTiming, computer_timing
-from .product_continuation_errors import preparation_blocked
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -85,6 +86,7 @@ async def locked_scope(
     ).values(auth_version=User.auth_version).returning(User.id))
     if actor_id is None:
         raise PermissionError("The workspace requester no longer has access.")
+    bot = await database.bot_execution.authorize(db, turn, scope=scope, lock=True)
     locked = await db.scalar(update(Session).where(
         Session.id == scope.session_id, Session.active_turn == scope.turn_id,
         Session.status.in_(statuses), Session.deleted.is_(False),
@@ -97,7 +99,7 @@ async def locked_scope(
     if (
         turn.status != session.status or session.visibility != scope.visibility
         or session.surface != scope.surface
-        or (session.visibility == "private" and session.owner_id != scope.actor_id)
+        or (bot is None and await requester_lost_access(db, session, turn))
     ):
         raise PermissionError("The workspace authority changed.")
     current = await database.scope_grants(db, scope, session)
@@ -118,7 +120,10 @@ async def require_settled(db: AsyncSession, session_id: str) -> None:
 
 
 async def product_bindings(db: AsyncSession, scope: RunScope, reference: dict) -> tuple[str | None, str | None]:
-    from .product_continuation_models import ProductExecutionContext, ProductWorkspaceRestoration
+    from .continuations.product_continuation_models import (
+        ProductExecutionContext,
+        ProductWorkspaceRestoration,
+    )
 
     context = await db.get(ProductExecutionContext, scope.turn_id)
     restoration = await db.get(ProductWorkspaceRestoration, (scope.session_id, reference["id"]))
@@ -142,10 +147,12 @@ async def live_sandbox(reference: dict) -> bool:
 
 async def validate_checkpoint(
     database: Database, db: AsyncSession, session: Session, scope: RunScope, reference: dict,
+    *, require_image: bool = True, allow_stopped: bool = False,
 ) -> WorkspaceCheckpoint:
     saved = checkpoint(session.snapshot)
     if (
-        saved is None or not saved.image_id or saved.workspace != reference or saved.session_id != session.id
+        saved is None or (require_image and not saved.image_id)
+        or saved.workspace != reference or saved.session_id != session.id
         or saved.scope != scope.workspace_key or session.workspace_scope != saved.scope
         or session.conversation is None
         or hashlib.sha256(database.security.unseal(session.conversation)).hexdigest() != saved.conversation_digest
@@ -162,7 +169,8 @@ async def validate_checkpoint(
     else:
         valid_source = valid_source and source is not None and (
             source.result_accepted and source.result_fingerprint == saved.result_fingerprint
-            and source.status in {"completed", "waiting", "resumed"}
+            and source.status in ({"completed", "waiting", "resumed", "stopped"} if allow_stopped
+                                  else {"completed", "waiting", "resumed"})
         )
     if not valid_source:
         raise preparation_blocked("workspace_checkpoint_missing")
@@ -199,7 +207,7 @@ async def restored_sandbox(runtime: Runtime, scope: RunScope, saved: WorkspaceCh
 
 
 async def preserve_restoration(db: AsyncSession, session_id: str, old_id: str, new_id: str, scope: str) -> None:
-    from .product_continuation_models import ProductWorkspaceRestoration
+    from .continuations.product_continuation_models import ProductWorkspaceRestoration
 
     original = await db.get(ProductWorkspaceRestoration, (session_id, old_id))
     if original is None:
@@ -236,7 +244,7 @@ async def prepare_workspace(runtime: Runtime, prepared: PreparedTurn) -> Prepare
                 # immutable event/object remain; a new task gets no old actions.
                 session.snapshot = None
         return prepared
-    if reference.get("provider") not in {"modal", "lambda"}:
+    if reference.get("provider") not in {"modal", "lambda", "kubernetes"}:
         return prepared
     async with computer_timing(runtime.database, prepared.scope, "reuse", preparation=True) as timing:
         return await _prepare_workspace(runtime, prepared, reference, timing)
@@ -265,12 +273,12 @@ async def _prepare_workspace(
             raise preparation_blocked(code)
         preparation, revision = turn.preparation, session.revision
     async with asyncio.timeout(30):
-        if reference["provider"] == "lambda":
+        if reference["provider"] in {"lambda", "kubernetes"}:
             from pydantic_ai.workspaces import WorkspaceUnavailableError
 
-            from .lambda_control import LambdaControl
+            from .remote_providers import control as provider_control
             try:
-                alive = await (await LambdaControl(runtime.settings).get(reference["id"])).alive()
+                alive = await (await provider_control(runtime.settings, reference["provider"]).get(reference["id"])).alive()
             except WorkspaceUnavailableError:
                 alive = False
         else:
@@ -286,13 +294,13 @@ async def _prepare_workspace(
                 raise RuntimeError("Preparation changed before restore; retry the authorized preparation.")
             saved = await validate_checkpoint(database, db, session, scope, reference)
             expected = session.snapshot
-        if reference["provider"] == "lambda":
-            from .lambda_control import LambdaControl
+        if reference["provider"] in {"lambda", "kubernetes"}:
+            from .remote_providers import control as provider_control
             name = "native-restore:" + hashlib.sha256(
                 f"{scope.workspace_key}:{scope.turn_id}:{saved.image_id}:{reference['id']}".encode()
             ).hexdigest()
-            restored = await LambdaControl(runtime.settings).create(name, checkpoint=saved.image_id)
-            replacement = {"provider": "lambda", "id": restored.id}
+            restored = await provider_control(runtime.settings, reference["provider"]).create(name, checkpoint=saved.image_id)
+            replacement = {"provider": reference["provider"], "id": restored.id}
         else:
             async with asyncio.timeout(180):
                 sandbox = await restored_sandbox(runtime, scope, saved)
@@ -318,6 +326,19 @@ async def _prepare_workspace(
                 await preserve_restoration(db, session.id, reference["id"], replacement["id"], scope.workspace_key)
         prepared.workspace = replacement
         session.workspace = json.dumps(replacement)
+        recovered = await db.scalar(select(Event).where(
+            Event.session_id == session.id, Event.kind == "computer_recovered",
+        ).order_by(Event.id.desc()).limit(1))
+        if recovered is not None:
+            details = json.loads(database.security.unseal(recovered.content))
+            if details.get("restored") == reference["id"]:
+                # Human recovery changes the computer without rewriting model
+                # history. Tell the next execution not to trust old paths/tabs.
+                prepared.prompt += (
+                    "\n\nComputer recovery notice: " + details["notice"]
+                    + " Inspect current files and list browser tabs before using old paths or tab IDs. "
+                    "Prior actions and approvals remain recorded; do not repeat completed actions."
+                )
         # Once the SDK can mutate this computer, the preceding savepoint is no
         # longer current. A crash cannot silently roll files back to that point.
         session.snapshot = None

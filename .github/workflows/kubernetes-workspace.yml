@@ -1,0 +1,13 @@
+name: Kubernetes workspace
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  workspace:
+    uses: ./.github/workflows/kubernetes-workspace-build.yml
+    permissions:
+      contents: read

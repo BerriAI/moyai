@@ -28,7 +28,7 @@ from .security import Security
 if TYPE_CHECKING:
     from .product_connections import ProductConnections
 
-SERVICES: dict[
+HOSTED_MCP_SERVICES: dict[
     str, type[GitHub[RunScope] | Linear[RunScope] | Notion[RunScope] | Slack[RunScope]]
 ] = {
     "github": GitHub, "linear": Linear, "notion": Notion, "slack": Slack,
@@ -45,6 +45,18 @@ class SelectedConnection:
         return f"{self.grant.kind}_{self.grant.id[:8]}"
 
     @property
+    def optional_mcp(self) -> bool:
+        """Static-token MCP leaves own their listing/call connection contexts.
+
+        The hosted registry contains only Harness capabilities with that contract.
+        """
+        return (
+            (self.grant.kind == "mcp" or self.grant.kind in HOSTED_MCP_SERVICES)
+            and self.policy.product is None
+            and not self.policy.oauth
+        )
+
+    @property
     def shared_github(self) -> bool:
         return self.grant.kind == "github" and self.policy.product is not None
 
@@ -55,8 +67,13 @@ def selected_connections(scope: RunScope) -> tuple[SelectedConnection, ...]:
         for grant in sorted(scope.grants, key=lambda item: item.id)
     )
     if any(
-        item.grant.kind not in SERVICES
+        item.grant.kind not in HOSTED_MCP_SERVICES
         and item.grant.kind not in {"mcp", "litellm"}
+        and not (
+            item.grant.kind in {"gmail", "google_calendar"} and item.policy.oauth
+            and (item.grant.read_only or (item.grant.kind == "google_calendar" and item.policy.calendar_event_writes))
+            and item.policy.product is None
+        )
         and not (item.grant.kind == "gitlab" and item.policy.product is not None)
         for item in selected
     ):
@@ -73,6 +90,7 @@ class MCPConnectionCatalogToolset(CatalogToolset):
         from .runtime import current
 
         try:
+            await current().database.authorize_scope(ctx.deps)
             tools = await super().get_tools(ctx)
             await current().database.authorize_scope(ctx.deps)
             return tools
@@ -143,12 +161,34 @@ class ConnectionTools(Toolset[RunScope]):
         return args
 
 
-def connection_tools(security: Security) -> Toolset[RunScope]:
+def connection_tools(security: Security, *, read_only: bool = False) -> Toolset[RunScope]:
     catalog = ConnectionCatalog()
 
     def scoped(ctx: RunContext[RunScope], connection: SelectedConnection) -> AbstractToolset[RunScope]:
+        from .attention_policy import attention_reads
+
         grant, policy = connection.grant, connection.policy
-        if grant.kind == "litellm":
+        restricted = read_only or ctx.deps.attention
+        reads = attention_reads(grant) if restricted else frozenset()
+        if restricted and not reads:
+            raise PermissionError("Attention requires an explicit read-only tool policy.")
+
+        async def authorize() -> None:
+            from .runtime import current
+
+            await current().database.authorize_scope(ctx.deps)
+
+        if policy.oauth:
+            from .personal_oauth_tools import PersonalOAuthToolset
+
+            service = product_service()
+            native = (
+                PersonalOAuthToolset(service, ctx.deps, grant) if grant.kind == "github"
+                else service.toolset(ctx.deps, grant)
+            ).filtered(
+                lambda _ctx, tool: not grant.read_only or read_only_tool(tool),
+            )
+        elif grant.kind == "litellm":
             from .gateway_tools import gateway_toolset
             from .runtime import current
 
@@ -163,9 +203,6 @@ def connection_tools(security: Security) -> Toolset[RunScope]:
                 raise ValueError("Remote MCP connections require their own endpoint configuration.")
             runtime = current()
 
-            async def authorize() -> None:
-                await runtime.database.authorize_scope(ctx.deps)
-
             native = remote_mcp_toolset(
                 policy.mcp, security.unseal(grant.credential).decode(),
                 runtime.settings.mcp_allowed_origins, identity=f"connection_{grant.id}",
@@ -177,7 +214,7 @@ def connection_tools(security: Security) -> Toolset[RunScope]:
             credential = security.unseal(grant.credential).decode()
             if credential.strip().lower() == "oauth":
                 raise ValueError("Server connections require a token; interactive OAuth is not supported here.")
-            native = SERVICES[grant.kind](
+            native = HOSTED_MCP_SERVICES[grant.kind](
                 id=f"connection_{grant.id}", auth=credential, read_only=grant.read_only,
                 include_instructions=False,
             ).get_toolset()
@@ -190,13 +227,20 @@ def connection_tools(security: Security) -> Toolset[RunScope]:
                 for tool in definitions
             ]
 
-        return (
-            native.filtered(lambda _ctx, tool: policy.allows(tool.name))
+        scoped_tools = (
+            native.filtered(lambda _ctx, tool: policy.allows(tool.name) and (
+                not restricted or (tool.name in reads and read_only_tool(tool))
+            ))
             .prepared(prepare_approval)
             .approval_required(lambda _ctx, tool, _args: policy.needs_approval(approval_requirement(tool)))
             .prefixed(connection.prefix)
             .defer_loading()
         )
+        if connection.optional_mcp:
+            from .mcp_remote import OptionalMCPToolset
+
+            return OptionalMCPToolset(scoped_tools, grant.id, connection.prefix, authorize)
+        return scoped_tools
 
     def github(
         ctx: RunContext[RunScope], connections: tuple[SelectedConnection, ...], operation: str | None,
@@ -222,6 +266,14 @@ def connection_tools(security: Security) -> Toolset[RunScope]:
 
     def build(ctx: RunContext[RunScope], tool_name: str | None = None) -> AbstractToolset[RunScope]:
         connections = selected_connections(ctx.deps)
+        if (read_only or ctx.deps.attention) and any(
+            item.policy.product is not None and not (
+                item.grant.kind == "slack"
+                and item.policy.product.get("personal_owner") == ctx.deps.actor_id
+                and item.policy.product.get("access") == "personal_reads"
+            ) for item in connections
+        ):
+            raise PermissionError("Attention requires personal accounts, not workspace grants.")
         repositories = tuple(item for item in connections if item.shared_github)
         if tool_name is None:
             return CombinedToolset([
@@ -248,7 +300,10 @@ def connection_tools(security: Security) -> Toolset[RunScope]:
                 catalog, ctx, lambda name: build(ctx, name), reconstruct=lambda tool: reconstruct(ctx, tool),
             )
         catalog_type = (
-            MCPConnectionCatalogToolset if any(grant.kind in {"mcp", "litellm"} for grant in ctx.deps.grants)
+            MCPConnectionCatalogToolset if any(
+                connection.optional_mcp or connection.grant.kind == "litellm" or connection.policy.oauth
+                for connection in selected_connections(ctx.deps)
+            )
             else CatalogToolset
         )
         return catalog_type(
@@ -256,6 +311,23 @@ def connection_tools(security: Security) -> Toolset[RunScope]:
         )
 
     def reconstruct(ctx: RunContext[RunScope], tool: ToolDefinition) -> AbstractToolset[RunScope] | None:
+        unavailable = (tool.metadata or {}).get("moyai_mcp_unavailable")
+        if unavailable is not None:
+            from .mcp_remote import unavailable_mcp_tools
+            from .runtime import current
+
+            for connection in selected_connections(ctx.deps):
+                if connection.optional_mcp and connection.grant.id == unavailable:
+                    async def authorize() -> None:
+                        await current().database.authorize_scope(ctx.deps)
+
+                    if (
+                        tool.name != f"{connection.prefix}_connection_unavailable"
+                        or (tool.metadata or {}).get("moyai_mcp_turn") != ctx.deps.turn_id
+                    ):
+                        raise PermissionError("The MCP status does not match its selected connection.")
+                    return unavailable_mcp_tools(connection.grant.id, connection.prefix, ctx.deps.turn_id, authorize)
+            raise PermissionError("The unavailable MCP connection is no longer selected.")
         if not (tool.metadata or {}).get("moyai_github_provider"):
             return None
         from .product_github_routing import RoutedGitHubToolset
@@ -266,7 +338,8 @@ def connection_tools(security: Security) -> Toolset[RunScope]:
     # selected accounts inside its get-tools/call-tool activities instead:
     # credential decryption and canonical provider imports are not replay-safe.
     # Provider schemas, transport, calls and deferred approvals stay SDK-owned.
+    dynamic = DynamicToolset(resolve, id="moyai_connections", per_run_step=True)
     return ConnectionTools(
-        DynamicToolset(resolve, id="moyai_connections", per_run_step=True),
+        dynamic.filtered(lambda _ctx, tool: read_only_tool(tool)) if read_only else dynamic,
         id="moyai_connections",
     )

@@ -1,0 +1,56 @@
+{{- if .Values.maintenance.enabled -}}
+{{- $maintenance := .Values.maintenance -}}
+{{- if or (not .Values.application.suspended) (ne .Values.application.mode "singlePod") (not .Values.temporal.bundled) (not .Values.temporal.persistence) -}}
+  {{- fail "maintenance requires application.suspended=true, application.mode=singlePod and bundled Temporal with remote persistence" -}}
+{{- end -}}
+{{- if or (gt (len .Release.Namespace) 63) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" .Release.Namespace)) -}}
+  {{- fail "maintenance namespace must be a DNS label of at most 63 characters" -}}
+{{- end -}}
+{{- $name := required "maintenance.name is required" $maintenance.name -}}
+{{- if not (has $maintenance.operation (list "apply-upgrade" "recover-setup" "verify-checkpoint")) -}}
+  {{- fail "maintenance.operation must select an offline operation: apply-upgrade, recover-setup or verify-checkpoint" -}}
+{{- end -}}
+{{- $command := list "/app/.venv/bin/python" "-m" "moyai.deployment" $maintenance.operation "--require-temporal-identity" -}}
+{{- if eq $maintenance.operation "verify-checkpoint" -}}
+  {{- $manifest := clean $maintenance.manifest -}}
+  {{- if or (not (hasPrefix "/data/" $manifest)) (regexMatch "(^|/)\\.\\.(/|$)|[\\r\\n\\x00]" $maintenance.manifest) -}}
+    {{- fail "maintenance.manifest must be an absolute file path under /data without parent traversal" -}}
+  {{- end -}}
+  {{- if not (has $maintenance.recipe (list "source" "target")) }}{{ fail "verify-checkpoint requires maintenance.recipe=source or target" }}{{ end -}}
+  {{- $command = concat $command (list "--manifest" $manifest "--recipe" $maintenance.recipe) -}}
+{{- else if or $maintenance.manifest $maintenance.recipe -}}
+  {{- fail "maintenance.manifest and maintenance.recipe are only valid for verify-checkpoint" -}}
+{{- end -}}
+{{- $labels := include "moyai.extraLabels" (dict "root" . "workload" "application") | fromJson -}}
+{{- $labels = mergeOverwrite $labels (dict "app.kubernetes.io/instance" .Release.Name "app.kubernetes.io/component" "moyai-maintenance") -}}
+{{- $selected := true -}}
+{{- range $key, $value := include "moyai.applicationSelector" . | fromJson -}}
+  {{- if ne (get $labels $key) $value }}{{ $selected = false }}{{ end -}}
+{{- end -}}
+{{- if $selected }}{{ fail "the application Service selector would route traffic to the maintenance Job" }}{{ end -}}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{ $labels | toJson }}
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: {{ $maintenance.deadlineSeconds }}
+  completions: 1
+  parallelism: 1
+  template:
+    metadata:
+      labels: {{ $labels | toJson }}
+      annotations:
+        checksum/config: {{ include "moyai.consumerConfig" (dict "root" . "consumer" "application") | sha256sum }}
+    spec:
+      {{- include "moyai.applicationPodSettings" . | nindent 6 }}
+      restartPolicy: Never
+      containers:
+        - name: maintenance
+          command: {{ $command | toJson }}
+          {{- include "moyai.applicationContainer" (dict "root" . "pullPolicy" true "operation" $maintenance.operation) | nindent 10 }}
+      volumes:
+        {{- include "moyai.applicationVolumes" (dict "root" . "operation" $maintenance.operation) | nindent 8 }}
+{{- end }}

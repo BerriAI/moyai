@@ -21,7 +21,7 @@ from fastapi import FastAPI
 from pydantic_settings import BaseSettings
 
 SYNTHETIC_PRODUCT = {
-    "MOYAI_CORE": "pydantic", "MOYAI_PRODUCT_MODE": "existing", "MOYAI_RUNTIME_ROLE": "api",
+    "MOYAI_CORE": "pydantic", "MOYAI_RUNTIME_ROLE": "api",
     "MOYAI_DATABASE_URL": "postgresql://synthetic:password@127.0.0.1/isolated",
     "MOYAI_DATABASE_SCHEMA": "moyai", "MOYAI_NATIVE_SCHEMA": "moyai_native_schema",
     "MOYAI_SCHEMA_MODE": "verify", "MOYAI_DATABASE_INITIALIZE": "false",

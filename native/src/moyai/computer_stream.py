@@ -6,7 +6,7 @@ import asyncio
 import logging
 import time
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit, urlunsplit
@@ -33,6 +33,7 @@ VIEW_PORT = 6081
 CONTROL_PORT = 6080
 RECHECK_SECONDS = 1
 MAX_CLIENT_MESSAGE = 1024 * 1024
+DESKTOP_KEEPALIVE_SECONDS = 20  # Below the minimum configured idle timeout (60s).
 logger = logging.getLogger(__name__)
 
 
@@ -95,43 +96,24 @@ async def authenticate_socket(
     runtime: Runtime, socket: WebSocket, *, cookie_name: str,
 ) -> tuple[User, str, Request | None, ProductGrant | None]:
     """HTTP middleware does not protect upgrades; authenticate the original assertion here."""
-    if runtime.settings.product_mode == "existing" and runtime.product_identity is None:
-        raise HTTPException(503, "Canonical product authority is unavailable.")
-    if runtime.product_identity is not None:
-        request = Request({
-            **socket.scope, "type": "http", "method": "GET",
-            "scheme": "https" if socket.url.scheme == "wss" else "http", "state": {},
-        })
-        principal = await runtime.product_identity.authenticate(request, mutation=False)
-        async with runtime.database.sessions.begin() as db:
-            actor = await runtime.product_identity.project_native_user(db, principal)
-        return actor, "", request, principal.grant
-    token = socket.cookies.get(cookie_name, "")
-    identity = runtime.security.read_session(token)
-    if not identity:
-        raise HTTPException(401, "Sign in to view this computer.")
-    actor = await runtime.database.user(identity["user"])
-    if actor.auth_version != identity["version"]:
-        raise HTTPException(401, "Your sign-in expired.")
-    return actor, token, None, None
+    request = Request({
+        **socket.scope, "type": "http", "method": "GET",
+        "scheme": "https" if socket.url.scheme == "wss" else "http", "state": {},
+    })
+    principal = await runtime.product_identity.authenticate(request, mutation=False)
+    async with runtime.database.sessions.begin() as db:
+        actor = await runtime.product_identity.project_native_user(db, principal)
+    return actor, "", request, principal.grant
 
 
 async def validate(runtime: Runtime, access: StreamAccess) -> None:
-    if access.product_grant is not None:
-        identity = runtime.product_identity
-        if identity is None or access.product_request is None:
-            raise HTTPException(401, "The product sign-in configuration changed.")
-        # Re-authenticate the original cookie/CF assertion, including their
-        # expiry. Never replace the admitted grant with a later role/mapping.
-        principal = await identity.authenticate(access.product_request, mutation=False)
-        if principal.grant != access.product_grant:
-            raise HTTPException(401, "Your product authority changed.")
-    elif runtime.product_identity is not None:
+    if access.product_grant is None or access.product_request is None:
         raise HTTPException(401, "A verified product sign-in is required.")
-    elif access.session_token:
-        identity = runtime.security.read_session(access.session_token)
-        if not identity or identity["user"] != access.actor.id or identity["version"] != access.actor.auth_version:
-            raise HTTPException(401, "Your sign-in expired.")
+    # Re-authenticate the original cookie/CF assertion, including their
+    # expiry. Never replace the admitted grant with a later role/mapping.
+    principal = await runtime.product_identity.authenticate(access.product_request, mutation=False)
+    if principal.grant != access.product_grant:
+        raise HTTPException(401, "Your product authority changed.")
     # authorize also rechecks the actor's retained canonical grant and native
     # local enabled/auth version, for both streams and ordinary HTTP actions.
     session = await authorize(runtime, access.session_id, access.actor)
@@ -188,7 +170,28 @@ async def upstream(access: StreamAccess) -> AsyncIterator[ClientConnection]:
         compression=None, max_size=16 * 1024 * 1024, max_queue=8,
         open_timeout=15, close_timeout=3, ping_interval=20, ping_timeout=20, proxy=None,
     ) as connection:
-        yield connection
+        # A waiting login has no running workflow maintenance. Keep the existing
+        # computer alive only while this authorized foreground stream is open.
+        maintenance = asyncio.create_task(keep_desktop_alive(sandbox))
+        try:
+            yield connection
+        finally:
+            maintenance.cancel()
+            with suppress(asyncio.CancelledError):
+                await maintenance
+
+
+async def keep_desktop_alive(sandbox) -> None:
+    while True:
+        await asyncio.sleep(DESKTOP_KEEPALIVE_SECONDS)
+        try:
+            async with asyncio.timeout(15):
+                process = await sandbox.exec.aio("/bin/true", timeout=10)
+                await process.wait.aio()
+        except Exception as error:  # noqa: BLE001 - maintenance retries sanitized provider failures
+            # A transient keepalive failure is not evidence of expiry. The
+            # stream owns liveness/errors; never log provider connection details.
+            logger.warning("Desktop idle maintenance failed (%s).", type(error).__name__)
 
 
 async def relay(runtime: Runtime, socket: WebSocket, remote: ClientConnection, access: StreamAccess) -> None:

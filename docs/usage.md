@@ -2,6 +2,14 @@
 
 [Install Moyai](../README.md#run-locally) · [Documentation](README.md)
 
+## Share a chat with named people
+
+Open a web chat you own and choose **Share → Create restricted chat**. Moyai opens an empty conversation. In that conversation, choose **Share**, search for a teammate who has signed in, and add them as a **Viewer** or **Contributor**. Copy the chat link to send it to them. Opening the link requires an account on the member list.
+
+Viewers can read the conversation, live progress, and its saved files, including material created before the invitation. Contributors can also send prompts and attach input. Each prompt shows its author. Expand **Execution details** on a message to see its requester, payer and selected accounts. Contributors can edit or cancel their own queued messages and answer their own approval requests. The owner manages membership and can stop the chat.
+
+Contributors work from the public transcript and the chat’s computer, using the same permitted account selection for that computer. Personal connections and private-chat context stay with their owners. To change someone's access, open **Share** and change their role or remove them. Changing contributor access stops their queued work and fences running work at the next authorization check. Removing a reader also closes their live stream. Downloads and external actions completed before removal stay in effect.
+
 ## Resize the session sidebar
 
 On desktop, drag the right edge of the left session sidebar to change its width.
@@ -255,6 +263,13 @@ or the connected product's account services when running in a hosted workspace.
   changed or removed. Code examples and escaped references remain literal.
   A unique leading `/team` short name also works when sent directly; duplicate
   names require a scoped reference from the picker.
+  In Slack, send `/team investigate this` or `Can you use /team for this?` to
+  invoke the actual saved skill. Inline requests recognize `use`, `invoke`,
+  `run`, `apply` and `load`; merely discussing a name (`explain /team`) does not
+  invoke it. Use `/org:team` to disambiguate an organization skill.
+  Paths, links, quoted examples, block quotes, escaped references and code stay
+  literal. Only the signed sender's message selects skills; fetched thread
+  context and attachments cannot. Missing or ambiguous selections are rejected.
   Assistant replies and work updates reuse the same icon and readable name for
   skills selected in that conversation, including streamed text and saved updates
   after reload. Plain references and standalone inline-code references such as
@@ -262,7 +277,10 @@ or the connected product's account services when running in a hosted workspace.
   examples stay literal. Unknown or ambiguous short names stay unchanged.
   This display uses saved selection metadata and makes no additional library
   request or skill invocation.
-  Personal skills are limited to their owner's private web conversations.
+  Personal skills are limited to their owner's private web conversations,
+  including replies from the verified owner's explicitly linked Slack DM.
+  Ordinary Slack channels and bot DMs are shared execution contexts and can
+  invoke organization skills only; a DM alone does not grant personal access.
   Existing-product installations load the original personal/organization
   instructions and supporting-file contents at execution, without converting or
   rewriting the library. Archived, disabled, inaccessible or ambiguous skills
@@ -275,11 +293,20 @@ or the connected product's account services when running in a hosted workspace.
   delete a saved skill. Its `skill_list`, `skill_read`, `skill_create`,
   `skill_update` and `skill_delete` tools use the same canonical library.
   Personal writes require an individual requester in a private web chat;
-  organization writes require an administrator in a shared web chat. Delegated
+  organization writes require an administrator in a shared web or Slack chat.
+  Slack management requires a fresh, unambiguous link to an eligible individual
+  account; the linked account's current role is checked for every operation.
+  Personal management also works through the owner's explicitly linked private
+  web-session DM, but not in ordinary Slack-origin chats. Delegated
   and automated work cannot manage skills. Updates require the revision from
   a fresh read and preserve supporting files when omitted. Delete archives a
   skill and removes it from the picker; ask to restore it to make it available
   again. Changes apply to subsequent invocations. Bundled skills remain unchanged.
+  **Automatic skill learning** can save reusable procedures from completed web
+  chats: private chats produce personal skills, and administrators' shared chats
+  can produce organization skills. Both settings start disabled. Learned skills
+  include source evidence and can be reused in later relevant web chats; manual
+  edits and archived skills are never overwritten. See [skill learning](skill-learning.md).
 - **Memory:** inspect and edit the Harness memory store in your authorized
   namespaces. Version checks reject conflicting edits. Other users' personal
   memory is not available to administrators.
@@ -364,40 +391,29 @@ requires ordered server clocks, and uses the first observed outbound attempt's
 own broker receipt even if retries settle out of order. Measurements appear on
 `/api/settings/performance` and in its per-turn CSV export.
 
-## Separate API and workers (standalone installations)
+## Roles and schemas
 
-Configure a Temporal service, `TEMPORAL_TASK_QUEUE`, a dedicated PostgreSQL
-database, a shared `ENCRYPTION_KEY`, and shared object storage. Use the same
-configuration on every API and worker:
-
-```sh
-uv run moyai serve --host 127.0.0.1 --port 8796
-uv run moyai worker
-```
-
-The API owns admission/dispatch and optional Slack delivery. Workers execute the
-registered native activities. Use HTTPS at the application edge,
-`MOYAI_PUBLIC_URL`, and `MOYAI_SECURE_COOKIES=true`.
+An installation runs the API, coordinator, broker and worker from the same image;
+see the [Docker installation guide](../deploy/docker/README.md) and the
+[Helm chart](../charts/moyai/README.md). Use HTTPS at the application edge.
 
 Application tables have a `moyai_` prefix. Harness manages its own native tables.
-Standalone development can bootstrap its own database. Existing-product mode
-uses the canonical product database with an explicitly provisioned native schema,
-reuses canonical identities and exposes historical sessions as read-only history.
-Old sandboxes and pending workflows are not implicitly converted.
+Moyai uses the canonical product database with an explicitly provisioned native
+schema, and exposes historical sessions as read-only history. Old sandboxes and
+pending workflows are not implicitly converted.
 
-Existing-product startup verifies versioned application and Harness provisioning
-receipts. It never bootstraps a replacement user directory. The stock Harness
-stores still perform their documented lazy, idempotent DDL on first use; see the
-deployment boundary for required permissions and explicit provisioning commands.
-Drain or version active Temporal workflows before changing registered activity
-names or pinned SDK execution behavior.
+Startup verifies versioned application and Harness provisioning receipts. It
+never bootstraps a replacement user directory. The stock Harness stores still
+perform their documented lazy, idempotent DDL on first use; see the deployment
+boundary for required permissions and explicit provisioning commands. Drain or
+version active Temporal workflows before changing registered activity names or
+pinned SDK execution behavior.
 
 ## Accounts and integrations
 
 Add accounts in **Connections**, then set your preferences in **Settings → General**.
 **Use chat defaults** retains a continuation's latest selection when it belongs to
-you. New existing-product chats use available accounts; standalone chats start
-without accounts. **Choose connections** saves your own selection for future
+you. New chats use available accounts. **Choose connections** saves your own selection for future
 messages. Only accounts permitted in the chat are used. Read-only is the default;
 non-read-only tools require explicit approval by default.
 
@@ -522,6 +538,8 @@ not implemented by this adapter.
   An approval cannot restore a revoked account grant.
 - Native working-history search and memory are scoped independently of the
   shared product conversation. Private and shared memory namespaces differ.
+  Hosted [personal memory](personal-memory.md) can recall existing preferences
+  in private chats; notes learned there remain limited to private chats.
 - A possibly dispatched shell or connected-service write retains an unresolved
   receipt. Another write is blocked even if the model changes the call ID.
   The requester can record inspected evidence using

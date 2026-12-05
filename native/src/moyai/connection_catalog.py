@@ -9,11 +9,12 @@ import json
 import math
 import re
 import time
-from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 from typing import Any
+from weakref import WeakValueDictionary
 
+from cachetools import TTLCache
 from pydantic import TypeAdapter
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import ToolSearch
@@ -98,15 +99,8 @@ class Definition:
     max_retries: int
 
 
-@dataclass
-class Loading:
-    lock: asyncio.Lock
-    users: int = 0
-
-
 @dataclass(frozen=True)
 class Entry:
-    expires: float
     definitions: dict[str, Definition]
     size: int
 
@@ -115,11 +109,10 @@ class ConnectionCatalog:
     """An optimization, not authority: scoped to a turn and bounded by age/size."""
 
     def __init__(self, *, ttl: float = 300, max_bytes: int = 16_000_000):
-        self.ttl = ttl
-        self.max_bytes = max_bytes
-        self.entries: OrderedDict[str, Entry] = OrderedDict()
-        self.loading: dict[str, Loading] = {}
-        self.size = 0
+        self.entries: TTLCache[str, Entry] = TTLCache(
+            maxsize=max_bytes, ttl=ttl, timer=lambda: time.monotonic(), getsizeof=lambda entry: entry.size,
+        )
+        self.loading: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
     @staticmethod
     def key(ctx: RunContext[RunScope]) -> str:
@@ -138,15 +131,10 @@ class ConnectionCatalog:
         return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
     def discard(self, key: str) -> None:
-        if entry := self.entries.pop(key, None):
-            self.size -= entry.size
+        self.entries.pop(key, None)
 
     def get(self, key: str) -> dict[str, Definition] | None:
-        now = time.monotonic()
-        for expired in [name for name, entry in self.entries.items() if entry.expires <= now]:
-            self.discard(expired)
         if entry := self.entries.get(key):
-            self.entries.move_to_end(key)
             return copy.deepcopy(entry.definitions)
         return None
 
@@ -162,13 +150,13 @@ class ConnectionCatalog:
         size = len(TypeAdapter(list[ToolDefinition]).dump_json(
             [item.tool_def for item in definitions.values()]
         ))
-        if size > self.max_bytes:
+        if size > self.entries.maxsize:
             return
         self.discard(key)
-        while self.entries and (self.size + size > self.max_bytes or len(self.entries) >= 32):
-            self.discard(next(iter(self.entries)))
-        self.entries[key] = Entry(time.monotonic() + self.ttl, definitions, size)
-        self.size += size
+        # TTLCache owns expiry, LRU and byte accounting; retain our entry cap.
+        if len(self.entries) >= 32:
+            self.entries.popitem()
+        self.entries[key] = Entry(definitions, size)
 
 
 class CatalogToolset(AbstractToolset[RunScope]):
@@ -221,19 +209,14 @@ class CatalogToolset(AbstractToolset[RunScope]):
     async def get_tools(self, ctx: RunContext[RunScope]) -> dict[str, ToolsetTool[RunScope]]:
         cached = self.catalog.get(self.key)
         if cached is None:
-            loading = self.catalog.loading.setdefault(self.key, Loading(asyncio.Lock()))
-            loading.users += 1
-            try:
-                async with loading.lock:
-                    cached = self.catalog.get(self.key)
-                    if cached is None:
-                        tools = await self._live(ctx)
-                        self.catalog.put(self.key, tools)
-                        return tools
-            finally:
-                loading.users -= 1
-                if not loading.users:
-                    del self.catalog.loading[self.key]
+            # Each owner/waiter holds the lock; no manual reference count survives cancellation.
+            lock = self.catalog.loading.setdefault(self.key, asyncio.Lock())
+            async with lock:
+                cached = self.catalog.get(self.key)
+                if cached is None:
+                    tools = await self._live(ctx)
+                    self.catalog.put(self.key, tools)
+                    return tools
         # Durable discovery serializes only tool_def/max_retries. The SDK calls
         # get_tool_for_tool_def below to obtain the real validator before dispatch.
         return {
@@ -247,15 +230,26 @@ class CatalogToolset(AbstractToolset[RunScope]):
     async def get_tool_for_tool_def(
         self, tool_def: ToolDefinition, ctx: RunContext[RunScope],
     ) -> ToolsetTool[RunScope]:
+        from .effects import EFFECT_RESULTS_VERSION, with_effect_result
+
         current = (await self._live(ctx, tool_def.name, tool_def)).get(tool_def.name)
-        if current is None or (
-            current.tool_def.parameters_json_schema != tool_def.parameters_json_schema
-            or current.tool_def.kind != tool_def.kind
-            or current.tool_def.metadata != tool_def.metadata
-        ):
-            self.catalog.discard(self.key)
-            raise ToolFailed("The connection's tool definition changed. Discover its tools again before retrying.")
-        return current
+        if current is not None:
+            live = current.tool_def
+            # Workflow preparation adds this marker after discovery. Reapply the
+            # same rule when the saved definition belongs to a marked history.
+            if (
+                (tool_def.metadata or {}).get(EFFECT_RESULTS_VERSION) is True
+                and EFFECT_RESULTS_VERSION not in (live.metadata or {})
+            ):
+                live = with_effect_result(live)
+            if (
+                live.parameters_json_schema == tool_def.parameters_json_schema
+                and live.kind == tool_def.kind
+                and live.metadata == tool_def.metadata
+            ):
+                return current
+        self.catalog.discard(self.key)
+        raise ToolFailed("The connection's tool definition changed. Discover its tools again before retrying.")
 
     async def call_tool(
         self, name: str, tool_args: dict[str, Any], ctx: RunContext[RunScope], tool: ToolsetTool[RunScope],

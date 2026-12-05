@@ -3,6 +3,7 @@
 import re
 from datetime import UTC, datetime
 from typing import Annotated, Literal
+from urllib.parse import urlsplit
 from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -30,13 +31,25 @@ class Timing(BaseModel):
     timezone: str = Field(default='America/Los_Angeles', max_length=100)
     cron: str = Field(default='', max_length=200)
     run_at: datetime | None = None
+    start_at: datetime | None = Field(default=None, description='Optional earliest scheduled admission, as an exact instant with a timezone.')
+    end_at: datetime | None = Field(default=None, description='Optional last scheduled admission, as an exact instant with a timezone. Already admitted work continues.')
 
     @model_validator(mode='after')
     def valid_schedule(self):
+        for field in ('start_at', 'end_at'):
+            value = getattr(self, field)
+            if value is not None:
+                if value.utcoffset() is None:
+                    raise ValueError('Schedule bounds must include a timezone.')
+                setattr(self, field, value.astimezone(UTC))
+        if self.start_at is not None and self.end_at is not None and self.start_at >= self.end_at:
+            raise ValueError('The schedule end must be after its start.')
         if self.frequency == 'once':
             if not self.run_at or self.run_at.utcoffset() is None:
                 raise ValueError('Choose a one-time date with its timezone.')
             self.run_at = self.run_at.astimezone(UTC).replace(microsecond=0)
+            if not self.within_window(self.run_at):
+                raise ValueError('The one-time run must be inside its schedule window.')
         if self.frequency == 'cron':
             fields = self.cron.split()
             if len(fields) != 5:
@@ -60,17 +73,22 @@ class Timing(BaseModel):
             raise ValueError('Choose a valid IANA timezone, such as America/Los_Angeles.') from None
         return value
 
+    def within_window(self, at: datetime) -> bool:
+        """Temporal bounds are inclusive; this does not match recurrence rules."""
+        return (self.start_at is None or at >= self.start_at) and (self.end_at is None or at <= self.end_at)
+
     def spec(self):
         if self.frequency == 'cron':
-            return ScheduleSpec(cron_expressions=[self.cron], time_zone_name=self.timezone)
+            return ScheduleSpec(cron_expressions=[self.cron], time_zone_name=self.timezone,
+                                start_at=self.start_at, end_at=self.end_at)
         if self.frequency == 'once':
             at = self.run_at
-            return ScheduleSpec(time_zone_name='UTC', calendars=[ScheduleCalendarSpec(
+            return ScheduleSpec(time_zone_name='UTC', start_at=self.start_at, end_at=self.end_at, calendars=[ScheduleCalendarSpec(
                 year=[ScheduleRange(at.year)], month=[ScheduleRange(at.month)], day_of_month=[ScheduleRange(at.day)],
                 hour=[ScheduleRange(at.hour)], minute=[ScheduleRange(at.minute)], second=[ScheduleRange(at.second)])])
         hour, minute = map(int, self.time.split(':'))
         days = [ScheduleRange(1, 5)] if self.frequency == 'weekdays' else [ScheduleRange(self.weekday)] if self.frequency == 'weekly' else [ScheduleRange(0, 6)]
-        return ScheduleSpec(time_zone_name=self.timezone, calendars=[ScheduleCalendarSpec(
+        return ScheduleSpec(time_zone_name=self.timezone, start_at=self.start_at, end_at=self.end_at, calendars=[ScheduleCalendarSpec(
             hour=[ScheduleRange(0, 23)] if self.frequency == 'hourly' else [ScheduleRange(hour)],
             minute=[ScheduleRange(minute)], day_of_week=days)])
 
@@ -88,13 +106,54 @@ class Trigger(BaseModel):
         return self
 
 
+class AttentionSource(BaseModel):
+    model_config = ConfigDict(json_schema_serialization_defaults_required=True, extra='forbid')
+    connection_id: str = Field(pattern=r'^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$')
+    source: str = Field(min_length=1, max_length=1000, pattern=r'^https://[^@\s?#]+$',
+                        description='Owner-approved GitHub repository URL. Restricted discovery currently supports the official GitHub read-only MCP connection.')
+
+    @field_validator('source')
+    @classmethod
+    def github_repository(cls, value):
+        parsed = urlsplit(value)
+        parts = parsed.path.strip('/').removesuffix('.git').split('/')
+        if parsed.netloc.lower() != 'github.com' or len(parts) != 2 or not all(
+            re.fullmatch(r'[A-Za-z0-9_.-]+', part) and part not in {'.', '..'} for part in parts
+        ):
+            raise ValueError('Choose a GitHub repository URL, such as https://github.com/owner/repository.')
+        return f'https://github.com/{parts[0]}/{parts[1]}'
+
+
 class Definition(BaseModel):
     model_config = ConfigDict(json_schema_serialization_defaults_required=True, extra='forbid', str_strip_whitespace=True)
     name: str = Field(min_length=2, max_length=100)
     prompt: str = Field(min_length=3)
+    kind: Literal['task', 'attention'] = Field(
+        default='task',
+        description='Attention checks read selected accounts and quietly decide whether to message the owner in their Dot chat. They cannot take external actions.',
+    )
+    attention_mode: Literal['focused', 'discovery'] = Field(
+        default='focused',
+        description='Discovery is one standing check of approved accounts for useful developments, without per-item reminders. Its prompt supplies private priorities to judgment and is never sent to the account-reading agent.',
+    )
+    attention_sources: list[AttentionSource] = Field(
+        default_factory=list, max_length=4,
+        description='Optional owner-approved starting locations for discovery. Omit to check account-native recent activity.',
+    )
+    visibility: Literal['private', 'shared'] = Field(
+        default='shared', description='Private definitions and runs are visible only to their owner. Fixed after creation.',
+    )
+    connection_ids: list[Annotated[str, Field(pattern=r'^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$')]] = Field(
+        default_factory=list, max_length=30,
+        description='Exact authorized connection IDs for new-chat runs. Existing-chat runs retain that chat’s selected accounts.',
+    )
     session_id: str | None = Field(
         default=None, pattern=r'^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$',
-        description='Continue this existing shared chat on every run, retaining its history and computer. Omit for a new chat each run.',
+        description='Continue an owned chat with matching visibility on every run, retaining its history and computer. Omit for a new chat each run.',
+    )
+    bot_id: str | None = Field(
+        default=None, pattern=r'^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$',
+        description='Message this bot’s current web coordinator. Bot access controls apply; its current accounts, instructions and models supply execution authority. Fixed after creation.',
     )
     triggers: list[Trigger] = Field(min_length=1)
     max_runs_per_hour: int | None = Field(default=50, ge=1)
@@ -137,8 +196,36 @@ class Definition(BaseModel):
 
     @model_validator(mode='after')
     def distinct_triggers(self):
+        if self.bot_id is not None and (
+            self.kind != 'task' or self.visibility != 'private'
+            or self.session_id or self.connection_ids or self.plugins or self.model
+            or self.repo_url or self.github_repository_id or self.gitlab_project_id
+            or self.environment_id != 'none' or self.mode != 'modal'
+            or self.self_management.allowed() or any(trigger.event for trigger in self.triggers)
+        ):
+            raise ValueError('Bot automations require private calendar triggers and use the bot’s current settings; do not select personal accounts, a chat, project, model or self-management.')
+        if self.attention_sources and (
+            self.attention_mode != 'discovery'
+            or not {source.connection_id for source in self.attention_sources}.issubset(set(self.connection_ids))
+        ):
+            raise ValueError('Restricted discovery sources must belong to selected accounts.')
+        if self.attention_mode == 'discovery' and (
+            self.kind != 'attention' or len(self.prompt) > 2000
+            or len(self.triggers) != 1
+        ):
+            raise ValueError('Discovery requires one attention schedule and scan instructions of at most 2000 characters.')
         if len({t.id for t in self.triggers}) != len(self.triggers):
             raise ValueError('Each trigger needs a unique identifier.')
+        if self.visibility == 'private' and any(t.event for t in self.triggers):
+            raise ValueError('Private automations support calendar schedules. Event sources require a shared automation.')
+        if self.visibility == 'private' and self.plugins:
+            raise ValueError('Private automations require exact connection_ids or the selected chat’s accounts.')
+        if self.kind == 'attention' and (
+            self.visibility != 'private' or any(t.event for t in self.triggers)
+            or self.repo_url or self.environment_id != 'none' or self.plugins
+            or self.self_management.allowed()
+        ):
+            raise ValueError('Attention checks require a private Dot chat, calendar schedules, no project, environment_id="none", and no self-management.')
         if self.gitlab_project_id is not None and (
             not self.repo_url or repository_provider(self.repo_url) != 'gitlab'
             or self.github_repository_id is not None

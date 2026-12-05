@@ -124,6 +124,10 @@ class SlackFiles:
         if not self.owner.status(connection=connection)['enabled'] or installation.get('team_id') != team:
             raise SlackFileError('access_changed')
 
+    async def verify_access(self, team):
+        """Transport seam for live authority without changing the file reader."""
+        await database(self.check_access, team)
+
     async def read(self, file_id, team):
         """Retry only verified GETs, never publish partial or unverifiable bytes."""
         loop = asyncio.get_running_loop()
@@ -164,11 +168,11 @@ class SlackFiles:
             raise exc from None
         transferred = False
         try:
-            await database(self.check_access, team)
+            await self.verify_access(team)
             async with asyncio.timeout(INSPECTION_BUDGET_SECONDS):
                 inspected = (await file_operation(inspect_canvas, raw) if state.get('representation') == 'canvas_html'
                              else await self.inspect(name, raw, claimed_type))
-            await database(self.check_access, team)
+            await self.verify_access(team)
             raw.seek(0)
             transferred = True
             return name, raw, inspected
@@ -193,20 +197,20 @@ class SlackFiles:
         raw = None
         transferred = False
         try:
-            await database(self.check_access, team)
+            await self.verify_access(team)
             if not isinstance(file_id, str) or not re.fullmatch(r'F[A-Z0-9]{1,30}', file_id):
                 raise SlackFileError('invalid_identifier')
             state['stage'] = 'metadata'
             self.check_rate_limit()
             state['stage'] = 'access'
             token = await connectors.slack_bot_token()
-            await database(self.check_access, team)
+            await self.verify_access(team)
             headers = {'Authorization': 'Bearer ' + token, 'Accept-Encoding': 'identity'}
             state['stage'] = 'metadata'
             # Saved OAuth scopes can be stale after an installation changes.
             info = await connectors.request('GET', 'https://slack.com/api/files.info',
                 headers=headers, params={'file': file_id}, allowed_errors=('missing_scope',))
-            await database(self.check_access, team)
+            await self.verify_access(team)
             if info.get('ok') is False and info.get('error') == 'missing_scope':
                 raise SlackFileError('missing_scope')
             file = info.get('file')
@@ -300,7 +304,7 @@ class SlackFiles:
                 raise SlackFileError('metadata_size_mismatch', retryable=True)
             if canvas and not received:
                 raise SlackFileError('canvas_representation')
-            await database(self.check_access, team)
+            await self.verify_access(team)
             raw.seek(0)
             transferred = True
             return name, raw, file.get('mimetype') or ''

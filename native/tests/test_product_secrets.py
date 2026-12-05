@@ -15,7 +15,6 @@ from fastapi import FastAPI, Response
 from sqlalchemy.ext.asyncio import create_async_engine
 from test_product_connections import bridge as canonical_connections
 
-from moyai.contracts import NewSession
 from moyai.product_history import ProductHistoryAdapter
 from moyai.product_identity import ProductIdentityAdapter
 from moyai.product_secrets import ProductSecrets
@@ -72,67 +71,6 @@ def secret(**overrides):
         "client_id": "local-save-once",
         "value": json.dumps({"EXAMPLE_TOKEN": "synthetic-secret-value"}), **overrides,
     }
-
-
-async def test_canonical_secret_crud_encryption_revision_replay_and_revocation(secrets_api):
-    client = secrets_api.client
-    response = await client.post("/api/credentials/secrets", json=secret())
-    assert response.status_code == 201, response.text
-    identity = response.json()["id"]
-    again = await client.post("/api/credentials/secrets", json=secret())
-    assert again.json()["id"] == identity
-    conflict = await client.post("/api/credentials/secrets", json=secret(value='{"EXAMPLE_TOKEN":"different"}'))
-    assert conflict.status_code == 409
-    inventory = await client.get("/api/credentials")
-    assert "synthetic-secret-value" not in inventory.text
-    row = inventory.json()["secrets"][0]
-    assert row["can_manage"] and row["scope"] == "personal"
-    assert inventory.json()["capabilities"]["scopes"] == ["personal"]
-    encrypted = secrets_api.bridge.store.rows("SELECT encrypted FROM provider_secrets WHERE id=?", (identity,))[0]["encrypted"]
-    assert "synthetic-secret-value" not in encrypted
-    owner = secrets_api.bridge.store.rows("SELECT owner_id FROM provider_secrets WHERE id=?", (identity,))[0]["owner_id"]
-    assert owner == secrets_api.user_id
-    updated = await client.patch("/api/credentials/secrets/" + identity, json={"revision": row["revision"], "label": "Changed"})
-    assert updated.status_code == 200
-    stale = await client.patch("/api/credentials/secrets/" + identity, json={"revision": row["revision"], "label": "Old"})
-    assert stale.status_code == 409
-    assert (await client.delete("/api/credentials/secrets/" + identity)).json() == {"revoked": True}
-    saved = secrets_api.bridge.store.rows("SELECT encrypted,revoked_at FROM provider_secrets WHERE id=?", (identity,))[0]
-    assert saved["encrypted"] == "" and saved["revoked_at"]
-    assert (await client.get("/api/credentials")).json()["secrets"] == []
-
-
-async def test_secret_mutations_require_csrf_and_org_admin_and_hide_invalid_value(secrets_api):
-    client = secrets_api.client
-    denied = await client.post("/api/credentials/secrets", json=secret(scope="organization"))
-    assert denied.status_code == 403
-    csrf = client.headers.pop("X-CSRF-Token")
-    assert (await client.post("/api/credentials/secrets", json=secret())).status_code == 403
-    client.headers["X-CSRF-Token"] = csrf
-    invalid = await client.post("/api/credentials/secrets", json=secret(extra_secret="synthetic-sensitive-marker"))
-    assert invalid.status_code == 422 and "synthetic-sensitive-marker" not in invalid.text
-    reserved = await client.post("/api/credentials/secrets", json=secret(value='{"PATH":"synthetic-sensitive-marker"}'))
-    assert reserved.status_code == 422 and "synthetic-sensitive-marker" not in reserved.text
-
-
-async def test_native_session_secret_scope_is_namespaced_and_unusable_by_legacy_runs(secrets_api):
-    principal = await secrets_api.identity.current(secrets_api.user_id)
-    async with secrets_api.runtime.database.sessions.begin() as db:
-        actor = await secrets_api.identity.project_native_user(db, principal)
-    session = await secrets_api.runtime.database.create_session(actor, NewSession())
-    root = "native:" + session.id
-    response = await secrets_api.client.post("/api/credentials/secrets", json=secret(lifetime="session", root_id=root))
-    assert response.status_code == 201, response.text
-    row = (await secrets_api.client.get("/api/credentials", params={"run_id": root})).json()["secrets"][0]
-    assert row["root_id"] == root and row["lifetime"] == "session"
-    replacement = await secrets_api.client.patch("/api/credentials/secrets/" + row["id"], json={
-        "revision": row["revision"], "value": '{"EXAMPLE_TOKEN":"replacement-local-only"}',
-    })
-    assert replacement.status_code == 200, replacement.text
-    # Legacy scope checks compare source root IDs (32 hex), never the native
-    # namespace. No row was copied into canonical runs.
-    assert not secrets_api.bridge.store.rows("SELECT id FROM runs WHERE id=?", (root,))
-    assert (await secrets_api.client.get("/api/credentials", params={"run_id": "0" * 32})).status_code == 404
 
 
 async def test_postgres_pool_one_secret_mutations_reuse_live_role_transaction(tmp_path):

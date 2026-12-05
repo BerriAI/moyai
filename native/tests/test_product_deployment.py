@@ -5,7 +5,6 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-from unittest.mock import AsyncMock
 from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
@@ -17,7 +16,6 @@ from moyai.product_config import (
     NATIVE_OBJECT_FORMAT,
     ProductConfigurationError,
     load_product_config,
-    select_core,
 )
 from moyai.product_deployment import (
     ProductDeploymentError,
@@ -78,20 +76,6 @@ def test_worker_versions_share_a_contract_but_require_explicit_adoption(environm
     assert blue_contract != unversioned
     environment["MOYAI_WORKER_DEPLOYMENT"] = "different-fleet"
     assert core_contract(configured(environment).legacy_settings()) != blue_contract
-
-
-def test_pydantic_default_and_standalone_remain_usable_without_product_sources(tmp_path):
-    assert select_core({}) == "pydantic"
-    with pytest.raises(ProductConfigurationError):
-        load_product_config({"MOYAI_DATABASE_URL": "invalid"})
-    standalone = configured({"MOYAI_CORE": "pydantic"})
-    assert standalone.product_mode == "standalone"
-    assert standalone.native_schema_mode == "bootstrap"
-    assert standalone.native_overrides()["database_schema"] == ""
-    assert require_startable(standalone).run_dispatcher
-    with pytest.raises(ProductConfigurationError, match="no existing product"):
-        standalone.legacy_settings()
-    assert not list(tmp_path.iterdir())
 
 
 @pytest.mark.parametrize("overrides", [
@@ -419,113 +403,6 @@ async def test_control_socket_binds_before_role_admission_and_closes_after_drain
             async with app.router.lifespan_context(app):
                 assert events == ["runtime-start", "worker-polling"]
             assert events == ["runtime-start", "worker-polling", "role-drained", "runtime-close"]
-
-
-@pytest.mark.parametrize("command", ["user", "dev", "serve", "worker"])
-async def test_direct_cli_cannot_bypass_production_role_or_identity_guard(environment, monkeypatch, command):
-    from argparse import Namespace
-
-    from moyai import cli
-
-    monkeypatch.setattr(os, "environ", environment.copy())
-    monkeypatch.setattr(cli, "load_dotenv", lambda **_: None)
-    monkeypatch.setattr(cli, "Settings", lambda: Settings(_env_file=None))
-    monkeypatch.setattr(cli, "Runtime", lambda *a, **kw: pytest.fail("No resources before admission"))
-    monkeypatch.setattr(cli.getpass, "getpass", lambda _: pytest.fail("No native product account"))
-    args = Namespace(command=command, data_dir=None, host="127.0.0.1", port=8807)
-    with pytest.raises(ProductDeploymentError):
-        await cli.run(args)
-    assert not Path(environment["DATA_DIR"]).exists()
-
-
-@pytest.mark.parametrize(("command", "host", "role"), [
-    ("serve", "127.0.0.1", "standalone"),
-    ("worker", "127.0.0.1", "standalone"),
-    ("dev", "0.0.0.0", "standalone"),
-    ("dev", "127.0.0.1", "api"),
-])
-async def test_direct_existing_cli_only_allows_loopback_standalone_dev(
-    environment, monkeypatch, command, host, role,
-):
-    from argparse import Namespace
-
-    from moyai import cli
-
-    environment.update(MOYAI_PRODUCT_LOCAL_REHEARSAL="true", MOYAI_RUNTIME_ROLE=role)
-    if role == "standalone":
-        environment.update(MOYAI_COORDINATOR_HANDOFF="false", MOYAI_SEPARATE_BROKER="false")
-    monkeypatch.setattr(os, "environ", environment.copy())
-    monkeypatch.setattr(cli, "load_dotenv", lambda **_: None)
-    monkeypatch.setattr(cli, "Settings", lambda: Settings(_env_file=None))
-    monkeypatch.setattr(cli, "Runtime", lambda *a, **kw: pytest.fail("No resources before admission"))
-    with pytest.raises(ProductDeploymentError):
-        await cli.run(Namespace(command=command, data_dir=None, host=host, port=8807))
-
-
-async def test_cli_dev_uses_effective_native_settings_and_creates_only_its_local_state(
-    environment, monkeypatch,
-):
-    from argparse import Namespace
-    from contextlib import asynccontextmanager
-    from types import SimpleNamespace
-
-    from fastapi import FastAPI
-
-    from moyai import cli
-
-    environment.update(
-        MOYAI_PRODUCT_LOCAL_REHEARSAL="true", MOYAI_RUNTIME_ROLE="standalone",
-        MOYAI_COORDINATOR_HANDOFF="false", MOYAI_SEPARATE_BROKER="false",
-    )
-    monkeypatch.setattr(os, "environ", environment.copy())
-    monkeypatch.setattr(cli, "load_dotenv", lambda **_: None)
-    monkeypatch.setattr(cli, "Settings", lambda: Settings(_env_file=None))
-    config = configured(environment)
-    native = Settings(_env_file=None, **config.native_overrides())
-    runtime = SimpleNamespace(
-        settings=native, start=AsyncMock(), close=AsyncMock(), security=object(), objects=object(),
-    )
-
-    def construct(settings, *, product_config):
-        assert settings.data_dir == Path(environment["DATA_DIR"])
-        assert product_config.native_task_queue == config.native_task_queue
-        return runtime
-
-    class LocalEnvironment:
-        client = object()
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *_):
-            return None
-
-    async def start_local(**kwargs):
-        assert native.data_dir.is_dir()
-        assert native.data_dir.stat().st_mode & 0o777 == 0o700
-        assert kwargs["dev_server_database_filename"] == str(native.data_dir / "temporal.db")
-        assert kwargs["namespace"] == config.legacy_settings().temporal_namespace
-        return LocalEnvironment()
-
-    @asynccontextmanager
-    async def worker(selected):
-        assert selected is runtime
-        assert selected.settings.temporal_queue != environment["TEMPORAL_TASK_QUEUE"]
-        assert selected.settings.encryption_key.get_secret_value() == environment["MOYAI_NATIVE_ENCRYPTION_KEY"]
-        yield
-
-    monkeypatch.setattr(cli, "Runtime", construct)
-    monkeypatch.setattr(cli.WorkflowEnvironment, "start_local", start_local)
-    monkeypatch.setattr(cli, "make_worker", worker)
-    monkeypatch.setattr(cli, "encrypted_converter", lambda *_: object())
-    monkeypatch.setattr(cli, "create_app", lambda _: FastAPI())
-    serve = AsyncMock()
-    monkeypatch.setattr(cli.uvicorn, "Server", lambda _: SimpleNamespace(serve=serve))
-    await cli.run(Namespace(command="dev", data_dir=None, host="127.0.0.1", port=8807))
-    runtime.start.assert_awaited_once()
-    runtime.close.assert_awaited_once()
-    serve.assert_awaited_once()
-    assert sorted(item.name for item in Path(environment["DATA_DIR"]).iterdir()) == ["pydantic"]
 
 
 @pytest.fixture

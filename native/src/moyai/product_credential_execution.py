@@ -77,12 +77,19 @@ class ProductCredentialExecution:
         self, db: AsyncSession, scope: RunScope, run_id: str | None = None, *, direct: bool = False,
     ) -> ProductPrincipal:
         principal = await self.identity.authorize_admission(db, scope.product_grant)
+        if scope.bot is not None:
+            # The existing authorizer retains sender, bot, payer, source and
+            # current resource authority, including for managed child sessions.
+            await self.database.authorize_scope(scope, db=db)
+            if principal.id != scope.actor_id or (direct and run_id != scope.root_run_id):
+                raise HTTPException(403, "This bot credential request has no direct execution authority.")
+            return principal
         actor, turn = await db.get(User, scope.actor_id), await db.get(Turn, scope.turn_id)
         if actor is None or not actor.enabled or turn is None:
             raise HTTPException(403, "This credential execution is unavailable.")
         await self.database._check_product_turn(db, turn, scope.product_grant)
         cast(Any, actor).product_grant = scope.product_grant
-        session = await self.database.execution_session(db, scope.session_id, actor)
+        session = await self.database.execution_session(db, scope.session_id, actor, turn=turn)
         if (
             principal.id != scope.actor_id or turn.actor_id != principal.id or turn.session_id != session.id
             or session.active_turn != turn.id or session.status != "running" or turn.status != "running"
@@ -102,8 +109,22 @@ class ProductCredentialExecution:
         return dict(row) if row else None
 
     async def visible(self, db: AsyncSession, secret: dict, actor_id: str, session_id: str) -> bool:
+        from .bot_execution_models import BotSession
+        from .bot_secrets import owner
+
+        session = await db.get(Session, session_id)
+        bot = await db.get(BotSession, session_id) if session is not None and session.surface == "bot" else None
+        if bot is not None:
+            # Bot work never borrows the requester's personal credentials.
+            # Organization values have the same lifetime bounds as elsewhere.
+            if secret["scope"] == "bot":
+                return secret["owner_id"] == owner(bot.bot_id) and secret["lifetime"] == "persistent"
+            if secret["scope"] != "organization":
+                return False
+        elif secret["scope"] == "bot":
+            return False
         if secret["lifetime"] == "session" and secret["root_id"] != "native:" + session_id:
-            from .product_continuation_models import ProductContinuation
+            from .continuations.product_continuation_models import ProductContinuation
             continuation = await db.scalar(select(ProductContinuation).where(
                 ProductContinuation.native_session_id == session_id,
                 ProductContinuation.source_schema == self.identity.schema,
@@ -228,6 +249,10 @@ class ProductCredentialExecution:
             if args.secret_id and not matches:
                 raise HTTPException(403, "The selected saved credential is not available for this request.")
             selected = matches[0] if matches else None
+            if selected is None and scope.bot is not None:
+                # A personal secure-request form is not a bot resource grant.
+                # Configuration is explicit; chat never collects secret values.
+                raise HTTPException(409, "Ask someone with Can configure to add this key in the bot's Secrets settings.")
             if selected is None:
                 lookup = await self.source_lookup(db, scope, args, rows)
                 if lookup:
@@ -323,7 +348,7 @@ class ProductCredentialExecution:
         async with self.database.sessions.begin() as db:
             await self.identity.authorize_admission(db, principal.grant)
             actor = await self.current_actor(db, principal)
-            session = await self.database.allowed_session(db, session_id, actor)
+            session = await self.database.allowed_session(db, session_id, actor, access="contributor")
             if session.status != "waiting" or not session.active_turn:
                 return {"requests": []}
             rows = list(await db.scalars(select(AccessRequest).where(
@@ -344,7 +369,7 @@ class ProductCredentialExecution:
             row = await db.get(AccessRequest, request_id)
             if row is None:
                 raise HTTPException(404, "Native credential request not found.")
-            session = await self.database.allowed_session(db, row.session_id, actor)
+            session = await self.database.allowed_session(db, row.session_id, actor, access="contributor")
             own = await self.equivalent(db, principal.id, row.actor_id) or await self.equivalent(db, row.actor_id, principal.id)
             if not own and principal.role != "admin":
                 raise HTTPException(404, "Native credential request not found.")
@@ -382,7 +407,7 @@ class ProductCredentialExecution:
             if row is None:
                 raise HTTPException(404, "Native credential request not found.")
             actor = await self.current_actor(db, principal)
-            await self.database.allowed_session(db, row.session_id, actor)
+            await self.database.allowed_session(db, row.session_id, actor, access="contributor")
             own = await self.equivalent(db, principal.id, row.actor_id) or await self.equivalent(db, row.actor_id, principal.id)
             if not own and principal.role != "admin":
                 raise HTTPException(403, "Only the requester or an organization administrator may resolve this request.")
@@ -494,7 +519,7 @@ class ProductCredentialExecution:
         if actor.id != turn.actor_id:
             raise HTTPException(403, "Only the original requester may resume this task.")
         await self.identity.authorize_admission(db, await self.database._saved_product_grant(db, turn))
-        await self.database.allowed_session(db, turn.session_id, actor)
+        await self.database.allowed_session(db, turn.session_id, actor, access="contributor")
         pending = ConversationTypeAdapter.validate_json(
             self.runtime.security.unseal(turn.conversation),
         ).deferred_tool_requests if turn.conversation else None

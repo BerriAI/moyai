@@ -16,21 +16,61 @@ from moyai.product_schema import (
     AUTOMATION_CONTEXT_TRIGGER,
     AUTOMATION_SCHEMA_VERSION,
     BILLING_STORAGE_SCHEMA_VERSION,
+    BOT_ACCESS_REQUEST_SCHEMA_VERSION,
+    BOT_AUTOMATION_POLICY_SCHEMA_VERSION,
+    BOT_EXECUTION_SCHEMA_VERSION,
+    BOT_INBOX_SCHEMA_VERSION,
+    BOT_MODELS_SCHEMA_VERSION,
+    BOT_PEER_REQUEST_SCHEMA_VERSION,
+    BOT_PEER_SCHEMA_VERSION,
+    BOT_PROMISE_SCHEMA_VERSION,
+    BOT_RESOURCE_SCHEMA_VERSION,
+    BOT_SCHEMA_VERSION,
+    BOT_SHARED_COORDINATOR_SCHEMA_VERSION,
+    BOT_SHARED_MEMORY_SCHEMA_VERSION,
+    BOT_SLACK_EXECUTION_SCHEMA_VERSION,
+    BOT_SLACK_POLICY_SCHEMA_VERSION,
+    BOT_SLACK_RUNTIME_SCHEMA_VERSION,
+    BOT_SLACK_SCHEMA_VERSION,
+    BOT_TASK_ASSIGNEE_SCHEMA_VERSION,
+    BOT_TASK_SCHEMA_VERSION,
+    BOT_TEMPLATE_SCHEMA_VERSION,
+    BOT_USAGE_SCHEMA_VERSION,
+    CHAT_SHARING_SCHEMA_VERSION,
     CONTINUATION_CAPTURE_SCHEMA_VERSION,
     CONTINUATION_CAPTURE_TABLE,
     CONTINUATION_CAPTURE_TRIGGER,
     CREDENTIAL_REQUEST_SCHEMA_VERSION,
     DELEGATION_SCHEMA_VERSION,
+    DOT_CALENDAR_WATCH_SCHEMA_VERSION,
+    DOT_CANONICAL_ITEM_SCHEMA_VERSION,
+    DOT_DISCOVERY_SCHEMA_VERSION,
+    DOT_GMAIL_WATCH_SCHEMA_VERSION,
+    DOT_SLACK_SCHEMA_VERSION,
+    DOT_SYNC_PROBE_SCHEMA_VERSION,
     DRAIN_SCHEMA_VERSION,
     EXECUTION_COMPATIBILITY_SCHEMA_VERSION,
+    GATEWAY_LOGIN_SCHEMA_VERSION,
     GIT_OPERATION_SCHEMA_VERSION,
     GITHUB_WORKFLOW_SCHEMA_VERSION,
     GOAL_SCHEMA_VERSION,
+    GUEST_EXECUTION_SCHEMA_VERSION,
+    GUEST_NAMESPACE_SCHEMA_VERSION,
     INFERENCE_SCHEMA_VERSION,
     MEMORY_REVIEW_SCHEMA_VERSION,
     MESSAGE_SOURCE_SCHEMA_VERSION,
+    OAUTH_AUTHORIZATION_SCHEMA_VERSION,
+    PERSONAL_DOT_SCHEMA_VERSION,
+    PERSONAL_OAUTH_SCHEMA_VERSION,
+    PRIVATE_AUTOMATION_SCHEMA_VERSION,
+    RECOVERY_RESULTS_SCHEMA_VERSION,
+    RESPONSIBILITY_SCHEMA_VERSION,
+    RESPONSIBILITY_WORKFLOW_SCHEMA_VERSION,
+    SKILL_LEARNING_SCHEMA_VERSION,
     SLACK_ACTIVITY_SCHEMA_VERSION,
+    SLACK_APPS_SCHEMA_VERSION,
     SLACK_TURN_SOURCE_SCHEMA_VERSION,
+    SLACK_WEB_SCHEMA_VERSION,
     SWARM_SCHEMA_VERSION,
     ProductSchemaError,
     migrate_product_schema,
@@ -72,7 +112,7 @@ async def test_inference_version_preserves_prior_receipts_and_requires_explicit_
 
 
 async def test_automation_context_version_is_additive_and_rejects_rewriting_captured_authority(admitted_product):
-    from moyai.product_automation_context_models import ProductAutomationExecutionContext
+    from moyai.automations.product_automation_context_models import ProductAutomationExecutionContext
 
     product = admitted_product
     automation_id = await source_automation(product)
@@ -106,8 +146,8 @@ async def test_automation_context_version_is_additive_and_rejects_rewriting_capt
 
 @pytest.mark.parametrize("mutation", ["update", "noop", "delete"])
 async def test_continuation_capture_cannot_be_rewritten_or_deleted(admitted_product, mutation):
+    from moyai.continuations.product_continuation_models import ProductContinuationCapture
     from moyai.contracts import NewSession
-    from moyai.product_continuation_models import ProductContinuationCapture
 
     product = admitted_product
     session = await product.database.create_session(product.actor, NewSession())
@@ -170,6 +210,29 @@ async def test_additive_versions_preserve_every_earlier_receipt(product_database
         BILLING_STORAGE_SCHEMA_VERSION, SWARM_SCHEMA_VERSION, GITHUB_WORKFLOW_SCHEMA_VERSION,
         DELEGATION_SCHEMA_VERSION, SLACK_ACTIVITY_SCHEMA_VERSION, SLACK_TURN_SOURCE_SCHEMA_VERSION,
         MESSAGE_SOURCE_SCHEMA_VERSION, GOAL_SCHEMA_VERSION, AUTOMATION_CHAT_SCHEMA_VERSION,
+        PRIVATE_AUTOMATION_SCHEMA_VERSION, SLACK_WEB_SCHEMA_VERSION, SKILL_LEARNING_SCHEMA_VERSION,
+        PERSONAL_OAUTH_SCHEMA_VERSION, RESPONSIBILITY_SCHEMA_VERSION, RESPONSIBILITY_WORKFLOW_SCHEMA_VERSION,
+        PERSONAL_DOT_SCHEMA_VERSION, DOT_DISCOVERY_SCHEMA_VERSION, DOT_SLACK_SCHEMA_VERSION, SLACK_APPS_SCHEMA_VERSION,
+        OAUTH_AUTHORIZATION_SCHEMA_VERSION, DOT_CANONICAL_ITEM_SCHEMA_VERSION, DOT_SYNC_PROBE_SCHEMA_VERSION,
+        BOT_SCHEMA_VERSION,
+        BOT_RESOURCE_SCHEMA_VERSION, BOT_EXECUTION_SCHEMA_VERSION,
+        BOT_SLACK_SCHEMA_VERSION, BOT_SLACK_EXECUTION_SCHEMA_VERSION, BOT_SLACK_RUNTIME_SCHEMA_VERSION,
+        BOT_MODELS_SCHEMA_VERSION, BOT_USAGE_SCHEMA_VERSION, BOT_INBOX_SCHEMA_VERSION,
+        DOT_CALENDAR_WATCH_SCHEMA_VERSION, DOT_GMAIL_WATCH_SCHEMA_VERSION,
+        BOT_ACCESS_REQUEST_SCHEMA_VERSION, BOT_PEER_SCHEMA_VERSION, BOT_PEER_REQUEST_SCHEMA_VERSION,
+        BOT_TEMPLATE_SCHEMA_VERSION,
+        BOT_SHARED_MEMORY_SCHEMA_VERSION,
+        BOT_SHARED_COORDINATOR_SCHEMA_VERSION,
+        BOT_SLACK_POLICY_SCHEMA_VERSION,
+        BOT_AUTOMATION_POLICY_SCHEMA_VERSION,
+        BOT_TASK_SCHEMA_VERSION,
+        BOT_PROMISE_SCHEMA_VERSION,
+        BOT_TASK_ASSIGNEE_SCHEMA_VERSION,
+        CHAT_SHARING_SCHEMA_VERSION,
+        RECOVERY_RESULTS_SCHEMA_VERSION,
+        GUEST_EXECUTION_SCHEMA_VERSION,
+        GATEWAY_LOGIN_SCHEMA_VERSION,
+        GUEST_NAMESPACE_SCHEMA_VERSION,
     ):
         await migrate_product_schema(product.source, schema=product.schema, source_schema="moyai", version=version)
         current = await receipts(product)
@@ -228,10 +291,12 @@ async def test_automation_chat_provenance_is_additive_to_all_published_receipts(
     product = product_database
     await migrate_product_schema(product.source, schema=product.schema, source_schema="moyai", version=GOAL_SCHEMA_VERSION)
     old = await receipts(product)
-    await migrate_product_schema(product.source, schema=product.schema, source_schema="moyai")
+    await migrate_product_schema(
+        product.source, schema=product.schema, source_schema="moyai", version=AUTOMATION_CHAT_SCHEMA_VERSION,
+    )
     current = await receipts(product)
     assert set(current) == {*old, AUTOMATION_CHAT_SCHEMA_VERSION}
     assert all(current[key] == value for key, value in old.items())
-    await verify_product_schema(product.source, schema=product.schema)
+    await verify_product_schema(product.source, schema=product.schema, version=AUTOMATION_CHAT_SCHEMA_VERSION)
     async with product.source.connect() as db:
         assert await db.scalar(text(f'SELECT count(*) FROM "{product.schema}".moyai_product_automation_turns')) == 0

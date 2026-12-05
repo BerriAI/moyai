@@ -63,7 +63,7 @@ from typing import TYPE_CHECKING, Any, Protocol, cast
 
 from fastapi import HTTPException, Request
 from itsdangerous import BadSignature, SignatureExpired
-from sqlalchemy import inspect, select, text
+from sqlalchemy import bindparam, inspect, select, text
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import DBAPIError, SQLAlchemyError
@@ -83,6 +83,12 @@ class ProductAuthorityBusy(SQLAlchemyError):
 class ProductGrant:
     user_id: str
     authority_version: str
+
+
+@dataclass(frozen=True)
+class ProductAccountProfile:
+    name: str
+    email: str
 
 
 class _GrantedUser(Protocol):
@@ -107,7 +113,7 @@ class ProductPrincipal:
 
     @property
     def individual(self) -> bool:
-        return self.kind in {"google", "cloudflare", "okta"} and self.method in {"google", "cloudflare", "okta", "oidc"}
+        return self.kind in {"google", "cloudflare", "okta", "entra", "litellm", "account"} and self.method in {"google", "cloudflare", "okta", "oidc"}
 
     @property
     def grant(self) -> ProductGrant:
@@ -129,7 +135,7 @@ class _OIDCConnection:
     def execute(self, statement, parameters=()):
         if not statement.startswith("SELECT "):
             raise ValueError("Identity resolution is read-only")
-        for table in ("users", "oidc_identities"):
+        for table in ("users", "oidc_identities", "entra_identities"):
             statement = re.sub(r"\b" + table + r"\b", self.table(table), statement)
         parts = statement.split("?")
         query = "".join(part + (f":p{i}" if i < len(parts) - 1 else "") for i, part in enumerate(parts))
@@ -252,7 +258,26 @@ class ProductIdentityAdapter:
             return await self.slack_authority.current(db, dict(row), (enabled, controls[1]))
         revision = 0
         binding = None
-        if kind in {"google", "cloudflare", "okta"}:
+        if kind in {"entra", "litellm", "account"}:
+            email = ""
+            if self.settings.cloudflare_access_login or not {
+                "entra": self.settings.entra_enabled(), "litellm": self.settings.moyai_gateway_login,
+                "account": self.settings.password_login_enabled,
+            }[kind]:
+                raise HTTPException(401, "This product sign-in method is no longer enabled.")
+            if kind == "entra":
+                record = (await db.execute(text(
+                    f"SELECT object_id,issuer FROM {self._table('entra_identities')} WHERE user_id=:id AND issuer=:issuer"
+                ), {"id": user_id, "issuer": self.settings.entra_issuer})).mappings().first()
+                if record is None:
+                    raise HTTPException(401, "Microsoft sign-in is no longer bound to this account.")
+                binding = dict(record)
+            method = "oidc"
+            assignment = (await db.execute(text(
+                f"SELECT role,revision FROM {self._table('account_roles')} WHERE user_id=:id"
+            ), {"id": user_id})).first()
+            role, revision = assignment if assignment else ("member", 0)
+        elif kind in {"google", "cloudflare", "okta"}:
             if not self.roles.eligible(email):
                 raise HTTPException(401, "The product account is outside the allowed organization.")
             if self.settings.cloudflare_access_login:
@@ -331,6 +356,12 @@ class ProductIdentityAdapter:
                 "okta_client_id": self.settings.okta_client_id,
                 "okta_domains": sorted(self.settings.okta_domains()),
             })
+        if method == "oidc" and self.settings.entra_enabled():
+            authority["policy"].update(entra_issuer=self.settings.entra_issuer, entra_client_id=self.settings.entra_client_id.lower())
+            microsoft = (await db.execute(text(
+                f"SELECT issuer,object_id FROM {self._table('entra_identities')} WHERE user_id=:id ORDER BY issuer"
+            ), {"id": user_id})).mappings().all()
+            authority["microsoft_bindings"] = [dict(row) for row in microsoft]
         version = hmac.new(
             self.legacy_security.secret.encode(),
             json.dumps(authority, sort_keys=True, separators=(",", ":")).encode(),
@@ -366,6 +397,47 @@ class ProductIdentityAdapter:
         if not hmac.compare_digest(principal.authority_version, grant.authority_version):
             raise HTTPException(401, "Product authority changed; fresh authorization is required.")
         return principal
+
+    async def individual_recipient(
+        self, db: AsyncSession, *, email: str | None = None, user_id: str | None = None,
+    ) -> ProductPrincipal | None:
+        """Resolve an existing recipient under the caller's canonical writer fence.
+
+        Email is a locator, never authentication or account linking. Ambiguous
+        emails fail closed; the recipient retains its canonical account ID.
+        The caller must already have authorized its own mutation in this db.
+        """
+        if (email is None) == (user_id is None):
+            raise ValueError("Provide one recipient identifier.")
+        if email is not None:
+            matches = (await db.execute(text(
+                f"SELECT id FROM {self._table('users')} "
+                "WHERE lower(email)=:email AND kind IN ('google','cloudflare','okta') LIMIT 2"
+            ), {"email": email.strip().lower()})).scalars().all()
+            if len(matches) != 1:
+                return None
+            user_id = matches[0]
+        assert user_id is not None
+        try:
+            principal = await self._current(db, user_id, await self._native_controls(user_id, db))
+        except HTTPException as error:
+            if error.status_code == 401:
+                return None
+            raise
+        return principal if principal.individual else None
+
+    async def account_profiles(self, db: AsyncSession, user_ids: list[str]) -> dict[str, ProductAccountProfile]:
+        """Read display metadata for already-authorized IDs; this grants no access."""
+        if not user_ids:
+            return {}
+        rows = (await db.execute(text(
+            f"SELECT id,name,CASE WHEN kind='entra' THEN '' ELSE email END AS email FROM {self._table('users')} "
+            "WHERE id IN :ids AND kind IN ('google','cloudflare','okta','entra','litellm','account')"
+        ).bindparams(bindparam("ids", expanding=True)), {"ids": user_ids})).mappings()
+        return {
+            row["id"]: ProductAccountProfile(name=row["name"] or row["email"], email=row["email"])
+            for row in rows
+        }
 
     async def personal_memory_owner(self, db: AsyncSession, actor_id: str) -> str | None:
         """Resolve a verified relationship, never issue an owner's authority.
@@ -471,7 +543,7 @@ class ProductIdentityAdapter:
             if binding is None:
                 raise HTTPException(401, "This Access identity must be enrolled by the product first.")
             user_id = binding["user_id"]
-        elif method in {"google", "okta"}:
+        elif method in {"google", "okta", "entra", "litellm", "account"}:
             from app.oidc_identity import resolve_in
             try:
                 async with self._reader(self.source_engine) as db:
@@ -483,10 +555,13 @@ class ProductIdentityAdapter:
         else:
             user_id = f"shared:{method}:{info['role']}"
         principal = await self.current(user_id)
-        if method in {"google", "cloudflare", "okta"} and principal.email != info["identity"]["email"].strip().lower():
+        if method in {"google", "cloudflare", "okta"} and principal.kind != "entra" and principal.email != info["identity"]["email"].strip().lower():
             raise HTTPException(401, "The product identity mapping changed.")
-        if principal.method != ("oidc" if method in {"google", "okta"} else method):
+        if principal.method != ("oidc" if method in {"google", "okta", "entra", "litellm", "account"} else method):
             raise HTTPException(401, "The product sign-in method changed.")
+        if method in {"litellm", "account"} and info["identity"].get("epoch") != principal.native_auth_version:
+            # Signing out of LiteLLM Gateway, or an administrator's edit, ends every session of that person.
+            raise HTTPException(401, "Sign in to the product.")
         if admin and principal.role != "admin":
             raise HTTPException(403, "An organization administrator must perform this action.")
         request.state.product_identity_grant = principal.grant
@@ -499,6 +574,18 @@ class ProductIdentityAdapter:
         self, db: AsyncSession, grant: ProductGrant | ProductPrincipal | None,
     ) -> ProductPrincipal:
         grant = self._grant(grant)
+        await self.admission_gate(db)
+        principal = await self._current(db, grant.user_id, await self._native_controls(grant.user_id, db))
+        if not hmac.compare_digest(principal.authority_version, grant.authority_version):
+            raise HTTPException(401, "Product authority changed before admission.")
+        return principal
+
+    async def admission_gate(self, db: AsyncSession) -> None:
+        """Hold the canonical writer fence on the caller's native transaction.
+
+        This is coordination, not a grant. Transport adapters still need their
+        own authenticated source and live individual relationship checks.
+        """
         bind = db.get_bind()
         source = self.source_engine.url
         target = bind.engine.url
@@ -526,10 +613,6 @@ class ProductIdentityAdapter:
             # The caller's transaction rolls back. Never retry a mutation or
             # turn contention into missing permission or an empty inventory.
             raise ProductAuthorityBusy("Account access is busy. Try again shortly.") from None
-        principal = await self._current(db, grant.user_id, await self._native_controls(grant.user_id, db))
-        if not hmac.compare_digest(principal.authority_version, grant.authority_version):
-            raise HTTPException(401, "Product authority changed before admission.")
-        return principal
 
     async def read_native_user(self, db: AsyncSession, principal: ProductPrincipal) -> User | None:
         """Use authenticated authority without updating the native profile cache."""

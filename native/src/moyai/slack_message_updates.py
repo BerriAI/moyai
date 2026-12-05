@@ -8,6 +8,7 @@ import re
 from typing import Any, cast
 
 from agentchat.channels.slack.host import SlackHost
+from fastapi import HTTPException
 from sqlalchemy import select, update
 
 from .models import Message, MessageSource, Session, Turn, now
@@ -32,6 +33,20 @@ async def receive_update(events, payload: dict, installed: dict) -> bool:
     slack = events.slack
     actor, _ = await slack.actor(installed["team_id"], user)
     cast(Any, actor).slack_channel_evidence = (installed["team_id"], channel)
+    origin = {
+        "team_id": installed["team_id"], "channel_id": channel,
+        "thread_ts": original.get("thread_ts") or current.get("thread_ts") or stamp,
+        "message_ts": stamp,
+    }
+    thread = await events.conversations.find(origin)
+    if thread is not None:
+        if slack.app == "dot" and await events.conversations.existing(
+            thread, actor, origin, installed, mentioned=True, command="",
+        ) is None:
+            return False
+        actor = await slack.web.input_actor(actor, thread.session_id)
+    elif slack.app == "dot":
+        return False
     key = hashlib.sha256(json.dumps([installed["team_id"], channel, stamp]).encode()).hexdigest()
     changed_at = str((None if deleted else (current.get("edited") or {}).get("ts"))
                      or event.get("event_ts") or payload.get("event_time", ""))
@@ -44,9 +59,15 @@ async def receive_update(events, payload: dict, installed: dict) -> bool:
         return False
     database = slack.runtime.database
     async with database.sessions.begin() as db:
-        turn = await db.scalar(select(Turn).where(Turn.actor_id == actor.id, Turn.request_key == "slack-message:" + key))
+        query = select(Turn).where(Turn.actor_id == actor.id, Turn.request_key == "slack-message:" + key)
+        if thread is not None:
+            query = query.where(Turn.session_id == thread.session_id)
+        turn = await db.scalar(query)
         if turn is None:
             return False
+        await database._actor_product_grant(db, actor)
+        from .slack_web import check_turn
+        await check_turn(database, db, turn)
         await database.allowed_session(db, turn.session_id, actor)
         # Serialize with dispatch before deciding whether execution is editable.
         await db.execute(update(Session).where(Session.id == turn.session_id).values(revision=Session.revision + 1))
@@ -56,7 +77,7 @@ async def receive_update(events, payload: dict, installed: dict) -> bool:
         if source is None or message is None or source.kind != "slack":
             return False
         metadata = json.loads(database.security.unseal(source.data))
-        if any(metadata.get(field) != value for field, value in (
+        if metadata.get("slack_app", "dev") != slack.app or any(metadata.get(field) != value for field, value in (
             ("team_id", installed["team_id"]), ("channel_id", channel), ("message_ts", stamp), ("user_id", user),
         )):
             return False
@@ -75,6 +96,13 @@ async def receive_update(events, payload: dict, installed: dict) -> bool:
             if deleted:
                 turn.status, turn.finished_at = "stopped", now()
             else:
+                from .skill_invocations import gateway_connection_ids
+                from .skill_mentions import mentions
+                session = await db.get(Session, turn.session_id)
+                authored = await slack.runtime.skill_invocations.normalize_slack(authored, actor, session)
+                if set(gateway_connection_ids(authored)) - set(json.loads(turn.connections)):
+                    raise HTTPException(403, "Send a new message to select a different gateway skill.")
+                metadata["skill_references"] = [mention.reference for mention in mentions(authored)]
                 turn.prompt = database.security.seal(authored + frozen[len(old):])
         old_files = {item.get("id") for item in original.get("files", []) if isinstance(item, dict)}
         new_files = {item.get("id") for item in current.get("files", []) if isinstance(item, dict)}

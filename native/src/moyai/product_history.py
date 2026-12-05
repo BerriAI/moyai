@@ -80,7 +80,7 @@ class HistorySession(ResponseModel):
     id: str
     title: str
     owner_id: str
-    visibility: Literal["private", "shared"]
+    visibility: Literal["private", "shared", "restricted"]
     surface: str
     model: str
     status: str

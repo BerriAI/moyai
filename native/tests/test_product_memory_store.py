@@ -9,30 +9,19 @@ import pytest
 import test_product_memory as memory_fixtures
 from fastapi import HTTPException
 from pydantic_ai import Agent, RunContext, RunUsage
-from pydantic_ai.durable_exec.temporal import PydanticAIPlugin, TemporalDurability
 from pydantic_ai.exceptions import ToolFailed
 from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart, ToolReturnPart
-from pydantic_ai.models.function import DeltaToolCall, FunctionModel
+from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai_harness import StepPersistence
 from pydantic_ai_harness.memory import InMemoryStore, MemoryOperation, MemoryOperationConflictError
 from sqlalchemy import select, text, update
-from temporalio.testing import WorkflowEnvironment
-from temporalio.worker import Replayer
 
-from moyai.agent import Authority, HarnessActivityContext
 from moyai.contracts import NewMessage, NewSession
 from moyai.models import Message, User
 from moyai.presentation import saved_activity
 from moyai.product_memory import Preferences
 from moyai.product_memory_models import ProductMemoryOperation
 from moyai.product_memory_store import CHUNK_CHARS, ProductMemoryStore, memory_capability
-from moyai.runtime import Runtime
-from moyai.storage import encrypted_converter
-from moyai.stores import NativeStores
-from moyai.worker import make_worker
-from moyai.worker_capacity import ActivityCapacity
-from moyai.workflow import TurnWorkflow
 
 pytestmark = pytest.mark.skipif(not os.getenv("MOYAI_TEST_POSTGRES"), reason="Set a disposable local PostgreSQL URL.")
 product_database = memory_fixtures.product_database
@@ -40,7 +29,7 @@ admitted_product = memory_fixtures.admitted_product
 memory_product = memory_fixtures.memory_product
 
 
-async def memory_execution(product, *, private=False, surface="web"):
+async def memory_execution(product, *, private=False, surface="web", connections=()):
     session = await product.database.create_session(
         product.actor, NewSession(visibility="private" if private else "shared"),
     )
@@ -59,11 +48,12 @@ async def memory_execution(product, *, private=False, surface="web"):
                 session_id=session.id,
             )
     else:
-        turn = await product.database.submit(product.actor, session.id, NewMessage(
+        turn = await product.database.admission.submit(product.actor, session.id, NewMessage(
             prompt="Please remember: Prefer pytest for focused backend tests.", request_key="memory-input",
+            connections=list(connections),
         ))
     assert (await product.database.claim_next()).id == turn.id
-    prepared = await product.database.prepare(turn.id)
+    prepared = await product.database.admission.prepare(turn.id)
     async with product.database.sessions() as db:
         message_id = await db.scalar(select(Message.id).where(Message.turn_id == turn.id))
     return session, turn, prepared.scope, message_id
@@ -78,10 +68,11 @@ def captured_note(message_id, **changes):
     })
 
 
-async def test_real_harness_recall_and_capture_reuse_canonical_rows_and_preserve_original_scope(memory_product):
+@pytest.mark.parametrize("private", [False, True])
+async def test_real_harness_recall_and_capture_reuse_canonical_rows_and_preserve_original_scope(memory_product, private):
     product = memory_product
     await product.memory.save(product.principal.grant, memory_fixtures.note())
-    _, turn, scope, message_id = await memory_execution(product)
+    _, turn, scope, message_id = await memory_execution(product, private=private)
     seen = []
 
     def respond(messages, info):
@@ -109,6 +100,7 @@ async def test_real_harness_recall_and_capture_reuse_canonical_rows_and_preserve
     assert saved["source"]["native_message_id"] == message_id
     assert saved["source"]["native_turn_id"] == turn.id
     assert saved["source"]["engine"] == "native"
+    assert saved["source"]["visibility"] == ("private" if private else "shared")
     assert "run_id" not in saved["source"] and "message_id" not in saved["source"]
     assert view["runtime"]["recall"] and view["runtime"]["auto_save"]
     assert not view["runtime"]["background_review"]
@@ -139,10 +131,10 @@ async def test_native_operation_replay_and_changed_arguments_do_not_duplicate_no
 async def test_memory_mutations_follow_promoted_guidance_not_message_creation_time(memory_product):
     product = memory_product
     session, turn, scope, _ = await memory_execution(product)
-    older = await product.database.submit(product.actor, session.id, NewMessage(
+    older = await product.database.admission.submit(product.actor, session.id, NewMessage(
         prompt="Please remember: Prefer pytest for focused backend tests.", request_key="older",
     ))
-    newer = await product.database.submit(product.actor, session.id, NewMessage(
+    newer = await product.database.admission.submit(product.actor, session.id, NewMessage(
         prompt="Do not save that preference yet.", request_key="newer", mode="asap",
     ))
     await product.database.steering_receipt(newer.id, "newer")
@@ -217,20 +209,96 @@ async def test_untrusted_evidence_paths_and_nonhuman_mutations_fail_closed(memor
         assert await db.scalar(text("SELECT count(*) FROM moyai.personal_memories")) == 0
 
 
-async def test_private_execution_and_disabled_memory_do_not_recall_canonical_body(memory_product):
+@pytest.mark.parametrize("private", [False, True])
+async def test_disabled_memory_does_not_recall_canonical_body(memory_product, private):
     product = memory_product
     await product.memory.save(product.principal.grant, memory_fixtures.note())
-    session, turn, scope, _ = await memory_execution(product, private=True)
+    _, turn, scope, _ = await memory_execution(product, private=private)
     store = ProductMemoryStore(product.memory, scope, turn.id)
     main = await store.read(store.prefix + "MEMORY.md", max_chars=10000)
-    assert "Use the existing formatter." not in main.content
-    assert await store.read(store.prefix + "personal-editor-preference.md", max_chars=10000) is None
-    await product.database.stop(product.actor, session.id)
-    await product.database.stopped(turn.id)
-    _, turn, scope, _ = await memory_execution(product)
-    store = ProductMemoryStore(product.memory, scope, turn.id)
+    assert "Use the existing formatter." in main.content
     await product.memory.preferences(product.principal.grant, Preferences(enabled=False, revision=0))
     assert "Use the existing formatter." not in (await store.read(store.prefix + "MEMORY.md", max_chars=10000)).content
+    assert await store.read(store.prefix + "personal-editor-preference.md", max_chars=10000) is None
+
+
+async def test_private_note_survives_new_private_chat_but_never_enters_shared_tools(memory_product):
+    product = memory_product
+    _, turn, scope, message_id = await memory_execution(product, private=True)
+    private_store = ProductMemoryStore(product.memory, scope, turn.id)
+    written = await private_store.write(
+        private_store.prefix + "personal-backend-testing.md", captured_note(message_id),
+        expected_version=None, operation=MemoryOperation("private-capture", "a" * 64),
+    )
+    _, later, later_scope, _ = await memory_execution(product, private=True)
+    later_store = ProductMemoryStore(product.memory, later_scope, later.id)
+    assert "Prefer pytest" in (await later_store.read(later_store.prefix + "MEMORY.md", max_chars=10000)).content
+    assert (await later_store.read(later_store.prefix + "personal-backend-testing.md", max_chars=10000)).version == written.version
+
+    _, shared, shared_scope, shared_message = await memory_execution(product)
+    store = ProductMemoryStore(product.memory, shared_scope, shared.id)
+    path = store.prefix + "personal-backend-testing.md"
+    main, paths = await store.snapshot(max_chars=10000, path_limit=100)
+    assert "Prefer pytest" not in main.content and path not in paths
+    assert path not in await store.list_paths(store.prefix, limit=100)
+    assert await store.read(path, max_chars=10000) is None
+    assert await store.read(store.prefix + "part-backend-testing-00000.md", max_chars=10000) is None
+    assert not (await store.search(
+        store.prefix, "pytest", limit=10, max_files=100, max_chars=10000, max_file_chars=10000,
+    )).matches
+    # Even a guessed key, revision and opaque version cannot mutate a private note.
+    with pytest.raises(ToolFailed, match="unavailable"):
+        await store.write(
+            path, captured_note(shared_message, revision=1), expected_version=written.version,
+            operation=MemoryOperation("shared-overwrite", "b" * 64),
+        )
+    with pytest.raises(ToolFailed, match="unavailable"):
+        await store.delete(path, expected_version=written.version,
+                           operation=MemoryOperation("shared-delete", "c" * 64))
+
+
+async def test_private_update_and_manual_edit_keep_the_note_private(memory_product):
+    product = memory_product
+    first = await product.memory.save(product.principal.grant, memory_fixtures.note(key="backend-testing"))
+    _, turn, scope, message_id = await memory_execution(product, private=True)
+    store = ProductMemoryStore(product.memory, scope, turn.id)
+    path = store.prefix + "personal-backend-testing.md"
+    original = await store.read(path, max_chars=10000)
+    await store.write(path, captured_note(message_id, revision=1), expected_version=original.version,
+                      operation=MemoryOperation("private-update", "d" * 64))
+    await product.memory.save(product.principal.grant, memory_fixtures.note(
+        key="backend-testing", content="An owner-reviewed testing preference.", revision=2,
+        request_id="manual-private-edit",
+    ), note_id=first["id"])
+    saved = (await product.memory.listing(product.principal.grant))["memories"][0]
+    assert saved["source"] == {"type": "manual", "visibility": "private"}
+    _, shared, shared_scope, _ = await memory_execution(product)
+    shared_store = ProductMemoryStore(product.memory, shared_scope, shared.id)
+    assert await shared_store.read(shared_store.prefix + "personal-backend-testing.md", max_chars=10000) is None
+
+
+async def test_private_memory_cannot_be_rebound_to_another_owner(memory_product):
+    from moyai.models import Session
+
+    product = memory_product
+    await product.memory.save(product.principal.grant, memory_fixtures.note())
+    session, turn, scope, message_id = await memory_execution(product, private=True)
+    async with product.database.sessions.begin() as db:
+        db.add(User(id="another-owner", username="another-owner", display_name="Another owner", password="", role="member"))
+        await db.flush()
+        (await db.get(Session, session.id)).owner_id = "another-owner"
+    store = ProductMemoryStore(product.memory, scope, turn.id)
+    with pytest.raises((HTTPException, ToolFailed)):
+        await store.write(
+            store.prefix + "personal-backend-testing.md", captured_note(message_id),
+            expected_version=None, operation=MemoryOperation("wrong-owner", "e" * 64),
+        )
+    # Access may be refused by the account boundary before memory's own fence.
+    try:
+        result = await store.read(store.prefix + "MEMORY.md", max_chars=10000)
+    except (HTTPException, ToolFailed):
+        return
+    assert "Use the existing formatter." not in result.content
 
 
 async def test_manual_edit_barrier_and_stop_prevent_late_capture(memory_product):
@@ -445,74 +513,6 @@ async def test_repeated_concurrent_delete_records_one_result_without_resurrectio
         await other.read(other.prefix + "MEMORY.md", max_chars=1000)
 
 
-async def test_canonical_capture_in_real_temporal_replays_without_rewriting_memory(memory_product):
-    """Real native durable tools/PG store, controlled model; not deployed-provider proof."""
-    product = memory_product
-    await product.memory.save(product.principal.grant, memory_fixtures.note())
-    _, turn, scope, message_id = await memory_execution(product)
-    settings = product.settings.model_copy(update={"product_mode": "standalone"})
-    provision = NativeStores(settings)
-    try:
-        await provision.start(provision=True)
-    finally:
-        await provision.close()
-    runtime = Runtime(settings)
-    runtime.database.product_identity = product.adapter
-    try:
-        await runtime.database.start()
-        await runtime.stores.start()
-
-        def respond(messages, info):
-            assert any("Use the existing formatter." in str(message) for message in messages)
-            if not any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
-                return ModelResponse(parts=[ToolCallPart("write_memory", {
-                    "file": "personal-backend-testing.md", "content": captured_note(message_id),
-                }, tool_call_id="durable-memory")])
-            return ModelResponse(parts=[TextPart("Canonical memory captured natively.")])
-
-        async def stream(messages, info):
-            for part in respond(messages, info).parts:
-                if isinstance(part, TextPart):
-                    yield part.content
-                elif isinstance(part, ToolCallPart):
-                    yield {0: DeltaToolCall(name=part.tool_name, json_args=json.dumps(part.args),
-                                           tool_call_id=part.tool_call_id)}
-
-        runtime.models = {"test": FunctionModel(respond, stream_function=stream)}
-        runtime.durability = TemporalDurability(
-            models=runtime.models, run_context_type=HarnessActivityContext,
-        )
-        runtime.agent = Agent(
-            runtime.models["test"], name="moyai", deps_type=type(scope),
-            capabilities=[
-                Authority(runtime.database), memory_capability(product.memory, native_store=runtime.stores.memory),
-                StepPersistence(runtime.stores.steps, capture_frontier=True), runtime.durability,
-            ],
-        )
-        converter = encrypted_converter(runtime.security, runtime.objects)
-        environment = await WorkflowEnvironment.start_local(plugins=[PydanticAIPlugin()], data_converter=converter)
-        async with environment:
-            runtime.client = environment.client
-            async with make_worker(runtime):
-                execution = await runtime.client.start_workflow(
-                    TurnWorkflow.run, turn.id, id=turn.workflow_id, task_queue=settings.temporal_queue,
-                )
-                assert (await asyncio.wait_for(execution.result(), 45))["status"] == "completed"
-                history = await execution.fetch_history()
-            await Replayer(
-                interceptors=[ActivityCapacity()],
-                workflows=[TurnWorkflow], plugins=[PydanticAIPlugin()], data_converter=converter,
-            ).replay_workflow(history)
-        view = await product.memory.listing(product.principal.grant)
-        captured = next(item for item in view["memories"] if item["key"] == "backend-testing")
-        assert captured["revision"] == 1 and captured["source"]["native_turn_id"] == turn.id
-        async with product.database.sessions() as db:
-            receipts = list(await db.scalars(select(ProductMemoryOperation)))
-            assert len(receipts) == 1 and receipts[0].source_revision == 1
-    finally:
-        await runtime.close()
-
-
 @pytest.mark.parametrize("native_files,max_tokens", [(0, 2000), (3, 2000), (110, 20), (110, 2000)])
 async def test_batched_snapshot_matches_harness_bounds_with_half_the_live_views(
     memory_product, monkeypatch, native_files, max_tokens,
@@ -556,13 +556,13 @@ async def test_batched_snapshot_matches_harness_bounds_with_half_the_live_views(
         assert "personal-other-repo.md" in actual[1]
 
 
-@pytest.mark.parametrize("change", ["forget", "disable", "private", "revoke", "stop"])
+@pytest.mark.parametrize("change", ["forget", "disable", "private", "shared", "revoke", "stop"])
 async def test_batched_snapshot_rechecks_mutations_during_native_read(memory_product, change):
     from moyai.models import Session, Turn
 
     product = memory_product
     saved = await product.memory.save(product.principal.grant, memory_fixtures.note())
-    session, turn, scope, _ = await memory_execution(product)
+    session, turn, scope, _ = await memory_execution(product, private=change == "shared")
     prefix = scope.memory_namespace + "/main/"
 
     class ChangingNativeStore(InMemoryStore):
@@ -574,8 +574,8 @@ async def test_batched_snapshot_rechecks_mutations_during_native_read(memory_pro
                 await product.memory.preferences(product.principal.grant, Preferences(enabled=False, revision=0))
             else:
                 async with product.database.sessions.begin() as db:
-                    if change == "private":
-                        (await db.get(Session, session.id)).visibility = "private"
+                    if change in {"private", "shared"}:
+                        (await db.get(Session, session.id)).visibility = change
                     elif change == "revoke":
                         (await db.get(User, scope.actor_id)).auth_version += 1
                     else:

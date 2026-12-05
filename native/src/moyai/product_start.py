@@ -6,14 +6,13 @@ import argparse
 import asyncio
 import ipaddress
 import json
+import os
 import signal
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
-from pydantic_settings import BaseSettings
-
-from .product_config import ProductConfig, ProductConfigurationError, load_product_config
+from .product_config import ProductConfig, ProductConfigurationError
 from .product_deployment import (
     ProductDeploymentError,
     check_runtime_dependencies,
@@ -29,9 +28,7 @@ if TYPE_CHECKING:
 
 
 def _settings(config: ProductConfig) -> Settings:
-    from .settings import Settings
-
-    return cast(Settings, cast(type[BaseSettings], Settings)(_env_file=None, **config.native_overrides()))
+    return config.native_settings()
 
 
 def _runtime(config: ProductConfig) -> Runtime:
@@ -50,6 +47,31 @@ def _check_listener(config: ProductConfig, host: str) -> None:
         raise ProductDeploymentError("Local product rehearsal must bind a loopback listener.")
 
 
+async def verify_installation_identity(config: ProductConfig) -> None:
+    """Check the binding without constructing a Runtime or starting resources."""
+    from temporalio.client import Client
+    from temporalio.service import RPCError
+
+    from .temporal_identity import TemporalIdentityError, verify_namespace_id
+
+    identity = config.expected_temporal_namespace_id
+    if identity is None:
+        return
+    settings = _settings(config)
+    timeout = config.legacy_settings().temporal_startup_timeout_seconds
+    try:
+        async with asyncio.timeout(timeout):
+            client = await Client.connect(
+                settings.temporal_address, namespace=settings.temporal_namespace,
+                tls=settings.temporal_tls, api_key=settings.temporal_api_key.get_secret_value() or None,
+            )
+            await verify_namespace_id(client, identity)
+    except TemporalIdentityError:
+        raise
+    except (TimeoutError, OSError, RuntimeError, RPCError):
+        raise TemporalIdentityError("Cannot connect to verify the installed Temporal namespace.") from None
+
+
 def create_application(
     config: ProductConfig, *, host: str = "127.0.0.1", control_socket: Path | None = None,
 ) -> FastAPI:
@@ -65,8 +87,7 @@ def create_application(
 
     runtime = _runtime(config)
     lifecycle = (
-        ProductRoleLifecycle(runtime)
-        if config.product_mode == "existing" and config.role != "standalone" else None
+        ProductRoleLifecycle(runtime) if config.role != "standalone" else None
     )
     app = create_app(runtime, run_dispatcher=plan.run_dispatcher and lifecycle is None)
     app.state.product_lifecycle = lifecycle
@@ -79,8 +100,7 @@ def create_application(
     @asynccontextmanager
     async def lifespan(application: FastAPI):
         try:
-            if config.product_mode == "existing":
-                await asyncio.to_thread(verify_product_schema, config)
+            await asyncio.to_thread(verify_product_schema, config)
             await runtime.start()
             async with AsyncExitStack() as stack:
                 if lifecycle is not None:
@@ -141,18 +161,18 @@ async def serve_worker(config: ProductConfig) -> None:
 
 async def prepare_native_schema(config: ProductConfig, *, apply: bool) -> dict[str, str]:
     """Explicit migration/verification; never starts a Runtime or an agent."""
-    if config.product_mode != "existing" or not config.native_schema or not config.product_schema:
-        raise ProductDeploymentError("Native schema commands require explicit existing-product schemas.")
+    if not config.native_schema or not config.product_schema:
+        raise ProductDeploymentError("Native schema commands require explicit schemas.")
     check_runtime_dependencies()
     await asyncio.to_thread(verify_product_schema, config)
     import asyncpg
     from sqlalchemy.exc import SQLAlchemyError
 
-    from .postgres import create_engine
-    from .product_continuation_schema import (
+    from .continuations.product_continuation_schema import (
         install_source_continuation_fence,
         verify_source_continuation_fence,
     )
+    from .postgres import create_engine
     from .product_schema import migrate_product_schema
     from .product_schema import verify_product_schema as verify_native_schema
     from .stores import NativeStores
@@ -196,7 +216,38 @@ async def prepare_native_schema(config: ProductConfig, *, apply: bool) -> dict[s
             await engine.dispose()
 
 
+def start_product(
+    config: ProductConfig, *, host: str = "127.0.0.1", port: int = 8787,
+    control_socket: Path | None = None,
+) -> None:
+    """Start the already resolved configuration; never reconstruct it from env."""
+    _ = config.expected_temporal_namespace_id
+    if config.installation is not None:
+        config.installation.require_operation("serve")
+    plan = require_startable(config)
+    check_runtime_dependencies()
+    if plan.run_worker and not plan.serve_api:
+        asyncio.run(serve_worker(config))
+        return
+    import uvicorn
+    app = create_application(config, host=host, control_socket=control_socket)
+    server = uvicorn.Server(uvicorn.Config(
+        app, host=host, port=port, workers=1,
+        proxy_headers=False, timeout_graceful_shutdown=_settings(config).http_shutdown_seconds,
+    ))
+    lifecycle = getattr(app.state, "product_lifecycle", None)
+    if lifecycle is not None:
+        lifecycle.retire = lambda: setattr(server, "should_exit", True)
+    server.run()
+    if lifecycle is not None and lifecycle.failed:
+        raise SystemExit(1)
+
+
 def main(argv: list[str] | None = None) -> None:
+    from .deployment_config import InstallationError
+    from .installation_context import load_entrypoint_config
+    from .temporal_identity import TemporalIdentityError
+
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     serve = commands.add_parser("serve")
@@ -204,44 +255,30 @@ def main(argv: list[str] | None = None) -> None:
     serve.add_argument("--port", type=int, default=8787)
     serve.add_argument("--control-socket", type=Path)
     commands.add_parser("check")
+    commands.add_parser("validate")
     commands.add_parser("verify")
     provision = commands.add_parser("provision")
     provision.add_argument("--apply", action="store_true", required=True)
     args = parser.parse_args(argv)
     try:
-        config = load_product_config()
-        if config is None:
-            raise ProductConfigurationError("This entrypoint requires MOYAI_CORE=pydantic.")
+        config = load_entrypoint_config(dict(os.environ), operation=args.command)
         if args.command in {"provision", "verify"}:
+            asyncio.run(verify_installation_identity(config))
             print(json.dumps(asyncio.run(prepare_native_schema(config, apply=args.command == "provision"))))
             return
-        plan = require_startable(config)
+        require_startable(config)
         versions = check_runtime_dependencies()
-        if args.command == "check":
-            # Configuration/dependency check only; do not claim schema or service readiness.
+        if args.command in {"check", "validate"}:
+            if args.command == "check":
+                asyncio.run(verify_installation_identity(config))
+            # A binding check alone is not schema or service readiness.
             print(json.dumps({
-                "core": config.core_identity, "mode": config.product_mode, "role": config.role,
+                "core": config.core_identity, "role": config.role,
                 "configuration": "valid", "dependencies": versions, "readiness": "not_checked",
             }))
             return
-        if plan.run_worker and not plan.serve_api:
-            asyncio.run(serve_worker(config))
-            return
-        import uvicorn
-        app = create_application(config, host=args.host, control_socket=args.control_socket)
-        server = uvicorn.Server(uvicorn.Config(
-            app, host=args.host, port=args.port, workers=1,
-            proxy_headers=False, timeout_graceful_shutdown=_settings(config).http_shutdown_seconds,
-        ))
-        lifecycle = getattr(app.state, "product_lifecycle", None)
-        if lifecycle is not None:
-            lifecycle.retire = lambda: setattr(server, "should_exit", True)
-        server.run()
-        if lifecycle is not None and lifecycle.failed:
-            # Cleanup has completed, but loss of the canonical owner is a
-            # failed process lifetime, not a successful graceful shutdown.
-            raise SystemExit(1)
-    except (ProductConfigurationError, ProductDeploymentError) as error:
+        start_product(config, host=args.host, port=args.port, control_socket=args.control_socket)
+    except (ProductConfigurationError, ProductDeploymentError, InstallationError, TemporalIdentityError) as error:
         parser.exit(1, f"{error}\n")
 
 

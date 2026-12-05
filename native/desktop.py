@@ -24,7 +24,11 @@ from pathlib import Path
 WIDTH, HEIGHT = 1280, 800
 DISPLAY = ":99"
 STATE = Path("/tmp/moyai-native-desktop")
-ENV = {**os.environ, "DISPLAY": DISPLAY, "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/moyai-dbus",
+# Native apps launched independently must use the same bus as this helper.
+DBUS_SOCKET = Path(os.environ.get(
+    "DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/moyai-dbus",
+).removeprefix("unix:path="))
+ENV = {**os.environ, "DISPLAY": DISPLAY, "DBUS_SESSION_BUS_ADDRESS": f"unix:path={DBUS_SOCKET}",
        "XDG_RUNTIME_DIR": "/tmp/moyai-xdg", "NO_AT_BRIDGE": "0", "GTK_A11Y": "always"}
 KEYS = {
     "Enter": "Return", "Tab": "Tab", "Escape": "Escape", "Backspace": "BackSpace",
@@ -67,6 +71,17 @@ def browser(url="about:blank"):
                   "--window-position=0,0", f"--window-size={WIDTH},{HEIGHT - 32}", url)
 
 
+def wait_for_browser(probe, deadline, process=None):
+    """Wait for the original Chromium launch; never open a second profile on timeout."""
+    while time.time() < deadline:
+        if value := probe():
+            return value
+        if process is not None and process.poll() not in (None, 0):
+            raise RuntimeError("Chromium exited before it was ready.")
+        time.sleep(min(.25, max(0, deadline - time.time())))
+    raise TimeoutError("Chromium did not become ready before the startup deadline.")
+
+
 def terminal():
     return launch("xterm", "-geometry", "110x30+60+60", "-bg", "#0b1627", "-fg", "#e7effa",
                   "-fa", "DejaVu Sans Mono", "-fs", "12", "-title", "Moyai workspace",
@@ -76,9 +91,15 @@ def terminal():
 def ensure_process(name, *command):
     pid_file = STATE / f"{name}.pid"
     try:
-        os.kill(int(pid_file.read_text()), 0)
+        process = Path(f"/proc/{int(pid_file.read_text())}")
+        running = tuple(os.fsdecode(part) for part in (process / "cmdline").read_bytes().split(b"\0") if part)
+        if running and (Path(running[0]).name, *running[1:]) == (Path(command[0]).name, *command[1:]):
+            return
     except (OSError, ValueError):
-        pid_file.write_text(str(launch(*command).pid))
+        pass
+    # A filesystem snapshot retains PID files, not processes. The new machine
+    # can reuse that PID for an unrelated program; leave it alone and start ours.
+    pid_file.write_text(str(launch(*command).pid))
 
 
 def ensure_stream_process(name, deadline, *command):
@@ -90,11 +111,9 @@ def ensure_stream_process(name, deadline, *command):
         running = tuple(part.decode() for part in (process / "cmdline").read_bytes().split(b"\0") if part)
         if running == command:
             return
-        if running:
+        if running and running[:6] == command[:6]:
             # Both command prefixes include the display/listen port, in addition
             # to the executable. A stale PID must not target an unrelated app.
-            if running[:6] != command[:6]:
-                raise RuntimeError("The desktop stream process changed identity.")
             os.kill(pid, signal.SIGTERM)
             for _ in range(50):
                 remaining(deadline, 1)
@@ -234,10 +253,10 @@ def start(deadline):
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
                 probe.settimeout(1)
-                probe.connect("/run/moyai-dbus")
+                probe.connect(str(DBUS_SOCKET))
         except (FileNotFoundError, ConnectionRefusedError):
             # A filesystem checkpoint can retain the socket after its daemon dies.
-            Path("/run/moyai-dbus").unlink(missing_ok=True)
+            DBUS_SOCKET.unlink(missing_ok=True)
             subprocess.run(["dbus-daemon", "--session", "--address=" + ENV["DBUS_SESSION_BUS_ADDRESS"],
                             "--fork", "--nopidfile"], env=ENV, check=True, timeout=remaining(deadline, 10))
     ensure_process("openbox", "openbox", "--sm-disable")
@@ -282,26 +301,25 @@ def start(deadline):
                         raise RuntimeError("The existing browser did not close for its update.")
             except (FileNotFoundError, ProcessLookupError):
                 pass
+    # The first launch from a Lambda image may fault in browser binaries long
+    # after X is ready. Both probes share one budget within the caller's fence.
+    browser_deadline = min(deadline, time.time() + 120)
+    process = None
     existing = windows()
     if not existing:
-        browser()
-        for _ in range(100):
-            remaining(deadline, 1)
-            existing = windows()
-            if existing:
-                break
-            time.sleep(.1)
-        else:
-            raise RuntimeError("The browser did not open.")
-    subprocess.run(["xdotool", "windowactivate", "--sync", existing[-1]],
-                   env=ENV, check=True, timeout=remaining(deadline, 5))
-    for _ in range(100):
-        remaining(deadline, 1)
-        if browser_runtime.endpoint_alive():
+        process = browser()
+        existing = wait_for_browser(windows, browser_deadline, process)
+    # A recovered browser can already be visible while its new window manager
+    # is still starting. Wait for activation instead of failing that recovery.
+    for _ in range(50):
+        activated = subprocess.run(["xdotool", "windowactivate", "--sync", existing[-1]],
+                                   env=ENV, check=False, capture_output=True, timeout=remaining(deadline, 5))
+        if activated.returncode == 0:
             break
         time.sleep(.1)
     else:
-        raise RuntimeError("The shared browser did not start.")
+        raise RuntimeError("The desktop window manager did not start.")
+    wait_for_browser(browser_runtime.endpoint_alive, browser_deadline, process)
     streaming(deadline)
 
 

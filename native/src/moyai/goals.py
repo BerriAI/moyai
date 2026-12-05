@@ -246,7 +246,7 @@ class Goals:
             if result["goal"] is not None:
                 result["goal"]["elapsed_seconds"] = await self.elapsed_seconds(db, goal)
             if turn is not None:
-                from .api import turn_view
+                from .api_views import turn_view
                 result.update(turn_view(turn))
             db.add(GoalReceipt(
                 id=identity, session_id=session_id, fingerprint=fingerprint,
@@ -327,7 +327,7 @@ class Goals:
     ) -> Turn:
         if generated and attachments is None:
             attachments = await self.initial_attachments(db, goal)
-        turn = await self.database.submit(actor, goal.session_id, NewMessage(
+        turn = await self.database.admission.submit(actor, goal.session_id, NewMessage(
             prompt=prompt, request_key=key, model=goal.model, connections=json.loads(goal.connections),
             attachments=attachments or [],
         ), db=db)

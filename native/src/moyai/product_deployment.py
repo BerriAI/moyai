@@ -37,11 +37,8 @@ def build_role_plan(config: ProductConfig) -> RolePlan:
     blockers: tuple[str, ...] = ()
     if role not in {"api", "coordinator", "broker", "worker", "standalone"}:
         blockers = ("The native runtime role is not supported.",)
-    elif config.product_mode == "existing":
-        if role == "standalone" and not config.local_rehearsal:
-            blockers = ("Existing product startup requires an explicit API/coordinator/broker/worker role.",)
-    elif config.product_mode != "standalone" or role != "standalone":
-        blockers = ("Standalone startup cannot own a distributed product role.",)
+    elif role == "standalone" and not config.local_rehearsal:
+        blockers = ("Startup requires an explicit API/coordinator/broker/worker role.",)
     return RolePlan(
         # Each distributed role has an HTTP health listener. ProductRoleMiddleware
         # limits business routes to the role that actually owns them.
@@ -89,8 +86,6 @@ def check_runtime_dependencies() -> dict[str, str]:
 
 def verify_product_schema(config: ProductConfig) -> dict[str, int]:
     """Bounded, read-only check of the original product migration receipts."""
-    if config.product_mode != "existing":
-        raise ProductDeploymentError("Product schema verification requires existing mode.")
     import psycopg
     from app.database import DatabaseError
     from app.online_migrations import schema_support
@@ -113,8 +108,6 @@ def verify_product_schema(config: ProductConfig) -> dict[str, int]:
 
 def candidate_role_fingerprint(config: ProductConfig) -> str:
     """Use the same core-aware contract as canonical role admission/release probes."""
-    if config.product_mode != "existing":
-        raise ProductDeploymentError("A product role contract requires existing mode.")
     from app.runtime_compatibility import api_fingerprint, background_fingerprint
 
     source = config.legacy_settings()

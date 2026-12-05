@@ -14,6 +14,7 @@ function reset(overrides={}) {
     messages:[{id:1,turn_id:turnId,role:'user',author_id:'viewer',content:'Inspect this repository.'}], requests:[], streams:[], ...overrides};
 }
 function session(id=sessionId) {return {id,title:'Current native work',owner_id:state.ownerId??'viewer',visibility:'private',surface:'web',model:'test-model',status:state.status,active_turn:['running','saving','waiting'].includes(state.status)?turnId:null,archived:false,pinned:false,...(state.swarm?{swarm_id:sessionId}:{}),...(state.sessionOverrides?.[id]||{}),...(state.titles?.[id]===undefined?{}:{title:state.titles[id]})};}
+function generalPreferences() {return {delivery_mode:'when_idle',connection_ids:null,personal_instructions:'',personal_instructions_revision:0,...state.preferences};}
 function pendingView(pending) {
   return pending && {...pending,questions:pending.calls.filter(call=>call.tool_name==='ask_user_question').map(call=>({
     id:call.tool_call_id,questions:(typeof call.args==='string'?JSON.parse(call.args):call.args).questions.map(question=>({
@@ -40,7 +41,7 @@ async function handle(req,res,next) {
   if(url.pathname==='/api/auth/google/start')return json({url:'https://accounts.google.com/fixture'});
   if(url.pathname==='/api/logout'){state.signedIn=false;return json({signed_out:true});}
   if(!state.signedIn)return json({detail:'Sign in.'},401);
-  if(url.pathname==='/api/me')return json({user:{id:'viewer',name:state.viewerName||'Test viewer',role:'admin',individual:state.individual},csrf:'fixture-csrf',models:state.models||['test-model'],default_model:state.defaultModel||'test-model',product_mode:state.mode,preferences:state.preferences||{delivery_mode:'when_idle',connection_ids:null}});
+  if(url.pathname==='/api/me')return json({user:{id:'viewer',name:state.viewerName||'Test viewer',role:'admin',individual:state.individual},csrf:'fixture-csrf',models:state.models||['test-model'],default_model:state.defaultModel||'test-model',product_mode:state.mode,preferences:generalPreferences()});
   if(url.pathname==='/api/sessions'&&req.method==='POST'){state.createdSession=true;const id='c'.repeat(32);state.sessionOverrides={...state.sessionOverrides,[id]:{...state.sessionOverrides?.[id],model:data.model||'test-model'}};return json(session(id));}
   if(url.pathname==='/api/sessions')return json(state.denied?[]:[session(),...(state.createdSession?[session('c'.repeat(32))]:[])]);
   if(url.pathname==='/api/connections') {
@@ -51,6 +52,12 @@ async function handle(req,res,next) {
   if(url.pathname==='/api/pull-requests/statuses')return json(state.prStatuses||{});
   if(url.pathname==='/api/history/sessions'||url.pathname==='/api/history/search') {
     if(url.pathname==='/api/history/sessions'&&state.inventoryError)return json({detail:'Inventory temporarily unavailable.'},503);
+    if(url.pathname==='/api/history/sessions'&&state.inventoryByView) {
+      const view=url.searchParams.get('archived')==='true'?'archived':url.searchParams.get('deleted')==='true'?'deleted':'active';
+      const result=state.inventoryByView[view];
+      if(state.inventoryHolds?.[view])await state.inventoryHolds[view];
+      return json(result);
+    }
     if(url.pathname==='/api/history/sessions'&&state.inventoryRows)return json({sessions:state.inventoryRows,ancestors:state.inventoryAncestors||[],has_more:false});
     const rows=[{...session(legacyId),key:'legacy:'+legacyId,source:'legacy',url:'/#run='+legacyId,title:'Saved earlier investigation',read_only:true,match:{snippet:'Body-only needle <img src=x onerror=alert(1)>'}},
       {...session(),key:'native:'+sessionId,source:'native',url:'/#'+sessionId}];
@@ -82,9 +89,9 @@ async function handle(req,res,next) {
   if(url.pathname==='/api/settings/general') {
     if(req.method==='PATCH') {
       if(state.preferenceError)return json({detail:'Could not save preferences. Try again.'},503);
-      state.preferences={delivery_mode:'when_idle',connection_ids:null,...state.preferences,...data};
+      state.preferences={...generalPreferences(),...data};
     }
-    return json(state.preferences||{delivery_mode:'when_idle',connection_ids:null});
+    return json(generalPreferences());
   }
   if(url.pathname==='/api/settings/overview')return json({counts:{},capabilities:{}});
   if(url.pathname==='/api/skills') {
@@ -100,6 +107,11 @@ async function handle(req,res,next) {
   }
   if(url.pathname.startsWith('/api/sessions/')) {
     if(state.denied)return json({detail:'Session access revoked.'},403);
+    if(url.pathname.endsWith('/slack')) {
+      if(req.method==='POST')state.slackLinked=true;
+      return json({status:state.slackLinked?'linked':'available',title:session().title,
+        context:'Review the launch checklist.',url:state.slackLinked?'https://app.slack.com/client/TLOCAL001/DLOCAL001/thread/DLOCAL001-1795300000.001':null});
+    }
     if(url.pathname.endsWith('/answers')&&req.method==='POST') {
       if(state.answerHold)await state.answerHold;
       if(state.answerError)return json({detail:'The answer could not be saved. Try again.'},503);
@@ -113,6 +125,7 @@ async function handle(req,res,next) {
         state.computer={...state.computer,controlled:false,can_release:false,controller:null};
         return json({controlled:false,available:null,width:null,height:null});
       }
+      if(req.method==='POST'&&state.computerResult)return json(state.computerResult);
       return json({available:false,has_workspace:true,controlled:false,can_release:false,busy:false,controller:null,...state.computer});
     }
     if(url.pathname.endsWith('/swarm'))return json(state.swarm);
@@ -226,6 +239,25 @@ async function pageFor(t,route='#'+sessionId,width=1440,initialize) {
   if(initialize)await initialize(page);
   await page.goto(base+'/'+route);return page;
 }
+for(const width of [1440,768,320])test(`Continue in Slack previews and connects the same session at ${width}px`,async t=>{
+  reset({status:'idle'});
+  const page=await pageFor(t,'#'+sessionId,width);
+  await page.getByRole('button',{name:'Session actions',exact:true}).click();
+  await page.getByRole('menuitem',{name:'Continue in Slack',exact:true}).click();
+  const dialog=page.getByRole('dialog',{name:'Continue in Slack',exact:true});
+  await dialog.getByText('Review the launch checklist.').waitFor();
+  assert.equal(state.requests.filter(row=>row.path.endsWith('/slack')&&row.method==='POST').length,0);
+  const bounds=await dialog.boundingBox();
+  assert(bounds&&bounds.x>=0&&bounds.x+bounds.width<=width);
+  await dialog.getByRole('button',{name:'Send me a DM'}).click();
+  await dialog.getByRole('link',{name:'Open Slack thread'}).waitFor();
+  const writes=state.requests.filter(row=>row.path.endsWith('/slack')&&row.method==='POST');
+  assert.equal(writes.length,1);
+  assert.equal(writes[0].path,`/api/sessions/${sessionId}/slack`);
+  assert.equal(writes[0].headers['x-csrf-token'],'fixture-csrf');
+  await page.keyboard.press('Escape');
+  await dialog.waitFor({state:'hidden'});
+});
 for(const width of [1440,768,320])test(`ordinary question accepts a composer answer at ${width}px`,async t=>{
   reset({status:'waiting',canAnswer:true,canReply:true,questionDeadline:'2099-01-01T12:00:00Z',
     pending:{calls:[{tool_call_id:'color',tool_name:'ask_user_question',args:{questions:[{
@@ -258,6 +290,34 @@ function loginRequest() {
   return {calls:[{tool_call_id:'login-call',tool_name:'request_browser_login',args:{url:'https://portal.example.test',reason:'Inspect the protected report.'}}],
     approvals:[],metadata:{'login-call':{kind:'browser_login',site:'https://portal.example.test',reason:'Inspect the protected report.',workspace_id:'test-computer'}}};
 }
+for(const width of [1440,768,320])test(`Reconnect recovers the desktop without answering sign-in at ${width}px`,async t=>{
+  reset({status:'waiting',canAnswer:true,canReply:false,pending:loginRequest(),computer:{available:true},
+    sessionOverrides:{[sessionId]:{workspace:{provider:'modal',id:'test-computer'}}}});
+  const page=await pageFor(t,'#'+sessionId,width);
+  const reconnect=page.getByRole('button',{name:'Reconnect',exact:true});
+  await reconnect.waitFor();
+  await reconnect.click();
+  await waitFor(()=>state.requests.some(row=>row.path.endsWith('/computer')&&row.body?.action==='reconnect'));
+  assert.equal(state.requests.filter(row=>row.body?.action==='reconnect').length,1);
+  assert.equal(state.requests.some(row=>row.path.endsWith('/answers')),false);
+  assert.equal(state.requests.some(row=>row.body?.action==='claim'),false);
+  assert.equal(state.pending.calls[0].tool_name,'request_browser_login');
+  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),true);
+});
+for(const width of [1440,768,320])test(`Open computer recovers an idle workspace and explains fresh replacement at ${width}px`,async t=>{
+  const notice='Started a new computer because no current filesystem backup was available. Files and browser state from the expired computer were not recovered. Your chat and saved downloads are retained.';
+  reset({status:'idle',computer:{available:false},computerResult:{available:true,controlled:false,notice},
+    sessionOverrides:{[sessionId]:{workspace:{provider:'modal',id:'expired-computer'}}}});
+  const page=await pageFor(t,'#'+sessionId,width);
+  await page.getByRole('button',{name:'Open side panel',exact:true}).click();
+  await page.getByRole('button',{name:'Add panel tab',exact:true}).click();
+  await page.getByRole('menuitem',{name:'Computer Your session’s desktop and browser'}).click();
+  await page.getByRole('button',{name:'Open computer',exact:true}).click();
+  await page.getByText(notice,{exact:true}).waitFor();
+  assert.equal(state.requests.filter(row=>row.body?.action==='reconnect').length,1);
+  assert.equal(state.requests.some(row=>row.body?.action==='start'||row.body?.action==='claim'),false);
+  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),true);
+});
 for(const width of [1440,768,320])test(`browser sign-in opens Computer and submits an explicit acknowledgement at ${width}px`,async t=>{
   reset({status:'waiting',canAnswer:true,canReply:false,pending:loginRequest()});
   const page=await pageFor(t,'#'+sessionId,width);
@@ -377,6 +437,12 @@ async function palette(page) {await page.keyboard.press('Control+k');const dialo
 before(async()=>{
   reset();const {createServer}=await import('vite');
   server=await createServer({configFile:path.resolve('native/web/vite.config.ts'),server:{host:'127.0.0.1',port:0,strictPort:false},plugins:[{name:'synthetic-native-api',configureServer(vite){vite.middlewares.use((req,res,next)=>{void handle(req,res,next).catch(error=>{res.writeHead(500);res.end(JSON.stringify({detail:error.message}));});});}}]});
+  // The fixture has no sandbox. Reject its desktop stream using a real socket
+  // so noVNC receives the same disconnect lifecycle as an unavailable computer.
+  server.httpServer.on('upgrade',(req,socket)=>{
+    if(req.url?.startsWith('/api/sessions/')&&req.url.includes('/computer/stream?'))
+      socket.end('HTTP/1.1 410 Gone\r\nConnection: close\r\n\r\n');
+  });
   await server.listen();base=`http://127.0.0.1:${server.httpServer.address().port}`;browser=await chromium.launch({headless:true});
 });
 after(async()=>{for(const client of clients)client.end();await browser?.close();await server?.close();});
@@ -615,6 +681,64 @@ test('an empty sidebar shows initial loading but remains settled during later ba
   await waitFor(()=>state.requests.filter(r=>r.path==='/api/history/sessions').length>count);
   assert.equal(await page.getByText('Loading sessions…',{exact:true}).count(),0);
   assert.equal(await recent.getByText('No sessions here yet.',{exact:true}).isVisible(),true);
+});
+
+test('changing inventory views rejects a late previous-view read and resets pagination',async t=>{
+  reset({status:'idle'});
+  const active={...session(),source:'native',title:'Active inventory'};
+  const archived={...session('archived'),source:'native',title:'Archived inventory',archived:true};
+  state.inventoryByView={
+    active:{sessions:[active],has_more:false},
+    archived:{sessions:[archived],has_more:false},
+  };
+  const page=await pageFor(t,'#'),rail=page.getByRole('navigation',{name:'Conversations',exact:true});
+  await rail.getByRole('link',{name:/Active inventory/}).waitFor();
+  let release;state.inventoryHolds={active:new Promise(resolve=>{release=resolve;})};t.after(()=>release());
+  const reads=()=>state.requests.filter(row=>row.path==='/api/history/sessions');
+  const before=reads().length;
+  const pendingRead=page.waitForRequest(request=>new URL(request.url()).pathname==='/api/history/sessions');
+  await page.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')));
+  const previousRead=await pendingRead;
+  await waitFor(()=>reads().length>before,'hold the previous active-view read');
+  await page.getByRole('button',{name:'Show archived conversations',exact:true}).click();
+  await rail.getByRole('link',{name:/Archived inventory/}).waitFor();
+  release();state.inventoryHolds={};
+  await previousRead.response();
+  assert.equal(await rail.getByRole('link',{name:/Archived inventory/}).isVisible(),true);
+  assert.equal(await rail.getByRole('link',{name:/Active inventory/}).count(),0,'a late active read cannot replace the archived view');
+  await page.getByRole('button',{name:'Show active conversations',exact:true}).click();
+  await rail.getByRole('link',{name:/Active inventory/}).waitFor();
+  assert.equal(await rail.getByRole('link',{name:/Archived inventory/}).count(),0);
+  assert.equal(reads().length,before+3,'one interrupted read and one read per view change');
+  for(const request of reads().slice(before+1)) {
+    const query=new URLSearchParams(request.query);
+    assert.equal(query.get('limit'),'20');
+    assert.equal(query.has('cursor'),false,'each view begins at its first page');
+  }
+});
+
+test('sign-out clears a held inventory before the next authenticated inventory arrives',async t=>{
+  reset({status:'idle'});
+  state.inventoryByView={active:{sessions:[{...session(),source:'native',title:'Previous account inventory'}],has_more:false}};
+  const page=await pageFor(t,'#');
+  await page.getByRole('navigation',{name:'Conversations',exact:true}).getByRole('link',{name:/Previous account inventory/}).waitFor();
+  let releaseOld;state.inventoryHolds={active:new Promise(resolve=>{releaseOld=resolve;})};t.after(()=>releaseOld());
+  const count=state.requests.filter(row=>row.path==='/api/history/sessions').length;
+  await page.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')));
+  await waitFor(()=>state.requests.filter(row=>row.path==='/api/history/sessions').length>count);
+  await page.getByRole('button',{name:'Sign out',exact:true}).click();
+  await page.getByRole('heading',{name:'Welcome to Moyai',exact:true}).waitFor();
+  let releaseNew;state.inventoryHolds={active:new Promise(resolve=>{releaseNew=resolve;})};t.after(()=>releaseNew());
+  state.inventoryByView={active:{sessions:[{...session('new-account'),source:'native',title:'Current account inventory'}],has_more:false}};
+  releaseOld();
+  await page.getByLabel('Password',{exact:true}).fill('fixture-only');
+  await page.getByRole('button',{name:'Sign in',exact:true}).click();
+  const rail=page.getByRole('navigation',{name:'Conversations',exact:true});
+  await rail.getByText('Loading sessions…',{exact:true}).first().waitFor();
+  assert.equal(await rail.getByRole('link',{name:/Previous account inventory/}).count(),0);
+  releaseNew();state.inventoryHolds={};
+  await rail.getByRole('link',{name:/Current account inventory/}).waitFor();
+  assert.equal(await rail.getByRole('link',{name:/Previous account inventory/}).count(),0);
 });
 
 test('sidebar pin and unpin render before a held save without blocking other actions or refreshing catalogs',async t=>{
@@ -1786,6 +1910,32 @@ for(const width of [1440,768,320])test(`unreadable API successes recover without
   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
 });
 
+test('first input after an empty composer mounts retains its draft and focus',async t=>{
+  reset({httpErrors:{'GET:/api/connections':{status:503}}});
+  const page=await pageFor(t,'#'+sessionId,320,async page=>{
+    // Exercise input before the browser's deferred selectionchange event.
+    // No editor internals or model response is substituted.
+    await page.addInitScript(()=>{
+      const observer=new MutationObserver(()=>{
+        const input=document.querySelector('.skill-editor[contenteditable="true"]');
+        if(!input)return;
+        observer.disconnect();input.focus();document.execCommand('insertText',false,'Keep this draft.');
+      });
+      observer.observe(document,{subtree:true,childList:true});
+    });
+  });
+  const input=page.getByRole('textbox',{name:'Message Moyai'});
+  await page.getByRole('button',{name:'Send message',exact:true}).waitFor();
+  await page.waitForFunction(()=>document.querySelector('.skill-editor')?.textContent==='Keep this draft.');
+  assert.equal(await input.innerText(),'Keep this draft.');
+  assert.equal(await input.evaluate(node=>document.activeElement===node),true);
+  assert.equal(await page.getByRole('button',{name:'Send message',exact:true}).isEnabled(),true);
+  delete state.httpErrors['GET:/api/connections'];
+  await page.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')));
+  await page.locator('.global-error').waitFor({state:'hidden'});
+  assert.equal(await input.innerText(),'Keep this draft.');
+});
+
 for(const width of [1440,768,320])test(`transient global and conversation errors recover independently at ${width}px`,async t=>{
   const conversation=`GET:/api/sessions/${sessionId}`,catalog='GET:/api/connections';
   reset({httpErrors:{[catalog]:{status:503}}});
@@ -1793,6 +1943,7 @@ for(const width of [1440,768,320])test(`transient global and conversation errors
   const globalError=page.locator('.global-error'),localError=page.locator('.composer-wrap [role="alert"]');
   await globalError.getByText(/temporarily unavailable \(HTTP 503\)/).waitFor();
   await page.getByRole('textbox',{name:'Message Moyai'}).fill('Keep this draft.');
+  assert.equal(await page.getByRole('textbox',{name:'Message Moyai'}).innerText(),'Keep this draft.');
   await waitFor(()=>clients.size>0,'SSE connected');
   state.httpErrors[conversation]={status:500};
   emit({},undefined,'refresh');
@@ -2293,7 +2444,7 @@ test('access revocation removes transcript, draft and panel state before reautho
 
 test('capability-driven product/standalone login and shared session admission',async t=>{
   reset({signedIn:false,individual:false});const page=await pageFor(t,'');await page.getByRole('button',{name:'Continue with Google'}).waitFor();
-  assert.equal(await page.getByLabel('Username',{exact:true}).count(),0);await page.getByLabel('Workspace password',{exact:true}).fill('synthetic-password');await page.getByRole('button',{name:'Sign in',exact:true}).click();
+  assert.equal(await page.getByLabel('Username',{exact:true}).count(),1);await page.getByLabel('Password',{exact:true}).fill('synthetic-password');await page.getByRole('button',{name:'Sign in',exact:true}).click();
   const privateChoice=page.getByRole('button',{name:'Private session',exact:true});await privateChoice.waitFor();assert.equal(await privateChoice.isEnabled(),false);assert.equal(await privateChoice.getAttribute('aria-pressed'),'false');
   await page.getByRole('textbox',{name:'Message Moyai'}).fill('A shared task');await page.getByRole('button',{name:'Send message',exact:true}).click();
   await waitFor(()=>state.requests.some(req=>req.path==='/api/sessions'&&req.method==='POST'));assert.equal(state.requests.find(req=>req.path==='/api/sessions'&&req.method==='POST').body.visibility,'shared');
@@ -2567,6 +2718,33 @@ test('choosing an answer never implicitly resolves a pending approval',async t=>
   await page.getByRole('button',{name:'Decline',exact:true}).click();
   await page.getByRole('button',{name:'Continue',exact:true}).click();await waitFor(()=>answerRequests().length===1);
   assert.deepEqual(answerRequests()[0].body.approvals,{publish:false});
+});
+
+for(const theme of ['dark','light'])for(const width of [1440,768,320])test(`bot schedule approval stays readable and requires a decision at ${width}px in ${theme}`,async t=>{
+  const call={tool_call_id:'schedule-create',tool_name:'automation_create',part_kind:'tool-call',
+    args:{revision:0,request_key:'internal-test-key',turn_id:'internal-turn'},
+    automation_approval:{title:'Create this automation?',effect:'Saves paused. It will not run until you enable it.',
+      name:'Morning release check',prompt:'Reply exactly: Ready for review.',
+      schedules:[{frequency:'daily',time:'09:00',weekday:1,timezone:'America/Los_Angeles',cron:'',run_at:null}]}};
+  reset({status:'waiting',pending:{calls:[],approvals:[call],metadata:{}}});
+  const page=await pageFor(t,'#'+sessionId,width,async page=>{
+    await page.addInitScript(theme=>localStorage.setItem('moyai-appearance',theme),theme);
+  });
+  await page.getByText('Create this automation?',{exact:true}).waitFor();
+  assert.equal(await page.locator('html').getAttribute('data-theme'),theme);
+  await page.getByText('Every day at 09:00 · America/Los_Angeles',{exact:true}).waitFor();
+  assert.equal(await page.getByRole('region',{name:'Exact approval request'}).isVisible(),false);
+  assert.equal(await page.getByRole('button',{name:'Continue',exact:true}).isEnabled(),false);
+  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+  const disclosure=page.getByText('Technical details',{exact:true});
+  await disclosure.focus();await disclosure.press('Enter');
+  assert.match(await page.getByRole('region',{name:'Exact approval request'}).innerText(),/internal-test-key/);
+  await disclosure.press('Enter');
+  await page.getByRole('button',{name:'Allow this action',exact:true}).click();
+  assert.equal(answerRequests().length,0);
+  await page.getByRole('button',{name:'Continue',exact:true}).click();
+  await waitFor(()=>answerRequests().length===1);
+  assert.deepEqual(answerRequests()[0].body.approvals,{'schedule-create':true});
 });
 
 test('failed answer submission preserves text and retries the same request identity',async t=>{

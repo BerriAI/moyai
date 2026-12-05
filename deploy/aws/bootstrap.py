@@ -200,7 +200,7 @@ def install(config: dict, archive: Path) -> None:
     configure_database(config, secret, ca)
     configure_gateway(config, secret)
     environment = {**os.environ, **{key: secret[key] for key in SLACK_KEYS if key in secret},
-        "MOYAI_IMAGE": config["moyai_image"], "MOYAI_INSTALLATION_ID": "moyai", "MOYAI_INSTALL_TOPOLOGY": "split",
+        "MOYAI_IMAGE": config["moyai_image"], "MOYAI_INSTALLATION_ID": "moyai",
         "MOYAI_TEMPORAL_MODE": "bundled", "MOYAI_PUBLIC_URL": config["url"], "MOYAI_BIND_ADDRESS": "0.0.0.0",
         "MOYAI_DATABASE_URL": database_url(config["database_host"], "moyai", secret["database_password"], "moyai", "/run/rds-ca.pem"),
         "OBJECT_STORAGE_BUCKET": config["bucket"], "OBJECT_STORAGE_REGION": config["region"],
@@ -212,7 +212,7 @@ def install(config: dict, archive: Path) -> None:
         "LITELLM_API_BASE": "https://gateway:4000/v1", "LITELLM_API_KEY": secret["gateway_key"], "AGENT_MODEL": "bedrock/" + config["bedrock_model_id"],
         "WORKSPACE_PASSWORD": secret["WORKSPACE_PASSWORD"], "SLACK_BOT_ENABLED": str(bool(secret.get("SLACK_CLIENT_ID"))).lower(),
     }
-    run(["sh", "moyai.sh", "configure", "--from-env", "--topology", "split", "--temporal", "bundled"], env=environment, cwd=APP)
+    run(["sh", "moyai.sh", "configure", "--from-env", "--temporal", "bundled"], env=environment, cwd=APP)
     complete_install(identity, receipt_path)
 
 

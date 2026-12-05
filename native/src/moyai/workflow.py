@@ -34,7 +34,9 @@ with workflow.unsafe.imports_passed_through():
     from pydantic_ai.run import AgentRun
     from pydantic_ai.usage import UsageLimits
     from pydantic_ai.workspaces import WorkspaceRef, WorkspaceUnavailableError
+    from pydantic_ai_harness.step_persistence import is_provider_valid
 
+    from .active_workspace import VERSION as ACTIVE_WORKSPACE_VERSION
     from .agent_messages import (
         DELIVERY_VERSION,
         AgentMail,
@@ -45,23 +47,29 @@ with workflow.unsafe.imports_passed_through():
         read_agent_mail_v2,
         receipts,
     )
+    from .bot_questions import VERSION as BOT_QUESTIONS_VERSION
     from .computer_keepalive import VERSION as COMPUTER_KEEPALIVE_VERSION
     from .computer_keepalive import Keepalive
+    from .continuations.product_continuation_errors import public_preparation_message
     from .contracts import CompletedTurn, PreparedTurn, RunScope, SteeringInput
     from .deployment_handoff import VERSION as DEPLOYMENT_HANDOFF_VERSION
     from .deployment_handoff import DeploymentHandoff
+    from .dot_contracts import DotAssessment, DotDecision, DotJudgment, DotResearch
+    from .dot_sync import VERSION as DOT_SYNC_VERSION
+    from .dot_sync import SyncInput
     from .failure_diagnostics import FAILURE_VERSION, capture_failure
+    from .guest_lifecycle import guest_result, launch_guest, observe_guest, release_guest
     from .history_handoff import VERSION as HISTORY_VERSION
     from .history_handoff import AgentCheckpoint, CheckpointSave, HistoryHandoff, HistoryLimits
     from .images import prompt_content
-    from .input_identity import identified_prompt
     from .live_events import public_event_sink
     from .maintenance_workspace import VERSION as MAINTENANCE_WORKSPACE_VERSION
     from .maintenance_workspace import MaintenanceResume, wait_reason
-    from .product_continuation_errors import public_preparation_message
     from .product_drain import DRAIN_VERSION, DrainDecision
     from .request_limits import unlimited_model_requests
+    from .responsibility_contracts import ResponsibilityDecision
     from .runtime import current
+    from .steering import guidance_request
     from .workspace_recovery import VERSION as WORKSPACE_CHECKPOINT_VERSION
 
 
@@ -71,11 +79,20 @@ CONTROL = {
     "retry_policy": RetryPolicy(maximum_attempts=3),
 }
 PREPARE_VERSION = "moyai-turn-preparation-timeout-v1"
+DOT_CALENDAR_SYNC_VERSION = "moyai-dot-calendar-inputs-v1"
+DOT_GMAIL_WATCH_VERSION = "moyai-dot-gmail-watch-v1"
+DOT_CALENDAR_WATCH_VERSION = "moyai-dot-calendar-watches-v1"
+DOT_CONTEXT_VERSION = "moyai-dot-shared-context-v1"
 PREPARE = {
     **CONTROL,
     "start_to_close_timeout": timedelta(minutes=20),
     "schedule_to_close_timeout": timedelta(minutes=20),
     "heartbeat_timeout": timedelta(seconds=30),
+}
+ACTIVE_FILES = {
+    "start_to_close_timeout": timedelta(minutes=4),
+    "schedule_to_close_timeout": timedelta(minutes=12),
+    "retry_policy": RetryPolicy(maximum_attempts=3),
 }
 MAINTENANCE_FILES = {
     "start_to_close_timeout": timedelta(minutes=17),
@@ -91,6 +108,25 @@ MAINTENANCE_RESTORE = {
 }
 
 
+def _bot_questions_enabled(prepared: PreparedTurn, checkpoint_workspace: bool) -> bool:
+    # Recorded preparation gates this marker; ordinary chats and
+    # legacy deferred continuations do not acquire a new patch.
+    return (
+        checkpoint_workspace and prepared.deferred_results is None
+        and prepared.scope.bot is not None and not prepared.scope.delegation_depth
+        and workflow.patched(BOT_QUESTIONS_VERSION)
+    )
+
+
+def _enable_web_questions(prepared: PreparedTurn, checkpoint_workspace: bool, fresh: bool) -> None:
+    if fresh:
+        prepared.scope.bot_questions = _bot_questions_enabled(prepared, checkpoint_workspace)
+    prepared.scope.bot_account_requests = bool(
+        fresh and prepared.scope.bot_questions and prepared.scope.bot_account_requests
+        and workflow.patched("moyai-web-bot-account-consent-v1")
+    )
+
+
 @workflow.defn(name="MoyaiPydanticTurnV1")
 class TurnWorkflow(PydanticAIWorkflow):
     __pydantic_ai_agents__: Sequence[AbstractAgent[Any, Any]] = ()
@@ -102,12 +138,13 @@ class TurnWorkflow(PydanticAIWorkflow):
             prior_state=handoff.stream_state if handoff else None,
             drain_timeout=timedelta(seconds=1),
         )
-        self.agent_run: AgentRun[RunScope, str | DeferredToolRequests] | None = None
+        self.agent_run: AgentRun[RunScope, str | DeferredToolRequests | ResponsibilityDecision | DotDecision | DotResearch | DotAssessment] | None = None
         self.scope: RunScope | None = None
         self.pending_agent_mail: list[int] = list(handoff.pending_agent_mail) if handoff else []
         self.enqueued_agent_mail: set[int] = set()
         self.mail_handlers: set[int] = set()
         self.mail_closing = False
+        self.guest_placement = False
         self.finished = False
         self.steered: set[str] = set(handoff.steered) if handoff else set()
         self.pending_steering: list[str] = list(handoff.pending_steering) if handoff else []
@@ -319,6 +356,10 @@ class TurnWorkflow(PydanticAIWorkflow):
         if self.handing_off:
             return
         self.steered.add(turn_id)
+        if self.guest_placement:
+            # The root guest consumes the persisted input at its next model boundary.
+            self.pending_steering.remove(turn_id)
+            return
         try:
             value = await workflow.execute_activity(
                 "moyai_prepare_steering_v1",
@@ -330,23 +371,18 @@ class TurnWorkflow(PydanticAIWorkflow):
                 self.pending_steering.remove(turn_id)
             workflow.logger.warning("Steering preparation did not settle; the saved input remains pending.")
             return
-        await workflow.wait_condition(lambda: self.agent_run is not None or self.finished)
+        await workflow.wait_condition(lambda: self.agent_run is not None or self.finished or self.guest_placement)
+        if self.guest_placement:
+            self.pending_steering.remove(turn_id)
+            return
         if self.handing_off:
             self.steered.discard(turn_id)
             return
         enqueue_id = None
         if not self.finished and self.agent_run is not None:
             try:
-                content = prompt_content(value.prompt, value.images) or ""
-                if workflow.patched("moyai-steering-part-identity-v1"):
-                    content = identified_prompt(content, value.turn_id, self.turn_id)
                 enqueue_id = self.agent_run.enqueue(
-                    ModelRequest(
-                        parts=[UserPromptPart(content=content)],
-                        metadata={
-                            "moyai_input_id": value.turn_id, "moyai_parent_turn_id": self.turn_id,
-                        },
-                    ),
+                    guidance_request(value, self.turn_id, identify=workflow.patched("moyai-steering-part-identity-v1")),
                     priority=value.mode,
                 )
             except UserError:
@@ -356,13 +392,42 @@ class TurnWorkflow(PydanticAIWorkflow):
         )
         self.pending_steering.remove(turn_id)
 
+    async def discovery_result(
+        self, scope: RunScope, output: DotResearch | DotAssessment, conversation: Conversation,
+    ) -> tuple[DotJudgment, Conversation]:
+        report = output.research if isinstance(output, DotAssessment) else output
+        prompt = await workflow.execute_activity(
+            "moyai_dot_judgment_input_v1",
+            args=[scope, report.model_dump_json(), ConversationTypeAdapter.dump_json(conversation).decode()],
+            result_type=str, **CONTROL,
+        )
+        if isinstance(output, DotAssessment):
+            return output.judgment, conversation
+        # Preserve the activity names, arguments and SDK run identity in older
+        # two-phase histories. New private investigations finish in one agent.
+        runtime = current()
+        judgment_scope = replace(scope, attention_judgment=True)
+        result = await runtime.dot_judgment_agent.run(
+            prompt, deps=judgment_scope, run_id=judgment_scope.root_run_id,
+            model=runtime.models[scope.model],
+            usage_limits=UsageLimits(
+                request_limit=4, tool_calls_limit=4, input_tokens_limit=60_000, output_tokens_limit=8000,
+            ),
+        )
+        final_conversation = result.conversation
+        final_conversation.messages[:0] = conversation.messages
+        final_conversation.usage.incr(conversation.usage)
+        return result.output, final_conversation
+
     @workflow.run
     async def run(self, turn_id: str, handoff: HistoryHandoff | None = None) -> dict:
         prepared: PreparedTurn | None = None
         keepalive: asyncio.Task[None] | None = None
         preserve_maintenance = False
+        active_workspace = False
         try:
             history_handoff = workflow.patched(HISTORY_VERSION)
+            active_workspace = workflow.patched(ACTIVE_WORKSPACE_VERSION) and history_handoff
             preserve_maintenance = workflow.patched(MAINTENANCE_WORKSPACE_VERSION) and history_handoff
             deployment_handoff = workflow.patched(DEPLOYMENT_HANDOFF_VERSION)
             if self.deployment_handoff and not self.deployment_handoff.applies_to(
@@ -388,19 +453,90 @@ class TurnWorkflow(PydanticAIWorkflow):
                 assert resumed is not None
                 prepared = resumed.prepared
             else:
+                place_execution = workflow.patched("moyai-lambda-guest-placement-v1")
                 prepared = await workflow.execute_activity(
                     "moyai_prepare_turn_v1",
-                    args=[turn_id, True] if checkpoint_workspace else [turn_id], result_type=PreparedTurn,
+                    args=[turn_id, checkpoint_workspace, True] if place_execution else (
+                        [turn_id, True] if checkpoint_workspace else [turn_id]
+                    ), result_type=PreparedTurn,
                     **(PREPARE if workflow.patched(PREPARE_VERSION) else CONTROL),
                 )
             if prepared is None:
                 raise ValueError("Turn preparation returned no authorized input.")
+            _enable_web_questions(prepared, checkpoint_workspace, resumed is None)
+            if prepared.scope.discovery and resumed is None and workflow.patched(DOT_SYNC_VERSION):
+                sync_activity = "moyai_dot_sync_input_v1"
+                if workflow.patched(DOT_CALENDAR_SYNC_VERSION):
+                    sync_activity = (
+                        "moyai_dot_sync_input_v3" if workflow.patched(DOT_CALENDAR_WATCH_VERSION)
+                        else "moyai_dot_sync_input_v2"
+                    )
+                    if sync_activity == "moyai_dot_sync_input_v3" and workflow.patched(DOT_GMAIL_WATCH_VERSION):
+                        sync_activity = "moyai_dot_sync_input_v4"
+                synced = await workflow.execute_activity(
+                    sync_activity, prepared.scope, result_type=SyncInput,
+                    start_to_close_timeout=timedelta(minutes=10),
+                    schedule_to_close_timeout=timedelta(minutes=20),
+                    heartbeat_timeout=timedelta(seconds=30),
+                    retry_policy=RetryPolicy(maximum_attempts=2),
+                )
+                if synced.skip:
+                    # Use the normal acceptance and settlement path, including
+                    # Stop/consent fences and occurrence fairness. No agent runs.
+                    accepted = await workflow.execute_activity(
+                        "moyai_save_answer_v1", CompletedTurn(
+                            scope=prepared.scope,
+                            conversation=ConversationTypeAdapter.dump_json(Conversation(
+                                conversation_id=prepared.scope.conversation_id,
+                            )).decode(),
+                            output=DotJudgment(items=[], notify_observation=None, message="").model_dump_json(),
+                            workspace=None, usage={},
+                        ), result_type=bool, **CONTROL,
+                    )
+                    self.finished = True
+                    if not accepted:
+                        await workflow.execute_activity("moyai_stopped_turn_v1", args=[turn_id, None], **CONTROL)
+                        return {"turn_id": turn_id, "status": "stopped"}
+                    await workflow.execute_activity("moyai_save_computer_v1", args=[turn_id, None], **CONTROL)
+                    return {"turn_id": turn_id, "status": "completed"}
+                if synced.prompt:
+                    prepared.prompt += "\n\n" + synced.prompt
+                    prepared.scope.discovery_records = synced.records
             if keep_computer:
                 keepalive = asyncio.create_task(self.keep_computer_alive(prepared.scope))
+            if prepared.execution == "lambda_guest":
+                self.guest_placement = True
+                if resumed is not None:
+                    # A coordinator checkpoint cannot resume a guest graph by
+                    # entering agent.iter here, even after an interrupted rollout.
+                    raise ApplicationError("Guest execution needs its own verified recovery checkpoint.", non_retryable=True)
+                completed = await self.run_guest(prepared)
+                self.finished = True
+                await workflow.wait_condition(workflow.all_handlers_finished)
+                if prepared.conversation:
+                    # The broker accounts for this execution (including helpers);
+                    # the trusted preparation owns usage before this user input.
+                    saved = ConversationTypeAdapter.validate_json(completed.conversation)
+                    saved.usage.incr(ConversationTypeAdapter.validate_json(prepared.conversation).usage)
+                    completed.conversation = ConversationTypeAdapter.dump_json(saved).decode()
+                    completed.usage = asdict(saved.usage)
+                completed.checkpoint_workspace = checkpoint_workspace
+                return await self.settle_result(turn_id, completed, checkpoint_workspace)
             limits = await workflow.execute_activity(
                 "moyai_history_limits_v1", result_type=HistoryLimits, **CONTROL,
             ) if history_handoff else None
             runtime = current()
+            reviewer = prepared.scope.responsibility_id is not None
+            shared_context = (
+                prepared.scope.discovery and prepared.scope.discovery_scan_accounts is not None
+                and workflow.patched(DOT_CONTEXT_VERSION)
+            )
+            agent = (
+                runtime.dot_context_agent if shared_context else
+                runtime.discovery_agent if prepared.scope.discovery else
+                runtime.attention_agent if prepared.scope.attention else
+                runtime.responsibility_agent if reviewer else runtime.agent
+            )
             conversation = (
                 ConversationTypeAdapter.validate_json(resumed.conversation) if resumed else
                 ConversationTypeAdapter.validate_json(prepared.conversation)
@@ -423,7 +559,7 @@ class TurnWorkflow(PydanticAIWorkflow):
                 self.events,
                 self.agent_mail_lifetime(),
                 public_event_sink(self.events.stream),
-                runtime.agent.iter(
+                agent.iter(
                     None if resumed else prompt_content(prepared.prompt, prepared.images),
                     conversation=conversation,
                     run_id=prepared.scope.root_run_id,
@@ -432,7 +568,14 @@ class TurnWorkflow(PydanticAIWorkflow):
                     deferred_tool_results=deferred_results,
                     workspace=workspace,
                     usage_limits=UsageLimits(
-                        request_limit=None if unlimited_model_requests() else runtime.settings.model_request_limit,
+                        # Discovery may use 12 sequential tools, then needs a
+                        # final structured response and SDK correction headroom.
+                        request_limit=16 if prepared.scope.discovery else
+                        8 if prepared.scope.attention else 3 if reviewer else
+                        None if unlimited_model_requests() else runtime.settings.model_request_limit,
+                        tool_calls_limit=12 if prepared.scope.discovery else None,
+                        input_tokens_limit=60_000 if prepared.scope.discovery else None,
+                        output_tokens_limit=12_000 if prepared.scope.discovery else None,
                     ),
                 ) as agent_run,
             ):
@@ -537,6 +680,34 @@ class TurnWorkflow(PydanticAIWorkflow):
                             await self.steer(steering_id)
                         for message_id in list(self.pending_agent_mail):
                             await self.agent_message(message_id)
+                    if (
+                        active_workspace and isinstance(node, ModelRequestNode)
+                        and not agent_run.pending_messages and agent_run.result is None
+                        and agent_run.ctx.deps.workspace.ref is not None
+                        and agent_run.ctx.deps.workspace.ref.provider == "modal"
+                    ):
+                        # Stop admitting guidance into this SDK run while its
+                        # graph/files are saved. Later inputs follow the same
+                        # continuation protocol as ordinary history rollover.
+                        self.handing_off = True
+                        await workflow.wait_condition(
+                            lambda: not self.steered.intersection(self.pending_steering) and not self.mail_handlers,
+                        )
+                        saved = await workflow.execute_activity(
+                            "moyai_active_workspace_boundary_v1",
+                            args=[self.checkpoint(prepared, agent_run, node), False],
+                            result_type=CheckpointSave, **ACTIVE_FILES,
+                        )
+                        if saved.reference is not None:
+                            checkpoint_ref = saved.reference
+                            self.events.stream.detach_pollers()
+                            await workflow.wait_condition(workflow.all_handlers_finished)
+                            break
+                        self.handing_off = False
+                        for steering_id in list(self.pending_steering):
+                            await self.steer(steering_id)
+                        for message_id in list(self.pending_agent_mail):
+                            await self.agent_message(message_id)
                     boundary += 1
                 result = agent_run.result
                 if result is None and checkpoint_ref is None:
@@ -549,33 +720,17 @@ class TurnWorkflow(PydanticAIWorkflow):
                     keepalive = None
                 self.events.stream.detach_pollers()
                 await workflow.wait_condition(workflow.all_handlers_finished)
-                workflow.continue_as_new(
-                    args=[
-                        turn_id, HistoryHandoff(
-                            checkpoint=checkpoint_ref, stream_state=self.events.stream.get_state(),
-                            steered=sorted(self.steered), pending_steering=list(self.pending_steering),
-                            pending_agent_mail=list(self.pending_agent_mail),
-                            deployment_handoff=checkpoint_release or self.previous_deployment_handoff,
-                            # A signal can arrive while the snapshot is being
-                            # saved. Carry the latest unconsumed intent after
-                            # handlers settle; do not grant it an unchecked
-                            # version change on that already-saved snapshot.
-                            pending_deployment_handoff=(
-                                self.deployment_handoff
-                                if self.deployment_handoff != checkpoint_release else None
-                            ),
-                            maintenance_workspace=checkpoint_maintenance,
-                        ),
-                    ],
-                    # Ordinary history rollover retains its pinned version.
-                    # Only an explicit request may select the deployment's
-                    # reviewed current/ramping destination at this boundary.
-                    initial_versioning_behavior=(
-                        workflow.ContinueAsNewVersioningBehavior.USE_RAMPING_VERSION
-                        if checkpoint_release is not None else None
-                    ),
-                )
+                self.continue_checkpoint(checkpoint_ref, checkpoint_release, checkpoint_maintenance)
             assert result is not None
+            final_conversation = result.conversation
+            final_usage = asdict(result.usage)
+            assessment_judgment = None
+            if prepared.scope.discovery:
+                assert isinstance(result.output, (DotResearch, DotAssessment))
+                assessment_judgment, final_conversation = await self.discovery_result(
+                    prepared.scope, result.output, final_conversation,
+                )
+                final_usage = asdict(final_conversation.usage)
             self.finished = True
             await workflow.wait_condition(lambda: workflow.all_handlers_finished())
             waiting = isinstance(result.output, DeferredToolRequests)
@@ -583,43 +738,17 @@ class TurnWorkflow(PydanticAIWorkflow):
                 TypeAdapter(WorkspaceRef).dump_python(result.workspace.ref, mode="json")
                 if result.workspace.ref else None
             )
-            accepted = await workflow.execute_activity(
-                "moyai_save_answer_v1",
-                CompletedTurn(
-                    scope=prepared.scope,
-                    conversation=ConversationTypeAdapter.dump_json(result.conversation).decode(),
-                    output="" if waiting else str(result.output),
-                    workspace=reference,
-                    usage=asdict(result.usage),
-                    deferred=waiting,
-                    checkpoint_workspace=checkpoint_workspace,
-                ),
-                result_type=bool,
-                **CONTROL,
-            )
-            if not accepted:
-                await workflow.execute_activity(
-                    "moyai_stopped_turn_v1",
-                    args=[turn_id, ConversationTypeAdapter.dump_json(result.conversation).decode()],
-                    **CONTROL,
-                )
-                return {"turn_id": turn_id, "status": "stopped"}
-            if accepted and (not waiting or checkpoint_workspace):
-                try:
-                    await workflow.execute_activity(
-                        "moyai_save_computer_v1", args=[turn_id, reference],
-                        start_to_close_timeout=timedelta(
-                            minutes=17 if reference and reference.get("provider") == "lambda" else 3,
-                        ),
-                        retry_policy=RetryPolicy(maximum_attempts=1),
-                    )
-                except ActivityError:
-                    # Worker loss/timeouts bypass the activity's own error handler.
-                    # The answer is already committed; only snapshot settlement failed.
-                    await workflow.execute_activity(
-                        "moyai_settle_answer_v1", turn_id, **CONTROL,
-                    )
-            return {"turn_id": turn_id, "status": "waiting" if waiting else "completed"}
+            return await self.settle_result(turn_id, CompletedTurn(
+                scope=prepared.scope,
+                conversation=ConversationTypeAdapter.dump_json(final_conversation).decode(),
+                output=(assessment_judgment.model_dump_json() if assessment_judgment is not None else
+                        result.output.model_dump_json() if isinstance(result.output, (ResponsibilityDecision, DotDecision, DotJudgment)) else
+                        "" if waiting else str(result.output)),
+                workspace=reference,
+                usage=final_usage,
+                deferred=waiting,
+                checkpoint_workspace=checkpoint_workspace and not prepared.scope.attention,
+            ), checkpoint_workspace)
         except RunCancelled as error:
             self.finished = True
             conversation = ConversationTypeAdapter.dump_json(Conversation(
@@ -644,7 +773,49 @@ class TurnWorkflow(PydanticAIWorkflow):
             ))
             # Temporal remains the cancellation and recovery authority.
             raise
-        except Exception as error:
+        except Exception as original_error:
+            error = original_error
+            if (
+                active_workspace and not self.finished and prepared is not None and self.agent_run is not None
+                and public_preparation_message(error) is None
+                and not self.agent_run.pending_messages
+                and self.agent_run.all_messages()
+                and is_provider_valid(self.agent_run.all_messages())
+                and self.agent_run.ctx.deps.workspace.ref is not None
+                and self.agent_run.ctx.deps.workspace.ref.provider == "modal"
+            ):
+                # Failures in workspace-backed startup/instruction reads can
+                # escape before the next graph node. Only a settled graph may
+                # cross this path; never invent results for unfinished tools.
+                self.handing_off = True
+                await workflow.wait_condition(
+                    lambda: not self.steered.intersection(self.pending_steering) and not self.mail_handlers,
+                )
+                interrupted = self.checkpoint(prepared, self.agent_run, ModelRequestNode(ModelRequest(parts=[
+                    UserPromptPart("The previous step failed. Inspect the recorded results before continuing."),
+                ])))
+                recovered = CheckpointSave()
+                try:
+                    recovered = await workflow.execute_activity(
+                        "moyai_active_workspace_boundary_v1", args=[interrupted, True],
+                        result_type=CheckpointSave, **ACTIVE_FILES,
+                    )
+                except ActivityError as recovery_error:
+                    if is_cancelled_exception(recovery_error):
+                        raise asyncio.CancelledError from recovery_error
+                    # Preserve a specific recovery refusal for the public
+                    # failure; arbitrary provider details remain private.
+                    if public_preparation_message(recovery_error):
+                        error = recovery_error
+                if recovered.reference is not None:
+                    if keepalive is not None:
+                        keepalive.cancel()
+                        with suppress(asyncio.CancelledError):
+                            await keepalive
+                        keepalive = None
+                    self.events.stream.detach_pollers()
+                    await workflow.wait_condition(workflow.all_handlers_finished)
+                    self.continue_checkpoint(recovered.reference)
             self.finished = True
             message = (
                 "The conversation's computer is no longer available. "
@@ -662,7 +833,7 @@ class TurnWorkflow(PydanticAIWorkflow):
                     await workflow.execute_activity(
                         "moyai_preserve_failed_workspace_v1", turn_id,
                         start_to_close_timeout=timedelta(
-                            minutes=17 if prepared.workspace and prepared.workspace.get("provider") == "lambda" else 3,
+                            minutes=17 if prepared.workspace and prepared.workspace.get("provider") in {"lambda", "kubernetes"} else 3,
                         ),
                         retry_policy=RetryPolicy(maximum_attempts=1),
                     )
@@ -673,18 +844,88 @@ class TurnWorkflow(PydanticAIWorkflow):
                 **CONTROL,
             )
             if isinstance(error, ApplicationError):
-                raise
+                raise error
             raise ApplicationError(
                 "The agent turn failed; inspect its recorded activity before retrying.",
                 type=type(error).__name__, non_retryable=True,
-            ) from error
+            ) from original_error
         finally:
+            if prepared is not None and prepared.execution == "lambda_guest":
+                # Even an ambiguous launch is revoked by trusted turn identity.
+                try:
+                    await asyncio.shield(workflow.execute_activity(
+                        release_guest, prepared.scope, **CONTROL,
+                    ))
+                except ActivityError:
+                    workflow.logger.exception("Guest cleanup could not finish; its credentials have a bounded lifetime.")
             # Keep maintenance running through answer/checkpoint settlement,
             # including deferred answers, but never beyond this execution.
             if keepalive is not None:
                 keepalive.cancel()
                 with suppress(asyncio.CancelledError):
                     await keepalive
+
+    async def run_guest(self, prepared: PreparedTurn) -> CompletedTurn:
+        # Keep the agent graph off the coordinator. All VM/credential I/O is
+        # activity-owned; timers do not occupy an activity slot between polls.
+        started = await workflow.execute_activity(
+            launch_guest, prepared,
+            **PREPARE,
+        )
+        admitted = replace(prepared.scope, guest=started)
+        recover = workflow.patched("moyai-guest-replacement-v1")
+        refresh_at = workflow.now() + timedelta(minutes=3)
+        probe_at = workflow.now() + timedelta(minutes=1)
+        delay = 1
+        while True:
+            probe = workflow.now() >= probe_at
+            if probe:
+                probe_at = workflow.now() + timedelta(minutes=1)
+            renew = workflow.now() >= refresh_at
+            if recover:
+                observed = await workflow.execute_activity(observe_guest, args=[admitted, probe, renew], **PREPARE)
+                admitted = replace(admitted, guest=observed.binding)
+                completed = observed.completed
+            else:
+                completed = await workflow.execute_activity(guest_result, args=[admitted, probe], **CONTROL)
+                renew = workflow.now() >= refresh_at
+            if completed is not None:
+                return completed
+            if renew:
+                if not recover:
+                    renewed = await workflow.execute_activity(launch_guest, prepared, **CONTROL)
+                    if renewed != started:
+                        raise ApplicationError("Guest changed during credential renewal.", non_retryable=True)
+                refresh_at = workflow.now() + timedelta(minutes=3)
+            await workflow.sleep(delay)
+            delay = min(10, delay * 2)
+
+    async def settle_result(self, turn_id: str, completed: CompletedTurn, checkpoint_workspace: bool) -> dict:
+        reference = completed.workspace
+        accepted = await workflow.execute_activity("moyai_save_answer_v1", completed, result_type=bool, **CONTROL)
+        if not accepted:
+            await workflow.execute_activity(
+                "moyai_stopped_turn_v1",
+                args=[turn_id, completed.conversation],
+                **CONTROL,
+            )
+            return {"turn_id": turn_id, "status": "stopped"}
+        if not completed.deferred or checkpoint_workspace:
+            try:
+                await workflow.execute_activity(
+                    "moyai_save_computer_v1", args=[turn_id, reference],
+                    start_to_close_timeout=timedelta(
+                        minutes=17 if reference and reference.get("provider") in {"lambda", "kubernetes"} else 3,
+                    ),
+                    retry_policy=RetryPolicy(maximum_attempts=1),
+                )
+            except ActivityError:
+                # Worker loss/timeouts bypass the activity's own error handler.
+                # The answer is already committed; only snapshot settlement failed.
+                await workflow.execute_activity(
+                    "moyai_settle_answer_v1", turn_id, **CONTROL,
+                )
+        return {"turn_id": turn_id, "status": "waiting" if completed.deferred else "completed"}
 
     @staticmethod
     def history_full(limits: HistoryLimits) -> bool:
@@ -695,10 +936,31 @@ class TurnWorkflow(PydanticAIWorkflow):
             or info.get_current_history_length() >= limits.max_events
         )
 
+    def continue_checkpoint(
+        self, reference: str, release: DeploymentHandoff | None = None, maintenance: bool = False,
+    ) -> None:
+        workflow.continue_as_new(
+            args=[
+                self.turn_id, HistoryHandoff(
+                    checkpoint=reference, stream_state=self.events.stream.get_state(),
+                    steered=sorted(self.steered), pending_steering=list(self.pending_steering),
+                    pending_agent_mail=list(self.pending_agent_mail),
+                    deployment_handoff=release or self.previous_deployment_handoff,
+                    # Signals received during capture remain pending; a restore
+                    # does not implicitly authorize a deployment version change.
+                    pending_deployment_handoff=self.deployment_handoff if self.deployment_handoff != release else None,
+                    maintenance_workspace=maintenance,
+                ),
+            ],
+            initial_versioning_behavior=(
+                workflow.ContinueAsNewVersioningBehavior.USE_RAMPING_VERSION if release is not None else None
+            ),
+        )
+
     @staticmethod
     def checkpoint(
-        prepared: PreparedTurn, run: AgentRun[RunScope, str | DeferredToolRequests],
-        node: ModelRequestNode[RunScope, str | DeferredToolRequests],
+        prepared: PreparedTurn, run: AgentRun[RunScope, str | DeferredToolRequests | ResponsibilityDecision | DotDecision | DotResearch | DotAssessment],
+        node: ModelRequestNode[RunScope, str | DeferredToolRequests | ResponsibilityDecision | DotDecision | DotResearch | DotAssessment],
     ) -> AgentCheckpoint:
         # The next request holds the normalized results of the settled batch;
         # it has not been appended to all_messages() yet.

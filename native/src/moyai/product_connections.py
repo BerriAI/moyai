@@ -18,7 +18,7 @@ import secrets
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import replace
-from functools import wraps
+from functools import partial, wraps
 from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
 from urllib.parse import urlsplit
 from uuid import NAMESPACE_URL, uuid5
@@ -48,6 +48,7 @@ if TYPE_CHECKING:
 
     from .database import Database
     from .product_resources import ProductResources
+    from .runtime import Runtime
 
 Provider = Literal["github", "gitlab", "linear", "notion", "slack"]
 PROVIDERS = ("github", "gitlab", "linear", "notion", "slack")
@@ -76,6 +77,11 @@ def _gitlab_revision(encrypted: str | None) -> str:
 
 
 class ProductConnections:
+    @property
+    def personal_github(self) -> bool:
+        # A partial configuration fails closed too; never fall back to the bot.
+        return bool(self.settings.github_oauth_client_id or self.settings.github_oauth_client_secret)
+
     def __init__(self, product: ProductResources, database: Database):
         from app.connectors import Connectors
         from app.identities import SlackIdentities
@@ -115,6 +121,7 @@ class ProductConnections:
     def _grants(
         self, actor_id: str, *, shared_session: bool, surface: str,
         source_store: Any = None, source_connectors: Any = None, selected_ids: Sequence[str] = (),
+        limit: int | None = None,
     ) -> list[Grant]:
         from app.connection_authority import authority
         from app.connector_errors import ConnectorError
@@ -123,6 +130,10 @@ class ProductConnections:
         connectors = source_connectors if source_connectors is not None else self.connectors
         result: list[Grant] = []
         for provider in PROVIDERS:
+            if provider == "github" and self.personal_github and (
+                surface == "slack" or (surface == "web" and not shared_session)
+            ):
+                continue
             policy = connectors.policy(provider)
             if not policy["enabled"]:
                 continue
@@ -136,7 +147,7 @@ class ProductConnections:
             if personal_row and personal_row["encrypted"] is not None:
                 # Personal selection is authoritative. Its absence from this
                 # surface never exposes the organization's search account.
-                if not shared_session and surface == "web" and owner == actor_id:
+                if not shared_session and surface in {"web", "automation"} and owner == actor_id:
                     selected.append((personal_row, owner, "personal_reads"))
                 if rows:
                     organization = json.loads(self.security.decrypt(rows[0]["encrypted"]))
@@ -201,6 +212,8 @@ class ProductConnections:
                             **({"base_url": origin} if provider == "gitlab" else {}),
                         }},
                     ))
+                    if limit is not None and len(result) >= limit:
+                        return result
         return result
 
     async def resolve_grants(
@@ -213,12 +226,18 @@ class ProductConnections:
         native: list[Grant] = []
         if candidates:
             async def native_selection(transaction: AsyncSession) -> list[Grant]:
+                from .personal_oauth import native_connections
                 identities = list(await transaction.scalars(select(Connection.id).where(
-                    Connection.id.in_(candidates), Connection.kind.in_(["mcp", "litellm"]),
+                    Connection.id.in_(candidates),
+                    native_connections() if surface == "web" or (surface == "slack" and self.personal_github)
+                    else (
+                        Connection.kind.in_(["mcp", "litellm"])
+                        | (native_connections() & Connection.kind.in_(["github", "linear", "notion", "gmail", "google_calendar"]))
+                        if surface == "automation" else Connection.kind.in_(["mcp", "litellm"])
+                    ),
                 )))
                 return await self.database.native_grants(
-                    transaction, actor_id, identities, shared_session=shared_session,
-                    kinds=frozenset({"mcp", "litellm"}),
+                    transaction, actor_id, identities, shared_session=shared_session, surface=surface,
                 )
 
             if db is not None:
@@ -283,6 +302,9 @@ class ProductConnections:
         return await db.run_sync(snapshot)
 
     async def require_scope(self, scope: RunScope) -> None:
+        if scope.bot is not None:
+            self._check_grants(scope, await self.database.authorize_scope(scope))
+            return
         current = await self.resolve_grants(
             scope.actor_id, [g.id for g in scope.grants],
             shared_session=scope.authority.visibility == "shared", surface=scope.authority.surface,
@@ -294,7 +316,19 @@ class ProductConnections:
         if sorted(current, key=lambda item: item.id) != sorted(scope.grants, key=lambda item: item.id):
             raise PermissionError("The selected product account authority changed.")
 
-    async def check(self, scope: RunScope, grant: Grant) -> None:
+    async def check(self, scope: RunScope, grant: Grant, *, write: bool = False) -> None:
+        if write and scope.attention:
+            raise PermissionError("Attention cannot write to connected accounts.")
+        if grant.policy.get("oauth"):
+            if grant not in scope.grants:
+                raise PermissionError("This personal account was not selected.")
+            policy = await source_database(self.connectors.policy, grant.kind)
+            if not policy["enabled"]:
+                raise PermissionError("This provider is disabled by the workspace.")
+            if write and (grant.read_only or policy["read_only"]):
+                raise PermissionError("This provider is read only in the workspace.")
+            await self.database.authorize_scope(scope)
+            return
         if grant not in scope.grants or not grant.policy.get("product"):
             raise PermissionError("This product account was not selected.")
         # Native authorization already resolves live canonical grants under the
@@ -304,9 +338,12 @@ class ProductConnections:
         self._check_grants(scope, current)
 
     async def credentials(self, scope: RunScope, grant: Grant, *, write: bool = False) -> dict[str, Any]:
-        await self.check(scope, grant)
+        await self.check(scope, grant, write=write)
         if write and grant.read_only:
             raise PermissionError("This product account is read only.")
+        if grant.policy.get("oauth"):
+            from .personal_oauth import credentials
+            return await credentials(self.database, scope, grant)
         async with self._credential_lock(grant):
             value = await self._credentials(grant, write=write)
         await self.check(scope, grant)
@@ -405,11 +442,15 @@ class ProductConnections:
 
     async def catalog(
         self, actor_id: str, *, shared_session: bool = False, surface: str = "web",
+        refresh_metadata: bool = True, limit: int | None = None,
     ) -> list[dict[str, Any]]:
-        metadata = {row["id"]: row for row in await self.accounts()}
+        # Agent guidance must not trigger the legacy GitHub migration/provider
+        # check in accounts(). Saved metadata uses the same catalog/eligibility.
+        metadata = {row["id"]: row for row in await self.accounts()} if refresh_metadata else {}
         grants = await source_database(
-            self._grants, actor_id, shared_session=shared_session, surface=surface,
+            self._grants, actor_id, shared_session=shared_session, surface=surface, limit=limit,
         )
+        saved_labels = await source_database(self._saved_catalog_labels, grants) if not refresh_metadata else {}
         result = []
         for grant in grants:
             ref = grant.policy["product"]
@@ -420,6 +461,7 @@ class ProductConnections:
                     repository["full_name"] for repository in account.get("repositories", [])
                     if repository["id"] == ref["repository_id"]
                 ), f"Repository {ref['repository_id']}")
+            name = saved_labels.get((grant.kind, ref["repository_id"]), name)
             if ref["personal_owner"]:
                 name = "Personal Slack"
             elif ref.get("access") == "bot":
@@ -430,7 +472,59 @@ class ProductConnections:
                 "read_only": grant.read_only, "enabled": True, "revision": grant.revision,
                 "policy": grant.policy, "source": "product",
             })
+        if surface == "slack" and self.personal_github:
+            async with self.database.sessions() as db:
+                account = await self.slack_github_account(db, actor_id)
+                if account is not None:
+                    result.append({
+                        "id": account.id, "name": "Personal GitHub", "kind": "github",
+                        "owner_id": account.owner_id, "shared": False, "read_only": account.read_only,
+                        "enabled": True, "revision": account.revision,
+                        "policy": json.loads(account.policy), "source": None,
+                    })
         return result
+
+    async def slack_github_account(self, db: AsyncSession, actor_id: str) -> Connection | None:
+        from .oauth_models import OAuthCredential
+        from .personal_oauth import connection_owner
+
+        owner = await connection_owner(self.database, db, actor_id, "github", "slack")
+        if owner is None:
+            return None
+        row = await db.scalar(select(Connection).join(
+            OAuthCredential, OAuthCredential.connection_id == Connection.id,
+        ).where(
+            Connection.owner_id == owner, Connection.kind == "github", Connection.shared.is_(False),
+            Connection.enabled.is_(True), OAuthCredential.encrypted != "",
+        ))
+        return row if row is not None and json.loads(row.policy).get("oauth") else None
+
+    def _saved_catalog_labels(self, grants: Sequence[Grant]) -> dict[tuple[str, int | None], str]:
+        """Bound saved repository-name queries to the requested catalog window."""
+        labels: dict[tuple[str, int | None], str] = {
+            (row["provider"], None): str(row["label"] or row["provider"].title())
+            for row in self.store.rows("SELECT provider,label FROM connections")
+        }
+        github_ids = [
+            grant.policy["product"]["repository_id"] for grant in grants if grant.kind == "github"
+        ]
+        if github_ids:
+            saved = self.connectors.github.saved_credentials()
+            marks = ",".join("?" for _ in github_ids)
+            for row in self.store.rows(
+                f"SELECT repository_id,full_name FROM github_repositories "
+                f"WHERE installation_id=? AND repository_id IN ({marks}) LIMIT ?",
+                (saved.get("installation_id", 0), *github_ids, len(github_ids)),
+            ):
+                labels[("github", row["repository_id"])] = row["full_name"]
+        gitlab_ids = {grant.policy["product"]["repository_id"] for grant in grants if grant.kind == "gitlab"}
+        if gitlab_ids:
+            # GitLab names live inside one encrypted saved connection document.
+            saved = self.connectors.gitlab.saved_credentials()
+            for row in saved.get("repositories", []):
+                if row["id"] in gitlab_ids:
+                    labels[("gitlab", row["id"])] = row["full_name"]
+        return labels
 
     async def accounts(self) -> list[dict[str, Any]]:
         from app.connector_errors import ConnectorError
@@ -570,11 +664,17 @@ class ProductConnections:
         for name, (provider, write, schema, description) in TOOLS.items():
             if provider != grant.kind or (write and grant.read_only):
                 continue
+            if provider == "google_calendar" and write:
+                from .calendar_changes import reviewed_tool
+                if (grant.policy.get("oauth") and grant.policy.get("calendar_event_writes") and not scope.attention
+                    and name.removeprefix("google_calendar_") in (grant.policy.get("allowed_tools") or [])):
+                    tools.append(reviewed_tool(self, grant, name))
+                continue
             # These old operations depend on canonical run-bound file/identity
             # services; the bot adapter exposes their explicit compatibility state.
             if provider == "slack" and name not in {"slack_search", "slack_channel", "slack_thread", "slack_me", "slack_send"}:
                 continue
-            if grant.policy["product"].get("access") == "bot" and name == "slack_search":
+            if (grant.policy.get("product") or {}).get("access") == "bot" and name == "slack_search":
                 continue
 
             def build(tool_name: str):
@@ -781,6 +881,11 @@ class PolicyChange(BaseModel):
     read_only: bool
 
 
+class SlackDotPolicyChange(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    enabled: bool
+
+
 class OrganizationConnectionResponse(BaseModel):
     model_config = ConfigDict(json_schema_serialization_defaults_required=True)
 
@@ -811,6 +916,16 @@ class OrganizationConnectionPolicy(OrganizationConnectionResponse):
     read_only: bool
     checked_at: str | None
     check_status: str | None
+
+
+class SlackDotConnectionStatus(OrganizationConnectionResponse):
+    connected: bool
+    enabled: bool
+    oauth_configured: bool
+    signing_configured: bool
+    app_id: str | None
+    team_id: str | None
+    bot_user_id: str | None
 
 
 class OrganizationConnection(OrganizationConnectionPolicy):
@@ -866,7 +981,7 @@ class ConnectionRoute(APIRoute):
         return safe
 
 
-def routes(service: ProductConnections) -> APIRouter:
+def routes(service: ProductConnections, *, runtime: Runtime | None = None) -> APIRouter:
     """Mount before native CRUD/dynamic connection-ID routes in product mode."""
     from app.connection_authority import save_if_unchanged, set_policy
     from app.connector_errors import ConnectorError
@@ -916,7 +1031,19 @@ def routes(service: ProductConnections) -> APIRouter:
                 response_model=route.response_model, operation_id=route.operation_id,
                 openapi_extra=route.openapi_extra, include_in_schema=route.include_in_schema,
             )
-    personal_callback = connectors.personal_slack.routes(router)
+    async def changed(provider: str, owner: str | None = None) -> None:
+        if runtime is not None:
+            from .connection_attention import provider_changed
+            await provider_changed(runtime, provider, owner=owner)
+
+    from . import personal_slack_attention
+
+    personal_callback = connectors.personal_slack.routes(
+        router,
+        after_change=partial(personal_slack_attention.changed, runtime) if runtime is not None else None,
+        attention_choice=partial(personal_slack_attention.choice, runtime) if runtime is not None else None,
+        attention_status=partial(personal_slack_attention.status, runtime) if runtime is not None else None,
+    )
 
     @router.get("/api/product/connections", operation_id="listOrganizationConnections")
     async def accounts(request: Request) -> list[OrganizationConnection]:
@@ -1048,10 +1175,36 @@ def routes(service: ProductConnections) -> APIRouter:
         await source_database(save_if_unchanged, store, security, provider, value, label, expected)
         await source_database(connectors.record_check, provider, "healthy")
         await source_database(connectors.audit, provider, "Connected for the organization")
+        await changed(provider)
         return OrganizationConnectionConnected(connected=True, label=label)
+
+    def dot_status() -> SlackDotConnectionStatus:
+        installation = connectors.slack_installation(app="dot")
+        secret = service.settings.slack_dot_signing_secret
+        return SlackDotConnectionStatus(
+            connected=bool(installation.get("installed")), enabled=connectors.policy("slack_dot")["enabled"],
+            oauth_configured=connectors.configured_oauth("slack_dot"),
+            signing_configured=bool(secret and secret != service.settings.slack_signing_secret),
+            app_id=installation.get("app_id"), team_id=installation.get("team_id"),
+            bot_user_id=installation.get("user_id"),
+        )
+
+    @router.get("/api/connections/slack-dot", operation_id="getSlackDotConnection")
+    async def get_dot(request: Request) -> SlackDotConnectionStatus:
+        await source_database(security.require, request, admin=True)
+        return await source_database(dot_status)
+
+    @router.delete("/api/connections/slack-dot", operation_id="disconnectSlackDotConnection")
+    async def disconnect_dot(request: Request) -> OrganizationConnectionDisconnected:
+        return await disconnect_connection("slack_dot", request)
 
     @router.delete("/api/connections/{provider}", operation_id="disconnectOrganizationConnection")
     async def disconnect(provider: Provider, request: Request) -> OrganizationConnectionDisconnected:
+        return await disconnect_connection(provider, request)
+
+    async def disconnect_connection(
+        provider: Provider | Literal["slack_dot"], request: Request,
+    ) -> OrganizationConnectionDisconnected:
         await source_database(security.require, request, mutation=True, admin=True)
         async with connectors.locks[provider]:
             def revoke():
@@ -1060,9 +1213,18 @@ def routes(service: ProductConnections) -> APIRouter:
                     conn.execute("DELETE FROM connections WHERE provider=?", (provider,))
                     conn.execute("DELETE FROM oauth_states WHERE provider=?", (provider,))
             await source_database(revoke)
-        await source_database(connectors.expire_approvals, provider)
+        if provider != "slack_dot":
+            await source_database(connectors.expire_approvals, provider)
         await source_database(connectors.audit, provider, "Disconnected from the organization")
+        await changed(provider)
         return OrganizationConnectionDisconnected(connected=False)
+
+    @router.patch("/api/connections/slack-dot/policy", operation_id="updateSlackDotConnectionPolicy")
+    async def dot_policy(body: SlackDotPolicyChange, request: Request) -> SlackDotConnectionStatus:
+        await source_database(security.require, request, mutation=True, admin=True)
+        await source_database(set_policy, store, security, "slack_dot", body.enabled, False)
+        await source_database(connectors.audit, "slack_dot", "Updated Dot connection policy")
+        return await source_database(dot_status)
 
     @router.patch("/api/connections/{provider}/policy", operation_id="updateOrganizationConnectionPolicy")
     async def policy(provider: Provider, body: PolicyChange, request: Request) -> OrganizationConnectionPolicy:
@@ -1071,6 +1233,7 @@ def routes(service: ProductConnections) -> APIRouter:
         if not body.enabled or body.read_only:
             await source_database(connectors.expire_approvals, provider)
         await source_database(connectors.audit, provider, "Updated organization connection policy")
+        await changed(provider)
         return OrganizationConnectionPolicy.model_validate(await source_database(connectors.policy, provider))
 
     @router.post("/api/connections/{provider}/check", operation_id="checkOrganizationConnection")
@@ -1095,8 +1258,15 @@ def routes(service: ProductConnections) -> APIRouter:
         await source_database(connectors.record_check, provider, "healthy")
         return OrganizationConnectionCheck(healthy=True, label=label)
 
+    @router.post("/api/connections/slack-dot/oauth", operation_id="startSlackDotOAuth")
+    async def dot_oauth(request: Request) -> OrganizationConnectionOAuthStart:
+        return await start_oauth("slack_dot", request)
+
     @router.post("/api/connections/{provider}/oauth", operation_id="startOrganizationConnectionOAuth")
     async def oauth(provider: Provider, request: Request) -> OrganizationConnectionOAuthStart:
+        return await start_oauth(provider, request)
+
+    async def start_oauth(provider: Provider | Literal["slack_dot"], request: Request) -> OrganizationConnectionOAuthStart:
         sid = await source_database(security.require, request, mutation=True, admin=True)
         if not connectors.configured_oauth(provider):
             raise HTTPException(409, "Configure this app's OAuth client or connect using a token.")
@@ -1108,18 +1278,32 @@ def routes(service: ProductConnections) -> APIRouter:
         )
         return OrganizationConnectionOAuthStart(url=connectors.authorization_url(provider, state))
 
+    @router.get("/oauth/slack-dot/callback", include_in_schema=False)
+    async def dot_callback(request: Request, state: str = "", code: str = "", error: str = "") -> RedirectResponse:
+        return await complete_oauth("slack_dot", request, state, code, error)
+
     @router.get("/oauth/{provider}/callback")
     async def callback(provider: Provider, request: Request, state: str = "", code: str = "", error: str = ""):
         if provider == "slack" and connectors.personal_slack.is_oauth_state(state):
             return await personal_callback(request, state=state, code=code, error=error)
+        return await complete_oauth(provider, request, state, code, error)
+
+    async def complete_oauth(provider: Provider | Literal["slack_dot"], request: Request, state: str, code: str, error: str) -> RedirectResponse:
         sid = await source_database(security.require, request, admin=True)
+        oauth_state = (digest(state), digest(sid))
 
         def consume():
             with store.connect() as conn:
+                if provider == "slack_dot" and not error and code:
+                    return conn.execute(
+                        """SELECT state_hash FROM oauth_states WHERE state_hash=? AND provider=?
+                           AND session_id=? AND expires>?""",
+                        (oauth_state[0], provider, oauth_state[1], time.time()),
+                    ).fetchone()
                 return conn.execute(
                     """DELETE FROM oauth_states WHERE state_hash=? AND provider=?
                        AND session_id=? AND expires>? RETURNING state_hash""",
-                    (digest(state), provider, digest(sid), time.time()),
+                    (oauth_state[0], provider, oauth_state[1], time.time()),
                 ).fetchone()
 
         if not await source_database(consume):
@@ -1128,11 +1312,25 @@ def routes(service: ProductConnections) -> APIRouter:
             return RedirectResponse(app_path(service.product.settings.public_url, "/?connection=cancelled#connections"), status_code=303)
         expected = await source_database(connectors.connection_revision, provider)
         value = await connectors.exchange(provider, code=code)
-        label = await connectors.verify(provider, value)
+        if provider == "slack_dot":
+            from app.connector_errors import ConnectorError
+
+            dev = await source_database(connectors.slack_installation)
+            bot = value["bot"]
+            if (not dev.get("app_id") or dev["app_id"] == bot["app_id"]
+                    or dev.get("team_id") != bot["team"]["id"] or dev.get("user_id") == bot["bot_user_id"]):
+                raise ConnectorError("Install Moyai Dot as a separate bot in the Moyai Dev workspace.", dispatched=False)
+            label = "Moyai Dot"
+        else:
+            label = await connectors.verify(provider, value)
         await service.product.identity.require_request_current(request)
-        await source_database(save_if_unchanged, store, security, provider, value, label, expected)
+        await source_database(
+            save_if_unchanged, store, security, provider, value, label, expected,
+            oauth_state=oauth_state if provider == "slack_dot" else None,
+        )
         await source_database(connectors.record_check, provider, "healthy")
         await source_database(connectors.audit, provider, "Authorized an organization connection")
+        await changed(provider)
         return RedirectResponse(app_path(service.product.settings.public_url, "/?connection=success#connections"), status_code=303)
 
     return router

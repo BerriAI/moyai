@@ -16,12 +16,51 @@ from fastapi import APIRouter, HTTPException, Request
 from .db import database, now
 from .database import DatabaseError
 from .connector_errors import ConnectorError
+from .slack_apps import slack_provider
 
 PROFILE_SCOPES = {'users:read', 'users:read.email'}
 # Refresh with headroom for worker delays and retries, without extending the
 # authorization lifetime used by personal memory, skills and credentials.
 PROFILE_MAX_AGE_SECONDS = 3600
 PROFILE_REFRESH_SECONDS = PROFILE_MAX_AGE_SECONDS // 2
+
+
+def profile_fields(result, team, user, domains, fallback_name):
+    """Shared provider observation; it neither creates a login nor grants access."""
+    if not result.get('ok'):
+        raise ValueError('Profile unavailable')
+    profile = result.get('user')
+    if not isinstance(profile, dict) or profile.get('id') != user or profile.get('team_id') != team:
+        raise ValueError('Profile identity did not match')
+    eligible = not any(profile.get(key) for key in (
+        'deleted', 'is_bot', 'is_app_user', 'is_restricted', 'is_ultra_restricted', 'is_stranger',
+    ))
+    data = profile.get('profile') or {}
+    email = data.get('email', '')
+    email = email.strip().lower() if isinstance(email, str) else ''
+    eligible &= bool(re.fullmatch(r'[^\s@]+@[^\s@]+', email)) and email.rpartition('@')[2] in domains
+    name = data.get('real_name') or data.get('display_name') or profile.get('real_name') or fallback_name
+    return email, eligible, str(name)[:160]
+
+
+def record_profile_in(conn, row, email, eligible, checked, name, reconcile_email):
+    """Reuse canonical link/conflict policy inside the caller's writer transaction."""
+    current = conn.execute('SELECT * FROM users WHERE id=?', (row['id'],)).fetchone()
+    # Provider IDs remain authoritative after linking. A changed email must
+    # never move historical spend or active work to a different individual.
+    changed = bool(current['email'] and email and current['email'] != email)
+    blocked = changed or bool(current['profile_conflict'])
+    status = 'email_changed' if blocked else 'pending_profile' if eligible else 'ineligible'
+    if current['link_method'] == 'manual':
+        status = 'manual'
+    elif current['linked_user_id'] and not eligible:
+        status = 'review'
+    refresh_after = PROFILE_REFRESH_SECONDS if eligible and not blocked else 86400
+    conn.execute('UPDATE users SET email=?,name=?,profile_eligible=?,profile_conflict=?,profile_checked_at=?,profile_next_check=?,link_status=?,updated_at=? WHERE id=?',
+                 (email if eligible else current['email'], name, int(eligible and not blocked), int(blocked), checked,
+                  int(time.time()) + refresh_after, status, now(), row['id']))
+    for value in {email, current['email']}:
+        reconcile_email(conn, value)
 
 
 class SlackIdentities:
@@ -172,37 +211,35 @@ class SlackIdentities:
         if len(rows) == 10:
             self.wake.set()
 
-    async def resolve(self, row, team):
+    async def resolve(self, row, team, *, app='dev'):
         user = row['id'].removeprefix(f'slack:{team}:')
         if not re.fullmatch(r'[UW][A-Z0-9]{7,30}', user):
             await database(self.store.execute, "UPDATE users SET profile_next_check=?,link_status='ineligible',profile_eligible=0 WHERE id=?", (int(time.time()) + 86400, row['id']))
             return
         checked = now()
         try:
+            installed = await database(self.connectors.slack_installation, app='dot') if app == 'dot' else None
             async with asyncio.timeout(8):
-                token = await self.connectors.slack_bot_token()
+                token = (await self.connectors.slack_bot_token(app='dot') if app == 'dot'
+                         else await self.connectors.slack_bot_token())
                 result = await self.connectors.request('GET', 'https://slack.com/api/users.info',
                     headers={'Authorization': f'Bearer {token}'}, params={'user': user},
                     allowed_errors=('user_not_found', 'missing_scope', 'ratelimited'))
-            connection_status = await database(self.status)
-            if not connection_status['ready'] or connection_status['team_id'] != team:
-                return  # Connection/policy changed while the request was in flight.
+            if installed is not None:
+                current = await database(self.connectors.slack_installation, app='dot')
+                policy = await database(self.connectors.policy, slack_provider(app))
+                if (not current.get('installed') or not self.settings.slack_identity_linking_enabled or not policy['enabled']
+                        or current.get('team_id') != team or current != installed):
+                    raise ConnectorError('The Dot profile installation changed.', dispatched=False)
+            else:
+                connection_status = await database(self.status)
+                if not connection_status['ready'] or connection_status['team_id'] != team:
+                    return  # Connection/policy changed while the request was in flight.
             if result.get('error') == 'ratelimited':
                 raise ConnectorError('Slack profile lookup is rate limited.', code='ratelimited', retryable=True)
             if result.get('error') == 'missing_scope':
                 raise ConnectorError('The Slack connection cannot read profiles.', code='missing_scope')
-            if not result.get('ok'):
-                raise ValueError('Profile unavailable')
-            profile = result.get('user')
-            if not isinstance(profile, dict) or profile.get('id') != user or profile.get('team_id') != team:
-                raise ValueError('Profile identity did not match')
-            eligible = not any(profile.get(key) for key in ('deleted', 'is_bot', 'is_app_user', 'is_restricted', 'is_ultra_restricted', 'is_stranger'))
-            data = profile.get('profile') or {}
-            email = data.get('email', '')
-            email = email.strip().lower() if isinstance(email, str) else ''
-            eligible &= bool(re.fullmatch(r'[^\s@]+@[^\s@]+', email)) and email.rpartition('@')[2] in self.settings.identity_domains()
-            name = data.get('real_name') or data.get('display_name') or profile.get('real_name') or row['name']
-            name = str(name)[:160]
+            email, eligible, name = profile_fields(result, team, user, self.settings.identity_domains(), row['name'])
         except Exception as error:
             if isinstance(error, (TimeoutError, OSError, httpx.TransportError, ConnectorError, DatabaseError)):
                 # Keep the last verified observation unchanged, but do not admit
@@ -218,24 +255,7 @@ class SlackIdentities:
     def record_profile(self, row, email, eligible, checked, name):
         with self.store.connect() as conn:
             conn.begin_write()
-            current = conn.execute('SELECT * FROM users WHERE id=?', (row['id'],)).fetchone()
-            # Do not move past spend to a different human after a profile email
-            # change. Keep the first matched provider IDs and flag a review.
-            changed = bool(current['email'] and email and current['email'] != email)
-            blocked = changed or bool(current['profile_conflict'])
-            status = 'email_changed' if blocked else 'pending_profile' if eligible else 'ineligible'
-            if current['link_method'] == 'manual':
-                status = 'manual'
-            elif current['linked_user_id'] and not eligible:
-                status = 'review'
-            # Eligible profiles saved by older releases can still carry a daily
-            # timer; sync_due also considers their last successful check above.
-            refresh_after = PROFILE_REFRESH_SECONDS if eligible and not blocked else 86400
-            conn.execute('UPDATE users SET email=?,name=?,profile_eligible=?,profile_conflict=?,profile_checked_at=?,profile_next_check=?,link_status=?,updated_at=? WHERE id=?',
-                         (email if eligible else current['email'], name, int(eligible and not blocked), int(blocked), checked,
-                          int(time.time()) + refresh_after, status, now(), row['id']))
-            for value in {email, current['email']}:
-                self.store.reconcile_email_in(conn, value)
+            record_profile_in(conn, row, email, eligible, checked, name, self.store.reconcile_email_in)
 
     def routes(self):
         router = APIRouter()

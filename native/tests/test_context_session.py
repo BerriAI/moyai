@@ -11,6 +11,7 @@ from pydantic_ai.usage import RunUsage
 
 from moyai.context import ContextSource, SessionContext
 from moyai.context.github import GitHubRepositories
+from moyai.context.slack import SlackThread
 from moyai.contracts import Grant, RunScope
 
 
@@ -133,3 +134,32 @@ async def test_async_context_is_included_in_the_model_request() -> None:
         "Connected GitHub repositories for this session: BerriAI/moyai. "
         "Use them to work out what the user's team works on."
     )
+
+
+async def test_provider_sources_cannot_use_local_context_operation() -> None:
+    context = SessionContext([Source("provider data")])
+    with pytest.raises(ValueError, match="Provider context requires tool capacity"):
+        await context.render_local_sources(RunContext(deps=scope(), model=TestModel(), usage=RunUsage()))
+
+
+async def test_slack_provider_reads_remain_on_the_provider_context_path() -> None:
+    calls = []
+
+    async def reader(current: RunScope) -> tuple[str, bool]:
+        calls.append(current.surface)
+        return "Slack context", True
+
+    source = SlackThread(reader)
+    context = SessionContext([source])
+    current = scope()
+    assert not source.uses_provider(current)
+    assert await context.get_instructions()(RunContext(
+        deps=current, model=TestModel(), usage=RunUsage(),
+    )) == ""
+    assert calls == []
+    current.surface = "slack"
+    assert source.uses_provider(current)
+    assert await context.get_instructions()(RunContext(
+        deps=current, model=TestModel(), usage=RunUsage(),
+    )) == "Slack context"
+    assert calls == ["slack"]

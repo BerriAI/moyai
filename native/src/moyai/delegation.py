@@ -39,8 +39,10 @@ from temporalio import workflow
 
 from .agent_messages import VERSION as MESSAGES_VERSION
 from .agent_messages import AgentMessages, receipts, watch
+from .bot_task_contracts import BotTaskAssignment
 from .contracts import NewMessage, RunScope
 from .delegation_authority import DelegatedAuthority
+from .delegation_limits import MAX_DEPTH
 from .delegation_models import DelegatedSession, DelegatedTurn
 from .input_identity import input_identity
 from .models import Event, Message, Session, Turn, TurnImage, User, new_id
@@ -52,7 +54,6 @@ VERSION = "moyai-interactive-delegation-v1"
 BACKGROUND_VERSION = "moyai-background-delegation-v1"
 BACKGROUND_TOOLS = {"spawn_agent", "wait_agent"}
 MESSAGE_TOOLS = {"send_message"}
-MAX_DEPTH = 2  # Like Coder: root, child, grandchild.
 BUSY = ("queued", "starting", "running", "saving", "steering", "signal_sent", "accepted")
 
 
@@ -190,12 +191,16 @@ class DelegationService:
     async def start(
         self, scope: RunScope, call_id: str, task: str, *, input_id: str | None = None,
         messages: list[ModelMessage] | None = None,
+        assignment: BotTaskAssignment | None = None,
     ) -> dict[str, Any]:
-        from .database import grant_fingerprint
         from .workspace import AGENT_NAMES
 
         database = self.database
         fingerprint = hashlib.sha256(task.encode()).hexdigest()
+        if assignment is not None:
+            fingerprint = hashlib.sha256(json.dumps({
+                "task": task, "assignment": assignment.model_dump(mode="json"),
+            }, sort_keys=True).encode()).hexdigest()
         async with database._admission_session(None) as db:
             actor = await db.get(User, scope.actor_id)
             parent_turn = await db.get(Turn, scope.turn_id)
@@ -234,7 +239,8 @@ class DelegationService:
                 return previous
             if locked is None:
                 raise PermissionError("The original requester authority changed.")
-            parent = await database.execution_session(db, scope.session_id, actor)
+            await database.bot_execution.authorize(db, parent_turn, scope=scope, lock=True)
+            parent = await database.execution_session(db, scope.session_id, actor, turn=parent_turn)
             locked = await db.scalar(update(Session).where(
                 Session.id == parent.id, Session.active_turn == scope.turn_id,
                 Session.deleted.is_(False), Session.status == "running",
@@ -268,20 +274,31 @@ class DelegationService:
             # This is a bounded child of the already-authorized parent, not a
             # new private human conversation. Slack requesters retain the same
             # saved authority and audience checks through DelegatedAuthority.
-            child = Session(id=new_id(), owner_id=actor.id, title=name,
-                            visibility="private", model=scope.model)
+            child_model = (scope.bot.child_model or scope.model) if scope.bot is not None else scope.model
+            child = Session(
+                id=new_id(), owner_id=scope.payer_id if scope.bot is not None else actor.id, title=name,
+                visibility="private", model=child_model, surface="bot" if scope.bot is not None else "web",
+            )
             db.add(child)
             await db.flush()
+            if assignment is not None:
+                task += await database.bot_tasks.dispatch(
+                    db, scope, assignment, child_id=child.id, call_id=call_id, input_id=input_id,
+                )
             uploads = list(await db.scalars(select(TurnImage.upload_id).where(
                 TurnImage.turn_id == scope.turn_id,
             ).order_by(TurnImage.position)))
             attachments = await database.swarms.copy_uploads(db, actor, uploads, child.id)
-            turn = await database.submit(actor, child.id, NewMessage(
+            request_key = "delegation:" + hashlib.sha256(f"{scope.turn_id}:{call_id}".encode()).hexdigest()
+            bot_input = await database.bot_execution.continuation(
+                db, parent_turn, child, source="delegation", request_key=request_key, fingerprint=fingerprint,
+            )
+            turn = await database.admission.submit(actor, child.id, NewMessage(
                 prompt="Delegated assignment within the original human request (not new human authorization):\n\n" + task,
-                request_key="delegation:" + hashlib.sha256(f"{scope.turn_id}:{call_id}".encode()).hexdigest(),
-                model=scope.model, connections=[item.id for item in scope.grants],
+                request_key=request_key,
+                model=child_model, connections=[item.id for item in scope.grants],
                 attachments=attachments,
-            ), db=db, delegated_authority=authority)
+            ), db=db, delegated_authority=authority, bot_input=bot_input)
             if messages:
                 # Freeze the current model-visible history at admission. The SDK
                 # closes pending calls without dispatching them in the child.
@@ -296,17 +313,20 @@ class DelegationService:
                     "below, within the original human authorization. You have a separate computer; "
                     "parent file paths describe evidence, not files already present on your computer."
                 )]))
-                child_scope = replace(scope, session_id=child.id, turn_id=turn.id)
+                child_scope = replace(
+                    scope, session_id=child.id, turn_id=turn.id, model=child_model,
+                    bot=bot_input.authority if bot_input is not None else None,
+                )
                 child.conversation = database.security.seal(ConversationTypeAdapter.dump_json(
                     Conversation(messages=history, conversation_id=child_scope.conversation_id),
                 ))
-                child.last_actor_id, child.last_model = actor.id, scope.model
-                child.last_grants = grant_fingerprint(scope.grants)
+                child.last_actor_id, child.last_model = actor.id, child_model
+                child.last_grants = child_scope.grants_key
             # Copy the exact admitted selection, not the parent's later selection
             # or mutable workspace. Existing preparation validates its build and
             # repository authority before allocating the child's own computer.
-            from .product_continuation_models import ProductExecutionContext
-            from .product_continuation_workspace import fingerprint as context_fingerprint
+            from .continuations.product_continuation_models import ProductExecutionContext
+            from .continuations.product_continuation_workspace import fingerprint as context_fingerprint
             project = await db.get(ProductExecutionContext, scope.turn_id) if database.product_authority_enabled else None
             if project is not None:
                 descriptor = json.loads(database.security.unseal(project.descriptor))

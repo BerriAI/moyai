@@ -1,20 +1,32 @@
-"""Response models for the routes defined in api.py.
+"""Response models and shared record projections for native HTTP routes.
 
 These are the source of the generated frontend types (native/web/generated/api).
 """
 
 from __future__ import annotations
 
-from typing import Annotated, Any, Literal
+import json
+import re
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
+from app import google_calendar_changes
+from app.automation_definitions import Timing
 from pydantic import MISSING, BaseModel, ConfigDict, Field, JsonValue, RootModel, computed_field
 from pydantic_ai.messages import ToolCallPart
 from pydantic_ai_harness.ask_user import AskUserRequest
 
+from .bot_account_contracts import ACCOUNT_TOOL, BotAccountRequest
+from .bot_contracts import BotConversation, BotDefinition
+from .bot_creation_proposals import TOOL_NAME as BOT_CREATION_TOOL
+from .bot_creation_proposals import definition as bot_definition
+from .connection_attention_models import ConnectionAttentionView
 from .gateway_config import GatewayConfig, GatewayDiscovery
-from .general_preferences import GeneralPreferences
 from .mcp_remote import RemoteMCPConfig
+from .preferences.general_preferences import GeneralPreferences
 from .product_history import absent
+
+if TYPE_CHECKING:
+    from .models import Session, Turn
 
 
 class MeUser(BaseModel):
@@ -49,8 +61,10 @@ class AuthConfig(ApiView):
     mode: Literal["existing", "standalone"]
     password_enabled: bool
     google_enabled: bool
+    entra_enabled: bool = False
     okta_enabled: bool
     access_enabled: bool
+    gateway_enabled: bool = False
 
 
 class LoginResult(ApiView):
@@ -118,6 +132,7 @@ class SessionListItem(SessionSummary):
 
 
 class SessionDetailSession(SessionSummary):
+    chat_role: Literal["owner", "contributor", "viewer"] | None = None
     can_manage: bool
     pinned: bool
     folder: str
@@ -201,7 +216,7 @@ class SessionMessage(ApiView):
     slack_mentions: dict[str, str] = Field(default_factory=dict)
     created_at: str
     attachments: list[MessageAttachment]
-    source: Literal["slack", "delegation"] | None = None
+    source: Literal["slack", "delegation", "bot"] | None = None
     # Slack provenance (message_sources.source_view) only.
     source_url: str | None = None
     source_timestamp: str | None = None
@@ -238,6 +253,16 @@ class PendingEffect(SessionEffect):
     created_at: str
 
 
+class AutomationApproval(ApiView):
+    """Validated bot scheduling proposal; the SDK call remains the approval identity."""
+
+    title: str
+    effect: str
+    name: str
+    prompt: str
+    schedules: list[Timing]
+
+
 class PendingToolCall(ApiView):
     """A pydantic-ai ToolCallPart awaiting an answer or approval."""
 
@@ -249,6 +274,30 @@ class PendingToolCall(ApiView):
     provider_name: str | None = None
     provider_details: dict[str, JsonValue] | None = None
     part_kind: str
+    automation_approval: AutomationApproval | None = None
+
+    @computed_field
+    @property
+    def calendar_change(self) -> google_calendar_changes.CalendarEventCreate | google_calendar_changes.CalendarEventEdit | google_calendar_changes.ReviewedCalendarEvent | None:
+        match = re.fullmatch(r"google_calendar_[a-f0-9]{8}_(create|edit|cancel)_event", self.tool_name)
+        if match is None:
+            return None
+        model = {"create": google_calendar_changes.CalendarEventCreate, "edit": google_calendar_changes.CalendarEventEdit,
+                 "cancel": google_calendar_changes.ReviewedCalendarEvent}[match[1]]
+        try:
+            return model.model_validate(ToolCallPart(self.tool_name, self.args, tool_call_id=self.tool_call_id).args_as_dict())
+        except ValueError:
+            return None
+
+    @computed_field
+    @property
+    def bot_creation(self) -> BotDefinition | None:
+        if self.tool_name == BOT_CREATION_TOOL:
+            try:
+                return bot_definition(ToolCallPart(self.tool_name, self.args, tool_call_id=self.tool_call_id))
+            except ValueError:
+                pass
+        return None
 
 
 class PendingRequests(ApiView):
@@ -256,6 +305,18 @@ class PendingRequests(ApiView):
     approvals: list[PendingToolCall]
     # Per tool_call_id metadata; its shape depends on the tool (e.g. browser sign-in).
     metadata: dict[str, dict[str, JsonValue]]
+
+    @computed_field
+    @property
+    def account_request(self) -> BotAccountRequest | None:
+        if self.approvals or len(self.calls) != 1 or self.calls[0].tool_name != ACCOUNT_TOOL:
+            return None
+        call = self.calls[0]
+        try:
+            args = ToolCallPart(call.tool_name, call.args, tool_call_id=call.tool_call_id).args_as_dict()
+            return BotAccountRequest.model_validate(args)
+        except ValueError:
+            return None
 
     @computed_field
     @property
@@ -271,6 +332,14 @@ class PendingRequests(ApiView):
 
 class CredentialRequestRef(ApiView):
     request_id: str
+
+
+class BotQuestion(ApiView):
+    """A saved question the current requester can answer in this conversation."""
+
+    turn_id: str
+    pending: PendingRequests
+    can_reply_with_text: bool
 
 
 class SessionReference(ApiView):
@@ -360,6 +429,9 @@ class LiveEvent(RootModel[Annotated[
 
 class SessionDetail(ApiView):
     goal: GoalView | None = None
+    bot: BotConversation | None = None
+    bot_questions: list[BotQuestion] = Field(default_factory=list)
+    more_bot_questions: bool = False
     session: SessionDetailSession
     turns: list[SessionTurn]
     has_unsettled_effects: bool
@@ -511,6 +583,10 @@ class EffectResolveResult(ApiView):
 class ConnectionPolicyView(ApiView):
     allowed_tools: list[str] | None = None
     require_approval: bool = True
+    oauth: bool = False
+    oauth_account: str = ""
+    use_proactively: bool = False
+    attention_tools: list[str] | None = None
     product: dict[str, JsonValue] | None = None
     mcp: RemoteMCPConfig | None = None
     gateway: GatewayConfig | None = None
@@ -520,7 +596,7 @@ class ConnectionPolicyView(ApiView):
 class ConnectionView(ApiView):
     id: str
     name: str
-    kind: Literal["github", "gitlab", "linear", "notion", "slack", "mcp", "litellm"]
+    kind: Literal["github", "gitlab", "linear", "notion", "slack", "mcp", "litellm", "gmail", "google_calendar"]
     owner_id: str
     shared: bool
     read_only: bool
@@ -528,6 +604,7 @@ class ConnectionView(ApiView):
     revision: int
     policy: ConnectionPolicyView
     source: Literal["product"] | None = None
+    attention: ConnectionAttentionView | None = None
 
 
 class ConnectionToolPreview(ApiView):
@@ -555,3 +632,28 @@ class PlanStep(ApiView):
     active_form: str
     parent_id: str | None
     depends_on: list[str]
+
+
+def session_view(session: Session) -> dict[str, Any]:
+    from .slack_messages import plain_slack_title
+
+    return {
+        "id": session.id, "title": plain_slack_title(session.title) if session.surface == "slack" else session.title, "owner_id": session.owner_id,
+        "visibility": "restricted" if session.surface == "restricted_web" else session.visibility,
+        "surface": "web" if session.surface == "restricted_web" else session.surface,
+        "model": session.model, "status": session.status,
+        "active_turn": session.active_turn, "archived": session.archived, "deleted": session.deleted,
+        "workspace": json.loads(session.workspace) if session.workspace else None,
+        "save_warning": session.save_warning, "updated_at": session.updated_at,
+    }
+
+
+def turn_view(turn: Turn) -> dict[str, Any]:
+    return {
+        "id": turn.id, "session_id": turn.session_id, "actor_id": turn.actor_id,
+        "model": turn.model, "status": turn.status, "mode": turn.mode,
+        "parent_turn": turn.parent_turn, "enqueue_id": turn.enqueue_id,
+        "connections": json.loads(turn.connections),
+        "accepted_at": turn.accepted_at, "usage": json.loads(turn.usage),
+        "error": turn.error, "created_at": turn.created_at, "finished_at": turn.finished_at,
+    }

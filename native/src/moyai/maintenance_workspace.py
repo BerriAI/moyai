@@ -20,10 +20,10 @@ from temporalio import activity
 from temporalio.exceptions import ApplicationError
 
 from .answer_settlement import transient_checkpoint_error
+from .continuations.product_continuation_errors import preparation_blocked
 from .contracts import PreparedTurn
 from .history_handoff import AgentCheckpoint, CheckpointSave, save_history_checkpoint
 from .models import Event, Session, Turn, now
-from .product_continuation_errors import preparation_blocked
 from .product_drain import DrainDecision
 from .product_drain_models import ProductDrainReceipt, ProductDrainState
 from .workspace_recovery import (
@@ -98,12 +98,12 @@ async def publish_wait(runtime: Runtime, turn_id: str, code: str) -> None:
 async def capture_available(runtime: Runtime, reference: dict[str, str]) -> bool:
     if reference["provider"] == "modal":
         return await live_sandbox(reference)
-    if reference["provider"] == "lambda":
+    if reference["provider"] in {"lambda", "kubernetes"}:
         from pydantic_ai.workspaces import WorkspaceUnavailableError
 
-        from .lambda_control import LambdaControl
+        from .remote_providers import control as provider_control
         try:
-            return await (await LambdaControl(runtime.settings).get(reference["id"])).alive()
+            return await (await provider_control(runtime.settings, reference["provider"]).get(reference["id"])).alive()
         except WorkspaceUnavailableError:
             return False
     raise preparation_blocked("workspace_checkpoint_invalid")
@@ -310,7 +310,7 @@ async def preserve(
         if state is None:
             raise preparation_blocked("workspace_checkpoint_invalid")
         reference = json.loads(session.workspace or "null")
-        if reference != graph.workspace or (reference and reference.get("provider") not in {"modal", "lambda"}):
+        if reference != graph.workspace or (reference and reference.get("provider") not in {"modal", "lambda", "kubernetes"}):
             raise preparation_blocked("workspace_checkpoint_invalid")
         if reference and session.workspace_scope != scope.workspace_key:
             raise PermissionError("The workspace authority changed.")
@@ -558,18 +558,18 @@ async def resume(
                     if await sandbox.poll.aio() is not None:
                         raise preparation_blocked("workspace_checkpoint_missing")
                     workspace = {"provider": "modal", "id": sandbox.object_id}
-        elif workspace["provider"] == "lambda":
+        elif workspace["provider"] in {"lambda", "kubernetes"}:
             from pydantic_ai.workspaces import WorkspaceUnavailableError
 
-            from .lambda_control import LambdaControl
-            control = LambdaControl(runtime.settings)
+            from .remote_providers import control as provider_control
+            control = provider_control(runtime.settings, workspace["provider"])
             try:
                 alive = await (await control.get(workspace["id"])).alive()
             except WorkspaceUnavailableError:
                 alive = False
             if not alive:
                 restored = await control.create("maintenance-restore:" + point.identity.split(":")[-1], checkpoint=point.image_id)
-                workspace = {"provider": "lambda", "id": restored.id}
+                workspace = {"provider": workspace["provider"], "id": restored.id}
         else:
             raise preparation_blocked("workspace_checkpoint_missing")
     continued = continuation(workspace)

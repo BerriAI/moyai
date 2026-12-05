@@ -2,6 +2,7 @@
 import asyncio
 import html
 import json
+import math
 import re
 import time
 from urllib.parse import urlencode
@@ -9,7 +10,13 @@ from urllib.parse import urlencode
 import httpx
 from pydantic import Field
 
-from . import notion_tools, slack_tools
+from . import (
+    gmail_tools,
+    google_calendar_changes,
+    google_calendar_tools,
+    notion_tools,
+    slack_tools,
+)
 from .connector_errors import ConnectorError
 from .connector_schemas import (
     Args,
@@ -24,6 +31,7 @@ from .github import GitHub
 from .github_coding import READS as GITHUB_CODING_READS
 from .gitlab import GitLab
 from .personal_slack import PersonalSlack
+from .slack_apps import slack_provider
 from .slack_origin import metadata as slack_metadata
 
 
@@ -99,6 +107,9 @@ class NotionAppend(NotionPage):
 
 
 TOOLS = {
+    **gmail_tools.TOOLS,
+    **google_calendar_tools.TOOLS,
+    **google_calendar_changes.TOOLS,
     **GITHUB_TOOLS,
     **notion_tools.TOOLS,
     **slack_tools.TOOLS,
@@ -124,6 +135,7 @@ TOOLS = {
 # Metadata/identity caches may refresh; no action or context selection is replayed.
 # github_checkout here only resolves metadata, before the sandbox changes files.
 RETRY_SAFE_READS = frozenset({
+    *gmail_tools.READS, *google_calendar_tools.READS,
     *notion_tools.READS, *slack_tools.READS, 'linear_options',
     *GITHUB_CODING_READS,
     'github_rulesets', 'github_ruleset', 'github_repositories', 'github_repository',
@@ -159,7 +171,7 @@ def linear_page(data, args, collection, scope):
 class Connectors:
     def __init__(self, store: Store, security, settings):
         self.store, self.security, self.settings = store, security, settings
-        self.locks = {provider: asyncio.Lock() for provider in ("linear", "slack", "notion", "github", "gitlab")}
+        self.locks = {provider: asyncio.Lock() for provider in ("linear", "slack", "slack_dot", "notion", "github", "gitlab")}
         self.github = GitHub(store, security, settings, self)
         self.gitlab = GitLab(store, security, settings, self)
         self.slack_identities = None
@@ -240,6 +252,8 @@ class Connectors:
 
     def organization_allowed(self, name, *, connection=None, policy=None):
         """Organization catalog policy, without personal-account selection."""
+        if name in google_calendar_changes.TOOLS:
+            return False
         provider, write, _, _ = TOOLS[name]
         policy = policy if policy is not None else self.policy(provider, connection=connection)
         return policy["enabled"] and (not write or not policy["read_only"]) and bool(
@@ -290,8 +304,8 @@ class Connectors:
                     refresh_connection, self.store, self.security, provider, rows[0], fresh)
             return credentials
 
-    def slack_installation(self, *, connection=None):
-        rows = self.store.rows("SELECT encrypted FROM connections WHERE provider='slack'", connection=connection)
+    def slack_installation(self, *, connection=None, app="dev"):
+        rows = self.store.rows("SELECT encrypted FROM connections WHERE provider=?", (slack_provider(app),), connection=connection)
         if not rows:
             return {}
         credentials = json.loads(self.security.decrypt(rows[0]["encrypted"]))
@@ -299,20 +313,21 @@ class Connectors:
         return {"installed": bool(bot.get("access_token")), "team_id": bot.get("team", {}).get("id"),
                 "user_id": bot.get("bot_user_id"), "bot_id": bot.get("bot_id"), "app_id": bot.get("app_id"), "scopes": bot.get("scope", "").split(",")}
 
-    async def slack_bot_token(self):
-        async with self.locks["slack"]:
-            rows = await database(self.store.rows, "SELECT * FROM connections WHERE provider='slack'")
+    async def slack_bot_token(self, *, app="dev"):
+        provider = slack_provider(app)
+        async with self.locks[provider]:
+            rows = await database(self.store.rows, "SELECT * FROM connections WHERE provider=?", (provider,))
             credentials = json.loads(self.security.decrypt(rows[0]["encrypted"])) if rows else {}
             bot = credentials.get("bot", {})
             if not bot.get("access_token"):
                 raise ConnectorError("Reconnect Slack to install the workspace bot.", dispatched=False)
             if bot.get("expires_at", 0) and bot["expires_at"] < time.time() + 90:
                 from .slack_token_refresh import refresh_slack_token
-                credentials = await database(refresh_slack_token, self, rows[0], bot=True)
+                credentials = await database(refresh_slack_token, self, rows[0], bot=True, provider=provider)
                 bot = credentials["bot"]
             return bot["access_token"]
 
-    async def request(self, method, url, *, allowed_errors=(), **kwargs):
+    async def request(self, method, url, *, allowed_errors=(), response_headers=None, **kwargs):
         dispatched = False
         try:
             async with httpx.AsyncClient(timeout=30) as client:
@@ -336,6 +351,8 @@ class Connectors:
                 if data.get('errors'):
                     raise ConnectorError('The app returned GraphQL errors. Read the destination to verify any mutation.',
                                          code='graphql_errors', dispatched=True)
+                if response_headers is not None:
+                    response_headers.update(response.headers)
                 return data
         except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as exc:
             raise ConnectorError('Could not connect to the app. No request was sent.',
@@ -345,7 +362,16 @@ class Connectors:
                                  code='response_unavailable', dispatched=dispatched, retryable=True) from exc
 
     async def verify(self, provider, credentials):
+        if provider in {"gmail", "google_calendar"}:
+            if not credentials.get("subject") or not credentials.get("label"):
+                raise ConnectorError("Google did not verify this account.", dispatched=False)
+            return credentials["label"]
         if provider == 'github':
+            if credentials.get("kind") == "oauth_user":
+                user = await self.github.request("GET", "/user", token=credentials["access_token"])
+                if not user.get("id") or not user.get("login"):
+                    raise ConnectorError("GitHub did not confirm your account.", dispatched=False)
+                return user["login"]
             return await self.github.verify(credentials)
         if provider == 'gitlab':
             return await self.gitlab.verify(credentials)
@@ -377,7 +403,7 @@ class Connectors:
             COALESCE(linked.kind,u.kind) AS kind FROM users u
             LEFT JOIN users linked ON linked.id=u.linked_user_id WHERE u.id=?""", (user_id,))
         if not rows or rows[0]['kind'] not in {'google', 'cloudflare', 'okta'} or not rows[0]['email']:
-            raise ConnectorError('Sign in with Google or link your Slack identity before using My Linear tickets.', dispatched=False)
+            raise ConnectorError('My Linear tickets requires a verified work email from Google, Okta, Cloudflare Access, or a linked Slack identity.', dispatched=False)
         if rows[0]['email'].rpartition('@')[2] not in self.settings.identity_domains():
             raise ConnectorError('Your work email is no longer allowed in this workspace.', dispatched=False)
         if not self.allowed('linear_my_issues'):
@@ -408,6 +434,8 @@ class Connectors:
     async def call(self, name, arguments, *, run=None):
         if name == 'linear_my_issues':
             raise ConnectorError('My Linear tickets requires an authenticated session owner.', dispatched=False)
+        if name in google_calendar_changes.TOOLS:
+            raise ConnectorError("Meeting changes require the approved personal Calendar workflow.", dispatched=False)
         provider, _, schema, _ = TOOLS[name]
         args = schema.model_validate(arguments).model_dump()
         selection = None
@@ -666,12 +694,30 @@ class Connectors:
             parts.append({'channel': result.get('channel', channel), 'ts': result['ts']})
         return {**result, 'channel': parts[0]['channel'], 'ts': parts[0]['ts'], 'parts': parts, 'complete': True}
 
-    def authorization_url(self, provider, state):
-        client_id = getattr(self.settings, f"{provider}_client_id")
+    def oauth_client(self, provider, *, personal=False):
+        """Personal GitHub uses a separate OAuth App, never an installation token."""
+        if provider in {"gmail", "google_calendar"} and personal:
+            return self.settings.google_apps_client_id, self.settings.google_apps_client_secret
+        if provider == "github" and personal:
+            return self.settings.github_oauth_client_id, self.settings.github_oauth_client_secret
+        if provider == "github":
+            app = self.github.app_config()
+            if app.get("client_id") and app.get("client_secret"):
+                return app["client_id"], app["client_secret"]
+        return getattr(self.settings, f"{provider}_client_id"), getattr(self.settings, f"{provider}_client_secret")
+
+    def authorization_url(self, provider, state, *, code_challenge=None, personal=False):
+        client_id, _ = self.oauth_client(provider, personal=personal)
         params = {"client_id": client_id, "redirect_uri": self.redirect_uri(provider), "state": state, "response_type": "code"}
         if provider == "linear":
             params.update(scope="read,write", actor="user")
             base = "https://linear.app/oauth/authorize"
+        elif provider == "github":
+            base = "https://github.com/login/oauth/authorize"
+            if personal:
+                params["scope"] = "repo read:org"
+            # The organization GitHub App path still uses installation
+            # permissions rather than OAuth App scopes.
         elif provider == "slack":
             params.update(user_scope="search:read,channels:history,groups:history,im:history,mpim:history")
             if self.settings.slack_bot_enabled:
@@ -681,27 +727,52 @@ class Connectors:
                 if self.settings.slack_thread_chat_enabled:
                     params["scope"] += ",channels:history,groups:history,channels:read,groups:read"
             base = "https://slack.com/oauth/v2/authorize"
+        elif provider == "slack_dot":
+            params["scope"] = "chat:write,im:write,im:history,users:read,users:read.email,files:read,files:write"
+            base = "https://slack.com/oauth/v2/authorize"
         else:
             params["owner"] = "user"
             base = "https://api.notion.com/v1/oauth/authorize"
+        if code_challenge and provider in {"linear", "github"}:
+            params.update(code_challenge=code_challenge, code_challenge_method="S256")
         return base + "?" + urlencode(params)
 
     def redirect_uri(self, provider):
-        return f"{self.settings.public_url.rstrip('/')}/oauth/{provider}/callback"
+        path = "slack-dot" if provider == "slack_dot" else provider
+        return f"{self.settings.public_url.rstrip('/')}/oauth/{path}/callback"
 
-    async def exchange(self, provider, *, code=None, refresh_token=None):
-        client_id = getattr(self.settings, f"{provider}_client_id")
-        client_secret = getattr(self.settings, f"{provider}_client_secret")
+    async def exchange(self, provider, *, code=None, refresh_token=None, code_verifier=None, personal=False, calendar_event_writes=False):
+        if provider in {"gmail", "google_calendar"} and personal:
+            from .google_apps import exchange
+            return await exchange(
+                self, provider, code=code, refresh_token=refresh_token, code_verifier=code_verifier,
+                calendar_event_writes=calendar_event_writes,
+            )
+        client_id, client_secret = self.oauth_client(provider, personal=personal)
         payload = {"grant_type": "refresh_token" if refresh_token else "authorization_code"}
         if refresh_token:
             payload["refresh_token"] = refresh_token
         else:
             payload.update(code=code, redirect_uri=self.redirect_uri(provider))
+            if code_verifier and provider in {"linear", "github"}:
+                payload["code_verifier"] = code_verifier
         if provider == "notion":
             result = await self.request("POST", "https://api.notion.com/v1/oauth/token", auth=(client_id, client_secret), json=payload)
+        elif provider == "github":
+            payload.update(client_id=client_id, client_secret=client_secret)
+            result = await self.request("POST", "https://github.com/login/oauth/access_token",
+                                        headers={"Accept": "application/json"}, data=payload)
         else:
             payload.update(client_id=client_id, client_secret=client_secret)
             result = await self.request("POST", "https://api.linear.app/oauth/token" if provider == "linear" else "https://slack.com/api/oauth.v2.access", data=payload)
+        if provider == "slack_dot" and not refresh_token:
+            if (not result.get("access_token") or result.get("token_type") != "bot"
+                    or not result.get("app_id") or not result.get("bot_user_id") or not (result.get("team") or {}).get("id")):
+                raise ConnectorError("Slack did not return a Dot bot installation.", dispatched=False)
+            bot = {key: result[key] for key in ("access_token", "refresh_token", "expires_in", "bot_user_id", "app_id", "bot_id", "team", "scope") if key in result}
+            if bot.get("expires_in"):
+                bot["expires_at"] = time.time() + bot["expires_in"]
+            return {"bot": bot, "kind": "oauth"}
         if provider == "slack" and result.get("authed_user"):
             # Preserve the workspace bot independently from the user token used
             # by Slack search. User-token refresh must not erase the bot grant.
@@ -713,7 +784,15 @@ class Connectors:
             result = user
         if not result.get("access_token"):
             raise ConnectorError("The app did not return an access token. Reconnect with the required user scopes.", dispatched=False)
-        result["kind"] = "oauth"
-        if result.get("expires_in"):
-            result["expires_at"] = time.time() + result["expires_in"]
+        if provider == "github" and personal:
+            scopes = set(re.split(r"[\s,]+", result.get("scope", "")))
+            # GitHub normalizes previously granted scopes to their superset.
+            if "repo" not in scopes or not scopes.intersection({"read:org", "write:org", "admin:org"}):
+                raise ConnectorError("Approve repository and organization read access to connect GitHub.", dispatched=False)
+        result["kind"] = "oauth_user" if provider == "github" else "oauth"
+        if "expires_in" in result:
+            lifetime = result["expires_in"]
+            if type(lifetime) not in (int, float) or not math.isfinite(lifetime) or lifetime <= 0:
+                raise ConnectorError("The app returned an invalid token lifetime. Reconnect your account.", dispatched=False)
+            result["expires_at"] = time.time() + lifetime
         return result

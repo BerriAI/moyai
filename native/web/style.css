@@ -161,6 +161,13 @@ legend { margin-bottom: 12px; font-weight: 500; }
 .file-row:hover { color: var(--ui-primary); }
 .pending { border: 1px solid var(--ui-warning-border); background: var(--ui-warning-bg); border-radius: 10px; padding: 24px; max-width: var(--chat-width); margin: 24px auto; }
 .pending > p, .pending > details, .pending > label { margin-block: 12px; }
+.automation-approval { min-width: 0; overflow-wrap: anywhere; }
+.automation-approval > p, .automation-approval dl, .automation-approval details { margin-block: 12px; }
+.automation-approval dt { font-weight: 600; margin-top: 12px; }
+.automation-approval dd { margin: 4px 0 0; }
+.automation-approval dd p { margin: 0; }
+.automation-approval-prompt { white-space: pre-wrap; max-height: 160px; overflow: auto; }
+.automation-approval pre { max-height: 240px; overflow: auto; }
 .question-options { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
 .question-options button { white-space: normal; height: auto; min-height: 36px; }
 .error, .notice { padding: 12px 16px; border-radius: 6px; background: var(--ui-danger-bg); color: var(--ui-danger); overflow-wrap: anywhere; margin-block: 12px; }
@@ -204,6 +211,7 @@ legend { margin-bottom: 12px; font-weight: 500; }
 .desktop-control-prompt strong { font-size: 15px; font-weight: 500; }
 .desktop-control-prompt > span { font-size: 12px; font-weight: 400; color: var(--ui-foreground); }
 .desktop-notice { position: absolute; z-index: 3; inset-inline: 12px; bottom: 12px; display: flex; align-items: center; gap: 8px; padding: 8px 12px; border: 1px solid var(--ui-border); border-radius: 8px; background: var(--ui-subtle); color: var(--ui-danger); font-size: 12px; }
+.desktop-notice[role="status"] { color: var(--ui-foreground); }
 .desktop-notice > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .desktop-notice > button { flex: none; }
 
@@ -333,3 +341,5 @@ legend { margin-bottom: 12px; font-weight: 500; }
   .chat .composer-entry .send-actions > button { width: 44px; height: 44px; min-height: 44px; }
   .chat .composer-actions > button { min-height: 44px; height: 44px; }
 }
+.dot-starters { display: flex; flex-wrap: wrap; gap: 8px; margin: 16px 0; }
+.dot-starters button { height: auto; white-space: normal; text-align: left; }

@@ -8,12 +8,28 @@ import time
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
 spec = importlib.util.spec_from_file_location("desktop_teardown", Path(__file__).parents[1] / "desktop.py")
 desktop = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(desktop)
+
+
+def test_cold_browser_can_become_ready_after_ten_seconds_within_the_request(monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(desktop.time, "time", lambda: clock[0])
+    monkeypatch.setattr(desktop.time, "sleep", lambda delay: clock.__setitem__(0, clock[0] + delay))
+    process = Mock()
+    process.poll.return_value = None
+    assert desktop.wait_for_browser(lambda: ["window"] if clock[0] >= 145 else [], 150, process) == ["window"]
+    with pytest.raises(TimeoutError):
+        desktop.wait_for_browser(lambda: False, 146, process)
+    process.poll.return_value = 1
+    with pytest.raises(RuntimeError, match="exited"):
+        desktop.wait_for_browser(lambda: False, 150, process)
+    assert clock[0] == 146
 
 
 @pytest.fixture
@@ -134,3 +150,36 @@ def test_release_closes_x_connection_when_query_fails(monkeypatch, xserver):
     with pytest.raises(OSError):
         desktop.release_vnc_input()
     assert xserver.calls == ["open", "close"]
+
+
+@pytest.mark.parametrize("kind", ["reused", "zombie", "missing", "live"])
+@pytest.mark.parametrize("component", ["openbox", "vnc-view"])
+def test_snapshot_pid_files_do_not_prevent_desktop_restart(tmp_path, monkeypatch, kind, component):
+    state, process = tmp_path / "state", tmp_path / "proc" / "42"
+    state.mkdir()
+    process.mkdir(parents=True)
+    (state / f"{component}.pid").write_text("42")
+    command = ("openbox", "--sm-disable") if component == "openbox" else (
+        "x11vnc", "-display", ":99", "-localhost", "-rfbport", "5901",
+    )
+    raw = b"python\0unrelated-worker.py\0" if kind == "reused" else (
+        b"" if kind == "zombie" else b"\0".join(part.encode() for part in command) + b"\0"
+    )
+    if kind != "missing":
+        (process / "cmdline").write_bytes(raw)
+    monkeypatch.setattr(desktop, "STATE", state)
+    monkeypatch.setattr(desktop, "Path", lambda value: process if str(value) == "/proc/42" else Path(value))
+    launch, kill = Mock(return_value=SimpleNamespace(pid=99)), Mock()
+    monkeypatch.setattr(desktop, "launch", launch)
+    monkeypatch.setattr(desktop.os, "kill", kill)
+    if component == "openbox":
+        desktop.ensure_process(component, *command)
+    else:
+        desktop.ensure_stream_process(component, time.time() + 10, *command)
+    if kind == "live":
+        launch.assert_not_called()
+        assert (state / f"{component}.pid").read_text() == "42"
+    else:
+        launch.assert_called_once_with(*command)
+        assert (state / f"{component}.pid").read_text() == "99"
+    kill.assert_not_called()

@@ -13,14 +13,14 @@ import test_product_continuation
 from fastapi import FastAPI, HTTPException
 from pydantic import TypeAdapter
 
-from moyai.contracts import Grant, NewMessage, NewSession, PreparedTurn
-from moyai.models import Session, Turn
-from moyai.product_continuation_restore import ProductWorkspaceRestorer
-from moyai.product_continuation_routes import ProductEnvironment, continuation_routes
-from moyai.product_continuation_workspace import (
+from moyai.continuations.product_continuation_restore import ProductWorkspaceRestorer
+from moyai.continuations.product_continuation_routes import ProductEnvironment, continuation_routes
+from moyai.continuations.product_continuation_workspace import (
     ProductWorkspaceCompatibility,
     gitlab_recipe_identity,
 )
+from moyai.contracts import Grant, NewMessage, NewSession, PreparedTurn
+from moyai.models import Session, Turn
 
 ENV, BUILD = "c" * 32, "d" * 32
 ORIGIN = "https://gitlab.example.test"
@@ -215,13 +215,13 @@ async def admitted_image(product, choices=None):
     async with product.database.sessions.begin() as db:
         context = await workspace.capture_workspace_context(db, product.principal, choices or selection())
     session = await product.database.create_session(product.actor, NewSession())
-    turn = await product.database.submit(product.actor, session.id, NewMessage(
+    turn = await product.database.admission.submit(product.actor, session.id, NewMessage(
         prompt="Use the validated project", request_key="image", connections=[selected.id],
     ))
     async with product.database.sessions.begin() as db:
         await workspace.bind_automation_turn(db, session, turn, context)
     await product.database.claim_next()
-    prepared = await product.database.prepare(turn.id)
+    prepared = await product.database.admission.prepare(turn.id)
     return prepared, context, connections
 
 
@@ -299,32 +299,6 @@ async def test_gitlab_image_rechecks_build_and_authority_before_and_after_materi
     connections.prepare_repository.assert_not_awaited()
 
 
-def test_github_rename_does_not_reserialize_gitlab_recipes_or_collide_with_project_ids(bridge):
-    from app.schema_initializers import initialize_environments
-
-    initialize_environments(bridge.store)
-    credentials = {"kind": "github_app", "installation_id": 1, "account_id": 1, "repository_ids": [42]}
-    bridge.connectors.save("github", credentials, "group/old")
-    github = bridge.connectors.github
-    github.remember_repository(
-        {"id": 42, "full_name": "group/new", "owner": {"id": 1}}, credentials, alias="group/old",
-    )
-    raw = json.dumps(recipe(repository_id=42), separators=(",", ":")) + "\n"
-    with bridge.store.connect() as conn:
-        conn.execute(
-            "INSERT INTO environments(id,recipe,revision,updated_by,updated_at) VALUES(?,?,1,'test','now')",
-            (ENV, raw),
-        )
-        conn.execute(
-            "INSERT INTO environment_builds(id,environment_id,revision,recipe,resolved_recipe,created_at,actor)"
-            " VALUES(?,?,1,?,?,'now','test')", (BUILD, ENV, raw, raw),
-        )
-    github.migrate_references(credentials)
-    assert bridge.store.rows("SELECT recipe FROM environments WHERE id=?", (ENV,))[0]["recipe"] == raw
-    row = bridge.store.rows("SELECT recipe,resolved_recipe FROM environment_builds WHERE id=?", (BUILD,))[0]
-    assert row["recipe"] == row["resolved_recipe"] == raw
-
-
 @PG
 async def test_legacy_github_environment_context_and_fingerprints_are_byte_compatible(continuation):
     product = continuation
@@ -350,7 +324,7 @@ async def test_legacy_github_environment_context_and_fingerprints_are_byte_compa
 
 @PG
 async def test_gitlab_continuation_retains_exact_pinned_environment_and_provider(continuation):
-    from moyai.product_continuation_models import ProductContinuation
+    from moyai.continuations.product_continuation_models import ProductContinuation
 
     product = continuation
     await seed(product)

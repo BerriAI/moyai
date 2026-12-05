@@ -7,12 +7,12 @@ const personalPath = '/api/connections/slack/personal';
 const mcpConnection = (patch={}) => ({
   id:'12345678-1234-1234-1234-123456789abc',name:'Research gateway',kind:'mcp',owner_id:'viewer',
   shared:false,read_only:true,enabled:true,revision:1,source:null,
-  policy:{require_approval:true,allowed_tools:['lookup'],product:null,mcp:{url:'https://gateway.example.com/mcp',transport:'streamable_http'}},
+  policy:{require_approval:true,use_proactively:false,allowed_tools:['lookup'],product:null,mcp:{url:'https://gateway.example.com/mcp',transport:'streamable_http'}},
   ...patch,
 });
 const gatewayConnection = (patch={}) => mcpConnection({
   name:'Personal LiteLLM',kind:'litellm',
-  policy:{require_approval:true,allowed_tools:null,product:null,mcp:null,
+  policy:{require_approval:true,use_proactively:false,allowed_tools:null,product:null,mcp:null,
     gateway:{url:'https://gateway.example.com',skills:true,mcp:true},
     gateway_discovery:{skills:{status:'ready',count:2,message:''},mcp:{status:'ready',count:3,message:''},skill_catalog:[]}},
   ...patch,
@@ -20,9 +20,20 @@ const gatewayConnection = (patch={}) => mcpConnection({
 function defaults() {
   return {
     requests: [], individual: true, role:'admin', userId:'viewer', productMode:'existing', connections:[],
+    personalApps: [['linear','Linear'],['notion','Notion'],['github','GitHub'],['google_calendar','Google Calendar'],['gmail','Gmail']].map(([provider,name])=>({
+      provider,name,configured:['linear','notion'].includes(provider),connected:false,connection_id:null,
+      revision:0,use_proactively:true,attention_status:'disabled',
+    })),
+    general: {delivery_mode:'when_idle',connection_ids:null,personal_instructions:'',personal_instructions_revision:0},
+    organizationConnections:[{id:'slack',connected:true,enabled:true,read_only:true,label:'Example workspace',identity:'Workspace app',tools:[],check_status:'healthy',checked_at:'2026-10-19T10:00:00Z'}],
     gatewayDefaults:{url:'https://gateway.example.com/v1'},gatewayDiscovery:gatewayConnection().policy.gateway_discovery,
     connectionCheck:{tool_count:1,tools:[{name:'lookup',description:'Search the synthetic research catalog.'}]},
-    personal: {available:true,connected:true,oauth_configured:true,label:'Example workspace · alex',health:'healthy',effective_source:'personal',limitation:'Personal Slack reads require your private web chat.'},
+    personal: {available:true,connected:true,oauth_configured:true,label:'Example workspace · alex',health:'healthy',effective_source:'personal',limitation:'Personal Slack reads require your private web chat.',
+      connection_id:'personal-slack-owner',revision:1,use_proactively:false,
+      attention:{eligible:true,reason:null,use_proactively:false,status:'disabled',readable_tools:['search','channel','thread'],consent_revision:0}},
+    learning:{available:true,
+      personal:{enabled:false,revision:0,can_manage:true,pending:0,learned:0,last_status:null,last_saved_count:0},
+      organization:{enabled:false,revision:0,can_manage:true,pending:0,learned:0,last_status:null,last_saved_count:0}},
     memory: {source:'canonical',scope:{kind:'personal',owner_id:'viewer'},preferences:{enabled:true,auto_save:true,revision:1},
       capabilities:{read:true,create:true,update:true,delete:true,preferences:true},
       runtime:{recall:true,auto_save:true,background_review:true,note:'Saved preferences are separate from native pipeline availability.'},
@@ -49,7 +60,7 @@ async function settingsFixture() {
         const html=await vite.transformIndexHtml(url.pathname,`<!doctype html><html><body><div id="settings-root"></div><script type="module">
           import React from "react";
           import {createRoot} from "react-dom/client";
-          import {SettingsPage} from "/settings.tsx";
+          import {SettingsPage} from "/settings/settings.tsx";
           import "/@fs/${path.resolve('frontend/theme.css')}";
           const root=createRoot(document.getElementById("settings-root"));
           window.renderSettingsUser=user=>root.render(React.createElement(SettingsPage,{
@@ -66,6 +77,26 @@ async function settingsFixture() {
       state.requests.push({path:url.pathname,method:req.method,body});
       const json=(value,status=200)=>{res.writeHead(status,{'Content-Type':'application/json','Cache-Control':'no-store'});res.end(JSON.stringify(value));};
       if(url.pathname==='/api/me')return json({user:{id:state.userId,name:'Alex Example',role:state.role,individual:state.individual},csrf:'fixture-csrf',models:['test-model'],default_model:'test-model',product_mode:state.productMode});
+      if(url.pathname==='/api/bot-access-requests')return json({items:[],next_cursor:null,total:0});
+      if(url.pathname==='/api/bot-peer-access-requests')return json({items:[],next_cursor:null,total:0});
+      if(url.pathname==='/api/personal-connections'){
+        if(state.personalAppsGate)await state.personalAppsGate;
+        return state.personalAppsError?json({detail:'Temporarily unavailable'},503):json(state.personalApps);
+      }
+      const appMatch=url.pathname.match(/^\/api\/personal-connections\/([^/]+)(\/oauth|\/attention)?$/);
+      if(appMatch){
+        if(state.personalAppMutationGate)await state.personalAppMutationGate;
+        if(state.personalAppMutationError)return json({detail:'Try again'},502);
+        const row=state.personalApps.find(item=>item.provider===appMatch[1]);
+        if(!row)return json({detail:'Not found'},404);
+        if(req.method==='PATCH'&&appMatch[2]==='/attention'){
+          if(body.revision!==row.revision)return json({detail:'Connection changed'},409);
+          Object.assign(row,{revision:row.revision+1,use_proactively:body.use_proactively,attention_status:body.use_proactively?'pending':'disabled'});
+          return json({revision:row.revision,use_proactively:row.use_proactively});
+        }
+        if(req.method==='DELETE'){Object.assign(row,{connected:false,connection_id:null});return json({connected:false});}
+        return json({url:`https://provider.example.test/authorize?provider=${row.provider}`});
+      }
       if(url.pathname==='/api/gateway/defaults'){
         if(state.gatewayDefaultsGate)await state.gatewayDefaultsGate;
         return json(state.gatewayDefaults);
@@ -79,9 +110,25 @@ async function settingsFixture() {
           const {credential,clear_credential,...metadata}=body;
           const row=mcpConnection({...metadata,id:randomUUID(),owner_id:state.userId,policy:{allowed_tools:null,require_approval:true,product:null,mcp:null,...body.policy}});
           if(row.kind==='litellm')row.policy.gateway_discovery=state.gatewayDiscovery;
+          if(row.policy.use_proactively)row.attention={eligible:true,reason:null,use_proactively:true,status:'pending',readable_tools:['lookup']};
           state.connections.push(row);return json(row);
         }
         return json(state.connections);
+      }
+      const attentionMatch=url.pathname.match(/^\/api\/connections\/([^/]+)\/attention$/);
+      if(attentionMatch&&req.method==='PATCH'){
+        const row=state.connections.find(item=>item.id===attentionMatch[1])??(state.personal.connection_id===attentionMatch[1]?state.personal:null);
+        if(!row)return json({detail:'Connection not found.'},404);
+        if(state.attentionGate)await state.attentionGate;
+        if(body.revision!==row.revision)return json({detail:'Connection changed.'},409);
+        if(row.policy){row.revision++;row.policy.use_proactively=body.use_proactively;}
+        else{
+          if(body.consent_revision!==row.attention.consent_revision)return json({detail:'Consent changed.'},409);
+          row.attention.consent_revision++;
+          row.use_proactively=body.use_proactively;
+        }
+        row.attention={...row.attention,use_proactively:body.use_proactively,status:body.use_proactively?'pending':'disabled'};
+        return json({revision:row.revision,attention:row.attention});
       }
       const connectionMatch=url.pathname.match(/^\/api\/connections\/([^/]+)(\/check)?$/);
       if(connectionMatch){
@@ -103,12 +150,23 @@ async function settingsFixture() {
       }
       if(url.pathname==='/api/settings/performance')return json(report());
       if(url.pathname==='/api/settings/billing')return json({activity:report()});
-      if(url.pathname==='/api/settings/general')return json({delivery_mode:'when_idle',connection_ids:null});
+      if(url.pathname==='/api/settings/general'){
+        if(req.method==='PATCH'){
+          if(state.generalGate)await state.generalGate;
+          if(state.generalError)return json({detail:state.generalError},409);
+          if(body.personal_instructions!==undefined){
+            if(body.personal_instructions_revision!==state.general.personal_instructions_revision)return json({detail:'Personal instructions changed elsewhere. Reload saved instructions before saving.'},409);
+            Object.assign(state.general,body,{personal_instructions_revision:body.personal_instructions_revision+1});
+          }else Object.assign(state.general,body);
+        }
+        return json(state.general);
+      }
       if(url.pathname==='/api/pull-requests/statuses')return json({});
       if(url.pathname==='/api/skills')return json({skills:[],has_more:false});
       if(url.pathname===personalPath){
         if(state.personalError)return json({detail:'Slack status is temporarily unavailable.'},503);
-        if(req.method==='DELETE')state.personal={...state.personal,connected:false,health:'absent',label:'',effective_source:'organization'};
+        if(req.method==='DELETE')state.personal={...state.personal,connected:false,health:'absent',label:'',effective_source:'organization',connection_id:null,use_proactively:false,
+          attention:{...state.personal.attention,eligible:false,reason:'disconnected',use_proactively:false,status:'disabled'}};
         return json(state.personal);
       }
       if(url.pathname===personalPath+'/check')return state.checkError?json({detail:'Reconnect your Slack account to restore access.'},409):json(state.personal);
@@ -119,7 +177,20 @@ async function settingsFixture() {
         state.memory.runtime={...state.memory.runtime,recall:body.enabled,auto_save:body.enabled&&body.auto_save};return json(state.memory.preferences);
       }
       if(url.pathname==='/api/product/skills')return json({source:'canonical',capabilities:{read:true},note:'Internal migration note',skills:[],has_more:false,next_offset:null});
-      if(url.pathname==='/api/product/connections')return json([{id:'slack',connected:true,enabled:true,read_only:true,label:'Example workspace',identity:'Workspace app',tools:[],check_status:'healthy',checked_at:'2026-10-19T10:00:00Z'}]);
+      if(url.pathname.startsWith('/api/product/skill-learning')){
+        if(state.learningError)return json({detail:'Learning settings changed. Refresh and try again.'},409);
+        if(req.method==='PUT'){
+          const scope=url.pathname.split('/').at(-1);
+          if(!state.learning[scope]?.can_manage)return json({detail:'Learning access changed.'},403);
+          state.learning[scope]={...state.learning[scope],enabled:body.enabled,revision:body.revision+1};
+        }
+        return json(state.learning);
+      }
+      if(url.pathname==='/api/product/connections')return json(state.organizationConnections);
+      if(/^\/api\/connections\/(slack|linear|github)\/oauth$/.test(url.pathname)){
+        if(state.organizationOAuthError)return json({detail:state.organizationOAuthError},409);
+        return json({url:`/?fixture-provider=${url.pathname.split('/')[3]}#settings/connections`});
+      }
       if(url.pathname==='/api/credentials')return json({secrets:[],providers:[{id:'generic',name:'Other service'}],capabilities:{create:true,update:true,delete:true,native_execution:true,scopes:['personal','organization'],lifetimes:['persistent','session']},note:'Internal migration note'});
       if(url.pathname==='/api/product/automations')return json({source:'canonical_product',automations:[],next_offset:null,capabilities:{create:false},event_choices:{}});
       if(url.pathname==='/api/settings/users')return json({source:'product',users:[],capabilities:{roles:true},note:'Internal migration note'});

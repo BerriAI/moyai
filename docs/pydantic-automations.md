@@ -7,18 +7,18 @@ for the current human turn. No legacy run or executor is created.
 
 ## Chat history and recurring work
 
-In a shared web chat, `automation_create` defaults to continuing that chat on
+In a private or shared web chat, `automation_create` defaults to continuing that chat on
 future runs. Each run sees the chat's earlier messages and answers and reuses
 its computer and selected accounts. Choose `destination="new_chat"` when each
 run should start independently. Scheduling from Slack requires `new_chat`.
 
 In **Settings → Automations**, **Run in** defaults to **New chat each run**.
-Select a recent shared chat you own to keep context between runs. Existing
+Select a recent chat you own with matching visibility to keep context between runs. Existing
 automations keep their fresh-chat behavior unless you change this selection.
 Save the definition paused, review it, then enable it.
 
 Runs that continue a chat wait while it is busy or waiting for input. Archiving,
-deleting, or making the chat private prevents scheduled execution. If its
+deleting, or changing the chat's visibility prevents scheduled execution. If its
 selected accounts or project change, review and enable the automation again.
 The selected chat supplies its project and connections; the standalone project
 settings apply only to new-chat runs.
@@ -33,6 +33,58 @@ The definition stores an optional native `session_id`; absence means a fresh
 chat per run. The additive `2026-10-19-automation-chats-v23` migration records
 per-turn automation provenance without changing earlier schema receipts or
 existing enabled definitions' digests.
+
+## Completing a bot monitor
+
+A scheduled bot coordinator can call `automation_complete_current` after
+verifying the stopping condition in its saved instructions. The tool takes no
+automation ID: its target comes from the current turn's persisted occurrence.
+It retires future scheduling while retaining the definition, history and
+already admitted work. Required tracking and authorized notifications should
+finish before completion. An ordinary successful check is not a reason to stop.
+
+Human chat, manual **Run now**, Slack, peer and delegated child turns cannot
+use this permission. General schedule creation, editing and activation retain
+their existing human approval rules. Completion rechecks the current bot,
+requester, payer, selected resources and exact schedule revision/generation;
+an owner edit or revocation fences an older occurrence.
+
+The retirement and native effect receipt commit together through the canonical
+writer. An occurrence has one durable completion result, so subsequent tool
+calls cannot retire it twice. A later owner edit invalidates replay of that
+result. Pending Temporal reconciliation uses the existing dispatcher; scheduler
+unavailability does not undo the committed admission fence. No schema or new
+scheduler is introduced. The versioned SDK capability keeps older Temporal
+histories on their original tool catalog.
+
+## Private schedules
+
+The definition's `visibility` is fixed at creation. Existing definitions and
+Settings-created definitions default to `shared`; choose **Private** in Settings
+for a personal schedule. Agent creation takes its visibility from the current
+persisted chat, regardless of the model's requested default. Private definitions,
+previews, history and resulting chats are visible only to their owner, including
+when another viewer is an administrator. Agent reads and mutations require the
+chat and definition to have matching visibility.
+
+Private automations support calendar triggers. Event sources and webhooks remain
+shared-only. A private run can recall its owner's private memory, but cannot
+write personal memory or gain general automation-management authority.
+
+For new-chat runs, private schedules store exact `connection_ids`. Agent creation
+captures the source chat's selected accounts; Settings lets the owner select
+authorized accounts explicitly. Personal Slack reads and personal MCP connections
+are supported, with current authorization checked again on execution and resume.
+Provider-name `plugins` are rejected for private definitions. Existing-chat runs
+use that chat's selected accounts and require review after a selection changes.
+
+Provision `2026-11-21-private-automations-v24` before starting this version. The
+additive nullable column records each scheduled turn's original visibility;
+old NULL rows retain shared authority. Historical schema receipts and unchanged
+shared-definition digests remain intact. Native protocol revision 8 requires
+coordinated adoption by the API, worker, broker and coordinator. Older runtimes
+do not enforce private automation access: do not downgrade or serve these rows
+through an older runtime while private definitions or turns remain.
 
 ## Assembly
 
@@ -53,6 +105,20 @@ the existing coordinator dispatcher. The exported lists include schedule sync,
 calendar admission, event admission, and the factual pre-body-refusal activity.
 There is no new process timer or model loop.
 
+`product_automations.py` owns authorized definition commands, operation receipts,
+and atomic occurrence admission. Its internal `ProductAutomationSync` module in
+`product_automation_sync.py` owns pending schedule dispatch and reconciliation:
+the per-automation remote-operation lock, confirmed legacy pauses, durable
+schedule IDs before remote creation, generation convergence, stale schedule
+deletion, and remote readback before marking an intent ready.
+
+Synchronization uses the command module's canonical row reader and writer fence.
+It retains the injected Temporal client seam used by the deterministic failure
+adapter and the local Temporal tests. A committed mutation still succeeds when
+dispatch is unavailable; the existing coordinator recovers pending intent.
+Workflow/activity names, arguments, registrations and declarations remain in
+`product_automations.py` so this separation does not change replay contracts.
+
 `Database.admit_automation(..., connections=...)` must preserve the caller's
 transaction. `Database.resolve_grants` must pass `db=db` to
 `product_connections.resolve_grants`. Source reads during canonical admission
@@ -70,7 +136,7 @@ The fixed EffectReceipts mutation allowlist must contain:
 }
 ```
 
-The direct tools require a current individual requester, a persisted shared
+The direct tools require a current individual requester, a persisted matching-visibility
 direct chat and the trusted root run identity. Shared-password authentication
 does not authorize these tools. The original explicit local-preview exception
 is retained. Scoped tools recheck the persisted occurrence or human-turn grant;
@@ -81,7 +147,7 @@ Verified mapped Slack direct chats use
 management interactions. The raw Slack scope, original turn authority and effect
 identity remain intact. Operation ownership and explicit enable/migrate capture
 the canonical individual owner. Scheduled admissions never call that resolver.
-Freshness, ambiguity, disabled owners, delegated work and persisted private
+Freshness, ambiguity, disabled owners, delegated work and persisted chat
 visibility are checked before mutation and again after asynchronous work.
 
 Native credential/approval resumptions have no new user Message. Management and
@@ -111,14 +177,14 @@ canonical product Origin and `X-CSRF-Token` checks.
 
 | Route | Request or result |
 | --- | --- |
-| `GET /` | `automations`, `next_offset`, `event_choices`, `source`, `migration`, `capabilities`; shared library rows include `owner_id` and `owned` |
+| `GET /` | `automations`, `next_offset`, `event_choices`, `source`, `migration`, `capabilities`; visible library rows include `owner_id`, `owned` and `visibility`; private rows are owner-only |
 | `GET /{id}/preview` | Full canonical `definition`, revision, native generation/sync state, blockers and per-action capabilities |
 | `POST /` | `{revision: 0, request_key, definition}`; saves paused |
 | `PUT /{id}` | `{revision, request_key, definition}`; saves paused |
 | `POST /{id}/migrate` | `{revision, request_key, activate: false}`; explicit opt-in |
 | `POST /{id}/enable`, `/pause`, `/retire` | `{revision, request_key}` |
 | `POST /{id}/run` | `{revision, request_key}`; 202 with native session/turn IDs; does not enable recurring execution |
-| `GET /{id}/history` | `history`, `next_cursor`, `untrusted_reference`; actual native/source status with private/deleted sessions excluded |
+| `GET /{id}/history` | `history`, `next_cursor`, `untrusted_reference`; actual native/source status, including the owner's private scheduled chats; deleted or unauthorized sessions excluded |
 | `GET /{id}/webhook` | Receiver readiness, provider URLs/examples and actual delivery metadata; no secrets |
 | `POST /{id}/webhook` | `{revision, request_key, provider, secret?}`; configures canonical receiver, increments revision and pauses |
 | `POST /{id}/test-event` | `{provider, event_header?, payload}`; returns match/context and `started: false` |
@@ -149,6 +215,21 @@ Calendar behavior reuses `Timing.spec()` for hourly, daily, weekdays, weekly,
 cron, once and IANA timezones. Temporal owns overlap and catch-up. Once receipts
 use the original product's exact occurrence key. A consumed once schedule is
 not reset during reconciliation.
+
+Calendar triggers can set optional `start_at` and `end_at` bounds. Each must be
+an exact instant with a timezone; the canonical model normalizes them to UTC,
+rejects an end at or before the start, and rejects a one-time run outside its
+window. The editor labels these inputs and summaries in UTC, independently of
+the recurrence's IANA timezone. All six calendar types use Temporal's
+`ScheduleSpec.start_at` and `end_at`, including its inclusive endpoints.
+
+Admission checks both the occurrence's scheduled timestamp and the current
+time. Delivery before the window or after its deadline receives a durable
+`skipped` receipt. Work already admitted continues, and explicit **Run now**
+remains a separate manual action. Expiry stops future scheduled admissions;
+it does not retire or delete the automation. Schedules without bounds keep
+their original definition and scoped-edit fingerprints, so existing receipts
+remain replayable. This does not grant bots new self-management permissions.
 
 Each occurrence holds the canonical writer lock and verifies source ownership,
 revision, digest, generation, intent and the saved original grant. It resolves

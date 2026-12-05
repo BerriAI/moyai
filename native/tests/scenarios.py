@@ -130,6 +130,27 @@ def integration_model(scenario: str, *, gates: tuple[asyncio.Event, asyncio.Even
             })]
         elif scenario == "stream":
             calls = [("delegate_task", {"agent_name": "self", "task": "Return the phrase native-child-result."})]
+        elif scenario == "shared_file":
+            loader = next(tool for tool in info.function_tools if tool.name == "load_capability")
+            key = next(iter(loader.parameters_json_schema["properties"]))
+            calls = [("load_capability", {key: "coding"})]
+            editing = "Finish the existing draft" in prompts
+            if editing:
+                assert "Draft saved." in [part.content for message in messages for part in message.parts
+                                          if isinstance(part, TextPart)]
+                if "read_file" in completed:
+                    assert any("Draft from contributor" in str(part.content)
+                               for message in messages for part in message.parts
+                               if isinstance(part, ToolReturnPart) and part.tool_name == "read_file")
+                calls.extend([
+                    ("read_file", {"path": "draft.txt"}),
+                    ("edit_file", {"path": "draft.txt", "old_text": "Draft from contributor", "new_text": "Reviewed draft"}),
+                ])
+            else:
+                calls.append(("write_file", {"path": "draft.txt", "content": "Draft from contributor\n"}))
+            calls.append(("save_artifact", {"path": "draft.txt"}))
+            if "save_artifact" in completed:
+                return ModelResponse(parts=[TextPart("Review saved." if editing else "Draft saved.")])
         elif scenario in {"tools", "workspace"}:
             loader = next(tool for tool in info.function_tools if tool.name == "load_capability")
             loader_key = next(iter(loader.parameters_json_schema["properties"]))
