@@ -18,6 +18,8 @@ Bot schedule approval cards reuse the pure calendar formatter from
 `automations/automation-helpers.js`; they do not load the automation editor.
 Their summaries come from the generated backend contract, and the existing SDK
 approval identity and decision controls remain unchanged.
+Pending bot account requests use the `BotAccountRequest` component from `bots`.
+It owns the account picker and submits the requester's grant or decline decision.
 
 `tests/messages` exercises composer feedback and skill mention interfaces.
 Rendering, focus, uploads, permissions and streaming remain covered by the

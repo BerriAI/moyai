@@ -36,7 +36,7 @@ def workspace_attributes(reference: dict[str, Any] | None) -> dict[str, str]:
     return {
         "pydantic_ai.workspace.provider": str(reference["provider"]),
         "pydantic_ai.workspace.id": str(reference["id"]),
-    } if reference and reference.get("provider") in {"modal", "lambda", "local"} else {}
+    } if reference and reference.get("provider") in {"modal", "lambda", "kubernetes", "local"} else {}
 
 
 def failure(span: Span, error: BaseException) -> None:

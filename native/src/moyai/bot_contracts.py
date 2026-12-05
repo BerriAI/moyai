@@ -23,12 +23,15 @@ class BotPermissions(BotOutput):
     can_share: bool = False
 
 
-class BotCreate(BotInput):
-    request_key: str = Field(min_length=1, max_length=100)
+class BotDefinition(BotInput):
     name: str = Field(min_length=1, max_length=100)
     description: str = Field(default="", max_length=1000)
     avatar: BotAvatar = "moyai"
     instructions: str = Field(default="", max_length=32000)
+
+
+class BotCreate(BotDefinition):
+    request_key: str = Field(min_length=1, max_length=100)
 
 
 class BotEdit(BotInput):
@@ -67,6 +70,7 @@ class BotSummary(BotOutput):
     can_archive: bool
     can_manage_usage: bool = False
     can_delete: bool = False
+    conversation_scope: Literal["audience", "bot"] = "audience"
     shared: bool
     created_at: str
     updated_at: str
@@ -146,8 +150,20 @@ class BotModelsEdit(BotInput):
     child_model: str | None = Field(max_length=200)
 
 
+class BotAutomationPolicyView(BotOutput):
+    bot_id: str
+    revision: int
+    auto_approve: bool
+
+
+class BotAutomationPolicyEdit(BotInput):
+    revision: int = Field(ge=1)
+    auto_approve: bool
+
+
 class BotMemoryFiles(BotOutput):
     scope_id: str
+    memory_scope: Literal["audience", "bot"]
     paths: list[str]
     truncated: bool
     can_delete: bool
@@ -210,14 +226,17 @@ class BotMemberRemove(BotInput):
     user_id: str = Field(min_length=1, max_length=512)
 
 
-class BotConnectionAdd(BotInput):
+class BotPersonalConnectionGrant(BotInput):
     revision: int = Field(ge=1)
     connection_id: str = Field(min_length=1, max_length=36)
     connection_revision: int = Field(ge=1)
+    acknowledge_access: bool = False
+
+
+class BotConnectionAdd(BotPersonalConnectionGrant):
     read_only: bool = True
     require_approval: bool = True
     allowed_tools: list[str] | None = Field(default=None, max_length=200)
-    acknowledge_access: bool = False
     slack_allowed: bool = False
 
     @model_validator(mode="after")
@@ -237,6 +256,7 @@ class BotConnectionRevoke(BotInput):
 class BotConnectionAccess(BotOutput):
     id: str
     bot_id: str
+    bot_name: str | None = None
     connection_id: str
     name: str
     kind: str
@@ -257,6 +277,8 @@ class BotConnections(BotOutput):
     bot_id: str
     revision: int
     can_add: bool
+    can_give_personal: bool
+    personal_connection_kinds: list[str]
     items: list[BotConnectionAccess]
 
 

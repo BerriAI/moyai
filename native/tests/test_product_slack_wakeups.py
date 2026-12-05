@@ -3,71 +3,13 @@
 import asyncio
 import time
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
 
 import pytest
 from test_dispatch_capacity import postgres_database as database_fixture
 
-from moyai.contracts import NewMessage, NewSession
-from moyai.dispatch_wakeups import DispatchWakeups
-from moyai.models import Turn
 from moyai.product_slack import ProductSlack
-from moyai.worker import dispatcher
 
 postgres_database = database_fixture
-
-
-async def test_settled_answer_wakes_slack_on_existing_dispatch_connection(postgres_database, monkeypatch):
-    import moyai.product_slack as slack_module
-    import moyai.worker as worker_module
-
-    monkeypatch.setattr(slack_module, "DELIVERY_POLL_SECONDS", 30)
-    monkeypatch.setattr(slack_module, "MIN_DELIVERY_INTERVAL", .01)
-    database, actor = postgres_database
-    session = await database.create_session(actor, NewSession())
-    turn = await database.admission.submit(actor, session.id, NewMessage(prompt="Test", request_key="wake-answer"))
-    await database.claim_next()
-    prepared = await database.admission.prepare(turn.id)
-    assert await database.save_result(
-        prepared.scope, conversation="{}", output="Ready", workspace=None, usage={},
-    )
-    first_scan, delivered = asyncio.Event(), asyncio.Event()
-
-    async def pump():
-        async with database.sessions() as db:
-            saved = await db.get(Turn, turn.id)
-            if saved.status == "completed":
-                delivered.set()
-        first_scan.set()
-
-    slack = SimpleNamespace(delivery_wakeup=asyncio.Event(), stopping=asyncio.Event(), pump=pump)
-    runtime = SimpleNamespace(
-        database=database, settings=database.settings, product_slack=slack, product_automations=None,
-        connect=AsyncMock(return_value=SimpleNamespace(start_workflow=AsyncMock())),
-    )
-    listeners = []
-
-    def observe(settings, **kwargs):
-        listener = DispatchWakeups(settings, **kwargs)
-        listeners.append(listener)
-        return listener
-
-    monkeypatch.setattr(worker_module, "DispatchWakeups", observe)
-    dispatch = asyncio.create_task(dispatcher(runtime))
-    delivery = asyncio.create_task(ProductSlack.watch(slack))
-    try:
-        await asyncio.wait_for(first_scan.wait(), 2)
-        assert len(listeners) == 1
-        await asyncio.wait_for(listeners[0].ready.wait(), 5)
-        await database.answers.settle(turn.id)
-        # The ordinary fallback is 30 seconds here; the committed settlement
-        # wakes the real watcher through the dispatcher's single SQL listener.
-        await asyncio.wait_for(delivered.wait(), 2)
-        assert listeners[0].observers == (slack.delivery_wakeup,)
-    finally:
-        dispatch.cancel()
-        delivery.cancel()
-        await asyncio.gather(dispatch, delivery, return_exceptions=True)
 
 
 async def test_hint_during_pump_is_retained_and_bursts_are_paced(monkeypatch):

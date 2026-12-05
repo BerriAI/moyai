@@ -3,13 +3,13 @@ import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
-import { createBot, type BotCreate } from "../generated/api"
+import { createBot, copyPublicBotTemplate, type BotCreate } from "../generated/api"
 import { useBotWrite } from "./bot-state"
 
 export type BotCreationDefaults = Required<Pick<BotCreate, "name" | "description" | "instructions" | "avatar">>
 
-export function CreateBotDialog({ children, initial }: {
-  children: ReactNode; initial?: BotCreationDefaults
+export function CreateBotDialog({ children, initial, publicToken }: {
+  children: ReactNode; initial?: BotCreationDefaults; publicToken?: string
 }) {
   const [open, setOpen] = useState(false)
   return <Dialog open={open} onOpenChange={setOpen}>
@@ -19,12 +19,12 @@ export function CreateBotDialog({ children, initial }: {
         {initial ? "Review and edit your copy of these instructions. Your bot starts private, with no accounts, secrets or saved memory."
           : "Your bot starts private. Give it a clear purpose and share it later."}
       </DialogDescription></DialogHeader>
-      {open && <CreateBotForm onClose={() => setOpen(false)} initial={initial} />}
+      {open && <CreateBotForm onClose={() => setOpen(false)} initial={initial} publicToken={publicToken} />}
     </DialogContent>
   </Dialog>
 }
 
-function CreateBotForm({ onClose, initial }: { onClose: () => void; initial?: BotCreationDefaults }) {
+function CreateBotForm({ onClose, initial, publicToken }: { onClose: () => void; initial?: BotCreationDefaults; publicToken?: string }) {
   const [draft, setDraft] = useState<BotCreate>(() => ({
     request_key: crypto.randomUUID(), name: initial?.name ?? "", description: initial?.description ?? "",
     instructions: initial?.instructions ?? "", avatar: initial?.avatar ?? "moyai",
@@ -32,7 +32,8 @@ function CreateBotForm({ onClose, initial }: { onClose: () => void; initial?: Bo
   const write = useBotWrite(), id = useId()
   return <form onSubmit={event => {
     event.preventDefault()
-    void write.run(() => createBot({ body: draft }), ({ data }) => { onClose(); location.hash = `bots/${data.bot.id}/chat` })
+    void write.run(() => publicToken ? copyPublicBotTemplate({ body: { ...draft, token: publicToken } }) : createBot({ body: draft }),
+      ({ data }) => { onClose(); location.hash = `bots/${data.bot.id}/chat` })
   }}>
     <div className="ns-fields">
       <div className="ns-field"><label htmlFor={`${id}-name`}>Name</label><Input id={`${id}-name`} autoFocus required maxLength={100} placeholder="Release helper" value={draft.name} onChange={e => setDraft({ ...draft, name: e.target.value })} /></div>

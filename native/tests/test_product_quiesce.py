@@ -185,6 +185,57 @@ async def test_broker_planned_drain_finishes_request_and_followup_cleanup():
     assert events == ["response", "receipt", "release-leader"]
 
 
+@pytest.mark.parametrize("planned", [True, False])
+async def test_broker_owns_detached_publication_after_http_consumer_exits(planned):
+    from app.broker_ownership import BrokerRequests
+
+    from moyai.product_inference import ProductInferenceService
+
+    life = role("broker")
+    entered, release = asyncio.Event(), asyncio.Event()
+    events = []
+    # No inference or provider is substituted here: exercise the real shared
+    # response registry and role drain with publication deliberately held.
+    inference = ProductInferenceService(None, None, None, objects=object())
+    slots = SimpleNamespace(_maintenance=set(), check=lambda: None)
+
+    class Maintenance:
+        task = None
+        owned = True
+
+        async def close(self):
+            self.owned = False
+            events.append("release-leader")
+
+    async def publish():
+        entered.set()
+        try:
+            await release.wait()
+            events.append("published")
+        finally:
+            events.append("cleanup")
+
+    life.broker = BrokerRequests(
+        SimpleNamespace(database=SimpleNamespace(check_owner=lambda: None)),
+        slots, Maintenance(), background_tasks=inference.responses,
+    )
+    producer = inference.track_response(asyncio.create_task(publish()))
+    await entered.wait()
+    assert not life.quiescence.requests and not life.broker.tasks
+    if planned:
+        life.quiescence.begin(life.quiescence.identity(), "sealed-release")
+        await asyncio.sleep(0)
+        assert life.quiescence.state == "quiescing" and not producer.cancelled()
+        release.set()
+        await life.quiescence.close()
+        assert life.quiescence.state == "drained"
+        assert events == ["published", "cleanup", "release-leader"]
+    else:
+        await life.broker.drain()
+        assert producer.cancelled() and events == ["cleanup"]
+    assert not inference.responses
+
+
 async def test_coordinator_keeps_singleton_until_accepted_background_operation_finishes():
     from app.coordinator_handoff import CoordinatorHandoff, coordinator_owner
 

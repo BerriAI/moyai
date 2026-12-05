@@ -24,7 +24,11 @@ from pathlib import Path
 WIDTH, HEIGHT = 1280, 800
 DISPLAY = ":99"
 STATE = Path("/tmp/moyai-native-desktop")
-ENV = {**os.environ, "DISPLAY": DISPLAY, "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/moyai-dbus",
+# Native apps launched independently must use the same bus as this helper.
+DBUS_SOCKET = Path(os.environ.get(
+    "DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/moyai-dbus",
+).removeprefix("unix:path="))
+ENV = {**os.environ, "DISPLAY": DISPLAY, "DBUS_SESSION_BUS_ADDRESS": f"unix:path={DBUS_SOCKET}",
        "XDG_RUNTIME_DIR": "/tmp/moyai-xdg", "NO_AT_BRIDGE": "0", "GTK_A11Y": "always"}
 KEYS = {
     "Enter": "Return", "Tab": "Tab", "Escape": "Escape", "Backspace": "BackSpace",
@@ -65,6 +69,17 @@ def browser(url="about:blank"):
                   "--remote-debugging-address=127.0.0.1", "--remote-debugging-port=9222",
                   "--restore-last-session",
                   "--window-position=0,0", f"--window-size={WIDTH},{HEIGHT - 32}", url)
+
+
+def wait_for_browser(probe, deadline, process=None):
+    """Wait for the original Chromium launch; never open a second profile on timeout."""
+    while time.time() < deadline:
+        if value := probe():
+            return value
+        if process is not None and process.poll() not in (None, 0):
+            raise RuntimeError("Chromium exited before it was ready.")
+        time.sleep(min(.25, max(0, deadline - time.time())))
+    raise TimeoutError("Chromium did not become ready before the startup deadline.")
 
 
 def terminal():
@@ -238,10 +253,10 @@ def start(deadline):
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
                 probe.settimeout(1)
-                probe.connect("/run/moyai-dbus")
+                probe.connect(str(DBUS_SOCKET))
         except (FileNotFoundError, ConnectionRefusedError):
             # A filesystem checkpoint can retain the socket after its daemon dies.
-            Path("/run/moyai-dbus").unlink(missing_ok=True)
+            DBUS_SOCKET.unlink(missing_ok=True)
             subprocess.run(["dbus-daemon", "--session", "--address=" + ENV["DBUS_SESSION_BUS_ADDRESS"],
                             "--fork", "--nopidfile"], env=ENV, check=True, timeout=remaining(deadline, 10))
     ensure_process("openbox", "openbox", "--sm-disable")
@@ -286,17 +301,14 @@ def start(deadline):
                         raise RuntimeError("The existing browser did not close for its update.")
             except (FileNotFoundError, ProcessLookupError):
                 pass
+    # The first launch from a Lambda image may fault in browser binaries long
+    # after X is ready. Both probes share one budget within the caller's fence.
+    browser_deadline = min(deadline, time.time() + 120)
+    process = None
     existing = windows()
     if not existing:
-        browser()
-        for _ in range(100):
-            remaining(deadline, 1)
-            existing = windows()
-            if existing:
-                break
-            time.sleep(.1)
-        else:
-            raise RuntimeError("The browser did not open.")
+        process = browser()
+        existing = wait_for_browser(windows, browser_deadline, process)
     # A recovered browser can already be visible while its new window manager
     # is still starting. Wait for activation instead of failing that recovery.
     for _ in range(50):
@@ -307,13 +319,7 @@ def start(deadline):
         time.sleep(.1)
     else:
         raise RuntimeError("The desktop window manager did not start.")
-    for _ in range(100):
-        remaining(deadline, 1)
-        if browser_runtime.endpoint_alive():
-            break
-        time.sleep(.1)
-    else:
-        raise RuntimeError("The shared browser did not start.")
+    wait_for_browser(browser_runtime.endpoint_alive, browser_deadline, process)
     streaming(deadline)
 
 

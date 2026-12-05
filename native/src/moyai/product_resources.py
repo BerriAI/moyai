@@ -45,6 +45,7 @@ class ProductResources:
         )
         from app.blob_storage import ObjectStorage
         from app.google_sso import GoogleSignIn
+        from app.oidc_sso import OIDCSignIn
         from app.okta_sso import OktaSignIn
         from app.security import Security
         from app.user_roles import UserRoles
@@ -57,6 +58,7 @@ class ProductResources:
         self.security = Security(settings, self.roles)
         self.google = GoogleSignIn(settings, self.security, self.store_proxy)
         self.okta = OktaSignIn(settings, self.security, self.store_proxy)
+        self.entra = OIDCSignIn(settings, self.security, self.store_proxy, "entra")
         self.identity = ProductIdentityAdapter(
             settings, self.engine, native_engine=self.native_engine,
             allow_shared_identities=True,

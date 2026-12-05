@@ -3,7 +3,6 @@
 from types import SimpleNamespace
 
 import pytest
-from test_product_deployment import configured
 from test_product_deployment import environment as environment_fixture
 
 environment = environment_fixture
@@ -36,7 +35,7 @@ def test_native_owner_loss_exit_status_after_server_cleanup(environment, monkeyp
     monkeypatch.setattr(product_start, "check_runtime_dependencies", dict)
     if entrypoint == "docker":
         environment["MOYAI_PRODUCT_LOCAL_REHEARSAL"] = "true"
-        monkeypatch.setattr(product_start, "load_product_config", lambda: configured(environment))
+        monkeypatch.setattr(product_start.os, "environ", environment)
         monkeypatch.setattr(uvicorn, "Server", Server)
         call = lambda: product_start.main(["serve"])
     else:

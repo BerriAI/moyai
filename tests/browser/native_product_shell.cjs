@@ -731,7 +731,7 @@ test('sign-out clears a held inventory before the next authenticated inventory a
   let releaseNew;state.inventoryHolds={active:new Promise(resolve=>{releaseNew=resolve;})};t.after(()=>releaseNew());
   state.inventoryByView={active:{sessions:[{...session('new-account'),source:'native',title:'Current account inventory'}],has_more:false}};
   releaseOld();
-  await page.getByLabel('Workspace password',{exact:true}).fill('fixture-only');
+  await page.getByLabel('Password',{exact:true}).fill('fixture-only');
   await page.getByRole('button',{name:'Sign in',exact:true}).click();
   const rail=page.getByRole('navigation',{name:'Conversations',exact:true});
   await rail.getByText('Loading sessions…',{exact:true}).first().waitFor();
@@ -2444,7 +2444,7 @@ test('access revocation removes transcript, draft and panel state before reautho
 
 test('capability-driven product/standalone login and shared session admission',async t=>{
   reset({signedIn:false,individual:false});const page=await pageFor(t,'');await page.getByRole('button',{name:'Continue with Google'}).waitFor();
-  assert.equal(await page.getByLabel('Username',{exact:true}).count(),0);await page.getByLabel('Workspace password',{exact:true}).fill('synthetic-password');await page.getByRole('button',{name:'Sign in',exact:true}).click();
+  assert.equal(await page.getByLabel('Username',{exact:true}).count(),1);await page.getByLabel('Password',{exact:true}).fill('synthetic-password');await page.getByRole('button',{name:'Sign in',exact:true}).click();
   const privateChoice=page.getByRole('button',{name:'Private session',exact:true});await privateChoice.waitFor();assert.equal(await privateChoice.isEnabled(),false);assert.equal(await privateChoice.getAttribute('aria-pressed'),'false');
   await page.getByRole('textbox',{name:'Message Moyai'}).fill('A shared task');await page.getByRole('button',{name:'Send message',exact:true}).click();
   await waitFor(()=>state.requests.some(req=>req.path==='/api/sessions'&&req.method==='POST'));assert.equal(state.requests.find(req=>req.path==='/api/sessions'&&req.method==='POST').body.visibility,'shared');

@@ -22,12 +22,36 @@ Build from the current checkout:
 uv run python scripts/lambda_image.py --create \
   --region us-east-1 --bucket YOUR_PRIVATE_BUCKET \
   --name moyai-native-workspace \
+  --architecture amd64 --distribution ubuntu --user nonroot \
   --build-role-arn arn:aws:iam::123456789012:role/MicrovmBuildRole
 ```
 
-Without `--create`, this only packages the guest. The package selects ARM64 and
-at least 8 GiB memory. The image includes the native coding/browser tools, Skills
-and desktop scripts. Wait for `GetMicrovmImageVersion` to report `SUCCESSFUL` and
+Without `--create`, this only packages the guest. `--architecture` accepts `arm64`
+(AWS `ARM_64`, the default) or `amd64` (AWS `X86_64`). Builds request AWS managed
+base-image version 4 (x86 requires version 3 or later) in the selected account/region;
+architecture belongs to each immutable image version, independently of the
+Moyai application host. Both choices request at least 8 GiB memory.
+
+New CLI builds default to digest-pinned Ubuntu 24.04 and `--user nonroot`.
+Use `--user root` when the task needs `apt-get` or system-wide installations.
+`--distribution debian` remains available. Both distributions use the same
+Dockerfile, pinned Node installer, browser tools, Skills and checkpoint code;
+the Kubernetes packager also consumes that shared build context.
+
+Non-root images run **both the command transport and commands** as UID/GID 10001,
+without sudo, with Linux `no_new_privs` enabled. They can install user/project
+packages and persist `/workspace` and `/home/moyai`; system files and temporary
+files outside those directories are not checkpointed. Root images preserve
+the existing whole-filesystem checkpoint behavior, including system packages.
+Root is confined to the MicroVM and does not request `additionalOsCapabilities=ALL`.
+The worker discovers port 80 (root) or 8080 (non-root) from the pinned image's hooks,
+including when resuming an older session.
+
+Permission mode is fixed in the image, not a model-controlled command setting.
+Build/select a different named image for another mode. Existing sessions and
+checkpoints keep their original image and permissions; an application upgrade
+does not convert them. Deploy this application revision before selecting new
+non-root images. Wait for `GetMicrovmImageVersion` to report `SUCCESSFUL` and
 configure the explicit version:
 
 ```dotenv
@@ -144,14 +168,14 @@ authenticated desktop snapshot/actions.
 
 Lambda MicroVMs host the untrusted computers. The trusted Moyai application still
 needs a continuously running API, coordinator, broker and Temporal worker. The
-simplest single-host installation uses the Docker split bundle on EC2. An existing
+simplest single-host installation uses the Docker bundle on EC2. An existing
 EKS installation can use the same Lambda settings through the Helm chart's
 `config` and runtime Secret. Neither path needs a Firecracker host or a Lambda
 function wrapper.
 
 | Component | AWS deployment |
 | --- | --- |
-| Application | One EC2 host running the split Docker bundle, or the published Helm chart on EKS |
+| Application | One EC2 host running the Docker bundle, or the published Helm chart on EKS |
 | HTTPS | ALB + ACM certificate + DNS; preserve Host and allow streaming/WebSockets |
 | Durable application data | PostgreSQL (normally RDS) and private S3 object prefixes |
 | Durable execution | Existing Temporal service, or bundled Temporal with persistent storage for an evaluation |
@@ -206,7 +230,6 @@ through your secret manager or private environment, then configure:
 
 ```sh
 export MOYAI_INSTALLATION_ID=moyai
-export MOYAI_INSTALL_TOPOLOGY=split
 export MOYAI_PUBLIC_URL=https://moyai.example.com
 # A remote ALB needs the proxy bound to a reachable interface, protected by its SG.
 export MOYAI_BIND_ADDRESS=0.0.0.0
@@ -226,7 +249,7 @@ export SLACK_SESSION_USERS=YOUR_SLACK_USER_ID
 export GOOGLE_ALLOWED_DOMAINS=example.com
 # Also supply MOYAI_DATABASE_URL, LITELLM_API_BASE, LITELLM_API_KEY, AGENT_MODEL,
 # SLACK_CLIENT_ID, SLACK_CLIENT_SECRET, and SLACK_SIGNING_SECRET privately.
-sh moyai.sh configure --from-env --secrets-from-env --topology split --temporal bundled
+sh moyai.sh configure --from-env --secrets-from-env --temporal bundled
 sh moyai.sh up
 sh moyai.sh check
 sh moyai.sh status

@@ -127,3 +127,17 @@ def test_default_does_not_expose_a_separate_listener():
 def test_unsafe_or_incompatible_broker_chart_urls_are_rejected(url):
     with pytest.raises(subprocess.CalledProcessError):
         render('bundled', 'test', '--set-string', 'brokerUrl=' + url)
+
+
+def test_entra_identifiers_and_runtime_secret_reach_the_api():
+    from uuid import uuid4
+
+    tenant, client = str(uuid4()), str(uuid4())
+    objects = render('bundled', 'test', '--set-string', 'config.ENTRA_TENANT_ID=' + tenant,
+                     '--set-string', 'config.ENTRA_CLIENT_ID=' + client, '--set-string', 'runtimeSecret=entra-test')
+    config = named(objects, 'ConfigMap', 'test-moyai-config')['data']
+    assert (config['ENTRA_TENANT_ID'], config['ENTRA_CLIENT_ID']) == (tenant, client)
+    assert 'ENTRA_CLIENT_SECRET' not in config
+    pod = named(objects, 'Deployment', 'test-moyai')['spec']['template']['spec']
+    api = next(container for container in pod['containers'] if container['name'] == 'api')
+    assert {'secretRef': {'name': 'entra-test'}} in api['envFrom']

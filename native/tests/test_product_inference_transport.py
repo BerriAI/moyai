@@ -139,8 +139,9 @@ async def test_broker_reuses_socket_without_cookies_or_cached_credentials(infere
         rows = await fixtures.requests(ctx)
         assert len(rows) == 3 and len({row.key_hash for row in rows}) == 3
         assert all(row.status == "completed" for row in rows)
-        denied = await signed_call(ctx, caller, "pooled-2")
-        assert denied.status_code == 409 and len(wire.requests) == 3
+        recovered = await signed_call(ctx, caller, "pooled-2")
+        assert recovered.status_code == 200 and recovered.content == response.content
+        assert len(wire.requests) == 3
         await ctx.service.close()
         assert owner.closed and ctx.service.upstream is None
         with pytest.raises(InferenceAdmissionError, match="not running"):
@@ -235,3 +236,29 @@ async def test_shutdown_cancels_and_settles_response_before_pool_and_slots_close
         assert ctx.service.slots is None and not ctx.service.active
         assert (await fixtures.requests(ctx))[0].status == "unknown"
         await ctx.service.close()
+
+
+async def test_broker_finishes_admitted_response_after_consumer_disconnect(inference):
+    ctx = inference
+    app = FastAPI()
+    app.include_router(product_inference_routes(ctx.service))
+    async with gateway(ctx) as wire, httpx.AsyncClient(transport=httpx.ASGITransport(app=app)) as caller:
+        wire.hold_body.clear()
+        consumer = asyncio.create_task(signed_call(ctx, caller, "lost-consumer"))
+        async with asyncio.timeout(10):
+            while not wire.requests:
+                await asyncio.sleep(0.01)
+        consumer.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await consumer
+        # The caller owns its queue, not the already-admitted provider operation.
+        assert ctx.service.responses
+        wire.hold_body.set()
+        async with asyncio.timeout(10):
+            while ctx.service.responses:
+                await asyncio.sleep(0.01)
+        row, = await fixtures.requests(ctx)
+        assert row.status == "completed" and row.result_object
+        recovered = await signed_call(ctx, caller, "lost-consumer")
+        assert recovered.status_code == 200 and recovered.json()["status"] == "completed"
+        assert len(wire.requests) == 1 and ctx.service.slots.active == 0

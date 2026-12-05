@@ -17,6 +17,12 @@ import sys
 from pathlib import Path
 
 
+# Two-integer PostgreSQL advisory key: this class and the canonical schema OID.
+# Distributed owners share it; standalone/migration/checkpoint owners exclude them.
+# Keep this cross-release protocol value stable for already deployed owners.
+RUNTIME_LOCK_CLASS = 726940
+
+
 class DatabaseError(RuntimeError):
     """Safe to report without SQL, parameters, or connection credentials."""
 
@@ -238,8 +244,8 @@ class PostgresConnection:
         if self.owner_pid is None:
             self.owner_checked = True
             return
-        owned = self.raw.execute('''SELECT 1 FROM pg_locks WHERE locktype='advisory'
-            AND pid=%s AND classid=726940 AND objid=%s::regnamespace::oid
+        owned = self.raw.execute(f'''SELECT 1 FROM pg_locks WHERE locktype='advisory'
+            AND pid=%s AND classid={RUNTIME_LOCK_CLASS} AND objid=%s::regnamespace::oid
             AND objsubid=2 AND granted''', (self.owner_pid, self.schema)).fetchone()
         if not owned:
             raise DatabaseError('Postgres ownership was lost. Restart this application process.')
@@ -401,7 +407,9 @@ class PostgresDatabase:
                 raise DatabaseError('Postgres schema is not an initialized Moyai database. Import a verified copy; empty initialization requires MOYAI_DATABASE_INITIALIZE=true.')
             if application_instance:
                 function = 'pg_try_advisory_lock' if runtime_role == 'standalone' else 'pg_try_advisory_lock_shared'
-                locked = self.owner.execute(f'SELECT {function}(726940, %s::regnamespace::oid::int)', (schema,)).fetchone()[0]
+                locked = self.owner.execute(
+                    f'SELECT {function}({RUNTIME_LOCK_CLASS}, %s::regnamespace::oid::int)', (schema,),
+                ).fetchone()[0]
                 if not locked:
                     raise DatabaseError('Another Moyai instance owns this Postgres schema. Keep a single application instance.')
                 compatible_coordinator = (runtime_role == 'coordinator' and self.coordinator_handoff
@@ -566,7 +574,7 @@ class PostgresDatabase:
                 # Upgrade our shared runtime lock without waiting. This both
                 # proves old workers/brokers have exited and prevents new ones
                 # from joining while the replacement constructs its schema.
-                if not self.owner.execute('SELECT pg_try_advisory_lock(726940, %s::regnamespace::oid::int)',
+                if not self.owner.execute(f'SELECT pg_try_advisory_lock({RUNTIME_LOCK_CLASS}, %s::regnamespace::oid::int)',
                                           (self.schema,)).fetchone()[0]:
                     raise DatabaseError('Drain and stop other runtime owners before changing the shared runtime configuration.')
                 self.startup_exclusive = True
@@ -690,7 +698,9 @@ class PostgresDatabase:
                 self.coordinator_policy = coordinator_fingerprint(settings)
         finally:
             if self.startup_exclusive:
-                self.owner.execute('SELECT pg_advisory_unlock(726940, %s::regnamespace::oid::int)', (self.schema,))
+                self.owner.execute(
+                    f'SELECT pg_advisory_unlock({RUNTIME_LOCK_CLASS}, %s::regnamespace::oid::int)', (self.schema,),
+                )
                 self.startup_exclusive = False
 
     def acquire_lease(self, name, token, ttl):

@@ -1,0 +1,28 @@
+# Root scheduling stays app-only. Empty dependency scheduling inherits nothing.
+commonLabels:
+  example.com/team: platform
+application:
+  labels:
+    example.com/workload: application
+nodeSelector:
+  example.com/pool: application
+tolerations:
+  - key: example.com/dedicated
+    operator: Equal
+    value: application
+    effect: NoSchedule
+affinity: {}
+temporal:
+  labels:
+    example.com/workload: temporal
+  nodeSelector:
+    example.com/pool: temporal
+  tolerations: []
+  affinity: {}
+postgresql:
+  labels:
+    example.com/workload: postgres
+  nodeSelector:
+    example.com/pool: database
+  tolerations: []
+  affinity: {}

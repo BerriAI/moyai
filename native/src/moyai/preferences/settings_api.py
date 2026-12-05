@@ -26,11 +26,10 @@ from temporalio.service import RPCError
 from ..contracts import PreparedTurn, RunScope
 from ..models import Connection, Turn, User, now
 from ..private_instructions import individual, preferences_for_user
-from ..product_auth import ProductUserDirectory, user_directory
+from ..product_auth import ACCOUNT, ProductUserDirectory, save_account, user_directory
 from ..product_secrets import CredentialInventory
 from ..pull_requests import PullRequestService
 from ..reporting.analytics_service import report as analytics_report
-from ..security import password_hash
 from .general_preferences import (
     GeneralPreferences,
     general_preferences,
@@ -209,11 +208,7 @@ def bundled_skills() -> list[dict[str, Any]]:
     return rows
 
 
-def user_view(row: User) -> SettingsAccount:
-    return SettingsAccount(
-        id=row.id, username=row.username, display_name=row.display_name, role=row.role,
-        enabled=row.enabled, auth_version=row.auth_version,
-    )
+
 
 
 def automation_view(runtime: Any, row: SettingAutomation) -> SettingsAutomation:
@@ -251,42 +246,6 @@ async def memory_path(runtime: Any, user: User, namespace: str | None, path: str
     if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,199}\.md", path) or ".." in path:
         raise HTTPException(422, "Use a Markdown filename without directory segments.")
     return namespace, f"{namespace}/main/{path}"
-
-
-async def change_user(runtime: Any, caller: User, identity: str, changes: UserEdit) -> SettingsAccount:
-    admin(caller)
-    values = changes.model_dump(exclude_none=True)
-    if "password" in values:
-        values["password"] = await asyncio.to_thread(password_hash, values["password"].get_secret_value())
-    async with runtime.database.sessions.begin() as db:
-        # A database write lock, not a process-local lock: concurrent admin
-        # demotions cannot both observe the other as the last administrator.
-        await db.execute(update(User).where(User.role == "admin").values(auth_version=User.auth_version))
-        fresh = await db.get(User, caller.id)
-        if fresh is None or not fresh.enabled or fresh.role != "admin" or fresh.auth_version != caller.auth_version:
-            raise HTTPException(403, "Administrator access changed.")
-        row = await db.get(User, identity)
-        if row is None:
-            raise HTTPException(404, "User not found.")
-        if row.role == "admin" and row.enabled and (
-            values.get("role", row.role) != "admin" or not values.get("enabled", row.enabled)
-        ):
-            count = await db.scalar(select(func.count()).select_from(User).where(
-                User.role == "admin", User.enabled.is_(True),
-            ))
-            if count == 1:
-                raise HTTPException(409, "Keep at least one enabled administrator.")
-        if values:
-            for key, value in values.items():
-                setattr(row, key, value)
-            row.auth_version += 1
-            # Use native stopped status so existing authority checks fence tools
-            # immediately and the normal dispatcher cancels active workflows.
-            await db.execute(update(Turn).where(
-                Turn.actor_id == row.id,
-                Turn.status.in_(["queued", "starting", "running", "waiting", "steering", "signal_sent", "accepted"]),
-            ).values(status="stopped", finished_at=now()))
-        return user_view(row)
 
 
 async def analytics(
@@ -586,52 +545,31 @@ def routes(runtime: Any, actor: Any) -> APIRouter:
 
     @router.get("/users", operation_id="listSettingsUsers")
     async def users(user: User = Depends(actor)) -> SettingsAccountList | ProductUserDirectory:
-        if runtime.product is not None:
-            if user.role != "admin":
-                raise HTTPException(403, "An organization administrator must perform this action.")
-            return await user_directory(runtime)
-        admin(user)
-        async with runtime.database.sessions() as db:
-            rows = await db.scalars(select(User).order_by(User.username))
-            return SettingsAccountList.model_validate({
-                "users": [user_view(row) for row in rows], "capabilities": CAPABILITIES,
-            })
+        if user.role != "admin":
+            raise HTTPException(403, "An organization administrator must perform this action.")
+        return await user_directory(runtime)
 
     @router.post("/users", status_code=201, operation_id="createSettingsUser")
-    async def create_user(body: UserInput, user: User = Depends(actor)) -> SettingsAccount:
-        if runtime.product is not None:
-            raise HTTPException(409, "Manage this account through organization sign-in and product roles.")
-        admin(user)
-        encoded = await asyncio.to_thread(password_hash, body.password.get_secret_value())
-        try:
-            async with runtime.database.sessions.begin() as db:
-                await lock_actor(db, user)
-                row = User(username=body.username, display_name=body.display_name, password=encoded,
-                           role=body.role, enabled=body.enabled)
-                db.add(row)
-                await db.flush()
-                return user_view(row)
-        except IntegrityError:
-            raise HTTPException(409, "That username already exists.") from None
+    async def create_user(body: UserInput, request: Request, user: User = Depends(actor)) -> SettingsAccount:
+        return await save_account(
+            runtime, user, request, body.username, display_name=body.display_name,
+            password=body.password.get_secret_value(), role=body.role, enabled=body.enabled, create=True,
+        )
 
     @router.patch("/users/{identity}", operation_id="updateSettingsUser")
     async def edit_user(identity: str, body: UserEdit, request: Request, user: User = Depends(actor)) -> SettingsAccount:
-        if runtime.product is not None:
+        if not identity.startswith(ACCOUNT):
             raise HTTPException(409, "Manage this account through organization sign-in and product roles.")
-        result = await change_user(runtime, user, identity, body)
-        # A self-edit intentionally revokes this cookie. Its authorized result
-        # contains only user metadata and no post-commit external read.
-        request.state.settings_self_auth_change = identity == user.id and result.auth_version != user.auth_version
-        return result
+        return await save_account(
+            runtime, user, request, identity.removeprefix(ACCOUNT), display_name=body.display_name,
+            password=body.password.get_secret_value() if body.password else None, role=body.role, enabled=body.enabled,
+        )
 
     @router.delete("/users/{identity}", operation_id="deleteSettingsUser")
     async def delete_user(identity: str, request: Request, user: User = Depends(actor)) -> SettingsAccount:
-        if runtime.product is not None:
+        if not identity.startswith(ACCOUNT):
             raise HTTPException(409, "Manage this account through organization sign-in and product roles.")
-        # Preserve FK-backed audit history while revoking every existing session.
-        result = await change_user(runtime, user, identity, UserEdit(enabled=False))
-        request.state.settings_self_auth_change = identity == user.id
-        return result
+        return await save_account(runtime, user, request, identity.removeprefix(ACCOUNT), enabled=False)
 
     async def own_automation(db: Any, identity: str, user: User) -> SettingAutomation:
         row = await db.get(SettingAutomation, identity)

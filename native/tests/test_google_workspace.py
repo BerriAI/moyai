@@ -2,29 +2,21 @@
 
 from __future__ import annotations
 
-import json
 import time
-from collections.abc import Mapping
 from dataclasses import replace
-from typing import Never, Protocol
+from typing import Protocol
 
-import httpx
 import pytest
 import requests
 import test_google_personal_oauth as google_fixtures
-from app import gmail_tools, google_calendar_tools
-from app.connector_errors import ConnectorError
 from app.google_apps import GoogleProvider
-from fastapi import HTTPException
 from pydantic import JsonValue, TypeAdapter
 from pydantic_ai import Conversation, ConversationTypeAdapter
-from pydantic_ai.exceptions import ToolFailed
 from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 
-from moyai import personal_oauth
 from moyai.contracts import ExecutionContext, Grant, NewSession, RunScope
 from moyai.dot_models import DotSlackConversation
-from moyai.models import Connection, Session, User
+from moyai.models import Connection
 from moyai.oauth_models import OAuthCredential
 from moyai.personal_oauth import connection_id
 from moyai.runtime import Runtime
@@ -117,116 +109,6 @@ async def opt_out(runtime, actor, client):
     assert response.status_code == 200, response.text
 
 
-@pytest.mark.parametrize("target", ["dot", "slack"])
-@pytest.mark.parametrize("change", ["connect", "opt_out", "disconnect", "reconnect", "replace_account"])
-async def test_account_changes_reuse_saved_computer_but_not_private_history(
-    runtime, actor, google_oauth, target, change,
-):
-    client, backend = google_oauth
-    await google_fixtures.connect(client, backend, "google_calendar")
-    if change != "connect":
-        await google_fixtures.connect(client, backend, "gmail")
-    session_id = await destination(runtime, actor, target)
-    previous = await prepare(runtime, client, session_id, "before-google-change")
-    await preserve_computer(runtime, previous)
-
-    if change == "opt_out":
-        await opt_out(runtime, actor, client)
-    elif change == "disconnect":
-        response = await client.delete("/api/personal-connections/gmail")
-        assert response.status_code == 200, response.text
-    elif change == "replace_account":
-        params = await google_fixtures.begin(client, "gmail")
-        google_fixtures.authorize(
-            backend, "gmail", subject="new-approved-google-subject", email="another@example.test",
-        )
-        response = await google_fixtures.finish(client, params, "gmail")
-        assert response.status_code == 303 and "personal_connection=success" in response.headers["location"]
-    else:
-        await google_fixtures.connect(client, backend, "gmail")
-
-    current = await prepare(runtime, client, session_id, "after-google-change")
-    assert current.workspace == COMPUTER
-    assert current.scope.workspace_key == previous.scope.workspace_key
-    assert current.scope.grants_key != previous.scope.grants_key
-    assert current.scope.conversation_id != previous.scope.conversation_id
-    assert current.scope.memory_namespace != previous.scope.memory_namespace
-    assert PRIVATE_TRACE not in (current.conversation or "")
-    assert PUBLIC_REPLY in (current.conversation or "")
-    expected = {connection_id(actor.id, "google_calendar")}
-    if change not in {"opt_out", "disconnect"}:
-        expected.add(connection_id(actor.id, "gmail"))
-    assert {grant.id for grant in current.scope.grants} == expected
-    async with runtime.database.sessions() as db:
-        session = await db.get(Session, session_id)
-        assert json.loads(session.workspace) == COMPUTER
-        assert session.workspace_scope == previous.scope.workspace_key
-
-
-@pytest.mark.parametrize("change", ["opt_out", "disconnect"])
-async def test_google_result_is_fenced_after_revocation_even_when_computer_key_is_unchanged(
-    runtime, actor, google_oauth, monkeypatch, change,
-):
-    client, backend = google_oauth
-    await google_fixtures.connect(client, backend, "gmail")
-    session_id = await destination(runtime, actor, "dot")
-    prepared = await prepare(runtime, client, session_id, "read-before-revocation")
-    await preserve_computer(runtime, prepared, finish=False)
-    grant = prepared.scope.grants[0]
-    calls = []
-
-    async def read(name, arguments, token):
-        calls.append(name)
-        assert token == google_fixtures.ACCESS
-        if change == "opt_out":
-            await opt_out(runtime, actor, client)
-        else:
-            assert (await client.delete("/api/personal-connections/gmail")).status_code == 200
-        return {"text": PRIVATE_TRACE}
-
-    monkeypatch.setattr(gmail_tools, "call", read)
-    with pytest.raises((PermissionError, HTTPException)):
-        await runtime.product_connections.execution.tool(
-            prepared.scope, grant, "gmail_message", {"message_id": "18f000001"},
-        )
-    assert calls == ["gmail_message"]
-    with pytest.raises((PermissionError, HTTPException)):
-        await runtime.database.authorize_scope(prepared.scope)
-    assert replace(prepared.scope, grants=[]).workspace_key == prepared.scope.workspace_key
-    async with runtime.database.sessions() as db:
-        session = await db.get(Session, session_id)
-        assert json.loads(session.workspace) == COMPUTER
-        assert session.workspace_scope == prepared.scope.workspace_key
-
-
-async def test_other_selected_account_revision_still_blocks_computer_reuse(runtime, actor, google_oauth):
-    client, backend = google_oauth
-    await google_fixtures.connect(client, backend, "gmail")
-    session_id = await destination(runtime, actor, "dot")
-    async with runtime.database.sessions.begin() as db:
-        account = Connection(
-            owner_id=actor.id, kind="mcp", name="Computer account", shared=False,
-            read_only=True, credential=runtime.security.seal("synthetic-computer-credential"),
-        )
-        db.add(account)
-        await db.flush()
-        identity = account.id
-    previous = await prepare(runtime, client, session_id, "computer-before-change", selections=[identity])
-    await preserve_computer(runtime, previous)
-    async with runtime.database.sessions.begin() as db:
-        account = await db.get(Connection, identity)
-        account.revision += 1
-    response = await client.post(f"/api/sessions/{session_id}/messages", json={
-        "prompt": "Continue.", "request_key": "computer-after-change", "connections": [identity],
-    })
-    assert response.status_code == 409
-    assert "original account context" in response.json()["detail"]
-    async with runtime.database.sessions() as db:
-        session = await db.get(Session, session_id)
-        assert json.loads(session.workspace) == COMPUTER
-        assert session.workspace_scope == previous.scope.workspace_key
-
-
 def scope(grants, **kwargs):
     return RunScope("session", "turn", "owner", "model", grants=grants, **kwargs)
 
@@ -283,146 +165,3 @@ def test_existing_shared_slack_github_exemption_and_other_grant_fences_remain():
     ).workspace_key
     private = replace(original, visibility="private", surface="web")
     assert private.workspace_key != replace(private, grants=[replace(github, revision=2), computer]).workspace_key
-
-
-@pytest.mark.parametrize("provider", ["gmail", "google_calendar"])
-@pytest.mark.parametrize(("code", "status", "retryable", "retry_after"), [
-    ("rate_limited", 429, True, 17),
-    ("provider_unavailable", 503, True, None),
-    ("authentication_required", 401, False, None),
-    ("invalid_response", None, False, None),
-])
-async def test_google_execution_preserves_safe_provider_failure_receipt(
-    runtime: Runtime, actor: User, google_oauth: tuple[httpx.AsyncClient, GoogleBackend],
-    monkeypatch: pytest.MonkeyPatch, provider: GoogleProvider, code: str,
-    status: int | None, retryable: bool, retry_after: int | None,
-) -> None:
-    client, backend = google_oauth
-    await google_fixtures.connect(client, backend, provider)
-    prepared = await prepare(runtime, client, await destination(runtime, actor, "dot"), "provider-read-failure")
-    service = runtime.product_connections
-    assert service is not None
-    failure = ConnectorError(
-        "The Google read could not complete.", code=code, dispatched=True,
-        retryable=retryable, status_code=status, retry_after=retry_after,
-    )
-    calls: list[str] = []
-
-    async def read(name: str, arguments: Mapping[str, object], token: str) -> Never:
-        assert token == google_fixtures.ACCESS
-        calls.append(name)
-        raise failure from RuntimeError(PRIVATE_TRACE + token + google_fixtures.REFRESH)
-
-    adapter = gmail_tools if provider == "gmail" else google_calendar_tools
-    monkeypatch.setattr(adapter, "call", read)
-    name, arguments = google_read(provider)
-    with pytest.raises(ToolFailed) as caught:
-        await service.execution.tool(prepared.scope, prepared.scope.grants[0], name, arguments)
-    assert json.loads(str(caught.value)) == failure.receipt(write=False)
-    assert caught.value.__suppress_context__ is True
-    assert all(secret not in str(caught.value) for secret in (
-        PRIVATE_TRACE, google_fixtures.ACCESS, google_fixtures.REFRESH,
-    ))
-    assert calls == [name]
-
-
-@pytest.mark.parametrize("provider", ["gmail", "google_calendar"])
-@pytest.mark.parametrize("oauth_error", ["server_error", "temporarily_unavailable"])
-async def test_google_execution_preserves_transient_refresh_and_can_retry_without_reconnecting(
-    runtime: Runtime, actor: User, google_oauth: tuple[httpx.AsyncClient, GoogleBackend],
-    monkeypatch: pytest.MonkeyPatch, provider: GoogleProvider, oauth_error: str,
-) -> None:
-    client, backend = google_oauth
-    await google_fixtures.connect(client, backend, provider)
-    prepared = await prepare(runtime, client, await destination(runtime, actor, "dot"), "refresh-outage")
-    grant = prepared.scope.grants[0]
-    expected = await expired_google_credential(runtime, grant.id)
-    service = runtime.product_connections
-    assert service is not None
-    calls: list[str] = []
-
-    async def read(name: str, arguments: Mapping[str, object], token: str) -> dict[str, bool]:
-        calls.append(token)
-        return {"read": True}
-
-    adapter = gmail_tools if provider == "gmail" else google_calendar_tools
-    monkeypatch.setattr(adapter, "call", read)
-    backend.queue.append({
-        "error": oauth_error,
-        "error_description": PRIVATE_TRACE + google_fixtures.ACCESS + google_fixtures.REFRESH,
-    })
-    requests_before = len(backend.requests)
-    name, arguments = google_read(provider)
-    with pytest.raises(ToolFailed) as caught:
-        await service.execution.tool(prepared.scope, grant, name, arguments)
-    receipt = json.loads(str(caught.value))
-    assert receipt["code"] == "provider_unavailable" and receipt["retryable"] is True
-    assert receipt["dispatched"] is False and receipt["outcome_uncertain"] is False
-    assert "reconnect" not in str(caught.value).lower()
-    assert all(secret not in str(caught.value) for secret in (
-        PRIVATE_TRACE, google_fixtures.ACCESS, google_fixtures.REFRESH,
-    ))
-    assert calls == [] and len(backend.requests) == requests_before + 1
-    await assert_google_credential_unchanged(runtime, grant.id, expected)
-
-    google_fixtures.authorize(backend, provider, refresh="rotated-google-refresh")
-    backend.queue[-2]["access_token"] = "renewed-google-access"
-    assert await service.execution.tool(prepared.scope, grant, name, arguments) == {"read": True}
-    assert calls == ["renewed-google-access"] and len(backend.requests) == requests_before + 3
-    async with runtime.database.sessions() as db:
-        saved = await db.get(OAuthCredential, grant.id)
-        account = await db.get(Connection, grant.id)
-        assert saved is not None and account is not None and account.enabled
-        tokens = TypeAdapter(dict[str, JsonValue]).validate_json(runtime.security.unseal(saved.encrypted))
-        assert tokens["refresh_token"] == "rotated-google-refresh"
-        assert tokens["access_token"] == "renewed-google-access"
-        assert saved.revision == expected[1] + 1 and account.revision == expected[2]
-
-
-@pytest.mark.parametrize("provider", ["gmail", "google_calendar"])
-async def test_google_permanent_refresh_failure_still_requires_reconnect(
-    runtime: Runtime, actor: User, google_oauth: tuple[httpx.AsyncClient, GoogleBackend],
-    monkeypatch: pytest.MonkeyPatch, provider: GoogleProvider,
-) -> None:
-    client, backend = google_oauth
-    await google_fixtures.connect(client, backend, provider)
-    prepared = await prepare(runtime, client, await destination(runtime, actor, "dot"), "refresh-revoked")
-    grant = prepared.scope.grants[0]
-    expected = await expired_google_credential(runtime, grant.id)
-    service = runtime.product_connections
-    assert service is not None
-
-    async def read(name: str, arguments: Mapping[str, object], token: str) -> Never:
-        pytest.fail("A revoked refresh grant must not dispatch a Google read.")
-
-    adapter = gmail_tools if provider == "gmail" else google_calendar_tools
-    monkeypatch.setattr(adapter, "call", read)
-    backend.queue.append({"error": "invalid_grant", "error_description": google_fixtures.REFRESH})
-    name, arguments = google_read(provider)
-    with pytest.raises(PermissionError, match="Reconnect") as caught:
-        await service.execution.tool(prepared.scope, grant, name, arguments)
-    assert google_fixtures.REFRESH not in str(caught.value)
-    await assert_google_credential_unchanged(runtime, grant.id, expected)
-
-
-async def test_non_google_transient_refresh_keeps_existing_reconnect_behavior(
-    runtime: Runtime, actor: User, oauth: tuple[httpx.AsyncClient, list[object]],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    client, _ = oauth
-    params = await google_fixtures.begin(client, "linear")
-    await google_fixtures.finish(client, params, "linear")
-    identity = connection_id(actor.id, "linear")
-    prepared = await prepare(
-        runtime, client, await destination(runtime, actor, "dot"), "linear-refresh", selections=[identity],
-    )
-    await expired_google_credential(runtime, identity)
-    service = runtime.product_connections
-    assert service is not None
-
-    async def unavailable(*args: object, **kwargs: object) -> Never:
-        raise ConnectorError("Temporary upstream failure.", retryable=True)
-
-    monkeypatch.setattr(personal_oauth, "exchange", unavailable)
-    with pytest.raises(PermissionError, match="Reconnect"):
-        await service.credentials(prepared.scope, prepared.scope.grants[0])

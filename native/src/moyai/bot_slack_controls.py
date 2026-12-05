@@ -22,7 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from .bot_authority import BotExecutionAuthority
 from .bot_execution_models import BotSession
-from .bot_slack_models import BotSlackApp, BotSlackThread
+from .bot_slack_models import BotSlackApp, BotSlackSubscription, BotSlackThread
 from .contracts import NewMessage
 from .models import Event, Session, SlackInbox, Turn, User
 from .product_slack_controls import deferred, question_results
@@ -121,25 +121,25 @@ class BotSlackControls:
             or Decimal(message.origin["message_ts"]) <= Decimal(source.message_ts)
         ):
             raise PermissionError("The control must come from the original sender and thread after the task.")
-        thread, _ = await inputs.origin(db, authority)
-        if thread.session_id != turn.session_id:
-            root = await db.get(Session, thread.session_id, populate_existing=True)
+        root_id = await inputs.root_session_id(db, authority)
+        if root_id != turn.session_id:
+            root = await db.get(Session, root_id, populate_existing=True)
             child = await db.get(BotSession, turn.session_id)
             if (
                 root is None or root.deleted or root.archived
-                or child is None or child.role != "child" or child.audience != authority.audience
+                or child is None or child.role != "child" or child.audience != authority.session_audience
             ):
                 raise PermissionError("Slack controls require the original conversation or its managed child.")
             task_control = message.command.name in {"stop", "status"} and message.command.argument == turn.id
             if root.status == "stopped" and not task_control:
                 raise PermissionError("The main task was stopped. Its child can only report status or stop.")
             await self.database.bot_execution.require_child(db, child)
-        session = await self.database.execution_session(db, turn.session_id, actor)
+        session = await self.database.execution_session(db, turn.session_id, actor, turn=turn)
         return session, turn, authority, message
 
     async def consume(
         self, db: AsyncSession, actor: User, inbox: SlackInbox, app: BotSlackApp,
-        message: SlackMessage, thread: BotSlackThread | None,
+        message: SlackMessage, thread: BotSlackThread | BotSlackSubscription | None,
     ) -> Turn | None:
         from .bot_slack_delivery import enqueue
         from .bot_slack_inputs import message_body
@@ -164,10 +164,7 @@ class BotSlackControls:
             return await db.get(Turn, value["resumed_turn_id"]) if value.get("resumed_turn_id") else None
 
         # Serialize against admission, settlement and Stop in the same order.
-        await db.execute(update(Session).where(Session.id == thread.session_id).values(revision=Session.revision + 1))
-        session = await db.get(Session, thread.session_id, populate_existing=True)
-        if session is None:
-            raise HTTPException(404, "The Slack task is unavailable.")
+        session, latest = await self.database.bot_slack_inputs.control_target(db, thread)
         argument = ""
         if command.name in {"answer", "approve", "reject"}:
             target, _, argument = command.argument.partition(" ")
@@ -176,9 +173,7 @@ class BotSlackControls:
         elif command.argument:
             target = command.argument
         else:
-            target = session.active_turn or await db.scalar(select(Turn.id).where(
-                Turn.session_id == session.id,
-            ).order_by(Turn.created_at.desc(), Turn.id.desc()).limit(1))
+            target = latest
         if target is None:
             raise HTTPException(409, "This Slack thread has no task to control.")
         checked_session, turn, authority, _ = await self.authorize(db, actor, inbox.id, target)
@@ -281,15 +276,7 @@ class BotSlackControls:
             verified = await self.database.bot_slack_inputs.inspect(db, inbox, lock=True)
             if verified is None or verified.message.command is None or verified.thread is None:
                 return False
-            await db.execute(update(Session).where(
-                Session.id == verified.thread.session_id,
-            ).values(revision=Session.revision + 1))
-            session = await db.get(Session, verified.thread.session_id, populate_existing=True)
-            if session is None:
-                return False
-            target = session.active_turn or await db.scalar(select(Turn.id).where(
-                Turn.session_id == session.id,
-            ).order_by(Turn.created_at.desc(), Turn.id.desc()).limit(1))
+            session, target = await self.database.bot_slack_inputs.control_target(db, verified.thread)
             if target is None:
                 return False
             _, turn, authority, _ = await self.authorize(db, verified.actor, inbox.id, target)

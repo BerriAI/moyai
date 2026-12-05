@@ -1,0 +1,19 @@
+name: Desktop integration
+on:
+  workflow_dispatch:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  desktop-integration:
+    name: Desktop integration (no model)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4.4.0
+      - name: Build the desktop with Chromium and pinned OCU
+        run: docker build -t moyai-desktop-test evals/tasks/desktop_license/environment
+      - name: Check real desktop actions, worker recovery, and browser failures
+        run: docker run --rm --network none -v "$PWD:/repo:ro" moyai-desktop-test python /repo/evals/desktop/smoke.py

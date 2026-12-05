@@ -104,6 +104,8 @@ class PersonalOAuthView(BaseModel):
     name: str
     configured: bool
     connected: bool
+    calendar_event_writes: bool = False
+    calendar_existing_changes: bool = False
     connection_id: str | None
     revision: int = 0
     use_proactively: bool | None = None
@@ -114,11 +116,15 @@ class PersonalOAuthView(BaseModel):
 class PersonalOAuthRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     use_proactively: bool = True
+    calendar_event_writes: bool = False
+    calendar_existing_changes: bool = False
 
 
 class AuthorizationMaterial(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
     verifier: str
+    calendar_event_writes: bool = Field(default=False, exclude_if=lambda value: not value)
+    calendar_existing_changes: bool = Field(default=False, exclude_if=lambda value: not value)
     client_id: str
     use_proactively: bool
     authorization_revision: int = Field(ge=1)
@@ -204,17 +210,16 @@ def routes(runtime: Runtime, actor) -> APIRouter:
 
     def session_cookie() -> str:
         # Resolve lazily; constructing unrelated routers needs no product session.
-        return cookie_name("workspace_session" if runtime.product_identity is not None else "moyai_session", settings.public_url)
+        return cookie_name("workspace_session", settings.public_url)
 
     def require_individual(request: Request) -> None:
         principal = getattr(request.state, "product_principal", None)
-        if runtime.product_identity is not None and (principal is None or not principal.individual):
+        if principal is None or not principal.individual:
             raise HTTPException(403, "Sign in with your individual work account to connect personal apps.")
 
     async def current(request: Request, user: User) -> None:
         require_individual(request)
-        if runtime.product_identity is not None:
-            await runtime.product_identity.require_request_current(request)
+        await runtime.product_identity.require_request_current(request)
         fresh = await database.user(user.id)
         if not fresh.enabled or fresh.auth_version != user.auth_version:
             raise HTTPException(401, "Your account changed. Sign in again.")
@@ -235,10 +240,18 @@ def routes(runtime: Runtime, actor) -> APIRouter:
                     shared=row.shared, enabled=row.enabled,
                 ) for provider, row in rows.items()
             }
+        calendar_account = rows.get("google_calendar")
+        calendar_tools = set()
+        if calendar_account and calendar_account.enabled and not calendar_account.read_only:
+            policy = ConnectionPolicy.model_validate_json(calendar_account.policy)
+            if policy.calendar_event_writes:
+                calendar_tools.update(policy.allowed_tools or [])
         return [
             PersonalOAuthView(
                 provider=provider, name=name, configured=bool(await client_identity(service(), provider)),
                 connected=bool(rows.get(provider) and rows[provider].enabled),
+                calendar_event_writes=provider == "google_calendar" and "create_event" in calendar_tools,
+                calendar_existing_changes=provider == "google_calendar" and {"edit_event", "cancel_event"} <= calendar_tools,
                 connection_id=rows[provider].id if rows.get(provider) and rows[provider].enabled else None,
                 revision=rows[provider].revision if rows.get(provider) else 0,
                 use_proactively=(
@@ -259,6 +272,10 @@ def routes(runtime: Runtime, actor) -> APIRouter:
         user: User = Depends(actor),
     ) -> PersonalOAuthStart:
         require_individual(request)
+        calendar_event_writes = body.calendar_event_writes if body else False
+        calendar_existing_changes = body.calendar_existing_changes if body else False
+        if (calendar_event_writes or calendar_existing_changes) and provider != "google_calendar":
+            raise HTTPException(422, "Meeting changes require a Calendar connection.")
         client = await client_identity(service(), provider)
         if not client:
             raise HTTPException(409, f"{PROVIDERS[provider]} is not enabled on this Moyai deployment yet.")
@@ -301,7 +318,8 @@ def routes(runtime: Runtime, actor) -> APIRouter:
                 connection_id=identity, connection_revision=revision,
                 expires_at=int(time.time()) + 600,
                 encrypted=security.seal(AuthorizationMaterial(
-                    verifier=verifier, client_id=client,
+                    verifier=verifier, client_id=client, calendar_event_writes=calendar_event_writes,
+                    calendar_existing_changes=calendar_existing_changes,
                     use_proactively=(
                         body.use_proactively if body is not None else
                         True if created is not None else ConnectionPolicy.model_validate_json(account.policy).use_proactively
@@ -309,7 +327,9 @@ def routes(runtime: Runtime, actor) -> APIRouter:
                     authorization_revision=authorization_revision,
                 ).model_dump()),
             ))
-        return PersonalOAuthStart(url=await authorization_url(service(), provider, state, verifier))
+        return PersonalOAuthStart(url=await authorization_url(
+            service(), provider, state, verifier, calendar_event_writes=calendar_event_writes or calendar_existing_changes,
+        ))
 
     def result(provider: OAuthProvider, status: str) -> RedirectResponse:
         return RedirectResponse(
@@ -353,6 +373,7 @@ def routes(runtime: Runtime, actor) -> APIRouter:
         try:
             tokens = await exchange(
                 service(), provider, material.client_id, code=code, verifier=material.verifier,
+                calendar_event_writes=material.calendar_event_writes or material.calendar_existing_changes,
             )
             await current(request, user)
         except ConnectorError:
@@ -384,9 +405,17 @@ def routes(runtime: Runtime, actor) -> APIRouter:
                     available if policy.attention_tools is None else available.intersection(policy.attention_tools)
                 )
             if google:
-                account.read_only = True
+                policy.calendar_event_writes = (material.calendar_event_writes or material.calendar_existing_changes) and tokens.get("calendar_event_writes") is True
+                account.read_only = not policy.calendar_event_writes
                 policy.oauth_account = digest(material.client_id + ":" + tokens["subject"])
-                policy.allowed_tools = sorted(declared_reads(provider, policy) or [])
+                allowed = set(declared_reads(provider, policy) or [])
+                if policy.calendar_event_writes:
+                    if material.calendar_event_writes:
+                        allowed.add("create_event")
+                    if material.calendar_existing_changes:
+                        allowed.update(("edit_event", "cancel_event"))
+                    policy.require_approval = True
+                policy.allowed_tools = sorted(allowed)
             else:
                 # Until a provider's stable user identity is available, reconnect
                 # starts fresh discovery state without copying old private summaries.

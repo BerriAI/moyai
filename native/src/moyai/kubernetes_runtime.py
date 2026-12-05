@@ -49,19 +49,19 @@ def close_ingress(*_args: object) -> None:
 
 
 def serve(role: str) -> None:
-    from moyai.deployment_config import InstallationError, configuration, read_state
-    from moyai.product_start import main
+    from moyai.deployment_config import InstallationError
+    from moyai.installation_context import load_entrypoint_config
+    from moyai.product_start import start_product
 
-    environment = dict(os.environ)
-    state = read_state(environment)
-    if state is None or state["phase"] != "initialized":
-        raise InstallationError("Wait for initialization to complete before starting roles.")
-    values = configuration(environment, state, role=role)
-    if values["MOYAI_PRODUCT_MODE"] != "existing" or state["revision"] != values["MOYAI_BUILD_SHA"]:
-        raise InstallationError("Use the initialized split installation and its exact image revision.")
-    os.environ.update(values)
-    wait_for(DEPENDENCIES[role])
-    main(["serve", "--host", "0.0.0.0", "--port", str(PORTS[role])])
+    close_ingress()
+    try:
+        config = load_entrypoint_config(dict(os.environ), operation="serve", role=role)
+        if config.installation is None:
+            raise InstallationError("Use the initialized split installation and its exact image revision.")
+        wait_for(DEPENDENCIES[role])
+        start_product(config, host="0.0.0.0", port=PORTS[role])
+    finally:
+        close_ingress()
 
 
 def activate() -> None:

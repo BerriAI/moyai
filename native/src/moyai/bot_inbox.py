@@ -16,6 +16,7 @@ from pydantic_ai_harness.ask_user import AskUserRequest
 from sqlalchemy import String, and_, case, cast, func, literal, null, or_, select, union_all, update
 from sqlalchemy.orm import load_only
 
+from .api_views import PendingRequests
 from .bot_execution_models import BotSession
 from .bot_inbox_contracts import (
     BotInbox,
@@ -28,6 +29,7 @@ from .bot_inbox_contracts import (
     InboxView,
 )
 from .bot_models import Bot, BotInboxNotice, BotInboxPreference, BotMembership
+from .bot_questions import parked_question, requester_questions
 from .bot_work import visible_work
 from .contracts import RunScope
 from .models import Session, SessionLink, Turn, User, now
@@ -43,8 +45,9 @@ def source_rows(actor: User):
     requests = select(
         (literal("request:") + Turn.id).label("item_key"), Turn.session_id,
         Turn.id.label("turn_id"), Turn.created_at, literal("request").label("source"), Turn.id.label("source_id"),
-    ).join(Session, Session.active_turn == Turn.id).where(
-        Turn.status == "waiting", Session.status == "waiting", Turn.actor_id == actor.id,
+    ).join(Session, Session.id == Turn.session_id).where(
+        Turn.status == "waiting", Turn.actor_id == actor.id,
+        or_(and_(Session.active_turn == Turn.id, Session.status == "waiting"), parked_question()),
     )
     links = select(
         (literal("link:") + SessionLink.id).label("item_key"), SessionLink.session_id,
@@ -123,9 +126,12 @@ class BotInboxService:
                 sources.c.created_at.desc(), sources.c.item_key.desc(),
             ).limit(limit + 1))).mappings().all()
             page = selected[:limit]
-            turns = {turn.id: turn for turn in await db.scalars(select(Turn).options(load_only(
+            request_ids = [row["source_id"] for row in page if row["source"] == "request"]
+            turns = {turn.id: turn for turn in await db.scalars(select(Turn).join(
+                Session, Session.active_turn == Turn.id,
+            ).options(load_only(
                 Turn.id, Turn.session_id, Turn.actor_id,
-            )).where(Turn.id.in_([row["source_id"] for row in page if row["source"] == "request"])))}
+            )).where(Turn.id.in_(request_ids)))}
             links = {link.id: link for link in await db.scalars(select(SessionLink).where(
                 SessionLink.id.in_([row["source_id"] for row in page if row["source"] == "link"]),
             ))}
@@ -135,22 +141,25 @@ class BotInboxService:
         # Original-requester checks may use a separate product transaction.
         # Release the read connection first, including on one-slot pools.
         authorized = {key for key, turn in turns.items() if await can_answer(self.runtime, actor, turn)}
-        waiting: dict[str, Turn] = {}
-        if authorized:
+        saved, requests = {}, {}
+        if request_ids:
             async with database.sessions() as db:
-                waiting = {turn.id: turn for turn in await db.scalars(select(Turn).options(load_only(
-                    Turn.id, Turn.session_id, Turn.actor_id, Turn.conversation,
-                )).where(Turn.id.in_(authorized), Turn.status == "waiting"))}
+                saved_ids = set(request_ids) - turns.keys()
+                if saved_ids:
+                    saved, _ = await requester_questions(database, db, actor, Turn.id.in_(saved_ids))
+                    requests.update(saved)
+                if authorized:
+                    active = await db.scalars(select(Turn).join(Session, Session.active_turn == Turn.id).options(load_only(
+                        Turn.id, Turn.session_id, Turn.actor_id, Turn.conversation,
+                    )).where(Turn.id.in_(authorized), Turn.status == "waiting", Session.status == "waiting"))
+                    requests.update((turn.id, pending_questions(database, turn)) for turn in active)
         items: list[BotInboxItem] = []
         for row in page:
             identity = row["source_id"]
             url = None
             kind: InboxKind
             if row["source"] == "request":
-                turn = waiting.get(identity)
-                if turn is None:
-                    continue
-                pending = pending_questions(database, turn)
+                pending = requests.get(identity)
                 if pending is None:
                     continue
                 questions = [
@@ -179,6 +188,8 @@ class BotInboxService:
                 title=title, summary=summary, url=url, created_at=row["created_at"],
                 state=row["state"], revision=row["revision"],
                 snoozed_until=row["snoozed_until"] if row["state"] == "snoozed" else None,
+                pending_question=PendingRequests.model_validate(saved[identity], from_attributes=True)
+                if row["source"] == "request" and identity in saved else None,
             ))
         # A revoked membership, retired coordinator or answered request wins.
         async with database.sessions.begin() as db:

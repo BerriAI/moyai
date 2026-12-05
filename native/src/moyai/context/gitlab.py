@@ -20,6 +20,9 @@ class GitLabProjects(ContextSource):
     def __init__(self, connections: ProductConnections):
         self.connections = connections
 
+    def uses_provider(self, scope: RunScope) -> bool:
+        return False  # Project identities and authority are read from saved data.
+
     async def render(self, scope: RunScope) -> str:
         grants = [grant for grant in scope.grants if grant.kind == "gitlab"]
         projects = {

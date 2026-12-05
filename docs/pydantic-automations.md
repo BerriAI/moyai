@@ -34,6 +34,29 @@ chat per run. The additive `2026-10-19-automation-chats-v23` migration records
 per-turn automation provenance without changing earlier schema receipts or
 existing enabled definitions' digests.
 
+## Completing a bot monitor
+
+A scheduled bot coordinator can call `automation_complete_current` after
+verifying the stopping condition in its saved instructions. The tool takes no
+automation ID: its target comes from the current turn's persisted occurrence.
+It retires future scheduling while retaining the definition, history and
+already admitted work. Required tracking and authorized notifications should
+finish before completion. An ordinary successful check is not a reason to stop.
+
+Human chat, manual **Run now**, Slack, peer and delegated child turns cannot
+use this permission. General schedule creation, editing and activation retain
+their existing human approval rules. Completion rechecks the current bot,
+requester, payer, selected resources and exact schedule revision/generation;
+an owner edit or revocation fences an older occurrence.
+
+The retirement and native effect receipt commit together through the canonical
+writer. An occurrence has one durable completion result, so subsequent tool
+calls cannot retire it twice. A later owner edit invalidates replay of that
+result. Pending Temporal reconciliation uses the existing dispatcher; scheduler
+unavailability does not undo the committed admission fence. No schema or new
+scheduler is introduced. The versioned SDK capability keeps older Temporal
+histories on their original tool catalog.
+
 ## Private schedules
 
 The definition's `visibility` is fixed at creation. Existing definitions and
@@ -192,6 +215,21 @@ Calendar behavior reuses `Timing.spec()` for hourly, daily, weekdays, weekly,
 cron, once and IANA timezones. Temporal owns overlap and catch-up. Once receipts
 use the original product's exact occurrence key. A consumed once schedule is
 not reset during reconciliation.
+
+Calendar triggers can set optional `start_at` and `end_at` bounds. Each must be
+an exact instant with a timezone; the canonical model normalizes them to UTC,
+rejects an end at or before the start, and rejects a one-time run outside its
+window. The editor labels these inputs and summaries in UTC, independently of
+the recurrence's IANA timezone. All six calendar types use Temporal's
+`ScheduleSpec.start_at` and `end_at`, including its inclusive endpoints.
+
+Admission checks both the occurrence's scheduled timestamp and the current
+time. Delivery before the window or after its deadline receives a durable
+`skipped` receipt. Work already admitted continues, and explicit **Run now**
+remains a separate manual action. Expiry stops future scheduled admissions;
+it does not retire or delete the automation. Schedules without bounds keep
+their original definition and scoped-edit fingerprints, so existing receipts
+remain replayable. This does not grant bots new self-management permissions.
 
 Each occurrence holds the canonical writer lock and verifies source ownership,
 revision, digest, generation, intent and the saved original grant. It resolves
