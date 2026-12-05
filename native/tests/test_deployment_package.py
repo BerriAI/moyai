@@ -99,7 +99,7 @@ def test_helm_split_worker_resolves_lambda_guest_configuration(install_environme
                    "MOYAI_GUEST_TEMPORAL_SIGNING_KEY": signer.get_secret_value()} if role == "worker" else {}
         loaded = load_entrypoint_config({**install_environment, **secrets}, operation="serve", role=role)
         settings = loaded.native_settings()
-        assert loaded.product_mode == "existing" and loaded.role == role
+        assert loaded.role == role
         assert settings.guest_broker_enabled and settings.guest_broker_url == "https://guest.test/moyai"
         assert settings.guest_temporal_address != settings.temporal_address
         assert bool(settings.guest_temporal_admin_key.get_secret_value()) == (role == "worker")

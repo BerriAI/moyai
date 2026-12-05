@@ -20,8 +20,8 @@ PROTOCOL = "moyai-release-capabilities-v1"
 
 
 def capabilities(config: ProductConfig) -> dict:
-    if config.product_mode != "existing" or config.role not in {"api", "broker", "coordinator", "worker"}:
-        raise ValueError("Release capabilities require a distributed existing-product role.")
+    if config.role not in {"api", "broker", "coordinator", "worker"}:
+        raise ValueError("Release capabilities require a distributed role.")
     from render_start import (
         API_GRACEFUL_SHUTDOWN_SECONDS,
         BROKER_GRACEFUL_SHUTDOWN_SECONDS,

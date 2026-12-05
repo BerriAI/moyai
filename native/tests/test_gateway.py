@@ -7,7 +7,6 @@ from typing import Any
 import httpx2
 import pytest
 from fastapi import HTTPException
-from test_native_settings import client_for
 from test_product_skill_catalog import product as product  # noqa: PLC0414
 from test_product_skill_catalog import skill_product as skill_product  # noqa: PLC0414
 
@@ -30,27 +29,6 @@ def discovery(**kwargs):
         skill_catalog=[GatewaySkill(name="incident-review", description="Review an incident", version="1.0.0")],
         **kwargs,
     )
-
-
-async def connect(runtime, actor, monkeypatch, *, shared=False, read_only=True, allowed_tools=None, require_approval=True):
-    async def discover():
-        return discovery()
-
-    def client(*args, **kwargs):
-        instance = GatewayClient(*args, **kwargs)
-        monkeypatch.setattr(instance, "discover", discover)
-        return instance
-
-    monkeypatch.setattr("moyai.gateway.GatewayClient", client)
-    async with client_for(runtime, actor) as client:
-        result = await client.post("/api/connections", json={
-            "name": "Engineering gateway", "kind": "litellm", "credential": "test-gateway-key",
-            "shared": shared, "read_only": read_only,
-            "policy": {"gateway": {"url": "https://gateway.example.com/prefix/v1"},
-                       "allowed_tools": allowed_tools, "require_approval": require_approval},
-        })
-        assert result.status_code == 200, result.text
-        return result.json()
 
 
 @pytest.mark.parametrize(("url", "root"), [

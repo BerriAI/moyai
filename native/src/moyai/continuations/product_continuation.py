@@ -61,9 +61,7 @@ async def prepare_product_turn(
     continuation = getattr(runtime, "product_continuations", None)
     workspace = getattr(runtime, "product_workspace", None)
     if continuation is None or workspace is None:
-        if runtime.settings.product_mode == "existing":
-            raise RuntimeError("The product continuation/workspace adapters are not configured.")
-        return prepared
+        raise RuntimeError("The product continuation/workspace adapters are not configured.")
 
     async with heartbeating("Verifying existing history and preparing its native workspace."):
         prepared = await continuation.prepare(prepared)

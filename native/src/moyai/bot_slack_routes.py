@@ -40,8 +40,7 @@ def routes(runtime, actor) -> APIRouter:
         return await events.receive(bot_id, await bounded_body(request, MAX_EVENT_BYTES), request.headers)
 
     def session(request: Request) -> str:
-        name = "workspace_session" if runtime.product_identity is not None else "moyai_session"
-        return request.cookies.get(cookie_name(name, runtime.settings.public_url), "")
+        return request.cookies.get(cookie_name("workspace_session", runtime.settings.public_url), "")
 
     @router.get("/api/bots/{bot_id}/slack", operation_id="getBotSlack")
     async def view(bot_id: str, user: User = Depends(actor)) -> BotSlackView:

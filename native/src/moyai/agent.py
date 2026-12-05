@@ -72,6 +72,7 @@ from .database import Database
 from .delegation import InteractiveDelegation
 from .effects import EffectReceipts
 from .goal_tools import GoalCapability
+from .inference_identity import openai_user_id
 from .inference_usage import InferenceUsageTransport
 from .input_attachments import attachment_capability
 from .input_identity import DELEGATED_INPUT, input_identity
@@ -317,7 +318,7 @@ class Authority(AbstractCapability[RunScope]):
     def get_model_settings(self):
         def for_request(ctx: RunContext[RunScope]) -> OpenAIResponsesModelSettings:
             return OpenAIResponsesModelSettings(
-                openai_user=ctx.deps.actor_id,
+                openai_user=openai_user_id(ctx.deps.actor_id),
                 extra_body={"metadata": {
                     "moyai_session_id": ctx.deps.session_id,
                     "moyai_turn_id": ctx.deps.turn_id,
@@ -378,7 +379,7 @@ def inference_models(settings: Settings) -> dict[str, Model]:
         base_url=settings.gateway_url, api_key=settings.gateway_key.get_secret_value() or "not-configured",
         max_retries=0, timeout=float(settings.model_timeout_seconds),
         http_client=DefaultAsyncHttpxClient(
-            transport=InferenceUsageTransport(require_admission=settings.product_mode == "existing"),
+            transport=InferenceUsageTransport(require_admission=True),
             headers={"Accept-Encoding": "identity"}, follow_redirects=False,
         ),
     )

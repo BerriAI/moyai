@@ -9,30 +9,19 @@ import pytest
 import test_product_memory as memory_fixtures
 from fastapi import HTTPException
 from pydantic_ai import Agent, RunContext, RunUsage
-from pydantic_ai.durable_exec.temporal import PydanticAIPlugin, TemporalDurability
 from pydantic_ai.exceptions import ToolFailed
 from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart, ToolReturnPart
-from pydantic_ai.models.function import DeltaToolCall, FunctionModel
+from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai_harness import StepPersistence
 from pydantic_ai_harness.memory import InMemoryStore, MemoryOperation, MemoryOperationConflictError
 from sqlalchemy import select, text, update
-from temporalio.testing import WorkflowEnvironment
-from temporalio.worker import Replayer
 
-from moyai.agent import Authority, HarnessActivityContext
 from moyai.contracts import NewMessage, NewSession
 from moyai.models import Message, User
 from moyai.presentation import saved_activity
 from moyai.product_memory import Preferences
 from moyai.product_memory_models import ProductMemoryOperation
 from moyai.product_memory_store import CHUNK_CHARS, ProductMemoryStore, memory_capability
-from moyai.runtime import Runtime
-from moyai.storage import encrypted_converter
-from moyai.stores import NativeStores
-from moyai.worker import make_worker
-from moyai.worker_capacity import ActivityCapacity
-from moyai.workflow import TurnWorkflow
 
 pytestmark = pytest.mark.skipif(not os.getenv("MOYAI_TEST_POSTGRES"), reason="Set a disposable local PostgreSQL URL.")
 product_database = memory_fixtures.product_database
@@ -522,71 +511,6 @@ async def test_repeated_concurrent_delete_records_one_result_without_resurrectio
     other = ProductMemoryStore(product.memory, replace(scope, actor_id="google:other"), turn.id)
     with pytest.raises((HTTPException, PermissionError, ToolFailed)):
         await other.read(other.prefix + "MEMORY.md", max_chars=1000)
-
-
-async def test_canonical_capture_in_real_temporal_replays_without_rewriting_memory(memory_product):
-    """Real native durable tools/PG store, controlled model; not deployed-provider proof."""
-    product = memory_product
-    await product.memory.save(product.principal.grant, memory_fixtures.note())
-    _, turn, scope, message_id = await memory_execution(product)
-    settings = product.settings.model_copy(update={"product_mode": "standalone"})
-    provision = NativeStores(settings)
-    try:
-        await provision.start(provision=True)
-    finally:
-        await provision.close()
-    runtime = Runtime(settings)
-    runtime.database.product_identity = product.adapter
-    try:
-        def respond(messages, info):
-            assert any("Use the existing formatter." in str(message) for message in messages)
-            if not any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
-                return ModelResponse(parts=[ToolCallPart("write_memory", {
-                    "file": "personal-backend-testing.md", "content": captured_note(message_id),
-                }, tool_call_id="durable-memory")])
-            return ModelResponse(parts=[TextPart("Canonical memory captured natively.")])
-
-        async def stream(messages, info):
-            for part in respond(messages, info).parts:
-                if isinstance(part, TextPart):
-                    yield part.content
-                elif isinstance(part, ToolCallPart):
-                    yield {0: DeltaToolCall(name=part.tool_name, json_args=json.dumps(part.args),
-                                           tool_call_id=part.tool_call_id)}
-
-        await runtime.start(models={"test": FunctionModel(respond, stream_function=stream)})
-        runtime.durability = TemporalDurability(
-            models=runtime.models, run_context_type=HarnessActivityContext,
-        )
-        runtime.agent = Agent(
-            runtime.models["test"], name="moyai", deps_type=type(scope),
-            capabilities=[
-                Authority(runtime.database), memory_capability(product.memory, native_store=runtime.stores.memory),
-                StepPersistence(runtime.stores.steps, capture_frontier=True), runtime.durability,
-            ],
-        )
-        converter = encrypted_converter(runtime.security, runtime.objects)
-        environment = await WorkflowEnvironment.start_local(plugins=[PydanticAIPlugin()], data_converter=converter)
-        async with environment:
-            runtime.client = environment.client
-            async with make_worker(runtime):
-                execution = await runtime.client.start_workflow(
-                    TurnWorkflow.run, turn.id, id=turn.workflow_id, task_queue=settings.temporal_queue,
-                )
-                assert (await asyncio.wait_for(execution.result(), 45))["status"] == "completed"
-                history = await execution.fetch_history()
-            await Replayer(
-                interceptors=[ActivityCapacity()],
-                workflows=[TurnWorkflow], plugins=[PydanticAIPlugin()], data_converter=converter,
-            ).replay_workflow(history)
-        view = await product.memory.listing(product.principal.grant)
-        captured = next(item for item in view["memories"] if item["key"] == "backend-testing")
-        assert captured["revision"] == 1 and captured["source"]["native_turn_id"] == turn.id
-        async with product.database.sessions() as db:
-            receipts = list(await db.scalars(select(ProductMemoryOperation)))
-            assert len(receipts) == 1 and receipts[0].source_revision == 1
-    finally:
-        await runtime.close()
 
 
 @pytest.mark.parametrize("native_files,max_tokens", [(0, 2000), (3, 2000), (110, 20), (110, 2000)])
