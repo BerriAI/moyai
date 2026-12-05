@@ -349,11 +349,11 @@ def test_asking_for_the_retired_single_container_layout_is_refused_not_ignored(i
 
 
 @pytest.mark.parametrize("secrets_from_env", [False, True])
-def test_a_local_trial_runs_its_database_storage_and_temporal_beside_moyai(install_environment, secrets_from_env):
+def test_without_a_database_everything_runs_beside_moyai_on_this_machine(install_environment, secrets_from_env):
     supplied = ("LITELLM_API_BASE", "LITELLM_API_KEY", "AGENT_MODEL", "MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET")
     values, overlay = install_config.prepare(
         {**{name: install_environment[name] for name in supplied}, "MOYAI_BUILD_SHA": "1" * 40},
-        image=IMAGE, temporal="external", secrets_from_env=secrets_from_env, local=True,
+        image=IMAGE, temporal="external", secrets_from_env=secrets_from_env,
     )
     password = values["MOYAI_TEMPORAL_DATABASE_PASSWORD"]
     assert values["COMPOSE_FILE"].split(":")[:3] == ["compose.split.yaml", "compose.temporal.yaml", "compose.local.yaml"]

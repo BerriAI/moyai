@@ -172,7 +172,8 @@ public URL/path requires an explicit migration.
 ### Try it on one machine
 
 To try Moyai without your own PostgreSQL, bucket, Temporal or public URL, export
-the model gateway and computer settings and set `MOYAI_LOCAL=true`:
+only the model gateway and computer settings. With no `MOYAI_DATABASE_URL`, Moyai
+runs everything on this machine:
 
 ```sh
 export LITELLM_API_BASE=https://your-gateway.example.com/v1
@@ -180,7 +181,6 @@ export LITELLM_API_KEY=YOUR_MODEL_KEY
 export AGENT_MODEL=YOUR_RESPONSES_MODEL
 export MODAL_TOKEN_ID=YOUR_MODAL_ID
 export MODAL_TOKEN_SECRET=YOUR_MODAL_SECRET
-export MOYAI_LOCAL=true
 sh moyai.sh up
 sh moyai.sh password
 ```
