@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import gc
-import os
 import shutil
 from functools import wraps
 from pathlib import Path
@@ -99,13 +98,3 @@ async def active(runtime, actor):
     prepared = await runtime.admission.prepare(turn.id)
     return session, turn, prepared
 
-
-if os.environ.get("MOYAI_TEST_RUNTIME") == "product":
-    # Run the shared fixtures on the product's single-process runtime instead of the single-container one.
-    @pytest_asyncio.fixture(name="runtime")
-    async def runtime_on_product(product_runtime):
-        yield product_runtime
-
-    @pytest_asyncio.fixture(name="actor")
-    async def actor_on_product(product_actor):
-        return product_actor

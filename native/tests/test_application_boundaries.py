@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 
 import httpx
 import pytest
+from app.public_url import origin
 from fastapi import HTTPException
 from pydantic_ai import Conversation, ConversationTypeAdapter
 from pydantic_ai.durable_exec.temporal import PydanticAIPlugin
@@ -28,15 +29,16 @@ from moyai.workflow import TurnWorkflow
 
 @asynccontextmanager
 async def sign_in(runtime):
+    # The product checks that a sign-in and every change come from its own origin, as a browser's would.
     client = httpx.AsyncClient(
         transport=httpx.ASGITransport(app=create_app(runtime, run_dispatcher=False)),
-        base_url="http://testserver",
+        base_url="http://testserver", headers={"Origin": origin(runtime.settings.public_url)},
     )
     response = await client.post("/api/login", json={
         "username": "admin", "password": "test-password-12345",
     })
     assert response.status_code == 200
-    client.headers["X-Moyai-CSRF"] = response.json()["csrf"]
+    client.headers["X-Moyai-CSRF"] = client.headers["X-CSRF-Token"] = response.json()["csrf"]
     try:
         yield client
     finally:

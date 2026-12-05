@@ -111,7 +111,8 @@ async def product_runtime(tmp_path, request, model_gates, product_runtime_templa
         workspace.mkdir()
         shutil.copytree(Path(__file__).parents[1] / "skills", workspace / "skills")
         monkeypatch.setattr("moyai.runtime.ObjectStore", _LocalObjects)
-        config = load_product_config(environment(_url(name), tmp_path / "data"))
+        # Tests find the computer beside the runtime's own data directory, which the product nests one level down.
+        config = load_product_config(environment(_url(name), tmp_path))
         runtime = Runtime(Settings(_env_file=None), product_config=config)
 
         async def stream(messages, info):
@@ -126,6 +127,7 @@ async def product_runtime(tmp_path, request, model_gates, product_runtime_templa
             model = integration_model(request.param, gates=model_gates)
         try:
             await runtime.start(models={"test": model}, workspace=LocalWorkspace(workspace), skills_directory="skills")
+            await _administrator(runtime)
             yield runtime
         finally:
             await runtime.close()
@@ -134,12 +136,16 @@ async def product_runtime(tmp_path, request, model_gates, product_runtime_templa
         await admin.close()
 
 
-@pytest_asyncio.fixture
-async def product_actor(product_runtime) -> User:
-    """The administrator, as a request would see them: mirrored for this core and carrying their product grant."""
-    runtime = product_runtime
+async def _administrator(runtime: Runtime) -> User:
+    """The administrator as a request sees them: mirrored for this core, carrying their product grant,
+    and able to sign in as `admin` with the test password."""
     principal = await runtime.product_identity.current(ADMIN)
     async with runtime.database.sessions.begin() as db:
         user = await runtime.product_identity.project_native_user(db, principal)
         user.password = _encoded_password()
         return user
+
+
+@pytest_asyncio.fixture
+async def product_actor(product_runtime) -> User:
+    return await _administrator(product_runtime)
