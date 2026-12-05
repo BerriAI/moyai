@@ -2,7 +2,10 @@
 
 `kind="attention", attention_mode="discovery"` uses one standing, owner-approved
 schedule for up to 30 private accounts, using only their approved read tools.
-Each occurrence checks at most four accounts. The owner can opt in through
+Each occurrence can research all captured accounts. Scheduled checks start with
+a rotating batch of at most four accounts; provider events start with the account
+that changed. This bounds initial host reads without limiting follow-up access.
+The owner can opt in through
 ordinary Dot chat; they do not configure a reminder for each finding. A private
 prompt supplies priorities. Optional `attention_sources` provide owner-approved
 GitHub repository URLs when the scope is narrower than an account. This option
@@ -22,28 +25,36 @@ The existing automation tools own creation, review, enable, pause and timing.
 Discovery does not introduce another scheduler or create automations per item.
 
 Admission rotates through the stable sorted account pool in batches of at most
-four. Existing committed occurrence records determine the next batch, and each
-turn stores its exact selected accounts. Retries and process restarts retain that
+four. Existing committed occurrence records determine the next batch. Each
+turn stores all approved accounts and a sealed plan with the initial scan focus.
+Retries and process restarts retain that
 selection; skipped admissions consume no batch, while failed admitted checks
 advance rotation. Scheduled and manual checks share this sequence within the
 current consent generation. The full captured pool remains subject to authority
-checks, including accounts deferred to a later batch. Deferred accounts make a
-successful scan partial, so one batch cannot claim a clean check of every account.
+checks. Available accounts do not count as checked until a provider read succeeds;
+unvisited or incomplete accounts make coverage partial.
 
 ## Execution and privacy
 
-Execution has two SDK agents inside one Temporal turn:
+New checks use one private SDK agent inside one Temporal turn:
 
-1. Research receives accounts, approved source references, current time and
-   references to unfinished provider items. It never receives private priorities,
-   chat, memory or item summaries. Read tools and structured results are bounded.
-2. The host validates account/source/version/quote evidence and seals a snapshot
-   with the observed item revisions. Private judgment receives this snapshot,
-   bounded recent Dot context and existing read-only canonical memory. It has no
-   connector, computer, scheduling, delegation or memory-writing tools.
+1. The agent receives approved accounts, source restrictions, initial scan focus,
+   current time, priorities, recent private conversation and saved findings.
+   Approved connector reads, read-only personal memory and `search_dot_context`
+   let it investigate related conversations before deciding what helps the owner.
+2. Research and judgment form one structured assessment. The host validates
+   account/source/version/quote evidence, actual coverage and item revisions.
+   Historical findings and memory cannot substitute for current provider reads.
+   The agent has no external write, computer, scheduling, delegation or
+   memory-writing tools.
 3. Settlement rechecks the pinned authority, updates items and publishes at most
    one message atomically through the existing delivery receipt. A quiet check
    may update items but leaves the public chat and SDK checkpoint unchanged.
+
+The sealed research plan distinguishes new checks from historical occurrences.
+The `moyai-dot-shared-context-v1` workflow patch selects the new agent. Historical
+plans retain the prior two-phase execution and activity identities;
+already-admitted checks never gain additional accounts.
 
 The canonical admission fence prevents scheduled and manual discovery checks from
 overlapping across both phases. Ordinary Dot replies and focused checks remain
@@ -96,11 +107,23 @@ does not.
 
 ## Bounds and release
 
-Bounds: 30 enrolled accounts, at most four per occurrence; one trigger; 2,000 characters of private priorities;
+An observation can combine evidence from several accounts under a stable primary
+item. The encrypted record retains each supporting account's identity. Revoking
+or replacing one hides the combined finding; a supporting source version change
+also changes the notification fingerprint. Existing single-source fingerprints
+remain stable.
+
+`search_dot_context` searches the 200 most recent accessible findings and returns
+up to ten matches with their owner-controlled state and source. This is a bounded
+working knowledge base, not a complete mailbox archive. Connector reads retrieve
+older conversations as needed, while personal memory supplies saved preferences.
+
+Bounds: 30 enrolled accounts, at most four initial host scans per occurrence;
+one trigger; 2,000 characters of private priorities;
 12 research tool calls and sixteen model requests; 30 returned records and 16,000
-characters per tool result; 12 validated observations; four judgment requests
-and four memory reads/searches; 180 KB of serialized model input per request.
-The judgment context includes the 30 most recent items and 15 chat messages
+characters per tool result; 12 validated observations; connector discovery,
+context recall and memory share the 12-call budget; 180 KB of serialized model input per request.
+The investigation context includes the 30 most recent items and 15 chat messages
 (1,500 characters each); every observed item's current revision is fenced even
 when its summary is outside that context. The UI lists the 100 most recent items.
 These are bounded attention checks, not exhaustive inbox scans.
@@ -120,8 +143,8 @@ Other providers continue normal research. Activity distinguishes
 it does not manufacture a fresh research-coverage result.
 
 Account/consent changes, new private chat, unfinished or snoozed items, and a
-three-hour reconsideration deadline prevent reuse. This does not implement push
-subscriptions, faster account rotation, or whole-mailbox sync.
+three-hour reconsideration deadline prevent reuse. This checkpoint does not
+change scheduled account rotation or implement whole-mailbox sync.
 See [Gmail's checkpoint contract](gmail.md#dots-recent-message-checkpoint).
 
 ## Calendar changes and time
@@ -188,7 +211,7 @@ before the provider confirms the resource receives a retryable response.
 
 Verified change hints enter the existing canonical event inbox. Repeated
 deliveries and bursts coalesce; admission waits while another discovery check is
-running and rechecks the saved owner/account authority. It selects the changed
+running and rechecks the saved owner/account authority. It starts with the changed
 account directly rather than waiting for its scheduled rotation. A thirty-second
 debounce and a six-event-checks-per-hour ceiling (or a lower configured limit)
 bound interruptions and model work. The ordinary discovery read, judgment,
@@ -200,11 +223,35 @@ receivers, watch failures or expired channels. New calendars are found at the ne
 ordinary account enumeration. Disconnecting, replacing, pausing or removing
 attention consent rejects the old channel locally; remote channels without usable
 credentials expire within their requested lifetime. This is not an exact
-per-meeting timer, a delivery guarantee, or Gmail Pub/Sub support.
+per-meeting timer or a delivery guarantee.
 
 The channel table is native schema v46, with a frozen additive expansion. The V3
 input activity and workflow patch preserve replay of V1/V2 histories. Deploy with
 the normal versioned/drained worker procedure; old workers cannot execute V3.
+
+## Gmail change wakeups
+
+When the installation has configured an authenticated Pub/Sub subscription,
+ordinary Gmail attention checks register and renew mailbox watches using the
+existing per-user read-only OAuth grant. No additional user reminder is needed.
+Google-signed notifications with the exact configured sender, audience and
+subscription enter the same event inbox used by Calendar. Changes select the
+affected account directly, with the existing thirty-second debounce and
+six-event-checks-per-hour ceiling. Duplicate and initial watch notifications do
+not create extra checks.
+
+The notification contains a mailbox identity and history ID, not message
+content. It is a hint to read current provider state, not a research result or
+permission to notify. The normal incremental probe, research, judgment and
+delivery controls still apply. Consent, account revisions and automation
+generation fence both registration and admission. Scheduled checks recover from
+missed delivery and watch failures.
+
+The watch transport watermark is separate from the accepted research checkpoint;
+only normal successful processing advances the latter. Native schema v47 and the
+V4 activity preserve earlier workflow paths. See
+[Gmail change wakeups](gmail.md#gmail-change-wakeups) for the lifecycle,
+infrastructure settings and rollout requirements.
 
 ## Reused infrastructure
 

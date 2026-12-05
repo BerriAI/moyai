@@ -182,11 +182,14 @@ async def baseline(
 
 async def prepare(
     database: Database, scope: RunScope, *, include_calendar: bool = False, include_calendar_watch: bool = False,
+    include_gmail_watch: bool = False,
 ) -> SyncInput:
     if not scope.discovery:
         raise PermissionError("Google attention inputs require an admitted discovery turn.")
     eligible = [
-        grant for grant in scope.grants if grant.policy.get("oauth") is True and (
+        grant for grant in scope.grants
+        if (scope.discovery_scan_accounts is None or grant.id in scope.discovery_scan_accounts)
+        and grant.policy.get("oauth") is True and (
             grant.kind == "gmail" and {"search", "message"} <= set(attention_reads(grant))
             or include_calendar and grant.kind == "google_calendar"
             and {"calendars", "events"} <= set(attention_reads(grant))
@@ -251,6 +254,10 @@ async def prepare(
             # Refresh uses the existing owner-scoped resolver. Provider I/O starts
             # after its credential transaction has closed.
             token = await access_token(database, scope, grant)
+            if include_gmail_watch:
+                from . import dot_gmail_watch
+
+                await dot_gmail_watch.ensure(database, scope, grant, token)
             probe = await gmail_sync.probe(
                 token, cursor=gmail_sync.GmailCursor(
                     history_id=old.checkpoint, coverage_complete=True,

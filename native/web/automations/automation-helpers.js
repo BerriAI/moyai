@@ -1,4 +1,4 @@
-export const automationDefaultSchedule = () => ({frequency:'weekdays',time:'09:00',weekday:1,timezone:Intl.DateTimeFormat().resolvedOptions().timeZone||'UTC'});
+export const automationDefaultSchedule = () => ({frequency:'weekdays',time:'09:00',weekday:1,timezone:Intl.DateTimeFormat().resolvedOptions().timeZone||'UTC',start_at:null,end_at:null});
 export function automationTriggers(d) {
   return d.triggers || [{id:'default',...(d.event?{event:d.event}:{schedule:d.timing||automationDefaultSchedule()})}];
 }
@@ -25,10 +25,13 @@ export const automationSetupNotes={
 };
 
 export function automationTiming(t) {
-  if(t.frequency==='once')return 'Once · '+new Date(t.run_at).toLocaleString();
-  if(t.frequency==='cron')return t.cron+' · '+t.timezone;
+  const date = value => new Date(value).toLocaleString(undefined, {timeZone:'UTC'})+' UTC';
+  const window = [t.start_at && `From ${date(t.start_at)}`, t.end_at && `Until ${date(t.end_at)}`].filter(Boolean).join(' · ');
+  const suffix = window ? ` · ${window}` : '';
+  if(t.frequency==='once')return 'Once · '+new Date(t.run_at).toLocaleString()+suffix;
+  if(t.frequency==='cron')return t.cron+' · '+t.timezone+suffix;
   const days=['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'];
-  return (t.frequency==='hourly'?`Every hour at :${t.time.slice(3)}`:t.frequency==='weekdays'?`Weekdays at ${t.time}`:t.frequency==='weekly'?`${days[t.weekday]} at ${t.time}`:`Every day at ${t.time}`)+` · ${t.timezone}`;
+  return (t.frequency==='hourly'?`Every hour at :${t.time.slice(3)}`:t.frequency==='weekdays'?`Weekdays at ${t.time}`:t.frequency==='weekly'?`${days[t.weekday]} at ${t.time}`:`Every day at ${t.time}`)+` · ${t.timezone}`+suffix;
 }
 export function automationHistoryMerge(first, second) {
   return [...new Map([...first,...second].map(row=>[row.occurrence,row])).values()]

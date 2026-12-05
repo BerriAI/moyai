@@ -69,7 +69,7 @@ async def maintenance(inference, monkeypatch):
 async def test_completed_turn_review_uses_original_grant_and_existing_paid_ledger_barrier(maintenance):
     ctx = maintenance
     reviewed = SimpleNamespace(**{**vars(ctx), "scope": ctx.review_scope})
-    await inference_fixtures.perform(reviewed, logical=ctx.logical_review)
+    original = await inference_fixtures.perform(reviewed, logical=ctx.logical_review)
     row, = await inference_fixtures.requests(ctx)
     assert row.turn_id == ctx.review_turn.id and row.actor_id == ctx.review_scope.actor_id
     assert row.authority_version == ctx.review_scope.product_grant.authority_version
@@ -77,8 +77,8 @@ async def test_completed_turn_review_uses_original_grant_and_existing_paid_ledge
     async with ctx.product.database.sessions() as db:
         assert (await db.get(Turn, ctx.review_turn.id)).status == "completed"
         assert (await db.get(Session, ctx.review_session.id)).active_turn is None
-    with pytest.raises(InferenceAdmissionError, match="paid outcome"):
-        await inference_fixtures.perform(reviewed, logical=ctx.logical_review, attempt=2)
+    recovered = await inference_fixtures.perform(reviewed, logical=ctx.logical_review, attempt=2)
+    assert recovered.content == original.content
     assert len(ctx.calls) == 1
 
 
@@ -105,7 +105,7 @@ async def test_foreground_reclaims_review_slot_and_interrupted_paid_review_canno
         review_row = next(row for row in rows if row.turn_id == ctx.review_turn.id)
         foreground = next(row for row in rows if row.turn_id == ctx.turn.id)
         assert review_row.status == "unknown" and foreground.status == "completed"
-    with pytest.raises(InferenceAdmissionError, match="paid outcome"):
+    with pytest.raises(InferenceAdmissionError, match="already dispatched"):
         await inference_fixtures.perform(reviewed, logical=ctx.logical_review, attempt=2)
     assert len(ctx.calls) == 2 and ctx.service.slots.active == 0
 
@@ -152,7 +152,7 @@ async def test_signed_review_broker_uses_original_completed_scope_without_stream
         response = await client.post(str(signed.url), headers=signed.headers, content=signed.content)
         assert response.status_code == 200
         repeat = await client.post(str(signed.url), headers=signed.headers, content=signed.content)
-        assert repeat.status_code == 409
+        assert repeat.status_code == 200 and repeat.content == response.content
     row, = await inference_fixtures.requests(ctx)
     assert row.turn_id == ctx.review_turn.id and row.status == "completed"
     assert row.cost_usd == "0.07" and row.gateway_id == "review-broker-receipt"

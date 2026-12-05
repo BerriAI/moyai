@@ -163,10 +163,9 @@ def main():
     if stage == "false":
         # No legacy bootstrap or app.main import in this branch. Native startup
         # verifies schemas, source fencing and canonical role ownership.
-        from moyai.product_config import load_product_config
+        from moyai.installation_context import load_entrypoint_config
         from moyai.product_start import create_application
-        product_config = load_product_config()
-        assert product_config is not None
+        product_config = load_entrypoint_config(dict(os.environ), operation="serve")
         control_socket = os.environ.get("MOYAI_ROLE_CONTROL_SOCKET", ROLE_CONTROL_SOCKET)
         target = create_application(
             product_config, host=host,

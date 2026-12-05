@@ -51,7 +51,7 @@ SNAPSHOT_WARNING = (
 )
 # Stay within the existing Temporal activity deadlines, leaving time to settle
 # the saved answer. The workflow's existing keepalive covers this entire window.
-CHECKPOINT_BUDGET = {"modal": 165, "lambda": 1000}
+CHECKPOINT_BUDGET = {"modal": 165, "lambda": 1000, "kubernetes": 1000}
 
 
 def transient_checkpoint_error(error: Exception) -> bool:
@@ -91,9 +91,9 @@ class ProviderSnapshots:
         self.database = database
 
     async def capture(self, reference: WorkspaceRef, *, require_live: bool) -> str:
-        if reference.provider == "lambda":
-            from .lambda_control import LambdaControl
-            vm = await LambdaControl(self.database.settings).get(reference.id)
+        if reference.provider in {"lambda", "kubernetes"}:
+            from .remote_providers import control as provider_control
+            vm = await provider_control(self.database.settings, reference.provider).get(reference.id)
             await vm.running()
             identity, _ = await vm.checkpoint()
             return identity
@@ -110,7 +110,7 @@ class AnswerSettlement:
             await self.settle(turn_id)
             return
         ref = TypeAdapter(WorkspaceRef).validate_python(reference)
-        if ref.provider not in {"modal", "lambda"}:
+        if ref.provider not in {"modal", "lambda", "kubernetes"}:
             # Local workspaces are used only by deterministic supplementary tests.
             await self.settle(turn_id)
             return
@@ -158,9 +158,26 @@ class AnswerSettlement:
             result_identity["checkpoint_workspace"] = True
         if deferred and scope.background_delegation:
             result_identity["background_agents"] = scope.background_agents
+        if deferred and scope.bot_questions:
+            result_identity["bot_questions"] = True
+        if deferred and scope.bot_account_requests:
+            result_identity["bot_account_requests"] = True
         fingerprint = hashlib.sha256(json.dumps(result_identity, sort_keys=True).encode()).hexdigest()
-        checkpointing = checkpoint_workspace and bool(workspace and workspace.get("provider") in {"modal", "lambda"})
+        checkpointing = checkpoint_workspace and bool(workspace and workspace.get("provider") in {"modal", "lambda", "kubernetes"})
         async with self.database.sessions.begin() as db:
+            product_allowed = True
+            if scope.guest is not None:
+                # The VM can be retired after the broker verified its result but
+                # before this activity runs. Recheck with the same lock as Stop
+                # and guest retirement; an already accepted receipt stays final.
+                try:
+                    await self.database.fence_scope(db, scope)
+                except PermissionError:
+                    product_allowed = False
+                except HTTPException as error:
+                    if error.status_code not in {401, 403, 404}:
+                        raise
+                    product_allowed = False
             turn = await db.get(Turn, scope.turn_id)
             session = await db.get(Session, scope.session_id)
             if turn is None or session is None:
@@ -169,7 +186,6 @@ class AnswerSettlement:
                 if turn.result_fingerprint != fingerprint:
                     raise ValueError("The completed result for this turn is immutable.")
                 return bool(turn.result_accepted)
-            product_allowed = True
             try:
                 await self.database.bot_execution.authorize(db, turn, scope=scope, lock=True)
             except PermissionError:
@@ -232,6 +248,21 @@ class AnswerSettlement:
             await self.database.dots.saved_checkpoint(db, scope)
             turn.result_accepted = True
             turn.status = "waiting" if deferred and not checkpointing else "saving"
+            if deferred and scope.bot_questions:
+                from .bot_questions import eligible
+                from .questions import pending_questions
+                parking = await eligible(db, scope, pending_questions(self.database, turn))
+                if turn.preparation is not None:
+                    prepared = TypeAdapter(PreparedTurn).validate_json(self.database.security.unseal(turn.preparation))
+                    prepared.scope.bot_questions = parking
+                    prepared.scope.bot_account_requests = parking and scope.bot_account_requests
+                    if parking:
+                        prepared.checkpoint_waiting = True
+                    turn.preparation = self.database.security.seal(TypeAdapter(PreparedTurn).dump_json(prepared))
+                elif parking:
+                    raise ValueError("A parked question requires its original preparation.")
+                if parking:
+                    turn.status = session.status = "saving"
             completed_agents: set[str] = set()
             if scope.agent_messages:
                 from .agent_messages import acknowledge_mail, receipts
@@ -257,6 +288,12 @@ class AnswerSettlement:
                 prepared.checkpoint_waiting = deferred
                 turn.preparation = self.database.security.seal(TypeAdapter(PreparedTurn).dump_json(prepared))
                 session.snapshot = pending_checkpoint(scope, workspace, conversation, fingerprint)
+            if scope.guest is not None:
+                # The same session fence guards guest model input and answer settlement.
+                # A signal without an accepted model input is safe to queue as a follow-up.
+                await db.execute(update(Turn).where(
+                    Turn.parent_turn == turn.id, Turn.status.in_(("steering", "signal_sent")),
+                ).values(status="queued", parent_turn=None, accepted_at=None))
             await db.execute(update(Turn).where(
                 Turn.parent_turn == turn.id, Turn.status == "accepted"
             ).values(status="included", finished_at=now()))
@@ -306,7 +343,7 @@ class AnswerSettlement:
                 session.snapshot = saved.model_dump_json()
             await db.execute(delete(ComputerOperation).where(ComputerOperation.session_id == session.id))
             lease_seconds = (
-                database.settings.lambda_checkpoint_timeout + 120 if reference["provider"] == "lambda" else 240
+                database.settings.lambda_checkpoint_timeout + 120 if reference["provider"] in {"lambda", "kubernetes"} else 240
             )
             db.add(ComputerOperation(session_id=session.id, identity=identity, expires_at=int(time.time()) + lease_seconds))
             expected, revision = session.snapshot, session.revision
@@ -377,6 +414,9 @@ class AnswerSettlement:
                 session.status = "stopped" if stopped else "waiting"
                 if stopped:
                     session.active_turn = None
+                elif prepared.scope.bot_questions:
+                    from .bot_questions import release
+                    await release(self.database, db, turn, session, prepared.scope)
             return
         turn.status = "completed"
         if session is not None and session.active_turn == turn.id:

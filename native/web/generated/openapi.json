@@ -2620,6 +2620,16 @@
             "title": "Access Enabled",
             "type": "boolean"
           },
+          "entra_enabled": {
+            "default": false,
+            "title": "Entra Enabled",
+            "type": "boolean"
+          },
+          "gateway_enabled": {
+            "default": false,
+            "title": "Gateway Enabled",
+            "type": "boolean"
+          },
           "google_enabled": {
             "title": "Google Enabled",
             "type": "boolean"
@@ -2645,8 +2655,10 @@
           "mode",
           "password_enabled",
           "google_enabled",
+          "entra_enabled",
           "okta_enabled",
-          "access_enabled"
+          "access_enabled",
+          "gateway_enabled"
         ],
         "title": "AuthConfig",
         "type": "object"
@@ -5045,6 +5057,409 @@
         "title": "BillingUserTotals",
         "type": "object"
       },
+      "BotAccessDecided": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          },
+          "state": {
+            "enum": [
+              "approved",
+              "declined"
+            ],
+            "title": "State",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "revision",
+          "state"
+        ],
+        "title": "BotAccessDecided",
+        "type": "object"
+      },
+      "BotAccessDecision": {
+        "additionalProperties": false,
+        "properties": {
+          "acknowledge_history": {
+            "default": false,
+            "title": "Acknowledge History",
+            "type": "boolean"
+          },
+          "action": {
+            "enum": [
+              "approve",
+              "decline"
+            ],
+            "title": "Action",
+            "type": "string"
+          },
+          "bot_revision": {
+            "minimum": 1.0,
+            "title": "Bot Revision",
+            "type": "integer"
+          },
+          "revision": {
+            "minimum": 1.0,
+            "title": "Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "revision",
+          "bot_revision",
+          "action"
+        ],
+        "title": "BotAccessDecision",
+        "type": "object"
+      },
+      "BotAccessEdit": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "request",
+              "cancel"
+            ],
+            "title": "Action",
+            "type": "string"
+          },
+          "reason": {
+            "default": "",
+            "maxLength": 1000,
+            "title": "Reason",
+            "type": "string"
+          },
+          "revision": {
+            "minimum": 0.0,
+            "title": "Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "revision",
+          "action"
+        ],
+        "title": "BotAccessEdit",
+        "type": "object"
+      },
+      "BotAccessRequests": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/BotAccessReview"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "next_cursor",
+          "total"
+        ],
+        "title": "BotAccessRequests",
+        "type": "object"
+      },
+      "BotAccessReview": {
+        "additionalProperties": false,
+        "properties": {
+          "bot_id": {
+            "title": "Bot Id",
+            "type": "string"
+          },
+          "bot_name": {
+            "title": "Bot Name",
+            "type": "string"
+          },
+          "bot_revision": {
+            "title": "Bot Revision",
+            "type": "integer"
+          },
+          "created_at": {
+            "title": "Created At",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "reason": {
+            "title": "Reason",
+            "type": "string"
+          },
+          "requester_id": {
+            "title": "Requester Id",
+            "type": "string"
+          },
+          "requester_name": {
+            "title": "Requester Name",
+            "type": "string"
+          },
+          "requester_username": {
+            "title": "Requester Username",
+            "type": "string"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "bot_id",
+          "bot_name",
+          "bot_revision",
+          "requester_id",
+          "requester_name",
+          "requester_username",
+          "reason",
+          "revision",
+          "created_at"
+        ],
+        "title": "BotAccessReview",
+        "type": "object"
+      },
+      "BotAccessStatus": {
+        "additionalProperties": false,
+        "properties": {
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          },
+          "state": {
+            "enum": [
+              "not_requested",
+              "pending",
+              "cancelled",
+              "declined",
+              "granted"
+            ],
+            "title": "State",
+            "type": "string"
+          }
+        },
+        "required": [
+          "state",
+          "revision"
+        ],
+        "title": "BotAccessStatus",
+        "type": "object"
+      },
+      "BotAccountDecline": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "const": "decline",
+            "title": "Action",
+            "type": "string"
+          },
+          "tool_call_id": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Tool Call Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "action",
+          "tool_call_id"
+        ],
+        "title": "BotAccountDecline",
+        "type": "object"
+      },
+      "BotAccountGrant": {
+        "additionalProperties": false,
+        "properties": {
+          "acknowledge_access": {
+            "default": false,
+            "title": "Acknowledge Access",
+            "type": "boolean"
+          },
+          "action": {
+            "const": "grant",
+            "title": "Action",
+            "type": "string"
+          },
+          "connection_id": {
+            "maxLength": 36,
+            "minLength": 1,
+            "title": "Connection Id",
+            "type": "string"
+          },
+          "connection_revision": {
+            "minimum": 1.0,
+            "title": "Connection Revision",
+            "type": "integer"
+          },
+          "revision": {
+            "minimum": 1.0,
+            "title": "Revision",
+            "type": "integer"
+          },
+          "tool_call_id": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Tool Call Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "revision",
+          "connection_id",
+          "connection_revision",
+          "action",
+          "tool_call_id"
+        ],
+        "title": "BotAccountGrant",
+        "type": "object"
+      },
+      "BotAccountRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "connection_id": {
+            "anyOf": [
+              {
+                "maxLength": 36,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Connection Id"
+          },
+          "provider": {
+            "anyOf": [
+              {
+                "enum": [
+                  "linear",
+                  "notion",
+                  "github",
+                  "google_calendar",
+                  "gmail"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "slack",
+                "type": "string"
+              }
+            ],
+            "title": "Provider"
+          },
+          "reason": {
+            "maxLength": 500,
+            "minLength": 1,
+            "title": "Reason",
+            "type": "string"
+          }
+        },
+        "required": [
+          "provider",
+          "reason"
+        ],
+        "title": "BotAccountRequest",
+        "type": "object"
+      },
+      "BotAccountResolution": {
+        "additionalProperties": false,
+        "properties": {
+          "status": {
+            "enum": [
+              "granted",
+              "declined"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Turn Id"
+          }
+        },
+        "required": [
+          "status",
+          "turn_id"
+        ],
+        "title": "BotAccountResolution",
+        "type": "object"
+      },
+      "BotAutomationPolicyEdit": {
+        "additionalProperties": false,
+        "properties": {
+          "auto_approve": {
+            "title": "Auto Approve",
+            "type": "boolean"
+          },
+          "revision": {
+            "minimum": 1.0,
+            "title": "Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "revision",
+          "auto_approve"
+        ],
+        "title": "BotAutomationPolicyEdit",
+        "type": "object"
+      },
+      "BotAutomationPolicyView": {
+        "additionalProperties": false,
+        "properties": {
+          "auto_approve": {
+            "title": "Auto Approve",
+            "type": "boolean"
+          },
+          "bot_id": {
+            "title": "Bot Id",
+            "type": "string"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "bot_id",
+          "revision",
+          "auto_approve"
+        ],
+        "title": "BotAutomationPolicyView",
+        "type": "object"
+      },
       "BotBudgetEdit": {
         "additionalProperties": false,
         "properties": {
@@ -5152,6 +5567,17 @@
             "title": "Bot Id",
             "type": "string"
           },
+          "bot_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Bot Name"
+          },
           "can_revoke": {
             "title": "Can Revoke",
             "type": "boolean"
@@ -5217,6 +5643,7 @@
         "required": [
           "id",
           "bot_id",
+          "bot_name",
           "connection_id",
           "name",
           "kind",
@@ -5343,11 +5770,22 @@
             "title": "Can Add",
             "type": "boolean"
           },
+          "can_give_personal": {
+            "title": "Can Give Personal",
+            "type": "boolean"
+          },
           "items": {
             "items": {
               "$ref": "#/components/schemas/BotConnectionAccess"
             },
             "title": "Items",
+            "type": "array"
+          },
+          "personal_connection_kinds": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Personal Connection Kinds",
             "type": "array"
           },
           "revision": {
@@ -5359,6 +5797,8 @@
           "bot_id",
           "revision",
           "can_add",
+          "can_give_personal",
+          "personal_connection_kinds",
           "items"
         ],
         "title": "BotConnections",
@@ -5458,10 +5898,49 @@
           }
         },
         "required": [
-          "request_key",
-          "name"
+          "name",
+          "request_key"
         ],
         "title": "BotCreate",
+        "type": "object"
+      },
+      "BotDefinition": {
+        "additionalProperties": false,
+        "properties": {
+          "avatar": {
+            "default": "moyai",
+            "enum": [
+              "moyai",
+              "spark",
+              "code",
+              "compass"
+            ],
+            "title": "Avatar",
+            "type": "string"
+          },
+          "description": {
+            "default": "",
+            "maxLength": 1000,
+            "title": "Description",
+            "type": "string"
+          },
+          "instructions": {
+            "default": "",
+            "maxLength": 32000,
+            "title": "Instructions",
+            "type": "string"
+          },
+          "name": {
+            "maxLength": 100,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "title": "BotDefinition",
         "type": "object"
       },
       "BotDelete": {
@@ -5699,6 +6178,16 @@
             "title": "Kind",
             "type": "string"
           },
+          "pending_question": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PendingRequests"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "revision": {
             "title": "Revision",
             "type": "integer"
@@ -5776,7 +6265,8 @@
           "created_at",
           "state",
           "revision",
-          "snoozed_until"
+          "snoozed_until",
+          "pending_question"
         ],
         "title": "BotInboxItem",
         "type": "object"
@@ -5999,6 +6489,14 @@
             "title": "Can Delete",
             "type": "boolean"
           },
+          "memory_scope": {
+            "enum": [
+              "audience",
+              "bot"
+            ],
+            "title": "Memory Scope",
+            "type": "string"
+          },
           "paths": {
             "items": {
               "type": "string"
@@ -6017,6 +6515,7 @@
         },
         "required": [
           "scope_id",
+          "memory_scope",
           "paths",
           "truncated",
           "can_delete"
@@ -6207,6 +6706,575 @@
         "title": "BotOverviewItem",
         "type": "object"
       },
+      "BotPeer": {
+        "additionalProperties": false,
+        "properties": {
+          "can_revoke": {
+            "title": "Can Revoke",
+            "type": "boolean"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          },
+          "source_bot_id": {
+            "title": "Source Bot Id",
+            "type": "string"
+          },
+          "source_name": {
+            "title": "Source Name",
+            "type": "string"
+          },
+          "state": {
+            "enum": [
+              "available",
+              "paused",
+              "revoked"
+            ],
+            "title": "State",
+            "type": "string"
+          },
+          "target_bot_id": {
+            "title": "Target Bot Id",
+            "type": "string"
+          },
+          "target_name": {
+            "title": "Target Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "source_bot_id",
+          "source_name",
+          "target_bot_id",
+          "target_name",
+          "revision",
+          "state",
+          "can_revoke"
+        ],
+        "title": "BotPeer",
+        "type": "object"
+      },
+      "BotPeerAdd": {
+        "additionalProperties": false,
+        "properties": {
+          "acknowledge_audience": {
+            "default": false,
+            "title": "Acknowledge Audience",
+            "type": "boolean"
+          },
+          "revision": {
+            "minimum": 1.0,
+            "title": "Revision",
+            "type": "integer"
+          },
+          "target_bot_id": {
+            "format": "uuid",
+            "title": "Target Bot Id",
+            "type": "string"
+          },
+          "target_revision": {
+            "minimum": 1.0,
+            "title": "Target Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "target_bot_id",
+          "revision",
+          "target_revision"
+        ],
+        "title": "BotPeerAdd",
+        "type": "object"
+      },
+      "BotPeerChoice": {
+        "additionalProperties": false,
+        "properties": {
+          "avatar": {
+            "enum": [
+              "moyai",
+              "spark",
+              "code",
+              "compass"
+            ],
+            "title": "Avatar",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "avatar",
+          "revision"
+        ],
+        "title": "BotPeerChoice",
+        "type": "object"
+      },
+      "BotPeerPending": {
+        "properties": {
+          "blocked_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Blocked Reason"
+          },
+          "bot_id": {
+            "title": "Bot Id",
+            "type": "string"
+          },
+          "bot_name": {
+            "title": "Bot Name",
+            "type": "string"
+          },
+          "pending": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PendingRequests"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "turn_id": {
+            "title": "Turn Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "turn_id",
+          "bot_id",
+          "bot_name",
+          "pending",
+          "blocked_reason"
+        ],
+        "title": "BotPeerPending",
+        "type": "object"
+      },
+      "BotPeerPendingPage": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/BotPeerPending"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "next_before": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Before"
+          }
+        },
+        "required": [
+          "items",
+          "next_before"
+        ],
+        "title": "BotPeerPendingPage",
+        "type": "object"
+      },
+      "BotPeerRemove": {
+        "additionalProperties": false,
+        "properties": {
+          "revision": {
+            "minimum": 1.0,
+            "title": "Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "revision"
+        ],
+        "title": "BotPeerRemove",
+        "type": "object"
+      },
+      "BotPeerRemoved": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          },
+          "revoked": {
+            "title": "Revoked",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "revision",
+          "revoked"
+        ],
+        "title": "BotPeerRemoved",
+        "type": "object"
+      },
+      "BotPeerRequestDecided": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          },
+          "state": {
+            "enum": [
+              "approved",
+              "declined"
+            ],
+            "title": "State",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "revision",
+          "state"
+        ],
+        "title": "BotPeerRequestDecided",
+        "type": "object"
+      },
+      "BotPeerRequestDecision": {
+        "additionalProperties": false,
+        "properties": {
+          "acknowledge_audience": {
+            "default": false,
+            "title": "Acknowledge Audience",
+            "type": "boolean"
+          },
+          "action": {
+            "enum": [
+              "approve",
+              "decline"
+            ],
+            "title": "Action",
+            "type": "string"
+          },
+          "revision": {
+            "minimum": 1.0,
+            "title": "Revision",
+            "type": "integer"
+          },
+          "source_revision": {
+            "minimum": 1.0,
+            "title": "Source Revision",
+            "type": "integer"
+          },
+          "target_revision": {
+            "minimum": 1.0,
+            "title": "Target Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "revision",
+          "source_revision",
+          "target_revision",
+          "action"
+        ],
+        "title": "BotPeerRequestDecision",
+        "type": "object"
+      },
+      "BotPeerRequestEdit": {
+        "additionalProperties": false,
+        "properties": {
+          "acknowledge_audience": {
+            "default": false,
+            "title": "Acknowledge Audience",
+            "type": "boolean"
+          },
+          "action": {
+            "enum": [
+              "request",
+              "cancel"
+            ],
+            "title": "Action",
+            "type": "string"
+          },
+          "reason": {
+            "default": "",
+            "maxLength": 1000,
+            "title": "Reason",
+            "type": "string"
+          },
+          "revision": {
+            "minimum": 0.0,
+            "title": "Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "revision",
+          "action"
+        ],
+        "title": "BotPeerRequestEdit",
+        "type": "object"
+      },
+      "BotPeerRequestReview": {
+        "additionalProperties": false,
+        "properties": {
+          "created_at": {
+            "title": "Created At",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "reason": {
+            "title": "Reason",
+            "type": "string"
+          },
+          "requester_id": {
+            "title": "Requester Id",
+            "type": "string"
+          },
+          "requester_name": {
+            "title": "Requester Name",
+            "type": "string"
+          },
+          "requester_username": {
+            "title": "Requester Username",
+            "type": "string"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          },
+          "source_bot_count": {
+            "title": "Source Bot Count",
+            "type": "integer"
+          },
+          "source_bot_id": {
+            "title": "Source Bot Id",
+            "type": "string"
+          },
+          "source_name": {
+            "title": "Source Name",
+            "type": "string"
+          },
+          "source_revision": {
+            "title": "Source Revision",
+            "type": "integer"
+          },
+          "source_user_count": {
+            "title": "Source User Count",
+            "type": "integer"
+          },
+          "target_bot_id": {
+            "title": "Target Bot Id",
+            "type": "string"
+          },
+          "target_name": {
+            "title": "Target Name",
+            "type": "string"
+          },
+          "target_revision": {
+            "title": "Target Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "source_bot_id",
+          "source_name",
+          "source_revision",
+          "target_bot_id",
+          "target_name",
+          "target_revision",
+          "requester_id",
+          "requester_name",
+          "requester_username",
+          "source_user_count",
+          "source_bot_count",
+          "reason",
+          "revision",
+          "created_at"
+        ],
+        "title": "BotPeerRequestReview",
+        "type": "object"
+      },
+      "BotPeerRequestReviews": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/BotPeerRequestReview"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "next_cursor",
+          "total"
+        ],
+        "title": "BotPeerRequestReviews",
+        "type": "object"
+      },
+      "BotPeerRequestStatus": {
+        "additionalProperties": false,
+        "properties": {
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          },
+          "state": {
+            "enum": [
+              "not_requested",
+              "pending",
+              "cancelled",
+              "declined",
+              "granted"
+            ],
+            "title": "State",
+            "type": "string"
+          },
+          "target_bot_id": {
+            "title": "Target Bot Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "target_bot_id",
+          "state",
+          "revision"
+        ],
+        "title": "BotPeerRequestStatus",
+        "type": "object"
+      },
+      "BotPeerRequestsSent": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/BotPeerRequestStatus"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          }
+        },
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "title": "BotPeerRequestsSent",
+        "type": "object"
+      },
+      "BotPeersView": {
+        "additionalProperties": false,
+        "properties": {
+          "bot_id": {
+            "title": "Bot Id",
+            "type": "string"
+          },
+          "can_add": {
+            "title": "Can Add",
+            "type": "boolean"
+          },
+          "choices": {
+            "items": {
+              "$ref": "#/components/schemas/BotPeerChoice"
+            },
+            "title": "Choices",
+            "type": "array"
+          },
+          "choices_truncated": {
+            "title": "Choices Truncated",
+            "type": "boolean"
+          },
+          "incoming": {
+            "items": {
+              "$ref": "#/components/schemas/BotPeer"
+            },
+            "title": "Incoming",
+            "type": "array"
+          },
+          "outgoing": {
+            "items": {
+              "$ref": "#/components/schemas/BotPeer"
+            },
+            "title": "Outgoing",
+            "type": "array"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "bot_id",
+          "revision",
+          "outgoing",
+          "incoming",
+          "choices",
+          "choices_truncated",
+          "can_add"
+        ],
+        "title": "BotPeersView",
+        "type": "object"
+      },
       "BotPermissions-Input": {
         "additionalProperties": false,
         "properties": {
@@ -6254,6 +7322,271 @@
           "can_share"
         ],
         "title": "BotPermissions",
+        "type": "object"
+      },
+      "BotPersonalConnectionGrant": {
+        "additionalProperties": false,
+        "properties": {
+          "acknowledge_access": {
+            "default": false,
+            "title": "Acknowledge Access",
+            "type": "boolean"
+          },
+          "connection_id": {
+            "maxLength": 36,
+            "minLength": 1,
+            "title": "Connection Id",
+            "type": "string"
+          },
+          "connection_revision": {
+            "minimum": 1.0,
+            "title": "Connection Revision",
+            "type": "integer"
+          },
+          "revision": {
+            "minimum": 1.0,
+            "title": "Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "revision",
+          "connection_id",
+          "connection_revision"
+        ],
+        "title": "BotPersonalConnectionGrant",
+        "type": "object"
+      },
+      "BotPromiseClose": {
+        "additionalProperties": false,
+        "properties": {
+          "note": {
+            "maxLength": 4000,
+            "minLength": 1,
+            "title": "Note",
+            "type": "string"
+          },
+          "request_key": {
+            "maxLength": 100,
+            "minLength": 1,
+            "title": "Request Key",
+            "type": "string"
+          },
+          "state": {
+            "enum": [
+              "delivered",
+              "withdrawn"
+            ],
+            "title": "State",
+            "type": "string"
+          },
+          "version": {
+            "minimum": 1.0,
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "version",
+          "request_key",
+          "state",
+          "note"
+        ],
+        "title": "BotPromiseClose",
+        "type": "object"
+      },
+      "BotPromiseList": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/BotPromiseView"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "next_before": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Before"
+          }
+        },
+        "required": [
+          "items",
+          "next_before"
+        ],
+        "title": "BotPromiseList",
+        "type": "object"
+      },
+      "BotPromiseRedate": {
+        "additionalProperties": false,
+        "properties": {
+          "due_at": {
+            "format": "date-time",
+            "title": "Due At",
+            "type": "string"
+          },
+          "note": {
+            "maxLength": 4000,
+            "minLength": 1,
+            "title": "Note",
+            "type": "string"
+          },
+          "request_key": {
+            "maxLength": 100,
+            "minLength": 1,
+            "title": "Request Key",
+            "type": "string"
+          },
+          "version": {
+            "minimum": 1.0,
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "version",
+          "request_key",
+          "due_at",
+          "note"
+        ],
+        "title": "BotPromiseRedate",
+        "type": "object"
+      },
+      "BotPromiseView": {
+        "additionalProperties": false,
+        "properties": {
+          "bot_id": {
+            "title": "Bot Id",
+            "type": "string"
+          },
+          "can_manage": {
+            "title": "Can Manage",
+            "type": "boolean"
+          },
+          "created_at": {
+            "title": "Created At",
+            "type": "string"
+          },
+          "due_at": {
+            "title": "Due At",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "last_wake_status": {
+            "anyOf": [
+              {
+                "enum": [
+                  "queued",
+                  "blocked",
+                  "paused"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Wake Status"
+          },
+          "note": {
+            "title": "Note",
+            "type": "string"
+          },
+          "outcome": {
+            "title": "Outcome",
+            "type": "string"
+          },
+          "owed_to": {
+            "title": "Owed To",
+            "type": "string"
+          },
+          "redates": {
+            "title": "Redates",
+            "type": "integer"
+          },
+          "state": {
+            "enum": [
+              "open",
+              "delivered",
+              "withdrawn",
+              "unconfirmed"
+            ],
+            "title": "State",
+            "type": "string"
+          },
+          "task_deleted": {
+            "title": "Task Deleted",
+            "type": "boolean"
+          },
+          "task_id": {
+            "title": "Task Id",
+            "type": "string"
+          },
+          "task_key": {
+            "title": "Task Key",
+            "type": "string"
+          },
+          "updated_at": {
+            "title": "Updated At",
+            "type": "string"
+          },
+          "version": {
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "bot_id",
+          "task_id",
+          "task_key",
+          "task_deleted",
+          "outcome",
+          "owed_to",
+          "due_at",
+          "state",
+          "note",
+          "redates",
+          "version",
+          "last_wake_status",
+          "can_manage",
+          "created_at",
+          "updated_at"
+        ],
+        "title": "BotPromiseView",
+        "type": "object"
+      },
+      "BotQuestion": {
+        "description": "A saved question the current requester can answer in this conversation.",
+        "properties": {
+          "can_reply_with_text": {
+            "title": "Can Reply With Text",
+            "type": "boolean"
+          },
+          "pending": {
+            "$ref": "#/components/schemas/PendingRequests"
+          },
+          "turn_id": {
+            "title": "Turn Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "turn_id",
+          "pending",
+          "can_reply_with_text"
+        ],
+        "title": "BotQuestion",
         "type": "object"
       },
       "BotSecretCreate": {
@@ -6681,6 +8014,35 @@
         "title": "BotSlackOAuthStart",
         "type": "object"
       },
+      "BotSlackPolicySelection": {
+        "additionalProperties": false,
+        "properties": {
+          "acknowledge_shared_context": {
+            "default": false,
+            "title": "Acknowledge Shared Context",
+            "type": "boolean"
+          },
+          "revision": {
+            "minimum": 1.0,
+            "title": "Revision",
+            "type": "integer"
+          },
+          "sender_policy": {
+            "enum": [
+              "people_with_access",
+              "organization_members"
+            ],
+            "title": "Sender Policy",
+            "type": "string"
+          }
+        },
+        "required": [
+          "revision",
+          "sender_policy"
+        ],
+        "title": "BotSlackPolicySelection",
+        "type": "object"
+      },
       "BotSlackSetup": {
         "additionalProperties": false,
         "properties": {
@@ -6755,6 +8117,11 @@
             "title": "Connected",
             "type": "boolean"
           },
+          "organization_policy_available": {
+            "default": false,
+            "title": "Organization Policy Available",
+            "type": "boolean"
+          },
           "provisioning": {
             "const": "manifest_oauth",
             "default": "manifest_oauth",
@@ -6773,8 +8140,11 @@
             "type": "array"
           },
           "sender_policy": {
-            "const": "people_with_access",
             "default": "people_with_access",
+            "enum": [
+              "people_with_access",
+              "organization_members"
+            ],
             "title": "Sender Policy",
             "type": "string"
           },
@@ -6819,6 +8189,7 @@
           "bot_user_id",
           "selected_channels",
           "sender_policy",
+          "organization_policy_available",
           "provisioning"
         ],
         "title": "BotSlackView",
@@ -6850,6 +8221,15 @@
             "default": false,
             "title": "Can Manage Usage",
             "type": "boolean"
+          },
+          "conversation_scope": {
+            "default": "audience",
+            "enum": [
+              "audience",
+              "bot"
+            ],
+            "title": "Conversation Scope",
+            "type": "string"
           },
           "created_at": {
             "title": "Created At",
@@ -6910,11 +8290,1091 @@
           "can_archive",
           "can_manage_usage",
           "can_delete",
+          "conversation_scope",
           "shared",
           "created_at",
           "updated_at"
         ],
         "title": "BotSummary",
+        "type": "object"
+      },
+      "BotTaskAssigneeInput": {
+        "additionalProperties": false,
+        "properties": {
+          "user_id": {
+            "anyOf": [
+              {
+                "maxLength": 512,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "User Id"
+          },
+          "username": {
+            "anyOf": [
+              {
+                "maxLength": 254,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Exact sign-in email in a product organization, or sign-in name in standalone mode.",
+            "title": "Username"
+          }
+        },
+        "title": "BotTaskAssigneeInput",
+        "type": "object"
+      },
+      "BotTaskAssigneeView": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "user_id": {
+            "title": "User Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "user_id",
+          "name"
+        ],
+        "title": "BotTaskAssigneeView",
+        "type": "object"
+      },
+      "BotTaskBoardEdit": {
+        "additionalProperties": false,
+        "properties": {
+          "acknowledge_shared_content": {
+            "default": false,
+            "title": "Acknowledge Shared Content",
+            "type": "boolean"
+          },
+          "revision": {
+            "minimum": 1.0,
+            "title": "Revision",
+            "type": "integer"
+          },
+          "visibility": {
+            "enum": [
+              "private",
+              "organization"
+            ],
+            "title": "Visibility",
+            "type": "string"
+          }
+        },
+        "required": [
+          "revision",
+          "visibility"
+        ],
+        "title": "BotTaskBoardEdit",
+        "type": "object"
+      },
+      "BotTaskBoardView": {
+        "additionalProperties": false,
+        "properties": {
+          "assignee_lookup": {
+            "default": "username",
+            "enum": [
+              "email",
+              "username"
+            ],
+            "title": "Assignee Lookup",
+            "type": "string"
+          },
+          "bot_id": {
+            "title": "Bot Id",
+            "type": "string"
+          },
+          "can_edit": {
+            "title": "Can Edit",
+            "type": "boolean"
+          },
+          "can_open_bot": {
+            "title": "Can Open Bot",
+            "type": "boolean"
+          },
+          "can_share": {
+            "title": "Can Share",
+            "type": "boolean"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "organization_available": {
+            "title": "Organization Available",
+            "type": "boolean"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          },
+          "visibility": {
+            "enum": [
+              "private",
+              "organization"
+            ],
+            "title": "Visibility",
+            "type": "string"
+          }
+        },
+        "required": [
+          "bot_id",
+          "name",
+          "visibility",
+          "revision",
+          "can_edit",
+          "can_share",
+          "can_open_bot",
+          "organization_available",
+          "assignee_lookup"
+        ],
+        "title": "BotTaskBoardView",
+        "type": "object"
+      },
+      "BotTaskBoards": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/BotTaskBoardView"
+            },
+            "title": "Items",
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "BotTaskBoards",
+        "type": "object"
+      },
+      "BotTaskClaim": {
+        "additionalProperties": false,
+        "properties": {
+          "request_key": {
+            "maxLength": 100,
+            "minLength": 1,
+            "title": "Request Key",
+            "type": "string"
+          },
+          "session_id": {
+            "format": "uuid",
+            "title": "Session Id",
+            "type": "string"
+          },
+          "version": {
+            "minimum": 1.0,
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "version",
+          "request_key",
+          "session_id"
+        ],
+        "title": "BotTaskClaim",
+        "type": "object"
+      },
+      "BotTaskCreate": {
+        "additionalProperties": false,
+        "properties": {
+          "assignee": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BotTaskAssigneeInput"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional responsible person. Assignment grants no access, sends no notification, and is separate from a session claim."
+          },
+          "depends_on": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "maxItems": 100,
+            "title": "Depends On",
+            "type": "array"
+          },
+          "description": {
+            "default": "",
+            "maxLength": 32000,
+            "title": "Description",
+            "type": "string"
+          },
+          "folder": {
+            "default": "",
+            "maxLength": 100,
+            "title": "Folder",
+            "type": "string"
+          },
+          "priority": {
+            "default": "normal",
+            "enum": [
+              "urgent",
+              "high",
+              "normal",
+              "low"
+            ],
+            "title": "Priority",
+            "type": "string"
+          },
+          "request_key": {
+            "maxLength": 100,
+            "minLength": 1,
+            "title": "Request Key",
+            "type": "string"
+          },
+          "status": {
+            "default": "up_next",
+            "enum": [
+              "up_next",
+              "working",
+              "in_review",
+              "complete",
+              "canceled"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "tags": {
+            "items": {
+              "maxLength": 60,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Tags",
+            "type": "array"
+          },
+          "title": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "title",
+          "request_key"
+        ],
+        "title": "BotTaskCreate",
+        "type": "object"
+      },
+      "BotTaskEdit": {
+        "additionalProperties": false,
+        "properties": {
+          "assignee": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BotTaskAssigneeInput"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Omit to preserve assignment; null clears it. A person is separate from the child-session claim. This grants no access or notification."
+          },
+          "depends_on": {
+            "anyOf": [
+              {
+                "items": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "maxItems": 100,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Depends On"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "maxLength": 32000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description"
+          },
+          "folder": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Folder"
+          },
+          "priority": {
+            "anyOf": [
+              {
+                "enum": [
+                  "urgent",
+                  "high",
+                  "normal",
+                  "low"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Priority"
+          },
+          "request_key": {
+            "maxLength": 100,
+            "minLength": 1,
+            "title": "Request Key",
+            "type": "string"
+          },
+          "status": {
+            "anyOf": [
+              {
+                "enum": [
+                  "up_next",
+                  "working",
+                  "in_review",
+                  "complete",
+                  "canceled"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Status"
+          },
+          "tags": {
+            "anyOf": [
+              {
+                "items": {
+                  "maxLength": 60,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxItems": 20,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tags"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title"
+          },
+          "version": {
+            "minimum": 1.0,
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "version",
+          "request_key"
+        ],
+        "title": "BotTaskEdit",
+        "type": "object"
+      },
+      "BotTaskList": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "$ref": "#/components/schemas/BotTaskBoardView"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/BotTaskView"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "next_after": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next After"
+          }
+        },
+        "required": [
+          "board",
+          "items",
+          "next_after"
+        ],
+        "title": "BotTaskList",
+        "type": "object"
+      },
+      "BotTaskMutation": {
+        "additionalProperties": false,
+        "properties": {
+          "request_key": {
+            "maxLength": 100,
+            "minLength": 1,
+            "title": "Request Key",
+            "type": "string"
+          },
+          "version": {
+            "minimum": 1.0,
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "version",
+          "request_key"
+        ],
+        "title": "BotTaskMutation",
+        "type": "object"
+      },
+      "BotTaskView": {
+        "additionalProperties": false,
+        "properties": {
+          "assignee": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BotTaskAssigneeView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "blocked_by": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Blocked By",
+            "type": "array"
+          },
+          "bot_id": {
+            "title": "Bot Id",
+            "type": "string"
+          },
+          "claimed": {
+            "title": "Claimed",
+            "type": "boolean"
+          },
+          "created_at": {
+            "title": "Created At",
+            "type": "string"
+          },
+          "deleted": {
+            "title": "Deleted",
+            "type": "boolean"
+          },
+          "depends_on": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Depends On",
+            "type": "array"
+          },
+          "description": {
+            "title": "Description",
+            "type": "string"
+          },
+          "folder": {
+            "title": "Folder",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "key": {
+            "title": "Key",
+            "type": "string"
+          },
+          "number": {
+            "title": "Number",
+            "type": "integer"
+          },
+          "priority": {
+            "enum": [
+              "urgent",
+              "high",
+              "normal",
+              "low"
+            ],
+            "title": "Priority",
+            "type": "string"
+          },
+          "session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Session Id"
+          },
+          "status": {
+            "enum": [
+              "up_next",
+              "working",
+              "in_review",
+              "complete",
+              "canceled"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Tags",
+            "type": "array"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "updated_at": {
+            "title": "Updated At",
+            "type": "string"
+          },
+          "version": {
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "bot_id",
+          "key",
+          "number",
+          "title",
+          "description",
+          "status",
+          "priority",
+          "folder",
+          "tags",
+          "depends_on",
+          "blocked_by",
+          "version",
+          "deleted",
+          "claimed",
+          "session_id",
+          "assignee",
+          "created_at",
+          "updated_at"
+        ],
+        "title": "BotTaskView",
+        "type": "object"
+      },
+      "BotTemplateChanged": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          },
+          "visibility": {
+            "enum": [
+              "private",
+              "organization",
+              "deleted"
+            ],
+            "title": "Visibility",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "revision",
+          "visibility"
+        ],
+        "title": "BotTemplateChanged",
+        "type": "object"
+      },
+      "BotTemplateContent": {
+        "additionalProperties": false,
+        "properties": {
+          "avatar": {
+            "default": "moyai",
+            "enum": [
+              "moyai",
+              "spark",
+              "code",
+              "compass"
+            ],
+            "title": "Avatar",
+            "type": "string"
+          },
+          "description": {
+            "maxLength": 1000,
+            "minLength": 1,
+            "title": "Description",
+            "type": "string"
+          },
+          "instructions": {
+            "maxLength": 32000,
+            "minLength": 1,
+            "title": "Instructions",
+            "type": "string"
+          },
+          "name": {
+            "maxLength": 100,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "description",
+          "instructions",
+          "avatar"
+        ],
+        "title": "BotTemplateContent",
+        "type": "object"
+      },
+      "BotTemplateControl": {
+        "additionalProperties": false,
+        "properties": {
+          "acknowledge_content": {
+            "default": false,
+            "title": "Acknowledge Content",
+            "type": "boolean"
+          },
+          "action": {
+            "enum": [
+              "share",
+              "unshare",
+              "delete"
+            ],
+            "title": "Action",
+            "type": "string"
+          },
+          "revision": {
+            "minimum": 1.0,
+            "title": "Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "revision",
+          "action"
+        ],
+        "title": "BotTemplateControl",
+        "type": "object"
+      },
+      "BotTemplateEdit": {
+        "additionalProperties": false,
+        "properties": {
+          "avatar": {
+            "default": "moyai",
+            "enum": [
+              "moyai",
+              "spark",
+              "code",
+              "compass"
+            ],
+            "title": "Avatar",
+            "type": "string"
+          },
+          "description": {
+            "maxLength": 1000,
+            "minLength": 1,
+            "title": "Description",
+            "type": "string"
+          },
+          "instructions": {
+            "maxLength": 32000,
+            "minLength": 1,
+            "title": "Instructions",
+            "type": "string"
+          },
+          "name": {
+            "maxLength": 100,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          },
+          "revision": {
+            "minimum": 1.0,
+            "title": "Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "name",
+          "description",
+          "instructions",
+          "revision"
+        ],
+        "title": "BotTemplateEdit",
+        "type": "object"
+      },
+      "BotTemplateLink": {
+        "additionalProperties": false,
+        "properties": {
+          "author_name": {
+            "title": "Author Name",
+            "type": "string"
+          },
+          "token": {
+            "title": "Token",
+            "type": "string"
+          }
+        },
+        "required": [
+          "token",
+          "author_name"
+        ],
+        "title": "BotTemplateLink",
+        "type": "object"
+      },
+      "BotTemplateLinkCopy": {
+        "additionalProperties": false,
+        "properties": {
+          "avatar": {
+            "default": "moyai",
+            "enum": [
+              "moyai",
+              "spark",
+              "code",
+              "compass"
+            ],
+            "title": "Avatar",
+            "type": "string"
+          },
+          "description": {
+            "default": "",
+            "maxLength": 1000,
+            "title": "Description",
+            "type": "string"
+          },
+          "instructions": {
+            "default": "",
+            "maxLength": 32000,
+            "title": "Instructions",
+            "type": "string"
+          },
+          "name": {
+            "maxLength": 100,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          },
+          "request_key": {
+            "maxLength": 100,
+            "minLength": 1,
+            "title": "Request Key",
+            "type": "string"
+          },
+          "token": {
+            "maxLength": 100000,
+            "minLength": 1,
+            "title": "Token",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "request_key",
+          "token"
+        ],
+        "title": "BotTemplateLinkCopy",
+        "type": "object"
+      },
+      "BotTemplateLinkCreate": {
+        "additionalProperties": false,
+        "properties": {
+          "acknowledge_public": {
+            "default": false,
+            "title": "Acknowledge Public",
+            "type": "boolean"
+          },
+          "revision": {
+            "minimum": 1.0,
+            "title": "Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "revision"
+        ],
+        "title": "BotTemplateLinkCreate",
+        "type": "object"
+      },
+      "BotTemplateLinkRead": {
+        "additionalProperties": false,
+        "properties": {
+          "token": {
+            "maxLength": 100000,
+            "minLength": 1,
+            "title": "Token",
+            "type": "string"
+          }
+        },
+        "required": [
+          "token"
+        ],
+        "title": "BotTemplateLinkRead",
+        "type": "object"
+      },
+      "BotTemplatePage": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/BotTemplateView"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "next_before": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Before"
+          }
+        },
+        "required": [
+          "items",
+          "next_before"
+        ],
+        "title": "BotTemplatePage",
+        "type": "object"
+      },
+      "BotTemplateRename": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "maxLength": 100,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          },
+          "revision": {
+            "minimum": 1.0,
+            "title": "Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "revision",
+          "name"
+        ],
+        "title": "BotTemplateRename",
+        "type": "object"
+      },
+      "BotTemplateSnapshot": {
+        "additionalProperties": false,
+        "properties": {
+          "author_name": {
+            "maxLength": 512,
+            "title": "Author Name",
+            "type": "string"
+          },
+          "content": {
+            "$ref": "#/components/schemas/BotTemplateContent"
+          },
+          "created_at": {
+            "maxLength": 40,
+            "title": "Created At",
+            "type": "string"
+          },
+          "version": {
+            "const": 1,
+            "default": 1,
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "version",
+          "content",
+          "author_name",
+          "created_at"
+        ],
+        "title": "BotTemplateSnapshot",
+        "type": "object"
+      },
+      "BotTemplateStart": {
+        "additionalProperties": false,
+        "properties": {
+          "request_key": {
+            "maxLength": 100,
+            "minLength": 1,
+            "title": "Request Key",
+            "type": "string"
+          },
+          "revision": {
+            "minimum": 1.0,
+            "title": "Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "revision",
+          "request_key"
+        ],
+        "title": "BotTemplateStart",
+        "type": "object"
+      },
+      "BotTemplateView": {
+        "additionalProperties": false,
+        "properties": {
+          "author_name": {
+            "title": "Author Name",
+            "type": "string"
+          },
+          "can_delete": {
+            "title": "Can Delete",
+            "type": "boolean"
+          },
+          "can_edit": {
+            "title": "Can Edit",
+            "type": "boolean"
+          },
+          "can_publish": {
+            "title": "Can Publish",
+            "type": "boolean"
+          },
+          "can_rename": {
+            "title": "Can Rename",
+            "type": "boolean"
+          },
+          "content": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BotTemplateContent"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "created_at": {
+            "title": "Created At",
+            "type": "string"
+          },
+          "draft_status": {
+            "enum": [
+              "drafting",
+              "ready",
+              "needs_attention"
+            ],
+            "title": "Draft Status",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "publication_blocked": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Publication Blocked"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          },
+          "source_bot_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Bot Id"
+          },
+          "updated_at": {
+            "title": "Updated At",
+            "type": "string"
+          },
+          "visibility": {
+            "enum": [
+              "private",
+              "organization"
+            ],
+            "title": "Visibility",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "revision",
+          "visibility",
+          "content",
+          "author_name",
+          "created_at",
+          "updated_at",
+          "can_edit",
+          "can_rename",
+          "can_delete",
+          "can_publish",
+          "publication_blocked",
+          "source_bot_id",
+          "draft_status"
+        ],
+        "title": "BotTemplateView",
         "type": "object"
       },
       "BotUsage": {
@@ -7381,6 +9841,127 @@
         "title": "BrowserTabs",
         "type": "object"
       },
+      "CalendarEventCreate": {
+        "additionalProperties": false,
+        "properties": {
+          "calendar_id": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "title": "Calendar Id",
+            "type": "string"
+          },
+          "event_id": {
+            "description": "Choose a new UUID without hyphens. Keep this ID for verification and retries.",
+            "pattern": "^[a-f0-9]{32}$",
+            "title": "Event Id",
+            "type": "string"
+          },
+          "meeting": {
+            "$ref": "#/components/schemas/NewCalendarMeeting"
+          },
+          "send_updates": {
+            "description": "Google notification recipients: all attendees, external calendar guests only, or none.",
+            "enum": [
+              "all",
+              "externalOnly",
+              "none"
+            ],
+            "title": "Send Updates",
+            "type": "string"
+          }
+        },
+        "required": [
+          "calendar_id",
+          "send_updates",
+          "event_id",
+          "meeting"
+        ],
+        "title": "CalendarEventCreate",
+        "type": "object"
+      },
+      "CalendarEventEdit": {
+        "additionalProperties": false,
+        "properties": {
+          "calendar_id": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "title": "Calendar Id",
+            "type": "string"
+          },
+          "changes": {
+            "$ref": "#/components/schemas/CalendarMeetingEdits"
+          },
+          "current_attendees": {
+            "description": "All email addresses on the current meeting, including its organizer if listed as an attendee.",
+            "items": {
+              "maxLength": 254,
+              "minLength": 3,
+              "pattern": "^[^\\s@<>]+@[^\\s@<>]+$",
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Current Attendees",
+            "type": "array"
+          },
+          "current_start": {
+            "description": "Current start.date or start.dateTime from the exact event.",
+            "maxLength": 40,
+            "minLength": 1,
+            "title": "Current Start",
+            "type": "string"
+          },
+          "current_title": {
+            "description": "Current event summary exactly as read. Use an empty string for an untitled event.",
+            "maxLength": 1000,
+            "title": "Current Title",
+            "type": "string"
+          },
+          "etag": {
+            "description": "Exact quoted etag from a fresh event read.",
+            "maxLength": 1024,
+            "title": "Etag",
+            "type": "string"
+          },
+          "event_id": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "title": "Event Id",
+            "type": "string"
+          },
+          "send_updates": {
+            "description": "Google notification recipients: all attendees, external calendar guests only, or none.",
+            "enum": [
+              "all",
+              "externalOnly",
+              "none"
+            ],
+            "title": "Send Updates",
+            "type": "string"
+          },
+          "target": {
+            "enum": [
+              "event",
+              "instance",
+              "series"
+            ],
+            "title": "Target",
+            "type": "string"
+          }
+        },
+        "required": [
+          "calendar_id",
+          "send_updates",
+          "event_id",
+          "etag",
+          "target",
+          "current_title",
+          "current_start",
+          "current_attendees",
+          "changes"
+        ],
+        "title": "CalendarEventEdit",
+        "type": "object"
+      },
       "CalendarHintReceipt": {
         "properties": {
           "received": {
@@ -7393,6 +9974,78 @@
           "received"
         ],
         "title": "CalendarHintReceipt",
+        "type": "object"
+      },
+      "CalendarMeetingEdits": {
+        "additionalProperties": false,
+        "properties": {
+          "attendees": {
+            "anyOf": [
+              {
+                "items": {
+                  "maxLength": 254,
+                  "minLength": 3,
+                  "pattern": "^[^\\s@<>]+@[^\\s@<>]+$",
+                  "type": "string"
+                },
+                "maxItems": 20,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Attendees"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "maxLength": 4000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description"
+          },
+          "location": {
+            "anyOf": [
+              {
+                "maxLength": 1000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Location"
+          },
+          "period": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MeetingPeriod"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "summary": {
+            "anyOf": [
+              {
+                "maxLength": 1000,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Summary"
+          }
+        },
+        "title": "CalendarMeetingEdits",
         "type": "object"
       },
       "CapabilityUpdateEvent": {
@@ -7418,6 +10071,136 @@
           "data"
         ],
         "title": "CapabilityUpdateEvent",
+        "type": "object"
+      },
+      "ChatCandidate": {
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          },
+          "username": {
+            "title": "Username",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "username",
+          "revision"
+        ],
+        "title": "ChatCandidate",
+        "type": "object"
+      },
+      "ChatMember": {
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          },
+          "role": {
+            "enum": [
+              "owner",
+              "contributor",
+              "viewer"
+            ],
+            "title": "Role",
+            "type": "string"
+          },
+          "username": {
+            "title": "Username",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "username",
+          "revision",
+          "role"
+        ],
+        "title": "ChatMember",
+        "type": "object"
+      },
+      "ChatMemberEdit": {
+        "additionalProperties": false,
+        "properties": {
+          "revision": {
+            "minimum": 0.0,
+            "title": "Revision",
+            "type": "integer"
+          },
+          "role": {
+            "anyOf": [
+              {
+                "enum": [
+                  "contributor",
+                  "viewer"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Role"
+          },
+          "user_id": {
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "User Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "user_id",
+          "role",
+          "revision"
+        ],
+        "title": "ChatMemberEdit",
+        "type": "object"
+      },
+      "ChatSharing": {
+        "properties": {
+          "members": {
+            "items": {
+              "$ref": "#/components/schemas/ChatMember"
+            },
+            "title": "Members",
+            "type": "array"
+          },
+          "role": {
+            "enum": [
+              "owner",
+              "contributor",
+              "viewer"
+            ],
+            "title": "Role",
+            "type": "string"
+          }
+        },
+        "required": [
+          "members",
+          "role"
+        ],
+        "title": "ChatSharing",
         "type": "object"
       },
       "ComputerCommand": {
@@ -7899,6 +10682,11 @@
               }
             ],
             "title": "Attention Tools"
+          },
+          "calendar_event_writes": {
+            "default": false,
+            "title": "Calendar Event Writes",
+            "type": "boolean"
           },
           "gateway": {
             "anyOf": [
@@ -10646,6 +13434,42 @@
         "title": "GitLabProjectSelection",
         "type": "object"
       },
+      "GmailHintReceipt": {
+        "properties": {
+          "received": {
+            "default": true,
+            "title": "Received",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "received"
+        ],
+        "title": "GmailHintReceipt",
+        "type": "object"
+      },
+      "GmailPushMessage": {
+        "properties": {
+          "data": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "title": "Data",
+            "type": "string"
+          },
+          "messageId": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Messageid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "data",
+          "messageId"
+        ],
+        "title": "GmailPushMessage",
+        "type": "object"
+      },
       "GoalCommandResult": {
         "properties": {
           "goal": {
@@ -10875,6 +13699,149 @@
           "created_at"
         ],
         "title": "GoalView",
+        "type": "object"
+      },
+      "GuestHelperInput": {
+        "additionalProperties": false,
+        "description": "Existing public helper request schema.",
+        "properties": {
+          "tool_call_id": {
+            "maxLength": 250,
+            "minLength": 1,
+            "title": "Tool Call Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "tool_call_id"
+        ],
+        "title": "GuestHelperInput",
+        "type": "object"
+      },
+      "GuestHelperResult": {
+        "properties": {
+          "output": {
+            "title": "Output",
+            "type": "string"
+          }
+        },
+        "required": [
+          "output"
+        ],
+        "title": "GuestHelperResult",
+        "type": "object"
+      },
+      "GuestHelperStart": {
+        "properties": {
+          "operation": {
+            "$ref": "#/components/schemas/GuestOperationRef"
+          },
+          "task": {
+            "title": "Task",
+            "type": "string"
+          }
+        },
+        "required": [
+          "task",
+          "operation"
+        ],
+        "title": "GuestHelperStart",
+        "type": "object"
+      },
+      "GuestModelResult": {
+        "description": "Trusted SDK response plus the operations it authorizes.\n\n``response`` uses the SDK's own JSON representation, including media.\nThe broker, not the guest, publishes this value.",
+        "properties": {
+          "calls": {
+            "items": {
+              "$ref": "#/components/schemas/GuestOperationRef"
+            },
+            "title": "Calls",
+            "type": "array"
+          },
+          "response": {
+            "title": "Response",
+            "type": "string"
+          }
+        },
+        "required": [
+          "response",
+          "calls"
+        ],
+        "title": "GuestModelResult",
+        "type": "object"
+      },
+      "GuestOperationRef": {
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "model",
+              "tool",
+              "helper"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "run_id": {
+            "title": "Run Id",
+            "type": "string"
+          },
+          "tool_call_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tool Call Id"
+          }
+        },
+        "required": [
+          "id",
+          "run_id",
+          "kind",
+          "name",
+          "tool_call_id"
+        ],
+        "title": "GuestOperationRef",
+        "type": "object"
+      },
+      "GuestToolCallInput": {
+        "additionalProperties": false,
+        "properties": {
+          "tool_call_id": {
+            "maxLength": 250,
+            "minLength": 1,
+            "title": "Tool Call Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "tool_call_id"
+        ],
+        "title": "GuestToolCallInput",
+        "type": "object"
+      },
+      "GuestToolResult": {
+        "properties": {
+          "result": {
+            "title": "Result",
+            "type": "string"
+          }
+        },
+        "required": [
+          "result"
+        ],
+        "title": "GuestToolResult",
         "type": "object"
       },
       "HTTPValidationError": {
@@ -11594,7 +14561,8 @@
           "visibility": {
             "enum": [
               "private",
-              "shared"
+              "shared",
+              "restricted"
             ],
             "title": "Visibility",
             "type": "string"
@@ -12112,7 +15080,8 @@
           "provider": {
             "enum": [
               "google",
-              "okta"
+              "okta",
+              "entra"
             ],
             "title": "Provider",
             "type": "string"
@@ -12348,6 +15317,40 @@
         "title": "MeUser",
         "type": "object"
       },
+      "MeetingPeriod": {
+        "additionalProperties": false,
+        "description": "Exclusive end. Use two YYYY-MM-DD dates or two RFC3339 timestamps with offsets.",
+        "properties": {
+          "end": {
+            "maxLength": 40,
+            "title": "End",
+            "type": "string"
+          },
+          "start": {
+            "maxLength": 40,
+            "title": "Start",
+            "type": "string"
+          },
+          "time_zone": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Time Zone"
+          }
+        },
+        "required": [
+          "start",
+          "end"
+        ],
+        "title": "MeetingPeriod",
+        "type": "object"
+      },
       "MemoryInput": {
         "additionalProperties": false,
         "properties": {
@@ -12544,6 +15547,78 @@
         "title": "Mutation",
         "type": "object"
       },
+      "NewCalendarMeeting": {
+        "additionalProperties": false,
+        "properties": {
+          "attendees": {
+            "anyOf": [
+              {
+                "items": {
+                  "maxLength": 254,
+                  "minLength": 3,
+                  "pattern": "^[^\\s@<>]+@[^\\s@<>]+$",
+                  "type": "string"
+                },
+                "maxItems": 20,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Attendees"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "maxLength": 4000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description"
+          },
+          "location": {
+            "anyOf": [
+              {
+                "maxLength": 1000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Location"
+          },
+          "period": {
+            "$ref": "#/components/schemas/MeetingPeriod"
+          },
+          "recurrence": {
+            "items": {
+              "maxLength": 1024,
+              "pattern": "^(RRULE|RDATE|EXDATE|EXRULE)[:;][^\\r\\n]+$",
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Recurrence",
+            "type": "array"
+          },
+          "summary": {
+            "maxLength": 1000,
+            "minLength": 1,
+            "title": "Summary",
+            "type": "string"
+          }
+        },
+        "required": [
+          "summary",
+          "period"
+        ],
+        "title": "NewCalendarMeeting",
+        "type": "object"
+      },
       "NewMessage": {
         "properties": {
           "attachments": {
@@ -12688,7 +15763,8 @@
             "default": "shared",
             "enum": [
               "private",
-              "shared"
+              "shared",
+              "restricted"
             ],
             "title": "Visibility",
             "type": "string"
@@ -13193,6 +16269,17 @@
       },
       "PendingRequests": {
         "properties": {
+          "account_request": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BotAccountRequest"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "readOnly": true
+          },
           "approvals": {
             "items": {
               "$ref": "#/components/schemas/PendingToolCall"
@@ -13231,6 +16318,7 @@
           "calls",
           "approvals",
           "metadata",
+          "account_request",
           "questions"
         ],
         "title": "PendingRequests",
@@ -13265,6 +16353,35 @@
                 "type": "null"
               }
             ]
+          },
+          "bot_creation": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BotDefinition"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "readOnly": true
+          },
+          "calendar_change": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CalendarEventCreate"
+              },
+              {
+                "$ref": "#/components/schemas/CalendarEventEdit"
+              },
+              {
+                "$ref": "#/components/schemas/ReviewedCalendarEvent"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "readOnly": true,
+            "title": "Calendar Change"
           },
           "id": {
             "anyOf": [
@@ -13335,7 +16452,9 @@
           "provider_name",
           "provider_details",
           "part_kind",
-          "automation_approval"
+          "automation_approval",
+          "calendar_change",
+          "bot_creation"
         ],
         "title": "PendingToolCall",
         "type": "object"
@@ -13395,6 +16514,16 @@
       "PersonalOAuthRequest": {
         "additionalProperties": false,
         "properties": {
+          "calendar_event_writes": {
+            "default": false,
+            "title": "Calendar Event Writes",
+            "type": "boolean"
+          },
+          "calendar_existing_changes": {
+            "default": false,
+            "title": "Calendar Existing Changes",
+            "type": "boolean"
+          },
           "use_proactively": {
             "default": true,
             "title": "Use Proactively",
@@ -13446,6 +16575,16 @@
               }
             ],
             "title": "Attention Status"
+          },
+          "calendar_event_writes": {
+            "default": false,
+            "title": "Calendar Event Writes",
+            "type": "boolean"
+          },
+          "calendar_existing_changes": {
+            "default": false,
+            "title": "Calendar Existing Changes",
+            "type": "boolean"
           },
           "configured": {
             "title": "Configured",
@@ -13503,6 +16642,8 @@
           "name",
           "configured",
           "connected",
+          "calendar_event_writes",
+          "calendar_existing_changes",
           "connection_id",
           "revision",
           "use_proactively",
@@ -19097,6 +22238,85 @@
         "title": "ResponsibilityView",
         "type": "object"
       },
+      "ReviewedCalendarEvent": {
+        "additionalProperties": false,
+        "properties": {
+          "calendar_id": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "title": "Calendar Id",
+            "type": "string"
+          },
+          "current_attendees": {
+            "description": "All email addresses on the current meeting, including its organizer if listed as an attendee.",
+            "items": {
+              "maxLength": 254,
+              "minLength": 3,
+              "pattern": "^[^\\s@<>]+@[^\\s@<>]+$",
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Current Attendees",
+            "type": "array"
+          },
+          "current_start": {
+            "description": "Current start.date or start.dateTime from the exact event.",
+            "maxLength": 40,
+            "minLength": 1,
+            "title": "Current Start",
+            "type": "string"
+          },
+          "current_title": {
+            "description": "Current event summary exactly as read. Use an empty string for an untitled event.",
+            "maxLength": 1000,
+            "title": "Current Title",
+            "type": "string"
+          },
+          "etag": {
+            "description": "Exact quoted etag from a fresh event read.",
+            "maxLength": 1024,
+            "title": "Etag",
+            "type": "string"
+          },
+          "event_id": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "title": "Event Id",
+            "type": "string"
+          },
+          "send_updates": {
+            "description": "Google notification recipients: all attendees, external calendar guests only, or none.",
+            "enum": [
+              "all",
+              "externalOnly",
+              "none"
+            ],
+            "title": "Send Updates",
+            "type": "string"
+          },
+          "target": {
+            "enum": [
+              "event",
+              "instance",
+              "series"
+            ],
+            "title": "Target",
+            "type": "string"
+          }
+        },
+        "required": [
+          "calendar_id",
+          "send_updates",
+          "event_id",
+          "etag",
+          "target",
+          "current_title",
+          "current_start",
+          "current_attendees"
+        ],
+        "title": "ReviewedCalendarEvent",
+        "type": "object"
+      },
       "Revision": {
         "additionalProperties": false,
         "properties": {
@@ -19115,8 +22335,8 @@
       "RoleEdit": {
         "properties": {
           "email": {
+            "default": "",
             "maxLength": 254,
-            "minLength": 3,
             "title": "Email",
             "type": "string"
           },
@@ -19132,10 +22352,22 @@
             ],
             "title": "Role",
             "type": "string"
+          },
+          "user_id": {
+            "anyOf": [
+              {
+                "maxLength": 512,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "User Id"
           }
         },
         "required": [
-          "email",
           "role",
           "revision"
         ],
@@ -19360,6 +22592,13 @@
               }
             ]
           },
+          "bot_questions": {
+            "items": {
+              "$ref": "#/components/schemas/BotQuestion"
+            },
+            "title": "Bot Questions",
+            "type": "array"
+          },
           "can_answer": {
             "anyOf": [
               {
@@ -19431,6 +22670,11 @@
             ],
             "title": "Messages"
           },
+          "more_bot_questions": {
+            "default": false,
+            "title": "More Bot Questions",
+            "type": "boolean"
+          },
           "pending": {
             "anyOf": [
               {
@@ -19497,6 +22741,8 @@
         "required": [
           "goal",
           "bot",
+          "bot_questions",
+          "more_bot_questions",
           "session",
           "turns",
           "has_unsettled_effects",
@@ -19535,6 +22781,22 @@
           "can_manage": {
             "title": "Can Manage",
             "type": "boolean"
+          },
+          "chat_role": {
+            "anyOf": [
+              {
+                "enum": [
+                  "owner",
+                  "contributor",
+                  "viewer"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Chat Role"
           },
           "deleted": {
             "title": "Deleted",
@@ -19646,6 +22908,7 @@
           "workspace",
           "save_warning",
           "updated_at",
+          "chat_role",
           "can_manage",
           "pinned",
           "folder",
@@ -20218,7 +23481,8 @@
               {
                 "enum": [
                   "slack",
-                  "delegation"
+                  "delegation",
+                  "bot"
                 ],
                 "type": "string"
               },
@@ -22020,7 +25284,8 @@
           "visibility": {
             "enum": [
               "private",
-              "shared"
+              "shared",
+              "restricted"
             ],
             "title": "Visibility",
             "type": "string"
@@ -22572,6 +25837,19 @@
             "title": "Cron",
             "type": "string"
           },
+          "end_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional last scheduled admission, as an exact instant with a timezone. Already admitted work continues.",
+            "title": "End At"
+          },
           "frequency": {
             "default": "weekdays",
             "enum": [
@@ -22596,6 +25874,19 @@
               }
             ],
             "title": "Run At"
+          },
+          "start_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional earliest scheduled admission, as an exact instant with a timezone.",
+            "title": "Start At"
           },
           "time": {
             "default": "09:00",
@@ -22629,6 +25920,19 @@
             "title": "Cron",
             "type": "string"
           },
+          "end_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional last scheduled admission, as an exact instant with a timezone. Already admitted work continues.",
+            "title": "End At"
+          },
           "frequency": {
             "default": "weekdays",
             "enum": [
@@ -22653,6 +25957,19 @@
               }
             ],
             "title": "Run At"
+          },
+          "start_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional earliest scheduled admission, as an exact instant with a timezone.",
+            "title": "Start At"
           },
           "time": {
             "default": "09:00",
@@ -22680,7 +25997,9 @@
           "weekday",
           "timezone",
           "cron",
-          "run_at"
+          "run_at",
+          "start_at",
+          "end_at"
         ],
         "title": "Timing",
         "type": "object"
@@ -23856,6 +27175,12 @@
         "title": "WorkspaceSubagent",
         "type": "object"
       }
+    },
+    "securitySchemes": {
+      "GuestExecutionBearer": {
+        "scheme": "bearer",
+        "type": "http"
+      }
     }
   },
   "info": {
@@ -24175,6 +27500,44 @@
         "summary": "Auth Config"
       }
     },
+    "/api/auth/entra/start": {
+      "post": {
+        "operationId": "startEntraSignIn",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SignInStart"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SignInRedirect"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Start"
+      }
+    },
     "/api/auth/google/start": {
       "post": {
         "operationId": "startGoogleSignIn",
@@ -24231,6 +27594,24 @@
         "summary": "Identities"
       }
     },
+    "/api/auth/litellm/start": {
+      "post": {
+        "operationId": "startGatewaySignIn",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SignInRedirect"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Start"
+      }
+    },
     "/api/auth/okta/start": {
       "post": {
         "operationId": "startOktaSignIn",
@@ -24267,6 +27648,65 @@
           }
         },
         "summary": "Start"
+      }
+    },
+    "/api/bot-access-requests": {
+      "get": {
+        "operationId": "listBotAccessRequests",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "before",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Before"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotAccessRequests"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Access Notifications"
       }
     },
     "/api/bot-connections/given": {
@@ -24365,6 +27805,434 @@
           }
         },
         "summary": "All Inbox"
+      }
+    },
+    "/api/bot-peer-access-requests": {
+      "get": {
+        "operationId": "listBotPeerAccessRequests",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "before",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 100,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Before"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotPeerRequestReviews"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Peer Requests For Creator"
+      }
+    },
+    "/api/bot-task-boards": {
+      "get": {
+        "operationId": "listBotTaskBoards",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotTaskBoards"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Boards"
+      }
+    },
+    "/api/bot-templates": {
+      "get": {
+        "operationId": "listBotTemplates",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "view",
+            "required": false,
+            "schema": {
+              "default": "all",
+              "enum": [
+                "all",
+                "mine",
+                "organization"
+              ],
+              "title": "View",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "before",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Before"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotTemplatePage"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Listing"
+      }
+    },
+    "/api/bot-templates/copy-public": {
+      "post": {
+        "operationId": "copyPublicBotTemplate",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BotTemplateLinkCopy"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotSettings"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Copy Public"
+      }
+    },
+    "/api/bot-templates/{template_id}": {
+      "get": {
+        "operationId": "getBotTemplate",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "template_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Template Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotTemplateView"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Read"
+      },
+      "put": {
+        "operationId": "editBotTemplate",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "template_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Template Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BotTemplateEdit"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotTemplateView"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Edit"
+      }
+    },
+    "/api/bot-templates/{template_id}/control": {
+      "post": {
+        "operationId": "controlBotTemplate",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "template_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Template Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BotTemplateControl"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotTemplateChanged"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Control"
+      }
+    },
+    "/api/bot-templates/{template_id}/name": {
+      "put": {
+        "operationId": "renameBotTemplate",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "template_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Template Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BotTemplateRename"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotTemplateView"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Rename"
+      }
+    },
+    "/api/bot-templates/{template_id}/public-link": {
+      "post": {
+        "operationId": "publishBotTemplateLink",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "template_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Template Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BotTemplateLinkCreate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotTemplateLink"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Public Link"
       }
     },
     "/api/bot-work": {
@@ -24584,6 +28452,311 @@
         "summary": "Read"
       }
     },
+    "/api/bots/{bot_id}/access-request": {
+      "get": {
+        "operationId": "getBotAccessRequest",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "bot_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Bot Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotAccessStatus"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Access Status"
+      },
+      "put": {
+        "operationId": "updateBotAccessRequest",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "bot_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Bot Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BotAccessEdit"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotAccessStatus"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Edit Access Request"
+      }
+    },
+    "/api/bots/{bot_id}/access-requests": {
+      "get": {
+        "operationId": "getBotAccessRequests",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "bot_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Bot Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "before",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Before"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotAccessRequests"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Access Requests"
+      }
+    },
+    "/api/bots/{bot_id}/access-requests/{request_id}": {
+      "put": {
+        "operationId": "decideBotAccessRequest",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "bot_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Bot Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "request_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Request Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BotAccessDecision"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotAccessDecided"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Decide Access"
+      }
+    },
+    "/api/bots/{bot_id}/automation-policy": {
+      "get": {
+        "operationId": "getBotAutomationPolicy",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "bot_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Bot Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotAutomationPolicyView"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Automation Policy"
+      },
+      "put": {
+        "operationId": "setBotAutomationPolicy",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "bot_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Bot Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BotAutomationPolicyEdit"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotAutomationPolicyView"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Set Automation Policy"
+      }
+    },
     "/api/bots/{bot_id}/connections": {
       "get": {
         "operationId": "listBotConnections",
@@ -24668,6 +28841,55 @@
           }
         },
         "summary": "Add Connection"
+      }
+    },
+    "/api/bots/{bot_id}/connections/personal": {
+      "post": {
+        "operationId": "givePersonalBotConnection",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "bot_id",
+            "required": true,
+            "schema": {
+              "title": "Bot Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BotPersonalConnectionGrant"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotConnectionAccess"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Give Personal Connection"
       }
     },
     "/api/bots/{bot_id}/connections/{grant_id}/revoke": {
@@ -25469,6 +29691,702 @@
         "summary": "Set Models"
       }
     },
+    "/api/bots/{bot_id}/peer-access-requests": {
+      "get": {
+        "operationId": "getBotPeerAccessRequests",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "bot_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Bot Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "before",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 100,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Before"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotPeerRequestReviews"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Peer Requests For Target"
+      }
+    },
+    "/api/bots/{bot_id}/peer-access-requests/{request_id}": {
+      "put": {
+        "operationId": "decideBotPeerAccessRequest",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "bot_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Bot Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "request_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Request Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BotPeerRequestDecision"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotPeerRequestDecided"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Decide Peer Request"
+      }
+    },
+    "/api/bots/{bot_id}/peer-requests": {
+      "get": {
+        "operationId": "listSentBotPeerRequests",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "bot_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Bot Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "before",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 100,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Before"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotPeerRequestsSent"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Sent Peer Requests"
+      }
+    },
+    "/api/bots/{bot_id}/peer-requests/{target_id}": {
+      "get": {
+        "operationId": "getBotPeerRequest",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "bot_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Bot Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "target_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Target Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotPeerRequestStatus"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Peer Request Status"
+      },
+      "put": {
+        "operationId": "updateBotPeerRequest",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "bot_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Bot Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "target_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Target Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BotPeerRequestEdit"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotPeerRequestStatus"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Edit Peer Request"
+      }
+    },
+    "/api/bots/{bot_id}/peers": {
+      "get": {
+        "operationId": "listBotPeers",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "bot_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Bot Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "query",
+            "required": false,
+            "schema": {
+              "default": "",
+              "maxLength": 100,
+              "title": "Query",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotPeersView"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Peers"
+      },
+      "post": {
+        "operationId": "addBotPeer",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "bot_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Bot Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BotPeerAdd"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotPeer"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Add Peer"
+      }
+    },
+    "/api/bots/{bot_id}/peers/{grant_id}/revoke": {
+      "put": {
+        "operationId": "revokeBotPeer",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "bot_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Bot Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "grant_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Grant Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BotPeerRemove"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotPeerRemoved"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Revoke Peer"
+      }
+    },
+    "/api/bots/{bot_id}/promises": {
+      "get": {
+        "operationId": "listBotPromises",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "bot_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Bot Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "state",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "open",
+                    "delivered",
+                    "withdrawn",
+                    "unconfirmed"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": "open",
+              "title": "State"
+            }
+          },
+          {
+            "in": "query",
+            "name": "task_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Task Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "before",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Before"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotPromiseList"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Listing"
+      }
+    },
+    "/api/bots/{bot_id}/promises/{promise_id}/close": {
+      "post": {
+        "operationId": "closeBotPromise",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "bot_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Bot Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "promise_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Promise Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BotPromiseClose"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotPromiseView"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Close"
+      }
+    },
+    "/api/bots/{bot_id}/promises/{promise_id}/redate": {
+      "post": {
+        "operationId": "redateBotPromise",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "bot_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Bot Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "promise_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Promise Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BotPromiseRedate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotPromiseView"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Redate"
+      }
+    },
     "/api/bots/{bot_id}/secrets": {
       "get": {
         "operationId": "listBotSecrets",
@@ -25727,6 +30645,88 @@
           }
         },
         "summary": "Session Message"
+      }
+    },
+    "/api/bots/{bot_id}/sessions/{session_id}/turns/{turn_id}/account": {
+      "post": {
+        "operationId": "decideBotAccountRequest",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "bot_id",
+            "required": true,
+            "schema": {
+              "title": "Bot Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "turn_id",
+            "required": true,
+            "schema": {
+              "title": "Turn Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "discriminator": {
+                  "mapping": {
+                    "decline": "#/components/schemas/BotAccountDecline",
+                    "grant": "#/components/schemas/BotAccountGrant"
+                  },
+                  "propertyName": "action"
+                },
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/BotAccountGrant"
+                  },
+                  {
+                    "$ref": "#/components/schemas/BotAccountDecline"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotAccountResolution"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Decide Account Request"
       }
     },
     "/api/bots/{bot_id}/settings": {
@@ -26137,6 +31137,55 @@
         "summary": "Authorize"
       }
     },
+    "/api/bots/{bot_id}/slack/policy": {
+      "put": {
+        "operationId": "selectBotSlackPolicy",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "bot_id",
+            "required": true,
+            "schema": {
+              "title": "Bot Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BotSlackPolicySelection"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotSlackView"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Select Policy"
+      }
+    },
     "/api/bots/{bot_id}/slack/setup": {
       "get": {
         "operationId": "getBotSlackSetup",
@@ -26174,6 +31223,622 @@
           }
         },
         "summary": "Setup"
+      }
+    },
+    "/api/bots/{bot_id}/task-board": {
+      "get": {
+        "operationId": "getBotTaskBoardPolicy",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "bot_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Bot Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotTaskBoardView"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Read Policy"
+      },
+      "put": {
+        "operationId": "setBotTaskBoard",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "bot_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Bot Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BotTaskBoardEdit"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotTaskBoardView"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Policy"
+      }
+    },
+    "/api/bots/{bot_id}/tasks": {
+      "get": {
+        "operationId": "listBotTasks",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "bot_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Bot Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "after",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "minimum": 0,
+              "title": "After",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "status",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "up_next",
+                    "working",
+                    "in_review",
+                    "complete",
+                    "canceled"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Status"
+            }
+          },
+          {
+            "in": "query",
+            "name": "folder",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 100,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Folder"
+            }
+          },
+          {
+            "in": "query",
+            "name": "search",
+            "required": false,
+            "schema": {
+              "default": "",
+              "maxLength": 200,
+              "title": "Search",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "assigned_to",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 512,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Assigned To"
+            }
+          },
+          {
+            "in": "query",
+            "name": "unassigned",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Unassigned",
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotTaskList"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Listing"
+      },
+      "post": {
+        "operationId": "createBotTask",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "bot_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Bot Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BotTaskCreate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotTaskView"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Create"
+      }
+    },
+    "/api/bots/{bot_id}/tasks/{task_id}": {
+      "get": {
+        "operationId": "getBotTask",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "bot_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Bot Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "task_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Task Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotTaskView"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Read"
+      },
+      "patch": {
+        "operationId": "updateBotTask",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "bot_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Bot Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "task_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Task Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BotTaskEdit"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotTaskView"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Edit"
+      }
+    },
+    "/api/bots/{bot_id}/tasks/{task_id}/claim": {
+      "post": {
+        "operationId": "claimBotTask",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "bot_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Bot Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "task_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Task Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BotTaskClaim"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotTaskView"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Claim"
+      }
+    },
+    "/api/bots/{bot_id}/tasks/{task_id}/delete": {
+      "post": {
+        "operationId": "deleteBotTask",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "bot_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Bot Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "task_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Task Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BotTaskMutation"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotTaskView"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Delete"
+      }
+    },
+    "/api/bots/{bot_id}/tasks/{task_id}/release": {
+      "post": {
+        "operationId": "releaseBotTask",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "bot_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Bot Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "task_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Task Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BotTaskMutation"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotTaskView"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Release"
+      }
+    },
+    "/api/bots/{bot_id}/template-drafts": {
+      "post": {
+        "operationId": "draftBotTemplate",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "bot_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Bot Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BotTemplateStart"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotTemplateView"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Draft"
       }
     },
     "/api/bots/{bot_id}/usage": {
@@ -30351,6 +36016,44 @@
         "summary": "File"
       }
     },
+    "/api/public/bot-template-preview": {
+      "post": {
+        "operationId": "previewBotTemplateLink",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BotTemplateLinkRead"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotTemplateSnapshot"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Preview"
+      }
+    },
     "/api/pull-requests/statuses": {
       "post": {
         "operationId": "listPullRequestStatuses",
@@ -31933,6 +37636,123 @@
         "summary": "Message Source"
       }
     },
+    "/api/sessions/{session_id}/peer-answers": {
+      "post": {
+        "operationId": "createSessionPeerAnswer",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApprovalReply"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TurnView"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Answer"
+      }
+    },
+    "/api/sessions/{session_id}/peer-requests": {
+      "get": {
+        "operationId": "listSessionPeerRequests",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "before",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 2000,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Before"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 30,
+              "maximum": 50,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotPeerPendingPage"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Pending"
+      }
+    },
     "/api/sessions/{session_id}/plan": {
       "get": {
         "operationId": "getSessionPlan",
@@ -32296,6 +38116,146 @@
           }
         },
         "summary": "Restore Session"
+      }
+    },
+    "/api/sessions/{session_id}/sharing": {
+      "get": {
+        "operationId": "getChatSharing",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatSharing"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Sharing"
+      },
+      "put": {
+        "operationId": "setChatMember",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChatMemberEdit"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatSharing"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Edit"
+      }
+    },
+    "/api/sessions/{session_id}/sharing/people": {
+      "get": {
+        "operationId": "findChatPeople",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "q",
+            "required": true,
+            "schema": {
+              "maxLength": 200,
+              "minLength": 1,
+              "title": "Q",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/ChatCandidate"
+                  },
+                  "title": "Response Findchatpeople",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "People"
       }
     },
     "/api/sessions/{session_id}/slack": {
@@ -34871,6 +40831,421 @@
         "summary": "Registration"
       }
     },
+    "/broker/native/guest/v2/{execution_id}/{operation_id}/approved-tool": {
+      "post": {
+        "operationId": "executeGuestApprovedTool",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "execution_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Execution Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "operation_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Operation Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GuestToolCallInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GuestOperationRef"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "GuestExecutionBearer": []
+          }
+        ],
+        "summary": "Approved"
+      }
+    },
+    "/broker/native/guest/v2/{execution_id}/{operation_id}/helper": {
+      "post": {
+        "operationId": "startGuestHelper",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "execution_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Execution Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "operation_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Operation Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GuestHelperInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GuestHelperStart"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "GuestExecutionBearer": []
+          }
+        ],
+        "summary": "Helper"
+      }
+    },
+    "/broker/native/guest/v2/{execution_id}/{operation_id}/helper-result": {
+      "post": {
+        "operationId": "finishGuestHelper",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "execution_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Execution Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "operation_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Operation Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GuestHelperResult"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "GuestExecutionBearer": []
+          }
+        ],
+        "summary": "Helper Result"
+      }
+    },
+    "/broker/native/guest/v2/{execution_id}/{operation_id}/model": {
+      "post": {
+        "operationId": "requestGuestModel",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "execution_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Execution Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "operation_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Operation Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GuestModelResult"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "GuestExecutionBearer": []
+          }
+        ],
+        "summary": "Model"
+      }
+    },
+    "/broker/native/guest/v2/{execution_id}/{operation_id}/next": {
+      "post": {
+        "operationId": "advanceGuestModel",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "execution_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Execution Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "operation_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Operation Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GuestOperationRef"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "GuestExecutionBearer": []
+          }
+        ],
+        "summary": "Advance"
+      }
+    },
+    "/broker/native/guest/v2/{execution_id}/{operation_id}/resolved-input": {
+      "post": {
+        "operationId": "finishGuestApprovedInput",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "execution_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Execution Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "operation_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Operation Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GuestOperationRef"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "GuestExecutionBearer": []
+          }
+        ],
+        "summary": "Resolved"
+      }
+    },
+    "/broker/native/guest/v2/{execution_id}/{operation_id}/workspace-tool": {
+      "post": {
+        "operationId": "executeGuestWorkspaceTool",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "execution_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Execution Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "operation_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Operation Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GuestToolCallInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GuestToolResult"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "GuestExecutionBearer": []
+          }
+        ],
+        "summary": "Workspace Tool"
+      }
+    },
     "/broker/native/v1/{route}": {
       "post": {
         "operationId": "infer_broker_native_v1__route__post",
@@ -35046,6 +41421,50 @@
           }
         },
         "summary": "Receive"
+      }
+    },
+    "/hooks/dot/gmail": {
+      "post": {
+        "operationId": "receiveDotGmailHint",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "message": {
+                    "$ref": "#/components/schemas/GmailPushMessage"
+                  },
+                  "subscription": {
+                    "maxLength": 512,
+                    "minLength": 1,
+                    "title": "Subscription",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "message",
+                  "subscription"
+                ],
+                "title": "GmailPushEnvelope",
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GmailHintReceipt"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Gmail Hint"
       }
     },
     "/hooks/dot/google-calendar": {

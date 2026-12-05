@@ -62,7 +62,7 @@ def declared_reads(kind: str, policy: ConnectionPolicy) -> frozenset[str] | None
 def attention_reads(grant: Grant) -> frozenset[str]:
     """Intersect consent with ordinary authority; never manufacture a broader grant."""
     policy = ConnectionPolicy.model_validate(grant.policy)
-    if grant.kind in {"gmail", "google_calendar"} and (not policy.oauth or not grant.read_only):
+    if grant.kind in {"gmail", "google_calendar"} and (not policy.oauth or not (grant.read_only or (grant.kind == "google_calendar" and policy.calendar_event_writes))):
         return frozenset()
     declared = declared_reads(grant.kind, policy)
     if policy.product is not None:

@@ -26,7 +26,7 @@ from temporalio.service import RPCError
 from ..contracts import PreparedTurn, RunScope
 from ..models import Connection, Turn, User, now
 from ..private_instructions import individual, preferences_for_user
-from ..product_auth import ProductUserDirectory, user_directory
+from ..product_auth import ACCOUNT, ProductUserDirectory, save_account, user_directory
 from ..product_secrets import CredentialInventory
 from ..pull_requests import PullRequestService
 from ..reporting.analytics_service import report as analytics_report
@@ -598,9 +598,12 @@ def routes(runtime: Any, actor: Any) -> APIRouter:
             })
 
     @router.post("/users", status_code=201, operation_id="createSettingsUser")
-    async def create_user(body: UserInput, user: User = Depends(actor)) -> SettingsAccount:
+    async def create_user(body: UserInput, request: Request, user: User = Depends(actor)) -> SettingsAccount:
         if runtime.product is not None:
-            raise HTTPException(409, "Manage this account through organization sign-in and product roles.")
+            return await save_account(
+                runtime, user, request, body.username, display_name=body.display_name,
+                password=body.password.get_secret_value(), role=body.role, enabled=body.enabled, create=True,
+            )
         admin(user)
         encoded = await asyncio.to_thread(password_hash, body.password.get_secret_value())
         try:
@@ -617,7 +620,12 @@ def routes(runtime: Any, actor: Any) -> APIRouter:
     @router.patch("/users/{identity}", operation_id="updateSettingsUser")
     async def edit_user(identity: str, body: UserEdit, request: Request, user: User = Depends(actor)) -> SettingsAccount:
         if runtime.product is not None:
-            raise HTTPException(409, "Manage this account through organization sign-in and product roles.")
+            if not identity.startswith(ACCOUNT):
+                raise HTTPException(409, "Manage this account through organization sign-in and product roles.")
+            return await save_account(
+                runtime, user, request, identity.removeprefix(ACCOUNT), display_name=body.display_name,
+                password=body.password.get_secret_value() if body.password else None, role=body.role, enabled=body.enabled,
+            )
         result = await change_user(runtime, user, identity, body)
         # A self-edit intentionally revokes this cookie. Its authorized result
         # contains only user metadata and no post-commit external read.
@@ -627,7 +635,9 @@ def routes(runtime: Any, actor: Any) -> APIRouter:
     @router.delete("/users/{identity}", operation_id="deleteSettingsUser")
     async def delete_user(identity: str, request: Request, user: User = Depends(actor)) -> SettingsAccount:
         if runtime.product is not None:
-            raise HTTPException(409, "Manage this account through organization sign-in and product roles.")
+            if not identity.startswith(ACCOUNT):
+                raise HTTPException(409, "Manage this account through organization sign-in and product roles.")
+            return await save_account(runtime, user, request, identity.removeprefix(ACCOUNT), enabled=False)
         # Preserve FK-backed audit history while revoking every existing session.
         result = await change_user(runtime, user, identity, UserEdit(enabled=False))
         request.state.settings_self_auth_change = identity == user.id

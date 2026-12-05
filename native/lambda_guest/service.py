@@ -1,21 +1,24 @@
 """Command and checkpoint transport for the native Pydantic workspace.
 
-Port 80 must stay behind AWS authenticated MicroVM ingress. No model, Temporal,
-AWS credentials or retired agent runtime runs in this guest.
+Port 80 must stay behind AWS authenticated MicroVM ingress. Guest runners receive
+only incarnation-scoped broker and Temporal credentials in /run, never host keys.
 """
 import ctypes
 import hashlib
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import hmac
 import json
 import os
-from pathlib import Path
 import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from uuid import UUID
 
 import checkpoint
 
@@ -29,12 +32,21 @@ ACTIVE = set()
 BOOTSTRAPPED = sys.argv[1:] == ["bootstrapped"]
 CACHE = checkpoint.ContentCache()
 MAX_ARCHIVE = 4 * 1024**3
+AGENT_DIRECTORY = Path("/run/moyai")
+WORKSPACE = None
+CHECKPOINT_ROOT = Path("/")
+AGENT_PROTOCOL = None
+AGENT_PROFILES = ()
+TRANSPORT_TOKEN = Path("/run/moyai-transport-token")
 
 
 def identity(value):
-    if not isinstance(value, str) or len(value) != 32 or any(c not in "0123456789abcdef" for c in value):
+    if not isinstance(value, str) or len(value) != 32:
         raise ValueError("Invalid operation identity")
-    return value
+    canonical = UUID(hex=value).hex
+    if value != canonical:
+        raise ValueError("Invalid operation identity")
+    return canonical
 
 
 def atomic(path, value):
@@ -133,7 +145,7 @@ def receipt(job_id, value):
 
 def perform(path, body):
     global BUSY
-    job_id = body["id"]
+    job_id = identity(body["id"])
     directory = ROOT / "operations" / job_id
     try:
         if path == "/initialize":
@@ -143,8 +155,10 @@ def perform(path, body):
                 transfer(restored["url"], archive)
                 if archive.stat().st_size != restored["size"]:
                     raise ValueError("Archive length mismatch")
-                checkpoint.restore(archive, expected_sha256=restored["sha256"])
+                checkpoint.restore(archive, root=CHECKPOINT_ROOT, expected_sha256=restored["sha256"])
                 archive.unlink()
+            if WORKSPACE is not None:
+                WORKSPACE.start()
             atomic(ROOT / "initialized.json", {"id": job_id})
             result = {"ready": True}
         elif path == "/checkpoint":
@@ -154,7 +168,8 @@ def perform(path, body):
                     if JOBS[job_id]["state"] == "running":
                         JOBS[job_id]["progress"] = value
             result = checkpoint.pack(
-                directory / "archive.tar.gz", max_bytes=MAX_ARCHIVE, content_cache=CACHE, progress=progress,
+                directory / "archive.tar.gz", root=CHECKPOINT_ROOT, baseline_path=checkpoint.BASELINE,
+                max_bytes=MAX_ARCHIVE, content_cache=CACHE, progress=progress,
             )
         elif path == "/upload":
             archive = ROOT / "operations" / identity(body["checkpoint"]) / "archive.tar.gz"
@@ -226,10 +241,47 @@ def stop_process(job_id):
             pass
 
 
-def command(body):
+def workspace_process(body, stdio):
+    argv = body["command"]
+    if not isinstance(argv, list) or not argv or not all(isinstance(arg, str) for arg in argv):
+        raise ValueError("Workspace commands require an argument vector")
+    if WORKSPACE is not None:
+        return subprocess.Popen(
+            WORKSPACE.command(argv, body.get("env", {})), cwd="/", env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin"},
+            **stdio,
+        )
+    # A legacy VM is itself the workspace. Run as its image user; neither a
+    # requested program nor its descendants may gain privileges through exec.
+    return subprocess.Popen(
+        ["/usr/bin/setpriv", "--no-new-privs", "--", *argv], cwd="/workspace",
+        env={**os.environ, **body.get("env", {})}, **stdio,
+    )
+
+
+def agent_argv(config_path):
+    return [sys.executable, "-m", "moyai.guest_worker", str(config_path)]
+
+
+def agent_process(config_path, stdio):
+    from workspace_runtime import AGENT_UID
+
+    if WORKSPACE is None:
+        raise RuntimeError("The agent requires an isolated workspace")
+    return subprocess.Popen(
+        agent_argv(config_path), cwd="/home/agent",
+        env={"PATH": os.environ["PATH"], "PYTHONPATH": "/opt/moyai-agent",
+             "PYTHONNOUSERSITE": "1", "HOME": "/home/agent"},
+        user=AGENT_UID, group=AGENT_UID, extra_groups=(), **stdio,
+    )
+
+
+def command(body, *, agent_config=None):
     job_id = identity(body["id"])
     directory = ROOT / "commands" / job_id
-    fingerprint = hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
+    fingerprint = hashlib.sha256(json.dumps(
+        [{"id": job_id, "command": agent_argv(agent_config)}, "protected-agent"] if agent_config is not None else body,
+        sort_keys=True,
+    ).encode()).hexdigest()
     saved = directory / "receipt.json"
     if saved.exists():
         value = json.loads(saved.read_text())
@@ -239,11 +291,9 @@ def command(body):
     directory.mkdir(parents=True, exist_ok=True)
     atomic(saved, {"fingerprint": fingerprint, "state": "uncertain"})
     with (directory / "stdout").open("wb") as stdout, (directory / "stderr").open("wb") as stderr:
+        stdio = {"stdin": subprocess.DEVNULL, "stdout": stdout, "stderr": stderr, "start_new_session": True}
         try:
-            process = subprocess.Popen(
-                body["command"], cwd="/workspace", env={**os.environ, **body.get("env", {})},
-                stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr, start_new_session=True,
-            )
+            process = agent_process(agent_config, stdio) if agent_config is not None else workspace_process(body, stdio)
         except FileNotFoundError:
             atomic(saved, {"fingerprint": fingerprint, "state": "done", "exit_code": 127})
             return {"state": "done"}
@@ -261,6 +311,44 @@ def command(body):
     return {"state": "running"}
 
 
+def bootstrap_agent(body):
+    """Push scoped credentials through authenticated control, not command env."""
+    from workspace_runtime import AGENT_UID
+
+    from moyai.guest_worker import GuestWorkerConfig
+
+    if WORKSPACE is None:
+        raise RuntimeError("The agent requires an isolated workspace")
+
+    config = GuestWorkerConfig.model_validate(body)
+    if config.local_rehearsal:
+        raise ValueError("A remote VM cannot use a local rehearsal configuration")
+    job_id = config.incarnation.hex
+    if (AGENT_DIRECTORY / f"{job_id}.stopped").exists():
+        raise RuntimeError("Guest incarnation has been stopped")
+    directory = AGENT_DIRECTORY / job_id
+    # Only the supervisor can replace a bootstrap file or change its parent.
+    directory.mkdir(mode=0o710, parents=True, exist_ok=True)
+    os.chown(directory, 0, AGENT_UID)
+    path = directory / "bootstrap.json"
+    if path.exists():
+        previous = GuestWorkerConfig.model_validate_json(path.read_bytes())
+        excluded = {"broker_token", "temporal_token"}
+        if previous.model_dump(exclude=excluded) != config.model_dump(exclude=excluded):
+            raise ValueError("Guest bootstrap identity changed")
+    with tempfile.NamedTemporaryFile(mode="w", dir=directory, delete=False) as handle:
+        temporary = Path(handle.name)
+        try:
+            handle.write(config.private_json())
+            handle.flush()
+            os.fchown(handle.fileno(), 0, AGENT_UID)
+            os.fchmod(handle.fileno(), 0o440)
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+    return command({"id": job_id}, agent_config=path)
+
+
 def dispatch(path, body):
     global BUSY
     with LOCK:
@@ -268,10 +356,23 @@ def dispatch(path, body):
             diagnostics = checkpoint.BASELINE.with_suffix(".diagnostics.json")
             return {
                 "version": 1, "bootstrapped": BOOTSTRAPPED,
+                "protected_agent": WORKSPACE is not None, "guest_protocol": AGENT_PROTOCOL, "guest_profiles": AGENT_PROFILES,
                 "image_baseline": json.loads(diagnostics.read_text()) if diagnostics.exists() else None,
             }
         if not BOOTSTRAPPED:
             raise RuntimeError("Bootstrap required")
+        if path == "/agent/stop":
+            if WORKSPACE is None:
+                raise RuntimeError("The agent requires an isolated workspace")
+            job_id = identity(body["id"])
+            # Under the same lock as bootstrap: a delayed launch or credential
+            # refresh cannot revive a stopped incarnation, even after re-exec.
+            (AGENT_DIRECTORY / f"{job_id}.stopped").touch(mode=0o600, exist_ok=True)
+            bootstrap = AGENT_DIRECTORY / job_id / "bootstrap.json"
+            if bootstrap.exists():
+                stop_process(job_id)
+                bootstrap.unlink()
+            return {"ok": True}
         if path == "/job":
             job_id = identity(body["id"])
             return JOBS.get(job_id) or json.loads((ROOT / "operations" / job_id / "receipt.json").read_text())
@@ -287,6 +388,8 @@ def dispatch(path, body):
             return start_job(path, body)
         if BUSY or not (ROOT / "initialized.json").exists():
             raise RuntimeError("Workspace is not ready")
+        if path == "/agent/bootstrap":
+            return bootstrap_agent(body)
         if path == "/command":
             return command(body)
         if path == "/command/stop":
@@ -341,7 +444,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         ready = self.path in {"/health", "/aws/lambda-microvms/runtime/v1/ready"}
-        self.reply(200 if ready else 404, {"version": 1, "bootstrapped": BOOTSTRAPPED})
+        self.reply(200 if ready else 404, {
+            "version": 1, "bootstrapped": BOOTSTRAPPED, "protected_agent": WORKSPACE is not None,
+        })
 
     def do_POST(self):
         if self.path == "/aws/lambda-microvms/runtime/v1/ready":
@@ -352,6 +457,17 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 return self.reply(503, {"error": "Workspace lifecycle hook failed"})
             return self.reply(200, {"ready": True})
+        if WORKSPACE is not None:
+            token = self.headers.get("X-Moyai-Sandbox-Token", "")
+            if self.path == "/bootstrap" and not BOOTSTRAPPED:
+                try:
+                    bind_transport(token)
+                except (ValueError, PermissionError):
+                    return self.reply(401, {"error": "Unauthorized"})
+            elif not TRANSPORT_TOKEN.exists() or not hmac.compare_digest(
+                token, TRANSPORT_TOKEN.read_text(),
+            ):
+                return self.reply(401, {"error": "Unauthorized"})
         if self.path == "/bootstrap":
             self.reply(200, {"ok": True})
             self.wfile.flush()
@@ -370,12 +486,61 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(409, {"error": "Workspace operation failed"})
 
 
-if __name__ == "__main__":
+def bind_transport(token):
+    """Bind once, before workspace code starts, through AWS-authenticated ingress."""
+    if not 32 <= len(token) <= 128 or not token.isascii():
+        raise ValueError("Invalid transport credential")
+    with LOCK:
+        if TRANSPORT_TOKEN.exists():
+            if not hmac.compare_digest(token, TRANSPORT_TOKEN.read_text()):
+                raise PermissionError("Transport already belongs to another launch")
+            return
+        with open(TRANSPORT_TOKEN, "x", opener=lambda name, flags: os.open(name, flags, 0o600)) as handle:
+            handle.write(token)
+
+
+def prepare():
+    """Enforce the image's Unix identity before accepting any workspace work."""
+    global WORKSPACE, CHECKPOINT_ROOT, AGENT_PROTOCOL, AGENT_PROFILES
+    image = json.loads(Path("/etc/moyai-workspace.json").read_text())
+    protected = "guest_protocol" in image
+    if os.geteuid() != (0 if protected else image["uid"]):
+        raise RuntimeError("Workspace process user does not match its pinned image")
     if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0):
         raise OSError(ctypes.get_errno(), "Could not own guest processes")
+    if protected:
+        from workspace_runtime import AGENT_UID, PodmanWorkspace
+
+        from moyai.guest_contracts import GUEST_PROTOCOL, SUPPORTED_GUEST_PROFILES
+
+        if image["guest_protocol"] != GUEST_PROTOCOL:
+            raise RuntimeError("Guest runner and image protocol do not match")
+        AGENT_PROTOCOL = GUEST_PROTOCOL
+        AGENT_PROFILES = SUPPORTED_GUEST_PROFILES
+        WORKSPACE = PodmanWorkspace(image["uid"])
+        # Use the workspace as the archive root for inventory, extraction and
+        # resolved-path checks. The supervisor filesystem is never a target.
+        CHECKPOINT_ROOT = WORKSPACE.prepare()
+        AGENT_DIRECTORY.mkdir(mode=0o710, parents=True, exist_ok=True)
+        os.chown(AGENT_DIRECTORY, 0, AGENT_UID)
+    else:
+        if ctypes.CDLL(None, use_errno=True).prctl(38, 1, 0, 0, 0):
+            raise OSError(ctypes.get_errno(), "Could not disable privilege escalation")
+        if image["uid"] != 0:
+            checkpoint.SCOPES = ("home/moyai", "workspace")
+            checkpoint.BASELINE = ROOT / "base.json"
+            os.environ.update(HOME="/home/moyai", USER="moyai", LOGNAME="moyai")
+    ROOT.mkdir(parents=True, exist_ok=True, mode=0o700)
     if not checkpoint.BASELINE.exists():
         if BOOTSTRAPPED:
             raise RuntimeError("Immutable image baseline missing")
-        checkpoint.baseline()
-    ROOT.mkdir(parents=True, exist_ok=True, mode=0o700)
-    ThreadingHTTPServer(("0.0.0.0", 80), Handler).serve_forever()
+        checkpoint.baseline(root=CHECKPOINT_ROOT, target=checkpoint.BASELINE)
+
+
+def main():
+    prepare()
+    ThreadingHTTPServer(("0.0.0.0", int(os.environ.get("MOYAI_GUEST_PORT", "80"))), Handler).serve_forever()
+
+
+if __name__ == "__main__":
+    main()

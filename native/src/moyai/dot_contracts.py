@@ -100,6 +100,24 @@ class DotItemView(BaseModel):
     last_seen_at: str
 
 
+class DotAssessment(BaseModel):
+    """One private agent investigates and decides using the same context."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    research: DotResearch
+    judgment: DotJudgment
+
+
+class DotResearchPlan(BaseModel):
+    """Host-authored scan focus; connection grants remain the authority."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    sources: list[dict[str, str]] = Field(default_factory=list)
+    scan_accounts: list[str] | None = Field(default=None, min_length=1, max_length=4)
+
+
 class DotItemsView(BaseModel):
     model_config = ConfigDict(json_schema_serialization_defaults_required=True)
 

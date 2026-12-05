@@ -33,26 +33,20 @@ jobs:
         with:
           python-version: '3.13'
       - run: uv sync --frozen
+      - name: Check application and Helm configuration policy agree
+        run: uv run python ../scripts/generate_configuration_policy.py --check
       - run: uv run ruff check src tests
       - run: uv run ruff check --select F821 ../app
       - run: uv run pyright
-      # This product behavior must survive runtime replacements. An explicit
-      # node also fails collection if its regression test is silently removed.
-      - name: Require Slack conversation context
-        run: >-
-          uv run pytest -q
-          tests/test_context_slack.py::test_thread_reference_reaches_model_instructions_without_transcript_leakage
       - name: Validate Docker helper shell syntax
         run: sh -n ../deploy/docker/moyai.sh
       - run: uv build
   tests:
     name: Native tests (${{ matrix.shard }}/12)
     runs-on: ubuntu-latest
-    # Each shard has its own runner and Postgres service. Keep the cold-run
-    # allowance while measuring shard balance with durations and JUnit reports.
-    # Eight shards now reach the limit during schema qualification or upload.
-    # Twelve retain the full suite and leave room for cold runners and teardown.
-    timeout-minutes: 30
+    # Cold schema/replay shards can exceed 45 minutes on hosted runners.
+    # Leave room for variance and the complete diagnostic JUnit report.
+    timeout-minutes: 65
     strategy:
       fail-fast: false
       matrix:

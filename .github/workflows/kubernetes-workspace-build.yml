@@ -1,0 +1,70 @@
+name: Build and check workspace
+on:
+  workflow_call:
+    inputs:
+      transport:
+        type: string
+        default: kubernetes
+permissions:
+  contents: read
+jobs:
+  workspace:
+    strategy:
+      fail-fast: false
+      matrix:
+        architecture: [amd64, arm64]
+        user: ${{ fromJSON(inputs.transport == 'lambda' && '["root","nonroot"]' || '["root"]') }}
+        include:
+          - architecture: amd64
+            runner: ubuntu-latest
+          - architecture: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4.4.0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.88"
+      - uses: astral-sh/setup-uv@v6.8.0
+      - uses: docker/setup-buildx-action@v3.12.0
+      - name: Package the workspace from this revision
+        env:
+          TRANSPORT: ${{ inputs.transport }}
+          WORKSPACE_USER: ${{ matrix.user }}
+        run: |
+          if [ "$TRANSPORT" = lambda ]; then
+            uv run --frozen python -m scripts.lambda_image --distribution ubuntu --user "$WORKSPACE_USER" --output /tmp/workspace.zip
+            python -m zipfile -e /tmp/workspace.zip /tmp/workspace
+          elif [ "$TRANSPORT" = kubernetes ]; then
+            uv run --frozen python -m scripts.kubernetes_image --output /tmp/workspace
+          else
+            exit 1
+          fi
+      - name: Build the workspace
+        uses: docker/build-push-action@v6.19.2
+        with:
+          context: /tmp/workspace
+          platforms: linux/${{ matrix.architecture }}
+          load: true
+          tags: moyai-workspace-smoke
+          provenance: false
+          sbom: false
+          labels: |
+            org.opencontainers.image.source=https://github.com/BerriAI/moyai
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=${{ inputs.transport }}-workspace-${{ matrix.architecture }}-${{ matrix.user }}
+          cache-to: type=gha,mode=max,scope=${{ inputs.transport }}-workspace-${{ matrix.architecture }}-${{ matrix.user }}
+      - name: Exercise TLS, authentication and workspace tools
+        if: inputs.transport == 'kubernetes'
+        run: python scripts/kubernetes_workspace_smoke.py moyai-workspace-smoke --output /tmp/evidence/smoke.json
+      - name: Exercise Ubuntu user mode, browser and checkpoint recovery
+        if: inputs.transport == 'lambda'
+        env:
+          WORKSPACE_USER: ${{ matrix.user }}
+        run: python scripts/lambda_workspace_smoke.py moyai-workspace-smoke --user "$WORKSPACE_USER" --output /tmp/evidence/smoke.json
+      - uses: actions/upload-artifact@v4.6.2
+        if: always()
+        with:
+          name: ${{ inputs.transport }}-workspace-smoke-check-${{ matrix.architecture }}${{ inputs.transport == 'lambda' && format('-{0}', matrix.user) || '' }}
+          path: /tmp/evidence

@@ -9,6 +9,7 @@ import httpx2
 import pytest
 from fastapi import HTTPException
 from sqlalchemy import select, update
+from test_bot_inbox import waiting
 from test_bot_inference import shared_bot
 from test_inference_usage import WireStream, payload
 from test_product_authority import admitted_product
@@ -35,6 +36,25 @@ async def limit(ctx, bot_id, amount):
     usage = BotUsageService(ctx.product.database)
     current = await usage.report(ctx.product.actor, bot_id)
     return await usage.edit(ctx.product.actor, bot_id, BotBudgetEdit(revision=current.revision, limit_usd=amount))
+
+
+async def test_parked_answer_survives_budget_rejection_and_accepted_retry(inference):
+    ctx = inference
+    member, bot = await shared_bot(ctx)
+    db = ctx.product.database
+    prepared = await db.admission.prepare(ctx.turn.id)
+    prepared.scope.bot_questions = True
+    await waiting(ctx.product, prepared)
+    await db.settle(ctx.turn.id)
+    reply = NewMessage(prompt="Blue", reply_to=ctx.turn.id, request_key="answer")
+    await limit(ctx, bot.id, "0")
+    with pytest.raises(HTTPException) as denied:
+        await db.bot_execution.submit(member, bot.id, reply)
+    assert denied.value.status_code == 409 and await db.claim_next() is None
+    await limit(ctx, bot.id, "1")
+    accepted = await db.bot_execution.submit(member, bot.id, reply)
+    await limit(ctx, bot.id, "0")
+    assert (await db.bot_execution.submit(member, bot.id, reply)).id == accepted.id
 
 
 async def test_zero_blocks_dispatch_and_new_input_but_keeps_original_receipt_and_result_access(inference):

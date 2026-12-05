@@ -8,9 +8,9 @@ import json
 import os
 import re
 import secrets
+import stat
 import tempfile
 from collections.abc import Mapping
-from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -27,17 +27,43 @@ SECRET_NAMES = (
 
 
 def state_path(environment: Mapping[str, str]) -> Path:
-    return Path(environment.get("DATA_DIR", "/data")) / "installation.json"
+    directories = {value for key, value in environment.items() if key.lower() == "data_dir"}
+    if len(directories) > 1:
+        raise InstallationError("Conflicting case variants for DATA_DIR.")
+    return Path(next(iter(directories), "/data")) / "installation.json"
 
 
 def read_state(environment: Mapping[str, str]) -> dict | None:
     path = state_path(environment)
-    if not path.exists():
+    if not path.exists() and not path.is_symlink():
         return None
-    if path.is_symlink() or path.stat().st_mode & 0o077:
-        raise InstallationError("Protect installation.json with mode 0600; do not use a symlink.")
+    return validate_state(read_private_json(path))
+
+
+def read_private_bytes(path: Path) -> bytes:
+    """Read a bounded private regular file without following its final symlink."""
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(descriptor, "rb") as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077 or info.st_nlink != 1:
+            raise InstallationError("Protect installation and checkpoint files with mode 0600 and no links.")
+        if info.st_size > 4 * 1024 * 1024:
+            raise InstallationError("The installation or checkpoint file exceeds its size limit.")
+        return handle.read(4 * 1024 * 1024 + 1)
+
+
+def read_private_json(path: Path) -> dict:
     try:
-        state = json.loads(path.read_text())
+        value = json.loads(read_private_bytes(path))
+        if not isinstance(value, dict):
+            raise TypeError
+        return value
+    except (ValueError, TypeError, UnicodeError):
+        raise InstallationError("The installation or checkpoint JSON is invalid.") from None
+
+
+def validate_state(state: dict) -> dict:
+    try:
         if (
             state["version"] != 1 or not isinstance(state["scope"], str)
             or not isinstance(state["secrets"], dict)
@@ -45,22 +71,47 @@ def read_state(environment: Mapping[str, str]) -> dict | None:
             or state["phase"] not in {"prepared", "initialized", "failed", "upgrading"}
         ):
             raise ValueError
+        if "temporal_namespace_id" in state:
+            from .temporal_identity import parse_namespace_id
+            parse_namespace_id(state["temporal_namespace_id"])
         return state
-    except (ValueError, KeyError, TypeError):
+    except (ValueError, KeyError, TypeError, RuntimeError):
         raise InstallationError("The installation state is invalid; restore its protected backup.") from None
 
 
 def write_state(environment: Mapping[str, str], state: dict) -> None:
-    path = state_path(environment)
+    write_private_json(state_path(environment), state)
+
+
+def write_private_json(path: Path, value: dict, *, replace: bool = True) -> None:
+    write_private_bytes(path, (json.dumps(value, sort_keys=True) + "\n").encode(), replace=replace)
+
+
+def write_private_bytes(path: Path, value: bytes, *, replace: bool = True) -> None:
+    """Publish a private durable file; before-images must never overwrite a name."""
+    missing = []
+    ancestor = path.parent
+    while not ancestor.exists():
+        missing.append(ancestor)
+        ancestor = ancestor.parent
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    for directory in reversed(missing):
+        parent = os.open(directory.parent, os.O_RDONLY)
+        try:
+            os.fsync(parent)
+        finally:
+            os.close(parent)
     descriptor, temporary = tempfile.mkstemp(prefix=".installation-", dir=path.parent)
     try:
-        with os.fdopen(descriptor, "w") as handle:
-            json.dump(state, handle, sort_keys=True)
-            handle.write("\n")
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(value)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temporary, path)
+        if replace:
+            os.replace(temporary, path)
+        else:
+            os.link(temporary, path)
+            Path(temporary).unlink()
         parent = os.open(path.parent, os.O_RDONLY)
         try:
             os.fsync(parent)
@@ -68,20 +119,6 @@ def write_state(environment: Mapping[str, str], state: dict) -> None:
             os.close(parent)
     finally:
         Path(temporary).unlink(missing_ok=True)
-
-
-@contextmanager
-def standalone_lock(environment: Mapping[str, str]):
-    import fcntl
-
-    path = state_path(environment).parent / ".standalone-runtime.lock"
-    with path.open("a") as handle:
-        os.chmod(path, 0o600)
-        try:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise InstallationError("The standalone application is still running; stop it before maintenance.") from None
-        yield
 
 
 def _required(environment: Mapping[str, str], name: str) -> str:
@@ -126,11 +163,20 @@ def build_revision(environment: Mapping[str, str]) -> str:
 
 
 def configuration(environment: Mapping[str, str], state: dict | None, *, role: str = "coordinator") -> dict[str, str]:
+    from .configuration_policy import ConfigurationPolicyError, validate_install_environment
+
+    try:
+        validate_install_environment(environment)
+    except ConfigurationPolicyError as error:
+        raise InstallationError(str(error)) from None
     values = dict(environment)
-    values.setdefault("DATA_DIR", "/data")
-    topology = values.get("MOYAI_INSTALL_TOPOLOGY", "standalone")
-    if topology not in {"standalone", "split"}:
-        raise InstallationError("MOYAI_INSTALL_TOPOLOGY must be standalone or split.")
+    values.setdefault("DATA_DIR", str(state_path(environment).parent))
+    authority = {"DATA_DIR": values["DATA_DIR"]}
+    if values.get("MOYAI_INSTALL_TOPOLOGY", "split") != "split":
+        raise InstallationError(
+            "Single-container installations are no longer supported. Keep the previous image for that "
+            "installation, or install this release fresh with its API, coordinator, broker and worker."
+        )
     name = values.get("MOYAI_INSTALLATION_ID", "moyai")
     if not re.fullmatch(r"[a-z][a-z0-9]{0,7}", name):
         raise InstallationError("MOYAI_INSTALLATION_ID must have 1–8 lowercase letters/digits, starting with a letter.")
@@ -156,14 +202,18 @@ def configuration(environment: Mapping[str, str], state: dict | None, *, role: s
     elif provider == "lambda":
         for field in ("LAMBDA_REGION", "LAMBDA_IMAGE", "LAMBDA_IMAGE_VERSION", "LAMBDA_CHECKPOINT_BUCKET"):
             _required(values, field)
+    elif provider == "kubernetes":
+        for field in ("KUBERNETES_SANDBOX_NAMESPACE", "KUBERNETES_SANDBOX_IMAGE"):
+            _required(values, field)
     else:
-        raise InstallationError("SANDBOX_PROVIDER must be modal or lambda.")
+        raise InstallationError("SANDBOX_PROVIDER must be modal, lambda or kubernetes.")
     modal_runtime = values.get("MOYAI_MODAL_RUNTIME", values.get("MODAL_FUNCTION_RUNTIME", "vm"))
     if modal_runtime not in {"gvisor", "vm"}:
         raise InstallationError("MOYAI_MODAL_RUNTIME must be gvisor or vm.")
     if values.get("MODAL_FUNCTION_RUNTIME", modal_runtime) != modal_runtime:
         raise InstallationError("MOYAI_MODAL_RUNTIME and MODAL_FUNCTION_RUNTIME must agree.")
     values["MOYAI_MODAL_RUNTIME"] = modal_runtime
+    authority["MOYAI_MODAL_RUNTIME"] = modal_runtime
     public_url = _public_origin(_required(values, "MOYAI_PUBLIC_URL"))
     from app.public_url import base_path, broker_base_url
     try:
@@ -178,7 +228,12 @@ def configuration(environment: Mapping[str, str], state: dict | None, *, role: s
     namespace = values.get("TEMPORAL_NAMESPACE", "")
     if temporal_mode == "bundled":
         namespace = namespace or f"{name}-moyai"
-        values.update(TEMPORAL_ADDRESS=values.get("TEMPORAL_ADDRESS") or "temporal:7233", TEMPORAL_TLS="false", TEMPORAL_API_KEY="")
+        bundled = {
+            "TEMPORAL_ADDRESS": values.get("TEMPORAL_ADDRESS") or "temporal:7233",
+            "TEMPORAL_TLS": "false", "TEMPORAL_API_KEY": "",
+        }
+        values.update(bundled)
+        authority.update(bundled)
     else:
         _required(values, "TEMPORAL_ADDRESS")
         namespace = _required(values, "TEMPORAL_NAMESPACE")
@@ -192,7 +247,7 @@ def configuration(environment: Mapping[str, str], state: dict | None, *, role: s
     ):
         raise InstallationError("Product and native object prefixes must be separate.")
     scope = {
-        "topology": topology, "installation": name, "database": address._replace(
+        "topology": "split", "installation": name, "database": address._replace(
             netloc=f"{address.hostname}:{address.port or 5432}", fragment="",
         ).geturl(),
         "product_schema": product_schema, "native_schema": native_schema,
@@ -211,10 +266,11 @@ def configuration(environment: Mapping[str, str], state: dict | None, *, role: s
             if supplied and supplied != state["secrets"][field]:
                 raise InstallationError(f"{field} differs from the persisted installation key; restore the original value.")
         values.update(state["secrets"])
-    values.update(
+        authority.update(state["secrets"])
+    authority.update(
         MOYAI_CORE="pydantic",
-        MOYAI_PRODUCT_MODE="existing" if topology == "split" else "standalone",
-        MOYAI_RUNTIME_ROLE=role if topology == "split" else "standalone",
+        MOYAI_PRODUCT_MODE="existing",
+        MOYAI_RUNTIME_ROLE=role,
         MOYAI_NATIVE_SCHEMA_MODE="verify",
         MOYAI_DATABASE_INITIALIZE="false",
         MOYAI_NATIVE_DATABASE_SCHEMA=native_schema,
@@ -227,7 +283,7 @@ def configuration(environment: Mapping[str, str], state: dict | None, *, role: s
         TEMPORAL_ENABLED="true",
         TEMPORAL_TLS=values.get("TEMPORAL_TLS", "true"),
         TEMPORAL_NAMESPACE=namespace,
-        TEMPORAL_TASK_QUEUE=f"{name}-original-v1" if topology == "split" else f"{name}-native-v1",
+        TEMPORAL_TASK_QUEUE=f"{name}-original-v1",
         OBJECT_STORAGE_PREFIX=original_prefix,
         MOYAI_NATIVE_OBJECT_PREFIX=native_prefix,
         MOYAI_ARTIFACT_BUCKET=values["OBJECT_STORAGE_BUCKET"],
@@ -244,16 +300,23 @@ def configuration(environment: Mapping[str, str], state: dict | None, *, role: s
         SESSION_TITLES_ENABLED=values.get("SESSION_TITLES_ENABLED", "false"),
         MAINTENANCE_DRAIN="false",
         MOYAI_INSTALL_SCOPE=digest,
+        MOYAI_DATABASE_SCHEMA=product_schema, MOYAI_NATIVE_SCHEMA=native_schema,
+        MOYAI_SCHEMA_MODE="verify", MOYAI_SEPARATE_BROKER="true", MOYAI_COORDINATOR_HANDOFF="true",
     )
-    if topology == "split":
-        values.update(
-            MOYAI_DATABASE_SCHEMA=product_schema, MOYAI_NATIVE_SCHEMA=native_schema,
-            MOYAI_SCHEMA_MODE="verify", MOYAI_SEPARATE_BROKER="true", MOYAI_COORDINATOR_HANDOFF="true",
-        )
-    else:
-        for field in ("MOYAI_DATABASE_SCHEMA", "MOYAI_NATIVE_SCHEMA", "MOYAI_SCHEMA_MODE"):
-            values.pop(field, None)
-        values.update(MOYAI_SEPARATE_BROKER="false", MOYAI_COORDINATOR_HANDOFF="false")
+    authority["MOYAI_DATABASE_URL"] = database
+    authority["MODAL_APP_NAME"] = authority["MOYAI_MODAL_APP"]
+    identity_required = values.get("MOYAI_TEMPORAL_REQUIRE_IDENTITY", "false")
+    if identity_required not in {"true", "false"}:
+        raise InstallationError("MOYAI_TEMPORAL_REQUIRE_IDENTITY must be true or false.")
+    authority["MOYAI_TEMPORAL_REQUIRE_IDENTITY"] = identity_required
+    try:
+        validate_install_environment(environment, authority)
+    except ConfigurationPolicyError as error:
+        raise InstallationError(str(error)) from None
+    # Raw duplicates have already agreed. Publish each owned key only once,
+    # including when normalization changed its original canonical value.
+    values = {key: value for key, value in values.items() if key.upper() not in authority}
+    values.update(authority)
     if values.get("MOYAI_PRODUCT_LOCAL_REHEARSAL", "false") != "false":
         raise InstallationError("The deployment package does not enable local-rehearsal bypasses.")
     return values
@@ -280,5 +343,4 @@ def new_state(environment: Mapping[str, str], values: Mapping[str, str]) -> dict
     return {
         "version": 1, "scope": values["MOYAI_INSTALL_SCOPE"], "secrets": generated,
         "phase": "prepared", "revision": values["MOYAI_BUILD_SHA"], "activation_pending": True,
-        "standalone_lock_protocol": 1,
     }

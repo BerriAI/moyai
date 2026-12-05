@@ -1,8 +1,8 @@
-import { appPath } from "./api"
+import { ApiError, appPath, internalPath } from "./api"
 import { SlackMessage } from "./messages/slack-content"
 import React, { useCallback, useEffect, useId, useLayoutEffect, useReducer, useRef, useState } from "react"
 import { createRoot } from "react-dom/client"
-import { Send, Bug, Download, FileText, Check, Clock, ExternalLink, Inbox, Link2, ListTodo, LockKeyhole, LogOut, Menu, MessageCircleQuestion, MessageSquare, PanelRight, Plus, Search, Settings, Square, SquarePen, Users, X } from "lucide-react"
+import { Send, Bug, Download, FileText, Check, Clock, ExternalLink, Inbox, Link2, ListTodo, LockKeyhole, LogOut, Menu, MessageSquare, PanelRight, Plus, Search, Settings, Square, SquarePen, Users, X } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
@@ -12,11 +12,12 @@ import { SkillMessage } from "./messages/skill-content"
 import { SkillMarkdown, SkillMarkdownProvider } from "./messages/skill-markdown"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import "@/theme.css"
+import { ShareChat } from "./navigation/share-chat"
 import "./style.css"
 import "./product-shell.css"
 import { csrfToken, setCsrf } from "./api"
-import { createBotSessionMessage, getMe, listPullRequestStatuses, startGoogleSignIn, startOktaSignIn, type Me, type PullRequestStatus } from "./generated/api"
-import { cancelQueuedTurn, createSession, createSessionAnswer, createSessionMessage, getAuthConfig, getSession, listConnections, listSessions, loginWithPassword, logout, retrySlackDelivery, steerQueuedTurn, stopSession, updateQueuedTurn, type AuthConfig, type ConnectionView, type PendingRequests as Pending } from "./generated/api"
+import { createBotSessionMessage, getMe, listPullRequestStatuses, startGoogleSignIn, startOktaSignIn, startEntraSignIn, startGatewaySignIn, type Me, type PullRequestStatus } from "./generated/api"
+import { cancelQueuedTurn, createSession, createSessionMessage, getAuthConfig, getSession, listConnections, listSessions, loginWithPassword, logout, retrySlackDelivery, steerQueuedTurn, stopSession, updateQueuedTurn, type AuthConfig, type ConnectionView } from "./generated/api"
 import { listHistorySessions, searchHistory } from "./generated/api"
 import { downloadDebugTrace } from "./debug-trace"
 import { FailureBanner } from "./messages/failure-banner"
@@ -55,14 +56,16 @@ import { SidebarResizeHandle } from "./navigation/sidebar-resize"
 import { WorkspaceOverlay, WorkspaceOverlayContent, WorkspaceOverlayTrigger } from "./workspace/workspace-overlay"
 import { previewFileLink, type OpenFile } from "./file-links"
 import { waitsBehindActive, type Session, type Message, type NewConversation } from "./conversations/conversation-state"
+import { PendingRequests } from "./messages/pending-requests"
+import { browserLoginMetadata } from "./messages/browser-login"
+import { BotPeerResponses } from "./bots/bot-peer-responses"
+import { BotQuestions, botTextReply } from "./bots/bot-questions"
 import { ProductCredentialRequest } from "./messages/product-credentials"
-import { QuestionChoices } from "./messages/question-choices"
-import { AutomationApprovalDetails } from "./messages/automation-approval"
-import { BrowserLoginCard, type BrowserLoginMetadata, type LoginOutcome } from "./messages/browser-login"
 import { DotFollowing, DotWelcome, usePersonalDot } from "./messages/personal-dot"
 import type { DotView } from "./generated/api"
 
 const ComputerPanel = React.lazy(() => import("./workspace/computer").then(module => ({ default: module.ComputerPanel })))
+const PublicTemplateLanding = React.lazy(() => import("./bots/bot-template-public").then(module => ({ default: module.PublicTemplateLanding })))
 const SettingsPage = React.lazy(() => import("./settings/settings").then(module => ({ default: module.SettingsPage })))
 const BotsPage = React.lazy(() => import("./bots/bots").then(module => ({ default: module.BotsPage })))
 const ProductHistory = React.lazy(() => import("./history/product-history").then(module => ({ default: module.ProductHistory })))
@@ -71,13 +74,6 @@ const ProductHistoryPrefix = React.lazy(() => import("./history/product-history"
 type WorkspaceRequest = { sessionId: string; sequence: number; tab: "computer" | "pull-request" | "side-chat"; url?: string; child?: { id: string; title: string } }
 
 type Connection = ConnectionView
-function metadataText(value: { [key: string]: unknown } | undefined, key: string): string | undefined {
-  const item = value?.[key]
-  return typeof item === "string" ? item : undefined
-}
-function browserLoginMetadata(value: { [key: string]: unknown } | undefined): BrowserLoginMetadata | undefined {
-  return value && { kind: metadataText(value, "kind"), site: metadataText(value, "site"), reason: metadataText(value, "reason"), workspace_id: metadataText(value, "workspace_id") }
-}
 
 const settingsDestinations = [
   { page: "general", label: "General" },
@@ -140,10 +136,14 @@ function App() {
   const scopeKey = `${me?.user.id}:${me?.user.role}:${me?.user.individual}:${me?.csrf}`
   const personalDot = usePersonalDot(me, scopeKey, selected, setError)
   const sessionUpdates = useSessionUpdates(scopeKey)
+  // A direct session link can open a bot. Wait for its actual surface before
+  // polling personal accounts; bot members load them when they open review.
+  const watchPersonalAccounts = !botsOpen && (!selected || settingsOpen || historical
+    || (currentSession?.id === selected && currentSession.surface !== "bot"))
   const {
     sessions, folders, connections, view: listView, state: inventoryState, error: refreshError,
-    refresh, loadMore, changeView, optimisticSession, dismissError: dismissRefreshError,
-  } = useSessionInventory(me, sessionUpdates)
+    refresh, forgetSession, loadMore, changeView, optimisticSession, dismissError: dismissRefreshError,
+  } = useSessionInventory(me, sessionUpdates, watchPersonalAccounts)
   const routeScope = `${scopeKey}:${routeRevision}`, routeKey = `${routeScope}:${selected}`
   const originalId = historical ? decodeRoute(selected.slice(4)) : ""
   const acceptedStart = (initialConversation?.scope === scopeKey && initialConversation.value.session.id === selected)
@@ -172,11 +172,12 @@ function App() {
     }).catch(reason => {
       if (!controller.signal.aborted && currentRoute() === selected) {
         setCurrentSession(null); setInitialConversation(null); setContinued(null)
+        if (reason instanceof ApiError && [403, 404].includes(reason.status)) forgetSession(selected)
         setNativeRoute({ key, error: reason instanceof Error ? reason.message : "The conversation could not be authorized." })
       }
     })
     return () => controller.abort()
-  }, [me?.product_mode, selected, settingsOpen, historical, routeKey, routeScope])
+  }, [me?.product_mode, selected, settingsOpen, historical, routeKey, routeScope, forgetSession])
   function openHistorySession(reference: SessionReference) {
     if (reference.source !== "native") { openSessionReference(reference); return }
     if (!historical || currentRoute() !== selected) return
@@ -280,14 +281,14 @@ function App() {
       {botsOpen
         ? <React.Suspense fallback={<div className="center muted">Opening bots…</div>}><BotsPage key={routeScope} route={selected} userId={me.user.id}
           renderConversation={id => <Conversation key={`${routeScope}:${id}`} id={id} me={me} connections={connections} connectionVersion={connectionVersion}
-            refreshList={refresh} workspaceRequest={workspaceRequest?.sessionId === id ? workspaceRequest : null}
+            refreshList={refresh} forgetSession={forgetSession} workspaceRequest={workspaceRequest?.sessionId === id ? workspaceRequest : null}
             pullRequests={prStates[id] ?? []} onPRUpdated={() => setPrRefresh(value => value + 1)} authorityKey={routeScope} onSession={setCurrentSession} />} /></React.Suspense>
         : settingsOpen
         ? <React.Suspense fallback={<div className="center muted">Opening settings…</div>}><SettingsPage onStartPrivateChat={() => { newSession(); setStartPrivate(true) }} user={me.user} productMode={me.product_mode} page={selected.split("/")[1] || "overview"} onNavigate={page => { location.hash = `settings/${page}` }} onBack={() => { location.hash = lastConversation.current }} sidebarCollapsed={sidebarHidden} onToggleSidebar={toggleSidebar} onPreferences={preferences => setMe(current => current?.user.id === me.user.id && current.csrf === me.csrf ? { ...current, preferences } : current)} /></React.Suspense>
         : historical && !nativeSelected
         ? <React.Suspense fallback={<div className="center muted">Opening saved history…</div>}><ProductHistory key={`${routeScope}:${selected}`} sessionId={originalId} scopeKey={routeScope} onOpenSession={openHistorySession} onStartNewNative={newSession} /></React.Suspense>
         : nativeSelected
-        ? <Conversation key={`${scopeKey}:${nativeSelected}`} id={nativeSelected} me={me} connections={connections} connectionVersion={connectionVersion} refreshList={refresh} workspaceRequest={workspaceRequest?.sessionId === nativeSelected ? workspaceRequest : null} pullRequests={prStates[nativeSelected] ?? []} onPRUpdated={() => setPrRefresh(value => value + 1)}
+        ? <Conversation key={`${scopeKey}:${nativeSelected}`} id={nativeSelected} me={me} connections={connections} connectionVersion={connectionVersion} refreshList={refresh} forgetSession={forgetSession} workspaceRequest={workspaceRequest?.sessionId === nativeSelected ? workspaceRequest : null} pullRequests={prStates[nativeSelected] ?? []} onPRUpdated={() => setPrRefresh(value => value + 1)}
           originalSessionId={originalId || undefined} authorityKey={routeScope}
           dot={personalDot.dot?.session_id === nativeSelected ? personalDot.dot : undefined}
           resolved={nativeRoute?.key === routeKey ? nativeRoute.view : undefined}
@@ -333,7 +334,8 @@ function navigateAuth(value: string, sameOrigin = false) {
 }
 function Login({ onLogin }: { onLogin: (me: Me) => void }) {
   const [config, setConfig] = useState<AuthConfig | null>(null)
-  const [error, setError] = useState(new URLSearchParams(location.search).get("signin") === "link_required"
+  const signInResult = new URLSearchParams(location.search).get("signin")
+  const [error, setError] = useState(signInResult === "link_required"
     ? "This email already has a Moyai account. Sign in with your existing method, then open Settings → Sign-in to link another provider." : "")
   const [busy, setBusy] = useState(false)
   const [retry, setRetry] = useState(0)
@@ -344,6 +346,8 @@ function Login({ onLogin }: { onLogin: (me: Me) => void }) {
   }, [retry])
   return <main className="center"><section className="login" aria-labelledby="login-title">
     <h1 id="login-title">Welcome to Moyai</h1><p className="muted">Sign in to your workspace.</p>
+    {!busy && !error && signInResult === "cancelled" && <p role="status">Sign-in was cancelled. You can try again.</p>}
+    {!busy && !error && signInResult === "failed" && <p role="status">Sign-in did not complete. Try again.</p>}
     {!config && !error && <p role="status">Loading sign-in options…</p>}
     {config?.google_enabled && <Button variant="outline" disabled={busy} onClick={async () => {
       setBusy(true); setError("")
@@ -355,30 +359,40 @@ function Login({ onLogin }: { onLogin: (me: Me) => void }) {
       try { const { data: result } = await startOktaSignIn({ body: { return_to: "/" } }); navigateAuth(result.url) }
       catch (reason) { setError(String(reason)); setBusy(false) }
     }}>Continue with Okta</Button>}
+    {config?.entra_enabled && <Button variant="outline" disabled={busy} onClick={async () => {
+      setBusy(true); setError("")
+      try { const { data: result } = await startEntraSignIn({ body: { return_to: "/" } }); navigateAuth(result.url) }
+      catch (reason) { setError(String(reason)); setBusy(false) }
+    }}>Sign in with Microsoft</Button>}
+    {config?.gateway_enabled && <Button variant="outline" disabled={busy} onClick={async () => {
+      setBusy(true); setError("")
+      try { const { data: result } = await startGatewaySignIn(); navigateAuth(result.url) }
+      catch (reason) { setError(String(reason)); setBusy(false) }
+    }}>Login via LiteLLM Gateway</Button>}
     {config?.password_enabled && <form className="login-password" onSubmit={async event => {
       event.preventDefault(); setBusy(true); setError("")
       const form = new FormData(event.currentTarget)
       try {
         const { data: result } = await loginWithPassword({ body: {
-          ...(form.has("username") ? { username: String(form.get("username")) } : {}),
+          ...(form.get("username") ? { username: String(form.get("username")) } : {}),
           password: String(form.get("password") ?? ""),
         } })
         if (result.csrf) setCsrf(result.csrf)
         onLogin((await getMe()).data)
       } catch (reason) { setError(String(reason)) } finally { setBusy(false) }
     }}>
-      {config.mode === "standalone" && <label>Username<Input name="username" autoComplete="username" required autoFocus disabled={busy} /></label>}
-      <label>{config.mode === "existing" ? "Workspace password" : "Password"}<Input name="password" type="password" autoComplete="current-password" required autoFocus={config.mode === "existing" && !config.google_enabled && !config.okta_enabled} disabled={busy} /></label>
+      <label>Username<Input name="username" autoComplete="username" required={config.mode === "standalone"} autoFocus={config.mode === "standalone"} disabled={busy} placeholder={config.mode === "existing" ? "Leave blank to use the workspace password" : undefined} /></label>
+      <label>Password<Input name="password" type="password" autoComplete="current-password" required autoFocus={config.mode === "existing" && !config.google_enabled && !config.okta_enabled && !config.entra_enabled} disabled={busy} /></label>
       <Button type="submit" disabled={busy}>{busy ? "Signing in…" : "Sign in"}</Button>
     </form>}
     {config?.access_enabled && <><p>Your organization uses Cloudflare Access. Continue through your organization’s sign-in to open Moyai.</p><Button onClick={() => location.reload()}>Continue to workspace</Button></>}
-    {config && !config.password_enabled && !config.google_enabled && !config.okta_enabled && !config.access_enabled && <p>No sign-in method is enabled. Contact your workspace administrator.</p>}
+    {config && !config.password_enabled && !config.google_enabled && !config.okta_enabled && !config.entra_enabled && !config.access_enabled && !config.gateway_enabled && <p>No sign-in method is enabled. Contact your workspace administrator.</p>}
     {error && <p className="error" role="alert">{error}</p>}
     {!config && error && <Button variant="outline" onClick={() => setRetry(value => value + 1)}>Retry sign-in options</Button>}
   </section></main>
 }
 
-function Conversation({ id, me, connections, connectionVersion, refreshList, workspaceRequest, pullRequests, onPRUpdated, sideMode = false, visible = true, onTitle, onSession, onOpenFile, onOpenAction, initial, resolved, originalSessionId, authorityKey, dot }: { id: string; me: Me; connections: Connection[]; connectionVersion: string; refreshList: () => Promise<void>; workspaceRequest: WorkspaceRequest | null; pullRequests: PullRequestStatus[]; onPRUpdated: () => void; sideMode?: boolean; visible?: boolean; onTitle?: (title: string) => void; onSession?: (session: Session | null) => void; onOpenFile?: OpenFile; onOpenAction?: (action: ActionSelection) => void; initial?: NewConversation; resolved?: View; originalSessionId?: string; authorityKey?: string; dot?: DotView }) {
+function Conversation({ id, me, connections, connectionVersion, refreshList, forgetSession, workspaceRequest, pullRequests, onPRUpdated, sideMode = false, visible = true, onTitle, onSession, onOpenFile, onOpenAction, initial, resolved, originalSessionId, authorityKey, dot }: { id: string; me: Me; connections: Connection[]; connectionVersion: string; refreshList: () => Promise<void>; forgetSession: (id: string) => void; workspaceRequest: WorkspaceRequest | null; pullRequests: PullRequestStatus[]; onPRUpdated: () => void; sideMode?: boolean; visible?: boolean; onTitle?: (title: string) => void; onSession?: (session: Session | null) => void; onOpenFile?: OpenFile; onOpenAction?: (action: ActionSelection) => void; initial?: NewConversation; resolved?: View; originalSessionId?: string; authorityKey?: string; dot?: DotView }) {
   const [panelState, dispatchPanel] = useReducer((state: typeof emptyPanelState, action: PanelAction | { type: "reset" }) => action.type === "reset" ? emptyPanelState : panelReducer(state, action), emptyPanelState)
   const sessionActions = useSessionActions()
   const sessionUpdates = sessionActions.updates
@@ -386,7 +400,7 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
     ? panelState.tabs.find(tab => tab.id === panelState.activeId)?.kind : undefined
   const conversation = useConversationLifecycle({ id, visible, initial, resolved, sessionUpdates, auxiliaryPanel,
     onRead: next => {
-      if (!next) { clearComposer(); onSession?.(null); return }
+      if (!next) { clearComposer(); forgetSession(id); onSession?.(null); return }
       // Initialize only once: polling and late read receipts cannot replace a draft's choices.
       if (!composerInitialized.current) {
         setModel(next.session.model)
@@ -406,11 +420,21 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
   const isBot = view?.session.surface === "bot"
   const botConversation = view?.bot
   const bot = botConversation?.bot
-  const sendBlocked = Boolean(isBot && !botConversation?.can_send)
+  const readOnlyChat = view?.session.chat_role === "viewer"
+  const sendBlocked = Boolean(readOnlyChat || (isBot && !botConversation?.can_send))
   const [traceBusy, setTraceBusy] = useState(false)
   const [traceError, setTraceError] = useState("")
-  const [draft, setDraft] = useState("")
-  const [answeredRequest, setAnsweredRequest] = useState<string | null>(null)
+  const [{ text: draft, replyTo: draftQuestion }, setComposerDraft] = useState<{ text: string; replyTo?: string }>({ text: "" })
+  function setDraft(text: string, pendingQuestion?: string) {
+    if (!text) lastRequest.current = null
+    setComposerDraft(previous => !text ? { text } : { text, replyTo: previous.text ? previous.replyTo : pendingQuestion })
+  }
+  const [answeredRequests, setAnsweredRequests] = useState<Set<string>>(() => new Set())
+  const currentAnswerScope = conversation.checkpoint()
+  function acceptAnswer(turnId: string) {
+    if (!currentAnswerScope()) return
+    setAnsweredRequests(previous => new Set(previous).add(turnId))
+  }
   const [swarmSpace, setSwarmSpace] = useState<boolean | null>(null)
   const [goalMode, setGoalMode] = useState(false)
   const [goalEditorOpen, setGoalEditorOpen] = useState(false)
@@ -467,7 +491,7 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
     composerInitialized.current = false
     lastRequest.current = null
     submitting.current = false; setSending(false)
-    setDraft(""); setAnsweredRequest(null); setEditing(null); setEditText(""); pictures.clear(); setSendingNow(new Set()); setModel(me.default_model); setSelectedAccounts([]); setWorkspaceOpen(false)
+    setDraft(""); setAnsweredRequests(new Set()); setEditing(null); setEditText(""); pictures.clear(); setSendingNow(new Set()); setModel(me.default_model); setSelectedAccounts([]); setWorkspaceOpen(false)
     setError(""); setBusy(false)
     setAccountCatalog({ scope: "", rows: [], loading: false, error: "" }); setAccountNotice(""); setSkippedAccountScope("")
     dispatchPanel({ type: "reset" })
@@ -550,7 +574,10 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
       setWorkspaceOpen(true)
     }
   }, [sideMode, visible, swarmSpace, active?.id, active?.status, hasWorkingSubagent, authorityKey, connectionVersion, id, workspaceOpen])
-  const requestAnswered = Boolean(active && answeredRequest === active.id)
+  const requestAnswered = Boolean(active && answeredRequests.has(active.id))
+  const botQuestions = isBot ? view?.bot_questions ?? [] : []
+  const moreBotQuestions = isBot && Boolean(view?.more_bot_questions)
+  const unansweredBotQuestions = botQuestions.filter(question => !answeredRequests.has(question.turn_id))
   const browserLoginIds = view?.pending?.calls.filter(call => call.tool_name === "request_browser_login")
     .map(call => call.tool_call_id).join(",") ?? ""
   const browserLogin = view?.pending?.calls.find(call => call.tool_name === "request_browser_login")
@@ -567,7 +594,16 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
       transcript.current?.querySelector(".browser-login-request")?.scrollIntoView({ block: "end" }))
     return () => cancelAnimationFrame(frame)
   }, [id, active?.id, browserLoginIds, canResolveInput, visible, requestAnswered, sideMode])
-  const answeringQuestion = Boolean(view?.session.status === "waiting" && view.can_reply_with_text && active && !requestAnswered && pictures.files.length === 0)
+  const activeQuestion = view?.session.status === "waiting" && view.can_reply_with_text && !requestAnswered ? active?.id : undefined
+  const activeRequest = Boolean(view?.pending && canResolveInput && !requestAnswered)
+  const pendingQuestion = moreBotQuestions ? undefined : unansweredBotQuestions.length
+    ? activeRequest || activeQuestion ? undefined : botTextReply(unansweredBotQuestions)
+    : activeQuestion
+  const currentQuestion = pictures.files.length ? undefined : pendingQuestion
+  // Polling may replace the pending question while the user is typing or retrying a lost response.
+  const composerQuestion = isBot && draft ? draftQuestion : currentQuestion
+  const settledQuestionDraft = Boolean(isBot && draft && draftQuestion && answeredRequests.has(draftQuestion))
+  const answeringQuestion = Boolean(composerQuestion) && !settledQuestionDraft
   useEffect(() => {
     followWork()
   }, [liveText, followWork])
@@ -605,11 +641,17 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
     }
   }
 
-  async function send(promptOverride?: string) {
+  async function send(promptOverride?: string, intent: "default" | "new-message" = "default") {
     if (submitting.current || goalSending.current || sendBlocked) return
+    // A card may settle the draft's original question. Keep its text until the
+    // requester explicitly queues it; never send it again or target another turn.
+    if (settledQuestionDraft && intent === "default" && !editing) return
     const input = promptOverride ?? (editing ? editText : draft)
     const prompt = !editing && goalMode && input.trim() ? `/goal --budget none ${input}` : input
     const auth = csrfToken(), current = conversation.checkpoint()
+    if (!editing && view?.session.chat_role && goalCommandAction(prompt)) {
+      setError("Goals are unavailable in restricted chats."); return
+    }
     if (!isBot && !editing && prompt.trim() === "/goal") {
       setGoalMode(true); setDraft(""); setComposerFocus(value => value + 1); return
     }
@@ -639,16 +681,19 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
       return
     }
     if ((!prompt.trim() && !pictures.files.length) || busy || pictures.uploading || pictures.hasErrors || accountBlocked) return
+    const replyTo = intent === "new-message" ? undefined : composerQuestion
+    if (replyTo && pictures.files.length) { setError("Remove the attachments to answer, or queue this as a separate message."); return }
+    if (intent === "new-message") setComposerDraft({ text: input })
     submitting.current = true
     setBusy(true); setSending(true); setError("")
     const attachments = pictures.readyFiles
     const body = {
       prompt, attachments: attachments.map(file => file.id),
       ...(!isBot ? {
-        model: answeringQuestion ? active?.model ?? model : model, mode,
-        connections: answeringQuestion ? active?.connections ?? sendAccounts : sendAccounts,
-        ...(answeringQuestion ? { reply_to: active?.id } : {}),
+        model: replyTo ? active?.model ?? model : model, mode,
+        connections: replyTo ? active?.connections ?? sendAccounts : sendAccounts,
       } : {}),
+      ...(replyTo ? { reply_to: replyTo } : {}),
     }
     const serialized = JSON.stringify([id, auth, body])
     if (lastRequest.current?.payload !== serialized) lastRequest.current = { payload: serialized, key: crypto.randomUUID() }
@@ -658,7 +703,7 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
         : await createSessionMessage({ path: { session_id: id }, body: { ...body, request_key: lastRequest.current.key } })
       if (!current()) return
       conversation.acceptMessage(turn, prompt, attachments, body.reply_to)
-      if (body.reply_to) setAnsweredRequest(body.reply_to)
+      if (body.reply_to) acceptAnswer(body.reply_to)
       setDraft(""); pictures.clear(); lastRequest.current = null
       // Admission releases the composer. Reads never turn an accepted send into a retry.
       void reloadAfterAction(body.reply_to
@@ -798,7 +843,11 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
                 {message.legacy_review_required && <p>Open this older message in Slack to review its files and text.</p>}
                 {message.attachment_status?.filter(file => file.error || file.preview_error).map((file, index) => <p role="status" key={file.file_id ?? index}>{file.name || "Slack attachment"}: {file.error ? "File unavailable. Open the message in Slack to retry or share it again." : "Preview unavailable. The original file is attached."}</p>)}
               </div>
-              {message.role === "user" && message.sent_as_goal && <GoalMessageLabel />}
+              {session.chat_role && message.role === "user" && turn && <details><summary>Execution details</summary>
+                  <p>Requester and payer: {message.author_name || turn.actor_id}</p>
+                  <p>Connected accounts: {turn.connections.length ? turn.connections.join(", ") : "None"}</p>
+                </details>}
+                {message.role === "user" && message.sent_as_goal && <GoalMessageLabel />}
             </article>{segment && renderProgress(segment)}</React.Fragment>
           })}
           {unanchored.get(null)?.map(renderProgress)}
@@ -807,9 +856,15 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
           {active && ["starting", "running", "saving"].includes(active.status) && <div className="working live-action" role="status"><span className="running-dot" /><span>{active.status === "saving" ? "Saving the response…" : active.status === "starting" ? "Starting…" : reconnecting ? "Reconnecting to live progress…" : currentTool ? `${toolLabel(currentTool.name)}…` : "Working…"}</span>{!sideMode && <Button type="button" variant="ghost" size="sm" onClick={() => addTab("activity")}>Activity</Button>}</div>}
           {view.pending && active && (view.can_answer ?? (active.is_self ?? active.actor_id === me.user.id)) && <>
             {view.question_deadline && <p className="notice">Optional question. If unanswered, Moyai will continue using its judgment after {new Date(view.question_deadline).toLocaleTimeString([], { hour: "numeric", minute: "2-digit", second: "2-digit" })}.</p>}
-            <PendingRequests key={active.id} pending={view.pending} turnId={active.id} sessionId={id} submitted={requestAnswered} onAccepted={() => setAnsweredRequest(active.id)} onDone={load} onOpenComputer={() => sideMode ? sessionActions.openComputer(id) : addTab("computer")} />
+            <PendingRequests key={active.id} pending={view.pending} turnId={active.id} sessionId={id} botId={bot?.id} userId={me.user.id} submitted={requestAnswered} onAccepted={() => acceptAnswer(active.id)} onDone={load} onOpenComputer={() => sideMode ? sessionActions.openComputer(id) : addTab("computer")} />
           </>}
+          <BotQuestions questions={botQuestions} sessionId={id} botId={bot?.id} userId={me.user.id} answered={answeredRequests}
+            onAccepted={acceptAnswer} onDone={load}
+            onOpenComputer={() => sideMode ? sessionActions.openComputer(id) : addTab("computer")} />
+          {moreBotQuestions && bot && <p className="notice">More questions are waiting.{" "}
+            <a href={`#bots/${bot.id}/inbox?view=all`}>View all in Needs you</a></p>}
           {session.status === "waiting" && !view.can_answer && !view.pending && <p className="notice">Waiting for the original requester’s response. New messages will be queued.</p>}
+          {isBot && <BotPeerResponses key={`${me.user.id}:${id}`} sessionId={id} />}
           {view.credential_requests?.map(request => <div className="pending" key={request.request_id}><p>This task needs organization access.</p><ProductCredentialRequest requestId={request.request_id} onResolved={load} /></div>)}
           {view.turns[0]?.error && <FailureBanner key={`${id}:${view.turns[0].id}`}
             sessionId={id} turn={view.turns[0]} canInspect={view.turns[0].is_self ?? view.turns[0].actor_id === me.user.id}
@@ -818,6 +873,7 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
         </div>
         <form className="composer-wrap" onSubmit={e => { e.preventDefault(); void send() }}>
           {sending && <p className="composer-hint" role="status">Sending…</p>}
+          {readOnlyChat && <p className="composer-hint" role="status">You have viewer access to this chat.</p>}
           {isBot && <p className="composer-hint" role="status">{sendBlocked
             ? bot?.state === "paused" ? "This bot is paused. Resume it in Bot settings to send a message."
               : bot?.state === "archived" ? "This bot is archived. Its conversation remains available to people with access."
@@ -835,12 +891,22 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
             {notice.key === "history" && <Button type="button" size="sm" variant="ghost" disabled={historyState.loading} onClick={() => void reloadAfterAction()}>Retry history</Button>}
             <Button type="button" size="sm" variant="ghost" onClick={notice.clear}>Dismiss</Button>
           </div>)}
-          {answeringQuestion && <p className="question-reply-hint">Your reply will answer the pending question.</p>}
+          {(answeringQuestion || settledQuestionDraft) && <p className="question-reply-hint">{settledQuestionDraft
+            ? "This question was already answered. Your draft is kept; queue it as a separate message to send it."
+            : composerQuestion === pendingQuestion
+            ? "Your reply will answer the pending question."
+            : "This draft is for an earlier question. Retry that answer or queue it as a separate message."}{" "}
+            {isBot && !editing && <Button type="button" size="sm" variant="ghost" disabled={busy || sendBlocked || !draft.trim()}
+              onClick={() => void send(undefined, "new-message")}>Queue as a separate message</Button>}
+          </p>}
           {requestAnswered && <p className="question-reply-hint">Your answer was sent. You can send a follow-up.</p>}
-          {session.status === "waiting" && view.can_answer && !answeringQuestion && !requestAnswered && <p className="notice">Resolve the requests above to continue. New messages will be queued.</p>}
+          {unansweredBotQuestions.length > 0 && !answeringQuestion && !settledQuestionDraft && <p className="notice">Answer the questions above. New messages will be queued separately.</p>}
+          {session.status === "waiting" && view.can_answer && !answeringQuestion && !settledQuestionDraft && !requestAnswered && <p className="notice">{isBot && pendingQuestion && draft
+            ? "This draft will be queued as a separate message. You can answer the question above."
+            : "Resolve the requests above to continue. New messages will be queued."}</p>}
           {queued.length > 0 && <div className="queued-messages" aria-label="Queued messages">{queued.map(message => <div className="queued-message" key={message.id}>
             <span><small>Queued after the current task</small><span>{message.content ? message.source === "slack" ? <SlackMessage content={message.content} mentions={message.slack_mentions} /> : <SkillMessage content={message.content} /> : "File message"}</span></span>
-            {!isBot && <><Button type="button" size="sm" variant="ghost" disabled={busy || Boolean(editing)} onClick={() => void sendNow(message.turn_id)}>Send now</Button>
+            {!isBot && !readOnlyChat && <><Button type="button" size="sm" variant="ghost" disabled={busy || Boolean(editing)} onClick={() => void sendNow(message.turn_id)}>Send now</Button>
             <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={() => { setEditing(message); setEditText(message.content); requestAnimationFrame(() => composerInput.current?.focus()) }}>Edit</Button>
             <Button type="button" size="icon-sm" variant="ghost" aria-label="Cancel queued message" disabled={busy} onClick={() => void runConversationAction(
               () => cancelQueuedTurn({ path: { turn_id: message.turn_id } }),
@@ -856,15 +922,15 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
           <div className="composer">
             <div className="composer-entry">
               <AttachmentPreviews files={editing ? editing.attachments ?? [] : pictures.files} remove={editing || busy ? undefined : pictures.remove} retry={editing || busy ? undefined : pictures.retry} draft />
-              <SkillComposer ref={composerInput} focusRequest={composerFocus} suggestions={!isBot} onGoalSelect={editing || isBot ? undefined : () => { setGoalMode(true); setDraft("") }} value={editing ? editText : draft} onChange={editing ? setEditText : setDraft} onSend={prompt => void send(prompt)} shared={session.visibility !== "private"} sessionId={id} disabled={busy || sendBlocked} placeholder={goalMode && !editing ? view.goal ? "Describe a goal to replace the current one…" : "Describe a goal to keep pursuing…" : answeringQuestion ? "Type your answer to the pending question…" : bot ? `Message ${bot.name}…` : "Ask Moyai to help with your work…"} onPaste={editing || sendBlocked ? undefined : pictures.paste} />
+              <SkillComposer ref={composerInput} focusRequest={composerFocus} suggestions={!isBot} allowGoals={!session.chat_role} onGoalSelect={editing || isBot || session.chat_role ? undefined : () => { setGoalMode(true); setDraft("") }} value={editing ? editText : draft} onChange={editing ? setEditText : text => setDraft(text, isBot ? currentQuestion : undefined)} onSend={prompt => void send(prompt)} shared={session.visibility !== "private"} sessionId={id} disabled={busy || sendBlocked} placeholder={goalMode && !editing ? view.goal ? "Describe a goal to replace the current one…" : "Describe a goal to keep pursuing…" : answeringQuestion ? "Type your answer to the pending question…" : bot ? `Message ${bot.name}…` : "Ask Moyai to help with your work…"} onPaste={editing || sendBlocked ? undefined : pictures.paste} />
               <div className="send-actions">
-                <Button type="submit" size={editing ? "sm" : "icon"} aria-label={editing ? "Save queued message" : answeringQuestion ? "Answer question" : "Send message"} disabled={(editing ? !editText.trim() : !draft.trim() && (goalMode || !pictures.files.length)) || busy || sendBlocked || (!editing && (pictures.uploading || pictures.hasErrors || accountBlocked))}>{editing ? <><Check className="composer-save-icon" /><span className="composer-optional-label">Save message</span></> : <Send size={16} />}</Button>
+                <Button type="submit" size={editing ? "sm" : "icon"} aria-label={editing ? "Save queued message" : answeringQuestion ? "Answer question" : "Send message"} disabled={(editing ? !editText.trim() : !draft.trim() && (goalMode || !pictures.files.length)) || busy || sendBlocked || (!editing && (settledQuestionDraft || pictures.uploading || pictures.hasErrors || accountBlocked))}>{editing ? <><Check className="composer-save-icon" /><span className="composer-optional-label">Save message</span></> : <Send size={16} />}</Button>
               </div>
             </div>
             <div className="composer-actions">
               <AttachButton add={pictures.add} disabled={Boolean(editing) || busy || sendBlocked} compact />
               {!editing && goalMode && <GoalChip disabled={busy} replacing={Boolean(view.goal)} onRemove={() => { setGoalMode(false); setComposerFocus(value => value + 1) }} />}
-              {(session.active_turn || view.goal?.status === "active") && <Button type="button" variant="outline" aria-label="Stop task" onClick={() => void runConversationAction(() => stopSession({ path: { session_id: id } }))}><Square size={13} /><span className="composer-optional-label">Stop</span></Button>}
+              {(!session.chat_role || session.chat_role === "owner") && (session.active_turn || view.goal?.status === "active") && <Button type="button" variant="outline" aria-label="Stop task" onClick={() => void runConversationAction(() => stopSession({ path: { session_id: id } }))}><Square size={13} /><span className="composer-optional-label">Stop</span></Button>}
               {!isBot && <Choice value={model} onChange={setModel} label="Model" options={me.models.map(item => ({ value: item, label: item }))} />}
             </div>
           </div>
@@ -910,9 +976,13 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
         </h1>
           <span className={`status ${displayStatus}`}>{displayStatus === "waiting" ? "Needs input" : displayStatus}</span>
           {bot ? <span className="privacy-icon" title="Only people with permission to use this bot can read its chat." aria-label={bot.shared ? "Shared bot" : "Private bot"}>{bot.shared ? <Users size={13} /> : <LockKeyhole size={13} />}</span>
-            : <span className="privacy-icon" title={session.surface === "slack" ? "Replies are delivered to Slack" : session.visibility === "private" ? "Private conversation" : "Shared conversation"} aria-label={session.surface === "slack" ? "Slack conversation" : `${session.visibility} conversation`}>{session.visibility === "private" ? <LockKeyhole size={13} /> : <Users size={13} />}</span>}
+            : <span className="privacy-icon" title={session.surface === "slack" ? "Replies are delivered to Slack" : session.visibility === "restricted" ? "Shared with named people" : session.visibility === "private" ? "Private conversation" : "Shared conversation"} aria-label={session.surface === "slack" ? "Slack conversation" : `${session.visibility} conversation`}>{session.visibility === "private" ? <LockKeyhole size={13} /> : <Users size={13} />}</span>}
         </div>
         <div className="header-controls">
+          {session.surface === "web" && me.user.individual !== false && (session.can_manage || session.visibility === "restricted") &&
+            <ShareChat key={session.id} sessionId={session.id} restricted={session.visibility === "restricted"} onCreated={next => {
+              void refreshList(); location.hash = next
+            }} />}
           {bot && <Button asChild variant="ghost" size="icon-sm"><a href={`#bots/${bot.id}/work`} aria-label="Bot work" title="Bot work"><ListTodo size={16} /></a></Button>}
           {bot && <><Button asChild variant="ghost" size="icon-sm"><a href={`#bots/${bot.id}/inbox`} aria-label="Needs you" title="Needs you"><Inbox size={16} /></a></Button>
             <Button asChild variant="ghost" size="icon-sm"><a href={`#bots/${bot.id}/general`} aria-label="Bot settings" title="Bot settings"><Settings size={16} /></a></Button></>}
@@ -964,7 +1034,7 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
         </>
         if (tab.kind === "plan") return <>{panelError && <p className="error" role="alert">{panelError}</p>}{!plan.length && <div className="panel-empty"><Check /><p>{panelLoading ? "Loading plan…" : "Moyai’s task plan will appear here."}</p></div>}{plan.map(task => <div className="plan-row" key={task.id}><span className={`plan-mark ${task.status}`}>{task.status === "completed" ? "✓" : "○"}</span><div>{task.content}<small>{task.status.replaceAll("_", " ")}</small></div></div>)}</>
         if (tab.kind === "side-chat") return tab.sessionId
-          ? <Conversation key={`${me.user.id}:${tab.sessionId}`} id={tab.sessionId} me={me} connections={connections} connectionVersion={connectionVersion} refreshList={refreshList} workspaceRequest={null} pullRequests={[]} onPRUpdated={onPRUpdated} sideMode visible={activeTab} onOpenFile={openOutput} onOpenAction={openAction} onTitle={title => dispatchPanel({ type: "rename", id: tab.id, title })} />
+          ? <Conversation key={`${me.user.id}:${tab.sessionId}`} id={tab.sessionId} me={me} connections={connections} connectionVersion={connectionVersion} refreshList={refreshList} forgetSession={forgetSession} workspaceRequest={null} pullRequests={[]} onPRUpdated={onPRUpdated} sideMode visible={activeTab} onOpenFile={openOutput} onOpenAction={openAction} onTitle={title => dispatchPanel({ type: "rename", id: tab.id, title })} />
           : <SideChatPicker parentId={id} defaultModel={me.default_model} individual={me.user.individual !== false} onCreated={refreshList} onSelect={selected => dispatchPanel({ type: "replace", id: tab.id, tab: { id: `side-chat:${selected.id}`, kind: "side-chat", sessionId: selected.id, title: selected.title } })} />
         return null
       }}</PanelTabs>
@@ -1016,106 +1086,8 @@ function ActivityRow({ item }: { item: ActivityEvent }) {
   return <details className="activity-row"><summary>{item.type === "tool_result" ? "Finished" : item.type === "tool_call" ? "Using" : "Updated"} {item.name?.replaceAll("_", " ")}</summary><pre>{item.type === "tool_result" ? item.content ?? "{}" : JSON.stringify((item.type === "tool_call" ? item.arguments : item.data) ?? {}, null, 2)}</pre></details>
 }
 
-function PendingRequests({ pending, turnId, sessionId, submitted, onAccepted, onDone, onOpenComputer }: { pending: Pending; turnId: string; sessionId: string; submitted: boolean; onAccepted: () => void; onDone: () => Promise<void>; onOpenComputer: () => void }) {
-  const [values, setValues] = useState<Record<string, string[]>>({})
-  const [custom, setCustom] = useState<Record<string, string>>({})
-  const [approvals, setApprovals] = useState<Record<string, boolean>>({})
-  const [browserLogins, setBrowserLogins] = useState<Record<string, LoginOutcome>>({})
-  const [error, setError] = useState("")
-  const [busy, setBusy] = useState(false)
-  const form = useRef<HTMLFormElement>(null)
-  const restoreFocus = useRef<HTMLElement | null>(null)
-  const requestKey = useRef(crypto.randomUUID())
-  const submitting = useRef(false)
-  const disabled = busy || submitted
-  useLayoutEffect(() => {
-    if (busy || submitted || !restoreFocus.current) return
-    const target = restoreFocus.current
-    restoreFocus.current = null
-    if (target.isConnected && document.activeElement === document.body) target.focus()
-  }, [busy, submitted])
-  const questions = pending.questions
-  const credentials = pending.calls.filter(call => call.tool_name === "credentials_request")
-  const logins = pending.calls.filter(call => call.tool_name === "request_browser_login")
-  const unknown = pending.calls.some(call => !["ask_user_question", "credentials_request", "request_browser_login"].includes(call.tool_name))
-  const isComplete = (nextValues: typeof values, nextCustom: typeof custom, nextLogins = browserLogins) => questions.every(({ id, questions }) => questions.every(question => {
-    const key = `${id}:${question.header}`
-    return Boolean(nextCustom[key]?.trim() || nextValues[key]?.length)
-  })) && pending.approvals.every(call => typeof approvals[call.tool_call_id] === "boolean")
-    && logins.every(call => Boolean(nextLogins[call.tool_call_id]))
-  const requiresContinue = pending.approvals.length > 0 || credentials.length > 0 || logins.length > 1 || (logins.length > 0 && questions.length > 0)
-  async function refreshSubmitted() {
-    setBusy(true); setError("")
-    try { await onDone() }
-    catch { setError("Your response was sent, but the conversation could not be refreshed.") }
-    finally { setBusy(false) }
-  }
-  async function submit(nextValues = values, nextCustom = custom, nextLogins = browserLogins) {
-    if (submitting.current || submitted || unknown) return
-    if (!isComplete(nextValues, nextCustom, nextLogins)) {
-      setError(requiresContinue ? "Complete the remaining questions and approval requests before continuing." : "Answer the remaining questions before continuing.")
-      return
-    }
-    submitting.current = true
-    restoreFocus.current = document.activeElement instanceof HTMLElement && form.current?.contains(document.activeElement)
-      ? document.activeElement : null
-    setBusy(true); setError("")
-    const answers = Object.fromEntries(questions.map(({ id, questions }) => [id, { answers: questions.map(question => {
-      const key = `${id}:${question.header}`
-      return { header: question.header, selected: nextCustom[key]?.trim() ? [] : nextValues[key] ?? [], custom_answer: nextCustom[key]?.trim() || null }
-    }) }]))
-    try { await createSessionAnswer({ path: { session_id: sessionId }, body: { turn_id: turnId, request_key: requestKey.current, approvals, answers, ...(logins.length ? { browser_logins: nextLogins } : {}) } }) }
-    catch (e) {
-      submitting.current = false
-      setError(String(e)); setBusy(false)
-      return
-    }
-    // Once accepted, only refresh the conversation; never reopen this answer.
-    restoreFocus.current = null
-    onAccepted()
-    await refreshSubmitted()
-  }
-  return <>
-    {credentials.map(call => {
-      const requestId = metadataText(pending.metadata[call.tool_call_id], "request_id")
-      return <div className="pending" key={call.tool_call_id}><h3>Secure access requested</h3><p>Provide access through the secure form to continue this task.</p>{requestId ? <ProductCredentialRequest requestId={requestId} onResolved={onDone} /> : <p role="alert">This request has no secure form reference. Refresh the session to check its current state.</p>}</div>
-    })}
-    {unknown && <p className="notice" role="status">This task is waiting for an input that this client cannot resolve.</p>}
-    {(questions.length > 0 || pending.approvals.length > 0 || logins.length > 0) && <form ref={form} aria-busy={busy} className={questions.length ? "question-form" : "pending"} onSubmit={e => { e.preventDefault(); void submit() }}>
-    {questions.length
-      ? <div className="question-form-header"><MessageCircleQuestion size={14} aria-hidden="true" /><h3>{questions.reduce((count, item) => count + item.questions.length, 0) > 1 ? "Questions" : "Question"}</h3>{disabled && <span className="question-send-status" role="status">{submitted ? "Answer sent" : "Sending…"}</span>}</div>
-      : logins.length === 0 && <h3>Your input is needed</h3>}
-    {logins.map(call => <BrowserLoginCard key={call.tool_call_id} metadata={browserLoginMetadata(pending.metadata[call.tool_call_id])}
-      outcome={browserLogins[call.tool_call_id]} disabled={disabled} onOpen={onOpenComputer}
-      onAnswer={outcome => {
-        if (submitting.current) return
-        const next = { ...browserLogins, [call.tool_call_id]: outcome }
-        setBrowserLogins(next)
-        if (!requiresContinue && isComplete(values, custom, next)) void submit(values, custom, next)
-      }} />)}
-    {questions.map(({ id, questions }) => questions.map(question => {
-      const key = `${id}:${question.header}`
-      return <QuestionChoices key={key} question={question} selected={values[key] ?? []} customAnswer={custom[key] ?? ""} disabled={disabled}
-        onSelect={selected => {
-          if (submitting.current) return
-          const nextValues = { ...values, [key]: selected }, nextCustom = { ...custom, [key]: "" }
-          setValues(nextValues); setCustom(nextCustom)
-          if (!question.multi_select && !requiresContinue && isComplete(nextValues, nextCustom)) void submit(nextValues, nextCustom)
-        }}
-        onCustomAnswer={value => {
-          if (submitting.current) return
-          setCustom(previous => ({ ...previous, [key]: value }))
-          if (value.trim()) setValues(previous => ({ ...previous, [key]: [] }))
-        }} />
-    }))}
-    {pending.approvals.map(call => <fieldset key={call.tool_call_id} className={questions.length ? "question-approval" : undefined}><legend>{call.automation_approval?.title ?? `Allow ${call.tool_name.replaceAll("_", " ")}?`}</legend><AutomationApprovalDetails call={call} /><div className="question-options">{[true, false].map(value => <Button key={String(value)} type="button" disabled={disabled} variant={approvals[call.tool_call_id] === value ? "secondary" : "outline"} onClick={() => setApprovals(previous => ({ ...previous, [call.tool_call_id]: value }))}>{value ? "Allow this action" : "Decline"}</Button>)}</div></fieldset>)}
-    {credentials.length > 0 && <p>Resolve secure access above before continuing with these answers.</p>}
-    {error && <p className="error" role="alert">{error}</p>}
-    {submitted && <div className={questions.length ? "question-form-actions" : undefined}><Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => void refreshSubmitted()}>Refresh conversation</Button></div>}
-    {requiresContinue && <div className={questions.length ? "question-form-actions" : undefined}><Button type="submit" disabled={disabled || unknown || !isComplete(values, custom)}>{submitted ? "Submitted" : busy ? "Submitting…" : "Continue"}</Button></div>}
-  </form>}
-  </>
-}
 
 initializeAppearance()
-createRoot(document.getElementById("root")!).render(<App />)
+createRoot(document.getElementById("root")!).render(internalPath(location.pathname) === "/bot-template"
+  ? <React.Suspense fallback={<div className="center" role="status">Opening template…</div>}><PublicTemplateLanding /></React.Suspense>
+  : <App />)

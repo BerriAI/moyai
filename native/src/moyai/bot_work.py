@@ -7,6 +7,7 @@ Slack sessions remain outside the web audience, including their metadata.
 
 from fastapi import HTTPException
 from sqlalchemy import ColumnElement, and_, case, or_, select, true
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from .bot_contracts import BotOverview, BotOverviewItem, BotWorkFilter, BotWorkItem, BotWorkList, BotWorkScope
 from .bot_execution_models import BotRuntimeState, BotSession
@@ -52,31 +53,40 @@ async def list_work(
 ) -> BotWorkList:
     async with database.sessions.begin() as db:
         await database.bots.require(db, actor, bot_id, "use")
-        status = work_status()
-        scope = (BotSession.bot_id == bot_id, *visible_work())
-        query = select(
-            Session.id.label("session_id"), Session.title, BotSession.role,
-            status.label("status"), Session.created_at, Session.updated_at,
-        ).join(BotSession, BotSession.session_id == Session.id).where(*scope)
-        if before is not None:
-            # Resolve against the bot audience, independent of mutable filters.
-            cursor = (await db.execute(select(Session.id, Session.created_at).join(
-                BotSession, BotSession.session_id == Session.id,
-            ).where(*scope, Session.id == before))).first()
-            if cursor is None:
-                raise HTTPException(404, "Bot work cursor not found. Return to the newest sessions.")
-            query = query.where(or_(
-                Session.created_at < cursor.created_at,
-                and_(Session.created_at == cursor.created_at, Session.id < cursor.id),
-            ))
-        query = query.where(status_filter(status, view))
-        rows = (await db.execute(query.order_by(
-            Session.created_at.desc(), Session.id.desc(),
-        ).limit(limit + 1))).mappings().all()
-        return BotWorkList(
-            items=[BotWorkItem.model_validate(row) for row in rows[:limit]],
-            next_cursor=rows[limit - 1]["session_id"] if len(rows) > limit else None,
-        )
+        return await work_in(db, bot_id, view=view, before=before, limit=limit)
+
+
+async def work_in(
+    db: AsyncSession, bot_id: str, *, view: BotWorkFilter, before: str | None, limit: int,
+) -> BotWorkList:
+    """Project web work after the caller authorizes a human or admitted peer."""
+    if not 1 <= limit <= 100:
+        raise ValueError("Choose a work page size from 1 to 100.")
+    status = work_status()
+    scope = (BotSession.bot_id == bot_id, *visible_work())
+    query = select(
+        Session.id.label("session_id"), Session.title, BotSession.role,
+        status.label("status"), Session.created_at, Session.updated_at,
+    ).join(BotSession, BotSession.session_id == Session.id).where(*scope)
+    if before is not None:
+        # Resolve against the bot audience, independent of mutable filters.
+        cursor = (await db.execute(select(Session.id, Session.created_at).join(
+            BotSession, BotSession.session_id == Session.id,
+        ).where(*scope, Session.id == before))).first()
+        if cursor is None:
+            raise HTTPException(404, "Bot work cursor not found. Return to the newest sessions.")
+        query = query.where(or_(
+            Session.created_at < cursor.created_at,
+            and_(Session.created_at == cursor.created_at, Session.id < cursor.id),
+        ))
+    query = query.where(status_filter(status, view))
+    rows = (await db.execute(query.order_by(
+        Session.created_at.desc(), Session.id.desc(),
+    ).limit(limit + 1))).mappings().all()
+    return BotWorkList(
+        items=[BotWorkItem.model_validate(row) for row in rows[:limit]],
+        next_cursor=rows[limit - 1]["session_id"] if len(rows) > limit else None,
+    )
 
 
 async def list_overview(

@@ -7,8 +7,11 @@ from typing import TYPE_CHECKING
 from fastapi import HTTPException
 from sqlalchemy import delete, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql.elements import ColumnElement
 
 from .bot_contracts import (
+    BotAutomationPolicyEdit,
+    BotAutomationPolicyView,
     BotControl,
     BotCreate,
     BotEdit,
@@ -25,7 +28,14 @@ from .bot_contracts import (
     BotSummary,
 )
 from .bot_execution_models import BotModelDefaults, BotRuntimeState
-from .bot_models import Bot, BotChange, BotMembership
+from .bot_models import (
+    Bot,
+    BotAutomationPolicy,
+    BotChange,
+    BotMembership,
+    BotSharedCoordinator,
+    BotSharedMemory,
+)
 from .models import User, new_id, now
 
 if TYPE_CHECKING:
@@ -88,6 +98,7 @@ class Bots:
             can_delete=bot.state not in {"deleting", "deleted"} and (
                 bot.owner_id == actor.id or actor.role == "admin"
             ),
+            conversation_scope=await self.database.bot_execution.conversation_scope(db, bot.id),
             shared=shared, created_at=bot.created_at, updated_at=bot.updated_at,
         )
 
@@ -118,43 +129,56 @@ class Bots:
             raise HTTPException(409, "This bot changed. Refresh it before saving.")
         await db.refresh(bot)
 
+    @staticmethod
+    def visible_to(actor_id: str) -> ColumnElement[bool]:
+        membership = select(BotMembership.bot_id).where(
+            BotMembership.user_id == actor_id,
+            or_(BotMembership.can_use, BotMembership.can_configure, BotMembership.can_share),
+        )
+        return or_(Bot.owner_id == actor_id, Bot.id.in_(membership))
+
     async def list(self, actor: User, *, archived: bool = False) -> list[BotSummary]:
         async with self.database.sessions.begin() as db:
             await self._actor(db, actor)
-            membership = select(BotMembership.bot_id).where(BotMembership.user_id == actor.id)
             rows = list(await db.scalars(select(Bot).where(
-                or_(Bot.owner_id == actor.id, Bot.id.in_(membership)),
+                self.visible_to(actor.id),
                 (Bot.state == "archived") if archived else (Bot.state.in_(["active", "paused", "deleting"])),
                 or_(Bot.state != "deleting", Bot.owner_id == actor.id),
             ).order_by(Bot.updated_at.desc(), Bot.id)))
             return [await self._summary(db, actor, bot) for bot in rows]
 
     async def create(self, actor: User, body: BotCreate) -> BotSettings:
-        fingerprint = self.database.security.object_id(body.model_dump_json(exclude={"request_key"}).encode())
         async with self.database.sessions.begin() as db:
-            await self._actor(db, actor, lock=True)
-            # A write locks the creator on SQLite as well; duplicate retries
-            # resolve to the same persistent identity, including after rename.
-            await db.execute(update(User).where(User.id == actor.id).values(auth_version=User.auth_version))
-            existing = await db.scalar(select(Bot).where(
-                Bot.owner_id == actor.id, Bot.request_key == body.request_key,
-            ))
-            if existing:
-                if existing.state in {"deleting", "deleted"}:
-                    raise HTTPException(409, "This creation key belongs to a removed bot. Create a new bot instead.")
-                if existing.request_fingerprint != fingerprint:
-                    raise HTTPException(409, "This creation key was already used for a different bot.")
-                return await self._settings(db, actor, existing)
-            bot = Bot(
-                id=new_id(), owner_id=actor.id, request_key=body.request_key, request_fingerprint=fingerprint,
-                name=body.name, description=body.description, avatar=body.avatar,
-                instructions=self.database.security.seal(body.instructions),
-            )
-            db.add(bot)
-            await db.flush()
-            await self.database.bot_execution.initialize(db, actor, bot)
-            self._change(db, actor, bot, "create", body.model_dump_json(exclude={"request_key"}))
-            return await self._settings(db, actor, bot)
+            return await self.create_in(db, actor, body)
+
+    async def create_in(self, db: AsyncSession, actor: User, body: BotCreate) -> BotSettings:
+        """Create the private bot in the caller's transaction, including its idempotency receipt."""
+        fingerprint = self.database.security.object_id(body.model_dump_json(exclude={"request_key"}).encode())
+        await self._actor(db, actor, lock=True)
+        # A write locks the creator on SQLite as well; duplicate retries
+        # resolve to the same persistent identity, including after rename.
+        await db.execute(update(User).where(User.id == actor.id).values(auth_version=User.auth_version))
+        existing = await db.scalar(select(Bot).where(
+            Bot.owner_id == actor.id, Bot.request_key == body.request_key,
+        ))
+        if existing:
+            if existing.state in {"deleting", "deleted"}:
+                raise HTTPException(409, "This creation key belongs to a removed bot. Create a new bot instead.")
+            if existing.request_fingerprint != fingerprint:
+                raise HTTPException(409, "This creation key was already used for a different bot.")
+            return await self._settings(db, actor, existing)
+        bot = Bot(
+            id=new_id(), owner_id=actor.id, request_key=body.request_key, request_fingerprint=fingerprint,
+            name=body.name, description=body.description, avatar=body.avatar,
+            instructions=self.database.security.seal(body.instructions),
+        )
+        db.add(bot)
+        await db.flush()
+        db.add(BotSharedMemory(bot_id=bot.id))
+        db.add(BotSharedCoordinator(bot_id=bot.id))
+        await self.database.bot_execution.initialize(db, actor, bot)
+        self._change(db, actor, bot, "create", body.model_dump_json(exclude={"request_key"}))
+        return await self._settings(db, actor, bot)
 
     async def read(self, actor: User, bot_id: str) -> BotSummary:
         async with self.database.sessions.begin() as db:
@@ -170,6 +194,30 @@ class Bots:
         async with self.database.sessions.begin() as db:
             bot = await self.require(db, actor, bot_id, "configure")
             return await self._settings(db, actor, bot)
+
+    async def automation_policy(self, actor: User, bot_id: str) -> BotAutomationPolicyView:
+        async with self.database.sessions.begin() as db:
+            bot = await self.require(db, actor, bot_id, "configure")
+            row = await db.get(BotAutomationPolicy, bot.id, populate_existing=True)
+            return BotAutomationPolicyView(
+                bot_id=bot.id, revision=bot.revision, auto_approve=bool(row and row.auto_approve),
+            )
+
+    async def set_automation_policy(
+        self, actor: User, bot_id: str, body: BotAutomationPolicyEdit,
+    ) -> BotAutomationPolicyView:
+        async with self.database.sessions.begin() as db:
+            bot = await self.require(db, actor, bot_id, "configure", lock=True)
+            await self._advance(db, bot, body.revision, authority=True)
+            row = await db.get(BotAutomationPolicy, bot.id, populate_existing=True)
+            if row is None:
+                row = BotAutomationPolicy(bot_id=bot.id)
+                db.add(row)
+            row.auto_approve = body.auto_approve
+            self._change(db, actor, bot, "automation_policy", body.model_dump_json())
+            return BotAutomationPolicyView(
+                bot_id=bot.id, revision=bot.revision, auto_approve=row.auto_approve,
+            )
 
     async def edit(self, actor: User, bot_id: str, body: BotEdit) -> BotSettings:
         async with self.database.sessions.begin() as db:
@@ -234,6 +282,8 @@ class Bots:
                 "pause": "paused", "resume": "active", "archive": "archived", "unarchive": "paused",
             }
             bot.state = states[body.action]
+            if body.action == "archive":
+                await self.database.bot_peers.revoke_all(db, bot.id)
             self._change(db, actor, bot, body.action, body.model_dump_json())
             return await self._summary(db, actor, bot)
 
@@ -271,6 +321,7 @@ class Bots:
             exposure=[
                 "Can use includes the bot's existing conversation, memory, and managed sessions.",
                 "People using the bot can ask it to act with the resources granted to it.",
+                "Granted bots remain available when this bot is shared. New members can reach them through web chat.",
                 "Can configure changes the bot's settings; can share manages who has access.",
             ],
         )
@@ -285,39 +336,56 @@ class Bots:
             bot = await self.require(db, actor, bot_id, "share", lock=True)
             if body.user_id is not None and await db.get(BotMembership, (bot.id, body.user_id)) is None:
                 raise HTTPException(404, "Bot member not found.")
-            if self.database.product_authority_enabled:
-                identity = self.database._identity()
-                principal = await identity.individual_recipient(db, email=body.username, user_id=body.user_id)
-                if principal is None:
-                    raise HTTPException(422, "Choose the sign-in email of one existing, active individual Moyai account.")
-                if principal.id in {bot.owner_id, actor.id}:
-                    raise HTTPException(422, "You cannot change the creator's access or your own permissions.")
-                target = await identity.read_native_user(db, principal)
-                if target is None:
-                    target = await identity.project_native_user(db, principal)
-            else:
-                target = await db.scalar(select(User).where(
-                    User.id == body.user_id if body.user_id is not None else User.username == body.username,
-                    User.enabled.is_(True),
-                ))
-            if target is None or target.id.startswith(("slack:", "shared:")):
-                raise HTTPException(422, "Choose an existing individual Moyai account by its exact sign-in name.")
-            if target.id == bot.owner_id or target.id == actor.id:
-                raise HTTPException(422, "You cannot change the creator's access or your own permissions.")
-            member = await db.get(BotMembership, (bot.id, target.id))
-            if body.permissions.can_use and (member is None or not member.can_use) and not body.acknowledge_history:
-                raise HTTPException(409, "Review and acknowledge access to the bot's existing history and resources.")
-            await self._advance(db, bot, body.revision, authority=True)
-            if member is None:
-                member = BotMembership(bot_id=bot.id, user_id=target.id, granted_by=actor.id)
-                db.add(member)
-            member.can_use = body.permissions.can_use
-            member.can_configure = body.permissions.can_configure
-            member.can_share = body.permissions.can_share
-            member.granted_by, member.updated_at = actor.id, now()
-            self._change(db, actor, bot, "share", body.model_dump_json())
-            await db.flush()
+            target = await self._recipient(db, actor, bot, username=body.username, user_id=body.user_id)
+            await self._set_member_in(
+                db, actor, bot, target, body.permissions, revision=body.revision,
+                acknowledge_history=body.acknowledge_history, action="share", detail=body.model_dump_json(),
+            )
             return await self._sharing(db, bot)
+
+    async def _recipient(
+        self, db: AsyncSession, actor: User, bot: Bot, *, username: str | None = None, user_id: str | None = None,
+    ) -> User:
+        """One canonical recipient check for direct sharing and request approval."""
+        if self.database.product_authority_enabled:
+            identity = self.database._identity()
+            principal = await identity.individual_recipient(db, email=username, user_id=user_id)
+            if principal is None:
+                raise HTTPException(422, "Choose the sign-in email of one existing, active individual Moyai account.")
+            if principal.id in {bot.owner_id, actor.id}:
+                raise HTTPException(422, "You cannot change the creator's access or your own permissions.")
+            target = await identity.read_native_user(db, principal)
+            if target is None:
+                target = await identity.project_native_user(db, principal)
+        else:
+            target = await db.scalar(select(User).where(
+                User.id == user_id if user_id is not None else User.username == username,
+                User.enabled.is_(True),
+            ).execution_options(populate_existing=True))
+        if target is None or target.id.startswith(("slack:", "shared:")):
+            raise HTTPException(422, "Choose an existing individual Moyai account by its exact sign-in name.")
+        if target.id in {bot.owner_id, actor.id}:
+            raise HTTPException(422, "You cannot change the creator's access or your own permissions.")
+        return target
+
+    async def _set_member_in(
+        self, db: AsyncSession, actor: User, bot: Bot, target: User, permissions: BotPermissions,
+        *, revision: int, acknowledge_history: bool, action: str, detail: str,
+    ) -> None:
+        """Transaction-local grant; callers hold current actor and bot authority."""
+        member = await db.get(BotMembership, (bot.id, target.id), populate_existing=True)
+        if permissions.can_use and (member is None or not member.can_use) and not acknowledge_history:
+            raise HTTPException(409, "Review and acknowledge access to the bot's existing history and resources.")
+        await self._advance(db, bot, revision, authority=True)
+        if member is None:
+            member = BotMembership(bot_id=bot.id, user_id=target.id, granted_by=actor.id)
+            db.add(member)
+        member.can_use, member.can_configure, member.can_share = (
+            permissions.can_use, permissions.can_configure, permissions.can_share,
+        )
+        member.granted_by, member.updated_at = actor.id, now()
+        self._change(db, actor, bot, action, detail)
+        await db.flush()
 
     async def remove_member(self, actor: User, bot_id: str, body: BotMemberRemove) -> BotSharing:
         async with self.database.sessions.begin() as db:

@@ -2,6 +2,14 @@
 
 [Install Moyai](../README.md#run-locally) · [Documentation](README.md)
 
+## Share a chat with named people
+
+Open a web chat you own and choose **Share → Create restricted chat**. Moyai opens an empty conversation. In that conversation, choose **Share**, search for a teammate who has signed in, and add them as a **Viewer** or **Contributor**. Copy the chat link to send it to them. Opening the link requires an account on the member list.
+
+Viewers can read the conversation, live progress, and its saved files, including material created before the invitation. Contributors can also send prompts and attach input. Each prompt shows its author. Expand **Execution details** on a message to see its requester, payer and selected accounts. Contributors can edit or cancel their own queued messages and answer their own approval requests. The owner manages membership and can stop the chat.
+
+Contributors work from the public transcript and the chat’s computer, using the same permitted account selection for that computer. Personal connections and private-chat context stay with their owners. To change someone's access, open **Share** and change their role or remove them. Changing contributor access stops their queued work and fences running work at the next authorization check. Removing a reader also closes their live stream. Downloads and external actions completed before removal stay in effect.
+
 ## Resize the session sidebar
 
 On desktop, drag the right edge of the left session sidebar to change its width.
@@ -383,40 +391,29 @@ requires ordered server clocks, and uses the first observed outbound attempt's
 own broker receipt even if retries settle out of order. Measurements appear on
 `/api/settings/performance` and in its per-turn CSV export.
 
-## Separate API and workers (standalone installations)
+## Roles and schemas
 
-Configure a Temporal service, `TEMPORAL_TASK_QUEUE`, a dedicated PostgreSQL
-database, a shared `ENCRYPTION_KEY`, and shared object storage. Use the same
-configuration on every API and worker:
-
-```sh
-uv run moyai serve --host 127.0.0.1 --port 8796
-uv run moyai worker
-```
-
-The API owns admission/dispatch and optional Slack delivery. Workers execute the
-registered native activities. Use HTTPS at the application edge,
-`MOYAI_PUBLIC_URL`, and `MOYAI_SECURE_COOKIES=true`.
+An installation runs the API, coordinator, broker and worker from the same image;
+see the [Docker installation guide](../deploy/docker/README.md) and the
+[Helm chart](../charts/moyai/README.md). Use HTTPS at the application edge.
 
 Application tables have a `moyai_` prefix. Harness manages its own native tables.
-Standalone development can bootstrap its own database. Existing-product mode
-uses the canonical product database with an explicitly provisioned native schema,
-reuses canonical identities and exposes historical sessions as read-only history.
-Old sandboxes and pending workflows are not implicitly converted.
+Moyai uses the canonical product database with an explicitly provisioned native
+schema, and exposes historical sessions as read-only history. Old sandboxes and
+pending workflows are not implicitly converted.
 
-Existing-product startup verifies versioned application and Harness provisioning
-receipts. It never bootstraps a replacement user directory. The stock Harness
-stores still perform their documented lazy, idempotent DDL on first use; see the
-deployment boundary for required permissions and explicit provisioning commands.
-Drain or version active Temporal workflows before changing registered activity
-names or pinned SDK execution behavior.
+Startup verifies versioned application and Harness provisioning receipts. It
+never bootstraps a replacement user directory. The stock Harness stores still
+perform their documented lazy, idempotent DDL on first use; see the deployment
+boundary for required permissions and explicit provisioning commands. Drain or
+version active Temporal workflows before changing registered activity names or
+pinned SDK execution behavior.
 
 ## Accounts and integrations
 
 Add accounts in **Connections**, then set your preferences in **Settings → General**.
 **Use chat defaults** retains a continuation's latest selection when it belongs to
-you. New existing-product chats use available accounts; standalone chats start
-without accounts. **Choose connections** saves your own selection for future
+you. New chats use available accounts. **Choose connections** saves your own selection for future
 messages. Only accounts permitted in the chat are used. Read-only is the default;
 non-read-only tools require explicit approval by default.
 

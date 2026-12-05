@@ -16,7 +16,7 @@ from pydantic_ai_harness.memory import MemoryConflictError, MemoryOperation, Mem
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from .bot_authority import bot_grants_key, bot_memory_namespace
+from .bot_authority import BotMemoryScope, bot_grants_key, bot_memory_namespace
 from .bot_contracts import BotMemoryDelete, BotMemoryDeleted, BotMemoryFile, BotMemoryFiles
 from .bot_models import Bot
 from .models import User
@@ -37,15 +37,20 @@ class BotMemoryLibrary:
 
     async def _scope(
         self, db: AsyncSession, actor: User, bot_id: str, *, deleting: bool = False,
-    ) -> tuple[Bot, str, bool]:
+    ) -> tuple[Bot, str, bool, BotMemoryScope]:
         bot = await self.database.bots.require(db, actor, bot_id, "use", lock=deleting)
         permissions = await self.database.bots.permissions(db, bot, actor)
         if deleting and not permissions.can_configure:
             raise HTTPException(403, "You need Can configure to delete this bot's memory files.")
-        references = await self.database.bot_resources.capture(db, bot_id)
-        resolved = await self.database.bot_resources.resolve(db, bot_id, references, for_execution=False)
-        key = bot_grants_key([item.grant for item in resolved], references)
-        return bot, bot_memory_namespace(bot_id, "web", key) + "/main/", permissions.can_configure
+        memory_scope = await self.database.bot_execution.memory_scope(db, bot_id)
+        key = ""
+        if memory_scope == "audience":
+            references = await self.database.bot_resources.capture(db, bot_id)
+            resolved = await self.database.bot_resources.resolve(db, bot_id, references, for_execution=False)
+            peers = await self.database.bot_peers.capture(db, bot_id, audience="web")
+            key = bot_grants_key([item.grant for item in resolved], references, peers)
+        prefix = bot_memory_namespace(bot_id, "web", key, memory_scope) + "/main/"
+        return bot, prefix, permissions.can_configure, memory_scope
 
     @staticmethod
     def _identity(prefix: str) -> str:
@@ -69,14 +74,14 @@ class BotMemoryLibrary:
 
     async def _recheck(self, actor: User, bot_id: str, prefix: str) -> bool:
         async with self.database.sessions.begin() as db:
-            _, current, can_delete = await self._scope(db, actor, bot_id)
+            _, current, can_delete, _ = await self._scope(db, actor, bot_id)
         self._check_scope(current, self._identity(prefix))
         return can_delete
 
     async def listing(self, actor: User, bot_id: str, path_prefix: str = "") -> BotMemoryFiles:
         self._relative(path_prefix, partial=True)
         async with self.database.sessions.begin() as db:
-            _, prefix, _ = await self._scope(db, actor, bot_id)
+            _, prefix, _, memory_scope = await self._scope(db, actor, bot_id)
         try:
             paths = await self.stores.memory.list_paths(prefix + path_prefix, limit=FILE_LIMIT + 1)
         except ValueError:
@@ -84,13 +89,13 @@ class BotMemoryLibrary:
         can_delete = await self._recheck(actor, bot_id, prefix)
         return BotMemoryFiles(
             scope_id=self._identity(prefix), paths=[path.removeprefix(prefix) for path in paths[:FILE_LIMIT]],
-            truncated=len(paths) > FILE_LIMIT, can_delete=can_delete,
+            truncated=len(paths) > FILE_LIMIT, can_delete=can_delete, memory_scope=memory_scope,
         )
 
     async def read(self, actor: User, bot_id: str, path: str, scope_id: str) -> BotMemoryFile:
         self._relative(path)
         async with self.database.sessions.begin() as db:
-            _, prefix, _ = await self._scope(db, actor, bot_id)
+            _, prefix, _, _ = await self._scope(db, actor, bot_id)
         self._check_scope(prefix, scope_id)
         try:
             file = await self.stores.memory.read(prefix + path, max_chars=CONTENT_LIMIT)
@@ -110,7 +115,7 @@ class BotMemoryLibrary:
             # write fence before checking membership and resource authority.
             await self.database.bots._actor(db, actor, lock=True)
             await db.execute(update(User).where(User.id == actor.id).values(auth_version=User.auth_version))
-            bot, prefix, _ = await self._scope(db, actor, bot_id, deleting=True)
+            bot, prefix, _, _ = await self._scope(db, actor, bot_id, deleting=True)
             self._check_scope(prefix, body.scope_id)
             operation = MemoryOperation(
                 self.database.security.object_id(f"bot-memory-delete:{bot_id}:{actor.id}:{body.request_key}".encode()),

@@ -23,7 +23,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 
 from fastapi import HTTPException
@@ -33,8 +32,8 @@ from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserProm
 from sqlalchemy import bindparam, select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
-from temporalio import activity
 
+from ..activity_heartbeat import heartbeating
 from ..contracts import NewMessage, PreparedTurn, RunScope
 from ..database import grant_fingerprint
 from ..models import Session, SessionFolder, SessionPreference, Turn, User, new_id, now
@@ -66,22 +65,11 @@ async def prepare_product_turn(
             raise RuntimeError("The product continuation/workspace adapters are not configured.")
         return prepared
 
-    async def heartbeat():
-        while True:
-            activity.heartbeat("Verifying existing history and preparing its native workspace.")
-            await asyncio.sleep(10)
-
-    heartbeats = asyncio.create_task(heartbeat()) if activity.in_activity() else None
-    try:
+    async with heartbeating("Verifying existing history and preparing its native workspace."):
         prepared = await continuation.prepare(prepared)
         if recover_workspace:
             return await workspace.prepare(prepared, recover_workspace=True)
         return await workspace.prepare(prepared)
-    finally:
-        if heartbeats:
-            heartbeats.cancel()
-            with suppress(asyncio.CancelledError):
-                await heartbeats
 
 
 class ContinuationRequest(NewMessage):

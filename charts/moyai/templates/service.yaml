@@ -7,7 +7,7 @@ spec:
   # Activation must verify the public broker before the pod can become Ready.
   # The proxy gates browser/webhook requests until activation has completed.
   publishNotReadyAddresses: true
-  selector: {app.kubernetes.io/instance: {{ .Release.Name }}, app.kubernetes.io/component: moyai}
+  selector: {{ include "moyai.applicationSelector" . }}
   {{- else }}
   selector: {moyai.ai/ingress: {{ .Values.application.fleetIngress | quote }}}
   {{- end }}
@@ -23,7 +23,7 @@ spec:
   {{- if eq .Values.application.mode "singlePod" }}
   # Activation verifies this route before publishing readiness.
   publishNotReadyAddresses: true
-  selector: {app.kubernetes.io/instance: {{ .Release.Name }}, app.kubernetes.io/component: moyai}
+  selector: {{ include "moyai.applicationSelector" . }}
   {{- else }}
   selector: {moyai.ai/ingress: {{ .Values.application.fleetIngress | quote }}}
   {{- end }}

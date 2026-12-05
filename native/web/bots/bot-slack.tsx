@@ -4,10 +4,11 @@ import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import {
   authorizeBotSlack, configureBotSlack, disconnectBotSlack, getBotSlack, getBotSlackSetup,
-  listBotSlackChannels, selectBotSlackChannels,
-  type BotSlackConfigureWritable, type BotSlackSetup, type BotSlackView, type BotSummary,
+  listBotSlackChannels, selectBotSlackChannels, selectBotSlackPolicy,
+  type BotSlackConfigureWritable, type BotSlackPolicySelection, type BotSlackSetup, type BotSlackView, type BotSummary,
 } from "../generated/api"
 import { ReadNotice, ReadState, useBotRead, useBotWrite } from "./bot-state"
 import "./bot-slack.css"
@@ -48,7 +49,7 @@ export function BotSlackPage({ bot, onChanged, onAccessLost }: {
   bot: BotSummary; onChanged: () => void; onAccessLost: () => void
 }) {
   const read = useBotRead(`${bot.id}:slack`, async signal => (await getBotSlack({ path: { bot_id: bot.id }, signal })).data)
-  const [dialog, setDialog] = useState<"app" | "events" | "channels" | "disconnect" | null>(null)
+  const [dialog, setDialog] = useState<"app" | "events" | "channels" | "disconnect" | "policy" | null>(null)
   const accessLost = () => { read.clear(); setDialog(null); onAccessLost() }
   const write = useBotWrite(accessLost)
   const changed = () => { setDialog(null); read.refresh(); onChanged() }
@@ -58,6 +59,8 @@ export function BotSlackPage({ bot, onChanged, onAccessLost }: {
   const canConfigure = active && slack.can_configure
   return <div className="bot-slack">
     <p className="bot-slack-intro">Give {bot.name} its own Slack identity for direct messages and channel mentions.</p>
+    {bot.conversation_scope === "bot" && <p className="bot-hint">Web chat, Slack and scheduled work share this bot’s conversation and working files. People allowed to use it can ask about that shared context. Replies stay in the Slack thread that started the task.</p>}
+    <p className="bot-hint">People allowed to message this bot can ask about its saved knowledge. Review its Memory before enabling Slack access.</p>
     <BotSlackCallbackNotice />
     <ReadNotice error={read.error} retry={read.refresh} />
     {!slack.setup_available && <p role="status">Slack setup needs a public HTTPS address for this Moyai installation. Ask your administrator to configure it, then refresh this page.</p>}
@@ -105,8 +108,10 @@ export function BotSlackPage({ bot, onChanged, onAccessLost }: {
           {dialog === "channels" && canConfigure && slack.connected && <SlackChannelForm slack={slack} onSaved={changed} onClose={() => setDialog(null)} onAccessLost={accessLost} />}
         </DialogContent>
       </Dialog>
-      <SetupStep number={4} title="Share access" complete={bot.shared}
-        detail="Only linked people with Can use permission can message this bot.">
+      <SetupStep number={4} title="Share access" complete={bot.shared || slack.sender_policy === "organization_members"}
+        detail={slack.sender_policy === "organization_members"
+          ? "Verified organization members can message this bot in Slack. Web access is shared separately."
+          : "Only linked people with Can use permission can message this bot."}>
         {bot.permissions.can_share
           ? <Button variant="outline" asChild><a href={`#bots/${bot.id}/sharing`}>Review access</a></Button>
           : <span>Sharing permission required</span>}
@@ -125,9 +130,65 @@ export function BotSlackPage({ bot, onChanged, onAccessLost }: {
       </DialogContent>
     </Dialog>}
     <h2>Permissions</h2>
-    <div className="bot-slack-policy"><div><h3>Who can message</h3><p>People must link their Slack identity to their Moyai sign-in and have permission to use this bot.</p></div><strong>People with access</strong></div>
+    <Dialog open={dialog === "policy" && canConfigure} onOpenChange={open => { if (!open) setDialog(null) }}>
+      <div className="bot-slack-policy"><div><h3>Who can message</h3>
+        <p>{slack.sender_policy === "organization_members"
+          ? "Everyone with a verified organization sign-in linked to Slack. Web history and settings keep their existing permissions."
+          : "People must link their Slack identity to their Moyai sign-in and have permission to use this bot."}</p>
+        {slack.sender_policy === "organization_members" && !slack.organization_policy_available &&
+          <p role="status">Organization Slack access is disabled. Ask your administrator to enable direct messages and identity linking, or choose People with access.</p>}
+      </div><strong>{slack.sender_policy === "organization_members" ? "Organization members" : "People with access"}</strong>
+        <DialogTrigger asChild><Button variant="outline" disabled={!canConfigure} onClick={() => setDialog("policy")}>Change message access</Button></DialogTrigger>
+      </div>
+      <DialogContent className="native-settings-dialog">
+        <DialogHeader><DialogTitle>Who can message this bot</DialogTitle><DialogDescription>Choose who can interact through direct messages and selected Slack channels.</DialogDescription></DialogHeader>
+        {dialog === "policy" && canConfigure && <SlackPolicyForm slack={slack} onSaved={changed} onClose={() => setDialog(null)} onAccessLost={accessLost} />}
+      </DialogContent>
+    </Dialog>
     <p className="bot-hint">Each bot uses its own Slack app. Setup uses Slack’s standard app and authorization flow.</p>
   </div>
+}
+
+function SlackPolicyForm({ slack, onSaved, onClose, onAccessLost }: {
+  slack: BotSlackView; onSaved: () => void; onClose: () => void; onAccessLost: () => void
+}) {
+  const [draft, setDraft] = useState<BotSlackPolicySelection>({
+    revision: slack.revision, sender_policy: slack.sender_policy, acknowledge_shared_context: false,
+  })
+  const id = useId(), write = useBotWrite(onAccessLost), stale = draft.revision !== slack.revision
+  const organization = draft.sender_policy === "organization_members"
+  const canSave = !write.busy && !stale && (!organization || (slack.organization_policy_available && draft.acknowledge_shared_context))
+  return <form onSubmit={event => {
+    event.preventDefault()
+    if (!canSave) return
+    void write.run(() => selectBotSlackPolicy({ path: { bot_id: slack.bot_id }, body: draft }), onSaved)
+  }}>
+    <div className="ns-fields">
+      <div className="ns-field"><label htmlFor={`${id}-policy`}>Message access</label>
+        <Select value={draft.sender_policy} onValueChange={value => {
+          if (value === "people_with_access" || value === "organization_members") {
+            setDraft({ ...draft, sender_policy: value, acknowledge_shared_context: false })
+          }
+        }}>
+          <SelectTrigger id={`${id}-policy`}><SelectValue /></SelectTrigger>
+          <SelectContent><SelectItem value="people_with_access">People with access</SelectItem>
+            <SelectItem value="organization_members" disabled={!slack.organization_policy_available}>Organization members</SelectItem></SelectContent>
+        </Select>
+      </div>
+      {!slack.organization_policy_available && <p className="bot-hint">Organization access requires organization sign-ins, Slack direct messages and identity linking to be enabled by your administrator.</p>}
+      {organization && <>
+        <p>Verified organization members can ask this bot about its shared conversation, working files and saved knowledge. Review its context before enabling this option. Slack access does not grant web history, settings or connection management access.</p>
+        <div className="bot-permission-option"><Checkbox id={`${id}-context`} checked={draft.acknowledge_shared_context}
+          onCheckedChange={value => setDraft({ ...draft, acknowledge_shared_context: value === true })} />
+          <label htmlFor={`${id}-context`}>I understand that organization members can ask about this bot’s shared context.</label></div>
+      </>}
+      <p className="bot-hint">Slack users without an organization sign-in and external Slack Connect users are not included. Saving revokes work admitted under the previous access policy.</p>
+      {stale && <p role="alert">This bot changed while you were editing. Close this dialog and review the latest access before saving.</p>}
+      {write.error && <p role="alert">{write.error}</p>}
+    </div>
+    <div className="ns-dialog-actions"><Button type="button" variant="outline" onClick={onClose}>Cancel</Button>
+      <Button disabled={!canSave}>{write.busy ? "Saving…" : "Save message access"}</Button></div>
+  </form>
 }
 
 function SlackAppForm({ slack, onSaved, onClose, onAccessLost }: {

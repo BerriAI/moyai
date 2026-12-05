@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, get_type_hints
 
 from fastapi import HTTPException
 from temporalio import activity
@@ -11,14 +11,18 @@ from temporalio.worker import ActivityInboundInterceptor, ExecuteActivityInput, 
 
 from .contracts import GuidanceChanged, RunScope
 from .database import Database
+from .effect_dispatch import dispatch_effect
+from .effects import EFFECT_RESULTS_VERSION, logical_effect_id
 from .inference_usage import INFERENCE_ACTIVITY, InferenceActivity
 from .performance import computer_timing
+from .storage import ObjectStore
 
 
 class AuthorizedActivity(ActivityInboundInterceptor):
-    def __init__(self, next: ActivityInboundInterceptor, database: Database):
+    def __init__(self, next: ActivityInboundInterceptor, database: Database, objects: ObjectStore | None = None):
         super().__init__(next)
         self.database = database
+        self.objects = objects
 
     async def execute_activity(self, input: ExecuteActivityInput) -> Any:
         info = activity.info()
@@ -38,6 +42,7 @@ class AuthorizedActivity(ActivityInboundInterceptor):
         if name.startswith((
             "agent__moyai__", "agent__moyai_responsibility__", "agent__moyai_dot_attention__",
             "agent__moyai_dot_research__", "agent__moyai_dot_judgment__",
+            "agent__moyai_dot_context__",
         )) and not evidence:
             scope = next((arg for arg in input.args if isinstance(arg, RunScope)), None)
             if scope is None:
@@ -66,7 +71,28 @@ class AuthorizedActivity(ActivityInboundInterceptor):
                     type="MoyaiGuidanceChanged" if isinstance(error, GuidanceChanged) else "MoyaiPermissionDenied",
                     non_retryable=True,
                 ) from error
-        if scope is not None and name.endswith(("__model_request", "__model_request_stream")):
+        if scope is not None and name.endswith("__call_tool") and input.args:
+            wire = input.args[0]
+            tool_def = getattr(wire, "tool_def", None)
+            if tool_def is not None and (tool_def.metadata or {}).get(EFFECT_RESULTS_VERSION):
+                if self.objects is None:
+                    self.objects = ObjectStore(self.database.settings, self.database.security)
+                serialized = wire.serialized_run_context
+                return await dispatch_effect(
+                    self.database, self.objects, scope,
+                    identity=logical_effect_id(scope.turn_id, str(serialized["run_id"]), serialized["tool_call_id"]),
+                    name=wire.name, args=wire.tool_args,
+                    # Use the SDK registration's own typed result contract,
+                    # including ToolReturn media and structured failures.
+                    result_type=get_type_hints(input.fn, include_extras=True)["return"],
+                    execute=lambda: self.next.execute_activity(input),
+                    converter=activity.payload_converter(),
+                    input_id=(serialized.get("metadata") or {}).get("moyai_input_id"),
+                )
+        if scope is not None and name.endswith((
+            "__model_request", "__model_request_stream", "__model_compact_messages",
+            "__capability__summarizing_compaction__summarize",
+        )):
             serialized = getattr(input.args[0], "serialized_run_context", {}) if input.args else {}
             usage = InferenceActivity(
                 self.database, scope,
@@ -74,7 +100,10 @@ class AuthorizedActivity(ActivityInboundInterceptor):
                 # A workflow retry/reset changes run_id, but does not authorize
                 # paying again for this activity of the same admitted turn.
                 logical_identity=f"{info.workflow_namespace}/{info.workflow_id}/{scope.root_run_id}/{info.activity_id}",
-                foreground=isinstance(serialized, dict) and serialized.get("run_id") == scope.root_run_id,
+                foreground=(
+                    name.endswith(("__model_request", "__model_request_stream"))
+                    and isinstance(serialized, dict) and serialized.get("run_id") == scope.root_run_id
+                ),
             )
             token = INFERENCE_ACTIVITY.set(usage)
             try:
@@ -110,8 +139,9 @@ class AuthorizedActivity(ActivityInboundInterceptor):
 class ExecutionAuthority(Interceptor):
     """Run on every attempt, including infrastructure retries on another worker."""
 
-    def __init__(self, database: Database):
+    def __init__(self, database: Database, objects: ObjectStore | None = None):
         self.database = database
+        self.objects = objects
 
     def intercept_activity(self, next: ActivityInboundInterceptor) -> ActivityInboundInterceptor:
-        return AuthorizedActivity(next, self.database)
+        return AuthorizedActivity(next, self.database, self.objects)

@@ -30,8 +30,10 @@ def lifecycle(role, *, owner=None):
 
 @pytest.mark.parametrize(("role", "allowed", "forbidden"), [
     ("api", "/api/example", "/broker/native/v1/responses"),
+    ("api", "/api/example", "/broker/native/guest/v1/execution/operation/model"),
     ("coordinator", "/hooks/example", "/api/example"),
     ("broker", "/broker/native/v1/responses", "/api/example"),
+    ("broker", "/broker/native/guest/v1/execution/operation/model", "/api/example"),
     ("worker", None, "/api/example"),
 ])
 async def test_role_routing_and_release_probe_identity(role, allowed, forbidden):

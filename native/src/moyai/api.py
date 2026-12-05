@@ -13,6 +13,7 @@ from typing import Any, Literal, cast
 from urllib.parse import quote, urlsplit
 from uuid import UUID
 
+from app.github_setup import install_json_body_schemas
 from app.public_url import app_path, base_path, cookie_name, origin
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
@@ -21,10 +22,10 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, SecretStr, TypeAdapter, field_validator, model_validator
 from pydantic_ai import ConversationTypeAdapter, DeferredToolResults
 from pydantic_ai.run import AgentRunResultEvent
-from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse, ask_user_result
 from sqlalchemy import func, select, update
 from temporalio.service import RPCError
 
+from . import gateway_login
 from .api_views import (
     AuthConfig,
     ConnectionCheck,
@@ -66,6 +67,7 @@ from .computer import routes as computer_routes
 from .connection_policy import ConnectionPolicy
 from .contracts import ApprovalReply, EffectResolution, NewMessage, NewSession, QueuedEdit, SessionEdit
 from .debug_trace import debug_trace
+from .deferred_answers import answer_results
 from .failed_action_attempts import failed_action_attempt
 from .file_preview import routes as file_preview_routes
 from .gateway_config import GatewayConfig, GatewayDefaults, GatewayDiscovery
@@ -373,6 +375,8 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
     app.include_router(dot_routes(runtime, actor))
     from .bot_routes import routes as bot_routes
     app.include_router(bot_routes(runtime, actor))
+    from .bot_peer_responses import routes as bot_peer_response_routes
+    app.include_router(bot_peer_response_routes(runtime, actor))
     from .bot_slack_routes import routes as bot_slack_routes
     app.include_router(bot_slack_routes(runtime, actor))
     app.include_router(workspace_routes(runtime, actor))
@@ -381,6 +385,10 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
     if runtime.product is not None:
         from .product_auth import routes as product_auth_routes
         app.include_router(product_auth_routes(runtime, actor))
+    gateway_sign_in = runtime.settings.gateway_login and not (
+        runtime.product is not None and runtime.product.settings.cloudflare_access_login
+    )
+    app.include_router(gateway_login.routes(runtime, session_cookie, enabled=gateway_sign_in))
     if runtime.product_connections is not None:
         from .product_connections import routes as product_connection_routes
         app.include_router(product_connection_routes(runtime.product_connections, runtime=runtime))
@@ -389,6 +397,8 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
     if runtime.product_inference is not None:
         from .product_inference_routes import product_inference_routes
         app.include_router(product_inference_routes(runtime.product_inference))
+        from .guest_routes import guest_routes
+        app.include_router(guest_routes(runtime))
     if runtime.product_memory is not None:
         from .product_memory import routes as product_memory_routes
         app.include_router(product_memory_routes(runtime.product_memory))
@@ -404,10 +414,14 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
     if runtime.product_automations is not None:
         from .automations.product_automations import routes as product_automation_routes
         from .dot_calendar_watch import routes as calendar_watch_routes
+        from .dot_gmail_watch import routes as gmail_watch_routes
         app.include_router(product_automation_routes(runtime.product_automations))
         app.include_router(calendar_watch_routes(runtime.product_automations))
+        app.include_router(gmail_watch_routes(runtime.product_automations))
     from .product_routes import routes as product_routes
     app.include_router(product_routes(runtime, actor))
+    from .chat_sharing import routes as chat_sharing_routes
+    app.include_router(chat_sharing_routes(runtime, actor))
     app.include_router(settings_routes(runtime, actor))
     from .personal_oauth import routes as personal_oauth_routes
     app.include_router(personal_oauth_routes(runtime, actor))
@@ -424,7 +438,7 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
         if session_id is not None:
             await runtime.database.prefetch_session_audiences(user, [session_id])
             async with runtime.database.sessions() as db:
-                session = await runtime.database.allowed_session(db, session_id, user)
+                session = await runtime.database.allowed_session(db, session_id, user, access="viewer")
                 context = await runtime.database.execution_context(db, session)
                 if context.surface != "web":
                     return InvocableSkillPage(skills=[], has_more=False, next_offset=None)
@@ -436,6 +450,7 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
     @app.middleware("http")
     async def security_headers(request: Request, call_next):
         from .bot_slack_routes import public_landing as bot_slack_landing
+        from .bot_template_routes import public_landing as bot_template_landing
         from .personal_oauth import landing, personal_callback, public_oauth_landing
 
         if not hasattr(request.state, "moyai_received_at"):
@@ -450,6 +465,7 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
             and not request.url.path.startswith(("/hooks/", "/broker/native/"))
             and not public_oauth_landing(request)
             and not bot_slack_landing(request)
+            and not bot_template_landing(request)
         ):
             from .product_access import access_session
             try:
@@ -517,9 +533,11 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
     @app.post("/api/login", operation_id="loginWithPassword")
     async def login(body: Login, request: Request, response: Response) -> LoginResult:
         if runtime.product is not None:
-            from .product_auth import password_login
+            from .product_auth import account_login, password_login
+            password = body.password.get_secret_value()
             return LoginResult.model_validate(
-                await password_login(runtime, body.password.get_secret_value(), request, response)
+                await account_login(runtime, body.username, password, request, response) if body.username
+                else await password_login(runtime, password, request, response)
             )
         await runtime.database.limit_login(
             request.client.host if request.client else "unknown", body.username
@@ -541,7 +559,11 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
         return LoginResult(csrf=csrf)
 
     @app.post("/api/logout", operation_id="logout")
-    async def logout(response: Response, user: User = Depends(actor)) -> LogoutResult:
+    async def logout(request: Request, response: Response, user: User = Depends(actor)) -> LogoutResult:
+        if gateway_sign_in:
+            await gateway_login.sign_out(runtime.database, user.id)
+            # Signing out ended this person's product authority on purpose; do not answer 401 for it.
+            request.state.product_identity_grant = None
         response.delete_cookie(runtime.product.security.session_cookie if runtime.product is not None else session_cookie,
                                path=base_path(runtime.settings.public_url) or "/")
         if runtime.product is not None and runtime.product.settings.cloudflare_access_login:
@@ -550,19 +572,18 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
 
     @app.get("/api/auth/config", operation_id="getAuthConfig")
     async def auth_config() -> AuthConfig:
+        from .product_auth import accounts_enabled
         product = runtime.product
         return AuthConfig(
             mode="existing" if product is not None else "standalone",
-            password_enabled=bool(
-                product.settings.password_login_enabled
-                and (product.settings.workspace_password or product.settings.workspace_member_password)
-                and not product.settings.cloudflare_access_login
-            ) if product is not None else True,
+            password_enabled=accounts_enabled(runtime) if product is not None else True,
             google_enabled=bool(product and product.settings.google_enabled()
                                 and not product.settings.cloudflare_access_login),
+            entra_enabled=bool(product and product.settings.entra_enabled() and not product.settings.cloudflare_access_login),
             okta_enabled=bool(product and product.settings.okta_enabled()
                               and not product.settings.cloudflare_access_login),
             access_enabled=bool(product and product.settings.cloudflare_access_login),
+            gateway_enabled=gateway_sign_in,
         )
 
     @app.get("/api/me", operation_id="getMe")
@@ -693,7 +714,7 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
                 # Archive and goal suspension commit together before dispatch can claim work.
                 await runtime.database.goals.lock(db, user, session_id)
             await lock_sidebar(db, user.id)
-            row = await runtime.database.allowed_session(db, session_id, user)
+            row = await runtime.database.allowed_session(db, session_id, user, access="viewer")
             if body.title is not None or body.archived is not None:
                 if not await runtime.database.same_person(db, user, row.owner_id):
                     raise HTTPException(403, "Only the owner can change this conversation.")
@@ -762,6 +783,10 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
         from .skill_invocations import has_invocations
         async with runtime.database.sessions() as db:
             await runtime.database.bot_execution.ordinary(db, session_id)
+            if is_goal_command(body.prompt):
+                chat = await runtime.database.allowed_session(db, session_id, user, access="contributor")
+                if chat.surface == "restricted_web":
+                    raise HTTPException(409, "Goals are unavailable in restricted chats.")
         if is_goal_command(body.prompt):
             result = await runtime.database.goals.command(user, session_id, body)
             async with runtime.database.sessions() as db:
@@ -773,14 +798,14 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
             return (GoalStartedResult if "id" in result else GoalCommandResult).model_validate(result)
         if body.reply_to is not None:
             async with runtime.database.sessions() as db:
-                await runtime.database.allowed_session(db, session_id, user)
+                await runtime.database.allowed_session(db, session_id, user, access="contributor")
                 pending = await db.get(Turn, body.reply_to)
                 if pending is None or pending.session_id != session_id:
                     raise HTTPException(409, "That question is no longer available.")
             user = await answer_actor(runtime, user, pending)
         elif has_invocations(body.prompt):
             async with runtime.database.sessions() as db:
-                session = await runtime.database.allowed_session(db, session_id, user)
+                session = await runtime.database.allowed_session(db, session_id, user, access="contributor")
             body = body.model_copy(update={"prompt": await runtime.skill_invocations.normalize(body.prompt, user, session)})
         return TurnView.model_validate(turn_view(await runtime.admission.submit(
             user, session_id, body, received_at=request.state.moyai_received_at, dot_accounts=True,
@@ -793,7 +818,7 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
             if turn is None or not await runtime.database.same_person(db, user, turn.actor_id):
                 raise HTTPException(404, "Message not found.")
             await runtime.database.bot_execution.ordinary(db, turn.session_id)
-            session = await runtime.database.allowed_session(db, turn.session_id, user)
+            session = await runtime.database.allowed_session(db, turn.session_id, user, access="contributor")
             await runtime.database.swarms.editable_input(db, turn)
             await runtime.database.responsibilities.editable_input(db, turn)
             prompt = await runtime.skill_invocations.normalize(body.prompt, user, session)
@@ -861,7 +886,7 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
             turn = await db.get(Turn, turn_id)
             if turn is None or not await runtime.database.same_person(db, user, turn.actor_id):
                 raise HTTPException(404, "Message not found.")
-            await runtime.database.allowed_session(db, turn.session_id, user)
+            await runtime.database.allowed_session(db, turn.session_id, user, access="contributor")
             await runtime.database.swarms.editable_input(db, turn)
             changed = await db.scalar(update(Turn).where(
                 Turn.id == turn.id, Turn.status == "queued"
@@ -882,7 +907,7 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
         session_id: str, body: ApprovalReply, request: Request, user: User = Depends(actor),
     ) -> TurnView:
         async with runtime.database.sessions() as db:
-            await runtime.database.allowed_session(db, session_id, user)
+            await runtime.database.allowed_session(db, session_id, user, access="contributor")
             turn = await db.get(Turn, body.turn_id)
             if not turn or turn.session_id != session_id or not turn.conversation:
                 raise HTTPException(409, "This conversation is not waiting for an answer.")
@@ -907,26 +932,11 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
                     calls[identity] = await login_result(
                         db, session_id, (pending.metadata or {}).get(identity) or {}, outcome, turn_id=turn.id,
                     )
-            for identity, value in body.answers.items():
-                call = questions.get(identity)
-                if call is None or call.tool_name != "ask_user_question":
-                    raise HTTPException(422, "Unknown question.")
-                try:
-                    calls[identity] = ask_user_result(
-                        AskUserRequest.from_tool_call(call), TypeAdapter(AskUserResponse).validate_python(value)
-                    )
-                except ValueError as error:
-                    raise HTTPException(422, "Provide a valid response to each question.") from error
-            try:
-                results = pending.build_results(approvals={**approvals, **body.approvals}, calls=calls)
-                if pending.remaining(results) is not None:
-                    raise ValueError("Deferred requests are incomplete.")
-            except (ValueError, KeyError) as error:
-                raise HTTPException(422, "Complete every current question, approval, and secure access request.") from error
+            results = answer_results(pending, body, calls=calls, approvals=approvals)
         resumed = await runtime.database.resume(
             resumed_actor, session_id, turn.id, body.request_key,
             TypeAdapter(DeferredToolResults).dump_python(results, mode="json"),
-            received_at=request.state.moyai_received_at,
+            received_at=request.state.moyai_received_at, reviewed_bot_decisions=body.approvals,
         )
         return TurnView.model_validate(turn_view(resumed))
 
@@ -938,7 +948,7 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
         request: Request, session_id: str, turn_id: str, offset: int = 0,
         user: User = Depends(actor),
     ):
-        await runtime.database.session(user, session_id)
+        await runtime.database.session(user, session_id, access="viewer")
         async with runtime.database.sessions() as db:
             turn = await db.get(Turn, turn_id)
             if turn is None or turn.session_id != session_id:
@@ -1013,7 +1023,7 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
         if session_id is not None:
             await runtime.database.prefetch_session_audiences(user, [session_id])
             async with runtime.database.sessions() as db:
-                session = await runtime.database.allowed_session(db, session_id, user)
+                session = await runtime.database.allowed_session(db, session_id, user, access="viewer")
                 context = await runtime.database.execution_context(db, session)
                 shared, surface = context.visibility == "shared", context.surface
         if runtime.product_connections is not None:
@@ -1242,7 +1252,7 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
     @app.get("/api/sessions/{session_id}/files", operation_id="listSessionFiles")
     async def files(session_id: str, user: User = Depends(actor)) -> list[SessionFile]:
         async with runtime.database.sessions() as db:
-            await runtime.database.allowed_session(db, session_id, user)
+            await runtime.database.allowed_session(db, session_id, user, access="viewer")
             rows = await db.scalars(select(Artifact).where(Artifact.session_id == session_id))
             return [SessionFile(
                 id=row.id, name=row.name, media_type=row.media_type,
@@ -1251,7 +1261,7 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
 
     @app.get("/api/sessions/{session_id}/plan", operation_id="getSessionPlan")
     async def plan(session_id: str, user: User = Depends(actor)) -> list[PlanStep]:
-        await runtime.database.session(user, session_id)
+        await runtime.database.session(user, session_id, access="viewer")
         return [
             PlanStep.model_validate(item.model_dump(mode="json"))
             for item in await runtime.stores.plan(session_id).get_items()
@@ -1260,7 +1270,7 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
     @app.get("/api/sessions/{session_id}/effects", operation_id="listSessionEffects")
     async def effects(session_id: str, user: User = Depends(actor)) -> list[PendingEffect]:
         async with runtime.database.sessions() as db:
-            await runtime.database.allowed_session(db, session_id, user)
+            await runtime.database.allowed_session(db, session_id, user, access="viewer")
             rows = await db.scalars(select(Effect).where(
                 Effect.session_id == session_id,
                 Effect.state == "pending",
@@ -1284,7 +1294,7 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
             row = await db.get(Effect, effect_id)
             if row is None or not await runtime.database.same_person(db, user, row.actor_id):
                 raise HTTPException(404, "Action not found.")
-            session = await runtime.database.allowed_session(db, row.session_id, user)
+            session = await runtime.database.allowed_session(db, row.session_id, user, access="contributor")
             if session.active_turn:
                 raise HTTPException(409, "Stop or finish the active task before reconciling its actions.")
             if row.state != "pending":
@@ -1312,12 +1322,12 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
             row = await db.get(Artifact, artifact_id)
             if row is None:
                 raise HTTPException(404, "File not found.")
-            await runtime.database.allowed_session(db, row.session_id, user)
+            await runtime.database.allowed_session(db, row.session_id, user, access="viewer")
         content = await runtime.objects.get(row.digest)
         current = await runtime.database.user(user.id)
         if current.auth_version != user.auth_version:
             raise HTTPException(401, "Your session expired.")
-        await runtime.database.session(user, row.session_id)
+        await runtime.database.session(user, row.session_id, access="viewer")
         return Response(
             content, media_type="application/octet-stream",
             headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(Path(row.name).name)}"},
@@ -1340,4 +1350,5 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
         raise HTTPException(503, "Build the web application with npm run build in native/web.")
 
     app.add_middleware(PublicPathMiddleware, public_url=runtime.settings.public_url)
+    install_json_body_schemas(app)
     return app

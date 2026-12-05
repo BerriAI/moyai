@@ -9,9 +9,19 @@ import re
 import warnings
 from collections import defaultdict
 from pathlib import Path
+from types import SimpleNamespace
+from typing import cast
+from unittest.mock import AsyncMock
+from urllib.parse import unquote
 
+import pytest
+from app.github_setup import install_json_body_schemas, json_body
+from fastapi import FastAPI
 from fastapi.routing import _IncludedRouter
+from pydantic import BaseModel, Field, create_model
 
+from moyai import dot_gmail_watch
+from moyai.automations.product_automations import ProductAutomationService
 from moyai.openapi_dump import schema_app
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -89,3 +99,132 @@ def test_frontend_calls_the_generated_client():
         if legacy.search(path.read_text())
     }
     assert callers - LEGACY_CALLERS == set(), "Call the generated SDK in native/web/generated/api instead"
+
+
+def _references(value):
+    if isinstance(value, dict):
+        if "$ref" in value:
+            yield value["$ref"]
+        for child in value.values():
+            yield from _references(child)
+    elif isinstance(value, list):
+        for child in value:
+            yield from _references(child)
+
+
+def test_every_local_openapi_reference_resolves():
+    with schema_app() as app:
+        document = app.openapi()
+    unresolved = []
+    for reference in set(_references(document)):
+        if not reference.startswith("#/"):
+            continue
+        value = document
+        try:
+            for segment in unquote(reference[2:]).split("/"):
+                value = value[segment.replace("~1", "/").replace("~0", "~")]
+        except (KeyError, TypeError):
+            unresolved.append(reference)
+    assert not unresolved, f"Unresolved OpenAPI references: {sorted(unresolved)}"
+
+
+def test_gmail_push_body_preserves_nested_validation_schema():
+    with schema_app() as app:
+        document = app.openapi()
+    body = document["paths"]["/hooks/dot/gmail"]["post"]["requestBody"]
+    expected = dot_gmail_watch.GmailPushEnvelope.model_json_schema(ref_template="#/components/schemas/{model}")
+    definitions = expected.pop("$defs")
+    assert body == {"required": True, "content": {"application/json": {"schema": expected}}}
+    for name, schema in definitions.items():
+        assert document["components"]["schemas"][name] == schema
+    message = document["components"]["schemas"]["GmailPushMessage"]
+    assert message["required"] == ["data", "messageId"]
+    assert message["properties"]["data"]["maxLength"] == 4096
+    assert message["properties"]["messageId"]["maxLength"] == 128
+
+
+def test_manual_body_registration_supports_recursive_models_and_optional_bodies():
+    class ManualNode(BaseModel):
+        value: str
+        children: list[ManualNode] = Field(default_factory=list)
+
+    app = FastAPI()
+
+    @app.post("/manual", openapi_extra=json_body(ManualNode, required=False))
+    async def manual() -> bool:
+        return True
+
+    install_json_body_schemas(app)
+    document = app.openapi()
+    body = document["paths"]["/manual"]["post"]["requestBody"]
+    reference = "#/components/schemas/ManualNode"
+    assert body == {"required": False, "content": {"application/json": {"schema": {"$ref": reference}}}}
+    node = document["components"]["schemas"]["ManualNode"]
+    assert node["properties"]["children"]["items"] == {"$ref": reference}
+    assert node["properties"]["value"]["type"] == "string"
+    assert app.openapi() == document
+
+
+def test_manual_body_registration_rejects_conflicting_component_names():
+    class ManualNode(BaseModel):
+        value: str
+        children: list[ManualNode] = Field(default_factory=list)
+
+    app = FastAPI()
+
+    @app.get("/existing", response_model=create_model("ManualNode", value=(int, ...)))
+    async def existing():
+        return {"value": 1}
+
+    @app.post("/manual", openapi_extra=json_body(ManualNode))
+    async def manual() -> bool:
+        return True
+
+    install_json_body_schemas(app)
+    for _ in range(2):
+        with pytest.raises(ValueError, match="Conflicting OpenAPI body schema: ManualNode"):
+            app.openapi()
+
+
+@pytest.mark.parametrize("authenticated,status", [(False, 401), (True, 413)])
+async def test_gmail_schema_documentation_preserves_auth_before_bounded_stream(monkeypatch, authenticated, status):
+    events = []
+
+    async def authenticate(*args, **kwargs):
+        events.append("authenticate")
+        if not authenticated:
+            raise dot_gmail_watch.google_push_auth.PushAuthenticationError("Synthetic invalid token.")
+
+    verifier = AsyncMock(side_effect=authenticate)
+    monkeypatch.setattr(dot_gmail_watch.google_push_auth, "verify", verifier)
+    settings = SimpleNamespace(
+        gmail_watch_topic="projects/synthetic/topics/gmail",
+        gmail_push_service_account="push@example.test",
+        gmail_watch_public_url="", public_url="https://push.example.test",
+    )
+    service = cast(ProductAutomationService, SimpleNamespace(database=SimpleNamespace(settings=settings)))
+    app = FastAPI()
+    app.include_router(dot_gmail_watch.routes(service))
+    install_json_body_schemas(app)
+    app.openapi()
+    chunks = iter([b"x" * 8192, b"x" * 8193])
+
+    async def receive():
+        events.append("read")
+        assert authenticated, "An unauthenticated request must not consume body bytes."
+        return {"type": "http.request", "body": next(chunks), "more_body": True}
+
+    responses = []
+
+    async def send(message):
+        responses.append(message)
+
+    await app({
+        "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST",
+        "scheme": "https", "path": "/hooks/dot/gmail", "raw_path": b"/hooks/dot/gmail",
+        "query_string": b"", "headers": [(b"authorization", b"Bearer synthetic-token")],
+        "server": ("push.example.test", 443), "client": ("127.0.0.1", 12345), "root_path": "",
+    }, receive, send)
+    assert responses[0]["status"] == status
+    assert events == (["authenticate", "read", "read"] if authenticated else ["authenticate"])
+    verifier.assert_awaited_once()

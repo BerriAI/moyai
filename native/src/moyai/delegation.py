@@ -39,8 +39,10 @@ from temporalio import workflow
 
 from .agent_messages import VERSION as MESSAGES_VERSION
 from .agent_messages import AgentMessages, receipts, watch
+from .bot_task_contracts import BotTaskAssignment
 from .contracts import NewMessage, RunScope
 from .delegation_authority import DelegatedAuthority
+from .delegation_limits import MAX_DEPTH
 from .delegation_models import DelegatedSession, DelegatedTurn
 from .input_identity import input_identity
 from .models import Event, Message, Session, Turn, TurnImage, User, new_id
@@ -52,7 +54,6 @@ VERSION = "moyai-interactive-delegation-v1"
 BACKGROUND_VERSION = "moyai-background-delegation-v1"
 BACKGROUND_TOOLS = {"spawn_agent", "wait_agent"}
 MESSAGE_TOOLS = {"send_message"}
-MAX_DEPTH = 2  # Like Coder: root, child, grandchild.
 BUSY = ("queued", "starting", "running", "saving", "steering", "signal_sent", "accepted")
 
 
@@ -190,11 +191,16 @@ class DelegationService:
     async def start(
         self, scope: RunScope, call_id: str, task: str, *, input_id: str | None = None,
         messages: list[ModelMessage] | None = None,
+        assignment: BotTaskAssignment | None = None,
     ) -> dict[str, Any]:
         from .workspace import AGENT_NAMES
 
         database = self.database
         fingerprint = hashlib.sha256(task.encode()).hexdigest()
+        if assignment is not None:
+            fingerprint = hashlib.sha256(json.dumps({
+                "task": task, "assignment": assignment.model_dump(mode="json"),
+            }, sort_keys=True).encode()).hexdigest()
         async with database._admission_session(None) as db:
             actor = await db.get(User, scope.actor_id)
             parent_turn = await db.get(Turn, scope.turn_id)
@@ -234,7 +240,7 @@ class DelegationService:
             if locked is None:
                 raise PermissionError("The original requester authority changed.")
             await database.bot_execution.authorize(db, parent_turn, scope=scope, lock=True)
-            parent = await database.execution_session(db, scope.session_id, actor)
+            parent = await database.execution_session(db, scope.session_id, actor, turn=parent_turn)
             locked = await db.scalar(update(Session).where(
                 Session.id == parent.id, Session.active_turn == scope.turn_id,
                 Session.deleted.is_(False), Session.status == "running",
@@ -275,6 +281,10 @@ class DelegationService:
             )
             db.add(child)
             await db.flush()
+            if assignment is not None:
+                task += await database.bot_tasks.dispatch(
+                    db, scope, assignment, child_id=child.id, call_id=call_id, input_id=input_id,
+                )
             uploads = list(await db.scalars(select(TurnImage.upload_id).where(
                 TurnImage.turn_id == scope.turn_id,
             ).order_by(TurnImage.position)))

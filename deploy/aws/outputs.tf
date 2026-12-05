@@ -21,6 +21,9 @@ output "quickstart" {
     bedrock_model_id       = var.bedrock_model_id
     computer_lifetime      = var.computer_lifetime
     computer_idle_timeout  = var.computer_idle_timeout
+    workspace_architecture = var.workspace_architecture
+    workspace_distribution = var.workspace_distribution
+    workspace_user         = var.workspace_user
     application_repository = aws_ecr_repository.app.repository_url
   }
 }

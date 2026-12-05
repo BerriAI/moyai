@@ -42,9 +42,6 @@ server instead, set `MOYAI_TEMPORAL_MODE=bundled`; setup prepares its persistent
 database and namespace. No separately configured Temporal service or database
 password is required.
 
-Set `MOYAI_INSTALL_TOPOLOGY=split` for all four application roles, or leave it
-unset for standalone. The same command handles either choice.
-
 The application generates and retains its own missing signing/encryption keys
 during setup. Subsequent starts retain the saved configuration and data
 destinations. To change them, edit the configuration deliberately and follow
@@ -109,7 +106,6 @@ export LITELLM_API_KEY=YOUR_MODEL_KEY
 export AGENT_MODEL=YOUR_RESPONSES_MODEL
 export MODAL_TOKEN_ID=YOUR_MODAL_ID
 export MODAL_TOKEN_SECRET=YOUR_MODAL_SECRET
-export MOYAI_INSTALL_TOPOLOGY=split
 sh moyai.sh up
 ```
 
@@ -121,7 +117,7 @@ For Lambda, replace the Modal token exports with `SANDBOX_PROVIDER=lambda` and
 the Lambda settings above. Use an EC2 instance role or pod workload identity;
 the host's AWS CLI login is not automatically available inside a container.
 
-For split-topology Slack, export `SLACK_CLIENT_ID`, `SLACK_CLIENT_SECRET`,
+For Slack, export `SLACK_CLIENT_ID`, `SLACK_CLIENT_SECRET`,
 `SLACK_SIGNING_SECRET`, `SLACK_BOT_ENABLED=true`, `SLACK_SESSION_USERS`, and
 `GOOGLE_ALLOWED_DOMAINS` (approved Slack members' email domains for identity linking)
 before first configuration. The installer retains these settings and treats
@@ -135,7 +131,7 @@ steps](../../docs/aws-lambda-microvms.md#slack-and-checkpointrestore-acceptance)
 To generate and inspect configuration before startup:
 
 ```sh
-sh moyai.sh configure --from-env --secrets-from-env --topology split --temporal bundled
+sh moyai.sh configure --from-env --secrets-from-env --temporal bundled
 sh moyai.sh up
 ```
 
@@ -173,19 +169,12 @@ OAuth callbacks with the prefix. Keep Cloudflare provider endpoints such as
 `/cdn-cgi/access/logout` at the hostname root. Changing an existing installation's
 public URL/path requires an explicit migration.
 
-### Choose the topology
+### Application roles
 
-Before the first `sh moyai.sh up`, leave `MOYAI_INSTALL_TOPOLOGY` unset or export
-`MOYAI_INSTALL_TOPOLOGY=standalone` for one application container with an embedded
-worker and dispatcher. The helper selects `compose.yaml`. This mode uses the
-fresh native application's account and conversation model.
-
-Export `MOYAI_INSTALL_TOPOLOGY=split` for the API, coordinator, broker, and worker
-as separate containers. The helper selects `compose.split.yaml`. This mode
-prepares both canonical product and native execution schemas and uses the
-product's identity, storage, and accounting adapters. It starts the coordinator
-before the other roles and resumes execution
-only after all four report the same release identity.
+The API, coordinator, broker, and worker run as separate containers; the helper
+selects `compose.split.yaml`. Setup prepares both canonical product and native
+execution schemas. The coordinator starts before the other roles, and execution
+resumes only after all four report the same release identity.
 The proxy exposes broker routing before activation, while browser and webhook
 requests receive maintenance HTTP 503. Activation checks the public
 `/broker/health` route against the internal broker's build and owner before
@@ -194,10 +183,10 @@ balancer during this check. If Cloudflare Access protects the public origin,
 configure `CLOUDFLARE_ACCESS_CLIENT_ID` and `CLOUDFLARE_ACCESS_CLIENT_SECRET`
 with permission to reach the broker routes.
 
-These modes have different identity/schema contracts. Changing the topology
-variable or `COMPOSE_FILE` does not migrate an existing standalone installation
-into the split topology. Use a new installation or an explicitly verified
-migration.
+Earlier releases also offered one application container
+(`MOYAI_INSTALL_TOPOLOGY=standalone`). That layout is retired: this release
+refuses to start such an installation, and its data is not migrated. Keep its
+previous image, or install fresh.
 
 ### Choose Temporal
 
@@ -216,7 +205,7 @@ Temporal schemas, and registers the namespace. Its database volume survives
 container restarts. Temporal remains internal to the Compose network.
 
 If you prepare `.env` manually instead of using automatic configuration, select
-the topology's Compose file in `COMPOSE_FILE`, append `:compose.temporal.yaml`
+`compose.split.yaml` in `COMPOSE_FILE`, append `:compose.temporal.yaml`
 for bundled Temporal, and supply its database password yourself.
 
 ### Start
@@ -228,7 +217,7 @@ docker compose logs setup
 ```
 
 The helper first validates configuration and any existing installation's image
-and data destination. It then waits for service health and, in split mode, the
+and data destination. It then waits for service health and the
 activation job's successful completion. It does not treat a running activation
 job as completed. A final HTTP/readiness check reports the application URL and
 explicitly states that model execution has not been checked.
@@ -305,7 +294,7 @@ digest and current bundle for recovery.
 sh moyai.sh upgrade ghcr.io/berriai/moyai@sha256:THE_CANDIDATE_DIGEST
 ```
 
-For split mode, the helper requests a generation-bound drain from the live worker, waits for
+The helper requests a generation-bound drain from the live worker, waits for
 safe saved boundaries, stops ingress and the four old owners, prepares schemas
 with the new image, and starts matching new roles. It resumes only after their
 health identities match and the public broker route reaches the new broker.
@@ -346,21 +335,13 @@ not invent their original intent. These retry rules do not retry an uncertain
 schema migration.
 
 `sh moyai.sh maintenance-status` reads the native maintenance generation and
-counts. `sh moyai.sh pause` requests a coordinated drain. These commands, along
-with `resume`, apply to split installations.
+counts. `sh moyai.sh pause` requests a coordinated drain.
 
 Use the candidate bundle's Compose, proxy configuration, and upgrade helper
 together. Starting the proxy with `--no-deps` during replacement avoids rerunning
 setup and activation jobs after execution has resumed. If public broker
 verification fails after schema preparation, fix the route and use the candidate
 image's `resume` command; it rechecks routing before opening ingress.
-
-For standalone mode, finish all work first. The same helper stops ingress and
-the application, verifies that the application released its runtime lock, and
-refuses to migrate while unfinished turns or uncertain effects/requests remain.
-If that check fails before migration, restart the old image and settle the work.
-Standalone replicas are unsupported; the shared runtime lock prevents a second
-container in the installation from starting.
 
 The execution worker contains four Temporal pollers. Their sequential shutdown
 shares a total 240-second grace allowance; HTTP shutdown has 270 seconds and
@@ -392,46 +373,47 @@ The Docker Node stage runs `npm ci` and `npm run build:native`. The runtime imag
 contains generated assets and the shared, locked Python environment, without
 Node or `node_modules`.
 
-The release workflow promotes the existing AMD64/ARM64 image for the release's
-exact commit and attaches a digest-pinned installation bundle. Before publishing
-a GitHub release, wait for that commit's `Docker startup` main-push run to finish
-successfully, including quickstart image publication. The release checks both
-architecture revision labels and anonymous access, then copies the complete
-image index (including attestations) without rebuilding it. A missing image,
-failed or unfinished Docker run, or conflicting release image tag stops publication.
-That workflow does not
-deploy Moyai or migrate a customer's data. A [Helm chart](../../charts/moyai/README.md) is published alongside the image; AWS provisioning remains external.
+Release publishing lives in the private `BerriAI/moyai-releaser` repository.
+This public repository builds and smoke-tests source; it has no image, chart or
+GitHub release publishing jobs. Maintainers release an explicit commit on
+`BerriAI/moyai` main after its Docker and Kubernetes workspace checks succeed.
 
-## Publish the quickstart image
+The private releaser promotes the existing AMD64/ARM64 image for that exact
+commit and creates a digest-pinned installation bundle. It verifies both
+architecture revision labels, publisher provenance and anonymous access, then
+copies the complete image index (including attestations) without rebuilding it.
+A missing image, unsuccessful source or publisher check, or conflicting release
+tag stops publication. A maintainer copies the finished release assets to this
+repository's public GitHub release. Creating a public release alone does not
+publish new images.
 
-The root README's `docker run` quickstart uses the same application image with
-the `moyai dev` command. It keeps SQLite, encrypted objects and a Temporal
-development server in the local data volume. This local trial is separate from
-the production installation bundle above.
+Publishing does not deploy Moyai or migrate a customer's data. A
+[Helm chart](../../charts/moyai/README.md) accompanies the image; AWS provisioning
+remains external.
 
-The **Docker startup** workflow first runs its real-container startup,
-authentication and persistence checks. A successful run on `main` then publishes
-`ghcr.io/berriai/moyai:quickstart-sha-<full-git-sha>` for AMD64 and ARM64. It advances
-the `quickstart` tag only if that revision is still the current main commit.
-Pull requests never publish images. Maintainers can also run this workflow
-manually on `main`.
+## Publish the image
 
-The workflow uses GitHub's scoped `GITHUB_TOKEN` with `packages: write`; customers
-should not need a GitHub token to pull the image. For the first publication:
+The public **Docker startup** workflow checks the image's packaging, its data
+directory handling and that it refuses to start without configuration, without
+publishing. The private
+releaser's **Publish images** workflow checks for a qualified main revision
+every 30 minutes when enabled, or can be run manually by a maintainer.
+It builds and smoke-tests AMD64 and ARM64 images without registry write access;
+a separate job publishes the tested archives to
+`ghcr.io/berriai/moyai:quickstart-sha-<full-git-sha>`.
+It advances `quickstart` only if that revision is still current main.
+Pull requests and dry runs never publish.
 
-1. Merge the workflow and let the Docker startup check and image build finish.
-2. In the BerriAI `moyai` container package settings, set package visibility to
-   **public** and ensure this repository has Actions access to the package.
-   New GHCR packages may initially be private.
-3. Rerun the publication job if its anonymous-access check failed while the
-   package was private.
+The private repository uses its own scoped `GITHUB_TOKEN`; the public
+repository needs no release credential or cross-repository dispatch token.
+The existing `moyai` package remains public, so customers do not need GitHub
+credentials. Maintainers configure package Actions access for the private
+releaser before enabling publication.
 
-Publication is not ready for the public quickstart until the final check confirms
-anonymous access to both CPU architectures. Until then, use the README's local
-build fallback. A registry push alone does not establish that customers can pull
-the image.
+Publication is not ready until the final check confirms anonymous access to both
+CPU architectures. A registry push alone does not establish that customers can
+pull the image.
 
-The `quickstart` tag follows main and is intended for local trials. For production,
-use a published release's digest-pinned bundle and its maintenance procedure.
-Publishing the quickstart image does not create a GitHub release or deploy an
-application.
+The `quickstart` tag follows main. For an installation, use a published release's
+digest-pinned bundle and its maintenance procedure. Publishing the image does not
+create a GitHub release or deploy an application.

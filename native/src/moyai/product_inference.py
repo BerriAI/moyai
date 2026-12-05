@@ -23,10 +23,12 @@ import httpx2 as httpx
 from sqlalchemy import Integer, String, func, select
 from sqlalchemy.orm import Mapped, mapped_column
 
+from .chat_sharing import requester_lost_access
 from .inference_identity import attribute_request
 from .inference_usage import InferenceUsage
 from .models import Base, Session, Turn, User, now
 from .product_inference_transport import BrokerUpstream
+from .storage import ObjectStore
 
 if TYPE_CHECKING:
     from app.config import Settings as ProductSettings
@@ -71,6 +73,8 @@ class ProductInferenceRequest(Base):
     next_attempt_at: Mapped[str | None] = mapped_column(String(40), nullable=True, index=True)
     owner_pid: Mapped[int] = mapped_column(Integer)
     owner_started: Mapped[str] = mapped_column(String(40))
+    request_fingerprint: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    result_object: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
 
 @dataclass
@@ -114,16 +118,20 @@ async def drain(task: asyncio.Task[Any]) -> Any:
 
 
 class ProductInferenceService:
-    def __init__(self, database: Database, settings: ProductSettings, store: Any):
+    def __init__(
+        self, database: Database, settings: ProductSettings, store: Any, *, objects: ObjectStore | None = None,
+    ):
         # Store is the lazy canonical proxy. Do not touch it before start().
         self.database, self.settings, self.store = database, settings, store
         self.slots: Any = None
         self.recovery: Any = None
         self.started = False
         self.active: set[asyncio.Task[Any]] = set()
+        self.responses: set[asyncio.Task[Any]] = set()
         self.memory_review: ProductMemoryReviewService | None = None
         self.skill_learning: SkillLearningService | None = None
         self.upstream: BrokerUpstream | None = None
+        self.objects = objects or ObjectStore(database.settings, database.security)
 
     @property
     def remote(self) -> bool:
@@ -133,7 +141,7 @@ class ProductInferenceService:
     def from_runtime(cls, runtime: Any) -> ProductInferenceService:
         if runtime.product_identity is None or runtime.product_settings is None:
             raise ValueError("Product inference requires canonical product authority and settings.")
-        return cls(runtime.database, runtime.product_settings, runtime.product_store)
+        return cls(runtime.database, runtime.product_settings, runtime.product_store, objects=runtime.objects)
 
     def scope(self) -> tuple[str, str]:
         # Exact existing normalization/hash semantics; never current-key backfill.
@@ -171,7 +179,7 @@ class ProductInferenceService:
         self.started = False
         if self.recovery is not None:
             await self.recovery.close()
-        tasks = tuple(task for task in self.active if not task.done())
+        tasks = tuple(task for task in self.active | self.responses if not task.done())
         for task in tasks:
             task.cancel()
         if tasks:
@@ -189,6 +197,18 @@ class ProductInferenceService:
         if not self.started or self.upstream is None:
             raise InferenceAdmissionError("Product inference admission is not running.")
         return self.upstream.client(self.database.settings.model_timeout_seconds)
+
+    def track_response[T](self, task: asyncio.Task[T]) -> asyncio.Task[T]:
+        """Own response cleanup past slot release and observe detached failures."""
+        self.responses.add(task)
+
+        def finished(done: asyncio.Task[T]) -> None:
+            self.responses.discard(done)
+            if not done.cancelled():
+                done.exception()
+
+        task.add_done_callback(finished)
+        return task
 
     def validate_request(self, request: httpx.Request, capture: UsageCapture) -> tuple[str, str]:
         if not self.started or (not self.remote and self.slots is None):
@@ -222,7 +242,7 @@ class ProductInferenceService:
             raise InferenceAdmissionError("Background review accepts only tool-free, non-streaming model requests.")
         return self.scope()
 
-    async def admit(self, request: httpx.Request, capture: UsageCapture) -> Admission:
+    async def admit(self, request: httpx.Request, capture: UsageCapture) -> Admission | httpx.Response:
         if self.remote:
             raise InferenceAdmissionError("Only the product broker can admit inference.")
         gateway, key_hash = self.validate_request(request, capture)
@@ -231,6 +251,9 @@ class ProductInferenceService:
             raise InferenceAdmissionError("A native activity and original product authority are required.")
         logical_key = hashlib.sha256(
             f"{activity.logical_identity}/{activity.requests}".encode()
+        ).hexdigest()
+        fingerprint = hashlib.sha256(
+            request.method.encode() + b"\0" + request.url.path.encode() + b"\0" + request.content
         ).hexdigest()
         request_id = str(uuid4())  # Allocated before any cancellable admission I/O.
         permit = await self.slots.acquire()
@@ -276,20 +299,39 @@ class ProductInferenceService:
                     or session.active_turn != turn.id or turn.status != "running"
                     or turn.actor_id != scope.actor_id or turn.session_id != scope.session_id
                     or not actor.enabled
-                    or (bot is None and session.visibility == "private" and session.owner_id != actor.id)
+                    or (bot is None and await requester_lost_access(db, session, turn))
                 ):
                     raise InferenceAdmissionError("Inference authority changed before dispatch.")
                 grants = await self.database.scope_grants(db, scope, session)
                 if [(g.id, g.revision) for g in grants] != [(g.id, g.revision) for g in scope.grants]:
                     raise InferenceAdmissionError("Connection access changed before inference dispatch.")
-                prior = await db.scalar(select(ProductInferenceRequest.id).where(
+                if scope.guest is not None:
+                    identity = await self.database.guests.model_identity(db, scope, fingerprint)
+                    if activity.logical_identity != identity or activity.requests != 1:
+                        raise InferenceAdmissionError("Guest inference does not own this admitted operation.")
+                prior = await db.scalar(select(ProductInferenceRequest).where(
                     ProductInferenceRequest.logical_key == logical_key,
                     ProductInferenceRequest.status != "not_dispatched",
                 ).limit(1))
                 if prior is not None:
-                    raise InferenceAdmissionError(
-                        "This model activity already dispatched a request. Its paid outcome cannot be replayed."
-                    )
+                    if (
+                        prior.session_id != scope.session_id or prior.turn_id != scope.turn_id
+                        or prior.actor_id != scope.payer_id
+                        or prior.authority_version != payer_grant.authority_version
+                        or (prior.gateway_scope, prior.key_hash) != (gateway, key_hash)
+                        or prior.request_fingerprint != fingerprint or not prior.result_object
+                    ):
+                        raise InferenceAdmissionError(
+                            "This model activity already dispatched a request. Its result cannot be recovered."
+                        )
+                    from .product_inference_results import retained_response
+
+                    # Reauthorize in the same admission transaction. No new
+                    # usage row, slot owner or paid request is created.
+                    response = await retained_response(self.objects, prior.result_object, request)
+                    activity.latest = None
+                    await admission.close()
+                    return response
                 count = await db.scalar(select(func.count()).select_from(ProductInferenceRequest).where(
                     ProductInferenceRequest.turn_id == turn.id,
                 ))
@@ -313,6 +355,7 @@ class ProductInferenceService:
                     status="dispatching", created_at=capture.values["created_at"],
                     next_attempt_at=(datetime.now(UTC) + timedelta(seconds=60)).isoformat(),
                     owner_pid=owner_pid, owner_started=owner_started,
+                    request_fingerprint=fingerprint,
                 ))
                 db.add(InferenceUsage(**capture.values))
             # Bot payer authority is sealed at admission; Turn and Message keep
@@ -321,6 +364,9 @@ class ProductInferenceService:
                 request, actor_id=scope.payer_id, email=payer.email,
                 organization=self.settings.moyai_customer_org_alias,
             )
+            if self.database.settings.gateway_login:
+                from .gateway_login import authorize_request
+                await authorize_request(request, self.database, scope.payer_id)
             request.headers["x-litellm-call-id"] = request_id
             request.headers["x-litellm-spend-logs-metadata"] = json.dumps({"moyai_request_id": request_id})
             capture.admission = admission
@@ -332,7 +378,7 @@ class ProductInferenceService:
             admission.monitor = asyncio.create_task(self._monitor(current))
             return admission
         except BaseException:
-            # admit() never performs HTTP. Even a lost commit acknowledgement
+            # admit() sends nothing to the model. Even a lost commit acknowledgement
             # here is known-unsent. Best-effort evidence may clear ONLY this
             # allocated request; if SQL is unavailable its barrier stays intact.
             async def cleanup() -> None:

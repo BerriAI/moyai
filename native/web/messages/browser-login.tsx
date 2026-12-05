@@ -4,6 +4,12 @@ import { Button } from "@/components/ui/button"
 export type LoginOutcome = "signed_in" | "cancelled"
 export type BrowserLoginMetadata = { kind?: string; site?: string; reason?: string; workspace_id?: string }
 
+export function browserLoginMetadata(value: { [key: string]: unknown } | undefined): BrowserLoginMetadata | undefined {
+  if (!value) return undefined
+  const text = (key: string) => typeof value[key] === "string" ? value[key] : undefined
+  return { kind: text("kind"), site: text("site"), reason: text("reason"), workspace_id: text("workspace_id") }
+}
+
 export function BrowserLoginCard({ metadata, outcome, disabled, onOpen, onAnswer }: {
   metadata?: BrowserLoginMetadata; outcome?: LoginOutcome; disabled: boolean
   onOpen: () => void; onAnswer: (outcome: LoginOutcome) => void

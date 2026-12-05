@@ -5,6 +5,7 @@ from typing import Literal
 
 from pydantic import Field, model_validator
 
+from .api_views import PendingRequests
 from .bot_contracts import BotInput, BotOutput
 from .links import LinkInput
 
@@ -52,6 +53,7 @@ class BotInboxItem(BotOutput):
     state: InboxState
     revision: int
     snoozed_until: str | None
+    pending_question: PendingRequests | None = None
 
 
 class BotInbox(BotOutput):

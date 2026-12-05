@@ -15,6 +15,7 @@ from .bot_slack_contracts import (
     BotSlackConfigure,
     BotSlackHookResponse,
     BotSlackOAuthStart,
+    BotSlackPolicySelection,
     BotSlackSetup,
     BotSlackView,
 )
@@ -75,6 +76,12 @@ def routes(runtime, actor) -> APIRouter:
     @router.post("/api/bots/{bot_id}/slack/disconnect", operation_id="disconnectBotSlack")
     async def disconnect(bot_id: str, body: BotSlackAction, user: User = Depends(actor)) -> BotSlackView:
         return await installations.disconnect(user, bot_id, body)
+
+    @router.put("/api/bots/{bot_id}/slack/policy", operation_id="selectBotSlackPolicy")
+    async def select_policy(
+        bot_id: str, body: BotSlackPolicySelection, user: User = Depends(actor),
+    ) -> BotSlackView:
+        return await installations.select_policy(user, bot_id, body)
 
     @router.get(CALLBACK, include_in_schema=False)
     async def callback(
