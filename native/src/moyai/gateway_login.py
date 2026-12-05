@@ -22,14 +22,13 @@ import httpx
 import jwt
 from app.db import database as source_io
 from app.oidc_sso import SignInRedirect
-from app.public_url import app_path, base_path, cookie_name
+from app.public_url import app_path, cookie_name
 from cryptography.fernet import InvalidToken
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import RedirectResponse
 from jwt.algorithms import ECAlgorithm
-from sqlalchemy import select
 
 from .gateway_login_models import GatewayCredential
 from .models import User
@@ -159,7 +158,7 @@ async def sign_out(database: Database, user_id: str) -> None:
         pass
 
 
-def routes(runtime: Runtime, session_cookie: str, *, enabled: bool) -> APIRouter:
+def routes(runtime: Runtime, *, enabled: bool) -> APIRouter:
     router = APIRouter()
     settings, database, security, product = runtime.settings, runtime.database, runtime.security, runtime.product
     callback_url = settings.public_url.rstrip("/") + "/auth/litellm/callback"
@@ -214,51 +213,31 @@ def routes(runtime: Runtime, session_cookie: str, *, enabled: bool) -> APIRouter
             })
         except (httpx.HTTPError, ValueError, KeyError, TypeError):
             return finished("/?signin=failed")
-        username = ("litellm:" + saved["user_id"])[:200]
+        if len(saved["user_id"]) > 255:
+            return finished("/?signin=failed")  # A product account ID is never shortened.
         identity = {"issuer": saved["issuer"], "sub": saved["user_id"], "name": saved["user_id"][:160]}
         # A gateway that states the person's role decides it at every sign-in; an older one leaves it to Moyai.
         role = saved["user_role"] and ("admin" if saved["user_role"] == "proxy_admin" else "member")
-        principal = None
         try:
-            if product is not None:
-                if len(saved["user_id"]) > 255:
-                    raise ValueError("A product account ID is never shortened.")
-                # The product owns its accounts: enroll the person there, then mirror them for this core.
-                account = await source_io(product.store_proxy.oidc_identity, "litellm", identity)
-                if role:
-                    await source_io(product.roles.follow, account, role, "LiteLLM Gateway")
-                principal = await product.identity.current(account)
+            # The product owns its accounts: enroll the person there, then mirror them for this core.
+            account = await source_io(product.store_proxy.oidc_identity, "litellm", identity)
+            if role:
+                await source_io(product.roles.follow, account, role, "LiteLLM Gateway")
+            principal = await product.identity.current(account)
             async with database.sessions.begin() as db:
-                if product is not None and principal is not None:
-                    user = await product.identity.project_native_user(db, principal)
-                else:
-                    user = await db.scalar(select(User).where(User.username == username))
-                    if user is None:
-                        user = User(username=username, display_name=saved["user_id"][:200], password="", role="member")
-                        db.add(user)
-                        await db.flush()
-                    elif not user.enabled:
-                        return finished("/?signin=failed")
-                    user.role = role or user.role
+                user = await product.identity.project_native_user(db, principal)
                 row = await db.get(GatewayCredential, user.id)
                 if row is None:
                     db.add(GatewayCredential(user_id=user.id, encrypted=security.seal(saved)))
                 else:
                     row.encrypted, row.revision = security.seal(saved), row.revision + 1
-                user_id, version = user.id, user.auth_version
+                version = user.auth_version
         except (ValueError, HTTPException):
             return finished("/?signin=failed")
         response = finished("/")
-        if product is not None and principal is not None:
-            # Signing out raises the version, which ends every product session of this person.
-            product.security.new_session(
-                response, principal.role, identity={**identity, "epoch": version}, method="litellm", oidc_bound=True,
-            )
-            return response
-        token, _csrf = security.issue_session(user_id, version)
-        response.set_cookie(
-            session_cookie, token, httponly=True, samesite="strict", secure=settings.secure_cookies,
-            max_age=7 * 86400, path=base_path(settings.public_url) or "/",
+        # Signing out raises the version, which ends every product session of this person.
+        product.security.new_session(
+            response, principal.role, identity={**identity, "epoch": version}, method="litellm", oidc_bound=True,
         )
         return response
 

@@ -2,49 +2,12 @@
 
 from __future__ import annotations
 
-import hmac
-from contextlib import asynccontextmanager
-
-import httpx
-from fastapi import HTTPException, Request
 from test_product_connections import bridge as bridge  # noqa: PLC0414 - pytest fixture re-export
 
-from moyai.api import COOKIE, create_app
 from moyai.contracts import NewSession
 from moyai.models import User, new_id
-from moyai.preferences.settings_api import routes
 from moyai.preferences.settings_models import SettingAutomation
 from moyai.security import password_hash
-
-
-@asynccontextmanager
-async def client_for(runtime, user):
-    app = create_app(runtime, run_dispatcher=False)
-    # Use the actual app mount when integrated. Before parent integration, this
-    # narrow mount applies the same native cookie/CSRF dependency.
-    if "/api/settings/skills" not in app.openapi()["paths"]:
-        async def actor(request: Request):
-            identity = runtime.security.read_session(request.cookies.get(COOKIE, ""))
-            if not identity:
-                raise HTTPException(401)
-            current = await runtime.database.user(identity["user"])
-            if current.auth_version != identity["version"]:
-                raise HTTPException(401)
-            if request.method not in {"GET", "HEAD", "OPTIONS"} and not hmac.compare_digest(
-                request.headers.get("x-moyai-csrf", ""), identity["csrf"],
-            ):
-                raise HTTPException(403)
-            return current
-        app.include_router(routes(runtime, actor))
-        # Production mounts this beside the other API routers, before the SPA
-        # fallback. This post-construction test mount must do the same.
-        app.router.routes.insert(0, app.router.routes.pop())
-    token, csrf = runtime.security.issue_session(user.id, user.auth_version)
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://testserver",
-        cookies={COOKIE: token}, headers={"X-Moyai-CSRF": csrf},
-    ) as client:
-        yield client
 
 
 async def member(runtime, *, role="member"):

@@ -378,7 +378,7 @@ def inference_models(settings: Settings) -> dict[str, Model]:
         base_url=settings.gateway_url, api_key=settings.gateway_key.get_secret_value() or "not-configured",
         max_retries=0, timeout=float(settings.model_timeout_seconds),
         http_client=DefaultAsyncHttpxClient(
-            transport=InferenceUsageTransport(require_admission=settings.product_mode == "existing"),
+            transport=InferenceUsageTransport(require_admission=True),
             headers={"Accept-Encoding": "identity"}, follow_redirects=False,
         ),
     )

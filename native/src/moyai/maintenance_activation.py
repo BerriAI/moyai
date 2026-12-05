@@ -174,7 +174,7 @@ def durable_receipt() -> ActivationReceipt | None:
     from .product_config import load_product_config
 
     config = load_product_config()
-    if config is None or config.product_mode != "existing" or not config.native_schema:
+    if config is None or not config.native_schema:
         raise ValueError("Maintenance activation requires the existing product.")
     with psycopg.connect(config.database_url, connect_timeout=5) as connection:
         connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
@@ -212,7 +212,7 @@ def verify_guard(guard: ActivationGuard) -> None:
 
     config = load_product_config()
     if (
-        config is None or config.product_mode != "existing"
+        config is None
         or config.product_schema != guard.product_schema or config.native_schema != guard.native_schema
     ):
         raise ValueError("Maintenance activation scope changed.")

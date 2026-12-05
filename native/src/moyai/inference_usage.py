@@ -558,9 +558,7 @@ class InferenceUsageTransport(httpx.AsyncBaseTransport):
         generation = request.method == "POST" and request.url.path.rstrip("/").endswith(
             ("/responses", "/responses/compact", "/chat/completions")
         )
-        required = self.require_admission or (
-            context is not None and context.database.settings.product_mode == "existing"
-        )
+        required = self.require_admission or context is not None
         if not generation:
             if required:
                 from .product_inference import InferenceAdmissionError

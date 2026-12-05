@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
-import shutil
 from dataclasses import replace
-from pathlib import Path
 from uuid import uuid4
 
 import product_database_fixtures as database_fixtures
@@ -14,21 +12,14 @@ import pytest
 import pytest_asyncio
 from fastapi import HTTPException
 from pydantic import TypeAdapter
-from pydantic_ai.capabilities import LocalWorkspace
-from pydantic_ai.durable_exec.temporal import PydanticAIPlugin
-from scenarios import integration_model
 from sqlalchemy import String, func, inspect, select, text
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import create_async_engine
-from temporalio.testing import WorkflowEnvironment
-from temporalio.worker import Replayer
-from test_delegation_temporal import dispatching
 from test_product_identity import google_cookie, request
 
 from moyai.contracts import NewMessage, NewSession, PreparedTurn
 from moyai.database import Database
-from moyai.delegation_models import DelegatedSession
 from moyai.models import Message, ProductTurnAuthority, Session, Turn, User
 from moyai.preferences.settings_runtime import SettingsSkills
 from moyai.product_identity import ProductIdentityAdapter
@@ -42,12 +33,6 @@ from moyai.product_schema import (
     migrate_product_schema,
     verify_product_schema,
 )
-from moyai.runtime import Runtime
-from moyai.storage import encrypted_converter
-from moyai.stores import NativeStores
-from moyai.worker import make_worker
-from moyai.worker_capacity import ActivityCapacity
-from moyai.workflow import TurnWorkflow
 
 pytestmark = pytest.mark.skipif(
     not os.getenv("MOYAI_TEST_POSTGRES"), reason="Set a disposable local PostgreSQL URL.",
@@ -383,66 +368,6 @@ async def test_submit_waiting_on_canonical_writer_rechecks_before_creating_work(
         if pending and not pending.done():
             pending.cancel()
             await asyncio.gather(pending, return_exceptions=True)
-
-
-async def test_product_grant_and_canonical_memory_run_in_real_temporal_and_replay(admitted_product, tmp_path):
-    """Controlled model with real PG stores/worker; not provider or actual-app proof."""
-    product = admitted_product
-    # Inject the adapter at its documented assembly boundary. This fixture only
-    # seeds canonical identity tables, not the entire historical product schema.
-    settings = product.settings.model_copy(update={"product_mode": "standalone"})
-    provision = NativeStores(settings)
-    try:
-        await provision.start(provision=True)
-    finally:
-        await provision.close()
-    runtime = Runtime(settings)
-    runtime.product_identity = ProductIdentityAdapter(
-        product.adapter.settings, product.source, schema="moyai", native_engine=runtime.database.engine,
-    )
-    runtime.database.product_identity = runtime.product_identity
-    workspace = tmp_path / "computer"
-    workspace.mkdir()
-    shutil.copytree(Path(__file__).parents[1] / "skills", workspace / "skills")
-    try:
-        await runtime.start(
-            models={"test": integration_model("tools")}, workspace=LocalWorkspace(workspace),
-            skills_directory="skills",
-        )
-        session, turn, prepared = await active_turn(product)
-        converter = encrypted_converter(runtime.security, runtime.objects)
-        environment = await WorkflowEnvironment.start_local(
-            plugins=[PydanticAIPlugin()], data_converter=converter,
-        )
-        async with environment:
-            runtime.client = environment.client
-            async with make_worker(runtime), dispatching(runtime):
-                execution = await runtime.client.start_workflow(
-                    TurnWorkflow.run, turn.id, id=turn.workflow_id, task_queue=settings.temporal_queue,
-                )
-                result = await asyncio.wait_for(execution.result(), timeout=45)
-                assert result["status"] == "completed"
-                history = await execution.fetch_history()
-            await Replayer(
-                interceptors=[ActivityCapacity()],
-                workflows=[TurnWorkflow], plugins=[PydanticAIPlugin()], data_converter=converter,
-            ).replay_workflow(history)
-        memory = await runtime.stores.memory.read(
-            prepared.scope.memory_namespace + "/main/MEMORY.md", max_chars=1000,
-        )
-        assert memory is not None
-        assert "native capability proof succeeded" in memory.content
-        assert (workspace / "proof.txt").is_file()
-        assert len(await runtime.stores.plan(session.id).get_items()) == 1
-        async with runtime.database.sessions() as db:
-            children = list(await db.scalars(select(DelegatedSession).where(DelegatedSession.parent_turn_id == turn.id)))
-        assert len(children) == 1
-        async with product.database.sessions() as db:
-            saved = await db.get(Turn, turn.id)
-            assert saved.result_accepted is True
-            assert (await db.get(ProductTurnAuthority, turn.id)).authority_version == product.principal.authority_version
-    finally:
-        await runtime.close()
 
 
 async def test_linked_provider_keeps_private_session_and_native_account(admitted_product):

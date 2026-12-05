@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import hmac
 import json
 import logging
 import re
@@ -97,12 +96,9 @@ from .product_requester import answer_actor
 from .public_path import PublicPathMiddleware
 from .pull_requests import routes as pull_request_routes
 from .runtime import Runtime
-from .security import check_password
 from .session_reads import SessionReads
-from .settings import Settings
 from .sidebar import folders_for, lock_sidebar
 from .sidebar import routes as sidebar_routes
-from .slack import dispatcher as slack_dispatcher
 from .slack import routes as slack_routes
 from .worker import dispatcher, reconcile_workflows
 from .workspace import routes as workspace_routes
@@ -178,33 +174,23 @@ def connection_view(connection: Connection) -> dict[str, Any]:
     }
 
 
-def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -> FastAPI:
-    owned = runtime is None
-    runtime = runtime or Runtime(Settings())
+def create_app(runtime: Runtime, *, run_dispatcher: bool = True) -> FastAPI:
     session_cookie = cookie_name(COOKIE, runtime.settings.public_url)
     session_reads = SessionReads(runtime)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        if owned:
-            await runtime.start()
         tasks = [
             asyncio.create_task(dispatcher(runtime)),
             asyncio.create_task(reconcile_workflows(runtime)),
         ] if run_dispatcher else []
-        if run_dispatcher and runtime.product is None and runtime.settings.slack_bot_token.get_secret_value():
-            tasks.append(asyncio.create_task(slack_dispatcher(runtime)))
-            tasks.append(asyncio.create_task(runtime.slack_activity.watch()))
         # Distributed product roles start Slack under CoordinatorHandoff.
         # The explicit loopback-only combined rehearsal owns its local product
         # store exclusively and must run the same inbox/outbox service too.
         local_slack = runtime.product_slack if (
-            run_dispatcher and runtime.product_config is not None
-            and runtime.product_config.local_rehearsal and runtime.product_config.role == "standalone"
+            run_dispatcher and runtime.product_config.local_rehearsal and runtime.product_config.role == "standalone"
         ) else None
-        local_bot_slack = runtime.bot_slack if run_dispatcher and (
-            runtime.product is None or local_slack is not None
-        ) else None
+        local_bot_slack = runtime.bot_slack if local_slack is not None else None
         try:
             if local_slack is not None:
                 local_slack.start()
@@ -225,8 +211,6 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
                 if tasks:
                     await asyncio.gather(*tasks, return_exceptions=True)
                 runtime.work_progress.clear()
-                if owned:
-                    await runtime.close()
 
     app = FastAPI(title="Moyai", lifespan=lifespan)
     app.state.runtime = runtime
@@ -253,34 +237,21 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
         )
 
     async def actor(request: Request) -> User:
-        if runtime.product_identity is not None:
-            principal = await runtime.product_identity.authenticate(
-                request, mutation=request.method not in {"GET", "HEAD", "OPTIONS"},
-            )
-            user: User | None = None
-            if request.method in {"GET", "HEAD", "OPTIONS"}:
-                async with runtime.database.sessions() as db:
-                    user = await runtime.product_identity.read_native_user(db, principal)
-            if user is None:
-                async with runtime.database.sessions.begin() as db:
-                    user = await runtime.product_identity.project_native_user(db, principal)
-            request.state.product_principal = principal
-            # Share membership reads only within this authenticated HTTP request.
-            # Live streams explicitly discard this snapshot before each recheck.
-            cast(Any, user).slack_read_cache = {}
-            await prefetch_request_audience(request, user)
-            return user
-        token = request.cookies.get(session_cookie, "")
-        identity = runtime.security.read_session(token)
-        if not identity:
-            raise HTTPException(401, "Sign in to continue.")
-        user = await runtime.database.user(identity["user"])
-        if user.auth_version != identity["version"]:
-            raise HTTPException(401, "Your session expired.")
-        if request.method not in {"GET", "HEAD", "OPTIONS"}:
-            csrf = request.headers.get("x-moyai-csrf", "")
-            if not hmac.compare_digest(csrf, identity["csrf"]):
-                raise HTTPException(403, "Refresh the page before making changes.")
+        principal = await runtime.product_identity.authenticate(
+            request, mutation=request.method not in {"GET", "HEAD", "OPTIONS"},
+        )
+        user: User | None = None
+        if request.method in {"GET", "HEAD", "OPTIONS"}:
+            async with runtime.database.sessions() as db:
+                user = await runtime.product_identity.read_native_user(db, principal)
+        if user is None:
+            async with runtime.database.sessions.begin() as db:
+                user = await runtime.product_identity.project_native_user(db, principal)
+        request.state.product_principal = principal
+        # Share membership reads only within this authenticated HTTP request.
+        # Live streams explicitly discard this snapshot before each recheck.
+        cast(Any, user).slack_read_cache = {}
+        await prefetch_request_audience(request, user)
         return user
 
     async def prefetch_request_audience(request: Request, user: User) -> None:
@@ -322,8 +293,7 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
             ))[0]
 
         async def authorize() -> None:
-            if runtime.product_identity is not None:
-                await runtime.product_identity.require_request_current(request)
+            await runtime.product_identity.require_request_current(request)
             current_user = await runtime.database.user(user.id)
             if current_user.auth_version != user.auth_version or current_user.role != user.role:
                 raise HTTPException(401, "Your account changed. Sign in again before checking the connection.")
@@ -382,13 +352,10 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
     app.include_router(workspace_routes(runtime, actor))
     app.include_router(file_preview_routes(runtime, actor))
     app.include_router(pull_request_routes(runtime, actor))
-    if runtime.product is not None:
-        from .product_auth import routes as product_auth_routes
-        app.include_router(product_auth_routes(runtime, actor))
-    gateway_sign_in = runtime.settings.gateway_login and not (
-        runtime.product is not None and runtime.product.settings.cloudflare_access_login
-    )
-    app.include_router(gateway_login.routes(runtime, session_cookie, enabled=gateway_sign_in))
+    from .product_auth import routes as product_auth_routes
+    app.include_router(product_auth_routes(runtime, actor))
+    gateway_sign_in = runtime.settings.gateway_login and not runtime.product.settings.cloudflare_access_login
+    app.include_router(gateway_login.routes(runtime, enabled=gateway_sign_in))
     if runtime.product_connections is not None:
         from .product_connections import routes as product_connection_routes
         app.include_router(product_connection_routes(runtime.product_connections, runtime=runtime))
@@ -460,7 +427,7 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
             expected = origin(runtime.settings.public_url or str(request.base_url))
             if request_origin and request_origin.rstrip("/") != expected:
                 return Response("Origin is not allowed.", status_code=403)
-        if runtime.product is not None and (
+        if (
             request.url.path not in {"/health", "/healthz"}
             and not request.url.path.startswith(("/hooks/", "/broker/native/"))
             and not public_oauth_landing(request)
@@ -532,31 +499,12 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
 
     @app.post("/api/login", operation_id="loginWithPassword")
     async def login(body: Login, request: Request, response: Response) -> LoginResult:
-        if runtime.product is not None:
-            from .product_auth import account_login, password_login
-            password = body.password.get_secret_value()
-            return LoginResult.model_validate(
-                await account_login(runtime, body.username, password, request, response) if body.username
-                else await password_login(runtime, password, request, response)
-            )
-        await runtime.database.limit_login(
-            request.client.host if request.client else "unknown", body.username
+        from .product_auth import account_login, password_login
+        password = body.password.get_secret_value()
+        return LoginResult.model_validate(
+            await account_login(runtime, body.username, password, request, response) if body.username
+            else await password_login(runtime, password, request, response)
         )
-        async with runtime.database.sessions() as db:
-            user = await db.scalar(select(User).where(User.username == body.username))
-        valid = (
-            user is not None and user.enabled
-            and await asyncio.to_thread(check_password, body.password.get_secret_value(), user.password)
-        )
-        if not valid or user is None:
-            raise HTTPException(401, "Username or password is incorrect.")
-        token, csrf = runtime.security.issue_session(user.id, user.auth_version)
-        response.set_cookie(
-            session_cookie, token, httponly=True, samesite="strict",
-            secure=runtime.settings.secure_cookies, max_age=7 * 86400,
-            path=base_path(runtime.settings.public_url) or "/",
-        )
-        return LoginResult(csrf=csrf)
 
     @app.post("/api/logout", operation_id="logout")
     async def logout(request: Request, response: Response, user: User = Depends(actor)) -> LogoutResult:
@@ -564,47 +512,34 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
             await gateway_login.sign_out(runtime.database, user.id)
             # Signing out ended this person's product authority on purpose; do not answer 401 for it.
             request.state.product_identity_grant = None
-        response.delete_cookie(runtime.product.security.session_cookie if runtime.product is not None else session_cookie,
-                               path=base_path(runtime.settings.public_url) or "/")
-        if runtime.product is not None and runtime.product.settings.cloudflare_access_login:
+        response.delete_cookie(runtime.product.security.session_cookie, path=base_path(runtime.settings.public_url) or "/")
+        if runtime.product.settings.cloudflare_access_login:
             return LogoutResult(signed_out=True, logout_url="/cdn-cgi/access/logout")
         return LogoutResult(signed_out=True)
 
     @app.get("/api/auth/config", operation_id="getAuthConfig")
     async def auth_config() -> AuthConfig:
         from .product_auth import accounts_enabled
-        product = runtime.product
+        product, access = runtime.product.settings, runtime.product.settings.cloudflare_access_login
         return AuthConfig(
-            mode="existing" if product is not None else "standalone",
-            password_enabled=accounts_enabled(runtime) if product is not None else True,
-            google_enabled=bool(product and product.settings.google_enabled()
-                                and not product.settings.cloudflare_access_login),
-            entra_enabled=bool(product and product.settings.entra_enabled() and not product.settings.cloudflare_access_login),
-            okta_enabled=bool(product and product.settings.okta_enabled()
-                              and not product.settings.cloudflare_access_login),
-            access_enabled=bool(product and product.settings.cloudflare_access_login),
+            mode="existing",
+            password_enabled=accounts_enabled(runtime),
+            google_enabled=product.google_enabled() and not access,
+            entra_enabled=product.entra_enabled() and not access,
+            okta_enabled=product.okta_enabled() and not access,
+            access_enabled=access,
             gateway_enabled=gateway_sign_in,
         )
 
     @app.get("/api/me", operation_id="getMe")
     async def me(request: Request, user: User = Depends(actor)) -> Me:
-        principal = getattr(request.state, "product_principal", None)
-        if principal is not None:
-            csrf = principal.csrf_token
-        else:
-            identity = runtime.security.read_session(request.cookies[session_cookie])
-            if identity is None:
-                raise HTTPException(401, "Your session expired.")
-            csrf = identity["csrf"]
+        principal = request.state.product_principal
         return Me(
-            user=MeUser(
-                id=user.id, name=user.display_name, role=user.role,
-                individual=principal.individual if principal is not None else True,
-            ),
-            csrf=csrf, models=runtime.settings.models,
+            user=MeUser(id=user.id, name=user.display_name, role=user.role, individual=principal.individual),
+            csrf=principal.csrf_token, models=runtime.settings.models,
             default_model=runtime.settings.default_model,
             preferences=await preferences_for_user(runtime.database, user),
-            product_mode="existing" if runtime.product_identity is not None else "standalone",
+            product_mode="existing",
         )
 
     @app.get("/api/sessions", operation_id="listSessions")
@@ -1238,8 +1173,7 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
             current = await runtime.database.user(user.id)
             if current.auth_version != user.auth_version or current.role != user.role:
                 raise HTTPException(401, "Your account changed. Sign in again.")
-            if runtime.product_identity is not None:
-                await runtime.product_identity.require_current(getattr(user, "product_grant", None))
+            await runtime.product_identity.require_current(getattr(user, "product_grant", None))
 
         client = GatewayClient(
             body.policy.gateway, body.credential.get_secret_value() or previous_key,
