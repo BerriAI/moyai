@@ -143,6 +143,40 @@ async def test_shutdown_during_existing_authorization_boundary_is_denied(broker,
         await asyncio.gather(pending, return_exceptions=True)
 
 
+async def test_shutdown_before_response_owner_starts_is_denied(broker, monkeypatch):
+    ctx = broker
+    authorizer = ctx.service.memory_review if ctx.kind == "maintenance" else ctx.service.database
+    authorize = authorizer.authorize_scope
+    shutdowns = []
+    clients = []
+    factory = ctx.service.upstream_client
+
+    async def authorized_before_shutdown(scope, **kwargs):
+        result = await authorize(scope, **kwargs)
+        if "db" not in kwargs:
+            # Queue actual shutdown before the route registers its producer.
+            # Neither task runs until the route first waits for its response.
+            shutdowns.append(asyncio.create_task(ctx.service.close()))
+        return result
+
+    def client():
+        clients.append(True)
+        return factory()
+
+    monkeypatch.setattr(authorizer, "authorize_scope", authorized_before_shutdown)
+    monkeypatch.setattr(ctx.service, "upstream_client", client)
+    try:
+        response = await asyncio.wait_for(relay(ctx), 5)
+        assert response.status_code == 409
+        assert response.headers["x-moyai-inference-denied"] == "1"
+        assert "x-moyai-memory-preempted" not in response.headers
+        assert not clients and not await inference_fixtures.requests(ctx)
+        assert INFERENCE_ACTIVITY.get() is None
+    finally:
+        await asyncio.gather(*shutdowns)
+    assert len(shutdowns) == 1 and not ctx.service.responses and not ctx.service.active
+
+
 async def test_unrelated_runtime_failure_stays_unknown_and_cannot_replay(broker):
     ctx = broker
     calls = []
@@ -177,7 +211,7 @@ async def test_closed_client_factory_does_not_mark_ambient_activity(inference):
 
 
 async def test_oversized_maintenance_reply_is_not_an_unsent_denial(maintenance, monkeypatch):
-    from moyai import product_inference_routes as routes
+    from moyai import product_inference_results as results
 
     ctx = maintenance
 
@@ -185,7 +219,7 @@ async def test_oversized_maintenance_reply_is_not_an_unsent_denial(maintenance, 
         return httpx.Response(200, stream=WireStream(b"x" * 65))
 
     await inference_fixtures.install_broker_upstream(ctx, oversized)
-    monkeypatch.setattr(routes, "MAX_MEMORY_REVIEW_RESPONSE_BYTES", 64)
+    monkeypatch.setattr(results, "MAX_MEMORY_REVIEW_RESPONSE_BYTES", 64)
     signed = memory_fixtures.signed_review(ctx, {"model": "test"})
     app = FastAPI()
     app.include_router(product_inference_routes(ctx.service))
@@ -194,3 +228,4 @@ async def test_oversized_maintenance_reply_is_not_an_unsent_denial(maintenance, 
     assert response.status_code == 502 and "x-moyai-inference-denied" not in response.headers
     row, = await inference_fixtures.requests(ctx)
     assert row.status == "unknown" and ctx.service.slots.active == 0
+    assert row.result_object is None

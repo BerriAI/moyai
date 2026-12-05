@@ -12,6 +12,18 @@ Changing account access retains existing knowledge and files; it does not
 retain permission to call a revoked account. Bot secrets remain in the existing
 credential broker and use its execution checks.
 
+When a web requester is asked one required clarification, the coordinator saves
+the question for that person and releases the execution slot after the turn
+settles. Another member's task can finish while the question remains in chat
+and **Needs you**. Chat shows up to three recent questions; older questions can
+be answered in the paginated inbox. Only the requester gets the answer controls.
+Ordinary questions and answers are part of the bot's shared conversation.
+Answering queues an attributed input using the current conversation and the
+original task's permissions. Restarting the bot makes questions from the old
+coordinator stale. Optional questions, mixed requests,
+approvals, and questions from children or Slack keep their existing controls.
+Recorded workflows from before this change keep their original waiting behavior.
+
 ## Source and ownership
 
 `BotSharedCoordinator` records the creation policy. Admission freezes

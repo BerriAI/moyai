@@ -25,9 +25,6 @@ class Settings(KubernetesSandboxConfig):
     data_dir: Path = Field(default=Path(".data"), validation_alias="DATA_DIR")
     database_url: str = Field(default="", validation_alias="MOYAI_DATABASE_URL")
     database_pool_size: int = Field(default=8, ge=1, le=256, validation_alias="MOYAI_DATABASE_POOL_SIZE")
-    product_mode: Literal["standalone", "existing"] = Field(
-        default="standalone", validation_alias="MOYAI_PRODUCT_MODE",
-    )
     database_schema: str = Field(
         default="", pattern=r"^(?:[a-z][a-z0-9_]{0,62})?$",
         validation_alias="MOYAI_NATIVE_DATABASE_SCHEMA",
@@ -37,9 +34,9 @@ class Settings(KubernetesSandboxConfig):
     )
     encryption_key: SecretStr = Field(default=SecretStr(""), validation_alias="ENCRYPTION_KEY")
     workspace_password: SecretStr = Field(default=SecretStr(""), validation_alias="WORKSPACE_PASSWORD")
-    administrator: str = Field(default="admin", validation_alias="MOYAI_ADMIN_USER")
     gateway_url: str = Field(default="", validation_alias="LITELLM_API_BASE")
     gateway_key: SecretStr = Field(default=SecretStr(""), validation_alias="LITELLM_API_KEY")
+    gateway_login: bool = Field(default=False, validation_alias="MOYAI_GATEWAY_LOGIN")
     trace_endpoint: str = Field(default="", validation_alias="LITELLM_TRACE_ENDPOINT")
     trace_api_key: SecretStr = Field(default=SecretStr(""), validation_alias="LITELLM_TRACE_API_KEY")
     trace_include_content: bool = Field(default=False, validation_alias="LITELLM_TRACE_INCLUDE_CONTENT")
@@ -66,6 +63,16 @@ class Settings(KubernetesSandboxConfig):
     worker_adoption_bridge: bool = Field(default=False, validation_alias="MOYAI_WORKER_ADOPTION_BRIDGE")
     temporal_api_key: SecretStr = Field(default=SecretStr(""), validation_alias="TEMPORAL_API_KEY")
     temporal_tls: bool = Field(default=False, validation_alias="TEMPORAL_TLS")
+    guest_execution_enabled: bool | None = Field(default=None, validation_alias="MOYAI_GUEST_EXECUTION_ENABLED")
+    guest_broker_url: str = Field(default="", validation_alias="MOYAI_GUEST_BROKER_URL")
+    guest_broker_ca: str = Field(default="", validation_alias="MOYAI_GUEST_BROKER_CA")
+    guest_temporal_admin_address: str = Field(default="", validation_alias="MOYAI_GUEST_TEMPORAL_ADMIN_ADDRESS")
+    guest_temporal_address: str = Field(default="", validation_alias="MOYAI_GUEST_TEMPORAL_ADDRESS")
+    guest_temporal_admin_key: SecretStr = Field(default=SecretStr(""), validation_alias="MOYAI_GUEST_TEMPORAL_ADMIN_KEY")
+    guest_temporal_ca: str = Field(default="", validation_alias="MOYAI_GUEST_TEMPORAL_CA")
+    guest_temporal_signing_key: SecretStr = Field(
+        default=SecretStr(""), validation_alias="MOYAI_GUEST_TEMPORAL_SIGNING_KEY",
+    )
     compress_temporal_payloads: bool = Field(
         default=False, validation_alias="MOYAI_COMPRESS_TEMPORAL_PAYLOADS",
     )
@@ -254,8 +261,8 @@ class Settings(KubernetesSandboxConfig):
     def worker_version_is_complete(self) -> Settings:
         if bool(self.worker_deployment) != bool(self.worker_build_id):
             raise ValueError("Worker deployment name and build ID must be configured together.")
-        if self.worker_adoption_bridge and (self.product_mode != "existing" or not self.worker_deployment):
-            raise ValueError("Worker adoption bridging requires an existing product and an explicit worker version.")
+        if self.worker_adoption_bridge and not self.worker_deployment:
+            raise ValueError("Worker adoption bridging requires an explicit worker version.")
         return self
 
     @property
@@ -321,9 +328,7 @@ class Settings(KubernetesSandboxConfig):
             raise ValueError("Lambda requires LAMBDA_REGION, LAMBDA_IMAGE, LAMBDA_IMAGE_VERSION and LAMBDA_CHECKPOINT_BUCKET.")
         if not self.gateway_url.strip():
             raise ValueError("Set LITELLM_API_BASE before starting an execution worker.")
-        if not self.gateway_key.get_secret_value() and not (
-            self.product_mode == "existing" and brokered
-        ):
+        if not self.gateway_key.get_secret_value() and not brokered:
             raise ValueError("Set LITELLM_API_KEY before starting an execution worker.")
         origin = urlsplit(self.gateway_url)
         if origin.username or origin.password or not (
@@ -331,4 +336,13 @@ class Settings(KubernetesSandboxConfig):
             or (origin.scheme == "http" and origin.hostname in {"localhost", "127.0.0.1", "::1"})
         ):
             raise ValueError("The model gateway must use HTTPS or an explicit loopback test endpoint.")
+
+    def uses_guest_agent(self, provider: str) -> bool:
+        """The guest broker authorizes inference against existing product accounts."""
+        return provider == "lambda"
+
+    @property
+    def guest_broker_enabled(self) -> bool:
+        """An operator refusal closes the broker; it never changes placement."""
+        return self.uses_guest_agent(self.sandbox_provider) if self.guest_execution_enabled is None else self.guest_execution_enabled
 

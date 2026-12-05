@@ -69,7 +69,7 @@ spec:
         {{- range $role, $port := dict "api" 8787 "coordinator" 8788 "broker" 8789 "worker" 8790 }}
         - name: {{ $role }}
           command: [/app/.venv/bin/python, -m, moyai.kubernetes_runtime, {{ $role }}]
-          {{- include "moyai.applicationContainer" (dict "root" $ "pullPolicy" true) | nindent 10 }}
+          {{- include "moyai.applicationContainer" (dict "root" $ "pullPolicy" true "role" $role) | nindent 10 }}
           ports: [{name: {{ $role }}, containerPort: {{ $port }}}]
           startupProbe:
             exec: {command: [/app/.venv/bin/python, -m, moyai.kubernetes_runtime, probe, {{ $role }}]}

@@ -25,6 +25,10 @@ RACY_WINDOW_NS = 1_000_000_000
 # The non-root image persists only its writable workspace and home. Root images
 # retain the original whole-filesystem delta, including system package installs.
 SCOPES = ()
+# SELinux labels belong to the current sandbox's runtime policy. Copying a
+# previous sandbox's label can violate that policy or fail with EOPNOTSUPP.
+# Other security attributes (notably file capabilities) remain portable state.
+RUNTIME_XATTRS = frozenset({'security.selinux'})
 
 
 def content_stamp(info):
@@ -112,7 +116,8 @@ def inventory(root=Path('/')):
 
 def attributes(path):
     return {key: base64.b64encode(os.getxattr(path, key, follow_symlinks=False)).decode()
-            for key in (os.listxattr(path, follow_symlinks=False) if hasattr(os, 'listxattr') else [])}
+            for key in (os.listxattr(path, follow_symlinks=False) if hasattr(os, 'listxattr') else [])
+            if key not in RUNTIME_XATTRS}
 
 
 def link_groups(root, names):
@@ -229,6 +234,11 @@ def pack(destination, *, root=Path('/'), baseline_path=BASELINE, max_bytes,
     phase_started = time.perf_counter()
     raw = baseline_path.read_bytes()
     previous = json.loads(raw)
+    # Older pinned images include runtime labels in their baseline inventory.
+    # A fresh sandbox's label alone must not turn every file into a delta.
+    for value in previous.values():
+        for key in RUNTIME_XATTRS:
+            value[5].pop(key, None)
     cache = content_cache if content_cache is not None else ContentCache()
     cache.prepare(root, baseline_path, raw, previous, started_wall_ns)
     timings['baseline_load_seconds'] = time.perf_counter() - phase_started
@@ -307,6 +317,8 @@ def pack(destination, *, root=Path('/'), baseline_path=BASELINE, max_bytes,
             # GNU tar understands these PAX attributes, including POSIX ACLs
             # and executable file capabilities installed by package managers.
             for attribute in (os.listxattr(path, follow_symlinks=False) if hasattr(os, 'listxattr') else []):
+                if attribute in RUNTIME_XATTRS:
+                    continue
                 info.pax_headers['SCHILY.xattr.' + attribute] = os.getxattr(
                     path, attribute, follow_symlinks=False).decode('utf-8', 'surrogateescape')
             if info.isfile():
@@ -374,8 +386,8 @@ def restore(archive, *, root=Path('/'), expected_sha256):
         elif target.is_dir():
             target.rmdir()  # A nonempty, unexpected directory fails closed.
     # GNU tar sets archived xattrs but does not remove attributes missing from
-    # a changed directory. Remove only attributes absent from the archive:
-    # Lambda's SELinux label cannot be removed, even by the guest's root user.
+    # a changed directory. Runtime-owned labels must survive even when absent
+    # from a new archive, or different in an archive saved by an older guest.
     for member in members:
         if not member.name.startswith('root/'):
             continue
@@ -384,10 +396,11 @@ def restore(archive, *, root=Path('/'), expected_sha256):
             raise ValueError('Archive parent escapes the filesystem')
         if target.exists() or target.is_symlink():
             for name in os.listxattr(target, follow_symlinks=False):
-                if 'SCHILY.xattr.' + name not in member.pax_headers:
+                if name not in RUNTIME_XATTRS and 'SCHILY.xattr.' + name not in member.pax_headers:
                     os.removexattr(target, name, follow_symlinks=False)
     result = subprocess.run(['tar', '--extract', '--gzip', '--file', str(archive), '--directory', str(root),
-        '--xattrs', '--xattrs-include=*', '--acls', '--numeric-owner',
+        '--xattrs', '--xattrs-include=*', '--xattrs-exclude=security.selinux', '--no-selinux',
+        '--acls', '--numeric-owner',
         '--exclude=manifest.json', '--strip-components=1'], capture_output=True)
     if result.returncode:
         raise RuntimeError('Filesystem restoration failed')
@@ -405,11 +418,12 @@ def restore(archive, *, root=Path('/'), expected_sha256):
             raise ValueError('Attribute target escapes the checkpoint filesystem')
         expected = {
             key.removeprefix('SCHILY.xattr.'): value.encode('utf-8', 'surrogateescape')
-            for key, value in member.pax_headers.items() if key.startswith('SCHILY.xattr.')
+            for key, value in member.pax_headers.items()
+            if key.startswith('SCHILY.xattr.') and key.removeprefix('SCHILY.xattr.') not in RUNTIME_XATTRS
         }
         current = os.listxattr(target, follow_symlinks=False)
         for key in current:
-            if key not in expected:
+            if key not in RUNTIME_XATTRS and key not in expected:
                 os.removexattr(target, key, follow_symlinks=False)
         for key in sorted(expected, key=lambda name: (name.startswith('security.'), name)):
             if key not in current or os.getxattr(target, key, follow_symlinks=False) != expected[key]:

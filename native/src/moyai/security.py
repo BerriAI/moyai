@@ -9,7 +9,7 @@ import secrets
 from typing import Any
 
 from cryptography.fernet import Fernet
-from itsdangerous import BadSignature, Serializer, SignatureExpired, URLSafeTimedSerializer
+from itsdangerous import Serializer, URLSafeTimedSerializer
 
 
 def password_hash(password: str) -> str:
@@ -58,18 +58,4 @@ class Security:
 
     def unseal(self, value: str) -> bytes:
         return self.cipher.decrypt(value.encode())
-
-    def issue_session(self, user_id: str, version: int) -> tuple[str, str]:
-        csrf = secrets.token_urlsafe(24)
-        token = self.signer.dumps({"user": user_id, "version": version, "csrf": csrf})
-        return token, csrf
-
-    def read_session(self, token: str) -> dict[str, Any] | None:
-        try:
-            value = self.signer.loads(token, max_age=7 * 86400)
-            if not isinstance(value, dict) or not all(key in value for key in ("user", "version", "csrf")):
-                return None
-            return value
-        except (BadSignature, SignatureExpired):
-            return None
 

@@ -16,7 +16,7 @@ import { ShareChat } from "./navigation/share-chat"
 import "./style.css"
 import "./product-shell.css"
 import { csrfToken, setCsrf } from "./api"
-import { createBotSessionMessage, getMe, listPullRequestStatuses, startGoogleSignIn, startOktaSignIn, startEntraSignIn, type Me, type PullRequestStatus } from "./generated/api"
+import { createBotSessionMessage, getMe, listPullRequestStatuses, startGoogleSignIn, startOktaSignIn, startEntraSignIn, startGatewaySignIn, type Me, type PullRequestStatus } from "./generated/api"
 import { cancelQueuedTurn, createSession, createSessionMessage, getAuthConfig, getSession, listConnections, listSessions, loginWithPassword, logout, retrySlackDelivery, steerQueuedTurn, stopSession, updateQueuedTurn, type AuthConfig, type ConnectionView } from "./generated/api"
 import { listHistorySessions, searchHistory } from "./generated/api"
 import { downloadDebugTrace } from "./debug-trace"
@@ -59,6 +59,7 @@ import { waitsBehindActive, type Session, type Message, type NewConversation } f
 import { PendingRequests } from "./messages/pending-requests"
 import { browserLoginMetadata } from "./messages/browser-login"
 import { BotPeerResponses } from "./bots/bot-peer-responses"
+import { BotQuestions, botTextReply } from "./bots/bot-questions"
 import { ProductCredentialRequest } from "./messages/product-credentials"
 import { DotFollowing, DotWelcome, usePersonalDot } from "./messages/personal-dot"
 import type { DotView } from "./generated/api"
@@ -135,10 +136,14 @@ function App() {
   const scopeKey = `${me?.user.id}:${me?.user.role}:${me?.user.individual}:${me?.csrf}`
   const personalDot = usePersonalDot(me, scopeKey, selected, setError)
   const sessionUpdates = useSessionUpdates(scopeKey)
+  // A direct session link can open a bot. Wait for its actual surface before
+  // polling personal accounts; bot members load them when they open review.
+  const watchPersonalAccounts = !botsOpen && (!selected || settingsOpen || historical
+    || (currentSession?.id === selected && currentSession.surface !== "bot"))
   const {
     sessions, folders, connections, view: listView, state: inventoryState, error: refreshError,
     refresh, forgetSession, loadMore, changeView, optimisticSession, dismissError: dismissRefreshError,
-  } = useSessionInventory(me, sessionUpdates)
+  } = useSessionInventory(me, sessionUpdates, watchPersonalAccounts)
   const routeScope = `${scopeKey}:${routeRevision}`, routeKey = `${routeScope}:${selected}`
   const originalId = historical ? decodeRoute(selected.slice(4)) : ""
   const acceptedStart = (initialConversation?.scope === scopeKey && initialConversation.value.session.id === selected)
@@ -342,6 +347,7 @@ function Login({ onLogin }: { onLogin: (me: Me) => void }) {
   return <main className="center"><section className="login" aria-labelledby="login-title">
     <h1 id="login-title">Welcome to Moyai</h1><p className="muted">Sign in to your workspace.</p>
     {!busy && !error && signInResult === "cancelled" && <p role="status">Sign-in was cancelled. You can try again.</p>}
+    {!busy && !error && signInResult === "failed" && <p role="status">Sign-in did not complete. Try again.</p>}
     {!config && !error && <p role="status">Loading sign-in options…</p>}
     {config?.google_enabled && <Button variant="outline" disabled={busy} onClick={async () => {
       setBusy(true); setError("")
@@ -358,24 +364,29 @@ function Login({ onLogin }: { onLogin: (me: Me) => void }) {
       try { const { data: result } = await startEntraSignIn({ body: { return_to: "/" } }); navigateAuth(result.url) }
       catch (reason) { setError(String(reason)); setBusy(false) }
     }}>Sign in with Microsoft</Button>}
+    {config?.gateway_enabled && <Button variant="outline" disabled={busy} onClick={async () => {
+      setBusy(true); setError("")
+      try { const { data: result } = await startGatewaySignIn(); navigateAuth(result.url) }
+      catch (reason) { setError(String(reason)); setBusy(false) }
+    }}>Login via LiteLLM Gateway</Button>}
     {config?.password_enabled && <form className="login-password" onSubmit={async event => {
       event.preventDefault(); setBusy(true); setError("")
       const form = new FormData(event.currentTarget)
       try {
         const { data: result } = await loginWithPassword({ body: {
-          ...(form.has("username") ? { username: String(form.get("username")) } : {}),
+          ...(form.get("username") ? { username: String(form.get("username")) } : {}),
           password: String(form.get("password") ?? ""),
         } })
         if (result.csrf) setCsrf(result.csrf)
         onLogin((await getMe()).data)
       } catch (reason) { setError(String(reason)) } finally { setBusy(false) }
     }}>
-      {config.mode === "standalone" && <label>Username<Input name="username" autoComplete="username" required autoFocus disabled={busy} /></label>}
-      <label>{config.mode === "existing" ? "Workspace password" : "Password"}<Input name="password" type="password" autoComplete="current-password" required autoFocus={config.mode === "existing" && !config.google_enabled && !config.okta_enabled && !config.entra_enabled} disabled={busy} /></label>
+      <label>Username<Input name="username" autoComplete="username" required={config.mode === "standalone"} autoFocus={config.mode === "standalone"} disabled={busy} placeholder={config.mode === "existing" ? "Leave blank to use the workspace password" : undefined} /></label>
+      <label>Password<Input name="password" type="password" autoComplete="current-password" required autoFocus={config.mode === "existing" && !config.google_enabled && !config.okta_enabled && !config.entra_enabled} disabled={busy} /></label>
       <Button type="submit" disabled={busy}>{busy ? "Signing in…" : "Sign in"}</Button>
     </form>}
     {config?.access_enabled && <><p>Your organization uses Cloudflare Access. Continue through your organization’s sign-in to open Moyai.</p><Button onClick={() => location.reload()}>Continue to workspace</Button></>}
-    {config && !config.password_enabled && !config.google_enabled && !config.okta_enabled && !config.entra_enabled && !config.access_enabled && <p>No sign-in method is enabled. Contact your workspace administrator.</p>}
+    {config && !config.password_enabled && !config.google_enabled && !config.okta_enabled && !config.entra_enabled && !config.access_enabled && !config.gateway_enabled && <p>No sign-in method is enabled. Contact your workspace administrator.</p>}
     {error && <p className="error" role="alert">{error}</p>}
     {!config && error && <Button variant="outline" onClick={() => setRetry(value => value + 1)}>Retry sign-in options</Button>}
   </section></main>
@@ -413,8 +424,17 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, for
   const sendBlocked = Boolean(readOnlyChat || (isBot && !botConversation?.can_send))
   const [traceBusy, setTraceBusy] = useState(false)
   const [traceError, setTraceError] = useState("")
-  const [draft, setDraft] = useState("")
-  const [answeredRequest, setAnsweredRequest] = useState<string | null>(null)
+  const [{ text: draft, replyTo: draftQuestion }, setComposerDraft] = useState<{ text: string; replyTo?: string }>({ text: "" })
+  function setDraft(text: string, pendingQuestion?: string) {
+    if (!text) lastRequest.current = null
+    setComposerDraft(previous => !text ? { text } : { text, replyTo: previous.text ? previous.replyTo : pendingQuestion })
+  }
+  const [answeredRequests, setAnsweredRequests] = useState<Set<string>>(() => new Set())
+  const currentAnswerScope = conversation.checkpoint()
+  function acceptAnswer(turnId: string) {
+    if (!currentAnswerScope()) return
+    setAnsweredRequests(previous => new Set(previous).add(turnId))
+  }
   const [swarmSpace, setSwarmSpace] = useState<boolean | null>(null)
   const [goalMode, setGoalMode] = useState(false)
   const [goalEditorOpen, setGoalEditorOpen] = useState(false)
@@ -471,7 +491,7 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, for
     composerInitialized.current = false
     lastRequest.current = null
     submitting.current = false; setSending(false)
-    setDraft(""); setAnsweredRequest(null); setEditing(null); setEditText(""); pictures.clear(); setSendingNow(new Set()); setModel(me.default_model); setSelectedAccounts([]); setWorkspaceOpen(false)
+    setDraft(""); setAnsweredRequests(new Set()); setEditing(null); setEditText(""); pictures.clear(); setSendingNow(new Set()); setModel(me.default_model); setSelectedAccounts([]); setWorkspaceOpen(false)
     setError(""); setBusy(false)
     setAccountCatalog({ scope: "", rows: [], loading: false, error: "" }); setAccountNotice(""); setSkippedAccountScope("")
     dispatchPanel({ type: "reset" })
@@ -554,7 +574,10 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, for
       setWorkspaceOpen(true)
     }
   }, [sideMode, visible, swarmSpace, active?.id, active?.status, hasWorkingSubagent, authorityKey, connectionVersion, id, workspaceOpen])
-  const requestAnswered = Boolean(active && answeredRequest === active.id)
+  const requestAnswered = Boolean(active && answeredRequests.has(active.id))
+  const botQuestions = isBot ? view?.bot_questions ?? [] : []
+  const moreBotQuestions = isBot && Boolean(view?.more_bot_questions)
+  const unansweredBotQuestions = botQuestions.filter(question => !answeredRequests.has(question.turn_id))
   const browserLoginIds = view?.pending?.calls.filter(call => call.tool_name === "request_browser_login")
     .map(call => call.tool_call_id).join(",") ?? ""
   const browserLogin = view?.pending?.calls.find(call => call.tool_name === "request_browser_login")
@@ -571,7 +594,16 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, for
       transcript.current?.querySelector(".browser-login-request")?.scrollIntoView({ block: "end" }))
     return () => cancelAnimationFrame(frame)
   }, [id, active?.id, browserLoginIds, canResolveInput, visible, requestAnswered, sideMode])
-  const answeringQuestion = Boolean(view?.session.status === "waiting" && view.can_reply_with_text && active && !requestAnswered && pictures.files.length === 0)
+  const activeQuestion = view?.session.status === "waiting" && view.can_reply_with_text && !requestAnswered ? active?.id : undefined
+  const activeRequest = Boolean(view?.pending && canResolveInput && !requestAnswered)
+  const pendingQuestion = moreBotQuestions ? undefined : unansweredBotQuestions.length
+    ? activeRequest || activeQuestion ? undefined : botTextReply(unansweredBotQuestions)
+    : activeQuestion
+  const currentQuestion = pictures.files.length ? undefined : pendingQuestion
+  // Polling may replace the pending question while the user is typing or retrying a lost response.
+  const composerQuestion = isBot && draft ? draftQuestion : currentQuestion
+  const settledQuestionDraft = Boolean(isBot && draft && draftQuestion && answeredRequests.has(draftQuestion))
+  const answeringQuestion = Boolean(composerQuestion) && !settledQuestionDraft
   useEffect(() => {
     followWork()
   }, [liveText, followWork])
@@ -609,8 +641,11 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, for
     }
   }
 
-  async function send(promptOverride?: string) {
+  async function send(promptOverride?: string, intent: "default" | "new-message" = "default") {
     if (submitting.current || goalSending.current || sendBlocked) return
+    // A card may settle the draft's original question. Keep its text until the
+    // requester explicitly queues it; never send it again or target another turn.
+    if (settledQuestionDraft && intent === "default" && !editing) return
     const input = promptOverride ?? (editing ? editText : draft)
     const prompt = !editing && goalMode && input.trim() ? `/goal --budget none ${input}` : input
     const auth = csrfToken(), current = conversation.checkpoint()
@@ -646,16 +681,19 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, for
       return
     }
     if ((!prompt.trim() && !pictures.files.length) || busy || pictures.uploading || pictures.hasErrors || accountBlocked) return
+    const replyTo = intent === "new-message" ? undefined : composerQuestion
+    if (replyTo && pictures.files.length) { setError("Remove the attachments to answer, or queue this as a separate message."); return }
+    if (intent === "new-message") setComposerDraft({ text: input })
     submitting.current = true
     setBusy(true); setSending(true); setError("")
     const attachments = pictures.readyFiles
     const body = {
       prompt, attachments: attachments.map(file => file.id),
       ...(!isBot ? {
-        model: answeringQuestion ? active?.model ?? model : model, mode,
-        connections: answeringQuestion ? active?.connections ?? sendAccounts : sendAccounts,
-        ...(answeringQuestion ? { reply_to: active?.id } : {}),
+        model: replyTo ? active?.model ?? model : model, mode,
+        connections: replyTo ? active?.connections ?? sendAccounts : sendAccounts,
       } : {}),
+      ...(replyTo ? { reply_to: replyTo } : {}),
     }
     const serialized = JSON.stringify([id, auth, body])
     if (lastRequest.current?.payload !== serialized) lastRequest.current = { payload: serialized, key: crypto.randomUUID() }
@@ -665,7 +703,7 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, for
         : await createSessionMessage({ path: { session_id: id }, body: { ...body, request_key: lastRequest.current.key } })
       if (!current()) return
       conversation.acceptMessage(turn, prompt, attachments, body.reply_to)
-      if (body.reply_to) setAnsweredRequest(body.reply_to)
+      if (body.reply_to) acceptAnswer(body.reply_to)
       setDraft(""); pictures.clear(); lastRequest.current = null
       // Admission releases the composer. Reads never turn an accepted send into a retry.
       void reloadAfterAction(body.reply_to
@@ -818,8 +856,13 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, for
           {active && ["starting", "running", "saving"].includes(active.status) && <div className="working live-action" role="status"><span className="running-dot" /><span>{active.status === "saving" ? "Saving the response…" : active.status === "starting" ? "Starting…" : reconnecting ? "Reconnecting to live progress…" : currentTool ? `${toolLabel(currentTool.name)}…` : "Working…"}</span>{!sideMode && <Button type="button" variant="ghost" size="sm" onClick={() => addTab("activity")}>Activity</Button>}</div>}
           {view.pending && active && (view.can_answer ?? (active.is_self ?? active.actor_id === me.user.id)) && <>
             {view.question_deadline && <p className="notice">Optional question. If unanswered, Moyai will continue using its judgment after {new Date(view.question_deadline).toLocaleTimeString([], { hour: "numeric", minute: "2-digit", second: "2-digit" })}.</p>}
-            <PendingRequests key={active.id} pending={view.pending} turnId={active.id} sessionId={id} submitted={requestAnswered} onAccepted={() => setAnsweredRequest(active.id)} onDone={load} onOpenComputer={() => sideMode ? sessionActions.openComputer(id) : addTab("computer")} />
+            <PendingRequests key={active.id} pending={view.pending} turnId={active.id} sessionId={id} botId={bot?.id} userId={me.user.id} submitted={requestAnswered} onAccepted={() => acceptAnswer(active.id)} onDone={load} onOpenComputer={() => sideMode ? sessionActions.openComputer(id) : addTab("computer")} />
           </>}
+          <BotQuestions questions={botQuestions} sessionId={id} botId={bot?.id} userId={me.user.id} answered={answeredRequests}
+            onAccepted={acceptAnswer} onDone={load}
+            onOpenComputer={() => sideMode ? sessionActions.openComputer(id) : addTab("computer")} />
+          {moreBotQuestions && bot && <p className="notice">More questions are waiting.{" "}
+            <a href={`#bots/${bot.id}/inbox?view=all`}>View all in Needs you</a></p>}
           {session.status === "waiting" && !view.can_answer && !view.pending && <p className="notice">Waiting for the original requester’s response. New messages will be queued.</p>}
           {isBot && <BotPeerResponses key={`${me.user.id}:${id}`} sessionId={id} />}
           {view.credential_requests?.map(request => <div className="pending" key={request.request_id}><p>This task needs organization access.</p><ProductCredentialRequest requestId={request.request_id} onResolved={load} /></div>)}
@@ -848,9 +891,19 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, for
             {notice.key === "history" && <Button type="button" size="sm" variant="ghost" disabled={historyState.loading} onClick={() => void reloadAfterAction()}>Retry history</Button>}
             <Button type="button" size="sm" variant="ghost" onClick={notice.clear}>Dismiss</Button>
           </div>)}
-          {answeringQuestion && <p className="question-reply-hint">Your reply will answer the pending question.</p>}
+          {(answeringQuestion || settledQuestionDraft) && <p className="question-reply-hint">{settledQuestionDraft
+            ? "This question was already answered. Your draft is kept; queue it as a separate message to send it."
+            : composerQuestion === pendingQuestion
+            ? "Your reply will answer the pending question."
+            : "This draft is for an earlier question. Retry that answer or queue it as a separate message."}{" "}
+            {isBot && !editing && <Button type="button" size="sm" variant="ghost" disabled={busy || sendBlocked || !draft.trim()}
+              onClick={() => void send(undefined, "new-message")}>Queue as a separate message</Button>}
+          </p>}
           {requestAnswered && <p className="question-reply-hint">Your answer was sent. You can send a follow-up.</p>}
-          {session.status === "waiting" && view.can_answer && !answeringQuestion && !requestAnswered && <p className="notice">Resolve the requests above to continue. New messages will be queued.</p>}
+          {unansweredBotQuestions.length > 0 && !answeringQuestion && !settledQuestionDraft && <p className="notice">Answer the questions above. New messages will be queued separately.</p>}
+          {session.status === "waiting" && view.can_answer && !answeringQuestion && !settledQuestionDraft && !requestAnswered && <p className="notice">{isBot && pendingQuestion && draft
+            ? "This draft will be queued as a separate message. You can answer the question above."
+            : "Resolve the requests above to continue. New messages will be queued."}</p>}
           {queued.length > 0 && <div className="queued-messages" aria-label="Queued messages">{queued.map(message => <div className="queued-message" key={message.id}>
             <span><small>Queued after the current task</small><span>{message.content ? message.source === "slack" ? <SlackMessage content={message.content} mentions={message.slack_mentions} /> : <SkillMessage content={message.content} /> : "File message"}</span></span>
             {!isBot && !readOnlyChat && <><Button type="button" size="sm" variant="ghost" disabled={busy || Boolean(editing)} onClick={() => void sendNow(message.turn_id)}>Send now</Button>
@@ -869,9 +922,9 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, for
           <div className="composer">
             <div className="composer-entry">
               <AttachmentPreviews files={editing ? editing.attachments ?? [] : pictures.files} remove={editing || busy ? undefined : pictures.remove} retry={editing || busy ? undefined : pictures.retry} draft />
-              <SkillComposer ref={composerInput} focusRequest={composerFocus} suggestions={!isBot} allowGoals={!session.chat_role} onGoalSelect={editing || isBot || session.chat_role ? undefined : () => { setGoalMode(true); setDraft("") }} value={editing ? editText : draft} onChange={editing ? setEditText : setDraft} onSend={prompt => void send(prompt)} shared={session.visibility !== "private"} sessionId={id} disabled={busy || sendBlocked} placeholder={goalMode && !editing ? view.goal ? "Describe a goal to replace the current one…" : "Describe a goal to keep pursuing…" : answeringQuestion ? "Type your answer to the pending question…" : bot ? `Message ${bot.name}…` : "Ask Moyai to help with your work…"} onPaste={editing || sendBlocked ? undefined : pictures.paste} />
+              <SkillComposer ref={composerInput} focusRequest={composerFocus} suggestions={!isBot} allowGoals={!session.chat_role} onGoalSelect={editing || isBot || session.chat_role ? undefined : () => { setGoalMode(true); setDraft("") }} value={editing ? editText : draft} onChange={editing ? setEditText : text => setDraft(text, isBot ? currentQuestion : undefined)} onSend={prompt => void send(prompt)} shared={session.visibility !== "private"} sessionId={id} disabled={busy || sendBlocked} placeholder={goalMode && !editing ? view.goal ? "Describe a goal to replace the current one…" : "Describe a goal to keep pursuing…" : answeringQuestion ? "Type your answer to the pending question…" : bot ? `Message ${bot.name}…` : "Ask Moyai to help with your work…"} onPaste={editing || sendBlocked ? undefined : pictures.paste} />
               <div className="send-actions">
-                <Button type="submit" size={editing ? "sm" : "icon"} aria-label={editing ? "Save queued message" : answeringQuestion ? "Answer question" : "Send message"} disabled={(editing ? !editText.trim() : !draft.trim() && (goalMode || !pictures.files.length)) || busy || sendBlocked || (!editing && (pictures.uploading || pictures.hasErrors || accountBlocked))}>{editing ? <><Check className="composer-save-icon" /><span className="composer-optional-label">Save message</span></> : <Send size={16} />}</Button>
+                <Button type="submit" size={editing ? "sm" : "icon"} aria-label={editing ? "Save queued message" : answeringQuestion ? "Answer question" : "Send message"} disabled={(editing ? !editText.trim() : !draft.trim() && (goalMode || !pictures.files.length)) || busy || sendBlocked || (!editing && (settledQuestionDraft || pictures.uploading || pictures.hasErrors || accountBlocked))}>{editing ? <><Check className="composer-save-icon" /><span className="composer-optional-label">Save message</span></> : <Send size={16} />}</Button>
               </div>
             </div>
             <div className="composer-actions">

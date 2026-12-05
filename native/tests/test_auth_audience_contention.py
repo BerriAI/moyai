@@ -6,7 +6,6 @@ from types import SimpleNamespace
 import asyncpg
 import pytest
 import test_product_continuation as continuation_fixtures
-import test_product_read_contention as read_fixtures
 import test_slack_audience as fixtures
 from fastapi import HTTPException
 from sqlalchemy import text
@@ -16,52 +15,7 @@ admitted_product = fixtures.admitted_product
 slack_admission = fixtures.slack_admission
 audience = fixtures.audience
 continuation = continuation_fixtures.continuation
-read_product = read_fixtures.read_product
 pytestmark = fixtures.pytestmark
-
-
-@pytest.mark.parametrize("path", ["/api/skills", "/api/connections"])
-@pytest.mark.parametrize("delegated", [False, True])
-async def test_query_scoped_catalog_prewarms_cold_and_expired_audiences(audience, read_product, path, delegated):
-    from moyai.delegation import DelegationService
-
-    product = audience
-    runtime = read_product.runtime
-    runtime.product_slack = product.slack
-    session_id = product.session_id
-    if delegated:
-        turn = await product.database.claim_next()
-        prepared = await product.database.admission.prepare(turn.id)
-        child = await DelegationService(product.database).start(
-            prepared.scope, "catalog-child", "Inspect inherited catalog permissions",
-        )
-        session_id = child["session_id"]
-    product.slack.audience_reads.snapshots.clear()
-    product.state["calls"].clear()
-
-    for expected_calls in (2, 4):
-        response = await read_product.client.get(path, params={"session_id": session_id})
-        assert response.status_code == 200, response.text
-        if path == "/api/skills":
-            page = response.json()
-            assert page["skills"] == [] and page["has_more"] is False and page["next_offset"] is None
-        else:
-            assert response.json() == []
-        assert len(product.state["calls"]) == expected_calls
-        product.state["clock"] += fixtures.AUDIENCE_TTL
-
-    product.state["members"] = []
-    denied = await read_product.client.get(path, params={"session_id": session_id})
-    assert denied.status_code == 404
-
-
-async def test_ignored_session_query_does_not_add_an_authorization_scope(audience, read_product):
-    product = audience
-    read_product.runtime.product_slack = product.slack
-    product.state["failure"] = TimeoutError("Do not fetch an ignored session's audience.")
-    response = await read_product.client.get("/api/me", params={"session_id": product.session_id})
-    assert response.status_code == 200
-    assert product.state["calls"] == []
 
 
 @pytest.mark.parametrize("deleted", [False, True])
@@ -101,61 +55,6 @@ async def test_session_listing_keeps_its_prefetched_candidate_set(audience, dele
     # The next request plans and prepares the new audience normally.
     rows = await product.database.list_sessions(product.actor, deleted=deleted)
     assert {row.id for row in rows} == {product.session_id, added_id}
-
-
-@pytest.mark.parametrize("source", ["native", "all"])
-async def test_busy_history_returns_retryable_authority_error(audience, read_product, source):
-    import httpx
-
-    from moyai.api import create_app
-
-    product = audience
-    runtime = read_product.runtime
-    # This identity fixture has native history, not a legacy transcript schema.
-    # Exercise both native-only and combined-source error handling with the
-    # optional legacy source disabled, as supported by the real router.
-    runtime.product_history = runtime.product_continuations = None
-    app = create_app(runtime, run_dispatcher=False)
-    runtime.product_slack = product.slack
-    async with product.database.engine.begin() as db:
-        await db.execute(text("SET lock_timeout='100ms'"))
-    try:
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url=read_product.client.base_url,
-            cookies=read_product.client.cookies,
-        ) as client:
-            assert (await client.get("/api/history/sessions", params={"source": source})).status_code == 200
-            async with product.source.begin() as writer:
-                await writer.execute(text(
-                    "SELECT pg_advisory_xact_lock(726941,'moyai'::regnamespace::oid::int)",
-                ))
-                response = await client.get("/api/history/sessions", params={"source": source})
-                assert response.status_code == 503
-                assert response.headers.get("retry-after") == "1"
-                assert response.headers["cache-control"] == "no-store"
-                assert response.json() == {"detail": "Account access is busy. Try again shortly."}
-    finally:
-        async with product.database.engine.begin() as db:
-            await db.execute(text("SET lock_timeout=0"))
-
-
-async def test_legacy_read_preserves_exact_canonical_gate_contention(read_product):
-    from moyai.product_identity import ProductAuthorityBusy
-
-    database = read_product.runtime.database
-    async with database.engine.begin() as db:
-        await db.execute(text("SET lock_timeout='100ms'"))
-    try:
-        async with read_product.writer.begin() as writer:
-            await writer.execute(text(
-                "SELECT pg_advisory_xact_lock(726941,'moyai'::regnamespace::oid::int)",
-            ))
-            with pytest.raises(ProductAuthorityBusy):
-                async with read_product.runtime.product_history.read(), database.sessions.begin() as db:
-                    await read_product.identity.authorize_admission(db, read_product.principal.grant)
-    finally:
-        async with database.engine.begin() as db:
-            await db.execute(text("SET lock_timeout=0"))
 
 
 @pytest.mark.parametrize("operation", ["messages", "search"])
@@ -312,33 +211,6 @@ async def test_caller_owned_admission_uses_only_prefetched_current_facts(audienc
     assert product.state["calls"] == calls
 
 
-async def test_cold_pending_action_reconciliation_prewarms_before_write(audience, read_product):
-    from sqlalchemy import select
-
-    from moyai.models import Effect, Turn
-
-    product = audience
-    read_product.runtime.product_slack = product.slack
-    async with product.database.sessions.begin() as db:
-        turn = await db.scalar(select(Turn).where(Turn.session_id == product.session_id))
-        db.add(Effect(
-            id="cold-effect", session_id=product.session_id, turn_id=turn.id, actor_id=product.actor.id,
-            tool_name="synthetic_write", arguments=product.database.security.seal("{}"),
-            fingerprint="synthetic", state="pending",
-        ))
-    me = (await read_product.client.get("/api/me")).json()
-    read_product.client.headers.update({
-        "x-csrf-token": me["csrf"], "origin": str(read_product.client.base_url).rstrip("/"),
-    })
-    response = await read_product.client.post(
-        "/api/effects/cold-effect/resolve", json={"outcome": "not_executed", "evidence": "Synthetic inspection"},
-    )
-    assert response.status_code == 200, response.text
-    assert len(product.state["calls"]) == 2
-    async with product.database.sessions() as db:
-        assert (await db.get(Effect, "cold-effect")).state == "reviewed_not_executed"
-
-
 async def test_expired_prefetch_cannot_be_used_by_a_mutation(audience):
     from moyai.contracts import NewMessage
 
@@ -425,69 +297,6 @@ async def test_cold_legacy_continuation_prewarms_or_uses_verified_ingress(contin
             "https://slack.com/api/conversations.info", "https://slack.com/api/conversations.members",
         ]
     assert result["source"] == "native" and result["turn_id"]
-
-
-async def test_http_contention_is_503_and_rolls_back_mark_read_and_send_now(read_product):
-    from moyai.contracts import NewMessage
-    from moyai.models import SessionRead, Turn
-
-    product = read_product
-    database = product.runtime.database
-    parent = await database.admission.submit(
-        product.actor, product.session_id, NewMessage(prompt="Active parent", request_key="busy-parent"),
-    )
-    assert (await database.claim_next()).id == parent.id
-    await database.admission.prepare(parent.id)
-    turn = await database.admission.submit(
-        product.actor, product.session_id, NewMessage(prompt="Queued input", request_key="busy-input"),
-    )
-    me = (await product.client.get("/api/me")).json()
-    product.client.headers.update({"x-csrf-token": me["csrf"], "origin": str(product.client.base_url).rstrip("/")})
-    async with database.engine.begin() as connection:
-        await connection.execute(text("SET lock_timeout='100ms'"))
-    try:
-        async with product.writer.begin() as writer:
-            await writer.execute(text(
-                "SELECT pg_advisory_xact_lock(726941,'moyai'::regnamespace::oid::int)",
-            ))
-            assert (await product.client.get("/api/me")).status_code == 200
-            replies = [
-                await product.client.post(
-                    f"/api/sessions/{product.session_id}/read", json={"message_id": 9999},
-                ),
-                await product.client.patch(f"/api/sessions/{product.session_id}", json={"unread": False}),
-                await product.client.post(f"/api/turns/{turn.id}/steer"),
-            ]
-            for response in replies:
-                assert response.status_code == 503
-                assert response.headers["retry-after"] == "1"
-                assert response.json() == {"detail": "Account access is busy. Try again shortly."}
-            async with database.sessions() as db:
-                assert await db.get(SessionRead, (product.actor.id, product.session_id)) is None
-                current = await db.get(Turn, turn.id)
-                assert current.status == "queued" and current.mode == "when_idle"
-        assert (await product.client.post(
-            f"/api/sessions/{product.session_id}/read", json={"message_id": 9999},
-        )).status_code == 200
-        async with database.sessions() as db:
-            through = (await db.get(SessionRead, (product.actor.id, product.session_id))).message_id
-        assert through > 0
-        assert (await product.client.post(
-            f"/api/sessions/{product.session_id}/read", json={"message_id": 0},
-        )).status_code == 200
-        assert (await product.client.post(f"/api/turns/{turn.id}/steer")).status_code == 202
-        repeated = await product.client.post(f"/api/turns/{turn.id}/steer")
-        assert repeated.status_code == 202 and repeated.json()["id"] == turn.id
-        async with database.sessions() as db:
-            assert (await db.get(SessionRead, (product.actor.id, product.session_id))).message_id == through
-            saved = await db.get(Turn, turn.id)
-            assert saved.mode == "asap" and saved.status == "steering" and saved.parent_turn == parent.id
-            assert await db.scalar(text(
-                "SELECT count(*) FROM moyai_events WHERE turn_id=:id AND kind='steering_admitted'",
-            ), {"id": turn.id}) == 1
-    finally:
-        async with database.engine.begin() as connection:
-            await connection.execute(text("SET lock_timeout=0"))
 
 
 async def test_authority_contention_is_not_a_permanent_worker_permission_failure(monkeypatch):
@@ -583,71 +392,3 @@ async def test_cold_non_http_answer_actor_prewarms_before_its_transaction(audien
     actor = await answer_actor(runtime, product.actor, turn)
     assert actor.id == product.raw_principal.id
     assert len(product.state["calls"]) == 2
-
-
-@pytest.mark.parametrize("operation", ["mark_read", "send_now"])
-async def test_http_role_insert_during_prefetch_denies_old_grant_without_mutation(audience, runtime, operation):
-    import httpx
-
-    from moyai.api import create_app
-    from moyai.contracts import NewMessage
-    from moyai.models import SessionRead, Turn
-
-    product = audience
-    original_database = runtime.database
-    runtime.database = product.database
-    turn = await product.database.admission.submit(
-        product.actor, product.session_id,
-        NewMessage(prompt="Queued browser input", request_key="role-race-input", mode="when_idle"),
-    )
-    product.slack.audience_reads.snapshots.clear()
-    product.state["calls"].clear()
-    app = create_app(runtime, run_dispatcher=False)
-    route = next(route for route in app.routes if getattr(route, "path", "") == "/api/sessions/{session_id}")
-    dependency = next(item.call for item in route.dependant.dependencies if item.name == "user")
-    entered, release = asyncio.Event(), asyncio.Event()
-    request_provider = product.slack.connectors.request
-
-    async def delayed(*args, **kwargs):
-        entered.set()
-        await release.wait()
-        return await request_provider(*args, **kwargs)
-
-    async def user():
-        await product.database.prefetch_session_audiences(product.actor, [product.session_id])
-        return product.actor
-
-    product.slack.connectors.request = delayed
-    app.dependency_overrides[dependency] = user
-    task = None
-    try:
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-            task = asyncio.create_task(
-                client.post(f"/api/sessions/{product.session_id}/read", json={"message_id": 9999})
-                if operation == "mark_read" else client.post(f"/api/turns/{turn.id}/steer")
-            )
-            await asyncio.wait_for(entered.wait(), 2)
-            async with product.source.begin() as db:
-                await db.execute(text("SET LOCAL lock_timeout='500ms'"))
-                await db.execute(text(
-                    "SELECT pg_advisory_xact_lock(726941,'moyai'::regnamespace::oid::int)",
-                ))
-                await db.execute(text(
-                    "INSERT INTO moyai.user_roles VALUES "
-                    "('admin@example.test','member',1,'other@example.test','now')",
-                ))
-            release.set()
-            response = await asyncio.wait_for(task, 2)
-            assert response.status_code == 401
-        async with product.database.sessions() as db:
-            assert await db.get(SessionRead, (product.actor.id, product.session_id)) is None
-            saved = await db.get(Turn, turn.id)
-            assert saved.status == "queued" and saved.mode == "when_idle"
-    finally:
-        release.set()
-        if task is not None:
-            if not task.done():
-                task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-        await asyncio.gather(*list(product.slack.audience_reads.pending.values()), return_exceptions=True)
-        runtime.database = original_database

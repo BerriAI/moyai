@@ -15,8 +15,10 @@ from fastapi import HTTPException
 from pydantic import TypeAdapter
 from sqlalchemy import and_, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import load_only
 
 from .bot_authority import (
+    BotConnectionAuthority,
     BotConversationScope,
     BotExecutionAuthority,
     BotMemoryScope,
@@ -117,7 +119,7 @@ class BotExecution:
         """Publish the input receipt, native turn and authority in one transaction."""
         body.validate_event(actor.id)
         async with self.database._admission_session(None) as db:
-            admitted = await self.admit(db, actor, bot_id, body, session_id=session_id)
+            admitted = await self.admit(db, actor, bot_id, body, session_id=session_id, received_at=received_at)
             if isinstance(admitted, Turn):
                 return admitted
             return await self.database.admission.submit(
@@ -260,13 +262,13 @@ class BotExecution:
 
     async def admit(
         self, db: AsyncSession, actor: User, bot_id: str, body: NewMessage, *,
-        session_id: str | None = None, automation_generated: bool = False,
+        session_id: str | None = None, automation_generated: bool = False, received_at: str | None = None,
     ) -> AdmittedBotInput | Turn:
         """Called inside the existing turn admission transaction, never after it."""
         if body.connections or body.model is not None or body.source != {"kind": "web"}:
             raise HTTPException(422, "Bot accounts, models, and message provenance are assigned by the server.")
-        if body.reply_to is not None:
-            raise HTTPException(409, "Answer the bot's pending question through its question controls.")
+        if body.reply_to is not None and (automation_generated or body.attachments):
+            raise HTTPException(409, "Answer the bot's question with text or use its question controls.")
         await self.database.bots._actor(db, actor)
         authorized = await db.scalar(update(User).where(
             User.id == actor.id, User.enabled.is_(True), User.auth_version == actor.auth_version,
@@ -297,6 +299,33 @@ class BotExecution:
             ):
                 raise HTTPException(409, "This bot request identity belongs to another conversation.")
             return turn
+        if body.reply_to is not None:
+            # Recover accepted replies before current-chat admission. _resume
+            # rechecks the original grant and live bot authority for fresh answers.
+            from .product_requester import original_requester
+            from .questions import pending_questions, text_results
+
+            previous = await db.get(Turn, body.reply_to)
+            link = await db.get(BotSession, previous.session_id) if previous else None
+            if (
+                previous is None or link is None or link.bot_id != bot.id
+                or link.role not in {"coordinator", "child"}
+                or (previous.session_id != session_id if session_id else link.role != "coordinator")
+            ):
+                raise HTTPException(409, "That question is no longer available in this bot chat.")
+            await self.database.allowed_session(db, previous.session_id, actor, access="contributor")
+            if link.role == "child":
+                await self.require_child(db, link)
+            requester = await original_requester(self.database, db, actor, previous)
+            if previous.status == "waiting" and bot.state != "active":
+                raise HTTPException(409, "Resume this bot before answering its question.")
+            pending = pending_questions(self.database, previous)
+            if pending is None:
+                raise HTTPException(409, "This bot request has no pending question.")
+            return await self.database._resume(
+                requester, previous.session_id, previous.id, body.request_key, text_results(pending, body.prompt),
+                fingerprint, transaction=db, reply=body, received_at=received_at,
+            )
         if bot.state != "active":
             raise HTTPException(409, "Resume this bot before sending a message.")
         session = await self.coordinator(db, actor, bot)
@@ -318,6 +347,14 @@ class BotExecution:
             await self.require_child(db, link)
         return await self.capture(db, actor, bot, session, body, source=source, fingerprint=fingerprint)
 
+    async def _check_budget(self, db: AsyncSession, bot_id: str) -> None:
+        from .bot_usage import BotBudgetReached, BotUsageService
+
+        try:
+            await BotUsageService(self.database).check(db, bot_id)
+        except BotBudgetReached as error:
+            raise HTTPException(409, str(error)) from None
+
     async def capture(
         self, db: AsyncSession, actor: User, bot: Bot, session: Session, body: NewMessage, *,
         source: Literal["web", "slack", "automation", "peer", "promise"], fingerprint: str,
@@ -325,12 +362,7 @@ class BotExecution:
         promise: BotPromiseSource | None = None, ceiling: BotExecutionAuthority | None = None,
     ) -> AdmittedBotInput:
         """Capture bot configuration and grants after the adapter admits its source."""
-        from .bot_usage import BotBudgetReached, BotUsageService
-
-        try:
-            await BotUsageService(self.database).check(db, bot.id)
-        except BotBudgetReached as error:
-            raise HTTPException(409, str(error)) from None
+        await self._check_budget(db, bot.id)
         state = await db.get(BotRuntimeState, bot.id)
         link = await db.get(BotSession, session.id)
         if state is None or link is None or link.bot_id != bot.id or link.generation != state.generation:
@@ -427,14 +459,25 @@ class BotExecution:
                 ))
 
     async def continuation(
-        self, db: AsyncSession, previous: Turn, session: Session, *, source: Literal["approval", "delegation"],
-        request_key: str, fingerprint: str,
+        self, db: AsyncSession, previous: Turn, session: Session, *, source: Literal["approval", "delegation", "answer", "account_consent"],
+        request_key: str, fingerprint: str, approved_resource: BotConnectionAuthority | None = None,
     ) -> AdmittedBotInput | None:
         """Copy bounded authority with explicit parent provenance in the caller's transaction."""
         original = await self.authorize(db, previous, lock=True)
         if original is None:
             return None
         authority, grants = original
+        if (source == "account_consent") != (approved_resource is not None):
+            raise PermissionError("Account continuation requires exactly one reviewed grant.")
+        if approved_resource is not None:
+            resolved = await self.database.bot_resources.resolve(db, authority.bot_id, [approved_resource])
+            if (authority.slack or authority.peer or authority.promise or resolved[0].giver_id != previous.actor_id
+                    or not resolved[0].grant.read_only or approved_resource in authority.resources):
+                raise PermissionError("Account consent requires the original web requester's private read grant.")
+            authority = replace(authority, resources=[*authority.resources, approved_resource])
+            grants = [*grants, resolved[0].grant]
+        if source in {"account_consent", "answer"}:
+            await self._check_budget(db, authority.bot_id)
         binding = await db.get(BotTurnAuthority, previous.id)
         parent = await db.get(BotSession, previous.session_id)
         assert binding is not None and parent is not None
@@ -464,7 +507,9 @@ class BotExecution:
     async def saved(self, db: AsyncSession, turn: Turn) -> BotExecutionAuthority | None:
         link = await db.get(BotSession, turn.session_id, populate_existing=True)
         binding = await db.get(BotTurnAuthority, turn.id, populate_existing=True)
-        session = await db.get(Session, turn.session_id, populate_existing=True)
+        session = (await db.execute(select(
+            Session.surface, Session.owner_id, Session.visibility, Session.deleted, Session.archived,
+        ).where(Session.id == turn.session_id))).one_or_none()
         if link is None:
             if binding is not None or (session is not None and session.surface == "bot"):
                 raise PermissionError("Bot authority requires persistent session ownership.")
@@ -522,11 +567,17 @@ class BotExecution:
             from .bot_peer_execution import validate_source
             await validate_source(self.database, db, turn, authority, receipt, link)
         else:
-            parent = await db.get(Turn, receipt.parent_turn_id) if receipt.parent_turn_id else None
+            parent = await db.get(Turn, receipt.parent_turn_id, options=[
+                load_only(Turn.id, Turn.session_id, Turn.actor_id, Turn.status),
+            ]) if receipt.parent_turn_id else None
             parent_binding = await db.get(BotTurnAuthority, parent.id) if parent else None
             if parent is None or parent_binding is None or parent.actor_id != turn.actor_id:
                 raise PermissionError("A bot continuation requires its original parent.")
             parent_authority = AUTHORITY.validate_json(self.database.security.unseal(parent_binding.authority))
+            if receipt.source == "account_consent":
+                from .bot_account_decisions import saved_grant
+                approved = await saved_grant(self.database, db, turn, parent, receipt)
+                parent_authority = replace(parent_authority, resources=[*parent_authority.resources, approved])
             if (
                 replace(parent_authority, input_id=authority.input_id) != authority
                 or self.database.security.unseal(parent_binding.instructions)
@@ -536,6 +587,11 @@ class BotExecution:
             if receipt.source == "approval":
                 if parent.session_id != turn.session_id or parent.status != "resumed" or not turn.deferred_results:
                     raise PermissionError("The bot approval has no resumed parent.")
+            elif receipt.source in {"answer", "account_consent"}:
+                from .bot_questions import saved_answer
+                if receipt.fingerprint != turn.request_fingerprint:
+                    raise PermissionError("The bot answer receipt changed.")
+                await saved_answer(db, turn, parent)
             elif receipt.source == "delegation":
                 from .delegation_models import DelegatedSession
                 delegated = await db.get(DelegatedSession, turn.session_id)

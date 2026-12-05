@@ -68,7 +68,7 @@ async def product_database_state(tmp_path, *, template="template0", initialize_l
                 ), {"id": user_id})
         settings = Settings(
             _env_file=None, data_dir=tmp_path / "never-bootstrap", database_url=url,
-            database_schema=schema, product_mode="existing", native_schema_mode="verify",
+            database_schema=schema, native_schema_mode="verify",
             encryption_key="synthetic-native-authority-key-no-production", default_model="test",
             workspace_password="must-not-bootstrap-an-admin",
         )

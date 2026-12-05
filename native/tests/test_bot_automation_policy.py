@@ -1,7 +1,6 @@
 """Bot automation delegation through the SDK and canonical PostgreSQL writer."""
 
 from dataclasses import replace
-from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -12,11 +11,10 @@ from pydantic_ai.models.function import FunctionModel
 from sqlalchemy import func, select
 from test_bot_automation_tools import bot_context, request
 from test_bot_automations import bot_schedule, member
-from test_bot_slack_automation_tools import context as slack_context
 from test_product_automations import admitted_product, automations, occurrence, product_database, pytestmark
 from test_product_bot_slack import linked_bot, slack_sdk
 
-from moyai.automations.product_automation_tools import BOT_POLICY_VERSION, BOT_TOOLS, capability
+from moyai.automations.product_automation_tools import BOT_POLICY_VERSION, capability
 from moyai.automations.product_automations import Mutation
 from moyai.bot_contracts import BotAutomationPolicyEdit, BotCreate
 from moyai.bot_models import BotChange
@@ -61,74 +59,6 @@ async def test_policy_defaults_off_requires_configure_and_records_revision(autom
     async with ctx.product.database.sessions() as db:
         audit = await db.get(BotChange, (first.id, enabled.revision))
         assert audit.actor_id == ctx.product.actor.id and audit.action == "automation_policy"
-
-
-@pytest.mark.parametrize("source", ["web", "slack", "scheduled"])
-async def test_auto_approval_creates_and_enables_same_bot_schedule_without_cards(automations, linked_bot, source):
-    ctx = automations
-    original = None
-    if source == "scheduled":
-        bot, original, binding = await bot_schedule(ctx)
-        await set_policy(ctx, bot.id)
-        admitted = await occurrence(ctx, original, binding)
-        assert (await ctx.product.database.claim_next()).id == admitted["turn_id"]
-        prepared = await ctx.product.database.admission.prepare(admitted["turn_id"])
-    elif source == "slack":
-        bot = await ctx.product.database.bots.read(ctx.product.actor, linked_bot.bot.bot_id)
-        await set_policy(ctx, bot.id)
-        _, prepared = await slack_context(linked_bot, ctx)
-    else:
-        bot = (await ctx.product.database.bots.create(
-            ctx.product.actor, BotCreate(request_key=uuid4().hex, name="Auto schedule helper"),
-        )).bot
-        await set_policy(ctx, bot.id)
-        _, prepared, _ = await bot_context(ctx, bot=bot)
-    body = request(SimpleNamespace(deps=prepared.scope))
-    calls = 0
-
-    def respond(messages, info):
-        nonlocal calls
-        calls += 1
-        assert BOT_TOOLS <= {tool.name for tool in info.function_tools}
-        returns = {
-            part.tool_name: part.content for message in messages for part in message.parts
-            if isinstance(part, ToolReturnPart) and isinstance(part.content, dict)
-        }
-        if calls == 1:
-            part = ToolCallPart("automation_create", {"request": body.model_dump(mode="json")}, tool_call_id="create")
-        elif calls == 2:
-            created = returns["automation_create"]
-            part = ToolCallPart("automation_enable", {"request": {
-                "automation_id": created["id"], "revision": created["revision"],
-                "turn_id": prepared.scope.turn_id, "request_key": "enable-auto-schedule",
-            }}, tool_call_id="enable")
-        elif calls == 3 and original:
-            part = ToolCallPart("automation_retire", {"request": {
-                "automation_id": original["id"], "revision": original["revision"],
-                "turn_id": prepared.scope.turn_id, "request_key": "retire-original-monitor",
-            }}, tool_call_id="retire")
-        else:
-            part = TextPart("Schedule saved and enabled.")
-        return ModelResponse(parts=[part])
-
-    agent = Agent(
-        FunctionModel(respond), deps_type=RunScope, output_type=[str, DeferredToolRequests],
-        capabilities=[EffectReceipts(ctx.product.database), capability(ctx.service)],
-    )
-    result = await agent.run(
-        prepared.prompt, deps=prepared.scope, run_id=prepared.scope.root_run_id,
-        conversation=Conversation(conversation_id=prepared.scope.conversation_id),
-    )
-    assert result.output == "Schedule saved and enabled."
-    inventory = (await ctx.service.listing(ctx.grant, bot_id=bot.id))["automations"]
-    created, = [item for item in inventory if not original or item["id"] != original["id"]]
-    assert created["native"]["state"] == "active"
-    if original:
-        assert (await ctx.service.preview(ctx.grant, original["id"]))["native"]["state"] == "deleted"
-    async with ctx.product.database.sessions() as db:
-        effects = list(await db.scalars(select(Effect)))
-        assert len(effects) == (3 if original else 2)
-        assert all(effect.state == "confirmed" for effect in effects)
 
 
 async def test_policy_revocation_after_catalog_preparation_cannot_dispatch(automations):

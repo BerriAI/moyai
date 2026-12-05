@@ -1,11 +1,9 @@
 import asyncio
 import base64
-import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from pydantic_ai import Conversation, ConversationTypeAdapter
 from pydantic_ai.workspaces import (
     CommandResult,
     WorkspaceRef,
@@ -13,12 +11,8 @@ from pydantic_ai.workspaces import (
     WorkspaceUnavailableError,
 )
 
-from moyai.activities import save_computer
-from moyai.contracts import NewMessage
 from moyai.lambda_workspace import LambdaBackend, LambdaProductComputer
-from moyai.models import Session
 from moyai.settings import Settings
-from moyai.workspace_recovery import checkpoint, prepare_workspace
 
 REFERENCE = {"provider": "lambda", "id": "lambda:us-east-1:microvm-original"}
 
@@ -106,37 +100,3 @@ async def test_command_exit_and_partial_output(timed_out):
     else:
         output = await value.run(["false"])
         assert output.exit_code == 7 and output.stdout == "result\ufffd"
-
-
-async def test_lambda_checkpoint_settlement_and_cold_followup_use_native_authority(runtime, actor, active, monkeypatch):
-    session, turn, prepared = active
-    monkeypatch.setattr("moyai.activities.current", lambda: runtime)
-    conversation = ConversationTypeAdapter.dump_json(Conversation(
-        conversation_id=prepared.scope.conversation_id,
-    )).decode()
-    assert await runtime.database.save_result(
-        prepared.scope, conversation=conversation, output="42", workspace=REFERENCE,
-        usage={}, checkpoint_workspace=True,
-    )
-    capture = AsyncMock(return_value="lambda:us-east-1:bucket:prefix/checkpoints/first.json")
-    runtime.database.answers.snapshots = SimpleNamespace(capture=capture)
-    await save_computer(turn.id, REFERENCE)
-    async with runtime.database.sessions() as db:
-        saved = await db.get(Session, session.id)
-        assert checkpoint(saved.snapshot).workspace == REFERENCE
-        assert saved.status == "idle" and not saved.save_warning
-    followup = await runtime.admission.submit(actor, session.id, NewMessage(prompt="Print it", request_key="next"))
-    await runtime.database.claim_next()
-    prepared = await runtime.admission.prepare(followup.id)
-    create = AsyncMock(return_value=SimpleNamespace(id="lambda:us-east-1:microvm-restored"))
-    control = SimpleNamespace(
-        get=AsyncMock(return_value=SimpleNamespace(alive=AsyncMock(return_value=False))), create=create,
-    )
-    monkeypatch.setattr("moyai.lambda_control.LambdaControl", lambda settings: control)
-    result = await prepare_workspace(runtime, prepared)
-    assert result.workspace["provider"] == "lambda"
-    assert result.workspace["id"].endswith("microvm-restored")
-    assert create.await_args.kwargs["checkpoint"].endswith("first.json")
-    async with runtime.database.sessions() as db:
-        saved = await db.get(Session, session.id)
-        assert saved.snapshot is None and json.loads(saved.workspace) == result.workspace

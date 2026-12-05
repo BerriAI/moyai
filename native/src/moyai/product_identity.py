@@ -113,7 +113,7 @@ class ProductPrincipal:
 
     @property
     def individual(self) -> bool:
-        return self.kind in {"google", "cloudflare", "okta", "entra"} and self.method in {"google", "cloudflare", "okta", "oidc"}
+        return self.kind in {"google", "cloudflare", "okta", "entra", "litellm", "account"} and self.method in {"google", "cloudflare", "okta", "oidc"}
 
     @property
     def grant(self) -> ProductGrant:
@@ -258,16 +258,20 @@ class ProductIdentityAdapter:
             return await self.slack_authority.current(db, dict(row), (enabled, controls[1]))
         revision = 0
         binding = None
-        if kind == "entra":
+        if kind in {"entra", "litellm", "account"}:
             email = ""
-            if self.settings.cloudflare_access_login or not self.settings.entra_enabled():
-                raise HTTPException(401, "Microsoft sign-in is unavailable.")
-            record = (await db.execute(text(
-                f"SELECT object_id,issuer FROM {self._table('entra_identities')} WHERE user_id=:id AND issuer=:issuer"
-            ), {"id": user_id, "issuer": self.settings.entra_issuer})).mappings().first()
-            if record is None:
-                raise HTTPException(401, "Microsoft sign-in is no longer bound to this account.")
-            binding = dict(record)
+            if self.settings.cloudflare_access_login or not {
+                "entra": self.settings.entra_enabled(), "litellm": self.settings.moyai_gateway_login,
+                "account": self.settings.password_login_enabled,
+            }[kind]:
+                raise HTTPException(401, "This product sign-in method is no longer enabled.")
+            if kind == "entra":
+                record = (await db.execute(text(
+                    f"SELECT object_id,issuer FROM {self._table('entra_identities')} WHERE user_id=:id AND issuer=:issuer"
+                ), {"id": user_id, "issuer": self.settings.entra_issuer})).mappings().first()
+                if record is None:
+                    raise HTTPException(401, "Microsoft sign-in is no longer bound to this account.")
+                binding = dict(record)
             method = "oidc"
             assignment = (await db.execute(text(
                 f"SELECT role,revision FROM {self._table('account_roles')} WHERE user_id=:id"
@@ -428,7 +432,7 @@ class ProductIdentityAdapter:
             return {}
         rows = (await db.execute(text(
             f"SELECT id,name,CASE WHEN kind='entra' THEN '' ELSE email END AS email FROM {self._table('users')} "
-            "WHERE id IN :ids AND kind IN ('google','cloudflare','okta','entra')"
+            "WHERE id IN :ids AND kind IN ('google','cloudflare','okta','entra','litellm','account')"
         ).bindparams(bindparam("ids", expanding=True)), {"ids": user_ids})).mappings()
         return {
             row["id"]: ProductAccountProfile(name=row["name"] or row["email"], email=row["email"])
@@ -539,7 +543,7 @@ class ProductIdentityAdapter:
             if binding is None:
                 raise HTTPException(401, "This Access identity must be enrolled by the product first.")
             user_id = binding["user_id"]
-        elif method in {"google", "okta", "entra"}:
+        elif method in {"google", "okta", "entra", "litellm", "account"}:
             from app.oidc_identity import resolve_in
             try:
                 async with self._reader(self.source_engine) as db:
@@ -553,8 +557,11 @@ class ProductIdentityAdapter:
         principal = await self.current(user_id)
         if method in {"google", "cloudflare", "okta"} and principal.kind != "entra" and principal.email != info["identity"]["email"].strip().lower():
             raise HTTPException(401, "The product identity mapping changed.")
-        if principal.method != ("oidc" if method in {"google", "okta", "entra"} else method):
+        if principal.method != ("oidc" if method in {"google", "okta", "entra", "litellm", "account"} else method):
             raise HTTPException(401, "The product sign-in method changed.")
+        if method in {"litellm", "account"} and info["identity"].get("epoch") != principal.native_auth_version:
+            # Signing out of LiteLLM Gateway, or an administrator's edit, ends every session of that person.
+            raise HTTPException(401, "Sign in to the product.")
         if admin and principal.role != "admin":
             raise HTTPException(403, "An organization administrator must perform this action.")
         request.state.product_identity_grant = principal.grant

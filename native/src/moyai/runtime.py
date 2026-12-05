@@ -23,104 +23,75 @@ from .storage import ObjectStore, encrypted_converter
 from .stores import NativeStores
 
 if TYPE_CHECKING:
-    from .automations.product_automations import ProductAutomationService
-    from .billing.product_billing_routes import ProductBillingService
-    from .continuations.product_continuation import ProductContinuationService
-    from .continuations.product_continuation_workspace import ProductWorkspaceCompatibility
+    from .guest_supervisor import GuestSupervisor
     from .product_config import ProductConfig
-    from .product_connections import ProductConnections
     from .product_drain import ProductDrainService
-    from .product_inference import ProductInferenceService
-    from .product_memory import ProductMemoryService
     from .product_memory_review import ProductMemoryReviewService
-    from .product_resources import ProductResources
-    from .product_secrets import ProductSecrets
-    from .product_skill_catalog import ProductSkillCatalog
-    from .product_skill_learning import SkillLearningService
-    from .product_slack import ProductSlack
     from .tracing import LensTracing
     from .turn_admission import TurnAdmission
 
 
 class Runtime:
-    def __init__(self, settings: Settings, *, product_config: ProductConfig | None = None):
-        if settings.product_mode == "existing" and product_config is None:
-            raise ValueError("Existing product mode requires an explicit ProductConfig.")
-        if product_config is not None:
-            _ = product_config.expected_temporal_namespace_id
-            if product_config.installation is not None:
-                product_config.installation.require_operation("serve")
-            if product_config.product_mode == "existing":
-                from .product_deployment import require_startable
-                # Also fence direct ASGI factories, not just the CLI/Render
-                # selector. Constructing Runtime cannot bypass role admission.
-                require_startable(product_config)
-            settings = Settings.model_validate({**settings.model_dump(), **product_config.native_overrides()})
+    def __init__(self, settings: Settings, *, product_config: ProductConfig):
+        from .automations.product_automations import ProductAutomationService
+        from .billing.product_billing_routes import ProductBillingService
+        from .continuations.product_continuation import ProductContinuationService
+        from .continuations.product_continuation_workspace import ProductWorkspaceCompatibility
+        from .product_connections import ProductConnections
+        from .product_deployment import require_startable
+        from .product_inference import ProductInferenceService
+        from .product_memory import ProductMemoryService
+        from .product_resources import ProductResources
+        from .product_secrets import ProductSecrets
+        from .product_skill_catalog import ProductSkillCatalog
+        from .product_skill_learning import SkillLearningService
+        from .product_slack import ProductSlack, ProductSlackAuthority
+
+        _ = product_config.expected_temporal_namespace_id
+        if product_config.installation is not None:
+            product_config.installation.require_operation("serve")
+        # Also fence direct ASGI factories, not just the CLI/Render
+        # selector. Constructing Runtime cannot bypass role admission.
+        require_startable(product_config)
+        settings = Settings.model_validate({**settings.model_dump(), **product_config.native_overrides()})
         self.product_config = product_config
+        self._guest_supervisor: GuestSupervisor | None = None
         self.settings = settings
         configure_modal_runtime(settings)
         self.security = Security(settings.master_key)
         self.objects = ObjectStore(settings, self.security)
         self.database = Database(settings, self.security)
         self.stores = NativeStores(settings)
-        self.product: ProductResources | None = None
-        if product_config is not None and product_config.product_mode == "existing":
-            from .product_resources import ProductResources
-            self.product = ProductResources(product_config.legacy_settings(), self.database.engine)
-        self.product_identity = self.product.identity if self.product else None
-        self.product_history = self.product.history if self.product else None
-        self.product_files = self.product.files if self.product else None
-        self.product_settings = self.product.settings if self.product else None
-        self.product_engine = self.product.engine if self.product else None
+        self.product = ProductResources(product_config.legacy_settings(), self.database.engine)
+        self.product_identity = self.product.identity
+        self.product_history = self.product.history
+        self.product_files = self.product.files
+        self.product_settings = self.product.settings
+        self.product_engine = self.product.engine
         self.database.product_identity = self.product_identity
-        self.product_billing: ProductBillingService | None = None
-        self.product_automations: ProductAutomationService | None = None
-        self.product_connections: ProductConnections | None = None
-        self.product_inference: ProductInferenceService | None = None
-        self.product_slack: ProductSlack | None = None
-        self.product_memory: ProductMemoryService | None = None
         self.product_memory_review: ProductMemoryReviewService | None = None
-        self.product_skill_catalog: ProductSkillCatalog | None = None
-        self.product_skill_learning: SkillLearningService | None = None
-        self.product_secrets: ProductSecrets | None = None
-        self.product_automation_events = None
-        self.product_workspace: ProductWorkspaceCompatibility | None = None
-        self.product_continuations: ProductContinuationService | None = None
         self.product_drain: ProductDrainService | None = None
-        if self.product is not None:
-            from .automations.product_automations import ProductAutomationService
-            from .billing.product_billing_routes import ProductBillingService
-            from .continuations.product_continuation import ProductContinuationService
-            from .continuations.product_continuation_workspace import ProductWorkspaceCompatibility
-            from .product_connections import ProductConnections
-            from .product_inference import ProductInferenceService
-            from .product_memory import ProductMemoryService
-            from .product_secrets import ProductSecrets
-            from .product_skill_catalog import ProductSkillCatalog
-            from .product_slack import ProductSlack, ProductSlackAuthority
-            self.product_connections = ProductConnections(self.product, self.database)
-            self.database.product_connections = self.product_connections
-            self.product_workspace = ProductWorkspaceCompatibility(self)
-            self.product_continuations = ProductContinuationService(self, workspace=self.product_workspace)
-            self.product_inference = ProductInferenceService.from_runtime(self)
-            self.database.product_inference = self.product_inference
-            self.product.identity.slack_authority = ProductSlackAuthority(self.product.identity)
-            self.product_slack = ProductSlack(self)
-            self.product_memory = ProductMemoryService(self.database, self.product.identity)
-            self.product_skill_catalog = ProductSkillCatalog(self.product.identity)
-            from .product_skill_learning import SkillLearningService
-            self.product_skill_learning = SkillLearningService(self)
-            self.database.product_skill_learning = self.product_skill_learning
-            if self.product_inference is not None:
-                self.product_inference.skill_learning = self.product_skill_learning
-            self.product_secrets = ProductSecrets(self)
-            self.product_billing = ProductBillingService.from_runtime(self)
-            self.product_automations = ProductAutomationService.from_runtime(self)
-            self.product_automation_events = self.product_automations.events if self.product_automations else None
-            if self.product_config is not None and self.product_config.role != "standalone":
-                from .product_drain import ProductDrainService
-                self.product_drain = ProductDrainService.from_runtime(self)
-                self.database.product_drain = self.product_drain
+        self.product_connections = ProductConnections(self.product, self.database)
+        self.database.product_connections = self.product_connections
+        self.product_workspace = ProductWorkspaceCompatibility(self)
+        self.product_continuations = ProductContinuationService(self, workspace=self.product_workspace)
+        self.product_inference = ProductInferenceService.from_runtime(self)
+        self.database.product_inference = self.product_inference
+        self.product.identity.slack_authority = ProductSlackAuthority(self.product.identity)
+        self.product_slack = ProductSlack(self)
+        self.product_memory = ProductMemoryService(self.database, self.product.identity)
+        self.product_skill_catalog = ProductSkillCatalog(self.product.identity)
+        self.product_skill_learning = SkillLearningService(self)
+        self.database.product_skill_learning = self.product_skill_learning
+        self.product_inference.skill_learning = self.product_skill_learning
+        self.product_secrets = ProductSecrets(self)
+        self.product_billing = ProductBillingService.from_runtime(self)
+        self.product_automations = ProductAutomationService.from_runtime(self)
+        self.product_automation_events = self.product_automations.events if self.product_automations else None
+        if self.product_config.role != "standalone":
+            from .product_drain import ProductDrainService
+            self.product_drain = ProductDrainService.from_runtime(self)
+            self.database.product_drain = self.product_drain
         self.client: Client | None = None
         from .bot_slack_runtime import BotSlackRuntime
         from .skill_invocations import SkillInvocations
@@ -263,7 +234,14 @@ class Runtime:
 
     @property
     def product_store(self):
-        return self.product.store_proxy if self.product else None
+        return self.product.store_proxy
+
+    async def guest_supervisor(self) -> GuestSupervisor:
+        from .guest_supervisor import GuestSupervisor
+
+        if self._guest_supervisor is None:
+            self._guest_supervisor = await GuestSupervisor.connect(self)
+        return self._guest_supervisor
 
     async def connect(self) -> Client:
         if self.client is None:
@@ -271,18 +249,16 @@ class Runtime:
         return self.client
 
     def _identity_timeout(self) -> float:
-        if self.product_config and self.product_config.product_mode == "existing":
-            return self.product_config.legacy_settings().temporal_startup_timeout_seconds
-        return 60
+        return self.product_config.legacy_settings().temporal_startup_timeout_seconds
 
     async def _verify_initial_identity(self) -> None:
-        if self.product_config and self.product_config.expected_temporal_namespace_id is not None:
+        if self.product_config.expected_temporal_namespace_id is not None:
             await self._connect_temporal(workflow_client=False)
 
     async def _connect_temporal(self, *, workflow_client: bool) -> Client:
         from .temporal_identity import TemporalIdentityError, verify_namespace_id
 
-        identity = self.product_config.expected_temporal_namespace_id if self.product_config else None
+        identity = self.product_config.expected_temporal_namespace_id
         try:
             async with asyncio.timeout(self._identity_timeout() if identity is not None else None):
                 client = await Client.connect(

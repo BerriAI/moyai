@@ -70,6 +70,10 @@ BOT_PEER_REQUEST_VERSION = "2026-11-30-bot-peer-requests-v50"
 BOT_TEMPLATE_VERSION = "2026-11-30-bot-templates-v51"
 BOT_SHARED_MEMORY_VERSION = "2026-12-01-bot-shared-memory-v52"
 CHAT_SHARING_VERSION = "2026-12-01-chat-sharing-v59"
+RECOVERY_RESULTS_VERSION = "2026-12-03-recovery-results-v60"
+GUEST_EXECUTION_VERSION = "2026-12-03-guest-execution-v61"
+GATEWAY_LOGIN_VERSION = "2026-12-04-gateway-login-v62"
+GUEST_NAMESPACE_VERSION = "2026-12-04-guest-namespace-v63"
 BOT_SHARED_COORDINATOR_VERSION = "2026-12-01-bot-shared-coordinator-v53"
 BOT_SLACK_POLICY_VERSION = "2026-12-01-bot-slack-policy-v54"
 BOT_AUTOMATION_POLICY_VERSION = "2026-12-01-bot-automation-policy-v55"
@@ -959,6 +963,81 @@ def _bot_task_assignee_tables(metadata: MetaData, schema: str) -> None:
     )
 
 
+def _recovery_result_columns(metadata: MetaData, schema: str) -> None:
+    metadata.tables[f"{schema}.moyai_effects"].append_column(Column("dispatch_token", String(36), nullable=True))
+    metadata.tables[f"{schema}.moyai_effects"].append_column(Column("result_object", String(64), nullable=True))
+    metadata.tables[f"{schema}.moyai_product_inference_requests"].append_column(
+        Column("request_fingerprint", String(64), nullable=True),
+    )
+    metadata.tables[f"{schema}.moyai_product_inference_requests"].append_column(
+        Column("result_object", String(64), nullable=True),
+    )
+
+
+def _guest_execution_tables(metadata: MetaData, schema: str) -> None:
+    Table(
+        "moyai_guest_executions", metadata,
+        Column("id", String(36), primary_key=True),
+        Column("turn_id", String(36), ForeignKey(f"{schema}.moyai_turns.id"), nullable=False, unique=True),
+        Column("session_id", String(36), ForeignKey(f"{schema}.moyai_sessions.id"), nullable=False, index=True),
+        Column("incarnation", String(36), nullable=False),
+        Column("token_hash", String(64), nullable=False),
+        Column("credential", Text, nullable=False),
+        Column("scope", Text, nullable=False),
+        Column("workspace", Text, nullable=False),
+        Column("expires_at", String(40), nullable=False),
+        Column("retired_at", String(40), nullable=True),
+        Column("protocol", Integer, nullable=False),
+        Column("created_at", String(40), nullable=False),
+        schema=schema,
+    )
+    Table(
+        "moyai_guest_runs", metadata,
+        Column("id", String(36), primary_key=True),
+        Column("execution_id", String(36), ForeignKey(f"{schema}.moyai_guest_executions.id"), nullable=False, index=True),
+        Column("parent_operation_id", String(36), nullable=False),
+        Column("depth", Integer, nullable=False),
+        Column("head_id", String(36), nullable=False),
+        UniqueConstraint("execution_id", "parent_operation_id"), schema=schema,
+    )
+    Table(
+        "moyai_guest_operations", metadata,
+        Column("id", String(36), primary_key=True),
+        Column("run_id", String(36), ForeignKey(f"{schema}.moyai_guest_runs.id"), nullable=False, index=True),
+        Column("parent_id", String(36), nullable=False),
+        Column("slot", String(250), nullable=False),
+        Column("kind", String(20), nullable=False),
+        Column("name", String(250), nullable=False),
+        Column("arguments", Text, nullable=True),
+        Column("fingerprint", String(64), nullable=True),
+        Column("result_object", String(64), nullable=True),
+        UniqueConstraint("run_id", "parent_id", "slot"), schema=schema,
+    )
+
+
+def _gateway_login_tables(metadata: MetaData, schema: str) -> None:
+    Table(
+        "moyai_gateway_credentials", metadata,
+        Column("user_id", String(512), ForeignKey(f"{schema}.moyai_users.id"), primary_key=True),
+        Column("encrypted", Text, nullable=False),
+        Column("revision", Integer, nullable=False),
+        schema=schema,
+    )
+
+
+def _guest_namespace_tables(metadata: MetaData, schema: str) -> None:
+    Table(
+        "moyai_guest_namespaces", metadata,
+        Column("execution_id", String(36), ForeignKey(f"{schema}.moyai_guest_executions.id"), primary_key=True),
+        Column("namespace", String(255), nullable=False, unique=True),
+        Column("namespace_id", String(36), nullable=True),
+        Column("retired_at", String(40), nullable=True),
+        Column("namespace_deleted_at", String(40), nullable=True),
+        Column("created_at", String(40), nullable=False),
+        schema=schema,
+    )
+
+
 EXPANSIONS = (
     Expansion(FROM_VERSION, TO_VERSION, ADDED, (), _goal_tables),
     Expansion(TO_VERSION, AUTOMATION_CHAT_VERSION, frozenset({"moyai_product_automation_turns"}), (),
@@ -1044,6 +1123,19 @@ EXPANSIONS = (
               frozenset({"moyai_bot_task_assignees"}), (), _bot_task_assignee_tables),
     Expansion(BOT_TASK_ASSIGNEE_VERSION, CHAT_SHARING_VERSION,
               frozenset({"moyai_chat_memberships", "moyai_chat_turn_memberships"}), (), _chat_sharing_tables),
+    Expansion(CHAT_SHARING_VERSION, RECOVERY_RESULTS_VERSION, frozenset(), (
+        ("moyai_effects", "dispatch_token"), ("moyai_effects", "result_object"),
+        ("moyai_product_inference_requests", "request_fingerprint"),
+        ("moyai_product_inference_requests", "result_object"),
+    ), _recovery_result_columns),
+    Expansion(RECOVERY_RESULTS_VERSION, GUEST_EXECUTION_VERSION, frozenset({
+        "moyai_guest_executions", "moyai_guest_runs", "moyai_guest_operations",
+    }), (), _guest_execution_tables),
+    Expansion(GUEST_EXECUTION_VERSION, GATEWAY_LOGIN_VERSION, frozenset({"moyai_gateway_credentials"}), (),
+              _gateway_login_tables),
+    Expansion(GATEWAY_LOGIN_VERSION, GUEST_NAMESPACE_VERSION, frozenset({
+        "moyai_guest_namespaces",
+    }), (), _guest_namespace_tables),
 )
 
 

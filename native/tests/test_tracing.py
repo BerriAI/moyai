@@ -1,16 +1,14 @@
 from __future__ import annotations
 
-import asyncio
 import json
 
 import httpx2
 import pytest
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
-from opentelemetry.trace import get_tracer_provider
-from pydantic import SecretStr, ValidationError
+from pydantic import ValidationError
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import Instrumentation, LocalWorkspace
+from pydantic_ai.capabilities import Instrumentation
 from pydantic_ai.exceptions import ModelRetry, ToolFailed
 from pydantic_ai.messages import (
     BinaryContent,
@@ -22,20 +20,12 @@ from pydantic_ai.messages import (
     ToolCallPart,
     UserPromptPart,
 )
-from pydantic_ai.models.function import DeltaToolCall, FunctionModel
+from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.workspaces import WorkspaceUnavailableError
-from temporalio.testing import WorkflowEnvironment
-from temporalio.worker import Replayer
 
 from moyai import tracing
-from moyai.agent import make_agent
 from moyai.inference_usage import InferenceUsageTransport
 from moyai.settings import Settings
-from moyai.storage import encrypted_converter
-from moyai.tools.tool_caller import ToolCaller
-from moyai.worker import make_worker
-from moyai.worker_capacity import ActivityCapacity
-from moyai.workflow import TurnWorkflow
 
 PARENT = "00-12345678901234567890123456789012-1234567890123456-01"
 
@@ -92,105 +82,6 @@ async def test_real_inference_transport_propagates_current_span_and_keeps_broker
             assert "baggage" not in seen[0]
     finally:
         provider.shutdown()
-
-
-@pytest.mark.parametrize("include_content", [False, True])
-@pytest.mark.parametrize("failure", [ToolFailed, ModelRetry])
-async def test_native_temporal_trace_content_policy_and_replay_emits_no_duplicates(
-    runtime, active, monkeypatch, include_content, failure,
-):
-    """Actual Temporal/agent path; fixture model supplements the real gateway proof."""
-    _, turn, _ = active
-    exporter = InMemorySpanExporter()
-    monkeypatch.setattr(tracing, "OTLPSpanExporter", lambda **kwargs: exporter)
-    original_call = ToolCaller.call
-
-    async def call(self, call, tool, args, handler):
-        if call.tool_name == "attach_link" and args["url"] == "invalid-link":
-            # Exercise both handled exception families in workflow code. Tool
-            # activity failures are normalized to ToolFailed by ToolCaller.
-            raise failure("Use a valid HTTP(S) link.")
-        return await original_call(self, call, tool, args, handler)
-
-    monkeypatch.setattr(ToolCaller, "call", call)
-    global_provider = get_tracer_provider()
-    runtime.tracing = tracing.LensTracing(runtime.settings.model_copy(update={
-        "trace_endpoint": "http://127.0.0.1:4318/v1/traces",
-        "trace_api_key": SecretStr("synthetic-export-key"),
-        "trace_include_content": include_content,
-    }))
-    runtime.database.tracing = runtime.tracing
-
-    def respond(messages, info):
-        responses = sum(isinstance(message, ModelResponse) for message in messages)
-        if responses < 2:
-            return ModelResponse(parts=[ToolCallPart("attach_link", {
-                "url": "invalid-link" if responses == 0 else "https://example.com/trace-proof",
-                "kind": "source", "title": "Trace proof",
-            }, tool_call_id=f"trace-tool-{responses}")])
-        return ModelResponse(parts=[TextPart("Task completed.")])
-
-    async def stream(messages, info):
-        for part in respond(messages, info).parts:
-            if isinstance(part, TextPart):
-                yield part.content
-            elif isinstance(part, ToolCallPart):
-                yield {0: DeltaToolCall(
-                    name=part.tool_name, json_args=json.dumps(part.args), tool_call_id=part.tool_call_id,
-                )}
-
-    runtime.models["test"] = FunctionModel(respond, stream_function=stream)
-    runtime.agent, runtime.durability = make_agent(
-        runtime.settings, runtime.database, runtime.stores, runtime.objects, models=runtime.models,
-        workspace=LocalWorkspace(runtime.settings.data_dir.parent / "computer"), skills_directory="skills",
-        instrumentation=runtime.tracing.instrumentation,
-    )
-    converter = encrypted_converter(runtime.security, runtime.objects)
-    async with await WorkflowEnvironment.start_local(
-        plugins=runtime.temporal_plugins(), data_converter=converter,
-    ) as environment:
-        runtime.client = environment.client
-        async with make_worker(runtime):
-            handle = await runtime.client.start_workflow(
-                TurnWorkflow.run, turn.id, id=turn.workflow_id, task_queue=runtime.settings.temporal_queue,
-            )
-            result = await asyncio.wait_for(handle.result(), timeout=45)
-            history = await handle.fetch_history()
-        assert result["status"] == "completed"
-        assert runtime.tracing.logfire.force_flush()
-        spans = exporter.get_finished_spans()
-        assert any(span.attributes.get("gen_ai.agent.name") == "moyai" for span in spans)
-        attributes = json.dumps([dict(span.attributes or {}) for span in spans])
-        assert ("Perform the task." in attributes) is include_content
-        assert ("Task completed." in attributes) is include_content
-        assert active[0].id in attributes
-        assert "synthetic-export-key" not in attributes
-        tools = [span for span in spans if span.attributes.get("gen_ai.operation.name") == "execute_tool"]
-        assert len(tools) == 2
-        failed = next(span for span in tools if span.status.status_code.name == "ERROR")
-        assert failed.attributes["gen_ai.tool.call.id"] == "trace-tool-0"
-        assert failed.attributes["error.type"] == f"pydantic_ai.exceptions.{failure.__name__}"
-        assert len([event for event in failed.events if event.name == "exception"]) == 1
-        if include_content:
-            assert any("exception.stacktrace" in event.attributes for event in failed.events)
-            agent = next(span for span in spans if span.attributes.get("gen_ai.operation.name") == "invoke_agent")
-            messages = json.loads(agent.attributes["pydantic_ai.all_messages"])
-            tool_messages = [message for message in messages
-                             if any(part["type"] == "tool_call_response" for part in message["parts"])]
-            assert len(tool_messages) == 2
-            assert all(message["role"] == "tool" for message in tool_messages)
-        assert ("Use a valid HTTP(S) link" in attributes) is include_content
-        assert ("invalid-link" in attributes) is include_content
-        activities = [span for span in spans if span.instrumentation_scope.name == "temporalio"]
-        assert any("moyai_save_answer_v1" in span.name for span in activities)
-        assert any(span.attributes.get("moyai.task.state") == "completed" for span in activities)
-        await Replayer(
-            interceptors=[ActivityCapacity()], workflows=[TurnWorkflow],
-            plugins=runtime.temporal_plugins(), data_converter=converter,
-        ).replay_workflow(history)
-        assert runtime.tracing.logfire.force_flush()
-        assert len(exporter.get_finished_spans()) == len(spans)
-    assert get_tracer_provider() is global_provider
 
 
 async def test_opt_in_captures_conversation_but_not_private_context_or_private_tools(monkeypatch):

@@ -34,15 +34,11 @@ if TYPE_CHECKING:
 def settings(values: Mapping[str, str]) -> Settings:
     return cast(Settings, cast(type[BaseSettings], Settings)(
         _env_file=None,
-        product_mode=values["MOYAI_PRODUCT_MODE"],
         data_dir=values["DATA_DIR"],
         database_url=values["MOYAI_DATABASE_URL"],
         database_schema=values["MOYAI_NATIVE_DATABASE_SCHEMA"],
         native_schema_mode="verify",
-        encryption_key=SecretStr(
-            values["MOYAI_NATIVE_ENCRYPTION_KEY"] if values["MOYAI_PRODUCT_MODE"] == "existing"
-            else values["ENCRYPTION_KEY"]
-        ),
+        encryption_key=SecretStr(values["MOYAI_NATIVE_ENCRYPTION_KEY"]),
         workspace_password=SecretStr(values["WORKSPACE_PASSWORD"]),
         gateway_url=values["LITELLM_API_BASE"],
         gateway_key=SecretStr(values["LITELLM_API_KEY"]),

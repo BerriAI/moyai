@@ -26,7 +26,6 @@ from pydantic_ai.models.openai import OpenAIResponsesModel
 from pydantic_ai.providers.litellm import LiteLLMProvider
 from sqlalchemy import delete, select, text, update
 from starlette.responses import Response
-from temporalio.exceptions import ApplicationError
 from temporalio.worker import ExecuteActivityInput
 from test_inference_usage import WireStream, payload
 
@@ -94,7 +93,24 @@ async def inference(admitted_product):
     await service.close()
 
 
-async def perform(ctx, *, logical="logical-one", attempt=1, cost="0.120000001", handler=None, headers=None, stream=False):
+async def test_atomic_tool_dispatch_with_canonical_postgres_authority(inference):
+    from pydantic_ai.messages import ToolReturn
+    from test_effect_dispatch import qualify_concurrent_dispatch
+
+    from moyai.effects import EffectReceipts
+
+    ctx = inference
+    await EffectReceipts(ctx.product.database).reserve(ctx.scope, "one-call", "shell", {"command": "safe"})
+    await qualify_concurrent_dispatch({
+        "database": ctx.product.database, "objects": ctx.service.objects, "scope": ctx.scope,
+        "identity": "one-call", "name": "shell", "args": {"command": "safe"}, "result_type": ToolReturn,
+    })
+
+
+async def perform(
+    ctx, *, logical="logical-one", attempt=1, cost="0.120000001", handler=None, headers=None,
+    stream=False, prompt="private prompt must not persist",
+):
     async def upstream(request):
         ctx.calls.append(dict(request.headers))
         if handler is not None:
@@ -115,7 +131,7 @@ async def perform(ctx, *, logical="logical-one", attempt=1, cost="0.120000001", 
             return await client.post(
                 "https://gateway.invalid/v1/responses",
                 headers=headers or {"authorization": "Bearer synthetic-inference-key"},
-                json={"model": "test", "input": "private prompt must not persist", "stream": stream},
+                json={"model": "test", "input": prompt, "stream": stream},
             )
     finally:
         INFERENCE_ACTIVITY.reset(token)
@@ -156,10 +172,92 @@ async def test_admission_captures_exact_scope_and_physical_identity_without_lega
 
 
 async def test_same_logical_activity_retry_never_dispatches_again(inference):
+    first = await perform(inference)
+    recovered = await perform(inference, attempt=2)
+    assert recovered.content == first.content
+    assert len(inference.calls) == len(await requests(inference)) == 1
+
+
+async def test_completed_result_is_bound_to_original_body_and_current_authority(inference):
     await perform(inference)
-    with pytest.raises(InferenceAdmissionError, match="already dispatched"):
+    with pytest.raises(InferenceAdmissionError, match="cannot be recovered"):
+        await perform(inference, attempt=2, prompt="changed operation")
+    await authority.demote(inference.product)
+    with pytest.raises(Exception, match="authority changed"):
+        await perform(inference, attempt=3)
+    assert len(inference.calls) == 1
+
+
+@pytest.mark.parametrize("missing", ["reference", "object"])
+async def test_missing_retained_model_result_never_authorizes_new_inference(inference, missing):
+    await perform(inference)
+    row, = await requests(inference)
+    assert row.result_object is not None
+    if missing == "object":
+        path = inference.service.objects.directory / row.result_object[:2] / row.result_object
+        path.unlink()
+    else:
+        async with inference.product.database.sessions.begin() as db:
+            await db.execute(update(ProductInferenceRequest).values(result_object=None, request_fingerprint=None))
+    with pytest.raises(InferenceAdmissionError):
         await perform(inference, attempt=2)
     assert len(inference.calls) == len(await requests(inference)) == 1
+
+
+async def test_concurrent_model_attempts_dispatch_once_then_recover(inference):
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def held(_):
+        entered.set()
+        await release.wait()
+        return httpx2.Response(200, stream=WireStream(json.dumps(payload()).encode()))
+
+    first = asyncio.create_task(perform(inference, handler=held))
+    await asyncio.wait_for(entered.wait(), 10)
+    try:
+        with pytest.raises(InferenceAdmissionError):
+            await perform(inference, attempt=2)
+    finally:
+        release.set()
+    original = await first
+    recovered = await perform(inference, attempt=3)
+    assert recovered.content == original.content and len(inference.calls) == 1
+
+
+async def test_complete_stream_is_retained_before_terminal_delivery(inference, monkeypatch):
+    body = usage_tests.sse(cost="0.12")
+    saving, release = asyncio.Event(), asyncio.Event()
+    original_put = inference.service.objects.put
+
+    async def held_put(data):
+        saving.set()
+        await release.wait()
+        return await original_put(data)
+
+    monkeypatch.setattr(inference.service.objects, "put", held_put)
+
+    async def stream(_):
+        return httpx2.Response(200, headers={"content-type": "text/event-stream"}, stream=WireStream(body))
+
+    first = asyncio.create_task(perform(inference, stream=True, handler=stream))
+    await asyncio.wait_for(saving.wait(), 10)
+    assert not first.done()
+    release.set()
+    assert (await first).content == body
+    assert (await perform(inference, attempt=2, stream=True)).content == body
+    assert len(inference.calls) == len(await requests(inference)) == 1
+
+
+async def test_result_storage_failure_preserves_paid_replay_barrier(inference, monkeypatch):
+    async def unavailable(_):
+        raise OSError("isolated storage outage")
+
+    monkeypatch.setattr(inference.service.objects, "put", unavailable)
+    with pytest.raises(OSError):
+        await perform(inference)
+    with pytest.raises(InferenceAdmissionError):
+        await perform(inference, attempt=2)
+    assert len(inference.calls) == 1
 
 
 async def test_billing_identity_comes_from_canonical_actor_not_client_headers(inference):
@@ -209,9 +307,7 @@ async def test_workflow_retry_with_new_run_id_cannot_repeat_paid_activity(infere
     value = ExecuteActivityInput(fn=lambda: None, args=[inference.scope], executor=None, headers={})
     await interceptor.execute_activity(value)
     info.workflow_run_id = "retry-or-reset-run"
-    with pytest.raises(ApplicationError) as denied:
-        await interceptor.execute_activity(value)
-    assert denied.value.non_retryable and denied.value.type == "MoyaiInferenceAdmissionDenied"
+    await interceptor.execute_activity(value)
     assert len(calls) == len(await requests(inference)) == 1
     # Continue-As-New reuses activity IDs for genuinely new work. A new logical
     # agent segment must be admitted, while a reset of that segment must not.
@@ -220,9 +316,7 @@ async def test_workflow_retry_with_new_run_id_cannot_repeat_paid_activity(infere
     await interceptor.execute_activity(value)
     assert len(calls) == len(await requests(inference)) == 2
     info.workflow_run_id = "reset-of-continued-execution"
-    with pytest.raises(ApplicationError) as denied:
-        await interceptor.execute_activity(value)
-    assert denied.value.type == "MoyaiInferenceAdmissionDenied"
+    await interceptor.execute_activity(value)
     assert len(calls) == len(await requests(inference)) == 2
 
 
@@ -284,8 +378,9 @@ async def test_http_rejection_is_recorded_but_never_blindly_replayed(inference, 
     response = await perform(inference, handler=rejected, stream=stream)
     assert response.status_code == status
     assert (await requests(inference))[0].status == "failed"
-    with pytest.raises(InferenceAdmissionError, match="already dispatched"):
-        await perform(inference, attempt=2, stream=stream)
+    replay = await perform(inference, attempt=2, stream=stream)
+    assert replay.status_code == status and replay.content == response.content
+    assert len(inference.calls) == 1
 
 
 async def test_interrupted_http_error_body_still_blocks_maintenance(inference):
@@ -450,8 +545,8 @@ async def test_final_accounting_failure_does_not_repeat_paid_request(inference, 
     assert result.status_code == 200
     row, = await requests(inference)
     assert row.status == "dispatching" and row.cost_usd is None
-    with pytest.raises(InferenceAdmissionError, match="already dispatched"):
-        await perform(inference, attempt=2)
+    recovered = await perform(inference, attempt=2)
+    assert recovered.content == result.content
     assert len(inference.calls) == 1
     async with httpx.AsyncClient(transport=httpx.MockTransport(
         lambda _: httpx.Response(200, json=spend_receipt(row)),
@@ -715,7 +810,7 @@ async def test_broker_relay_has_one_scoped_ledger_and_blocks_paid_replay(inferen
     worker = ProductInferenceService(worker_database, ctx.service.settings.model_copy(update={
         "moyai_separate_broker": True, "moyai_runtime_role": "worker",
         "litellm_api_key": "",
-    }), None)
+    }), None, objects=ctx.service.objects)
     worker_database.product_inference = worker
     await worker.start()
     try:
@@ -924,3 +1019,64 @@ async def test_restricted_contributor_computer_and_inference_use_the_saved_membe
     with pytest.raises(InferenceAdmissionError):
         await perform(ctx, logical="stale")
     assert len(ctx.calls) == 1 and len(await requests(ctx)) == 1
+
+
+async def test_broker_sends_the_request_as_the_person_who_signed_in_through_the_gateway(inference):
+    import time
+
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from test_gateway_login import GATEWAY, Gateway, opened_proof
+
+    from moyai.gateway_login_models import GatewayCredential
+
+    ctx, database = inference, inference.product.database
+    database.settings.gateway_login, database.settings.gateway_url = True, "https://gateway.invalid/v1"
+    gateway = Gateway()
+    gateway.issued = 1
+    database.gateway_login_transport = httpx.MockTransport(gateway)
+    await perform(ctx, logical="deployment-key")
+    assert ctx.calls[-1]["authorization"] == "Bearer synthetic-inference-key"
+
+    saved = {
+        "client_id": "client-1", "issuer": GATEWAY, "access_token": "access-1", "refresh_token": "refresh-1",
+        "bound": True, "expires_at": int(time.time()) + 600, "user_id": "alice", "team_id": "team-a",
+        "key": ec.generate_private_key(ec.SECP256R1()).private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption(),
+        ).decode(),
+    }
+
+    async def save(**changes):
+        async with database.sessions.begin() as db:
+            await db.merge(GatewayCredential(
+                user_id=ctx.scope.payer_id, encrypted=database.security.seal({**saved, **changes}),
+            ))
+
+    await save()
+    await perform(ctx, logical="signed-in")
+    assert ctx.calls[-1]["authorization"] == "DPoP access-1"
+    opened_proof(SimpleNamespace(headers=ctx.calls[-1]), "POST", GATEWAY + "/v1/responses", "access-1")
+
+    async def attempt(logical):
+        activity = InferenceActivity(database, ctx.scope, logical + "/1", logical_identity=logical)
+        token = INFERENCE_ACTIVITY.set(activity)
+        try:
+            async with httpx2.AsyncClient(transport=InferenceUsageTransport(
+                httpx2.MockTransport(lambda request: ctx.calls.append(request)), require_admission=True,
+            )) as client:
+                with pytest.raises((httpx.HTTPStatusError, PermissionError)):
+                    await client.post(
+                        "https://gateway.invalid/v1/responses", headers={"authorization": "Bearer synthetic-inference-key"},
+                        json={"model": "test", "input": "hello"},
+                    )
+        finally:
+            INFERENCE_ACTIVITY.reset(token)
+        return activity
+
+    await save(expires_at=0)
+    sent, gateway.down = len(ctx.calls), True
+    assert (await attempt("gateway-down")).admission_error is None
+    gateway.down, gateway.refuse_token = False, True
+    assert isinstance((await attempt("refused")).admission_error, PermissionError)
+    assert len(ctx.calls) == sent
+    assert [row.status for row in await requests(ctx)][-2:] == ["not_dispatched", "not_dispatched"]

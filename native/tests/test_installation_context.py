@@ -162,13 +162,6 @@ def test_raw_bound_commands_cannot_ignore_a_receipt_when_flag_is_omitted(tmp_pat
         load_entrypoint_config(environment, operation=command)
 
 
-def test_runtime_requires_explicit_existing_configuration(environment):
-    from moyai.runtime import Runtime
-    configured = load_product_config(environment)
-    with pytest.raises(ValueError, match="explicit ProductConfig"):
-        Runtime(configured.native_settings())
-
-
 async def test_identity_failure_precedes_resource_start_and_admission(environment, monkeypatch):
     from temporalio.client import Client
 
@@ -396,25 +389,6 @@ async def test_cli_data_dir_override_does_not_hide_conflicting_raw_casing(tmp_pa
     with pytest.raises(ProductConfigurationError):
         await cli.run(SimpleNamespace(command="dev", data_dir=str(tmp_path)))
     constructor.assert_not_called()
-
-
-async def test_cli_data_dir_preserves_receipt_free_development(tmp_path, monkeypatch):
-    from moyai import cli
-
-    class BeforeRuntimeStart(Exception):
-        pass
-
-    environment = {"DATA_DIR": str(tmp_path / "previous")}
-    monkeypatch.setattr(os, "environ", environment)
-    monkeypatch.setattr(cli, "load_dotenv", Mock())
-    constructor = Mock(side_effect=BeforeRuntimeStart)
-    monkeypatch.setattr(cli, "Runtime", constructor)
-    with pytest.raises(BeforeRuntimeStart):
-        await cli.run(SimpleNamespace(command="dev", data_dir=str(tmp_path / "selected")))
-    settings, = constructor.call_args.args
-    assert settings.data_dir == tmp_path / "selected"
-    assert constructor.call_args.kwargs["product_config"] is None
-    assert environment == {"DATA_DIR": str(tmp_path / "previous")}
 
 
 async def test_transcript_repair_checks_identity_before_direct_database_start(environment, monkeypatch):

@@ -74,6 +74,17 @@
       "type": "string",
       "minLength": 1
     },
+    "lambdaGuest": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "supervisorSecret": {
+          "type": "string",
+          "maxLength": 253,
+          "pattern": "^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
+        }
+      }
+    },
     "databaseSecret": {
       "type": "string",
       "minLength": 1

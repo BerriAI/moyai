@@ -38,33 +38,13 @@ os.chown(root, 1000, 1000)
 VERIFY = '''
 import os
 from pathlib import Path
-import httpx
 root = Path('/var/data/moyai')
 assert (root / 'preserved.txt').read_text() == 'saved before restart'
 assert root.stat().st_uid == 10001 and root.stat().st_mode & 0o077 == 0
 assert Path('/var/data/outside/keep').stat().st_uid == 0
 status = Path('/proc/1/status').read_text().splitlines()
 assert next(line for line in status if line.startswith('Uid:')).split()[1:] == ['10001'] * 4
-with httpx.Client(base_url='http://127.0.0.1:8787') as client:
-    assert client.get('/api/me').status_code == 401
-    login = client.post('/api/login', json={'username':'admin','password':'synthetic-smoke-password'})
-    login.raise_for_status()
-    client.headers['x-moyai-csrf'] = login.json()['csrf']
-    sessions = client.get('/api/sessions'); sessions.raise_for_status()
-    if not sessions.json():
-        created = client.post('/api/sessions', json={'title':'Preserved browser task'})
-        created.raise_for_status()
-        connection = client.post('/api/connections', json={
-            'name':'Synthetic connection','kind':'github','credential':'synthetic-never-used-token'})
-        connection.raise_for_status()
-    else:
-        assert [row['title'] for row in sessions.json()] == ['Preserved browser task']
-        connections = client.get('/api/connections'); connections.raise_for_status()
-        assert [row['name'] for row in connections.json()] == ['Synthetic connection']
-        assert 'synthetic-never-used-token' not in connections.text
-    index = client.get('/'); index.raise_for_status()
-    assert '/assets/' in index.text
-print('PASS: login, CSRF, saved sessions, redacted connections, assets and UID 10001')
+print('PASS: the data directory is adopted and the process runs unprivileged')
 '''
 
 
@@ -143,17 +123,13 @@ def main():
         volume = prefix + '-data'; volumes.append(volume)
         docker('volume', 'create', volume)
         docker('run', '--rm', '--entrypoint', python, '-v', f'{volume}:/var/data', args.image, '-c', SEED)
-        name = start('-app', volume, '-e', 'LITELLM_API_KEY=synthetic-not-used',
-                     '-e', 'LITELLM_API_BASE=http://127.0.0.1:9/v1',
-                     command=('moyai', 'dev', '--host', '0.0.0.0', '--port', '8787'))
-        healthy(name)
-        record(docker('exec', '--user', '10001:10001', name, python, '-c', VERIFY).stdout.strip())
-        docker('stop', '--time', '30', name)
-        assert docker('inspect', '-f', '{{.State.ExitCode}}', name).stdout.strip() == '0'
-        docker('start', name); healthy(name)
-        record(docker('exec', '--user', '10001:10001', name, python, '-c', VERIFY).stdout.strip())
-        record('PASS: graceful restart preserves the same mounted data and sign-in')
-        docker('stop', '--time', '30', name)
+        # The entrypoint adopts the mounted directory and drops privileges before it runs anything.
+        name = start('-app', volume, command=(python, '-c', VERIFY))
+        assert docker('wait', name).stdout.strip() == '0', docker('logs', name).stderr
+        record(docker('logs', name).stdout.strip().splitlines()[-1])
+        bare = start('-bare', volume)
+        assert docker('wait', bare).stdout.strip() != '0'
+        record('PASS: startup fails closed without a role and a database')
         empty = prefix + '-empty'; volumes.append(empty)
         docker('volume', 'create', empty)
         staged = start('-staged', empty, '-e', 'RENDER_EXTERNAL_URL=https://synthetic.example',

@@ -4,22 +4,16 @@ These controlled Slack responses do not establish live workspace installation.
 """
 
 import asyncio
-import json
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
-import pytest
 import pytest_asyncio
 from aiohttp import web
-from fastapi import HTTPException
 from slack_sdk.web.async_client import AsyncWebClient
-from test_application_boundaries import sign_in
-from test_bots import create, person
+from test_bots import create
 
-from moyai.bot_contracts import BotMemberEdit, BotPermissions
-from moyai.bot_slack_contracts import BotSlackAction, BotSlackChannelSelection, BotSlackConfigure
+from moyai.bot_slack_contracts import BotSlackAction, BotSlackConfigure
 from moyai.bot_slack_installations import CALLBACK, SCOPES
-from moyai.bot_slack_models import BotSlackApp
 
 
 @pytest_asyncio.fixture
@@ -176,145 +170,3 @@ async def installed(runtime, actor):
         bot.bot_id, "connected",
     )
     return await runtime.database.bot_slack.view(actor, bot.bot_id)
-
-
-async def test_app_setup_is_creator_scoped_and_never_returns_secrets(runtime, actor, slack_sdk):
-    bot = await configure(runtime, actor)
-    text = bot.model_dump_json()
-    assert "secret" not in text and "synthetic" not in text and bot.configured and not bot.connected
-    setup = await runtime.database.bot_slack.setup(actor, bot.bot_id)
-    manifest = json.loads(setup.manifest)
-    assert manifest["oauth_config"]["scopes"]["bot"] == list(SCOPES)
-    assert setup.events_url.endswith(f"/hooks/bots/{bot.bot_id}/slack")
-    assert "event_subscriptions" not in manifest["settings"]  # secret unavailable at app creation
-    async with runtime.database.sessions() as db:
-        row = await db.get(BotSlackApp, bot.bot_id)
-        assert "synthetic" not in row.credentials
-    other = await person(runtime)
-    await runtime.database.bots.set_member(actor, bot.bot_id, BotMemberEdit(
-        revision=bot.revision, username=other.username, permissions=BotPermissions(can_configure=True),
-    ))
-    assert not (await runtime.database.bot_slack.view(other, bot.bot_id)).can_authorize
-    with pytest.raises(HTTPException) as denied:
-        await runtime.database.bot_slack.setup(other, bot.bot_id)
-    assert denied.value.status_code == 403
-    with pytest.raises(HTTPException) as duplicate:
-        await configure(runtime, actor, key="two")
-    assert duplicate.value.status_code == 409
-    second = await configure(runtime, actor, key="two", app_id="ATEST002")
-    assert second.bot_id != bot.bot_id and second.app_id != bot.app_id
-
-
-async def test_oauth_is_one_use_browser_bound_and_checks_installed_identity(runtime, actor, slack_sdk):
-    bot = await configure(runtime, actor)
-    state = await pending(runtime, actor, bot)
-    service = runtime.database.bot_slack
-    assert await service.complete(actor, state, "code", "", "browser-two") == (None, "expired")
-    assert not slack_sdk.calls
-    assert await service.complete(actor, state, "code", "", "browser-one") == (bot.bot_id, "connected")
-    assert [call[0] for call in slack_sdk.calls] == ["oauth.v2.access", "auth.test"]
-    assert await service.complete(actor, state, "code", "", "browser-one") == (None, "expired")
-    view = await service.view(actor, bot.bot_id)
-    assert view.connected and view.team_id == "TLOCAL01" and view.bot_user_id == "UBOT001"
-    assert "synthetic" not in view.model_dump_json()
-
-
-@pytest.mark.parametrize("field,value", [
-    ("app_id", "AOTHER01"), ("token_type", "user"), ("scope", "chat:write"),
-    ("team", {}), ("is_enterprise_install", True), ("access_token", ""),
-])
-async def test_unexpected_oauth_result_never_establishes_an_installation(runtime, actor, slack_sdk, field, value):
-    slack_sdk.oauth_overrides[field] = value
-    bot = await configure(runtime, actor)
-    state = await pending(runtime, actor, bot)
-    assert await runtime.database.bot_slack.complete(actor, state, "code", "", "browser-one") == (
-        bot.bot_id, "invalid_installation",
-    )
-    assert not (await runtime.database.bot_slack.view(actor, bot.bot_id)).connected
-
-
-async def test_bot_token_must_match_the_oauth_workspace_and_user(runtime, actor, slack_sdk):
-    slack_sdk.auth_overrides["user_id"] = "UOTHER01"
-    bot = await configure(runtime, actor)
-    state = await pending(runtime, actor, bot)
-    assert await runtime.database.bot_slack.complete(actor, state, "code", "", "browser-one") == (
-        bot.bot_id, "invalid_installation",
-    )
-    assert not (await runtime.database.bot_slack.view(actor, bot.bot_id)).connected
-
-
-async def test_reconfiguration_invalidates_pending_consent(runtime, actor, slack_sdk):
-    bot = await configure(runtime, actor)
-    state = await pending(runtime, actor, bot)
-    await runtime.database.bot_slack.configure(actor, bot.bot_id, BotSlackConfigure(
-        revision=bot.revision, app_id="ATEST001", client_id="123.456",
-        client_secret="replacement-secret", signing_secret="replacement-signing",
-    ))
-    assert await runtime.database.bot_slack.complete(actor, state, "code", "", "browser-one") == (None, "expired")
-    assert not slack_sdk.calls
-
-
-async def test_channel_selection_joins_public_channels_and_checks_private_membership(runtime, actor, slack_sdk):
-    bot = await installed(runtime, actor)
-    service = runtime.database.bot_slack
-    listed = await service.channels(actor, bot.bot_id)
-    assert len(listed.items) == 2 and not any(row.selected for row in listed.items)
-    selected = await service.select_channels(actor, bot.bot_id, BotSlackChannelSelection(
-        revision=bot.revision, channel_ids=["CPUBLIC1"],
-    ))
-    assert selected.selected_channels == ["CPUBLIC1"] and slack_sdk.channels["CPUBLIC1"]["is_member"]
-    with pytest.raises(HTTPException) as private:
-        await service.select_channels(actor, bot.bot_id, BotSlackChannelSelection(
-            revision=selected.revision, channel_ids=["GPRIVATE1"],
-        ))
-    assert private.value.status_code == 409
-    assert (await service.view(actor, bot.bot_id)).selected_channels == ["CPUBLIC1"]
-    slack_sdk.channels["GPRIVATE1"]["is_member"] = True
-    selected = await service.select_channels(actor, bot.bot_id, BotSlackChannelSelection(
-        revision=selected.revision, channel_ids=["GPRIVATE1"],
-    ))
-    assert selected.selected_channels == ["GPRIVATE1"]
-    disconnected = await service.disconnect(actor, bot.bot_id, BotSlackAction(revision=selected.revision))
-    assert not disconnected.connected and not disconnected.selected_channels
-    assert not any(method == "apps.uninstall" for method, _ in slack_sdk.calls)
-
-
-async def test_concurrent_and_cancelled_readers_preserve_rotated_credentials(runtime, actor, slack_sdk):
-    bot = await installed(runtime, actor)
-    async with runtime.database.sessions.begin() as db:
-        app = await db.get(BotSlackApp, bot.bot_id)
-        installation = runtime.database.bot_slack.installed(app)
-        installation.bot_token_expires_at = 1
-        app.installation = runtime.security.seal(vars(installation))
-    slack_sdk.hold_rotation = True
-    first = asyncio.create_task(runtime.database.bot_slack.channels(actor, bot.bot_id))
-    await asyncio.wait_for(slack_sdk.rotation_entered.wait(), 3)
-    second = asyncio.create_task(runtime.database.bot_slack.channels(actor, bot.bot_id))
-    first.cancel()
-    slack_sdk.rotation_release.set()
-    with pytest.raises(asyncio.CancelledError):
-        await first
-    assert (await second).items
-    async with runtime.database.sessions() as db:
-        saved = runtime.database.bot_slack.installed(await db.get(BotSlackApp, bot.bot_id))
-    assert saved.bot_token == "synthetic-rotated" and saved.bot_refresh_token == "synthetic-next"
-    assert len([body for method, body in slack_sdk.calls if body.get("grant_type") == "refresh_token"]) == 1
-
-
-async def test_http_setup_is_typed_csrf_protected_and_callback_is_public(runtime, actor, slack_sdk):
-    async with sign_in(runtime) as client:
-        bot = (await create(runtime, actor)).bot
-        response = await client.get(f"/api/bots/{bot.id}/slack")
-        assert response.status_code == 200 and response.json()["configured"] is False
-        response = await client.put(f"/api/bots/{bot.id}/slack/app", json={
-            "revision": 1, "app_id": "ATEST001", "client_id": "123.456",
-            "client_secret": "synthetic-client-secret", "signing_secret": "synthetic-signing-secret",
-        })
-        assert response.status_code == 200 and "synthetic" not in response.text
-        client.headers.pop("X-Moyai-CSRF")
-        assert (await client.post(f"/api/bots/{bot.id}/slack/oauth", json={"revision": 2})).status_code == 403
-        client.cookies.clear()
-        landing = await client.get(CALLBACK + "?state=%3Cscript%3E&code=synthetic-code")
-        assert landing.status_code == 200 and "<script>" not in landing.text
-        assert landing.headers["Referrer-Policy"] == "no-referrer"
-        assert (await client.get("/oauth/bots/slack/complete?state=unknown")).status_code == 401

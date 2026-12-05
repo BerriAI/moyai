@@ -39,6 +39,12 @@ AWS references (checked November 30, 2026):
 
 ## Build and install from this revision
 
+For a versioned release with signed Helm artifacts, prefer the
+[verified-chart installation](../charts/moyai/README.md#install). Its signed EKS
+preset pins the application and workspace images to the same source revision.
+The manual build instructions below are for source qualification or a separately
+managed registry; they do not create a publisher-signed release.
+
 Build the application and workspace from the same source revision. The
 public `Kubernetes workspace` workflow checks the workspace on pull requests
 and `main`, without publishing. The private `BerriAI/moyai-releaser`
@@ -84,7 +90,7 @@ kubernetesSandbox:
 
 ```sh
 kubectl get runtimeclass isolated-sandbox
-helm upgrade --install moyai ./charts/moyai \
+helm install moyai ./charts/moyai \
   --namespace moyai --create-namespace \
   -f installation.yaml -f eks-sandboxes.yaml --wait --timeout 15m
 ```
@@ -156,6 +162,15 @@ into a new Job. Files and installed software persist; live processes and RAM do
 not. The same limitations as Lambda filesystem checkpoints apply (including the
 4 GiB compressed archive limit). Desktop transport uses the existing remote
 command path; no new streaming-video protocol is added.
+
+SELinux labels belong to the replacement sandbox's runtime policy. Checkpoints
+omit `security.selinux`, and restore ignores that label in older archives while
+retaining the new sandbox's labels. File capabilities, POSIX ACLs, ownership,
+modes, and other extended attributes still restore; their failures remain errors.
+This behavior requires a workspace image containing the fix. Updating the default
+image does not update existing computers or their accepted checkpoints: those
+continue to select their pinned image. Do not rewrite checkpoint image digests
+as an upgrade shortcut.
 
 Job and Pod UIDs fence every computer. A replacement Pod cannot inherit the old
 computer identity or credentials. Launch receipts survive Job garbage collection,

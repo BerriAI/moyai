@@ -11,7 +11,6 @@ import secrets
 import stat
 import tempfile
 from collections.abc import Mapping
-from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -122,20 +121,6 @@ def write_private_bytes(path: Path, value: bytes, *, replace: bool = True) -> No
         Path(temporary).unlink(missing_ok=True)
 
 
-@contextmanager
-def standalone_lock(environment: Mapping[str, str]):
-    import fcntl
-
-    path = state_path(environment).parent / ".standalone-runtime.lock"
-    with path.open("a") as handle:
-        os.chmod(path, 0o600)
-        try:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise InstallationError("The standalone application is still running; stop it before maintenance.") from None
-        yield
-
-
 def _required(environment: Mapping[str, str], name: str) -> str:
     value = environment.get(name, "").strip()
     if not value:
@@ -187,9 +172,11 @@ def configuration(environment: Mapping[str, str], state: dict | None, *, role: s
     values = dict(environment)
     values.setdefault("DATA_DIR", str(state_path(environment).parent))
     authority = {"DATA_DIR": values["DATA_DIR"]}
-    topology = values.get("MOYAI_INSTALL_TOPOLOGY", "standalone")
-    if topology not in {"standalone", "split"}:
-        raise InstallationError("MOYAI_INSTALL_TOPOLOGY must be standalone or split.")
+    if values.get("MOYAI_INSTALL_TOPOLOGY", "split") != "split":
+        raise InstallationError(
+            "Single-container installations are no longer supported. Keep the previous image for that "
+            "installation, or install this release fresh with its API, coordinator, broker and worker."
+        )
     name = values.get("MOYAI_INSTALLATION_ID", "moyai")
     if not re.fullmatch(r"[a-z][a-z0-9]{0,7}", name):
         raise InstallationError("MOYAI_INSTALLATION_ID must have 1–8 lowercase letters/digits, starting with a letter.")
@@ -260,7 +247,7 @@ def configuration(environment: Mapping[str, str], state: dict | None, *, role: s
     ):
         raise InstallationError("Product and native object prefixes must be separate.")
     scope = {
-        "topology": topology, "installation": name, "database": address._replace(
+        "topology": "split", "installation": name, "database": address._replace(
             netloc=f"{address.hostname}:{address.port or 5432}", fragment="",
         ).geturl(),
         "product_schema": product_schema, "native_schema": native_schema,
@@ -282,8 +269,7 @@ def configuration(environment: Mapping[str, str], state: dict | None, *, role: s
         authority.update(state["secrets"])
     authority.update(
         MOYAI_CORE="pydantic",
-        MOYAI_PRODUCT_MODE="existing" if topology == "split" else "standalone",
-        MOYAI_RUNTIME_ROLE=role if topology == "split" else "standalone",
+        MOYAI_RUNTIME_ROLE=role,
         MOYAI_NATIVE_SCHEMA_MODE="verify",
         MOYAI_DATABASE_INITIALIZE="false",
         MOYAI_NATIVE_DATABASE_SCHEMA=native_schema,
@@ -296,7 +282,7 @@ def configuration(environment: Mapping[str, str], state: dict | None, *, role: s
         TEMPORAL_ENABLED="true",
         TEMPORAL_TLS=values.get("TEMPORAL_TLS", "true"),
         TEMPORAL_NAMESPACE=namespace,
-        TEMPORAL_TASK_QUEUE=f"{name}-original-v1" if topology == "split" else f"{name}-native-v1",
+        TEMPORAL_TASK_QUEUE=f"{name}-original-v1",
         OBJECT_STORAGE_PREFIX=original_prefix,
         MOYAI_NATIVE_OBJECT_PREFIX=native_prefix,
         MOYAI_ARTIFACT_BUCKET=values["OBJECT_STORAGE_BUCKET"],
@@ -313,16 +299,9 @@ def configuration(environment: Mapping[str, str], state: dict | None, *, role: s
         SESSION_TITLES_ENABLED=values.get("SESSION_TITLES_ENABLED", "false"),
         MAINTENANCE_DRAIN="false",
         MOYAI_INSTALL_SCOPE=digest,
+        MOYAI_DATABASE_SCHEMA=product_schema, MOYAI_NATIVE_SCHEMA=native_schema,
+        MOYAI_SCHEMA_MODE="verify", MOYAI_SEPARATE_BROKER="true", MOYAI_COORDINATOR_HANDOFF="true",
     )
-    if topology == "split":
-        authority.update(
-            MOYAI_DATABASE_SCHEMA=product_schema, MOYAI_NATIVE_SCHEMA=native_schema,
-            MOYAI_SCHEMA_MODE="verify", MOYAI_SEPARATE_BROKER="true", MOYAI_COORDINATOR_HANDOFF="true",
-        )
-    else:
-        for field in ("MOYAI_DATABASE_SCHEMA", "MOYAI_NATIVE_SCHEMA", "MOYAI_SCHEMA_MODE"):
-            values.pop(field, None)
-        authority.update(MOYAI_SEPARATE_BROKER="false", MOYAI_COORDINATOR_HANDOFF="false")
     authority["MOYAI_DATABASE_URL"] = database
     authority["MODAL_APP_NAME"] = authority["MOYAI_MODAL_APP"]
     identity_required = values.get("MOYAI_TEMPORAL_REQUIRE_IDENTITY", "false")
@@ -363,5 +342,4 @@ def new_state(environment: Mapping[str, str], values: Mapping[str, str]) -> dict
     return {
         "version": 1, "scope": values["MOYAI_INSTALL_SCOPE"], "secrets": generated,
         "phase": "prepared", "revision": values["MOYAI_BUILD_SHA"], "activation_pending": True,
-        "standalone_lock_protocol": 1,
     }

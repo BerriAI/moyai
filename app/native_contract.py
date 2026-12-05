@@ -9,8 +9,8 @@ import hashlib
 import re
 
 CORE_IDENTITY = "pydantic-v1"
-# Restricted web chats require workers to recheck immutable membership receipts.
-NATIVE_PROTOCOL_REVISION = 26
+# Workers must understand guest replacement and brokers must fence the old grant.
+NATIVE_PROTOCOL_REVISION = 29
 FRAMEWORK_VERSIONS = {
     "pydantic-ai": "2.55.0",
     "pydantic-ai-harness": "0.55.0",
@@ -53,6 +53,9 @@ def core_contract(settings):
     if settings.entra_enabled():
         # Every role authorizing these accounts must agree on the tenant and app.
         contract["entra"] = {"tenant": settings.entra_tenant_id.lower(), "client": settings.entra_client_id.lower()}
+    if settings.moyai_gateway_login:
+        # Every role authorizing these accounts must agree that the gateway signs people in.
+        contract["gateway_login"] = True
     if deployment and not bridge:
         # The fleet identity and handoff protocol must agree across roles.
         # Build IDs intentionally differ during a reviewed release overlap.

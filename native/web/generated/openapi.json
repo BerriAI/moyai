@@ -2625,6 +2625,11 @@
             "title": "Entra Enabled",
             "type": "boolean"
           },
+          "gateway_enabled": {
+            "default": false,
+            "title": "Gateway Enabled",
+            "type": "boolean"
+          },
           "google_enabled": {
             "title": "Google Enabled",
             "type": "boolean"
@@ -2652,7 +2657,8 @@
           "google_enabled",
           "entra_enabled",
           "okta_enabled",
-          "access_enabled"
+          "access_enabled",
+          "gateway_enabled"
         ],
         "title": "AuthConfig",
         "type": "object"
@@ -5263,6 +5269,153 @@
         "title": "BotAccessStatus",
         "type": "object"
       },
+      "BotAccountDecline": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "const": "decline",
+            "title": "Action",
+            "type": "string"
+          },
+          "tool_call_id": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Tool Call Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "action",
+          "tool_call_id"
+        ],
+        "title": "BotAccountDecline",
+        "type": "object"
+      },
+      "BotAccountGrant": {
+        "additionalProperties": false,
+        "properties": {
+          "acknowledge_access": {
+            "default": false,
+            "title": "Acknowledge Access",
+            "type": "boolean"
+          },
+          "action": {
+            "const": "grant",
+            "title": "Action",
+            "type": "string"
+          },
+          "connection_id": {
+            "maxLength": 36,
+            "minLength": 1,
+            "title": "Connection Id",
+            "type": "string"
+          },
+          "connection_revision": {
+            "minimum": 1.0,
+            "title": "Connection Revision",
+            "type": "integer"
+          },
+          "revision": {
+            "minimum": 1.0,
+            "title": "Revision",
+            "type": "integer"
+          },
+          "tool_call_id": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Tool Call Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "revision",
+          "connection_id",
+          "connection_revision",
+          "action",
+          "tool_call_id"
+        ],
+        "title": "BotAccountGrant",
+        "type": "object"
+      },
+      "BotAccountRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "connection_id": {
+            "anyOf": [
+              {
+                "maxLength": 36,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Connection Id"
+          },
+          "provider": {
+            "anyOf": [
+              {
+                "enum": [
+                  "linear",
+                  "notion",
+                  "github",
+                  "google_calendar",
+                  "gmail"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "slack",
+                "type": "string"
+              }
+            ],
+            "title": "Provider"
+          },
+          "reason": {
+            "maxLength": 500,
+            "minLength": 1,
+            "title": "Reason",
+            "type": "string"
+          }
+        },
+        "required": [
+          "provider",
+          "reason"
+        ],
+        "title": "BotAccountRequest",
+        "type": "object"
+      },
+      "BotAccountResolution": {
+        "additionalProperties": false,
+        "properties": {
+          "status": {
+            "enum": [
+              "granted",
+              "declined"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Turn Id"
+          }
+        },
+        "required": [
+          "status",
+          "turn_id"
+        ],
+        "title": "BotAccountResolution",
+        "type": "object"
+      },
       "BotAutomationPolicyEdit": {
         "additionalProperties": false,
         "properties": {
@@ -5414,6 +5567,17 @@
             "title": "Bot Id",
             "type": "string"
           },
+          "bot_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Bot Name"
+          },
           "can_revoke": {
             "title": "Can Revoke",
             "type": "boolean"
@@ -5479,6 +5643,7 @@
         "required": [
           "id",
           "bot_id",
+          "bot_name",
           "connection_id",
           "name",
           "kind",
@@ -5605,11 +5770,22 @@
             "title": "Can Add",
             "type": "boolean"
           },
+          "can_give_personal": {
+            "title": "Can Give Personal",
+            "type": "boolean"
+          },
           "items": {
             "items": {
               "$ref": "#/components/schemas/BotConnectionAccess"
             },
             "title": "Items",
+            "type": "array"
+          },
+          "personal_connection_kinds": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Personal Connection Kinds",
             "type": "array"
           },
           "revision": {
@@ -5621,6 +5797,8 @@
           "bot_id",
           "revision",
           "can_add",
+          "can_give_personal",
+          "personal_connection_kinds",
           "items"
         ],
         "title": "BotConnections",
@@ -5720,10 +5898,49 @@
           }
         },
         "required": [
-          "request_key",
-          "name"
+          "name",
+          "request_key"
         ],
         "title": "BotCreate",
+        "type": "object"
+      },
+      "BotDefinition": {
+        "additionalProperties": false,
+        "properties": {
+          "avatar": {
+            "default": "moyai",
+            "enum": [
+              "moyai",
+              "spark",
+              "code",
+              "compass"
+            ],
+            "title": "Avatar",
+            "type": "string"
+          },
+          "description": {
+            "default": "",
+            "maxLength": 1000,
+            "title": "Description",
+            "type": "string"
+          },
+          "instructions": {
+            "default": "",
+            "maxLength": 32000,
+            "title": "Instructions",
+            "type": "string"
+          },
+          "name": {
+            "maxLength": 100,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "title": "BotDefinition",
         "type": "object"
       },
       "BotDelete": {
@@ -5961,6 +6178,16 @@
             "title": "Kind",
             "type": "string"
           },
+          "pending_question": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PendingRequests"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "revision": {
             "title": "Revision",
             "type": "integer"
@@ -6038,7 +6265,8 @@
           "created_at",
           "state",
           "revision",
-          "snoozed_until"
+          "snoozed_until",
+          "pending_question"
         ],
         "title": "BotInboxItem",
         "type": "object"
@@ -7096,6 +7324,39 @@
         "title": "BotPermissions",
         "type": "object"
       },
+      "BotPersonalConnectionGrant": {
+        "additionalProperties": false,
+        "properties": {
+          "acknowledge_access": {
+            "default": false,
+            "title": "Acknowledge Access",
+            "type": "boolean"
+          },
+          "connection_id": {
+            "maxLength": 36,
+            "minLength": 1,
+            "title": "Connection Id",
+            "type": "string"
+          },
+          "connection_revision": {
+            "minimum": 1.0,
+            "title": "Connection Revision",
+            "type": "integer"
+          },
+          "revision": {
+            "minimum": 1.0,
+            "title": "Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "revision",
+          "connection_id",
+          "connection_revision"
+        ],
+        "title": "BotPersonalConnectionGrant",
+        "type": "object"
+      },
       "BotPromiseClose": {
         "additionalProperties": false,
         "properties": {
@@ -7303,6 +7564,29 @@
           "updated_at"
         ],
         "title": "BotPromiseView",
+        "type": "object"
+      },
+      "BotQuestion": {
+        "description": "A saved question the current requester can answer in this conversation.",
+        "properties": {
+          "can_reply_with_text": {
+            "title": "Can Reply With Text",
+            "type": "boolean"
+          },
+          "pending": {
+            "$ref": "#/components/schemas/PendingRequests"
+          },
+          "turn_id": {
+            "title": "Turn Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "turn_id",
+          "pending",
+          "can_reply_with_text"
+        ],
+        "title": "BotQuestion",
         "type": "object"
       },
       "BotSecretCreate": {
@@ -8837,8 +9121,8 @@
           }
         },
         "required": [
-          "request_key",
           "name",
+          "request_key",
           "token"
         ],
         "title": "BotTemplateLinkCopy",
@@ -9557,6 +9841,127 @@
         "title": "BrowserTabs",
         "type": "object"
       },
+      "CalendarEventCreate": {
+        "additionalProperties": false,
+        "properties": {
+          "calendar_id": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "title": "Calendar Id",
+            "type": "string"
+          },
+          "event_id": {
+            "description": "Choose a new UUID without hyphens. Keep this ID for verification and retries.",
+            "pattern": "^[a-f0-9]{32}$",
+            "title": "Event Id",
+            "type": "string"
+          },
+          "meeting": {
+            "$ref": "#/components/schemas/NewCalendarMeeting"
+          },
+          "send_updates": {
+            "description": "Google notification recipients: all attendees, external calendar guests only, or none.",
+            "enum": [
+              "all",
+              "externalOnly",
+              "none"
+            ],
+            "title": "Send Updates",
+            "type": "string"
+          }
+        },
+        "required": [
+          "calendar_id",
+          "send_updates",
+          "event_id",
+          "meeting"
+        ],
+        "title": "CalendarEventCreate",
+        "type": "object"
+      },
+      "CalendarEventEdit": {
+        "additionalProperties": false,
+        "properties": {
+          "calendar_id": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "title": "Calendar Id",
+            "type": "string"
+          },
+          "changes": {
+            "$ref": "#/components/schemas/CalendarMeetingEdits"
+          },
+          "current_attendees": {
+            "description": "All email addresses on the current meeting, including its organizer if listed as an attendee.",
+            "items": {
+              "maxLength": 254,
+              "minLength": 3,
+              "pattern": "^[^\\s@<>]+@[^\\s@<>]+$",
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Current Attendees",
+            "type": "array"
+          },
+          "current_start": {
+            "description": "Current start.date or start.dateTime from the exact event.",
+            "maxLength": 40,
+            "minLength": 1,
+            "title": "Current Start",
+            "type": "string"
+          },
+          "current_title": {
+            "description": "Current event summary exactly as read. Use an empty string for an untitled event.",
+            "maxLength": 1000,
+            "title": "Current Title",
+            "type": "string"
+          },
+          "etag": {
+            "description": "Exact quoted etag from a fresh event read.",
+            "maxLength": 1024,
+            "title": "Etag",
+            "type": "string"
+          },
+          "event_id": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "title": "Event Id",
+            "type": "string"
+          },
+          "send_updates": {
+            "description": "Google notification recipients: all attendees, external calendar guests only, or none.",
+            "enum": [
+              "all",
+              "externalOnly",
+              "none"
+            ],
+            "title": "Send Updates",
+            "type": "string"
+          },
+          "target": {
+            "enum": [
+              "event",
+              "instance",
+              "series"
+            ],
+            "title": "Target",
+            "type": "string"
+          }
+        },
+        "required": [
+          "calendar_id",
+          "send_updates",
+          "event_id",
+          "etag",
+          "target",
+          "current_title",
+          "current_start",
+          "current_attendees",
+          "changes"
+        ],
+        "title": "CalendarEventEdit",
+        "type": "object"
+      },
       "CalendarHintReceipt": {
         "properties": {
           "received": {
@@ -9569,6 +9974,78 @@
           "received"
         ],
         "title": "CalendarHintReceipt",
+        "type": "object"
+      },
+      "CalendarMeetingEdits": {
+        "additionalProperties": false,
+        "properties": {
+          "attendees": {
+            "anyOf": [
+              {
+                "items": {
+                  "maxLength": 254,
+                  "minLength": 3,
+                  "pattern": "^[^\\s@<>]+@[^\\s@<>]+$",
+                  "type": "string"
+                },
+                "maxItems": 20,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Attendees"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "maxLength": 4000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description"
+          },
+          "location": {
+            "anyOf": [
+              {
+                "maxLength": 1000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Location"
+          },
+          "period": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MeetingPeriod"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "summary": {
+            "anyOf": [
+              {
+                "maxLength": 1000,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Summary"
+          }
+        },
+        "title": "CalendarMeetingEdits",
         "type": "object"
       },
       "CapabilityUpdateEvent": {
@@ -10205,6 +10682,11 @@
               }
             ],
             "title": "Attention Tools"
+          },
+          "calendar_event_writes": {
+            "default": false,
+            "title": "Calendar Event Writes",
+            "type": "boolean"
           },
           "gateway": {
             "anyOf": [
@@ -13219,6 +13701,149 @@
         "title": "GoalView",
         "type": "object"
       },
+      "GuestHelperInput": {
+        "additionalProperties": false,
+        "description": "Existing public helper request schema.",
+        "properties": {
+          "tool_call_id": {
+            "maxLength": 250,
+            "minLength": 1,
+            "title": "Tool Call Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "tool_call_id"
+        ],
+        "title": "GuestHelperInput",
+        "type": "object"
+      },
+      "GuestHelperResult": {
+        "properties": {
+          "output": {
+            "title": "Output",
+            "type": "string"
+          }
+        },
+        "required": [
+          "output"
+        ],
+        "title": "GuestHelperResult",
+        "type": "object"
+      },
+      "GuestHelperStart": {
+        "properties": {
+          "operation": {
+            "$ref": "#/components/schemas/GuestOperationRef"
+          },
+          "task": {
+            "title": "Task",
+            "type": "string"
+          }
+        },
+        "required": [
+          "task",
+          "operation"
+        ],
+        "title": "GuestHelperStart",
+        "type": "object"
+      },
+      "GuestModelResult": {
+        "description": "Trusted SDK response plus the operations it authorizes.\n\n``response`` uses the SDK's own JSON representation, including media.\nThe broker, not the guest, publishes this value.",
+        "properties": {
+          "calls": {
+            "items": {
+              "$ref": "#/components/schemas/GuestOperationRef"
+            },
+            "title": "Calls",
+            "type": "array"
+          },
+          "response": {
+            "title": "Response",
+            "type": "string"
+          }
+        },
+        "required": [
+          "response",
+          "calls"
+        ],
+        "title": "GuestModelResult",
+        "type": "object"
+      },
+      "GuestOperationRef": {
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "model",
+              "tool",
+              "helper"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "run_id": {
+            "title": "Run Id",
+            "type": "string"
+          },
+          "tool_call_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tool Call Id"
+          }
+        },
+        "required": [
+          "id",
+          "run_id",
+          "kind",
+          "name",
+          "tool_call_id"
+        ],
+        "title": "GuestOperationRef",
+        "type": "object"
+      },
+      "GuestToolCallInput": {
+        "additionalProperties": false,
+        "properties": {
+          "tool_call_id": {
+            "maxLength": 250,
+            "minLength": 1,
+            "title": "Tool Call Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "tool_call_id"
+        ],
+        "title": "GuestToolCallInput",
+        "type": "object"
+      },
+      "GuestToolResult": {
+        "properties": {
+          "result": {
+            "title": "Result",
+            "type": "string"
+          }
+        },
+        "required": [
+          "result"
+        ],
+        "title": "GuestToolResult",
+        "type": "object"
+      },
       "HTTPValidationError": {
         "properties": {
           "detail": {
@@ -14692,6 +15317,40 @@
         "title": "MeUser",
         "type": "object"
       },
+      "MeetingPeriod": {
+        "additionalProperties": false,
+        "description": "Exclusive end. Use two YYYY-MM-DD dates or two RFC3339 timestamps with offsets.",
+        "properties": {
+          "end": {
+            "maxLength": 40,
+            "title": "End",
+            "type": "string"
+          },
+          "start": {
+            "maxLength": 40,
+            "title": "Start",
+            "type": "string"
+          },
+          "time_zone": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Time Zone"
+          }
+        },
+        "required": [
+          "start",
+          "end"
+        ],
+        "title": "MeetingPeriod",
+        "type": "object"
+      },
       "MemoryInput": {
         "additionalProperties": false,
         "properties": {
@@ -14886,6 +15545,78 @@
           "request_key"
         ],
         "title": "Mutation",
+        "type": "object"
+      },
+      "NewCalendarMeeting": {
+        "additionalProperties": false,
+        "properties": {
+          "attendees": {
+            "anyOf": [
+              {
+                "items": {
+                  "maxLength": 254,
+                  "minLength": 3,
+                  "pattern": "^[^\\s@<>]+@[^\\s@<>]+$",
+                  "type": "string"
+                },
+                "maxItems": 20,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Attendees"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "maxLength": 4000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description"
+          },
+          "location": {
+            "anyOf": [
+              {
+                "maxLength": 1000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Location"
+          },
+          "period": {
+            "$ref": "#/components/schemas/MeetingPeriod"
+          },
+          "recurrence": {
+            "items": {
+              "maxLength": 1024,
+              "pattern": "^(RRULE|RDATE|EXDATE|EXRULE)[:;][^\\r\\n]+$",
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Recurrence",
+            "type": "array"
+          },
+          "summary": {
+            "maxLength": 1000,
+            "minLength": 1,
+            "title": "Summary",
+            "type": "string"
+          }
+        },
+        "required": [
+          "summary",
+          "period"
+        ],
+        "title": "NewCalendarMeeting",
         "type": "object"
       },
       "NewMessage": {
@@ -15538,6 +16269,17 @@
       },
       "PendingRequests": {
         "properties": {
+          "account_request": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BotAccountRequest"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "readOnly": true
+          },
           "approvals": {
             "items": {
               "$ref": "#/components/schemas/PendingToolCall"
@@ -15576,6 +16318,7 @@
           "calls",
           "approvals",
           "metadata",
+          "account_request",
           "questions"
         ],
         "title": "PendingRequests",
@@ -15610,6 +16353,35 @@
                 "type": "null"
               }
             ]
+          },
+          "bot_creation": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BotDefinition"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "readOnly": true
+          },
+          "calendar_change": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CalendarEventCreate"
+              },
+              {
+                "$ref": "#/components/schemas/CalendarEventEdit"
+              },
+              {
+                "$ref": "#/components/schemas/ReviewedCalendarEvent"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "readOnly": true,
+            "title": "Calendar Change"
           },
           "id": {
             "anyOf": [
@@ -15680,7 +16452,9 @@
           "provider_name",
           "provider_details",
           "part_kind",
-          "automation_approval"
+          "automation_approval",
+          "calendar_change",
+          "bot_creation"
         ],
         "title": "PendingToolCall",
         "type": "object"
@@ -15740,6 +16514,16 @@
       "PersonalOAuthRequest": {
         "additionalProperties": false,
         "properties": {
+          "calendar_event_writes": {
+            "default": false,
+            "title": "Calendar Event Writes",
+            "type": "boolean"
+          },
+          "calendar_existing_changes": {
+            "default": false,
+            "title": "Calendar Existing Changes",
+            "type": "boolean"
+          },
           "use_proactively": {
             "default": true,
             "title": "Use Proactively",
@@ -15791,6 +16575,16 @@
               }
             ],
             "title": "Attention Status"
+          },
+          "calendar_event_writes": {
+            "default": false,
+            "title": "Calendar Event Writes",
+            "type": "boolean"
+          },
+          "calendar_existing_changes": {
+            "default": false,
+            "title": "Calendar Existing Changes",
+            "type": "boolean"
           },
           "configured": {
             "title": "Configured",
@@ -15848,6 +16642,8 @@
           "name",
           "configured",
           "connected",
+          "calendar_event_writes",
+          "calendar_existing_changes",
           "connection_id",
           "revision",
           "use_proactively",
@@ -21442,6 +22238,85 @@
         "title": "ResponsibilityView",
         "type": "object"
       },
+      "ReviewedCalendarEvent": {
+        "additionalProperties": false,
+        "properties": {
+          "calendar_id": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "title": "Calendar Id",
+            "type": "string"
+          },
+          "current_attendees": {
+            "description": "All email addresses on the current meeting, including its organizer if listed as an attendee.",
+            "items": {
+              "maxLength": 254,
+              "minLength": 3,
+              "pattern": "^[^\\s@<>]+@[^\\s@<>]+$",
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Current Attendees",
+            "type": "array"
+          },
+          "current_start": {
+            "description": "Current start.date or start.dateTime from the exact event.",
+            "maxLength": 40,
+            "minLength": 1,
+            "title": "Current Start",
+            "type": "string"
+          },
+          "current_title": {
+            "description": "Current event summary exactly as read. Use an empty string for an untitled event.",
+            "maxLength": 1000,
+            "title": "Current Title",
+            "type": "string"
+          },
+          "etag": {
+            "description": "Exact quoted etag from a fresh event read.",
+            "maxLength": 1024,
+            "title": "Etag",
+            "type": "string"
+          },
+          "event_id": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "title": "Event Id",
+            "type": "string"
+          },
+          "send_updates": {
+            "description": "Google notification recipients: all attendees, external calendar guests only, or none.",
+            "enum": [
+              "all",
+              "externalOnly",
+              "none"
+            ],
+            "title": "Send Updates",
+            "type": "string"
+          },
+          "target": {
+            "enum": [
+              "event",
+              "instance",
+              "series"
+            ],
+            "title": "Target",
+            "type": "string"
+          }
+        },
+        "required": [
+          "calendar_id",
+          "send_updates",
+          "event_id",
+          "etag",
+          "target",
+          "current_title",
+          "current_start",
+          "current_attendees"
+        ],
+        "title": "ReviewedCalendarEvent",
+        "type": "object"
+      },
       "Revision": {
         "additionalProperties": false,
         "properties": {
@@ -21717,6 +22592,13 @@
               }
             ]
           },
+          "bot_questions": {
+            "items": {
+              "$ref": "#/components/schemas/BotQuestion"
+            },
+            "title": "Bot Questions",
+            "type": "array"
+          },
           "can_answer": {
             "anyOf": [
               {
@@ -21788,6 +22670,11 @@
             ],
             "title": "Messages"
           },
+          "more_bot_questions": {
+            "default": false,
+            "title": "More Bot Questions",
+            "type": "boolean"
+          },
           "pending": {
             "anyOf": [
               {
@@ -21854,6 +22741,8 @@
         "required": [
           "goal",
           "bot",
+          "bot_questions",
+          "more_bot_questions",
           "session",
           "turns",
           "has_unsettled_effects",
@@ -26286,6 +27175,12 @@
         "title": "WorkspaceSubagent",
         "type": "object"
       }
+    },
+    "securitySchemes": {
+      "GuestExecutionBearer": {
+        "scheme": "bearer",
+        "type": "http"
+      }
     }
   },
   "info": {
@@ -26697,6 +27592,24 @@
           }
         },
         "summary": "Identities"
+      }
+    },
+    "/api/auth/litellm/start": {
+      "post": {
+        "operationId": "startGatewaySignIn",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SignInRedirect"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Start"
       }
     },
     "/api/auth/okta/start": {
@@ -27928,6 +28841,55 @@
           }
         },
         "summary": "Add Connection"
+      }
+    },
+    "/api/bots/{bot_id}/connections/personal": {
+      "post": {
+        "operationId": "givePersonalBotConnection",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "bot_id",
+            "required": true,
+            "schema": {
+              "title": "Bot Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BotPersonalConnectionGrant"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotConnectionAccess"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Give Personal Connection"
       }
     },
     "/api/bots/{bot_id}/connections/{grant_id}/revoke": {
@@ -29683,6 +30645,88 @@
           }
         },
         "summary": "Session Message"
+      }
+    },
+    "/api/bots/{bot_id}/sessions/{session_id}/turns/{turn_id}/account": {
+      "post": {
+        "operationId": "decideBotAccountRequest",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "bot_id",
+            "required": true,
+            "schema": {
+              "title": "Bot Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "turn_id",
+            "required": true,
+            "schema": {
+              "title": "Turn Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "discriminator": {
+                  "mapping": {
+                    "decline": "#/components/schemas/BotAccountDecline",
+                    "grant": "#/components/schemas/BotAccountGrant"
+                  },
+                  "propertyName": "action"
+                },
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/BotAccountGrant"
+                  },
+                  {
+                    "$ref": "#/components/schemas/BotAccountDecline"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotAccountResolution"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Decide Account Request"
       }
     },
     "/api/bots/{bot_id}/settings": {
@@ -39785,6 +40829,421 @@
           }
         },
         "summary": "Registration"
+      }
+    },
+    "/broker/native/guest/v2/{execution_id}/{operation_id}/approved-tool": {
+      "post": {
+        "operationId": "executeGuestApprovedTool",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "execution_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Execution Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "operation_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Operation Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GuestToolCallInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GuestOperationRef"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "GuestExecutionBearer": []
+          }
+        ],
+        "summary": "Approved"
+      }
+    },
+    "/broker/native/guest/v2/{execution_id}/{operation_id}/helper": {
+      "post": {
+        "operationId": "startGuestHelper",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "execution_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Execution Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "operation_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Operation Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GuestHelperInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GuestHelperStart"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "GuestExecutionBearer": []
+          }
+        ],
+        "summary": "Helper"
+      }
+    },
+    "/broker/native/guest/v2/{execution_id}/{operation_id}/helper-result": {
+      "post": {
+        "operationId": "finishGuestHelper",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "execution_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Execution Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "operation_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Operation Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GuestHelperResult"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "GuestExecutionBearer": []
+          }
+        ],
+        "summary": "Helper Result"
+      }
+    },
+    "/broker/native/guest/v2/{execution_id}/{operation_id}/model": {
+      "post": {
+        "operationId": "requestGuestModel",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "execution_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Execution Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "operation_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Operation Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GuestModelResult"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "GuestExecutionBearer": []
+          }
+        ],
+        "summary": "Model"
+      }
+    },
+    "/broker/native/guest/v2/{execution_id}/{operation_id}/next": {
+      "post": {
+        "operationId": "advanceGuestModel",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "execution_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Execution Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "operation_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Operation Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GuestOperationRef"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "GuestExecutionBearer": []
+          }
+        ],
+        "summary": "Advance"
+      }
+    },
+    "/broker/native/guest/v2/{execution_id}/{operation_id}/resolved-input": {
+      "post": {
+        "operationId": "finishGuestApprovedInput",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "execution_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Execution Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "operation_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Operation Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GuestOperationRef"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "GuestExecutionBearer": []
+          }
+        ],
+        "summary": "Resolved"
+      }
+    },
+    "/broker/native/guest/v2/{execution_id}/{operation_id}/workspace-tool": {
+      "post": {
+        "operationId": "executeGuestWorkspaceTool",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "execution_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Execution Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "operation_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Operation Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GuestToolCallInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GuestToolResult"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "GuestExecutionBearer": []
+          }
+        ],
+        "summary": "Workspace Tool"
       }
     },
     "/broker/native/v1/{route}": {

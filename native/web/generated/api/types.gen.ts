@@ -1469,6 +1469,10 @@ export type AuthConfig = {
      */
     entra_enabled: boolean;
     /**
+     * Gateway Enabled
+     */
+    gateway_enabled: boolean;
+    /**
      * Google Enabled
      */
     google_enabled: boolean;
@@ -2820,6 +2824,82 @@ export type BotAccessStatus = {
 };
 
 /**
+ * BotAccountDecline
+ */
+export type BotAccountDecline = {
+    /**
+     * Action
+     */
+    action: 'decline';
+    /**
+     * Tool Call Id
+     */
+    tool_call_id: string;
+};
+
+/**
+ * BotAccountGrant
+ */
+export type BotAccountGrant = {
+    /**
+     * Acknowledge Access
+     */
+    acknowledge_access?: boolean;
+    /**
+     * Action
+     */
+    action: 'grant';
+    /**
+     * Connection Id
+     */
+    connection_id: string;
+    /**
+     * Connection Revision
+     */
+    connection_revision: number;
+    /**
+     * Revision
+     */
+    revision: number;
+    /**
+     * Tool Call Id
+     */
+    tool_call_id: string;
+};
+
+/**
+ * BotAccountRequest
+ */
+export type BotAccountRequest = {
+    /**
+     * Connection Id
+     */
+    connection_id?: string | null;
+    /**
+     * Provider
+     */
+    provider: 'linear' | 'notion' | 'github' | 'google_calendar' | 'gmail' | 'slack';
+    /**
+     * Reason
+     */
+    reason: string;
+};
+
+/**
+ * BotAccountResolution
+ */
+export type BotAccountResolution = {
+    /**
+     * Status
+     */
+    status: 'granted' | 'declined';
+    /**
+     * Turn Id
+     */
+    turn_id: string | null;
+};
+
+/**
  * BotAutomationPolicyEdit
  */
 export type BotAutomationPolicyEdit = {
@@ -2913,6 +2993,10 @@ export type BotConnectionAccess = {
      * Bot Id
      */
     bot_id: string;
+    /**
+     * Bot Name
+     */
+    bot_name: string | null;
     /**
      * Can Revoke
      */
@@ -3046,9 +3130,17 @@ export type BotConnections = {
      */
     can_add: boolean;
     /**
+     * Can Give Personal
+     */
+    can_give_personal: boolean;
+    /**
      * Items
      */
     items: Array<BotConnectionAccess>;
+    /**
+     * Personal Connection Kinds
+     */
+    personal_connection_kinds: Array<string>;
     /**
      * Revision
      */
@@ -3108,6 +3200,28 @@ export type BotCreate = {
      * Request Key
      */
     request_key: string;
+};
+
+/**
+ * BotDefinition
+ */
+export type BotDefinition = {
+    /**
+     * Avatar
+     */
+    avatar?: 'moyai' | 'spark' | 'code' | 'compass';
+    /**
+     * Description
+     */
+    description?: string;
+    /**
+     * Instructions
+     */
+    instructions?: string;
+    /**
+     * Name
+     */
+    name: string;
 };
 
 /**
@@ -3246,6 +3360,7 @@ export type BotInboxItem = {
      * Kind
      */
     kind: 'decision' | 'permission' | 'review_pr' | 'merge_pr' | 'report' | 'fyi';
+    pending_question: PendingRequests | null;
     /**
      * Revision
      */
@@ -3942,6 +4057,28 @@ export type BotPermissionsOutput = {
 };
 
 /**
+ * BotPersonalConnectionGrant
+ */
+export type BotPersonalConnectionGrant = {
+    /**
+     * Acknowledge Access
+     */
+    acknowledge_access?: boolean;
+    /**
+     * Connection Id
+     */
+    connection_id: string;
+    /**
+     * Connection Revision
+     */
+    connection_revision: number;
+    /**
+     * Revision
+     */
+    revision: number;
+};
+
+/**
  * BotPromiseClose
  */
 export type BotPromiseClose = {
@@ -4067,6 +4204,23 @@ export type BotPromiseView = {
      * Version
      */
     version: number;
+};
+
+/**
+ * BotQuestion
+ *
+ * A saved question the current requester can answer in this conversation.
+ */
+export type BotQuestion = {
+    /**
+     * Can Reply With Text
+     */
+    can_reply_with_text: boolean;
+    pending: PendingRequests;
+    /**
+     * Turn Id
+     */
+    turn_id: string;
 };
 
 /**
@@ -5329,6 +5483,78 @@ export type BrowserTabs = {
 };
 
 /**
+ * CalendarEventCreate
+ */
+export type CalendarEventCreate = {
+    /**
+     * Calendar Id
+     */
+    calendar_id: string;
+    /**
+     * Event Id
+     *
+     * Choose a new UUID without hyphens. Keep this ID for verification and retries.
+     */
+    event_id: string;
+    meeting: NewCalendarMeeting;
+    /**
+     * Send Updates
+     *
+     * Google notification recipients: all attendees, external calendar guests only, or none.
+     */
+    send_updates: 'all' | 'externalOnly' | 'none';
+};
+
+/**
+ * CalendarEventEdit
+ */
+export type CalendarEventEdit = {
+    /**
+     * Calendar Id
+     */
+    calendar_id: string;
+    changes: CalendarMeetingEdits;
+    /**
+     * Current Attendees
+     *
+     * All email addresses on the current meeting, including its organizer if listed as an attendee.
+     */
+    current_attendees: Array<string>;
+    /**
+     * Current Start
+     *
+     * Current start.date or start.dateTime from the exact event.
+     */
+    current_start: string;
+    /**
+     * Current Title
+     *
+     * Current event summary exactly as read. Use an empty string for an untitled event.
+     */
+    current_title: string;
+    /**
+     * Etag
+     *
+     * Exact quoted etag from a fresh event read.
+     */
+    etag: string;
+    /**
+     * Event Id
+     */
+    event_id: string;
+    /**
+     * Send Updates
+     *
+     * Google notification recipients: all attendees, external calendar guests only, or none.
+     */
+    send_updates: 'all' | 'externalOnly' | 'none';
+    /**
+     * Target
+     */
+    target: 'event' | 'instance' | 'series';
+};
+
+/**
  * CalendarHintReceipt
  */
 export type CalendarHintReceipt = {
@@ -5336,6 +5562,29 @@ export type CalendarHintReceipt = {
      * Received
      */
     received: boolean;
+};
+
+/**
+ * CalendarMeetingEdits
+ */
+export type CalendarMeetingEdits = {
+    /**
+     * Attendees
+     */
+    attendees?: Array<string> | null;
+    /**
+     * Description
+     */
+    description?: string | null;
+    /**
+     * Location
+     */
+    location?: string | null;
+    period?: MeetingPeriod | null;
+    /**
+     * Summary
+     */
+    summary?: string | null;
 };
 
 /**
@@ -5686,6 +5935,10 @@ export type ConnectionPolicy = {
      * Attention Tools
      */
     attention_tools?: Array<string> | null;
+    /**
+     * Calendar Event Writes
+     */
+    calendar_event_writes?: boolean;
     gateway?: GatewayConfigInput | null;
     gateway_discovery?: GatewayDiscoveryInput | null;
     mcp?: RemoteMcpConfigInput | null;
@@ -7444,6 +7697,104 @@ export type GoalView = {
 };
 
 /**
+ * GuestHelperInput
+ *
+ * Existing public helper request schema.
+ */
+export type GuestHelperInput = {
+    /**
+     * Tool Call Id
+     */
+    tool_call_id: string;
+};
+
+/**
+ * GuestHelperResult
+ */
+export type GuestHelperResult = {
+    /**
+     * Output
+     */
+    output: string;
+};
+
+/**
+ * GuestHelperStart
+ */
+export type GuestHelperStart = {
+    operation: GuestOperationRef;
+    /**
+     * Task
+     */
+    task: string;
+};
+
+/**
+ * GuestModelResult
+ *
+ * Trusted SDK response plus the operations it authorizes.
+ *
+ * ``response`` uses the SDK's own JSON representation, including media.
+ * The broker, not the guest, publishes this value.
+ */
+export type GuestModelResult = {
+    /**
+     * Calls
+     */
+    calls: Array<GuestOperationRef>;
+    /**
+     * Response
+     */
+    response: string;
+};
+
+/**
+ * GuestOperationRef
+ */
+export type GuestOperationRef = {
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Kind
+     */
+    kind: 'model' | 'tool' | 'helper';
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * Run Id
+     */
+    run_id: string;
+    /**
+     * Tool Call Id
+     */
+    tool_call_id: string | null;
+};
+
+/**
+ * GuestToolCallInput
+ */
+export type GuestToolCallInput = {
+    /**
+     * Tool Call Id
+     */
+    tool_call_id: string;
+};
+
+/**
+ * GuestToolResult
+ */
+export type GuestToolResult = {
+    /**
+     * Result
+     */
+    result: string;
+};
+
+/**
  * HTTPValidationError
  */
 export type HttpValidationError = {
@@ -8342,6 +8693,26 @@ export type MeUser = {
 };
 
 /**
+ * MeetingPeriod
+ *
+ * Exclusive end. Use two YYYY-MM-DD dates or two RFC3339 timestamps with offsets.
+ */
+export type MeetingPeriod = {
+    /**
+     * End
+     */
+    end: string;
+    /**
+     * Start
+     */
+    start: string;
+    /**
+     * Time Zone
+     */
+    time_zone?: string | null;
+};
+
+/**
  * MemoryInput
  */
 export type MemoryInput = {
@@ -8441,6 +8812,33 @@ export type Mutation = {
      * Revision
      */
     revision: number;
+};
+
+/**
+ * NewCalendarMeeting
+ */
+export type NewCalendarMeeting = {
+    /**
+     * Attendees
+     */
+    attendees?: Array<string> | null;
+    /**
+     * Description
+     */
+    description?: string | null;
+    /**
+     * Location
+     */
+    location?: string | null;
+    period: MeetingPeriod;
+    /**
+     * Recurrence
+     */
+    recurrence?: Array<string>;
+    /**
+     * Summary
+     */
+    summary: string;
 };
 
 /**
@@ -8818,6 +9216,7 @@ export type PendingEffect = {
  * PendingRequests
  */
 export type PendingRequests = {
+    readonly account_request: BotAccountRequest | null;
     /**
      * Approvals
      */
@@ -8855,6 +9254,11 @@ export type PendingToolCall = {
         [key: string]: JsonValue;
     } | null;
     automation_approval: AutomationApproval | null;
+    readonly bot_creation: BotDefinition | null;
+    /**
+     * Calendar Change
+     */
+    readonly calendar_change: CalendarEventCreate | CalendarEventEdit | ReviewedCalendarEvent | null;
     /**
      * Id
      */
@@ -8930,6 +9334,14 @@ export type PersonalOAuthDisconnected = {
  */
 export type PersonalOAuthRequest = {
     /**
+     * Calendar Event Writes
+     */
+    calendar_event_writes?: boolean;
+    /**
+     * Calendar Existing Changes
+     */
+    calendar_existing_changes?: boolean;
+    /**
      * Use Proactively
      */
     use_proactively?: boolean;
@@ -8954,6 +9366,14 @@ export type PersonalOAuthView = {
      * Attention Status
      */
     attention_status: 'disabled' | 'unavailable' | 'paused' | 'pending' | 'active' | null;
+    /**
+     * Calendar Event Writes
+     */
+    calendar_event_writes: boolean;
+    /**
+     * Calendar Existing Changes
+     */
+    calendar_existing_changes: boolean;
     /**
      * Configured
      */
@@ -12122,6 +12542,54 @@ export type ResponsibilityView = {
 };
 
 /**
+ * ReviewedCalendarEvent
+ */
+export type ReviewedCalendarEvent = {
+    /**
+     * Calendar Id
+     */
+    calendar_id: string;
+    /**
+     * Current Attendees
+     *
+     * All email addresses on the current meeting, including its organizer if listed as an attendee.
+     */
+    current_attendees: Array<string>;
+    /**
+     * Current Start
+     *
+     * Current start.date or start.dateTime from the exact event.
+     */
+    current_start: string;
+    /**
+     * Current Title
+     *
+     * Current event summary exactly as read. Use an empty string for an untitled event.
+     */
+    current_title: string;
+    /**
+     * Etag
+     *
+     * Exact quoted etag from a fresh event read.
+     */
+    etag: string;
+    /**
+     * Event Id
+     */
+    event_id: string;
+    /**
+     * Send Updates
+     *
+     * Google notification recipients: all attendees, external calendar guests only, or none.
+     */
+    send_updates: 'all' | 'externalOnly' | 'none';
+    /**
+     * Target
+     */
+    target: 'event' | 'instance' | 'series';
+};
+
+/**
  * Revision
  */
 export type Revision = {
@@ -12256,6 +12724,10 @@ export type SessionDetail = {
     activity: Array<ToolCallActivity | ToolResultActivity> | null;
     bot: BotConversation | null;
     /**
+     * Bot Questions
+     */
+    bot_questions: Array<BotQuestion>;
+    /**
      * Can Answer
      */
     can_answer: boolean | null;
@@ -12280,6 +12752,10 @@ export type SessionDetail = {
      * Messages
      */
     messages: Array<SessionMessage> | null;
+    /**
+     * More Bot Questions
+     */
+    more_bot_questions: boolean;
     pending: PendingRequests | null;
     /**
      * Question Deadline
@@ -14924,6 +15400,83 @@ export type WorkspaceSubagent = {
 };
 
 /**
+ * BotInbox
+ */
+export type BotInboxWritable = {
+    /**
+     * Items
+     */
+    items: Array<BotInboxItemWritable>;
+    /**
+     * Next Cursor
+     */
+    next_cursor: string | null;
+};
+
+/**
+ * BotInboxItem
+ */
+export type BotInboxItemWritable = {
+    /**
+     * Bot Id
+     */
+    bot_id: string;
+    /**
+     * Bot Name
+     */
+    bot_name: string;
+    /**
+     * Created At
+     */
+    created_at: string;
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Kind
+     */
+    kind: 'decision' | 'permission' | 'review_pr' | 'merge_pr' | 'report' | 'fyi';
+    pending_question: PendingRequestsWritable | null;
+    /**
+     * Revision
+     */
+    revision: number;
+    /**
+     * Session Id
+     */
+    session_id: string;
+    /**
+     * Session Title
+     */
+    session_title: string;
+    /**
+     * Snoozed Until
+     */
+    snoozed_until: string | null;
+    /**
+     * State
+     */
+    state: 'open' | 'snoozed' | 'dismissed';
+    /**
+     * Summary
+     */
+    summary: string;
+    /**
+     * Title
+     */
+    title: string;
+    /**
+     * Turn Id
+     */
+    turn_id: string | null;
+    /**
+     * Url
+     */
+    url: string | null;
+};
+
+/**
  * BotPeerPending
  */
 export type BotPeerPendingWritable = {
@@ -14958,6 +15511,23 @@ export type BotPeerPendingPageWritable = {
      * Next Before
      */
     next_before: string | null;
+};
+
+/**
+ * BotQuestion
+ *
+ * A saved question the current requester can answer in this conversation.
+ */
+export type BotQuestionWritable = {
+    /**
+     * Can Reply With Text
+     */
+    can_reply_with_text: boolean;
+    pending: PendingRequestsWritable;
+    /**
+     * Turn Id
+     */
+    turn_id: string;
 };
 
 /**
@@ -15130,11 +15700,11 @@ export type PendingRequestsWritable = {
     /**
      * Approvals
      */
-    approvals: Array<PendingToolCall>;
+    approvals: Array<PendingToolCallWritable>;
     /**
      * Calls
      */
-    calls: Array<PendingToolCall>;
+    calls: Array<PendingToolCallWritable>;
     /**
      * Metadata
      */
@@ -15143,6 +15713,51 @@ export type PendingRequestsWritable = {
             [key: string]: JsonValue;
         };
     };
+};
+
+/**
+ * PendingToolCall
+ *
+ * A pydantic-ai ToolCallPart awaiting an answer or approval.
+ */
+export type PendingToolCallWritable = {
+    /**
+     * Args
+     */
+    args: string | {
+        [key: string]: JsonValue;
+    } | null;
+    automation_approval: AutomationApproval | null;
+    /**
+     * Id
+     */
+    id: string | null;
+    /**
+     * Part Kind
+     */
+    part_kind: string;
+    /**
+     * Provider Details
+     */
+    provider_details: {
+        [key: string]: JsonValue;
+    } | null;
+    /**
+     * Provider Name
+     */
+    provider_name: string | null;
+    /**
+     * Tool Call Id
+     */
+    tool_call_id: string;
+    /**
+     * Tool Kind
+     */
+    tool_kind: string | null;
+    /**
+     * Tool Name
+     */
+    tool_name: string;
 };
 
 /**
@@ -15321,6 +15936,10 @@ export type SessionDetailWritable = {
     activity: Array<ToolCallActivity | ToolResultActivity> | null;
     bot: BotConversation | null;
     /**
+     * Bot Questions
+     */
+    bot_questions: Array<BotQuestionWritable>;
+    /**
      * Can Answer
      */
     can_answer: boolean | null;
@@ -15345,6 +15964,10 @@ export type SessionDetailWritable = {
      * Messages
      */
     messages: Array<SessionMessage> | null;
+    /**
+     * More Bot Questions
+     */
+    more_bot_questions: boolean;
     pending: PendingRequestsWritable | null;
     /**
      * Question Deadline
@@ -15626,6 +16249,22 @@ export type ListLinkedSignInsResponses = {
 };
 
 export type ListLinkedSignInsResponse = ListLinkedSignInsResponses[keyof ListLinkedSignInsResponses];
+
+export type StartGatewaySignInData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/auth/litellm/start';
+};
+
+export type StartGatewaySignInResponses = {
+    /**
+     * Successful Response
+     */
+    200: SignInRedirect;
+};
+
+export type StartGatewaySignInResponse = StartGatewaySignInResponses[keyof StartGatewaySignInResponses];
 
 export type StartOktaSignInData = {
     body: SignInStart;
@@ -16388,6 +17027,36 @@ export type AddBotConnectionResponses = {
 };
 
 export type AddBotConnectionResponse = AddBotConnectionResponses[keyof AddBotConnectionResponses];
+
+export type GivePersonalBotConnectionData = {
+    body: BotPersonalConnectionGrant;
+    path: {
+        /**
+         * Bot Id
+         */
+        bot_id: string;
+    };
+    query?: never;
+    url: '/api/bots/{bot_id}/connections/personal';
+};
+
+export type GivePersonalBotConnectionErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type GivePersonalBotConnectionError = GivePersonalBotConnectionErrors[keyof GivePersonalBotConnectionErrors];
+
+export type GivePersonalBotConnectionResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotConnectionAccess;
+};
+
+export type GivePersonalBotConnectionResponse = GivePersonalBotConnectionResponses[keyof GivePersonalBotConnectionResponses];
 
 export type RevokeBotConnectionData = {
     body: BotConnectionRevoke;
@@ -17438,6 +18107,51 @@ export type CreateBotSessionMessageResponses = {
 };
 
 export type CreateBotSessionMessageResponse = CreateBotSessionMessageResponses[keyof CreateBotSessionMessageResponses];
+
+export type DecideBotAccountRequestData = {
+    /**
+     * Body
+     */
+    body: ({
+        action: 'grant';
+    } & BotAccountGrant) | ({
+        action: 'decline';
+    } & BotAccountDecline);
+    path: {
+        /**
+         * Bot Id
+         */
+        bot_id: string;
+        /**
+         * Session Id
+         */
+        session_id: string;
+        /**
+         * Turn Id
+         */
+        turn_id: string;
+    };
+    query?: never;
+    url: '/api/bots/{bot_id}/sessions/{session_id}/turns/{turn_id}/account';
+};
+
+export type DecideBotAccountRequestErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type DecideBotAccountRequestError = DecideBotAccountRequestErrors[keyof DecideBotAccountRequestErrors];
+
+export type DecideBotAccountRequestResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotAccountResolution;
+};
+
+export type DecideBotAccountRequestResponse = DecideBotAccountRequestResponses[keyof DecideBotAccountRequestResponses];
 
 export type GetBotSettingsData = {
     body?: never;
@@ -23754,6 +24468,244 @@ export type RegistrationAuthGithubRegisterGetResponses = {
      */
     200: unknown;
 };
+
+export type ExecuteGuestApprovedToolData = {
+    body: GuestToolCallInput;
+    path: {
+        /**
+         * Execution Id
+         */
+        execution_id: string;
+        /**
+         * Operation Id
+         */
+        operation_id: string;
+    };
+    query?: never;
+    url: '/broker/native/guest/v2/{execution_id}/{operation_id}/approved-tool';
+};
+
+export type ExecuteGuestApprovedToolErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ExecuteGuestApprovedToolError = ExecuteGuestApprovedToolErrors[keyof ExecuteGuestApprovedToolErrors];
+
+export type ExecuteGuestApprovedToolResponses = {
+    /**
+     * Successful Response
+     */
+    200: GuestOperationRef;
+};
+
+export type ExecuteGuestApprovedToolResponse = ExecuteGuestApprovedToolResponses[keyof ExecuteGuestApprovedToolResponses];
+
+export type StartGuestHelperData = {
+    body: GuestHelperInput;
+    path: {
+        /**
+         * Execution Id
+         */
+        execution_id: string;
+        /**
+         * Operation Id
+         */
+        operation_id: string;
+    };
+    query?: never;
+    url: '/broker/native/guest/v2/{execution_id}/{operation_id}/helper';
+};
+
+export type StartGuestHelperErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type StartGuestHelperError = StartGuestHelperErrors[keyof StartGuestHelperErrors];
+
+export type StartGuestHelperResponses = {
+    /**
+     * Successful Response
+     */
+    200: GuestHelperStart;
+};
+
+export type StartGuestHelperResponse = StartGuestHelperResponses[keyof StartGuestHelperResponses];
+
+export type FinishGuestHelperData = {
+    body?: never;
+    path: {
+        /**
+         * Execution Id
+         */
+        execution_id: string;
+        /**
+         * Operation Id
+         */
+        operation_id: string;
+    };
+    query?: never;
+    url: '/broker/native/guest/v2/{execution_id}/{operation_id}/helper-result';
+};
+
+export type FinishGuestHelperErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type FinishGuestHelperError = FinishGuestHelperErrors[keyof FinishGuestHelperErrors];
+
+export type FinishGuestHelperResponses = {
+    /**
+     * Successful Response
+     */
+    200: GuestHelperResult;
+};
+
+export type FinishGuestHelperResponse = FinishGuestHelperResponses[keyof FinishGuestHelperResponses];
+
+export type RequestGuestModelData = {
+    body?: never;
+    path: {
+        /**
+         * Execution Id
+         */
+        execution_id: string;
+        /**
+         * Operation Id
+         */
+        operation_id: string;
+    };
+    query?: never;
+    url: '/broker/native/guest/v2/{execution_id}/{operation_id}/model';
+};
+
+export type RequestGuestModelErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type RequestGuestModelError = RequestGuestModelErrors[keyof RequestGuestModelErrors];
+
+export type RequestGuestModelResponses = {
+    /**
+     * Successful Response
+     */
+    200: GuestModelResult;
+};
+
+export type RequestGuestModelResponse = RequestGuestModelResponses[keyof RequestGuestModelResponses];
+
+export type AdvanceGuestModelData = {
+    body?: never;
+    path: {
+        /**
+         * Execution Id
+         */
+        execution_id: string;
+        /**
+         * Operation Id
+         */
+        operation_id: string;
+    };
+    query?: never;
+    url: '/broker/native/guest/v2/{execution_id}/{operation_id}/next';
+};
+
+export type AdvanceGuestModelErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type AdvanceGuestModelError = AdvanceGuestModelErrors[keyof AdvanceGuestModelErrors];
+
+export type AdvanceGuestModelResponses = {
+    /**
+     * Successful Response
+     */
+    200: GuestOperationRef;
+};
+
+export type AdvanceGuestModelResponse = AdvanceGuestModelResponses[keyof AdvanceGuestModelResponses];
+
+export type FinishGuestApprovedInputData = {
+    body?: never;
+    path: {
+        /**
+         * Execution Id
+         */
+        execution_id: string;
+        /**
+         * Operation Id
+         */
+        operation_id: string;
+    };
+    query?: never;
+    url: '/broker/native/guest/v2/{execution_id}/{operation_id}/resolved-input';
+};
+
+export type FinishGuestApprovedInputErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type FinishGuestApprovedInputError = FinishGuestApprovedInputErrors[keyof FinishGuestApprovedInputErrors];
+
+export type FinishGuestApprovedInputResponses = {
+    /**
+     * Successful Response
+     */
+    200: GuestOperationRef;
+};
+
+export type FinishGuestApprovedInputResponse = FinishGuestApprovedInputResponses[keyof FinishGuestApprovedInputResponses];
+
+export type ExecuteGuestWorkspaceToolData = {
+    body: GuestToolCallInput;
+    path: {
+        /**
+         * Execution Id
+         */
+        execution_id: string;
+        /**
+         * Operation Id
+         */
+        operation_id: string;
+    };
+    query?: never;
+    url: '/broker/native/guest/v2/{execution_id}/{operation_id}/workspace-tool';
+};
+
+export type ExecuteGuestWorkspaceToolErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ExecuteGuestWorkspaceToolError = ExecuteGuestWorkspaceToolErrors[keyof ExecuteGuestWorkspaceToolErrors];
+
+export type ExecuteGuestWorkspaceToolResponses = {
+    /**
+     * Successful Response
+     */
+    200: GuestToolResult;
+};
+
+export type ExecuteGuestWorkspaceToolResponse = ExecuteGuestWorkspaceToolResponses[keyof ExecuteGuestWorkspaceToolResponses];
 
 export type InferBrokerNativeV1RoutePostData = {
     body?: never;

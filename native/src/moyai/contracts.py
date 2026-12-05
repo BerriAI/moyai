@@ -11,6 +11,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field, PrivateAttr, model_validator
 
 from .bot_authority import BotExecutionAuthority, bot_grants_key, bot_memory_namespace
+from .guest_contracts import GuestBinding
 from .inbound_events import InboundEvent
 from .product_identity import ProductGrant
 
@@ -81,6 +82,14 @@ class RunScope:
     # records this cursor; later deliveries enter the next prepared input.
     dot_notification_cursor: int | None = None
     bot: BotExecutionAuthority | None = None
+    # Workflow version selects settlement of new human web questions only.
+    bot_questions: bool = False
+    bot_account_requests: bool = False
+    # Frozen when a human web turn is prepared. Historical workflows lack the tool.
+    can_propose_bots: bool = False
+    # Added only by the trusted guest broker after resolving its opaque token.
+    # A guest must never receive or supply this credential-bearing RunScope.
+    guest: GuestBinding | None = None
 
     @property
     def root_run_id(self) -> str:
@@ -163,7 +172,8 @@ class RunScope:
                     (shared_slack and grant.kind == "github" and grant.policy.get("oauth"))
                     or (
                         private_google and grant.kind in {"gmail", "google_calendar"}
-                        and grant.read_only and grant.policy.get("oauth") is True
+                        and (grant.read_only or (grant.kind == "google_calendar" and grant.policy.get("calendar_event_writes") is True))
+                        and grant.policy.get("oauth") is True
                         and grant.policy.get("product") is None
                     )
                 )
@@ -197,6 +207,8 @@ class PreparedTurn:
     # Result settlement intent, retained if a checkpoint activity is interrupted.
     checkpoint_workspace: bool = False
     checkpoint_waiting: bool = False
+    # Recorded by preparation, never inferred from worker settings during replay.
+    execution: Literal["central", "lambda_guest"] = "central"
 
 
 @dataclass
@@ -216,6 +228,12 @@ class CompletedTurn:
     usage: dict[str, Any]
     deferred: bool = False
     checkpoint_workspace: bool = False
+
+
+@dataclass(frozen=True)
+class GuestObservation:
+    binding: GuestBinding
+    completed: CompletedTurn | None = None
 
 
 class NewSession(BaseModel):

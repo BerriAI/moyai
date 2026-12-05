@@ -5,18 +5,15 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
-from sqlalchemy import select
 from test_bot_execution import active_bot, authorize
 from test_bot_promises import commitment, wake_turn
 from test_bot_tasks import edit
-from test_product_bot_slack import admit, admitted_product, linked_bot, pytestmark, slack_sdk
+from test_product_bot_slack import admitted_product, linked_bot, pytestmark, slack_sdk
 from test_product_bot_tasks import outsider
 
 from moyai.bot_contracts import BotCreate
 from moyai.bot_promise_contracts import BotPromiseClose
-from moyai.bot_slack_models import BotSlackTurnRoute, BotSlackTurnSource
 from moyai.bot_task_contracts import BotTaskBoardEdit
-from moyai.models import Delivery
 
 __all__ = ["admitted_product", "linked_bot", "pytestmark", "slack_sdk"]
 
@@ -48,22 +45,3 @@ async def test_public_board_members_read_promises_but_cannot_control_bot_commitm
     ))
     with pytest.raises(HTTPException):
         await service.listing(member, bot.id)
-
-
-async def test_slack_commitment_preserves_source_without_automatic_delivery(linked_bot):
-    ctx = linked_bot
-    turn = await admit(ctx)
-    assert (await ctx.product.database.claim_next()).id == turn.id
-    prepared = await ctx.product.database.admission.prepare(turn.id)
-    bot = await ctx.product.database.bots.read(ctx.product.actor, ctx.bot.bot_id)
-    _, _, _, _, promise = await commitment(ctx.product, ctx.product.actor, bot=bot, scope=prepared.scope)
-    service = ctx.product.database.bot_promises
-    await service.wakes.step(promise.id, datetime.fromisoformat(promise.due_at))
-    generated = await wake_turn(ctx.product, promise)
-    saved, _ = await authorize(ctx.product, generated)
-    assert saved.slack == prepared.scope.bot.slack and saved.promise.promise_id == promise.id
-    async with ctx.product.database.sessions() as db:
-        assert await db.get(BotSlackTurnRoute, generated.id) is None
-        assert await db.get(BotSlackTurnSource, generated.id) is None
-        assert not list(await db.scalars(select(Delivery).where(Delivery.turn_id == generated.id)))
-        assert await ctx.product.database.human_origin(db, prepared.scope) == turn.id

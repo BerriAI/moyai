@@ -6,14 +6,19 @@ These are the source of the generated frontend types (native/web/generated/api).
 from __future__ import annotations
 
 import json
+import re
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
+from app import google_calendar_changes
 from app.automation_definitions import Timing
 from pydantic import MISSING, BaseModel, ConfigDict, Field, JsonValue, RootModel, computed_field
 from pydantic_ai.messages import ToolCallPart
 from pydantic_ai_harness.ask_user import AskUserRequest
 
-from .bot_contracts import BotConversation
+from .bot_account_contracts import ACCOUNT_TOOL, BotAccountRequest
+from .bot_contracts import BotConversation, BotDefinition
+from .bot_creation_proposals import TOOL_NAME as BOT_CREATION_TOOL
+from .bot_creation_proposals import definition as bot_definition
 from .connection_attention_models import ConnectionAttentionView
 from .gateway_config import GatewayConfig, GatewayDiscovery
 from .mcp_remote import RemoteMCPConfig
@@ -59,6 +64,7 @@ class AuthConfig(ApiView):
     entra_enabled: bool = False
     okta_enabled: bool
     access_enabled: bool
+    gateway_enabled: bool = False
 
 
 class LoginResult(ApiView):
@@ -270,12 +276,47 @@ class PendingToolCall(ApiView):
     part_kind: str
     automation_approval: AutomationApproval | None = None
 
+    @computed_field
+    @property
+    def calendar_change(self) -> google_calendar_changes.CalendarEventCreate | google_calendar_changes.CalendarEventEdit | google_calendar_changes.ReviewedCalendarEvent | None:
+        match = re.fullmatch(r"google_calendar_[a-f0-9]{8}_(create|edit|cancel)_event", self.tool_name)
+        if match is None:
+            return None
+        model = {"create": google_calendar_changes.CalendarEventCreate, "edit": google_calendar_changes.CalendarEventEdit,
+                 "cancel": google_calendar_changes.ReviewedCalendarEvent}[match[1]]
+        try:
+            return model.model_validate(ToolCallPart(self.tool_name, self.args, tool_call_id=self.tool_call_id).args_as_dict())
+        except ValueError:
+            return None
+
+    @computed_field
+    @property
+    def bot_creation(self) -> BotDefinition | None:
+        if self.tool_name == BOT_CREATION_TOOL:
+            try:
+                return bot_definition(ToolCallPart(self.tool_name, self.args, tool_call_id=self.tool_call_id))
+            except ValueError:
+                pass
+        return None
+
 
 class PendingRequests(ApiView):
     calls: list[PendingToolCall]
     approvals: list[PendingToolCall]
     # Per tool_call_id metadata; its shape depends on the tool (e.g. browser sign-in).
     metadata: dict[str, dict[str, JsonValue]]
+
+    @computed_field
+    @property
+    def account_request(self) -> BotAccountRequest | None:
+        if self.approvals or len(self.calls) != 1 or self.calls[0].tool_name != ACCOUNT_TOOL:
+            return None
+        call = self.calls[0]
+        try:
+            args = ToolCallPart(call.tool_name, call.args, tool_call_id=call.tool_call_id).args_as_dict()
+            return BotAccountRequest.model_validate(args)
+        except ValueError:
+            return None
 
     @computed_field
     @property
@@ -291,6 +332,14 @@ class PendingRequests(ApiView):
 
 class CredentialRequestRef(ApiView):
     request_id: str
+
+
+class BotQuestion(ApiView):
+    """A saved question the current requester can answer in this conversation."""
+
+    turn_id: str
+    pending: PendingRequests
+    can_reply_with_text: bool
 
 
 class SessionReference(ApiView):
@@ -381,6 +430,8 @@ class LiveEvent(RootModel[Annotated[
 class SessionDetail(ApiView):
     goal: GoalView | None = None
     bot: BotConversation | None = None
+    bot_questions: list[BotQuestion] = Field(default_factory=list)
+    more_bot_questions: bool = False
     session: SessionDetailSession
     turns: list[SessionTurn]
     has_unsettled_effects: bool

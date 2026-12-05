@@ -10,8 +10,8 @@ import tarfile
 from pathlib import Path
 
 FILES = (
-    ".env.example", ".gitignore", "README.md", "compose.common.yaml", "compose.yaml",
-    "compose.split.yaml", "compose.temporal.yaml", "nginx.standalone.conf",
+    ".env.example", ".gitignore", "README.md", "compose.common.yaml",
+    "compose.split.yaml", "compose.temporal.yaml",
     "nginx.split.conf", "temporal-databases.sql", "temporal-dynamic.yaml", "temporal-schema.sh", "upgrade.sh", "moyai.sh",
 )
 

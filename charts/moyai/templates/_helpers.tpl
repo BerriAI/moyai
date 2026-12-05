@@ -32,19 +32,27 @@ image: {{ include "moyai.image" .root }}
 {{- if .pullPolicy }}
 imagePullPolicy: {{ .root.Values.image.pullPolicy }}
 {{- end }}
-{{ include "moyai.env" .root }}
+{{ include "moyai.env" . }}
 {{ include "moyai.mounts" . }}
 {{ include "moyai.security" .root }}
 resources: {{ .root.Values.resources | toJson }}
 {{- end -}}
 {{- define "moyai.env" -}}
 envFrom:
-  - secretRef: {name: {{ .Values.runtimeSecret | quote }}}
-  - configMapRef: {name: {{ include "moyai.name" . }}-config}
+  - secretRef: {name: {{ .root.Values.runtimeSecret | quote }}}
+  - configMapRef: {name: {{ include "moyai.name" .root }}-config}
 env:
   - name: MOYAI_DATABASE_URL
     valueFrom:
-      secretKeyRef: {name: {{ .Values.databaseSecret | quote }}, key: MOYAI_DATABASE_URL}
+      secretKeyRef: {name: {{ .root.Values.databaseSecret | quote }}, key: MOYAI_DATABASE_URL}
+{{- if and (eq .role "worker") .root.Values.lambdaGuest.supervisorSecret }}
+{{- $secret := .root.Values.lambdaGuest.supervisorSecret }}
+{{- range $key := list "MOYAI_GUEST_TEMPORAL_ADMIN_KEY" "MOYAI_GUEST_TEMPORAL_SIGNING_KEY" }}
+  - name: {{ $key }}
+    valueFrom:
+      secretKeyRef: {name: {{ $secret | quote }}, key: {{ $key }}}
+{{- end }}
+{{- end }}
 {{- end -}}
 {{- define "moyai.mounts" -}}
 volumeMounts:

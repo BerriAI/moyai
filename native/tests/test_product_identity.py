@@ -20,7 +20,7 @@ import pytest_asyncio
 from app.config import Settings as ProductSettings
 from app.database import sqlite_connection
 from app.user_roles import RoleChange, UserRoles
-from cryptography.fernet import Fernet, InvalidToken
+from cryptography.fernet import Fernet
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import HTTPException, Request, Response
 from pydantic import TypeAdapter
@@ -28,17 +28,15 @@ from pydantic_ai import RunContext, RunUsage
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness import Memory
 from pydantic_ai_harness.memory import InMemoryStore
-from sqlalchemy import event, func, select, text
+from sqlalchemy import event, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from temporalio import activity
 from temporalio.testing import ActivityEnvironment
 
-from moyai.contracts import NewMessage, NewSession, PreparedTurn, RunScope
+from moyai.contracts import PreparedTurn, RunScope
 from moyai.models import User
 from moyai.product_identity import ProductGrant, ProductIdentityAdapter
-from moyai.security import Security, check_password
-from moyai.settings import Settings
 
 
 @pytest.mark.parametrize("actor_id", [
@@ -286,20 +284,6 @@ async def test_missing_explicit_keys_or_writable_sqlite_source_fail_closed(produ
         ProductIdentityAdapter(product.settings, product.writer)
 
 
-async def test_native_cookie_and_cipher_are_not_legacy_formats(product):
-    key = Settings(
-        _env_file=None, encryption_key=product.settings.encryption_key, database_url="",
-    ).master_key
-    native = Security(key)
-    token, _ = native.issue_session("google:admin-sub", 1)
-    with pytest.raises(HTTPException):
-        await product.adapter.authenticate(request(token))
-    with pytest.raises(InvalidToken):
-        native.unseal(product.adapter.legacy_security.encrypt("synthetic legacy secret"))
-    with pytest.raises(InvalidToken):
-        product.adapter.legacy_security.decrypt(native.seal("synthetic native secret"))
-
-
 async def test_optional_disabled_flag_deletion_and_allowed_domains_revoke_immediately(product):
     principal = await product.adapter.current("google:member-sub")
     async with product.writer.begin() as db:
@@ -317,54 +301,6 @@ async def test_optional_disabled_flag_deletion_and_allowed_domains_revoke_immedi
         await db.execute(text("DELETE FROM users WHERE id='google:member-sub'"))
     with pytest.raises(HTTPException):
         await product.adapter.require_current(principal.grant)
-
-
-async def test_native_projection_preserves_id_disabled_epoch_and_preferences(product, runtime):
-    adapter = ProductIdentityAdapter(product.settings, product.source, native_engine=runtime.database.engine)
-    principal = await adapter.current("google:member-sub")
-    async with runtime.database.sessions.begin() as db:
-        projected = await adapter.project_native_user(db, principal)
-        assert projected.id == principal.id
-        assert not check_password("synthetic-shared-password-only", projected.password)
-    async with runtime.database.sessions.begin() as db:
-        saved = await db.get(User, principal.id)
-        saved.enabled = False
-        saved.auth_version += 1
-        saved.preferences = '{"keep":"personal settings"}'
-    with pytest.raises(HTTPException):
-        await adapter.require_current(principal.grant)
-    async with runtime.database.sessions.begin() as db:
-        with pytest.raises(HTTPException):
-            await adapter.project_native_user(db, principal)
-    async with runtime.database.sessions.begin() as db:
-        saved = await db.get(User, principal.id)
-        assert not saved.enabled and saved.auth_version == 2
-        assert saved.preferences == '{"keep":"personal settings"}'
-        saved.enabled = True
-    with pytest.raises(HTTPException):
-        await adapter.require_current(principal.grant)
-
-
-async def test_long_legacy_ids_and_concurrent_projection_are_preserved(product, runtime):
-    subject = "subject-" + "x" * 80
-    identity = "google:" + subject
-    async with product.writer.begin() as db:
-        await db.execute(text(
-            "INSERT INTO users VALUES (:id,'google','long@example.test','Long ID',NULL,'c','u')"
-        ), {"id": identity})
-    adapter = ProductIdentityAdapter(product.settings, product.source, native_engine=runtime.database.engine)
-    cookie, _ = google_cookie(adapter, sub=subject, email="long@example.test")
-    principal = await adapter.authenticate(request(cookie))
-    assert principal.id == identity and len(principal.id) > 36
-
-    async def project():
-        async with runtime.database.sessions.begin() as db:
-            return await adapter.project_native_user(db, principal)
-
-    first, second = await asyncio.gather(project(), project())
-    assert first.id == second.id == identity
-    async with runtime.database.sessions() as db:
-        assert await db.scalar(select(func.count()).select_from(User).where(User.id == identity)) == 1
 
 
 async def test_grant_cannot_be_transferred_to_another_account_or_omitted(product):
@@ -523,17 +459,6 @@ async def test_each_activity_attempt_checks_source_even_when_mirror_is_unchanged
     assert mirror["role"] == "admin"
     with pytest.raises(HTTPException):
         await environment.run(guarded_business_activity, principal.grant)
-
-
-async def test_standalone_native_admission_remains_usable_and_product_sqlite_admission_is_explicit(product, runtime, actor):
-    session = await runtime.database.create_session(actor, NewSession())
-    turn = await runtime.admission.submit(actor, session.id, NewMessage(prompt="Standalone", request_key="local"))
-    assert (await runtime.database.claim_next()).id == turn.id
-    principal = await product.adapter.current("google:admin-sub")
-    async with runtime.database.sessions.begin() as db:
-        with pytest.raises(HTTPException) as unavailable:
-            await product.adapter.authorize_admission(db, principal.grant)
-        assert unavailable.value.status_code == 503
 
 
 @pytest.mark.skipif(not os.getenv("MOYAI_TEST_POSTGRES"), reason="Set a disposable local PostgreSQL URL.")

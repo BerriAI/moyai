@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 from fastapi import HTTPException
 from sqlalchemy import delete, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql.elements import ColumnElement
 
 from .bot_contracts import (
     BotAutomationPolicyEdit,
@@ -128,45 +129,56 @@ class Bots:
             raise HTTPException(409, "This bot changed. Refresh it before saving.")
         await db.refresh(bot)
 
+    @staticmethod
+    def visible_to(actor_id: str) -> ColumnElement[bool]:
+        membership = select(BotMembership.bot_id).where(
+            BotMembership.user_id == actor_id,
+            or_(BotMembership.can_use, BotMembership.can_configure, BotMembership.can_share),
+        )
+        return or_(Bot.owner_id == actor_id, Bot.id.in_(membership))
+
     async def list(self, actor: User, *, archived: bool = False) -> list[BotSummary]:
         async with self.database.sessions.begin() as db:
             await self._actor(db, actor)
-            membership = select(BotMembership.bot_id).where(BotMembership.user_id == actor.id)
             rows = list(await db.scalars(select(Bot).where(
-                or_(Bot.owner_id == actor.id, Bot.id.in_(membership)),
+                self.visible_to(actor.id),
                 (Bot.state == "archived") if archived else (Bot.state.in_(["active", "paused", "deleting"])),
                 or_(Bot.state != "deleting", Bot.owner_id == actor.id),
             ).order_by(Bot.updated_at.desc(), Bot.id)))
             return [await self._summary(db, actor, bot) for bot in rows]
 
     async def create(self, actor: User, body: BotCreate) -> BotSettings:
-        fingerprint = self.database.security.object_id(body.model_dump_json(exclude={"request_key"}).encode())
         async with self.database.sessions.begin() as db:
-            await self._actor(db, actor, lock=True)
-            # A write locks the creator on SQLite as well; duplicate retries
-            # resolve to the same persistent identity, including after rename.
-            await db.execute(update(User).where(User.id == actor.id).values(auth_version=User.auth_version))
-            existing = await db.scalar(select(Bot).where(
-                Bot.owner_id == actor.id, Bot.request_key == body.request_key,
-            ))
-            if existing:
-                if existing.state in {"deleting", "deleted"}:
-                    raise HTTPException(409, "This creation key belongs to a removed bot. Create a new bot instead.")
-                if existing.request_fingerprint != fingerprint:
-                    raise HTTPException(409, "This creation key was already used for a different bot.")
-                return await self._settings(db, actor, existing)
-            bot = Bot(
-                id=new_id(), owner_id=actor.id, request_key=body.request_key, request_fingerprint=fingerprint,
-                name=body.name, description=body.description, avatar=body.avatar,
-                instructions=self.database.security.seal(body.instructions),
-            )
-            db.add(bot)
-            await db.flush()
-            db.add(BotSharedMemory(bot_id=bot.id))
-            db.add(BotSharedCoordinator(bot_id=bot.id))
-            await self.database.bot_execution.initialize(db, actor, bot)
-            self._change(db, actor, bot, "create", body.model_dump_json(exclude={"request_key"}))
-            return await self._settings(db, actor, bot)
+            return await self.create_in(db, actor, body)
+
+    async def create_in(self, db: AsyncSession, actor: User, body: BotCreate) -> BotSettings:
+        """Create the private bot in the caller's transaction, including its idempotency receipt."""
+        fingerprint = self.database.security.object_id(body.model_dump_json(exclude={"request_key"}).encode())
+        await self._actor(db, actor, lock=True)
+        # A write locks the creator on SQLite as well; duplicate retries
+        # resolve to the same persistent identity, including after rename.
+        await db.execute(update(User).where(User.id == actor.id).values(auth_version=User.auth_version))
+        existing = await db.scalar(select(Bot).where(
+            Bot.owner_id == actor.id, Bot.request_key == body.request_key,
+        ))
+        if existing:
+            if existing.state in {"deleting", "deleted"}:
+                raise HTTPException(409, "This creation key belongs to a removed bot. Create a new bot instead.")
+            if existing.request_fingerprint != fingerprint:
+                raise HTTPException(409, "This creation key was already used for a different bot.")
+            return await self._settings(db, actor, existing)
+        bot = Bot(
+            id=new_id(), owner_id=actor.id, request_key=body.request_key, request_fingerprint=fingerprint,
+            name=body.name, description=body.description, avatar=body.avatar,
+            instructions=self.database.security.seal(body.instructions),
+        )
+        db.add(bot)
+        await db.flush()
+        db.add(BotSharedMemory(bot_id=bot.id))
+        db.add(BotSharedCoordinator(bot_id=bot.id))
+        await self.database.bot_execution.initialize(db, actor, bot)
+        self._change(db, actor, bot, "create", body.model_dump_json(exclude={"request_key"}))
+        return await self._settings(db, actor, bot)
 
     async def read(self, actor: User, bot_id: str) -> BotSummary:
         async with self.database.sessions.begin() as db:

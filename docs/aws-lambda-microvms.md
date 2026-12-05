@@ -168,14 +168,14 @@ authenticated desktop snapshot/actions.
 
 Lambda MicroVMs host the untrusted computers. The trusted Moyai application still
 needs a continuously running API, coordinator, broker and Temporal worker. The
-simplest single-host installation uses the Docker split bundle on EC2. An existing
+simplest single-host installation uses the Docker bundle on EC2. An existing
 EKS installation can use the same Lambda settings through the Helm chart's
 `config` and runtime Secret. Neither path needs a Firecracker host or a Lambda
 function wrapper.
 
 | Component | AWS deployment |
 | --- | --- |
-| Application | One EC2 host running the split Docker bundle, or the published Helm chart on EKS |
+| Application | One EC2 host running the Docker bundle, or the published Helm chart on EKS |
 | HTTPS | ALB + ACM certificate + DNS; preserve Host and allow streaming/WebSockets |
 | Durable application data | PostgreSQL (normally RDS) and private S3 object prefixes |
 | Durable execution | Existing Temporal service, or bundled Temporal with persistent storage for an evaluation |
@@ -230,7 +230,6 @@ through your secret manager or private environment, then configure:
 
 ```sh
 export MOYAI_INSTALLATION_ID=moyai
-export MOYAI_INSTALL_TOPOLOGY=split
 export MOYAI_PUBLIC_URL=https://moyai.example.com
 # A remote ALB needs the proxy bound to a reachable interface, protected by its SG.
 export MOYAI_BIND_ADDRESS=0.0.0.0
@@ -250,7 +249,7 @@ export SLACK_SESSION_USERS=YOUR_SLACK_USER_ID
 export GOOGLE_ALLOWED_DOMAINS=example.com
 # Also supply MOYAI_DATABASE_URL, LITELLM_API_BASE, LITELLM_API_KEY, AGENT_MODEL,
 # SLACK_CLIENT_ID, SLACK_CLIENT_SECRET, and SLACK_SIGNING_SECRET privately.
-sh moyai.sh configure --from-env --secrets-from-env --topology split --temporal bundled
+sh moyai.sh configure --from-env --secrets-from-env --temporal bundled
 sh moyai.sh up
 sh moyai.sh check
 sh moyai.sh status

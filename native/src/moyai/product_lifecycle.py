@@ -160,7 +160,7 @@ class ProductRoleLifecycle:
         maintenance = BrokerMaintenance(
             product.store, None, ReceiptMaintenance(spend.recovery, inference.recovery),
         )
-        self.broker = BrokerRequests(work, inference.slots, maintenance)
+        self.broker = BrokerRequests(work, inference.slots, maintenance, background_tasks=inference.responses)
         await self.broker.start()
 
     async def close_broker(self) -> None:

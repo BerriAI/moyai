@@ -5,6 +5,10 @@ a path such as https://gateway.example.com/moyai. API, coordinator, broker and
 worker use the same immutable application image in one pod. A small proxy routes
 requests; the image owns startup, role identity and activation logic.
 
+For Lambda session computers in existing-product mode, see
+[protected guest workers](docs/lambda-guest.md) and the
+[example values overlay](examples/lambda-guest.yaml).
+
 This is a single-instance deployment, not an HA chart. Do not scale the pod:
 private installation state and canonical role ownership must remain exclusive.
 Bundled PostgreSQL/Temporal are persistent development dependencies. Use external
@@ -25,7 +29,8 @@ resources, DNS or Cloudflare policies are created.
 Create secrets through your secret manager/ExternalSecrets **before** installing.
 Keep credentials out of Helm values and Git. The Secret named by runtimeSecret
 contains OBJECT_STORAGE_BUCKET, OBJECT_STORAGE_REGION, LITELLM_API_BASE,
-LITELLM_API_KEY, AGENT_MODEL, MODAL_TOKEN_ID, MODAL_TOKEN_SECRET and MODAL_APP_NAME.
+LITELLM_API_KEY and AGENT_MODEL. Modal deployments also require MODAL_TOKEN_ID,
+MODAL_TOKEN_SECRET and MODAL_APP_NAME; the Kubernetes backend does not use them.
 Optional keys include storage credentials, TEMPORAL_API_KEY, WORKSPACE_PASSWORD
 and Cloudflare settings from [the Docker installer](../../deploy/docker/README.md).
 Missing signing/encryption keys are generated once into the private state PVC.
@@ -47,10 +52,25 @@ values overlay, capacity controls, and local/EKS qualification steps.
 
 ## Install
 
-After a Moyai release publishes this chart:
+After a Moyai release publishes this chart, verify its OCI signature and both
+image signatures using the exact publisher identity, issuer, source SHA and
+release tag documented in that release. Install the verified local archive.
+Keep the expected identity anchored in your trusted release policy; do not
+accept any identity presented by a downloaded receipt.
 
-    helm install product-dev oci://ghcr.io/berriai/charts/moyai \
-      --version 0.1.0 --namespace moyai-product-dev -f product-dev.yaml
+For example, the signed `0.2.1` release installs EKS session computers with:
+
+    helm install product-dev ./verified/moyai-0.2.1.tgz \
+      --namespace moyai-product-dev -f product-dev.yaml \
+      -f ./verified/eks-values.yaml
+
+The preset is `moyai/files/eks-values.yaml` inside the signed chart. It enables
+Kubernetes computers and pins the application and workspace images by digest;
+apply it last. A standalone values attachment or checksum alone does not
+establish its authenticity. Keep installation-specific destinations and Secret
+references in `product-dev.yaml`. For Lambda session computers, use the
+[Lambda overlay](docs/lambda-guest.md) with a verified release containing it;
+the `0.2.1` archive predates that overlay.
 
 A release chart pins the image digest built from the same revision. For a source
 checkout, build/push its Docker image and explicitly set image.digest. An older
@@ -198,11 +218,28 @@ through existingClaim; never replace state belonging to populated schemas.
 
 ## Publication and validation
 
-The Docker release workflow packages this chart with the just-published image
-digest, pushes to oci://ghcr.io/berriai/charts, and attaches the archive to the same
-GitHub release. Bump Chart.yaml's version for each publication; consumers pin that
-version. On first publish an administrator may need to configure registry package
-visibility and repository Actions access. PRs validate without publishing.
+The release publisher packages this chart from one qualified application commit,
+pins both application and workspace images, and publishes the versioned archive
+to `oci://ghcr.io/berriai/charts/moyai`. A GitHub version release and Helm chart
+work together: the release records the source and artifacts; Helm installs the
+Kubernetes resources. Chart version `X.Y.Z` matches release tag `vX.Y.Z`, while
+the packaged `appVersion` records the full source SHA. Bump `Chart.yaml` for every
+publication. Existing versions are immutable. A source chart version alone
+does not establish that a signed archive has been published.
+
+The signed release contract covers the chart OCI digest and both image digests
+using keyless Cosign. This is distinct from Helm's PGP `.prov` / `helm --verify`
+mechanism. Use exact publisher identity and OIDC issuer checks, and verify the
+source/release annotations. Pin the verified digest and install those same
+archive bytes; do not verify one tag resolution then install a newly resolved
+tag. Never disable signature or transparency checks to use an older unsigned
+release.
+
+Public CI validates charts and images without publishing. Publication does not
+deploy or migrate any existing installation. Registry access and signature
+preservation must be arranged separately for private mirrors. Runtime in AWS
+does not by itself imply an ECR-only distribution path or an AWS-only model
+provider; validate those installation requirements separately.
 
 The release archive includes `templates/maintenance.yaml` and the application
 helpers it shares. Render the offline Job directly with Helm using

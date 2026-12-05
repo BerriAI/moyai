@@ -4,6 +4,9 @@ from .security import digest
 
 GOOGLE_ISSUER = "https://accounts.google.com"
 PROVIDERS = ("google", "okta")
+# Accounts this deployment keeps itself, with no identity provider binding: people who signed in
+# through LiteLLM Gateway, and people an administrator gave a username and password.
+LOCAL = ("litellm", "account")
 
 
 class IdentityLinkRequired(ValueError):
@@ -33,13 +36,23 @@ def eligible_binding(settings, binding):
 
 
 def active_user(user):
-    return user and user['kind'] in (*PROVIDERS, 'entra') and not any(
+    return user and user['kind'] in (*PROVIDERS, 'entra', *LOCAL) and not any(
         user.get(k) for k in ('disabled', 'disabled_at', 'deleted_at', 'revoked_at')
     ) and all(user.get(k, True) in (True, 1) for k in ('enabled', 'is_active'))
 
 
+def local_user_id(provider, identity):
+    """One account per LiteLLM Gateway user (another gateway's user of that name is someone else) or username."""
+    return provider + ':' + (digest(identity['issuer']) + ':' if provider == 'litellm' else '') + identity['sub']
+
+
 def resolve_in(conn, provider, identity, *, require_binding=False):
     """Read-only resolution. Legacy cookies may use their original account only."""
+    if provider in LOCAL:
+        row = conn.execute('SELECT * FROM users WHERE id=? AND kind=?', (local_user_id(provider, identity), provider)).fetchone()
+        if not row or not active_user(dict(row)):
+            raise ValueError('The account is disabled or unavailable.')
+        return row['id']
     if provider == 'entra':
         row = conn.execute('SELECT u.* FROM entra_identities e JOIN users u ON u.id=e.user_id '
                            'WHERE e.issuer=? AND e.object_id=?', (identity['issuer'], identity['oid'])).fetchone()
@@ -99,6 +112,11 @@ def enroll_in(conn, provider, identity, stamp, *, link_info=None):
     target = resolve_in(conn, link_info['method'], link_info['identity'], require_binding=link_info.get('oidc_bound', False)) if link_info else None
     if provider == 'entra':
         return enroll_entra(conn, identity, stamp, target)
+    if provider in LOCAL:
+        conn.execute("INSERT INTO users(id,kind,email,name,created_at,updated_at) VALUES(?,?,'',?,?,?) "
+                     'ON CONFLICT(id) DO UPDATE SET name=excluded.name,updated_at=excluded.updated_at',
+                     (local_user_id(provider, identity), provider, identity['name'], stamp, stamp))
+        return resolve_in(conn, provider, identity)
     key = identity_key(provider, identity)
     email = identity['email'].strip().lower()
     binding = conn.execute('SELECT * FROM oidc_identities WHERE provider=? AND issuer=? AND subject=?', key).fetchone()

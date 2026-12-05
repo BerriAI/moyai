@@ -16,6 +16,8 @@ from .bot_access_contracts import (
     BotAccessStatus,
 )
 from .bot_access_requests import BotAccessRequestsService
+from .bot_account_contracts import BotAccountDecision, BotAccountResolution
+from .bot_account_decisions import decide as decide_account
 from .bot_contracts import (
     BotAutomationPolicyEdit,
     BotAutomationPolicyView,
@@ -40,6 +42,7 @@ from .bot_contracts import (
     BotModels,
     BotModelsEdit,
     BotOverview,
+    BotPersonalConnectionGrant,
     BotSettings,
     BotSharing,
     BotSummary,
@@ -273,7 +276,8 @@ def routes(runtime, actor) -> APIRouter:
         )))
 
     @router.get("/api/bot-connections/given", operation_id="listGivenBotConnections")
-    async def given_connections(user: User = Depends(actor)) -> list[BotConnectionAccess]:
+    async def given_connections(response: Response, user: User = Depends(actor)) -> list[BotConnectionAccess]:
+        response.headers["Cache-Control"] = "no-store"
         return await resources.given(user)
 
     @router.get("/api/bots", operation_id="listBots")
@@ -365,7 +369,8 @@ def routes(runtime, actor) -> APIRouter:
         return await bots.remove_member(user, bot_id, body)
 
     @router.get("/api/bots/{bot_id}/connections", operation_id="listBotConnections")
-    async def connections(bot_id: str, user: User = Depends(actor)) -> BotConnections:
+    async def connections(bot_id: str, response: Response, user: User = Depends(actor)) -> BotConnections:
+        response.headers["Cache-Control"] = "no-store"
         return await resources.list(user, bot_id)
 
     @router.post("/api/bots/{bot_id}/connections", operation_id="addBotConnection")
@@ -373,6 +378,17 @@ def routes(runtime, actor) -> APIRouter:
         bot_id: str, body: BotConnectionAdd, user: User = Depends(actor),
     ) -> BotConnectionAccess:
         return await resources.add(user, bot_id, body)
+
+    @router.post("/api/bots/{bot_id}/connections/personal", operation_id="givePersonalBotConnection")
+    async def give_personal_connection(
+        bot_id: str, body: BotPersonalConnectionGrant, user: User = Depends(actor),
+    ) -> BotConnectionAccess:
+        return await resources.give_personal(user, bot_id, body)
+
+    @router.post("/api/bots/{bot_id}/sessions/{session_id}/turns/{turn_id}/account", operation_id="decideBotAccountRequest")
+    async def decide_account_request(bot_id: str, session_id: str, turn_id: str, body: BotAccountDecision,
+                                     user: User = Depends(actor)) -> BotAccountResolution:
+        return await decide_account(runtime.database, user, bot_id, session_id, turn_id, body)
 
     @router.post("/api/bots/{bot_id}/connections/{grant_id}/revoke", operation_id="revokeBotConnection")
     async def revoke_connection(

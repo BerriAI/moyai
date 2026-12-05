@@ -30,7 +30,6 @@ if TYPE_CHECKING:
 CORE_IDENTITY = "pydantic-v1"
 NATIVE_KEY_FORMAT = "sha256-text-fernet-v1"
 NATIVE_OBJECT_FORMAT = "fernet-hmac-sha256-v1"
-ProductMode = Literal["standalone", "existing"]
 Role = Literal["standalone", "api", "coordinator", "broker", "worker"]
 
 
@@ -95,7 +94,6 @@ def _source_settings(environment: Mapping[str, str]) -> SourceSettings:
 class ProductConfig:
     """Construct with load_product_config(); contains no readiness assertion."""
 
-    product_mode: ProductMode
     role: Role
     database_url: str = field(repr=False)
     product_schema: str | None
@@ -151,7 +149,6 @@ class ProductConfig:
         config inputs for the product storage adapter.
         """
         result: dict[str, Any] = {
-            "product_mode": self.product_mode,
             "database_url": self.database_url,
             "database_schema": self.native_schema or "",
             "native_schema_mode": self.native_schema_mode,
@@ -177,6 +174,7 @@ class ProductConfig:
                 secure_cookies=urlsplit(source.public_url).scheme == "https",
                 gateway_url=source.litellm_api_base,
                 gateway_key=SecretStr(source.litellm_api_key),
+                gateway_login=source.moyai_gateway_login,
                 customer_org_alias=source.moyai_customer_org_alias,
                 default_model=source.resolve_model(),
                 model_catalog=",".join(dict.fromkeys(
@@ -224,9 +222,11 @@ def load_product_config(
     ):
         raise ProductConfigurationError("The configuration does not match its installation context.")
     select_core(env)
-    mode = env.get("MOYAI_PRODUCT_MODE", "standalone")
-    if mode not in {"standalone", "existing"}:
-        raise ProductConfigurationError("MOYAI_PRODUCT_MODE must be standalone or existing.")
+    # There is one way to run Moyai. The variable only still appears in deployments that set it before that.
+    if env.get("MOYAI_PRODUCT_MODE", "existing") != "existing":
+        raise ProductConfigurationError(
+            "MOYAI_PRODUCT_MODE is no longer a choice; remove it. The single-container mode it selected is retired."
+        )
     role = env.get("MOYAI_RUNTIME_ROLE", "standalone")
     if role not in {"standalone", "api", "coordinator", "broker", "worker"}:
         raise ProductConfigurationError("MOYAI_RUNTIME_ROLE is invalid.")
@@ -234,45 +234,8 @@ def load_product_config(
     if rehearsal not in {"true", "false"}:
         raise ProductConfigurationError("MOYAI_PRODUCT_LOCAL_REHEARSAL must be true or false.")
     local_rehearsal = rehearsal == "true"
-    if mode == "standalone":
-        if local_rehearsal:
-            raise ProductConfigurationError("Product rehearsal requires MOYAI_PRODUCT_MODE=existing.")
-        if role != "standalone" or env.get("RENDER_SERVICE_ID") or env.get("RENDER_EXTERNAL_URL"):
-            raise ProductConfigurationError(
-                "Distributed/Render Pydantic services require MOYAI_PRODUCT_MODE=existing."
-            )
-        if (
-            env.get("MOYAI_DATABASE_SCHEMA") or env.get("MOYAI_SCHEMA_MODE") == "verify"
-            or (env.get("MOYAI_DATABASE_URL") and "MOYAI_PRODUCT_MODE" not in env)
-        ):
-            raise ProductConfigurationError(
-                "Select an explicit product mode; existing product schema settings cannot bootstrap standalone."
-            )
-        native_schema = env.get("MOYAI_NATIVE_DATABASE_SCHEMA", "")
-        schema_mode = env.get("MOYAI_NATIVE_SCHEMA_MODE", "bootstrap")
-        if schema_mode not in {"bootstrap", "verify"}:
-            raise ProductConfigurationError("Standalone schema mode must be bootstrap or verify.")
-        if native_schema and (
-            not re.fullmatch(r"[a-z][a-z0-9_]{0,62}", native_schema)
-            or native_schema in {"public", "information_schema"} or native_schema.startswith("pg_")
-        ):
-            raise ProductConfigurationError("Select a dedicated native PostgreSQL schema.")
-        if schema_mode == "verify" and (not native_schema or not env.get("MOYAI_DATABASE_URL")):
-            raise ProductConfigurationError("Standalone schema verification requires PostgreSQL and its native schema.")
-        return ProductConfig(
-            product_mode="standalone", role="standalone",
-            database_url=env.get("MOYAI_DATABASE_URL", ""), product_schema=None,
-            native_schema=native_schema or None, native_schema_mode=cast(Literal["bootstrap", "verify"], schema_mode),
-            native_encryption_key=SecretStr(env.get("ENCRYPTION_KEY", "")),
-            native_task_queue=env.get("TEMPORAL_TASK_QUEUE", "moyai-pydantic-v1"),
-            native_key_format=NATIVE_KEY_FORMAT, native_object_prefix="moyai",
-            native_object_format=NATIVE_OBJECT_FORMAT, local_rehearsal=False,
-            installation=installation, temporal_identity_required=identity_required == "true",
-            _environment=tuple(env.items()),
-        )
-
     if role == "standalone" and not local_rehearsal:
-        raise ProductConfigurationError("Existing mode requires an explicit API/coordinator/broker/worker role.")
+        raise ProductConfigurationError("Set MOYAI_RUNTIME_ROLE to api, coordinator, broker or worker.")
     database_url = _required(env, "MOYAI_DATABASE_URL")
     try:
         parsed = urlsplit(database_url)
@@ -360,7 +323,7 @@ def load_product_config(
     if prefix == old_prefix or prefix.startswith(old_prefix + "/") or old_prefix.startswith(prefix + "/"):
         raise ProductConfigurationError("Native and product object prefixes must be separate.")
     return ProductConfig(
-        product_mode="existing", role=role,  # type: ignore[arg-type]
+        role=role,  # type: ignore[arg-type]
         database_url=database_url, product_schema=product_schema, native_schema=native_schema,
         native_schema_mode="verify", native_encryption_key=SecretStr(native_key),
         native_task_queue=queue, native_key_format=NATIVE_KEY_FORMAT,

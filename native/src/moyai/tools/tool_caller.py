@@ -48,6 +48,7 @@ class RetryPolicy:
     backoff: timedelta = timedelta(seconds=2)
     escalate: frozenset[str] = frozenset({
         "MoyaiHistoryAuthorizationDenied",
+        "MoyaiEffectRecoveryRequired",
         "WorkspaceUnavailableError",
         "UnexpectedModelBehavior",
         "UsageLimitExceeded",

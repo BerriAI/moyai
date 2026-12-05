@@ -15,8 +15,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 from cryptography.fernet import InvalidToken
 from fastapi import HTTPException
 from pydantic import TypeAdapter
-from sqlalchemy import and_, delete, event, func, or_, select, text, update
-from sqlalchemy import insert as sql_insert
+from sqlalchemy import and_, delete, func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
@@ -44,7 +43,6 @@ from .goal_models import Goal
 from .goals import Goals
 from .goals import dispatchable as goal_dispatchable
 from .models import (
-    Base,
     ComputerOperation,
     Connection,
     Event,
@@ -52,8 +50,6 @@ from .models import (
     Message,
     ProductTurnAuthority,
     Session,
-    SessionFolder,
-    SessionPreference,
     Turn,
     TurnImage,
     Upload,
@@ -65,7 +61,7 @@ from .oauth_models import OAuthCredential
 from .postgres import create_engine
 from .preferences.settings_models import SettingAutomationRun
 from .product_identity import ProductGrant, ProductIdentityAdapter
-from .security import Security, password_hash
+from .security import Security
 from .settings import Settings
 from .swarm_models import SwarmMember
 from .swarm_service import SwarmService, dispatchable
@@ -111,17 +107,14 @@ class Database:
         self.product_inference: ProductInferenceService | None = None
         self.product_memory_review: ProductMemoryReviewService | None = None
         self.product_skill_learning: SkillLearningService | None = None
-        self.product_mode = getattr(settings, "product_mode", "standalone")
         self.execution_schema = getattr(settings, "database_schema", None)
         self.native_schema_mode = getattr(settings, "native_schema_mode", "auto")
         if self.execution_schema and not re.fullmatch(r"[a-z][a-z0-9_]{0,62}", self.execution_schema):
             raise ValueError("Invalid native database schema.")
         if self.native_schema_mode not in {"auto", "bootstrap", "verify"}:
             raise ValueError("Unsupported native schema mode.")
-        if self.product_mode == "existing" and (
-            not settings.postgres_url or not self.execution_schema or self.native_schema_mode != "verify"
-        ):
-            raise ValueError("Existing-product mode requires PostgreSQL, an explicit native schema and verify mode.")
+        if not settings.postgres_url or not self.execution_schema or self.native_schema_mode != "verify":
+            raise ValueError("The native database requires PostgreSQL, an explicit native schema and verify mode.")
         connect_args = {}
         if self.execution_schema:
             if not settings.postgres_url:
@@ -161,60 +154,15 @@ class Database:
         from .bot_slack_inputs import BotSlackInputs
         self.bot_slack_inputs = BotSlackInputs(self)
         self.admission = TurnAdmission(self)
-        if settings.sqlalchemy_url.startswith("sqlite"):
-            @event.listens_for(self.engine.sync_engine, "connect")
-            def configure_sqlite(connection, _record):
-                cursor = connection.cursor()
-                cursor.execute("PRAGMA foreign_keys=ON")
-                cursor.execute("PRAGMA busy_timeout=5000")
-                cursor.close()
+        from .guest_execution import GuestExecutions
+        self.guests = GuestExecutions(self)
 
     async def start(self) -> None:
-        if self.product_authority_enabled and (
-            not self.settings.postgres_url or not self.execution_schema or self.native_schema_mode != "verify"
-        ):
-            raise RuntimeError("Product authority requires explicit PostgreSQL schema verification, not bootstrap.")
-        if self.native_schema_mode == "verify" or self.product_mode == "existing":
-            from .product_schema import verify_product_schema
-            if self.product_mode == "existing" and self.product_identity is None:
-                raise RuntimeError("Configure canonical product identity before starting the native database.")
-            await verify_product_schema(self.engine, schema=self.execution_schema or "")
-            return  # No create_all, local state directory, folder backfill or admin bootstrap.
-        self.settings.data_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        async with self.engine.begin() as conn:
-            if self.settings.postgres_url:
-                if self.execution_schema and not await conn.scalar(text(
-                    "SELECT 1 FROM pg_namespace WHERE nspname=:schema"
-                ), {"schema": self.execution_schema}):
-                    raise RuntimeError("The explicit native schema is missing; provision it first.")
-                await conn.execute(text("SELECT pg_advisory_xact_lock(hashtext('moyai-native-schema-v1'))"))
-            else:
-                await conn.exec_driver_sql("BEGIN IMMEDIATE")
-            await conn.run_sync(Base.metadata.create_all)
-            # Adopt folder names saved by the original native API. This is
-            # additive and runs under the schema lock on both supported DBs.
-            existing = select(SessionFolder.id).where(
-                SessionFolder.user_id == SessionPreference.user_id,
-                SessionFolder.name == SessionPreference.folder,
-            ).exists()
-            legacy = (await conn.execute(select(
-                SessionPreference.user_id, SessionPreference.folder,
-            ).where(SessionPreference.folder != "", ~existing).distinct())).all()
-            for user_id, name in legacy:
-                await conn.execute(sql_insert(SessionFolder).values(id=new_id(), user_id=user_id, name=name))
-        password = self.settings.workspace_password.get_secret_value()
-        if password:
-            async with self.sessions.begin() as db:
-                existing = await db.scalar(select(User).where(User.username == self.settings.administrator))
-                if existing is None:
-                    encoded = await asyncio.to_thread(password_hash, password)
-                    insert = postgres_insert if self.settings.postgres_url else sqlite_insert
-                    await db.execute(insert(User).values(
-                        username=self.settings.administrator,
-                        display_name="Administrator",
-                        password=encoded,
-                        role="admin",
-                    ).on_conflict_do_nothing(index_elements=["username"]))
+        """Verify the provisioned schema. Nothing is created, backfilled or seeded here."""
+        from .product_schema import verify_product_schema
+        if self.product_identity is None:
+            raise RuntimeError("Configure canonical product identity before starting the native database.")
+        await verify_product_schema(self.engine, schema=self.execution_schema or "")
 
     async def close(self) -> None:
         if self.performance_tasks:
@@ -223,7 +171,7 @@ class Database:
 
     @property
     def product_authority_enabled(self) -> bool:
-        return self.product_mode == "existing" or self.product_identity is not None
+        return True
 
     def _identity(self) -> ProductIdentityAdapter:
         if self.product_identity is None:
@@ -922,7 +870,27 @@ class Database:
                 pending = await self.latest_guidance(db, turn.id)
                 if pending and pending != input_id:
                     raise GuidanceChanged("New guidance arrived before this action was dispatched.")
+            if scope.guest is not None:
+                await self.guests.authorize(db, scope)
             return current
+
+    async def fence_scope(
+        self, db: AsyncSession, scope: RunScope, *, input_id: str | None = None,
+    ) -> None:
+        """Serialize dispatch with Stop, then recheck all live authority.
+
+        The no-op update is also a write fence in SQLite, where SELECT FOR
+        UPDATE does not lock rows. Keep external I/O outside this transaction.
+        """
+        await self.authorize_scope(scope, db=db)
+        live = await db.scalar(update(Session).where(
+            Session.id == scope.session_id, Session.active_turn == scope.turn_id,
+            Session.status == "running", Session.deleted.is_(False),
+        ).values(status=Session.status).returning(Session.id))
+        db.expire_all()
+        await self.authorize_scope(scope, input_id=input_id, db=db)
+        if live is None:
+            raise PermissionError("This execution has been stopped or superseded.")
 
     @staticmethod
     def guidance_order():
@@ -940,6 +908,13 @@ class Database:
         ).limit(1))
 
     async def save_workspace_reference(self, scope: RunScope, reference: dict[str, Any]) -> None:
+        if scope.guest is not None:
+            # A guest operation may observe its recorded computer. Only the
+            # trusted lifecycle can allocate or replace that computer.
+            recorded = await self.guests.workspace(scope)
+            if reference != {"provider": recorded.provider, "id": recorded.id}:
+                raise PermissionError("A guest operation cannot change its session computer.")
+            return
         await self.authorize_scope(scope)
         async with self.sessions.begin() as db:
             await db.execute(update(Session).where(
@@ -1080,6 +1055,8 @@ class Database:
         await self.answers.stopped(turn_id, conversation)
 
     async def pending_steering(self) -> list[tuple[Turn, Turn]]:
+        from .guest_models import GuestExecution
+
         async with self.sessions() as db:
             cutoff = (datetime.now(UTC) - timedelta(seconds=5)).isoformat()
             children = await db.scalars(select(Turn).where(or_(
@@ -1087,7 +1064,10 @@ class Database:
                 and_(Turn.status == "signal_sent", or_(
                     Turn.accepted_at.is_(None), Turn.accepted_at < cutoff,
                 )),
-            )).order_by(
+            ), ~select(GuestExecution.id).where(
+                GuestExecution.turn_id == Turn.parent_turn, GuestExecution.retired_at.is_(None),
+                GuestExecution.expires_at > now(),
+            ).exists()).order_by(
                 self.guidance_order().asc().nulls_first(), Turn.created_at, Turn.id,
             ).limit(100))
             result = []
@@ -1147,9 +1127,13 @@ class Database:
                 turn.parent_turn = None
                 turn.accepted_at = None
             else:
-                turn.status = "accepted"
-                turn.enqueue_id = enqueue_id
-                turn.accepted_at = now()
+                self.mark_steering_accepted(turn, enqueue_id)
+
+    @staticmethod
+    def mark_steering_accepted(turn: Turn, enqueue_id: str) -> None:
+        turn.status = "accepted"
+        turn.enqueue_id = enqueue_id
+        turn.accepted_at = now()
 
     async def _fence_steering(self, db: AsyncSession, turn_id: str) -> Turn | None:
         """Session before Turn, matching admission, promotion, Stop and settlement."""
@@ -1164,6 +1148,7 @@ class Database:
     async def resume(
         self, actor: User, session_id: str, previous_id: str,
         request_key: str, results: dict[str, Any], *, received_at: str | None = None,
+        reviewed_bot_decisions: dict[str, bool] | None = None,
     ) -> Turn:
         admitted_at = now()
         fingerprint = hashlib.sha256(json.dumps(
@@ -1172,7 +1157,7 @@ class Database:
         try:
             return await self._resume(
                 actor, session_id, previous_id, request_key, results, fingerprint,
-                received_at=received_at, admitted_at=admitted_at,
+                received_at=received_at, admitted_at=admitted_at, reviewed_bot_decisions=reviewed_bot_decisions,
             )
         except (IntegrityError, HTTPException) as error:
             if isinstance(error, HTTPException) and error.status_code != 409:
@@ -1194,7 +1179,7 @@ class Database:
         *, received_at: str | None = None, admitted_at: str | None = None,
         transaction: AsyncSession | None = None, reply: NewMessage | None = None,
         bot_control: BotSlackResume | None = None,
-        peer_control: BotPeerResume | None = None,
+        peer_control: BotPeerResume | None = None, reviewed_bot_decisions: dict[str, bool] | None = None,
     ) -> Turn:
         if bot_control is not None and peer_control is not None:
             raise PermissionError("A response must have exactly one input source.")
@@ -1234,12 +1219,18 @@ class Database:
                 await self._check_product_turn(db, existing, product_grant)
                 return existing
             previous = await db.get(Turn, previous_id)
+            parked = False
+            if session.surface == "bot" and previous is not None and session.active_turn != previous.id:
+                from .bot_questions import parked_question
+                parked = bool(await db.scalar(select(Turn.id).where(
+                    Turn.id == previous_id, parked_question(),
+                )))
             membership = None
             if session.surface == chat_sharing.SURFACE and previous is not None:
                 membership = await chat_sharing.require(db, session, actor.id, "contributor", turn=previous)
             if (
                 previous is None or previous.actor_id != actor.id or previous.session_id != session.id
-                or previous.status != "waiting" or session.active_turn != previous.id
+                or previous.status != "waiting" or (session.active_turn != previous.id and not parked)
                 or previous.preparation is None
             ):
                 raise HTTPException(409, "The pending request changed.")
@@ -1260,6 +1251,23 @@ class Database:
                 (g.id, g.revision) for g in original.scope.grants
             ]:
                 raise HTTPException(403, "Access changed while waiting. This approval cannot restore it.")
+            from .bot_account_contracts import ACCOUNT_TOOL
+            from .questions import pending_questions
+            pending = pending_questions(self, previous)
+            if pending and any(call.tool_name == ACCOUNT_TOOL for call in pending.calls):
+                raise HTTPException(409, "Use the account review controls to decide this request.")
+            from .bot_creation_proposals import apply_decisions
+            creation_outcome = await apply_decisions(
+                self, db, actor, session, previous, original.scope, results, reviewed_bot_decisions,
+            )
+            if parked:
+                if bot_control is not None or peer_control is not None:
+                    raise HTTPException(409, "Answer this question in its original web chat.")
+                from .bot_questions import answer
+                return await answer(
+                    self, db, actor, session, previous, request_key, results, fingerprint,
+                    reply=reply, received_at=received_at, creation_outcome=creation_outcome,
+                )
             bot_input = await self.bot_execution.continuation(
                 db, previous, session, source="approval", request_key=request_key, fingerprint=fingerprint,
             )
