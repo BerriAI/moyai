@@ -4,6 +4,7 @@ from typing import Literal
 
 from pydantic import ConfigDict, Field, SecretStr
 
+from .bot_authority import BotSlackSenderPolicy
 from .bot_contracts import BotInput, BotOutput
 
 
@@ -24,6 +25,11 @@ class BotSlackChannelSelection(BotSlackAction):
     channel_ids: list[str] = Field(max_length=100)
 
 
+class BotSlackPolicySelection(BotSlackAction):
+    sender_policy: BotSlackSenderPolicy
+    acknowledge_shared_context: bool = False
+
+
 class BotSlackView(BotOutput):
     bot_id: str
     revision: int
@@ -37,7 +43,8 @@ class BotSlackView(BotOutput):
     team_name: str | None
     bot_user_id: str | None
     selected_channels: list[str]
-    sender_policy: Literal["people_with_access"] = "people_with_access"
+    sender_policy: BotSlackSenderPolicy = "people_with_access"
+    organization_policy_available: bool = False
     provisioning: Literal["manifest_oauth"] = "manifest_oauth"
 
 

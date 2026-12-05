@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping
-from typing import cast
+from typing import TYPE_CHECKING, cast
+from uuid import UUID
 
 import httpx
 import psycopg
+from app.kubernetes_sandbox_config import kubernetes_environment
 from botocore.exceptions import BotoCoreError, ClientError
 from cryptography.fernet import InvalidToken
 from grpclib import GRPCError
@@ -25,19 +27,18 @@ from .security import Security
 from .settings import Settings
 from .storage import ObjectStore
 
+if TYPE_CHECKING:
+    from .installation_context import InstallationContext
+
 
 def settings(values: Mapping[str, str]) -> Settings:
     return cast(Settings, cast(type[BaseSettings], Settings)(
         _env_file=None,
-        product_mode=values["MOYAI_PRODUCT_MODE"],
         data_dir=values["DATA_DIR"],
         database_url=values["MOYAI_DATABASE_URL"],
         database_schema=values["MOYAI_NATIVE_DATABASE_SCHEMA"],
         native_schema_mode="verify",
-        encryption_key=SecretStr(
-            values["MOYAI_NATIVE_ENCRYPTION_KEY"] if values["MOYAI_PRODUCT_MODE"] == "existing"
-            else values["ENCRYPTION_KEY"]
-        ),
+        encryption_key=SecretStr(values["MOYAI_NATIVE_ENCRYPTION_KEY"]),
         workspace_password=SecretStr(values["WORKSPACE_PASSWORD"]),
         gateway_url=values["LITELLM_API_BASE"],
         gateway_key=SecretStr(values["LITELLM_API_KEY"]),
@@ -55,6 +56,7 @@ def settings(values: Mapping[str, str]) -> Settings:
         artifact_secret_access_key=SecretStr(values.get("OBJECT_STORAGE_SECRET_ACCESS_KEY", "")),
         artifact_session_token=SecretStr(values.get("OBJECT_STORAGE_SESSION_TOKEN", "")),
         sandbox_provider=values.get("SANDBOX_PROVIDER", "modal"),
+        **kubernetes_environment(values),
         modal_runtime=values.get("MOYAI_MODAL_RUNTIME", "vm"),
         lambda_region=values.get("LAMBDA_REGION", "us-east-1"),
         lambda_profile=values.get("LAMBDA_PROFILE", ""),
@@ -68,22 +70,51 @@ def settings(values: Mapping[str, str]) -> Settings:
     ))
 
 
-async def temporal(values: Mapping[str, str]) -> Client:
-    client = await Client.connect(
+async def _temporal_client(values: Mapping[str, str]) -> Client:
+    return await Client.connect(
         values["TEMPORAL_ADDRESS"], namespace=values["TEMPORAL_NAMESPACE"],
         tls=values.get("TEMPORAL_TLS", "true").lower() == "true",
         api_key=values.get("TEMPORAL_API_KEY") or None,
     )
-    await client.workflow_service.describe_namespace(DescribeNamespaceRequest(
-        namespace=values["TEMPORAL_NAMESPACE"],
-    ))
-    return client
 
 
-def validate(values: Mapping[str, str]) -> Settings:
+async def describe_temporal_identity(values: Mapping[str, str]) -> UUID:
+    """Fresh enrollment only; a missing namespace is never registered here."""
+    from .temporal_identity import describe_namespace_id
+
+    try:
+        async with asyncio.timeout(30):
+            return await describe_namespace_id(await _temporal_client(values))
+    except (OSError, ValueError, RuntimeError, RPCError):
+        raise InstallationError("Cannot describe the existing Temporal namespace identity.") from None
+
+
+async def temporal(
+    values: Mapping[str, str], *, installation: InstallationContext | None = None,
+) -> Client:
+    from .temporal_identity import verify_namespace_id
+
+    expected = installation.temporal_namespace_id if installation is not None else None
+    if values.get("MOYAI_TEMPORAL_REQUIRE_IDENTITY") == "true" and expected is None:
+        raise InstallationError("This installation requires a recorded Temporal namespace identity.")
+    try:
+        async with asyncio.timeout(30):
+            client = await _temporal_client(values)
+            if expected is not None:
+                await verify_namespace_id(client, expected)
+            else:
+                await client.workflow_service.describe_namespace(
+                    DescribeNamespaceRequest(namespace=values["TEMPORAL_NAMESPACE"]),
+                )
+            return client
+    except (OSError, ValueError, RuntimeError, RPCError):
+        raise InstallationError("Cannot verify the recorded Temporal namespace; keep execution stopped.") from None
+
+
+def validate(values: Mapping[str, str], *, installation: InstallationContext | None = None) -> Settings:
     """Validate configuration without opening service connections."""
     try:
-        load_product_config(values)
+        load_product_config(values, installation=installation)
     except ProductConfigurationError as error:
         raise InstallationError(str(error)) from None
     configured = settings(values)
@@ -91,9 +122,11 @@ def validate(values: Mapping[str, str]) -> Settings:
     return configured
 
 
-async def check(values: Mapping[str, str], *, providers: bool = True) -> dict[str, str]:
+async def check(
+    values: Mapping[str, str], *, providers: bool = True, installation: InstallationContext | None = None,
+) -> dict[str, str]:
     report = {}
-    configured = validate(values)
+    configured = validate(values, installation=installation)
     component = "postgres"
     try:
         async with asyncio.timeout(90):
@@ -110,7 +143,7 @@ async def check(values: Mapping[str, str], *, providers: bool = True) -> dict[st
                 raise InstallationError("The storage round trip returned different bytes.")
             report[component] = "verified"
             component = "temporal"
-            await temporal(values)
+            await temporal(values, installation=installation)
             report[component] = "namespace_verified"
             if providers:
                 component = "gateway"
@@ -128,7 +161,12 @@ async def check(values: Mapping[str, str], *, providers: bool = True) -> dict[st
                     ):
                         raise InstallationError("The selected model is not available to the supplied key.")
                 report[component] = "model_listed"
-                if configured.sandbox_provider == "lambda":
+                if configured.sandbox_provider == "kubernetes":
+                    from .kubernetes_control import KubernetesControl
+                    component = "kubernetes"
+                    await KubernetesControl(configured).check()
+                    report[component] = "runtime_and_bucket_verified"
+                elif configured.sandbox_provider == "lambda":
                     from .lambda_control import LambdaControl
                     component = "lambda"
                     control = LambdaControl(configured)

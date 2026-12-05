@@ -118,6 +118,9 @@ class SlackThread(ContextSource):
         self.reader = reader
         self._cache: OrderedDict[str, str] = OrderedDict()
 
+    def uses_provider(self, scope: RunScope) -> bool:
+        return scope.surface == "slack"
+
     async def render(self, scope: RunScope) -> str:
         if scope.surface != "slack":
             return ""

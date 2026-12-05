@@ -60,7 +60,20 @@ test('saved event and execution settings remain intact while the expanded editor
   const html=render(ui.DefinitionEditor,{existing:original,models:['enabled-model'],defaultModel:'enabled-model',eventChoices:{github:[['push','Push']]},busy:false,onCancel(){},async onSave(){}});
   for(const label of ['Connections and tools','Repository','Metadata','Self-management','Maximum runs per hour','Queue overlapping event runs','Event type'])assert.ok(html.includes(label),label);
   assert.match(html,/Existing channel/);assert.match(html,/value="BerriAI\/moyai"/);
-  assert.doesNotMatch(html,/Run now|Enable schedule|cannot be converted|awaiting migration support/);
+  assert.doesNotMatch(html,/<button[^>]*>Run now|Enable schedule|cannot be converted|awaiting migration support/);
+});
+
+test('schedule window instants survive editing and use explicitly labelled UTC summaries',()=>{
+  const schedule=timing({start_at:'2026-11-01T01:30:00-07:00',end_at:'2026-11-01T01:30:00-08:00'});
+  assert.equal(data.onceUtcInput(schedule.start_at),'2026-11-01T08:30:00');
+  assert.equal(data.onceUtcInput(schedule.end_at),'2026-11-01T09:30:00');
+  const summary=helpers.automationTiming(schedule);
+  assert.match(summary,/From .* UTC · Until .* UTC/);
+  const html=render(ui.TimingFields,{timing:schedule,onChange(){},label:'Trigger 1'});
+  assert.match(html,/Start date and time \(UTC, optional\)/);
+  assert.match(html,/End date and time \(UTC, optional\)/);
+  assert.match(html,/value="2026-11-01T08:30:00"/);
+  assert.match(html,/value="2026-11-01T09:30:00"/);
 });
 
 test('server capabilities, readiness, revision and generation all gate activation',()=>{

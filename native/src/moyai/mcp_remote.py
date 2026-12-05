@@ -7,14 +7,20 @@ import ipaddress
 import socket
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal, Self
 from urllib.parse import urlsplit
 
 import httpx2
+from anyio import BrokenResourceError, ClosedResourceError, EndOfStream
 from fastmcp.client.transports import StreamableHttpTransport
+from mcp.shared.exceptions import MCPError
 from mcp.types import Tool as MCPTool
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic_ai import RunContext
 from pydantic_ai.mcp import MCPToolset
+from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai.toolsets.abstract import ToolsetTool
+from pydantic_ai.toolsets.wrapper import WrapperToolset
 
 from .contracts import RunScope
 
@@ -107,7 +113,7 @@ class MCPHTTPTransport(httpx2.AsyncBaseTransport):
 
     async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
         if origin(request.url) != origin(self.endpoint):
-            raise httpx2.ConnectError("MCP requests must stay on the configured origin.", request=request)
+            raise PermissionError("MCP requests must stay on the configured origin.")
         try:
             async with asyncio.timeout(10):
                 addresses = await asyncio.get_running_loop().getaddrinfo(
@@ -116,8 +122,10 @@ class MCPHTTPTransport(httpx2.AsyncBaseTransport):
         except (OSError, TimeoutError) as error:
             raise httpx2.ConnectError("Could not resolve the MCP endpoint.", request=request) from error
         hosts = list(dict.fromkeys(str(item[4][0]) for item in addresses))
-        if not hosts or (not self.private_allowed and any(not ipaddress.ip_address(host).is_global for host in hosts)):
-            raise httpx2.ConnectError("The MCP endpoint resolves to a restricted address.", request=request)
+        if not hosts:
+            raise httpx2.ConnectError("Could not resolve the MCP endpoint.", request=request)
+        if not self.private_allowed and any(not ipaddress.ip_address(host).is_global for host in hosts):
+            raise PermissionError("The MCP endpoint resolves to a restricted address.")
         # Passing the checked numeric address to the transport prevents a second
         # DNS lookup from changing the recipient after the authorization check.
         pinned = httpx2.Request(
@@ -143,6 +151,93 @@ class BoundedMCPToolset(MCPToolset[RunScope]):
     async def list_tools(self) -> list[MCPTool]:
         async with asyncio.timeout(30):
             return await super().list_tools()
+
+
+def remote_discovery_failure(error: BaseException) -> bool:
+    """Only known remote failures can hide an optional source's discovery."""
+    if isinstance(error, BaseExceptionGroup):
+        return all(remote_discovery_failure(item) for item in error.exceptions)
+    # FastMCP wraps session startup/monitoring failures, preserving the cause.
+    # Do not turn arbitrary RuntimeErrors or mixed groups into availability.
+    if type(error) is RuntimeError and (
+        str(error).startswith("Client failed to connect:")
+        or str(error) in {"Failed to initialize server session", "Server session was closed unexpectedly"}
+    ):
+        return error.__cause__ is not None and remote_discovery_failure(error.__cause__)
+    # A proxy can reject egress before the request reaches the provider.
+    if isinstance(error, httpx2.ProxyError):
+        return False
+    return isinstance(error, (
+        httpx2.TransportError, httpx2.HTTPStatusError, MCPError, TimeoutError,
+        BrokenResourceError, ClosedResourceError, EndOfStream,
+    ))
+
+
+def unavailable_mcp_tools(
+    identity: str, prefix: str, turn_id: str, authorize: Callable[[], Awaitable[None]],
+) -> FunctionToolset[RunScope]:
+    """A host-owned status that can be reconstructed without contacting MCP."""
+    tools: FunctionToolset[RunScope] = FunctionToolset()
+
+    @tools.tool_plain(
+        name=f"{prefix}_connection_unavailable",
+        metadata={
+            "moyai_mcp_unavailable": identity, "moyai_mcp_turn": turn_id,
+            "annotations": {"readOnlyHint": True},
+        },
+    )
+    async def connection_unavailable() -> str:
+        """This MCP source could not connect or finish tool discovery.
+
+        Report the limitation; no fresh result or successful empty read was
+        obtained. Permitted saved evidence is historical context only.
+        Reading this status does not retry the connection.
+        """
+        await authorize()
+        return (
+            "MCP source unavailable: connection or tool discovery failed. "
+            "No fresh source result was obtained. Disclose this limitation and use "
+            "permitted saved evidence only as historical context. This status did not retry the connection."
+        )
+
+    return tools
+
+
+@dataclass
+class OptionalMCPToolset(WrapperToolset[RunScope]):
+    """Isolate discovery while leaving tool routing and policy to SDK wrappers."""
+
+    source_id: str
+    prefix: str
+    authorize: Callable[[], Awaitable[None]]
+
+    async def __aenter__(self) -> Self:
+        # CombinedToolset enters children serially. MCPToolset's list_tools and
+        # direct_call_tool already own their connection contexts.
+        return self
+
+    async def __aexit__(self, *args: object) -> bool | None:
+        return None
+
+    async def get_tools(self, ctx: RunContext[RunScope]) -> dict[str, ToolsetTool[RunScope]]:
+        await self.authorize()
+        try:
+            tools = await super().get_tools(ctx)
+        except Exception as error:
+            if not remote_discovery_failure(error):
+                raise
+            self.wrapped = unavailable_mcp_tools(self.source_id, self.prefix, ctx.deps.turn_id, self.authorize)
+            tools = await super().get_tools(ctx)
+        await self.authorize()
+        return tools
+
+    async def call_tool(
+        self, name: str, tool_args: dict[str, Any], ctx: RunContext[RunScope], tool: ToolsetTool[RunScope],
+    ) -> Any:
+        await self.authorize()
+        result = await super().call_tool(name, tool_args, ctx, tool)
+        await self.authorize()
+        return result
 
 
 def remote_mcp_toolset(

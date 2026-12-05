@@ -43,6 +43,8 @@ DOT_CONTROL_OPERATIONS = (
 )
 BOT_INBOX_CONTROL_ROUTING_VERSION = "moyai-bot-inbox-control-capacity-v1"
 BOT_INBOX_CONTROL_OPERATIONS = ("__capability__moyai_bot_inbox__available",)
+BOT_TEMPLATE_CONTROL_ROUTING_VERSION = "moyai-bot-template-control-capacity-v1"
+BOT_TEMPLATE_CONTROL_OPERATIONS = ("__capability__moyai_bot_templates__draft",)
 WORKER_SHUTDOWN_VERSION = "moyai-worker-shared-drain-v1"
 DELEGATION_RETRY_VERSION = "moyai-delegation-receipt-retries-v1"
 ActivityPool = Literal["model", "tools", "control"]
@@ -66,11 +68,12 @@ async def finish_cleanup[Result](operation: Awaitable[Result]) -> Result:
 
 def activity_pool(name: str, args: Sequence[object] = ()) -> ActivityPool:
     if name in {
+        "moyai_guest_launch_v1", "moyai_guest_result_v1", "moyai_guest_release_v1", "moyai_guest_observe_v1",
         "moyai_active_workspace_boundary_v1", "moyai_dot_sync_input_v1",
         "moyai_dot_sync_input_v2", "moyai_dot_sync_input_v3", "moyai_dot_sync_input_v4",
     }:
-        # Dot sync includes provider I/O. Its workflow patch introduces the
-        # activity, so there is no prior queue to retain for old histories.
+        # Cloud I/O must not occupy the control capacity needed for Stop.
+        # The workflow patches introduce these activities on their first use.
         return "tools"
     if name.startswith("agent__"):
         if name.endswith((
@@ -80,8 +83,11 @@ def activity_pool(name: str, args: Sequence[object] = ()) -> ActivityPool:
             return "model"
         if name.endswith((
             "__event_stream_handler", "__get_tools", "__get_instructions", "__validate_args",
+            # Introduced with its own capability patch; no old routing exists.
+            "__capability__moyai_product_automations_v1__monitor_available",
+            "__capability__moyai_session_context__render_local",
             *CHAT_CONTROL_OPERATIONS, *DOT_CONTROL_OPERATIONS, *PREPARATION_CONTROL_OPERATIONS,
-            *BOT_INBOX_CONTROL_OPERATIONS,
+            *BOT_INBOX_CONTROL_OPERATIONS, *BOT_TEMPLATE_CONTROL_OPERATIONS,
         )) or any(
             marker in name for marker in (
                 "__capability__step_persistence__", "__capability__moyai_effects__",
@@ -139,6 +145,10 @@ class CapacityOutbound(WorkflowOutboundInterceptor):
                 # Tool availability is local admission work, needed even by
                 # ordinary chats. Retain the tool queue in prior inbox histories.
                 pool = "control" if workflow.patched(BOT_INBOX_CONTROL_ROUTING_VERSION) else "tools"
+            if input.activity.endswith(BOT_TEMPLATE_CONTROL_OPERATIONS):
+                # Every chat reads its local draft scope before a model call.
+                # Preserve the original tool queue for recorded histories.
+                pool = "control" if workflow.patched(BOT_TEMPLATE_CONTROL_ROUTING_VERSION) else "tools"
             input = replace(input, task_queue=f"{queue}-{pool}")
         if (
             input.activity in {

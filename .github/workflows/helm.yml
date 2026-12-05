@@ -1,10 +1,10 @@
 name: Helm chart
 on:
   pull_request:
-    paths: ['charts/**', 'scripts/build_helm_bundle.py', 'charts/tests/**', '.github/workflows/helm.yml', '.github/workflows/docker-release.yml', 'native/src/moyai/kubernetes_runtime.py']
+    paths: ['charts/**', 'scripts/build_helm_bundle.py', '.github/workflows/helm.yml', 'native/src/moyai/kubernetes_runtime.py']
   push:
     branches: [main]
-    paths: ['charts/**', 'scripts/build_helm_bundle.py', 'charts/tests/**', '.github/workflows/helm.yml']
+    paths: ['charts/**', 'scripts/build_helm_bundle.py', '.github/workflows/helm.yml']
 permissions:
   contents: read
 jobs:
@@ -18,7 +18,16 @@ jobs:
       - uses: actions/setup-python@v5.6.0
         with:
           python-version: '3.13'
-      - run: pip install pytest pyyaml
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: charts/tests/temporal_uri/go.mod
+          cache-dependency-path: charts/tests/temporal_uri/go.sum
+      - name: Check the pinned Temporal template and PostgreSQL driver
+        working-directory: charts/tests/temporal_uri
+        env:
+          GOTOOLCHAIN: local
+        run: go test -mod=readonly ./...
+      - run: pip install pytest PyYAML==6.0.3
       - run: helm lint charts/moyai -f charts/moyai/ci/bundled.yaml
       - run: helm lint charts/moyai -f charts/moyai/ci/external.yaml
-      - run: python -m pytest -o addopts= charts/tests/test_chart.py -q --confcutdir=charts
+      - run: python -m pytest -o addopts= charts/tests -q --confcutdir=charts

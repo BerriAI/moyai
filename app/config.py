@@ -21,7 +21,10 @@ MODEL_CATALOG: dict[str, str] = {
 }
 
 
-class Settings(BaseSettings):
+from .kubernetes_sandbox_config import KubernetesSandboxConfig
+
+
+class Settings(KubernetesSandboxConfig):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore", hide_input_in_errors=True)
 
     @classmethod
@@ -192,7 +195,8 @@ class Settings(BaseSettings):
                 'WORKSPACE_ACCESS_CLIENT_SECRET': self.cloudflare_access_client_secret}
 
     def person_login_enabled(self) -> bool:
-        return self.google_enabled() or self.okta_enabled() or self.cloudflare_access_login
+        return (self.google_enabled() or self.okta_enabled() or self.entra_enabled() or self.moyai_gateway_login
+                or self.cloudflare_access_login)
 
     workspace_password: str = ""
     workspace_member_password: str = ""
@@ -203,6 +207,32 @@ class Settings(BaseSettings):
     google_apps_client_secret: str = Field(default="", repr=False)
     google_allowed_domains: str = ""
     google_admin_emails: str = ""
+    entra_tenant_id: str = ""
+    entra_client_id: str = ""
+    entra_client_secret: str = Field(default="", repr=False)
+
+    @model_validator(mode="after")
+    def entra_configuration(self):
+        from uuid import UUID
+        values = (self.entra_tenant_id, self.entra_client_id, self.entra_client_secret)
+        if any(values):
+            if not all(values):
+                raise ValueError("Set ENTRA_TENANT_ID, ENTRA_CLIENT_ID and ENTRA_CLIENT_SECRET together.")
+            try:
+                for value in values[:2]:
+                    if str(UUID(value)) != value.lower():
+                        raise ValueError
+            except ValueError:
+                raise ValueError("Use the directory tenant ID and application client ID from the Web registration.") from None
+        return self
+
+    @property
+    def entra_issuer(self) -> str:
+        return f"https://login.microsoftonline.com/{self.entra_tenant_id.lower()}/v2.0"
+
+    def entra_enabled(self) -> bool:
+        return bool(self.entra_tenant_id and self.entra_client_id and self.entra_client_secret)
+
     okta_issuer: str = ""
     okta_client_id: str = ""
     okta_client_secret: str = Field(default="", repr=False)
@@ -229,6 +259,7 @@ class Settings(BaseSettings):
     encryption_key: str = ""
     litellm_api_base: str = ""
     litellm_api_key: str = ""
+    moyai_gateway_login: bool = False
     moyai_customer_org_alias: str = Field(default="", max_length=200, pattern=r"^[\x20-\x7E]*$")
     litellm_spend_recovery_enabled: bool = True
     model_context_limits: dict[str, ModelContextLimits] = Field(default_factory=dict)
@@ -278,7 +309,7 @@ class Settings(BaseSettings):
     agent_harness: str = 'deepagents-temporal'
     # Exact saved model IDs; other gateway/provider combinations must opt in.
     native_web_search_models: list[str] = Field(default_factory=lambda: [ASTRA])
-    sandbox_provider: Literal['modal', 'substrate', 'lambda'] = 'modal'
+    sandbox_provider: Literal['modal', 'substrate', 'lambda', 'kubernetes'] = 'modal'
     lambda_region: str = 'us-east-1'
     lambda_image: str = ''
     lambda_image_version: str = ''
@@ -638,6 +669,11 @@ class Settings(BaseSettings):
         return value
 
     def missing_sandbox(self, provider=None) -> list[str]:
+        if (provider or self.sandbox_provider) == "kubernetes":
+            required = {"KUBERNETES_SANDBOX_IMAGE": self.kubernetes_image,
+                        "KUBERNETES_SANDBOX_NAMESPACE": self.kubernetes_namespace,
+                        "OBJECT_STORAGE_BUCKET": self.object_storage_bucket}
+            return [key for key, value in required.items() if not value]
         if (provider or self.sandbox_provider) == 'lambda':
             required = {'LAMBDA_REGION': self.lambda_region, 'LAMBDA_IMAGE': self.lambda_image,
                         'LAMBDA_IMAGE_VERSION': self.lambda_image_version,

@@ -24,7 +24,7 @@ import "./skill-composer.css"
 type Query = { key: string; start: number; end: number; text: string }
 type Props = {
   value: string; onChange: (value: string) => void; onSend: (value: string) => void
-  onGoalSelect?: () => void
+  allowGoals?: boolean; onGoalSelect?: () => void
   suggestions?: boolean
   onPaste?: React.ClipboardEventHandler<HTMLElement>
   placeholder: string; shared?: boolean; disabled?: boolean; sessionId?: string; focusRequest?: number
@@ -73,7 +73,7 @@ export const SkillComposer = React.forwardRef<HTMLDivElement, Props>(function Sk
   }}><InlineComposer {...props} inputRef={ref} /><HistoryPlugin /></LexicalComposer>
 })
 
-function InlineComposer({ value, onChange, onSend, onGoalSelect, suggestions = true, onPaste, placeholder, shared = false, disabled = false, sessionId, focusRequest = 0, inputRef }: Props & { inputRef: React.ForwardedRef<HTMLDivElement> }) {
+function InlineComposer({ value, onChange, onSend, onGoalSelect, allowGoals = true, suggestions = true, onPaste, placeholder, shared = false, disabled = false, sessionId, focusRequest = 0, inputRef }: Props & { inputRef: React.ForwardedRef<HTMLDivElement> }) {
   const [editor] = useLexicalComposerContext()
   const input = useRef<HTMLDivElement | null>(null), latest = useRef({ onChange, onSend })
   const bindInput = useCallback((node: HTMLDivElement | null) => {
@@ -146,7 +146,7 @@ function InlineComposer({ value, onChange, onSend, onGoalSelect, suggestions = t
   }, [])
   const rows = state.scope === scope ? state.rows : []
   const loading = state.scope !== scope || state.loading
-  const commands = /^\/[a-z]*$/i.test(value.trim()) && "goal".startsWith((query?.text || "").toLowerCase()) ? [GOAL_COMMAND] : []
+  const commands = allowGoals && /^\/[a-z]*$/i.test(value.trim()) && "goal".startsWith((query?.text || "").toLowerCase()) ? [GOAL_COMMAND] : []
   const matches = [...commands, ...rows.filter(skill => `${skill.name} ${skill.reference} ${skill.description}`.toLowerCase().includes((query?.text || "").toLowerCase()))
     .sort((a, b) => Number(b.name === query?.text) - Number(a.name === query?.text) || a.name.localeCompare(b.name)).slice(0, 30)
   ]

@@ -72,7 +72,8 @@ async def google(automations, canonical_connections, monkeypatch):
     async def client_identity(service, provider):
         return "synthetic-google-client"
 
-    async def authorization_url(service, provider, state, verifier):
+    async def authorization_url(service, provider, state, verifier, *, calendar_event_writes=False):
+        assert not calendar_event_writes
         return "https://accounts.example.test/authorize?" + urlencode({"state": state})
 
     async def exchange(service, provider, identity, **kwargs):

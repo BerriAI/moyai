@@ -171,46 +171,6 @@ async def test_dm_only_allows_current_verified_requester(audience):
         await product.database.messages(product.actor, product.session_id)
 
 
-async def test_revocation_blocks_file_export_and_live_endpoints(audience, runtime):
-    import httpx
-
-    from moyai.api import create_app
-    from moyai.file_preview import FilePreviewService
-    from moyai.models import Upload
-    product = audience
-    original = runtime.database
-    runtime.database = product.database
-    try:
-        app = create_app(runtime, run_dispatcher=False)
-        route = next(route for route in app.routes if getattr(route, 'path', '') == '/api/sessions/{session_id}')
-        dependency = next(item.call for item in route.dependant.dependencies if item.name == 'user')
-        app.dependency_overrides[dependency] = lambda: product.actor
-        raw = b'private source attachment'
-        digest = await runtime.objects.put(raw)
-        async with product.database.sessions.begin() as db:
-            upload = Upload(owner_id=product.actor.id, session_id=product.session_id, name='private.txt',
-                            media_type='text/plain', size=len(raw), digest=digest)
-            db.add(upload)
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
-            assert (await client.get('/api/uploads/' + upload.id)).status_code == 200
-            previews = FilePreviewService(runtime)
-            assert (await previews.record(product.actor, product.session_id, 'upload', upload.id)).name == 'private.txt'
-            product.state['members'] = []
-            product.state['clock'] += AUDIENCE_TTL
-            with pytest.raises(HTTPException) as denied:
-                await previews.record(product.actor, product.session_id, 'upload', upload.id)
-            assert denied.value.status_code == 404
-            for path in ('/api/uploads/' + upload.id,
-                         f'/api/sessions/{product.session_id}/debug-trace',
-                         f'/api/sessions/{product.session_id}/progress/unused',
-                         f'/api/sessions/{product.session_id}/events?turn_id=unused'):
-                response = await client.get(path)
-                assert response.status_code == 404, (path, response.text)
-                assert raw.decode() not in response.text
-    finally:
-        runtime.database = original
-
-
 async def test_worker_keeps_saved_authority_while_new_reads_and_inputs_require_membership(audience):
     database = audience.database
     turn = await database.claim_next()

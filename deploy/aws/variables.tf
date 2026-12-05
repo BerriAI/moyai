@@ -104,3 +104,33 @@ variable "computer_idle_timeout" {
     error_message = "Use an integer idle timeout between 60 and 28800 seconds."
   }
 }
+
+variable "workspace_architecture" {
+  description = "Lambda workspace CPU architecture, independent of the application host."
+  type        = string
+  default     = "arm64"
+  validation {
+    condition     = contains(["arm64", "amd64"], var.workspace_architecture)
+    error_message = "Use arm64 or amd64 (x86-64)."
+  }
+}
+
+variable "workspace_distribution" {
+  description = "Linux userspace for newly built workspaces. Existing pinned images are never replaced."
+  type        = string
+  default     = "ubuntu"
+  validation {
+    condition     = contains(["ubuntu", "debian"], var.workspace_distribution)
+    error_message = "Use ubuntu or debian."
+  }
+}
+
+variable "workspace_user" {
+  description = "nonroot uses UID 10001; root permits system package installation inside the MicroVM."
+  type        = string
+  default     = "nonroot"
+  validation {
+    condition     = contains(["nonroot", "root"], var.workspace_user)
+    error_message = "Use nonroot or root."
+  }
+}

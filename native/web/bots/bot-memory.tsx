@@ -26,7 +26,9 @@ export function BotMemoryPage({ bot, onChanged, onAccessLost }: {
     onDeleted={() => { setSelected(undefined); setNotice("Saved file deleted."); read.refresh(); onChanged() }}
   />
   return <div>
-    <p>Saved notes from this bot’s web chat and its current account access. Slack conversations have separate memory.</p>
+    {listing && <p>{listing.memory_scope === "bot"
+      ? "Saved notes shared across this bot’s web chat, Slack conversations, child sessions and future work. Changing account access keeps these notes."
+      : "This older bot keeps separate memories for each audience and account access. These are its current web chat notes."}</p>}
     <p className="bot-hint">Everyone with Can use can read these files. To change a note, ask the bot in chat. Deleting a file does not erase earlier messages or what running sessions have already read.</p>
     <form className="bot-actions" onSubmit={event => { event.preventDefault(); setSelected(undefined); setPrefix(draft); setNotice("") }}>
       <Input aria-label="Filter memory by path prefix" placeholder="Filter by path prefix, e.g. projects/" maxLength={1024}

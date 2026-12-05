@@ -89,7 +89,7 @@ class ProductCredentialExecution:
             raise HTTPException(403, "This credential execution is unavailable.")
         await self.database._check_product_turn(db, turn, scope.product_grant)
         cast(Any, actor).product_grant = scope.product_grant
-        session = await self.database.execution_session(db, scope.session_id, actor)
+        session = await self.database.execution_session(db, scope.session_id, actor, turn=turn)
         if (
             principal.id != scope.actor_id or turn.actor_id != principal.id or turn.session_id != session.id
             or session.active_turn != turn.id or session.status != "running" or turn.status != "running"
@@ -348,7 +348,7 @@ class ProductCredentialExecution:
         async with self.database.sessions.begin() as db:
             await self.identity.authorize_admission(db, principal.grant)
             actor = await self.current_actor(db, principal)
-            session = await self.database.allowed_session(db, session_id, actor)
+            session = await self.database.allowed_session(db, session_id, actor, access="contributor")
             if session.status != "waiting" or not session.active_turn:
                 return {"requests": []}
             rows = list(await db.scalars(select(AccessRequest).where(
@@ -369,7 +369,7 @@ class ProductCredentialExecution:
             row = await db.get(AccessRequest, request_id)
             if row is None:
                 raise HTTPException(404, "Native credential request not found.")
-            session = await self.database.allowed_session(db, row.session_id, actor)
+            session = await self.database.allowed_session(db, row.session_id, actor, access="contributor")
             own = await self.equivalent(db, principal.id, row.actor_id) or await self.equivalent(db, row.actor_id, principal.id)
             if not own and principal.role != "admin":
                 raise HTTPException(404, "Native credential request not found.")
@@ -407,7 +407,7 @@ class ProductCredentialExecution:
             if row is None:
                 raise HTTPException(404, "Native credential request not found.")
             actor = await self.current_actor(db, principal)
-            await self.database.allowed_session(db, row.session_id, actor)
+            await self.database.allowed_session(db, row.session_id, actor, access="contributor")
             own = await self.equivalent(db, principal.id, row.actor_id) or await self.equivalent(db, row.actor_id, principal.id)
             if not own and principal.role != "admin":
                 raise HTTPException(403, "Only the requester or an organization administrator may resolve this request.")
@@ -519,7 +519,7 @@ class ProductCredentialExecution:
         if actor.id != turn.actor_id:
             raise HTTPException(403, "Only the original requester may resume this task.")
         await self.identity.authorize_admission(db, await self.database._saved_product_grant(db, turn))
-        await self.database.allowed_session(db, turn.session_id, actor)
+        await self.database.allowed_session(db, turn.session_id, actor, access="contributor")
         pending = ConversationTypeAdapter.validate_json(
             self.runtime.security.unseal(turn.conversation),
         ).deferred_tool_requests if turn.conversation else None

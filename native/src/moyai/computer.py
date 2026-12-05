@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import logging
 import time
@@ -18,6 +17,7 @@ from pydantic_ai_harness import ModalSandbox
 from sqlalchemy import delete, select, update
 
 from .contracts import RunScope
+from .desktop_bundle import FILES, read_bundle, revision
 from .models import ComputerDesktop, ComputerLease, ComputerOperation, Session, Turn, User, new_id
 
 if TYPE_CHECKING:
@@ -26,12 +26,8 @@ if TYPE_CHECKING:
 GUEST = Path(__file__).parent / "resources" / "desktop.py"
 if not GUEST.is_file():
     GUEST = Path(__file__).resolve().parents[2] / "desktop.py"
-GUEST_CONTENT = GUEST.read_bytes()
-BROWSER_GUEST = GUEST.with_name("browser_guest.py")
-BROWSER_CONTENT = BROWSER_GUEST.read_bytes()
-DRIVER_CONTENT = GUEST.with_name("browser_driver.py").read_bytes()
-OCU_CONTENT = GUEST.with_name("ocu_guest.py").read_bytes()
-DESKTOP_VERSION = hashlib.sha256(GUEST_CONTENT + BROWSER_CONTENT + DRIVER_CONTENT + OCU_CONTENT).hexdigest()
+DESKTOP_BUNDLE = read_bundle(GUEST.parent)
+DESKTOP_VERSION = revision(DESKTOP_BUNDLE)
 REMOTE_GUEST = f"/opt/moyai/desktop-{DESKTOP_VERSION}.py"
 REMOTE_BROWSER = f"/opt/moyai/browser-{DESKTOP_VERSION}.py"
 REMOTE_DRIVER = f"/opt/moyai/browser-driver-{DESKTOP_VERSION}.py"
@@ -98,13 +94,10 @@ class ComputerControlResult(BaseModel):
 
 
 async def authorize(runtime: Runtime, session_id: str, user: User) -> Session:
-    if runtime.settings.product_mode == "existing" and runtime.product_identity is None:
-        raise HTTPException(503, "Canonical product authority is unavailable.")
     current_user = await runtime.database.user(user.id)
     if current_user.auth_version != user.auth_version:
         raise HTTPException(401, "Your session expired.")
-    if runtime.product_identity is not None:
-        await runtime.product_identity.require_current(getattr(user, "product_grant", None))
+    await runtime.product_identity.require_current(getattr(user, "product_grant", None))
     async with runtime.database.sessions() as db:
         session = await runtime.database.allowed_session(db, session_id, user)
         active = await db.get(Turn, session.active_turn) if session.active_turn else None
@@ -216,23 +209,27 @@ async def lease(runtime: Runtime, session_id: str, user: User, action: str, clie
 
 async def guest_request(workspace: Workspace, body: dict) -> dict:
     """One bounded guest dispatch, used by HTTP and native Temporal tools."""
-    if body["action"] == "start" or (
+    entry, browser, driver, ocu = REMOTE_GUEST, REMOTE_BROWSER, REMOTE_DRIVER, REMOTE_OCU
+    bundled = f"/opt/moyai/desktop-bundles/{DESKTOP_VERSION}"
+    if workspace.ref and workspace.ref.provider == "lambda" and await workspace.exists(f"{bundled}/{FILES[0]}"):
+        # An exact-image nonroot workspace can run its baked helpers without
+        # granting commands write access to /opt. Older images use the installer.
+        entry, browser, driver, ocu = (f"{bundled}/{name}" for name in FILES)
+    elif body["action"] == "start" or (
         body["action"] in {"browser", "desktop"} and not await workspace.exists(REMOTE_GUEST)
     ):
-        await workspace.write_bytes(REMOTE_GUEST, GUEST_CONTENT)
-        await workspace.write_bytes(REMOTE_BROWSER, BROWSER_CONTENT)
-        await workspace.write_bytes(REMOTE_DRIVER, DRIVER_CONTENT)
-        await workspace.write_bytes(REMOTE_OCU, OCU_CONTENT)
+        for target, contents in zip((entry, browser, driver, ocu), DESKTOP_BUNDLE.values(), strict=True):
+            await workspace.write_bytes(target, contents)
     elif not await workspace.exists(REMOTE_GUEST):
         if body["action"] == "frame":
             return {"available": False, "width": 1280, "height": 800}
         raise HTTPException(409, "Open the computer before sending desktop input.")
     body = {
-        **body, "browser_helper": REMOTE_BROWSER, "browser_driver": REMOTE_DRIVER, "ocu_helper": REMOTE_OCU,
+        **body, "browser_helper": browser, "browser_driver": driver, "ocu_helper": ocu,
         "browser_diagnostics": logger.isEnabledFor(logging.DEBUG),
     }
     result = await workspace.run(
-        ["python", REMOTE_GUEST, json.dumps(body)],
+        ["python", entry, json.dumps(body)],
         timeout=600 if body["action"] == "start" else 30,
     )
     if result.exit_code:
@@ -250,9 +247,9 @@ async def request(runtime: Runtime, session: Session, body: dict) -> dict:
     if not session.workspace:
         raise HTTPException(409, "Send Moyai a task to start this conversation's computer.")
     reference = TypeAdapter(WorkspaceRef).validate_json(session.workspace)
-    if reference.provider == "lambda":
-        from .lambda_workspace import LambdaBackend
-        workspace = Workspace(LambdaBackend(runtime.settings, ref=reference))
+    if reference.provider in {"lambda", "kubernetes"}:
+        from .remote_providers import backend
+        workspace = Workspace(backend(runtime.settings, reference))
     elif reference.provider == "modal":
         workspace = Workspace(ModalSandbox(working_dir="/workspace").backend(reference))
     else:

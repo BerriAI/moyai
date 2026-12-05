@@ -1,4 +1,6 @@
 """Filesystem invariants, supplementary to actual-app AWS validation."""
+import base64
+import errno
 import importlib.util
 import io
 import json
@@ -20,6 +22,38 @@ spec = importlib.util.spec_from_file_location("lambda_checkpoint", SOURCE)
 assert spec and spec.loader
 checkpoint = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(checkpoint)
+
+
+def test_nonroot_checkpoint_captures_home_and_workspace_without_reading_system_files(tmp_path, monkeypatch):
+    root = tmp_path / "image"
+    for name in ("home/moyai", "workspace", "root", "etc"):
+        (root / name).mkdir(parents=True)
+    (root / "etc/package-db").write_text("system state")
+    monkeypatch.setattr(checkpoint, "SCOPES", ("home/moyai", "workspace"))
+    baseline = tmp_path / "baseline.json"
+    checkpoint.baseline(root, baseline)
+    (root / "home/moyai/package").write_text("user installation")
+    (root / "workspace/result").write_text("saved result")
+    (root / "root/secret").write_text("not user workspace data")
+    _, _, names = pack(tmp_path, root, baseline, checkpoint.ContentCache())
+    assert "root/home/moyai/package" in names
+    assert "root/workspace/result" in names
+    assert not any(name.startswith(("root/root/", "root/etc/")) for name in names)
+    assert not checkpoint.valid_name("etc/passwd")
+    assert not checkpoint.valid_name("home/moyai/../../root/secret")
+    assert checkpoint.valid_name("home/moyai/.local/package")
+
+
+def test_nonroot_restore_rejects_system_file_before_running_tar(tmp_path, monkeypatch):
+    monkeypatch.setattr(checkpoint, "SCOPES", ("home/moyai", "workspace"))
+    archive = tmp_path / "malicious.tar.gz"
+    with tarfile.open(archive, "w:gz") as output:
+        manifest = json.dumps({"version": 1, "deleted": ["etc/passwd"]}).encode()
+        info = tarfile.TarInfo("manifest.json")
+        info.size = len(manifest)
+        output.addfile(info, io.BytesIO(manifest))
+    with pytest.raises(ValueError, match="Invalid deletion"):
+        checkpoint.restore(archive, root=tmp_path, expected_sha256=checkpoint.digest(archive).hexdigest())
 
 
 @pytest.fixture
@@ -132,12 +166,17 @@ def test_changed_hardlink_topology_even_with_matching_link_counts(tmp_path):
     assert meta["diagnostics"]["signature_changes"]["hardlinks"] == 4
 
 
-def test_restore_keeps_matching_mandatory_security_label(tmp_path, monkeypatch):
-    """Lambda refuses to remove security.selinux, including for guest root."""
+@pytest.mark.parametrize("saved_label", [
+    "system_u:object_r:container_file_t:s0:c1,c2",
+    "system_u:object_r:container_file_t:s0:c3,c4",
+    None,
+])
+def test_restore_keeps_current_runtime_security_label(tmp_path, monkeypatch, saved_label):
+    """EKS/Lambda labels cannot be removed or imported from another sandbox."""
     root = tmp_path / "guest"
     (root / "workspace").mkdir(parents=True)
     archive = tmp_path / "checkpoint.tar.gz"
-    label = b"system_u:object_r:container_file_t:s0"
+    label = b"system_u:object_r:container_file_t:s0:c1,c2"
     with tarfile.open(archive, "w:gz") as target:
         manifest = json.dumps({"version": 1, "deleted": []}).encode()
         info = tarfile.TarInfo("manifest.json")
@@ -145,7 +184,8 @@ def test_restore_keeps_matching_mandatory_security_label(tmp_path, monkeypatch):
         target.addfile(info, io.BytesIO(manifest))
         directory = tarfile.TarInfo("root/workspace")
         directory.type = tarfile.DIRTYPE
-        directory.pax_headers["SCHILY.xattr.security.selinux"] = label.decode()
+        if saved_label is not None:
+            directory.pax_headers["SCHILY.xattr.security.selinux"] = saved_label
         target.addfile(directory)
     monkeypatch.setattr(checkpoint.os, "listxattr", lambda *a, **k: ["security.selinux"], raising=False)
     monkeypatch.setattr(checkpoint.os, "getxattr", lambda *a, **k: label, raising=False)
@@ -157,8 +197,92 @@ def test_restore_keeps_matching_mandatory_security_label(tmp_path, monkeypatch):
     monkeypatch.setattr(checkpoint.os, "setxattr", denied, raising=False)
     # No portable way to create a real SELinux label on macOS; actual guest
     # restoration is additionally exercised by the AWS deployment acceptance run.
-    monkeypatch.setattr(checkpoint.subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=0))
+    def extract(command, **kwargs):
+        assert "--xattrs-exclude=security.selinux" in command
+        assert "--no-selinux" in command
+        assert "--xattrs-include=*" in command
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(checkpoint.subprocess, "run", extract)
     checkpoint.restore(archive, root=root, expected_sha256=checkpoint.digest(archive).hexdigest())
+
+
+def test_pack_ignores_runtime_labels_in_new_and_legacy_baselines(tmp_path, monkeypatch):
+    root = tmp_path / "image"
+    root.mkdir()
+    target = root / "file"
+    target.write_text("unchanged")
+    baseline = tmp_path / "base.json"
+    label = b"runtime-label"
+    monkeypatch.setattr(checkpoint.os, "listxattr", lambda *a, **k: ["security.selinux"], raising=False)
+
+    def forbidden_read(*args, **kwargs):
+        raise AssertionError("Runtime-owned labels must not be captured")
+
+    monkeypatch.setattr(checkpoint.os, "getxattr", forbidden_read, raising=False)
+    checkpoint.baseline(root, baseline)
+    saved = json.loads(baseline.read_text())
+    assert saved["file"][5] == {}
+    saved["file"][5]["security.selinux"] = base64.b64encode(label).decode()
+    baseline.write_text(json.dumps(saved))
+    _, _, names = pack(tmp_path, root, baseline, checkpoint.ContentCache(), "unchanged")
+    assert names == ["manifest.json"]
+    target.write_text("changed")
+    archive, _, names = pack(tmp_path, root, baseline, checkpoint.ContentCache(), "changed")
+    assert "root/file" in names
+    with tarfile.open(archive) as source:
+        assert "SCHILY.xattr.security.selinux" not in source.getmember("root/file").pax_headers
+
+
+@pytest.mark.parametrize("attribute", ["user.marker", "security.capability", "system.posix_acl_access"])
+def test_restore_does_not_suppress_portable_attribute_errors(tmp_path, monkeypatch, attribute):
+    root = tmp_path / "guest"
+    (root / "workspace").mkdir(parents=True)
+    archive = tmp_path / "checkpoint.tar.gz"
+    with tarfile.open(archive, "w:gz") as output:
+        manifest = json.dumps({"version": 1, "deleted": []}).encode()
+        info = tarfile.TarInfo("manifest.json")
+        info.size = len(manifest)
+        output.addfile(info, io.BytesIO(manifest))
+        directory = tarfile.TarInfo("root/workspace")
+        directory.type = tarfile.DIRTYPE
+        directory.pax_headers["SCHILY.xattr." + attribute] = "saved"
+        output.addfile(directory)
+    monkeypatch.setattr(checkpoint.os, "listxattr", lambda *a, **k: [], raising=False)
+
+    def denied(path, key, value, **kwargs):
+        assert key == attribute
+        raise OSError(errno.EOPNOTSUPP, "Portable attribute restoration failed")
+
+    monkeypatch.setattr(checkpoint.os, "setxattr", denied, raising=False)
+    monkeypatch.setattr(checkpoint.subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=0))
+    with pytest.raises(OSError, match="Portable attribute restoration failed"):
+        checkpoint.restore(archive, root=root, expected_sha256=checkpoint.digest(archive).hexdigest())
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Requires GNU tar and Linux xattrs")
+def test_gnu_tar_restores_legacy_archive_without_importing_selinux_label(tmp_path):
+    root = tmp_path / "guest"
+    root.mkdir()
+    archive = tmp_path / "legacy.tar.gz"
+    with tarfile.open(archive, "w:gz") as output:
+        manifest = json.dumps({"version": 1, "deleted": []}).encode()
+        info = tarfile.TarInfo("manifest.json")
+        info.size = len(manifest)
+        output.addfile(info, io.BytesIO(manifest))
+        for name, kind in [("root/workspace", tarfile.DIRTYPE), ("root/workspace/file", tarfile.REGTYPE)]:
+            info = tarfile.TarInfo(name)
+            info.type = kind
+            info.mode = 0o750 if kind == tarfile.DIRTYPE else 0o640
+            info.pax_headers["SCHILY.xattr.security.selinux"] = "old-sandbox-label"
+            info.pax_headers["SCHILY.xattr.user.marker"] = "portable"
+            output.addfile(info)
+    checkpoint.restore(archive, root=root, expected_sha256=checkpoint.digest(archive).hexdigest())
+    for target in (root / "workspace", root / "workspace/file"):
+        assert os.getxattr(target, "user.marker") == b"portable"
+        if "security.selinux" in os.listxattr(target):
+            assert os.getxattr(target, "security.selinux") != b"old-sandbox-label"
+    assert (root / "workspace/file").stat().st_mode & 0o777 == 0o640
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="GNU tar / Linux xattr restore is verified on ARM64")

@@ -47,7 +47,7 @@ class PublicationJournal(ABC):
             raise ToolFailed(f"The {self._requester_name} requester is unavailable.")
         await self.database._check_product_turn(db, turn, self.scope.product_grant)
         cast(Any, actor).product_grant = self.scope.product_grant
-        session = await self.database.execution_session(db, self.scope.session_id, actor)
+        session = await self.database.execution_session(db, self.scope.session_id, actor, turn=turn)
         if session.active_turn != turn.id or turn.status != "running" or turn.actor_id != actor.id:
             raise ToolFailed(f"This {self._requester_name} was stopped or superseded.")
         current = await self.database.scope_grants(db, self.scope, session)

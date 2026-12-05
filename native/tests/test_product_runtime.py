@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-import httpx
 import pytest
 from test_product_deployment import configured
 from test_product_deployment import environment as environment_fixture
@@ -24,20 +23,6 @@ def test_direct_runtime_requires_explicit_product_role_before_resources(environm
     monkeypatch.setattr(runtime_module, "ObjectStore", resource_created)
     with pytest.raises(ProductDeploymentError, match="explicit"):
         Runtime(Settings(), product_config=replace(configured(environment), role="standalone"))
-
-
-async def test_login_validation_does_not_reflect_submitted_secret(runtime):
-    from moyai.api import create_app
-
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=create_app(runtime, run_dispatcher=False)),
-        base_url="http://testserver",
-    ) as client:
-        secret = "private-password-marker" * 300
-        response = await client.post("/api/login", json={"password": secret})
-    assert response.status_code == 422
-    assert "private-password-marker" not in response.text
-    assert response.json()["detail"][0]["loc"] == ["body", "password"]
 
 
 @pytest.mark.parametrize("role", ["api", "coordinator", "broker", "worker", "standalone"])

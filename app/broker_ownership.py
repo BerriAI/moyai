@@ -140,9 +140,11 @@ class BrokerMaintenance:
 
 class BrokerRequests:
     """Cancel this process's routes on ownership loss; never replay tool writes."""
-    def __init__(self, work, slots, maintenance):
+    def __init__(self, work, slots, maintenance, *, background_tasks=None):
         self.work, self.slots, self.maintenance = work, slots, maintenance
         self.tasks = set()
+        # Keep the live registry: producers may outlive their HTTP consumers.
+        self.background_tasks = background_tasks if background_tasks is not None else set()
         self.task = None
         self.failed = False
         self.closing = False
@@ -157,6 +159,13 @@ class BrokerRequests:
             raise DatabaseError('Broker maintenance ownership stopped.')
         self.work.database.check_owner()
         self.slots.check()
+
+    def _pending(self):
+        current = asyncio.current_task()
+        return {
+            task for task in set(self.tasks) | set(self.slots._maintenance) | set(self.background_tasks)
+            if task is not current and not task.done()
+        }
 
     async def recover(self):
         try:
@@ -184,8 +193,8 @@ class BrokerRequests:
                              str(exc) if isinstance(exc, DatabaseError) else type(exc).__name__)
                 # Leave shared slot locks held until each route has finished
                 # closing its provider connection and recording its outcome.
-                for task in set(self.tasks) | set(self.slots._maintenance):
-                    if not task.done() and not task.cancelling():
+                for task in self._pending():
+                    if not task.cancelling():
                         task.cancel()
                 await self.maintenance.close()
                 return
@@ -212,21 +221,16 @@ class BrokerRequests:
         # Uvicorn may start lifespan shutdown immediately after cancelling its
         # overdue HTTP tasks. Wait for their transport/accounting cleanup before
         # the owner or shared-slot sessions can be closed by the lifespan.
-        current = asyncio.current_task()
-        tasks = (set(self.tasks) | set(self.slots._maintenance)) - {current}
+        tasks = self._pending()
         for task in tasks:
-            if not task.done() and not task.cancelling():
+            if not task.cancelling():
                 task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
 
     async def quiesce(self):
         """Planned retirement keeps live requests and their cleanup uncancelled."""
         self.closing = True
-        current = asyncio.current_task()
-        while tasks := {
-            task for task in set(self.tasks) | set(self.slots._maintenance)
-            if task is not current and not task.done()
-        }:
+        while tasks := self._pending():
             # wait() observes completion without forwarding cancellation to the
             # accepted HTTP tasks or their accounting/transport cleanup.
             await asyncio.wait(tasks)

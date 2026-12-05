@@ -17,7 +17,7 @@ import { ResponsibilitiesPage } from "./responsibilities"
 import { onceUtcInput, onceUtcInstant } from "../automations/product-automation-data"
 import { listSettingsUsers, updateProductUserRole, type ProductDirectoryUser, type SettingsAccount } from "../generated/api"
 import {
-  listLinkedSignIns, startGoogleSignIn, startOktaSignIn,
+  listLinkedSignIns, startGoogleSignIn, startOktaSignIn, startEntraSignIn,
   checkPersonalSlack, connectExistingGitHubApp, disconnectPersonalSlack, getMe, getPersonalSlack, listGitHubRepositories,
   selectGitHubRepositories, startGitHubConnection, startPersonalSlackOAuth,
 } from "../generated/api"
@@ -1216,23 +1216,25 @@ function UsersPage({ user }: { user: SettingsUser }) {
   const [editor, setEditor] = useState<Account | "new" | null>(null), [remove, setRemove] = useState<Account | null>(null)
   return <LoadState resource={resource}>{data => {
     const product = data.product
+    // In a product directory only people with a username and password are edited here.
+    const managed = (row: Account | "new") => !product || row === "new" || row.id.startsWith("account:")
     const rows = data.users.filter(row => contains(search, row.username, row.display_name, row.email) && (filter === "all" || (filter === "disabled" ? !row.enabled : row.role === filter)))
     return <><CapabilityNote {...data} />{product && <p className="ns-help">Members join through your workspace sign-in.</p>}<Toolbar search={search} setSearch={setSearch} count={rows.length} resource={resource}
       filter={<Choice label="User role or access" value={filter} onChange={setFilter} options={[{ value: "all", label: "All members" }, { value: "admin", label: "Administrators" }, { value: "member", label: "Members" }, ...product ? [] : [{ value: "disabled", label: "Disabled" }]]} />}
       action={data.capabilities?.create && <Button onClick={() => setEditor("new")}><Plus />Add user</Button>} />
       {rows.length ? <RecordTable label="Workspace users" headings={["User", "Role", "Access", "Actions"]}>{rows.map(row => <TableRow key={row.id}>
-        <TableCell><strong>{row.display_name || row.username}{row.id === user.id ? " (you)" : ""}</strong><small>{row.email || row.username}</small></TableCell><TableCell>{row.role === "admin" ? "Administrator" : "Member"}</TableCell><TableCell>{product ? "Organization sign-in" : <span className={`ns-badge ${row.enabled ? "ns-success" : ""}`}>{row.enabled ? "Enabled" : "Disabled"}</span>}</TableCell>
-        <TableCell><div className="ns-row-actions">{product && data.capabilities?.roles && row.email && Number.isSafeInteger(row.revision) ? <Button size="sm" variant="outline" onClick={() => setEditor(row)}>Edit role<span className="visually-hidden"> for {row.email}</span></Button> : !product && data.capabilities?.update && <Button size="sm" variant="outline" onClick={() => setEditor(row)}>Edit<span className="visually-hidden"> {row.username}</span></Button>}
-          {data.capabilities?.delete && row.enabled && row.id !== user.id && <Button size="sm" variant="ghost" onClick={() => setRemove(row)}>Disable<span className="visually-hidden"> {row.username}</span></Button>}</div></TableCell>
+        <TableCell><strong>{row.display_name || row.username}{row.id === user.id ? " (you)" : ""}</strong><small>{row.email || row.username}</small></TableCell><TableCell>{row.role === "admin" ? "Administrator" : "Member"}</TableCell><TableCell>{!managed(row) ? "Organization sign-in" : <span className={`ns-badge ${row.enabled ? "ns-success" : ""}`}>{row.enabled ? "Enabled" : "Disabled"}</span>}</TableCell>
+        <TableCell><div className="ns-row-actions">{!managed(row) && data.capabilities?.roles && Number.isSafeInteger(row.revision) ? <Button size="sm" variant="outline" onClick={() => setEditor(row)}>Edit role<span className="visually-hidden"> for {row.email || row.username}</span></Button> : managed(row) && data.capabilities?.update && <Button size="sm" variant="outline" onClick={() => setEditor(row)}>Edit<span className="visually-hidden"> {row.username}</span></Button>}
+          {data.capabilities?.delete && managed(row) && row.enabled && row.id !== user.id && <Button size="sm" variant="ghost" onClick={() => setRemove(row)}>Disable<span className="visually-hidden"> {row.username}</span></Button>}</div></TableCell>
       </TableRow>)}</RecordTable> : <Empty filtered={Boolean(search) || filter !== "all"} noun="users" onClear={() => { setSearch(""); setFilter("all") }} />}
-      {product && data.capabilities?.roles && editor && editor !== "new" && <Editor title="Edit workspace role" description={`Change the role for ${editor.email}. Organization sign-in continues to manage this account. At least one administrator must remain.`}
+      {data.capabilities?.roles && editor && !managed(editor) && editor !== "new" && <Editor title="Edit workspace role" description={`Change the role for ${editor.email || editor.display_name || editor.username}. Organization sign-in continues to manage this account. At least one administrator must remain.`}
         initial={{ role: editor.role }} fields={[{ name: "role", label: "Role", type: "select", options: [{ value: "member", label: "Member" }, { value: "admin", label: "Administrator" }] }]}
         onSave={async values => {
           if (values.role === editor.role) return
-          await updateProductUserRole({ body: { email: editor.email ?? "", role: values.role === "admin" ? "admin" : "member", revision: editor.revision ?? 0 } })
+          await updateProductUserRole({ body: { email: editor.email ?? "", user_id: editor.email ? undefined : editor.id, role: values.role === "admin" ? "admin" : "member", revision: editor.revision ?? 0 } })
           resource.refresh(); window.dispatchEvent(new Event("moyai:access-changed"))
         }} onClose={() => setEditor(null)} />}
-      {!product && editor && <Editor title={editor === "new" ? "Add user" : "Edit user"} description={editor === "new" ? "Share new credentials through an approved channel." : "Saving changes revokes existing sign-ins and stops this user’s pending or running work. Saved history is retained."} initial={editor === "new" ? { username: "", display_name: "", password: "", role: "member", enabled: true } : { username: editor.username, display_name: editor.display_name, password: "", role: editor.role, enabled: editor.enabled }} fields={[
+      {editor && managed(editor) && <Editor title={editor === "new" ? "Add user" : "Edit user"} description={editor === "new" ? "Share new credentials through an approved channel." : "Saving changes revokes existing sign-ins and stops this user’s pending or running work. Saved history is retained."} initial={editor === "new" ? { username: "", display_name: "", password: "", role: "member", enabled: true } : { username: editor.username, display_name: editor.display_name, password: "", role: editor.role, enabled: editor.enabled }} fields={[
         { name: "username", label: "Username", required: true, disabled: editor !== "new", maxLength: 200, pattern: "[A-Za-z0-9][A-Za-z0-9_.@+\\-]*" }, { name: "display_name", label: "Display name", required: true, maxLength: 200 },
         { name: "password", label: editor === "new" ? "Password" : "New password", type: "password", required: editor === "new", minLength: 12, maxLength: 4096, hint: editor === "new" ? "Use at least 12 characters and a unique password." : "Leave blank to keep the existing password; replacements need at least 12 characters." },
         { name: "role", label: "Role", type: "select", options: [{ value: "member", label: "Member" }, { value: "admin", label: "Administrator" }], disabled: editor !== "new" && editor.id === user.id },
@@ -1321,22 +1323,22 @@ function SignInPage() {
   return <>
     <p className="ns-muted">Linked sign-in methods open the same conversations, credentials, roles and usage history.</p>
     {result === "linked" && <p role="status">Sign-in method linked to your existing account.</p>}
-    {(result === "failed" || result === "link_required" || result === "cancelled") && <p className="ns-notice" role="alert">Linking was not completed. Use the same work email and keep this account signed in. Existing account conflicts need administrator review.</p>}
+    {(result === "failed" || result === "link_required" || result === "cancelled") && <p className="ns-notice" role="alert">Linking was not completed. Keep your original sign-in open and retry from a recent session. Existing account conflicts need administrator review.</p>}
     {mutation.error && <p className="ns-notice" role="alert">{mutation.error}</p>}
     <LoadState resource={resource}>{data => <>
-      {data.can_link ? <p>Signed in as <strong>{data.email}</strong>. Sign in again if your current session is more than five minutes old, then choose the method to link.</p>
-        : <p>Sign in with your existing Google or Okta account to link another method. A workspace password cannot link personal accounts.</p>}
+      {data.can_link ? <p>{data.email && <>Signed in as <strong>{data.email}</strong>. </>}To link a method, use a session started in the last five minutes.</p>
+        : <p>Sign in with your existing organization account to link another method. A workspace password cannot link personal accounts.</p>}
       <RecordTable label="Linked sign-in methods" headings={["Provider", "Status", "Action"]}>
         {data.providers.map(item => <TableRow key={item.provider}>
-          <TableCell>{item.provider === "google" ? "Google" : "Okta"}</TableCell>
+          <TableCell>{({ google: "Google", okta: "Okta", entra: "Microsoft" }[item.provider])}</TableCell>
           <TableCell>{item.linked ? "Linked" : item.enabled ? "Not linked" : "Not configured"}</TableCell>
           <TableCell>{item.enabled && !item.linked && <Button variant="outline" disabled={!data.can_link || mutation.busy} onClick={() => void mutation.run(async () => {
-            const start = item.provider === "google" ? startGoogleSignIn : startOktaSignIn
+            const start = ({ google: startGoogleSignIn, okta: startOktaSignIn, entra: startEntraSignIn }[item.provider])
             const { data: next } = await start({ body: { link: true, return_to: "/#settings/sign-in" } })
             const url = new URL(next.url, location.origin)
             if (url.protocol !== "https:" || url.username || url.password) throw new Error("Invalid sign-in destination.")
             location.assign(url.href)
-          }, () => {})}>Link {item.provider === "google" ? "Google" : "Okta"}</Button>}</TableCell>
+          }, () => {})}>Link {({ google: "Google", okta: "Okta", entra: "Microsoft" }[item.provider])}</Button>}</TableCell>
         </TableRow>)}
       </RecordTable>
     </>}</LoadState>

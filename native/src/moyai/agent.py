@@ -19,19 +19,18 @@ from pydantic_ai.capabilities import AbstractCapability, Instrumentation, SetToo
 from pydantic_ai.capabilities.abstract import WrapToolExecuteHandler
 from pydantic_ai.durable_exec.temporal import TemporalDurability, TemporalRunContext
 from pydantic_ai.exceptions import CallDeferred, ModelRetry, ToolFailed
-from pydantic_ai.messages import ToolCallPart
+from pydantic_ai.messages import ModelResponse, ToolCallPart
 from pydantic_ai.models import Model, ModelRequestContext
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
 from pydantic_ai.profiles.openai import OpenAIModelProfile
 from pydantic_ai.providers.litellm import LiteLLMProvider
-from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.tools import Tool, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
 from pydantic_ai.workspaces import WorkspaceRef
 from pydantic_ai_harness import (
     AskUser,
     ConversationSearch,
-    Memory,
     ModalSandbox,
     Planning,
     Skills,
@@ -41,14 +40,24 @@ from pydantic_ai_harness import (
 from pydantic_ai_harness.ask_user import AskUserRequest, Question
 from pydantic_ai_harness.conversation_search import SnapshotHistorySource
 from pydantic_ai_harness.planning import PlanItem
+from pydantic_ai_harness.step_persistence import InMemoryStepStore
 from temporalio import workflow
 from temporalio.common import RetryPolicy
 
 from . import private_instructions
 from .artifacts import artifact_capability
+from .bot_account_contracts import BotAccountProvider
+from .bot_contracts import BotDefinition
+from .bot_creation_proposals import interactive
 from .bot_inbox_tools import BotInboxTools
 from .bot_instructions import BotInstructions
-from .bot_memory import BotMemoryStore
+from .bot_memory import BotAwareMemory, BotMemoryStore
+from .bot_memory_files import BotMemoryFiles
+from .bot_peer_tools import BotPeerTools
+from .bot_promise_tools import BotPromiseTools
+from .bot_slack_message_tools import BotSlackMessages
+from .bot_task_tools import BotTaskTools
+from .bot_template_tools import BotTemplateTools
 from .browser import browser_capability
 from .browser_login import BrowserLogin
 from .bundled_skills import bundled_skill_catalog
@@ -63,6 +72,7 @@ from .database import Database
 from .delegation import InteractiveDelegation
 from .effects import EffectReceipts
 from .goal_tools import GoalCapability
+from .inference_identity import openai_user_id
 from .inference_usage import InferenceUsageTransport
 from .input_attachments import attachment_capability
 from .input_identity import DELEGATED_INPUT, input_identity
@@ -85,7 +95,9 @@ PACKAGE_ROOT = Path(__file__).resolve().parent / "resources"
 if not PACKAGE_ROOT.is_dir():
     PACKAGE_ROOT = Path(__file__).resolve().parents[2]
 READ_TOOLS = ["read_file", "list_files", "grep", "read_memory", "search_memory", "read_plan",
-              "search_conversation_history", "private_history_search", "private_history_read"]
+              "search_conversation_history", "private_history_search", "private_history_read",
+              "bot_memory_list", "bot_memory_read", "bot_memory_search",
+              "bot_slack_lookup", "bot_slack_message_status"]
 PLAN_TOOLS = {
     "write_plan", "read_plan", "add_task", "update_task_status", "update_task_statuses",
     "remove_task", "add_subtask", "set_dependency", "get_available_tasks",
@@ -157,10 +169,47 @@ class DurableQuestions(AskUser[RunScope]):
                     **(error.metadata or {}), "moyai_question_required": False,
                 }) from None
 
+        async def request_bot_account(ctx: RunContext[RunScope], provider: BotAccountProvider,
+                                      reason: Annotated[str, Field(min_length=1, max_length=500)],
+                                      connection_id: Annotated[str, Field(min_length=1, max_length=36)] | None = None) -> str:
+            """Ask the original requester for personal read access needed to finish this task.
+
+            Name the provider and explain the read. Omit connection_id unless the exact account is known.
+            Request one account per turn. Never ask for passwords or tokens in chat.
+            """
+            if not ctx.deps.bot_account_requests or ctx.deps.background_agents:
+                raise ToolFailed("Personal account consent is unavailable for this task.")
+            reply = next((message for message in reversed(ctx.messages) if isinstance(message, ModelResponse)), None)
+            if reply is None or len(reply.tool_calls) != 1:
+                raise ModelRetry("Request one account on its own, then wait for the requester.")
+            raise CallDeferred()
+
+        async def prepare_account(ctx: RunContext[RunScope], definition: ToolDefinition) -> ToolDefinition | None:
+            return definition if ctx.deps.bot_account_requests and not ctx.deps.background_agents else None
+
+        async def prepare_creation(ctx: RunContext[RunScope], tool: ToolDefinition) -> ToolDefinition | None:
+            if workflow.in_workflow() and not workflow.patched("moyai-reviewed-bot-creation-v1"):
+                return None
+            return tool if ctx.deps.can_propose_bots and ctx.run_id == ctx.deps.root_run_id and interactive(ctx.deps) else None
+
+        async def propose_bot_creation(ctx: RunContext[RunScope], definition: BotDefinition) -> str:
+            """Propose a new private bot when it would help with the request.
+
+            Supply its name, purpose and operating instructions. The requester reviews
+            the definition before creation. The new bot starts with its own resources.
+            """
+            if not ctx.tool_call_approved:
+                raise ToolFailed("The requester must approve the proposed bot.")
+            return f"The requester created the private bot {definition.name}."
+
         # Retain the SDK's validation, events and result shape. Optional intent
         # belongs to the persisted deferred call, never a browser-only timer.
         return FunctionToolset(
-            tools=[ask_user_question], id="moyai_questions"
+            tools=[
+                ask_user_question,
+                Tool(request_bot_account, prepare=prepare_account, sequential=True),
+                Tool(propose_bot_creation, prepare=prepare_creation, requires_approval=True),
+            ], id="moyai_questions",
         ).with_metadata(temporal=False)
 
     def get_toolset(self) -> AbstractToolset[RunScope]:
@@ -247,6 +296,16 @@ class WorkflowPlanning(Planning[RunScope]):
         ]
 
 
+class AgentStepPersistence(StepPersistence[RunScope]):
+    async def for_run(self, ctx: RunContext[RunScope]) -> AbstractCapability[RunScope]:
+        # A broker projecting a single guest operation is not a new agent run.
+        # Its causal graph and physical effects already have durable owners.
+        capability = await super().for_run(ctx)
+        if ctx.deps.guest is not None and isinstance(capability, StepPersistence):
+            return replace(capability, store=InMemoryStepStore())
+        return capability
+
+
 class Authority(AbstractCapability[RunScope]):
     """The application's current-authority check, through the native operation API."""
 
@@ -259,7 +318,7 @@ class Authority(AbstractCapability[RunScope]):
     def get_model_settings(self):
         def for_request(ctx: RunContext[RunScope]) -> OpenAIResponsesModelSettings:
             return OpenAIResponsesModelSettings(
-                openai_user=ctx.deps.actor_id,
+                openai_user=openai_user_id(ctx.deps.actor_id),
                 extra_body={"metadata": {
                     "moyai_session_id": ctx.deps.session_id,
                     "moyai_turn_id": ctx.deps.turn_id,
@@ -320,7 +379,7 @@ def inference_models(settings: Settings) -> dict[str, Model]:
         base_url=settings.gateway_url, api_key=settings.gateway_key.get_secret_value() or "not-configured",
         max_retries=0, timeout=float(settings.model_timeout_seconds),
         http_client=DefaultAsyncHttpxClient(
-            transport=InferenceUsageTransport(require_admission=settings.product_mode == "existing"),
+            transport=InferenceUsageTransport(require_admission=True),
             headers={"Accept-Encoding": "identity"}, follow_redirects=False,
         ),
     )
@@ -355,6 +414,10 @@ def workspace_image() -> modal.Image:
         .add_local_file(PACKAGE_ROOT / "browser_driver.py", "/opt/moyai/browser_driver.py", copy=True)
         .add_local_file(PACKAGE_ROOT / "ocu_guest.py", "/opt/moyai/ocu_guest.py", copy=True)
     )
+
+
+def agent_instructions() -> str:
+    return (PACKAGE_ROOT / "instructions.md").read_text()
 
 
 def make_agent(
@@ -403,7 +466,7 @@ def make_agent(
         deps_type=RunScope,
         output_type=[str, DeferredToolRequests],
         retries=2,
-        instructions=(PACKAGE_ROOT / "instructions.md").read_text(),
+        instructions=agent_instructions(),
         metadata=(lambda ctx: {
             "moyai_session_id": ctx.deps.session_id,
             "moyai_turn_id": ctx.deps.turn_id,
@@ -416,6 +479,9 @@ def make_agent(
             private_instructions.PrivateInstructions(database),
             BotInstructions(database),
             BotInboxTools(database),
+            BotPeerTools(database),
+            BotTaskTools(database),
+            BotPromiseTools(database),
             DotInstructions(database),
             DotTools(database, dot_automations),
             InteractiveDelegation(database),
@@ -452,12 +518,13 @@ def make_agent(
                 if skills_directory == "/opt/moyai/skills" else None,
             ),
             settings_capability(database),
-            memory or Memory(
+            memory or BotAwareMemory(
                 store_resolver=lambda ctx: BotMemoryStore(database, stores.memory, ctx.deps)
                 if ctx.deps.bot is not None else stores.memory,
                 namespace=lambda ctx: ctx.deps.memory_namespace, injection_errors="raise",
             ),
-            StepPersistence(store=stores.steps, capture_frontier=True),
+            BotMemoryFiles(database, stores),
+            AgentStepPersistence(store=stores.steps, capture_frontier=True),
             DurableConversationSearch(SnapshotHistorySource(stores.steps), scope="conversation"),
             PrivateHistoryRecall(database),
             SummarizingCompaction(max_fraction=0.75, keep_messages=20, receipts=True),
@@ -467,6 +534,8 @@ def make_agent(
                 "schedule_to_close_timeout": timedelta(minutes=3),
                 "retry_policy": RetryPolicy(maximum_attempts=3, initial_interval=timedelta(seconds=1)),
             }),
+            BotTemplateTools(database),
+            BotSlackMessages(database),
             durability,
         ],
     )

@@ -265,6 +265,14 @@ class Store:
                 );
                 CREATE UNIQUE INDEX IF NOT EXISTS oidc_identities_account ON oidc_identities(provider,issuer,user_id);
                 CREATE UNIQUE INDEX IF NOT EXISTS oidc_identities_email ON oidc_identities(provider,issuer,email);
+                CREATE TABLE IF NOT EXISTS entra_identities (
+                    issuer TEXT NOT NULL, object_id TEXT NOT NULL, user_id TEXT NOT NULL REFERENCES users(id),
+                    PRIMARY KEY(issuer,object_id), UNIQUE(issuer,user_id)
+                );
+                CREATE TABLE IF NOT EXISTS account_roles (
+                    user_id TEXT PRIMARY KEY REFERENCES users(id), role TEXT NOT NULL CHECK(role IN ('admin','member')),
+                    revision INTEGER NOT NULL, updated_by TEXT NOT NULL, updated_at TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS user_model_preferences (
                     user_id TEXT PRIMARY KEY REFERENCES users(id), model TEXT NOT NULL
                 );
@@ -617,7 +625,7 @@ class Store:
     def create_run(self, prompt: str, repo_url: str, mode: str, plugins: list[str], *, chat_enabled=False, model='', user_id='', attachment_ids=None, client_id=None, environment_id='auto', side_chat_of='', harness='hermes', github_repository_id=None, sandbox_provider=None, metadata_request=False, swarm_budget_seconds=None, durable_submit=None, swarm_bootstrap=None, received_at=None, private_owner_id=''):
         if private_owner_id:
             owners = self.rows('SELECT kind FROM users WHERE id=?', (private_owner_id,))
-            if private_owner_id != user_id or not owners or owners[0]['kind'] not in {'google', 'cloudflare', 'okta'}:
+            if private_owner_id != user_id or not owners or owners[0]['kind'] not in {'google', 'cloudflare', 'okta', 'entra'}:
                 raise ValueError('Private sessions require a verified individual owner.')
             if not chat_enabled or side_chat_of or swarm_budget_seconds is not None:
                 raise ValueError('Private sessions require a direct chat without derivation or swarms.')
@@ -955,7 +963,7 @@ class Store:
         """Only call with the server-verified session, never request JSON."""
         if info.get('method') == 'cloudflare':
             return self.access_identity(info['identity'])
-        if info.get('method') in {'google', 'okta'}:
+        if info.get('method') in {'google', 'okta', 'entra', 'litellm', 'account'}:
             if info.get('oidc_bound'):
                 return self.oidc_actor(info)
             return self.oidc_identity(info['method'], info['identity'])
@@ -979,7 +987,8 @@ class Store:
         with self.connect() as conn:
             conn.begin_write()
             user_id = enroll_in(conn, provider, identity, now(), link_info=link_info)
-            self.reconcile_email_in(conn, identity['email'])
+            if provider not in {'entra', 'litellm', 'account'}:
+                self.reconcile_email_in(conn, identity['email'])
             return user_id
 
     def access_actor(self, identity):

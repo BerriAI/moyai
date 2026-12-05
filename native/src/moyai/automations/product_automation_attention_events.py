@@ -13,7 +13,6 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func, select, text
 
 from ..contracts import Grant
-from ..database import grant_fingerprint
 from ..dispatch_wakeups import notify_dispatch
 from ..dot_discovery import account_key
 from ..models import Session, Turn, now
@@ -54,8 +53,7 @@ async def authorized_account(
         or hint.native_generation != binding.generation
     ):
         raise ValueError("Change hints require the current private discovery binding.")
-    # Validate the entire captured pool, including deferred accounts, before
-    # narrowing this occurrence to the account that actually changed.
+    # Validate captured consent before accepting a hint from one account.
     connections, _ = await service._execution_context(db, binding, principal, definition)
     if hint.connection_id not in connections:
         raise ValueError("The hinted account is not selected.")
@@ -147,15 +145,17 @@ async def admit(
     original = ProductGrant(binding.owner_id, binding.authority_version)
     principal = await service.identity.authorize_admission(db, original)
     grant = await authorized_account(service, db, binding, definition, hint, principal)
+    connections, workspace = await service._execution_context(db, binding, principal, definition)
     session, turn = await service.database.admit_automation(
         db, grant=original, title=f"Automation · {definition.name}", prompt=definition.prompt,
         model=service.settings.resolve_model(definition.model or None),
         request_key="automation-" + hashlib.sha256(occurrence.encode()).hexdigest(),
-        connections=[grant.id], visibility="private",
+        connections=connections, visibility="private",
     )
     await service.database.dots.bind_attention(
         db, turn, automation_id=binding.id, generation=binding.generation,
-        destination=definition.session_id, grants_key=grant_fingerprint([grant]), discovery=True,
-        sources=[source.model_dump() for source in definition.attention_sources if source.connection_id == grant.id],
+        destination=definition.session_id, grants_key=workspace["grants_key"], discovery=True,
+        sources=[source.model_dump() for source in definition.attention_sources],
+        scan_accounts=[grant.id],
     )
     return session, turn

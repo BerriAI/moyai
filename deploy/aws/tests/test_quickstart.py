@@ -66,7 +66,7 @@ def test_fresh_install_passes_actual_application_configuration_validation(tmp_pa
     def run(command, **kwargs):
         if command[:3] == ["sh", "moyai.sh", "configure"]:
             environment = {**kwargs["env"], "MOYAI_BUILD_SHA": "a" * 40}
-            configured, overlay = prepare(environment, image=values["moyai_image"], topology="split", temporal="bundled", secrets_from_env=False)
+            configured, overlay = prepare(environment, image=values["moyai_image"], temporal="bundled", secrets_from_env=False)
             write_configuration(tmp_path, configured, overlay)
         return ""
 
@@ -137,6 +137,53 @@ def test_existing_runtime_credentials_are_not_overwritten(tmp_path):
 def test_bundle_and_guest_are_reproducible(tmp_path):
     assert quickstart.application_bundle() == quickstart.application_bundle()
     assert quickstart.guest_archive(tmp_path / "a.zip") == quickstart.guest_archive(tmp_path / "b.zip")
+
+
+def test_pinned_image_cannot_silently_change_architecture(tmp_path, monkeypatch):
+    digest = quickstart.guest_archive(tmp_path / "guest.zip")
+    # A legacy receipt without architecture means the original ARM64 image.
+    monkeypatch.setattr(quickstart, "json_object", lambda *args: {"sha256": digest})
+    session = Mock()
+    with pytest.raises(ValueError, match="architecture changed"):
+        quickstart.build_image(session, {"bucket": "test", "workspace_architecture": "amd64"}, tmp_path)
+    session.client.return_value.create_microvm_image.assert_not_called()
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+def test_installer_pins_requested_architecture_and_nonroot_port(tmp_path, monkeypatch, conflict):
+    class Conflict(Exception):
+        pass
+
+    image = quickstart.WorkspaceImage(distribution="ubuntu", user="nonroot")
+    digest = quickstart.guest_archive(tmp_path / "guest.zip", image)
+    response = {
+        "imageArn": "guest", "imageVersion": "1.0", "state": "SUCCESSFUL",
+        "codeArtifact": {"uri": f"s3://test/moyai-image-builds/{digest}.zip"},
+        "cpuConfigurations": [{"architecture": "X86_64"}],
+    }
+    client = Mock()
+    client.exceptions.ConflictException = Conflict
+    client.create_microvm_image.side_effect = Conflict if conflict else None
+    client.create_microvm_image.return_value = response
+    client.get_microvm_image_version.return_value = response
+    session = Mock()
+    session.client.return_value = client
+    monkeypatch.setattr(quickstart, "json_object", lambda *args: None)
+    upload = Mock()
+    monkeypatch.setattr(quickstart, "upload", upload)
+    values = {
+        "bucket": "test", "region": "us-east-1", "name": "test", "image_arn": "guest",
+        "image_build_role_arn": "role", "workspace_architecture": "amd64",
+        "workspace_distribution": "ubuntu", "workspace_user": "nonroot",
+    }
+    receipt = quickstart.build_image(session, values, tmp_path)
+    assert receipt["architecture"] == "amd64"
+    assert client.create_microvm_image.call_args.kwargs["hooks"]["port"] == 8080
+    assert json.loads(upload.call_args.args[3]) == receipt
+    # Even if source bytes match, conflict recovery must reject an ARM image.
+    response["cpuConfigurations"] = [{"architecture": "ARM_64"}]
+    with pytest.raises(ValueError, match="requested workspace architecture"):
+        quickstart.build_image(session, values, tmp_path)
 
 
 def test_ssm_command_carries_identifiers_not_credentials():

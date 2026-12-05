@@ -7,10 +7,11 @@ It never imports app.main, constructs clients, or starts application lifecycles.
 import argparse
 import base64
 import json
+from contextlib import contextmanager
 
 from .database import DatabaseError, identifier
 
-SCHEMA_REVISION = 23
+SCHEMA_REVISION = 24
 # Physical additive expansions can keep this contract after a reviewed online
 # manifest step. Incompatible changes advance it and require maintenance.
 SCHEMA_COMPATIBILITY_REVISION = 20
@@ -72,7 +73,9 @@ def initialize_defaults(store, settings):
         store.execute('INSERT INTO sandbox_settings VALUES(1,0,?)', (encrypted,))
 
 
-def migrate(settings, *, before_migrate=None):
+@contextmanager
+def migration_scope(settings, *, before_migrate=None):
+    """Retain canonical exclusive ownership through the caller's offline work."""
     from .db import Store
 
     if not settings.moyai_database_url or not settings.encryption_key or not settings.session_secret:
@@ -87,9 +90,14 @@ def migrate(settings, *, before_migrate=None):
         initialize_defaults(store, settings)
         # No runtime policy is published and no pending job is recovered.
         store.execute('UPDATE schema_state SET dirty=0 WHERE id=1 AND revision=?', (SCHEMA_REVISION,))
-        return {'schema_revision': SCHEMA_REVISION, 'status': 'ready'}
+        yield {'schema_revision': SCHEMA_REVISION, 'status': 'ready'}
     finally:
         store.close()
+
+
+def migrate(settings, *, before_migrate=None):
+    with migration_scope(settings, before_migrate=before_migrate) as receipt:
+        return receipt
 
 
 def main():

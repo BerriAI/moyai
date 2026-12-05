@@ -5,6 +5,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
+from pydantic import TypeAdapter
 from pydantic_ai import Agent, DeferredToolRequests, RunContext, RunUsage
 from pydantic_ai.exceptions import ToolFailed
 from pydantic_ai.models.test import TestModel
@@ -15,6 +16,7 @@ from pydantic_core import ValidationError
 from moyai.connection_catalog import CatalogToolset, ConnectionCatalog, connection_search
 from moyai.connections import MCPConnectionCatalogToolset
 from moyai.contracts import ExecutionContext, Grant, RunScope
+from moyai.effects import EFFECT_RESULTS_VERSION
 from moyai.product_connections import ProductCatalogToolset
 from moyai.product_identity import ProductGrant
 
@@ -60,8 +62,9 @@ def test_shared_checkout_ranks_above_unrelated_repository_operations(repository)
         assert connection_search(context(), [query], tools)[0] == "github_checkout"
 
 
-async def test_repeated_listing_reuses_only_definitions_and_validates_live_calls():
-    catalog, ctx, builds, calls = ConnectionCatalog(), context(), [], []
+@pytest.mark.parametrize("max_bytes", [1, 16_000_000], ids=["oversize", "cached"])
+async def test_repeated_listing_reuses_only_definitions_and_validates_live_calls(max_bytes):
+    catalog, ctx, builds, calls = ConnectionCatalog(max_bytes=max_bytes), context(), [], []
     allowed = True
 
     def factory(name):
@@ -84,7 +87,7 @@ async def test_repeated_listing_reuses_only_definitions_and_validates_live_calls
         async with CatalogToolset(catalog, ctx, factory) as hit:
             definitions = await hit.get_tools(ctx)
             definitions["read_issue"].tool_def.description = "caller-local mutation"
-    assert len(builds) == 1
+    assert len(builds) == (4 if max_bytes == 1 else 1)
     async with CatalogToolset(catalog, ctx, factory) as hit:
         tool = (await hit.get_tools(ctx))["read_issue"]
         assert tool.tool_def.description == "Read a numbered issue."
@@ -98,10 +101,11 @@ async def test_repeated_listing_reuses_only_definitions_and_validates_live_calls
         with pytest.raises(PermissionError, match="revoked"):
             await hit.call_tool("read_issue", {"number": 8}, ctx, tool)
     assert calls == [7]
-    assert len(builds) == 3
+    assert len(builds) == (6 if max_bytes == 1 else 3)
 
 
-async def test_scope_changes_expiry_and_size_eviction_refresh_catalog(monkeypatch):
+@pytest.mark.parametrize("capacity,byte_capacity", [(2, 2), (32, 100)], ids=["bytes", "entries"])
+async def test_scope_changes_expiry_and_size_eviction_refresh_catalog(monkeypatch, capacity, byte_capacity):
     catalog, builds = ConnectionCatalog(max_bytes=1000), []
 
     def factory(name):
@@ -117,9 +121,17 @@ async def test_scope_changes_expiry_and_size_eviction_refresh_catalog(monkeypatc
         context(grants=[Grant("connection", "github", 1, "sealed-token", read_only=False)]),
     ]:
         async with CatalogToolset(catalog, selected, factory) as tools:
-            await tools.get_tools(selected)
+            definitions = await tools.get_tools(selected)
     assert len(builds) == 4
-    assert catalog.size <= catalog.max_bytes
+    assert catalog.entries.currsize <= catalog.entries.maxsize
+    size = len(TypeAdapter(list[ToolDefinition]).dump_json([tool.tool_def for tool in definitions.values()]))
+    bounded = ConnectionCatalog(max_bytes=size * byte_capacity)
+    for index in range(capacity):
+        bounded.put(str(index), definitions)
+    assert bounded.get("0") is not None
+    bounded.put("new", definitions)
+    assert bounded.get("0") is not None and bounded.get("1") is None
+    assert len(bounded.entries) == capacity
     monkeypatch.setattr("moyai.connection_catalog.time.monotonic", lambda: float("inf"))
     async with CatalogToolset(catalog, ctx, factory) as tools:
         await tools.get_tools(ctx)
@@ -179,6 +191,21 @@ async def test_catalog_change_fails_closed_and_invalidates_discovery():
     async with CatalogToolset(catalog, ctx, factory) as refreshed:
         tool = (await refreshed.get_tools(ctx))["operation"]
         assert not tool.tool_def.metadata["annotations"]["readOnlyHint"]
+
+
+@pytest.mark.parametrize(("read_only", "extra"), [
+    (True, {EFFECT_RESULTS_VERSION: True}),
+    (False, {EFFECT_RESULTS_VERSION: False}),
+    (False, {EFFECT_RESULTS_VERSION: True, "provider_revision": 2}),
+])
+async def test_effect_marker_cannot_hide_connector_metadata_changes(read_only, extra):
+    ctx, native = context(), FunctionToolset()
+    native.add_function(lambda: "ok", name="mcp_source_action", metadata={"annotations": {"readOnlyHint": read_only}})
+    async with CatalogToolset(ConnectionCatalog(), ctx, lambda _: native) as catalog:
+        definition = (await catalog.get_tools(ctx))["mcp_source_action"].tool_def
+        recorded = replace(definition, metadata={**definition.metadata, **extra})
+        with pytest.raises(ToolFailed, match="definition changed"):
+            await catalog.get_tool_for_tool_def(recorded, ctx)
 
 
 async def test_concurrent_discovery_and_cancelled_owner_do_not_poison_cache():

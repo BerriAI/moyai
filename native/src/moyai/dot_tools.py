@@ -59,6 +59,9 @@ class DotTools(AbstractCapability[RunScope]):
         async def release(
             ctx: RunContext[RunScope], captured: dict[str, tuple[str, int]], returned: set[str],
         ) -> None:
+            # A visible finding may include evidence from another captured
+            # account. Revalidate the complete context, not only primary links.
+            returned = returned | set(captured)
             async with database.sessions.begin() as db:
                 actor = await caller(ctx, db)
                 # Reuse publication's owner-then-account lock order. Validate

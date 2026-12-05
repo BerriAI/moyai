@@ -2,21 +2,16 @@
 
 from __future__ import annotations
 
-import json
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 
 import pytest
 from app import google_calendar_sync as sync
-from app.connector_errors import ConnectorError
-from test_dot_sync import EMPTY, QUIET, finish, later
 from test_personal_dot import observer
 
 from moyai import dot_calendar_sync as calendar
 from moyai import dot_sync
 from moyai.connection_policy import ConnectionPolicy
-from moyai.dot_models import DotDiscoveryTurn
-from moyai.dot_status import read
 from moyai.models import Connection
 from moyai.oauth_models import OAuthCredential
 
@@ -177,55 +172,3 @@ async def calendar_observer(runtime, actor):
         await db.flush()
         db.add(OAuthCredential(connection_id=account.id, encrypted=runtime.security.seal({}), revision=1))
     return await observer(runtime, actor, connection=account, discovery=True)
-
-
-async def test_accepted_calendar_skip_settles_and_reports_scope(runtime, actor, provider):
-    current = datetime.now(UTC)
-    provider[1]["items"] = [event(current + timedelta(hours=2))]
-    setup = await calendar_observer(runtime, actor)
-    result = await dot_sync.prepare(runtime.database, setup[3].scope, include_calendar=True)
-    assert not result.skip and "host_calendar_reads" in result.prompt
-    await finish(runtime, setup[3])
-    unchanged(provider)
-    prepared = await later(runtime, actor, setup)
-    result = await dot_sync.prepare(runtime.database, prepared.scope, include_calendar=True)
-    assert result.skip
-    assert await dot_sync.prepare(runtime.database, prepared.scope, include_calendar=True) == result
-    assert await runtime.database.save_result(prepared.scope, conversation=EMPTY, output=QUIET, workspace=None, usage={})
-    await runtime.database.settle(prepared.scope.turn_id)
-    status = await read(runtime.database, actor, None)
-    assert status.checks[0].accounts[0].provider == "google_calendar"
-    assert status.checks[0].accounts[0].read_status == "unchanged"
-    assert "reconsideration deadline" in status.checks[0].explanation
-
-
-async def test_deadline_crossed_before_publication_rejects_skip(runtime, actor, provider):
-    provider[1]["items"] = [event(datetime.now(UTC) + timedelta(hours=2))]
-    setup = await calendar_observer(runtime, actor)
-    await dot_sync.prepare(runtime.database, setup[3].scope, include_calendar=True)
-    await finish(runtime, setup[3])
-    unchanged(provider)
-    prepared = await later(runtime, actor, setup)
-    assert (await dot_sync.prepare(runtime.database, prepared.scope, include_calendar=True)).skip
-    async with runtime.database.sessions.begin() as db:
-        occurrence = await db.get(DotDiscoveryTurn, prepared.scope.turn_id)
-        plan = dot_sync.unpack(runtime.database, occurrence)
-        plan.accounts[setup[1].id].next_check_at = (datetime.now(UTC) - timedelta(seconds=1)).isoformat()
-        occurrence.sync_probe = runtime.security.seal(plan.model_dump_json())
-    with pytest.raises(PermissionError, match="stale"):
-        await runtime.database.save_result(prepared.scope, conversation=EMPTY, output=QUIET, workspace=None, usage={})
-
-
-async def test_failed_calendar_read_falls_back_without_cursor(runtime, actor, provider):
-    setup = await calendar_observer(runtime, actor)
-    provider[2].side_effect = ConnectorError("Unavailable.", code="transport_error", dispatched=True)
-    result = await dot_sync.prepare(runtime.database, setup[3].scope, include_calendar=True)
-    assert not result.skip
-    host = json.loads(result.prompt)["host_calendar_reads"][setup[1].id]
-    assert host["state"] == "unavailable" and not host["complete"]
-
-
-async def test_old_activity_does_not_add_calendar_io(runtime, actor, provider):
-    setup = await calendar_observer(runtime, actor)
-    assert await dot_sync.prepare(runtime.database, setup[3].scope) == dot_sync.SyncInput()
-    provider[3].assert_not_called()

@@ -15,14 +15,14 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 from cryptography.fernet import InvalidToken
 from fastapi import HTTPException
 from pydantic import TypeAdapter
-from sqlalchemy import and_, delete, event, func, or_, select, text, update
-from sqlalchemy import insert as sql_insert
+from sqlalchemy import and_, delete, func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import defer
 
+from . import chat_sharing
 from .answer_settlement import AnswerSettlement
 from .automations.product_automation_models import ProductAutomationTurn
 from .contracts import (
@@ -43,7 +43,6 @@ from .goal_models import Goal
 from .goals import Goals
 from .goals import dispatchable as goal_dispatchable
 from .models import (
-    Base,
     ComputerOperation,
     Connection,
     Event,
@@ -51,8 +50,6 @@ from .models import (
     Message,
     ProductTurnAuthority,
     Session,
-    SessionFolder,
-    SessionPreference,
     Turn,
     TurnImage,
     Upload,
@@ -64,13 +61,14 @@ from .oauth_models import OAuthCredential
 from .postgres import create_engine
 from .preferences.settings_models import SettingAutomationRun
 from .product_identity import ProductGrant, ProductIdentityAdapter
-from .security import Security, password_hash
+from .security import Security
 from .settings import Settings
 from .swarm_models import SwarmMember
 from .swarm_service import SwarmService, dispatchable
 from .turn_admission import TurnAdmission
 
 if TYPE_CHECKING:
+    from .bot_peer_responses import BotPeerResume
     from .bot_slack_controls import BotSlackResume
     from .product_connections import ProductConnections
     from .product_drain import ProductDrainService
@@ -109,17 +107,14 @@ class Database:
         self.product_inference: ProductInferenceService | None = None
         self.product_memory_review: ProductMemoryReviewService | None = None
         self.product_skill_learning: SkillLearningService | None = None
-        self.product_mode = getattr(settings, "product_mode", "standalone")
         self.execution_schema = getattr(settings, "database_schema", None)
         self.native_schema_mode = getattr(settings, "native_schema_mode", "auto")
         if self.execution_schema and not re.fullmatch(r"[a-z][a-z0-9_]{0,62}", self.execution_schema):
             raise ValueError("Invalid native database schema.")
         if self.native_schema_mode not in {"auto", "bootstrap", "verify"}:
             raise ValueError("Unsupported native schema mode.")
-        if self.product_mode == "existing" and (
-            not settings.postgres_url or not self.execution_schema or self.native_schema_mode != "verify"
-        ):
-            raise ValueError("Existing-product mode requires PostgreSQL, an explicit native schema and verify mode.")
+        if not settings.postgres_url or not self.execution_schema or self.native_schema_mode != "verify":
+            raise ValueError("The native database requires PostgreSQL, an explicit native schema and verify mode.")
         connect_args = {}
         if self.execution_schema:
             if not settings.postgres_url:
@@ -140,8 +135,18 @@ class Database:
         self.dots = Dots(self)
         from .bots import Bots
         self.bots = Bots(self)
+        from .bot_tasks import BotTasks
+        self.bot_tasks = BotTasks(self)
+        from .bot_promises import BotPromises
+        self.bot_promises = BotPromises(self)
+        from .bot_templates import BotTemplates
+        self.bot_templates = BotTemplates(self)
         from .bot_resources import BotResources
         self.bot_resources = BotResources(self)
+        from .bot_peers import BotPeers
+        self.bot_peers = BotPeers(self)
+        from .bot_peer_requests import BotPeerRequests
+        self.bot_peer_requests = BotPeerRequests(self)
         from .bot_execution import BotExecution
         self.bot_execution = BotExecution(self)
         from .bot_slack_installations import BotSlackInstallations
@@ -149,60 +154,15 @@ class Database:
         from .bot_slack_inputs import BotSlackInputs
         self.bot_slack_inputs = BotSlackInputs(self)
         self.admission = TurnAdmission(self)
-        if settings.sqlalchemy_url.startswith("sqlite"):
-            @event.listens_for(self.engine.sync_engine, "connect")
-            def configure_sqlite(connection, _record):
-                cursor = connection.cursor()
-                cursor.execute("PRAGMA foreign_keys=ON")
-                cursor.execute("PRAGMA busy_timeout=5000")
-                cursor.close()
+        from .guest_execution import GuestExecutions
+        self.guests = GuestExecutions(self)
 
     async def start(self) -> None:
-        if self.product_authority_enabled and (
-            not self.settings.postgres_url or not self.execution_schema or self.native_schema_mode != "verify"
-        ):
-            raise RuntimeError("Product authority requires explicit PostgreSQL schema verification, not bootstrap.")
-        if self.native_schema_mode == "verify" or self.product_mode == "existing":
-            from .product_schema import verify_product_schema
-            if self.product_mode == "existing" and self.product_identity is None:
-                raise RuntimeError("Configure canonical product identity before starting the native database.")
-            await verify_product_schema(self.engine, schema=self.execution_schema or "")
-            return  # No create_all, local state directory, folder backfill or admin bootstrap.
-        self.settings.data_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        async with self.engine.begin() as conn:
-            if self.settings.postgres_url:
-                if self.execution_schema and not await conn.scalar(text(
-                    "SELECT 1 FROM pg_namespace WHERE nspname=:schema"
-                ), {"schema": self.execution_schema}):
-                    raise RuntimeError("The explicit native schema is missing; provision it first.")
-                await conn.execute(text("SELECT pg_advisory_xact_lock(hashtext('moyai-native-schema-v1'))"))
-            else:
-                await conn.exec_driver_sql("BEGIN IMMEDIATE")
-            await conn.run_sync(Base.metadata.create_all)
-            # Adopt folder names saved by the original native API. This is
-            # additive and runs under the schema lock on both supported DBs.
-            existing = select(SessionFolder.id).where(
-                SessionFolder.user_id == SessionPreference.user_id,
-                SessionFolder.name == SessionPreference.folder,
-            ).exists()
-            legacy = (await conn.execute(select(
-                SessionPreference.user_id, SessionPreference.folder,
-            ).where(SessionPreference.folder != "", ~existing).distinct())).all()
-            for user_id, name in legacy:
-                await conn.execute(sql_insert(SessionFolder).values(id=new_id(), user_id=user_id, name=name))
-        password = self.settings.workspace_password.get_secret_value()
-        if password:
-            async with self.sessions.begin() as db:
-                existing = await db.scalar(select(User).where(User.username == self.settings.administrator))
-                if existing is None:
-                    encoded = await asyncio.to_thread(password_hash, password)
-                    insert = postgres_insert if self.settings.postgres_url else sqlite_insert
-                    await db.execute(insert(User).values(
-                        username=self.settings.administrator,
-                        display_name="Administrator",
-                        password=encoded,
-                        role="admin",
-                    ).on_conflict_do_nothing(index_elements=["username"]))
+        """Verify the provisioned schema. Nothing is created, backfilled or seeded here."""
+        from .product_schema import verify_product_schema
+        if self.product_identity is None:
+            raise RuntimeError("Configure canonical product identity before starting the native database.")
+        await verify_product_schema(self.engine, schema=self.execution_schema or "")
 
     async def close(self) -> None:
         if self.performance_tasks:
@@ -211,7 +171,7 @@ class Database:
 
     @property
     def product_authority_enabled(self) -> bool:
-        return self.product_mode == "existing" or self.product_identity is not None
+        return True
 
     def _identity(self) -> ProductIdentityAdapter:
         if self.product_identity is None:
@@ -296,10 +256,11 @@ class Database:
 
     async def allowed_session(
         self, db: AsyncSession, session_id: str, actor: User, *, metadata_only: bool = False,
+        access: chat_sharing.Role = "owner",
     ) -> Session:
         """Authorize a fresh reader or input, including its current source audience."""
         await self.responsibilities.ordinary_chat(db, session_id)
-        session = await self.execution_session(db, session_id, actor, metadata_only=metadata_only)
+        session = await self.execution_session(db, session_id, actor, metadata_only=metadata_only, access=access)
         await self.check_source_audience(db, session, actor, metadata_only=metadata_only)
         member = await db.get(SwarmMember, session_id)
         if member is not None and member.mission_id != session_id:
@@ -318,6 +279,7 @@ class Database:
 
     async def execution_session(
         self, db: AsyncSession, session_id: str, actor: User, *, metadata_only: bool = False,
+        turn: Turn | None = None, access: chat_sharing.Role = "owner",
     ) -> Session:
         """Local session checks for work whose saved turn authority is revalidated by the caller.
 
@@ -329,10 +291,19 @@ class Database:
         if session is None or session.deleted:
             raise HTTPException(404, "Conversation not found.")
         await self.responsibilities.read_authority(db, actor, session)
-        bot = await self.bot_execution.require_session(db, actor, session_id) if session.surface == "bot" else None
+        if session.surface == "bot" and turn is not None:
+            # Runtime callers supply the persisted input, never an arbitrary
+            # reader's scope. A peer's initiating human need not be a member.
+            if turn.actor_id != actor.id or turn.session_id != session_id:
+                raise PermissionError("This execution does not belong to the original requester.")
+            bot = await self.bot_execution.authorize(db, turn)
+        else:
+            bot = await self.bot_execution.require_session(db, actor, session_id) if session.surface == "bot" else None
         if bot is None and session.surface == "bot":
             raise HTTPException(404, "Conversation not found.")
-        if bot is None and session.visibility == "private" and session.owner_id != actor.id:
+        if session.surface == chat_sharing.SURFACE:
+            await chat_sharing.require(db, session, actor.id, "contributor" if turn else access, turn=turn)
+        elif bot is None and session.visibility == "private" and session.owner_id != actor.id:
             link = await db.get(DelegatedSession, session.id)
             if link is None or not await self.same_person(db, actor, session.owner_id):
                 raise HTTPException(404, "Conversation not found.")
@@ -390,11 +361,12 @@ class Database:
             grant = await self._actor_product_grant(transaction, actor)
             if grant is not None:
                 principal = await self._identity().authorize_admission(transaction, grant)
-                if body.visibility == "private" and not principal.individual:
+                if body.visibility in {"private", "restricted"} and not principal.individual:
                     raise HTTPException(403, "Private sessions require an individual organization sign-in.")
             session = Session(
                 id=new_id(), owner_id=actor.id, title=body.title,
-                visibility=body.visibility, model=model,
+                visibility="private" if body.visibility == "restricted" else body.visibility, model=model,
+                surface=chat_sharing.SURFACE if body.visibility == "restricted" else "web",
             )
             transaction.add(session)
         return session
@@ -406,7 +378,8 @@ class Database:
                 Session.deleted.is_(deleted),
                 Session.surface != "bot",
                 ordinary_session(),
-                or_(Session.owner_id == actor.id, Session.visibility == "shared"),
+                or_(Session.owner_id == actor.id, Session.visibility == "shared",
+                    (Session.surface == chat_sharing.SURFACE) & chat_sharing.membership_filter(actor.id)),
             ).order_by(Session.updated_at.desc()).limit(100)
             if not deleted:
                 query = query.where(
@@ -428,7 +401,7 @@ class Database:
                             continue
                         await self.check_source_audience(db, session, actor)
                     else:
-                        await self.allowed_session(db, session.id, actor)
+                        await self.allowed_session(db, session.id, actor, access="viewer")
                 except HTTPException as error:
                     if error.status_code != 404:
                         raise
@@ -436,17 +409,18 @@ class Database:
                     visible.append(session)
             return visible
 
-    async def session(self, actor: User, session_id: str, *, metadata_only: bool = False) -> Session:
+    async def session(self, actor: User, session_id: str, *, metadata_only: bool = False,
+                      access: chat_sharing.Role = "owner") -> Session:
         await self.prefetch_session_audiences(actor, [session_id])
         async with self.sessions() as db:
-            return await self.allowed_session(db, session_id, actor, metadata_only=metadata_only)
+            return await self.allowed_session(db, session_id, actor, metadata_only=metadata_only, access=access)
 
     async def messages(self, actor: User, session_id: str, *, after: int = 0) -> list[dict[str, Any]]:
         from .message_sources import public_messages, source_view
 
         await self.prefetch_session_audiences(actor, [session_id])
         async with self.sessions() as db:
-            await self.allowed_session(db, session_id, actor, metadata_only=True)
+            await self.allowed_session(db, session_id, actor, metadata_only=True, access="viewer")
             rows = list((await db.scalars(select(Message).where(
                 Message.session_id == session_id, Message.id > after
             ).order_by(Message.id).limit(200))).all())
@@ -477,10 +451,14 @@ class Database:
                     files = [{"id": item.id, "name": item.name, "media_type": item.media_type, "size": item.size}
                              for file in source["files"] if (item := originals.get(file.get("upload_id")))]
                 author = authors.get(row.author_id or "")
+                author_name = author.display_name if author else None
+                if source and source.get("kind") == "bot":
+                    author_name = f"{source['bot_name']} · requested by {author_name or 'Former member'}"
                 result.append({
                     "id": row.id, "turn_id": row.turn_id, "role": row.role,
-                    "author_id": row.author_id, "author_name": author.display_name if author else None,
-                    "is_self": identities.get(row.author_id or "", False), "content": content,
+                    "author_id": row.author_id, "author_name": author_name,
+                    "is_self": (source or {}).get("kind") != "bot" and identities.get(row.author_id or "", False),
+                    "content": content,
                     "sent_as_goal": row.role == "user" and bool(
                         (source or {}).get("sent_as_goal") or (goal and row.turn_id == goal.source_turn_id)
                     ),
@@ -625,6 +603,8 @@ class Database:
 
     async def execution_context(self, db: AsyncSession, session: Session, *, turn_id: str | None = None) -> ExecutionContext:
         from .bot_execution_models import BotSession
+        if session.surface == chat_sharing.SURFACE:
+            return ExecutionContext("shared", "web")
         if session.surface == "bot":
             bot = await db.get(BotSession, session.id, populate_existing=True)
             if bot is None or session.visibility != "private":
@@ -732,7 +712,7 @@ class Database:
                 return []
             while len(claimed_turns) < limit:
                 before = len(claimed_turns)
-                candidates = (await db.scalars(select(Turn).join(
+                candidates = (await db.execute(select(Turn, Session.surface).join(
                     Session, Session.id == Turn.session_id
                 ).where(
                     Turn.status == "queued",
@@ -744,9 +724,17 @@ class Database:
                   .with_for_update(of=Session, skip_locked=True))).all()
                 if not candidates:
                     break
-                for turn in candidates:
+                for turn, surface in candidates:
                     if turn.session_id in claimed_sessions:
                         continue
+                    if surface == chat_sharing.SURFACE:
+                        chat = await db.get(Session, turn.session_id, options=SESSION_METADATA)
+                        assert chat is not None  # The joined session row is locked above.
+                        try:
+                            await chat_sharing.require(db, chat, turn.actor_id, "contributor", turn=turn)
+                        except HTTPException:
+                            turn.status, turn.finished_at, turn.error = "stopped", now(), "Chat permission changed before dispatch."
+                            continue
                     claimed = await db.scalar(update(Session).where(
                         Session.id == turn.session_id,
                         or_(Session.active_turn.is_(None), Session.active_turn == turn.id),
@@ -785,7 +773,7 @@ class Database:
             await db.execute(update(Session).where(
                 Session.id == turn.session_id,
             ).values(revision=Session.revision + 1))
-            session = await self.allowed_session(db, turn.session_id, actor)
+            session = await self.allowed_session(db, turn.session_id, actor, access="contributor")
             await self.swarms.authorize(db, turn)
             await db.refresh(turn)
             if turn.status in {"steering", "signal_sent", "accepted"}:
@@ -869,7 +857,7 @@ class Database:
             await self.goals.authorize(db, turn)
             await self.responsibilities.authorize(db, turn, scope=scope)
             await self.dots.authorize(db, turn, scope=scope)
-            session = await self.execution_session(db, scope.session_id, actor)
+            session = await self.execution_session(db, scope.session_id, actor, turn=turn)
             if (
                 session.active_turn != turn.id or session.status != "running" or turn.status != "running"
                 or turn.actor_id != actor.id or turn.session_id != session.id
@@ -882,7 +870,27 @@ class Database:
                 pending = await self.latest_guidance(db, turn.id)
                 if pending and pending != input_id:
                     raise GuidanceChanged("New guidance arrived before this action was dispatched.")
+            if scope.guest is not None:
+                await self.guests.authorize(db, scope)
             return current
+
+    async def fence_scope(
+        self, db: AsyncSession, scope: RunScope, *, input_id: str | None = None,
+    ) -> None:
+        """Serialize dispatch with Stop, then recheck all live authority.
+
+        The no-op update is also a write fence in SQLite, where SELECT FOR
+        UPDATE does not lock rows. Keep external I/O outside this transaction.
+        """
+        await self.authorize_scope(scope, db=db)
+        live = await db.scalar(update(Session).where(
+            Session.id == scope.session_id, Session.active_turn == scope.turn_id,
+            Session.status == "running", Session.deleted.is_(False),
+        ).values(status=Session.status).returning(Session.id))
+        db.expire_all()
+        await self.authorize_scope(scope, input_id=input_id, db=db)
+        if live is None:
+            raise PermissionError("This execution has been stopped or superseded.")
 
     @staticmethod
     def guidance_order():
@@ -900,6 +908,13 @@ class Database:
         ).limit(1))
 
     async def save_workspace_reference(self, scope: RunScope, reference: dict[str, Any]) -> None:
+        if scope.guest is not None:
+            # A guest operation may observe its recorded computer. Only the
+            # trusted lifecycle can allocate or replace that computer.
+            recorded = await self.guests.workspace(scope)
+            if reference != {"provider": recorded.provider, "id": recorded.id}:
+                raise PermissionError("A guest operation cannot change its session computer.")
+            return
         await self.authorize_scope(scope)
         async with self.sessions.begin() as db:
             await db.execute(update(Session).where(
@@ -1040,6 +1055,8 @@ class Database:
         await self.answers.stopped(turn_id, conversation)
 
     async def pending_steering(self) -> list[tuple[Turn, Turn]]:
+        from .guest_models import GuestExecution
+
         async with self.sessions() as db:
             cutoff = (datetime.now(UTC) - timedelta(seconds=5)).isoformat()
             children = await db.scalars(select(Turn).where(or_(
@@ -1047,7 +1064,10 @@ class Database:
                 and_(Turn.status == "signal_sent", or_(
                     Turn.accepted_at.is_(None), Turn.accepted_at < cutoff,
                 )),
-            )).order_by(
+            ), ~select(GuestExecution.id).where(
+                GuestExecution.turn_id == Turn.parent_turn, GuestExecution.retired_at.is_(None),
+                GuestExecution.expires_at > now(),
+            ).exists()).order_by(
                 self.guidance_order().asc().nulls_first(), Turn.created_at, Turn.id,
             ).limit(100))
             result = []
@@ -1107,9 +1127,13 @@ class Database:
                 turn.parent_turn = None
                 turn.accepted_at = None
             else:
-                turn.status = "accepted"
-                turn.enqueue_id = enqueue_id
-                turn.accepted_at = now()
+                self.mark_steering_accepted(turn, enqueue_id)
+
+    @staticmethod
+    def mark_steering_accepted(turn: Turn, enqueue_id: str) -> None:
+        turn.status = "accepted"
+        turn.enqueue_id = enqueue_id
+        turn.accepted_at = now()
 
     async def _fence_steering(self, db: AsyncSession, turn_id: str) -> Turn | None:
         """Session before Turn, matching admission, promotion, Stop and settlement."""
@@ -1124,6 +1148,7 @@ class Database:
     async def resume(
         self, actor: User, session_id: str, previous_id: str,
         request_key: str, results: dict[str, Any], *, received_at: str | None = None,
+        reviewed_bot_decisions: dict[str, bool] | None = None,
     ) -> Turn:
         admitted_at = now()
         fingerprint = hashlib.sha256(json.dumps(
@@ -1132,13 +1157,13 @@ class Database:
         try:
             return await self._resume(
                 actor, session_id, previous_id, request_key, results, fingerprint,
-                received_at=received_at, admitted_at=admitted_at,
+                received_at=received_at, admitted_at=admitted_at, reviewed_bot_decisions=reviewed_bot_decisions,
             )
         except (IntegrityError, HTTPException) as error:
             if isinstance(error, HTTPException) and error.status_code != 409:
                 raise
             async with self.sessions() as db:
-                await self.allowed_session(db, session_id, actor)
+                await self.allowed_session(db, session_id, actor, access="contributor")
                 existing = await db.scalar(select(Turn).where(
                     Turn.session_id == session_id, Turn.actor_id == actor.id, Turn.request_key == request_key
                 ))
@@ -1154,7 +1179,10 @@ class Database:
         *, received_at: str | None = None, admitted_at: str | None = None,
         transaction: AsyncSession | None = None, reply: NewMessage | None = None,
         bot_control: BotSlackResume | None = None,
+        peer_control: BotPeerResume | None = None, reviewed_bot_decisions: dict[str, bool] | None = None,
     ) -> Turn:
+        if bot_control is not None and peer_control is not None:
+            raise PermissionError("A response must have exactly one input source.")
         if transaction is None:
             await self.prefetch_session_audiences(actor, [session_id])
         async with self._admission_session(transaction) as db:
@@ -1173,8 +1201,15 @@ class Database:
                 session = await BotSlackControls(self).resume_session(
                     db, bot_control, actor, session_id, previous_id, request_key, results, reply,
                 )
+            elif peer_control is not None:
+                from .bot_peer_responses import BotPeerResponses
+                if transaction is None or reply is not None:
+                    raise PermissionError("Peer responses must commit with their verified human input.")
+                session = await BotPeerResponses(self).resume_session(
+                    db, peer_control, actor, session_id, previous_id, results,
+                )
             else:
-                session = await self.allowed_session(db, session_id, actor)
+                session = await self.allowed_session(db, session_id, actor, access="contributor")
             existing = await db.scalar(select(Turn).where(
                 Turn.session_id == session_id, Turn.actor_id == actor.id, Turn.request_key == request_key
             ))
@@ -1184,9 +1219,18 @@ class Database:
                 await self._check_product_turn(db, existing, product_grant)
                 return existing
             previous = await db.get(Turn, previous_id)
+            parked = False
+            if session.surface == "bot" and previous is not None and session.active_turn != previous.id:
+                from .bot_questions import parked_question
+                parked = bool(await db.scalar(select(Turn.id).where(
+                    Turn.id == previous_id, parked_question(),
+                )))
+            membership = None
+            if session.surface == chat_sharing.SURFACE and previous is not None:
+                membership = await chat_sharing.require(db, session, actor.id, "contributor", turn=previous)
             if (
                 previous is None or previous.actor_id != actor.id or previous.session_id != session.id
-                or previous.status != "waiting" or session.active_turn != previous.id
+                or previous.status != "waiting" or (session.active_turn != previous.id and not parked)
                 or previous.preparation is None
             ):
                 raise HTTPException(409, "The pending request changed.")
@@ -1207,6 +1251,23 @@ class Database:
                 (g.id, g.revision) for g in original.scope.grants
             ]:
                 raise HTTPException(403, "Access changed while waiting. This approval cannot restore it.")
+            from .bot_account_contracts import ACCOUNT_TOOL
+            from .questions import pending_questions
+            pending = pending_questions(self, previous)
+            if pending and any(call.tool_name == ACCOUNT_TOOL for call in pending.calls):
+                raise HTTPException(409, "Use the account review controls to decide this request.")
+            from .bot_creation_proposals import apply_decisions
+            creation_outcome = await apply_decisions(
+                self, db, actor, session, previous, original.scope, results, reviewed_bot_decisions,
+            )
+            if parked:
+                if bot_control is not None or peer_control is not None:
+                    raise HTTPException(409, "Answer this question in its original web chat.")
+                from .bot_questions import answer
+                return await answer(
+                    self, db, actor, session, previous, request_key, results, fingerprint,
+                    reply=reply, received_at=received_at, creation_outcome=creation_outcome,
+                )
             bot_input = await self.bot_execution.continuation(
                 db, previous, session, source="approval", request_key=request_key, fingerprint=fingerprint,
             )
@@ -1227,6 +1288,8 @@ class Database:
             await handoff_login_control(self, db, actor, previous, results)
             db.add(turn)
             await db.flush()
+            if membership is not None:
+                db.add(chat_sharing.ChatTurnMembership(turn_id=turn.id, revision=membership.revision))
             from .performance import admission
             admission(
                 db, turn, received_at or admitted_at or turn.created_at,

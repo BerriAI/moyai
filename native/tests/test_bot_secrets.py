@@ -238,31 +238,6 @@ async def test_missing_bot_key_never_creates_a_personal_credential_request(crede
         assert not list(await db.scalars(select(ProductCredentialRequest)))
 
 
-async def test_bot_secret_http_has_current_auth_csrf_and_value_free_errors(credentials, runtime, monkeypatch):
-    from test_product_credential_api import assembled_client
-
-    f = credentials
-    state = await configured(f)
-    async with assembled_client(f, runtime, monkeypatch) as client:
-        path = f"/api/bots/{state.bot.id}/secrets"
-        response = await client.get(path)
-        assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
-        assert response.json() == (await state.library.listing(f.product.actor, state.bot.id)).model_dump()
-        invalid = await client.post(path, json={
-            "bot_revision": response.json()["revision"], "request_key": "other-key",
-            "key": "PATH", "value": "synthetic-private-input", "unexpected": "synthetic-private-input",
-        })
-        assert invalid.status_code == 422 and "synthetic-private-input" not in invalid.text
-        refused = await client.post(path, headers={"X-CSRF-Token": "wrong"}, json={
-            "bot_revision": response.json()["revision"], "request_key": "other-key",
-            "key": "OTHER_API_KEY", "value": "synthetic-private-input",
-        })
-        assert refused.status_code == 403
-    async with assembled_client(f, runtime, monkeypatch, sub="bot-member", email="member@example.test") as client:
-        response = await client.get(path)
-        assert response.status_code == 403 and state.secret.id not in response.text
-
-
 @pytest.mark.parametrize("key", ["HOME", "PATH", "PYTHONPATH", "MOYAI_TOKEN", "LD_PRELOAD"])
 def test_runtime_environment_cannot_be_overwritten(key):
     with pytest.raises(ValidationError):

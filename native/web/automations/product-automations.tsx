@@ -383,6 +383,15 @@ export function TimingFields({ timing, onChange, disabled, label }: { timing: Au
       <div className="ns-field"><label htmlFor={`${id}-zone`}>Timezone</label><Input id={`${id}-zone`} required disabled={disabled} maxLength={100} value={timing.timezone} placeholder="America/Los_Angeles" onChange={event => change({ timezone: event.target.value })} /><p className="ns-field-hint">Use an IANA timezone. Calendar times follow that timezone’s daylight saving rules.</p></div>
       {timing.frequency === "cron" && <p className="ns-field-hint">Five fields: minute, hour, day, month, weekday. Numbers, *, lists, ranges, and steps are supported.</p>}
     </>}
+    <div className="ns-field"><label htmlFor={`${id}-start`}>Start date and time (UTC, optional)</label>
+      <Input id={`${id}-start`} type="datetime-local" step={1} disabled={disabled} value={onceUtcInput(timing.start_at)}
+        onChange={event => { try { change({ start_at: event.target.value ? onceUtcInstant(event.target.value) : null }) } catch { /* Native date inputs can be incomplete during entry. */ } }} />
+    </div>
+    <div className="ns-field"><label htmlFor={`${id}-end`}>End date and time (UTC, optional)</label>
+      <Input id={`${id}-end`} type="datetime-local" step={1} disabled={disabled} value={onceUtcInput(timing.end_at)}
+        onChange={event => { try { change({ end_at: event.target.value ? onceUtcInstant(event.target.value) : null }) } catch { /* Native date inputs can be incomplete during entry. */ } }} />
+      <p className="ns-field-hint">Scheduled work starts only within this window. Already started work continues. Run now remains a separate manual action.</p>
+    </div>
   </div>
 }
 
