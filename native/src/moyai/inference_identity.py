@@ -2,9 +2,17 @@
 
 from __future__ import annotations
 
+import hashlib
 from urllib.parse import quote
 
 import httpx2
+
+
+def openai_user_id(actor_id: str) -> str:
+    """Fit the actor ID in the Responses API's 64-character user field."""
+    if len(actor_id) <= 64:
+        return actor_id
+    return hashlib.sha256(actor_id.encode("utf-8")).hexdigest()
 
 
 def attribute_request(

@@ -6,27 +6,22 @@ import json
 import os
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
-from urllib.parse import urlsplit, urlunsplit
-from uuid import uuid4
 
 import asyncpg
 import pytest
 import pytest_asyncio
+import test_product_authority as authority_fixtures
 from pydantic import TypeAdapter
 from pydantic_ai import Conversation, ConversationTypeAdapter
 from pydantic_ai.workspaces import WorkspaceRef
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from temporalio.exceptions import ApplicationError
 
 from moyai.activities import save_computer
 from moyai.answer_settlement import ModalSnapshots
 from moyai.contracts import NewMessage, NewSession
-from moyai.database import Database
 from moyai.effects import EffectReceipts
-from moyai.models import Effect, Session, Turn, User
-from moyai.security import Security
-from moyai.settings import Settings
+from moyai.models import Effect, Session, Turn
 from moyai.workspace_recovery import checkpoint
 
 REFERENCE = {"provider": "modal", "id": "sb-original"}
@@ -111,43 +106,27 @@ async def test_modal_snapshot_adapter_preserves_capture_modes_and_timeouts(monke
         historical.assert_not_awaited()
 
 
+admitted_product = authority_fixtures.admitted_product
+requires_postgres = pytest.mark.skipif(not os.getenv("MOYAI_TEST_POSTGRES"), reason="Requires local PostgreSQL.")
+
+
 @pytest_asyncio.fixture
-async def checkpoint_postgres(tmp_path):
-    address = os.getenv("MOYAI_TEST_POSTGRES")
-    if not address:
-        pytest.skip("Set a disposable local PostgreSQL URL.")
-    parsed = urlsplit(address)
-    assert parsed.hostname in {"127.0.0.1", "localhost", "::1"}
-    name = "moyai_checkpoint_" + uuid4().hex
-    admin = await asyncpg.connect(address)
-    await admin.execute(f'CREATE DATABASE "{name}" ENCODING \'UTF8\' TEMPLATE template0')
-    settings = Settings(
-        _env_file=None, data_dir=tmp_path,
-        database_url=urlunsplit(parsed._replace(path="/" + name)),
-        workspace_password="test-password-12345", default_model="test",
-        encryption_key="local-checkpoint-race-test-key-for-isolated-fixtures-only",
+async def checkpoint_postgres(admitted_product):
+    product = admitted_product
+    database = product.database
+    session, turn, prepared = await authority_fixtures.active_turn(product)
+    await database.save_result(
+        prepared.scope, conversation=ConversationTypeAdapter.dump_json(Conversation()).decode(),
+        output="", workspace=REFERENCE, usage={}, deferred=True, checkpoint_workspace=True,
     )
-    database = Database(settings, Security(settings.master_key))
+    admin = await asyncpg.connect(os.environ["MOYAI_TEST_POSTGRES"])
     try:
-        await database.start()
-        async with database.sessions() as db:
-            actor = await db.scalar(select(User).where(User.username == "admin"))
-        session = await database.create_session(actor, NewSession())
-        turn = await database.admission.submit(actor, session.id, NewMessage(prompt="Pause safely.", request_key="race"))
-        await database.claim_next()
-        prepared = await database.admission.prepare(turn.id)
-        await database.save_result(
-            prepared.scope,
-            conversation=ConversationTypeAdapter.dump_json(Conversation()).decode(),
-            output="", workspace=REFERENCE, usage={}, deferred=True, checkpoint_workspace=True,
-        )
-        yield database, actor, session, turn, admin, name
+        yield database, product.actor, session, turn, admin, product.database_name
     finally:
-        await database.close()
-        await admin.execute(f'DROP DATABASE "{name}" WITH (FORCE)')
         await admin.close()
 
 
+@requires_postgres
 @pytest.mark.parametrize("settlement", ["settle", "stopped"])
 async def test_checkpoint_fallback_serializes_with_stop(checkpoint_postgres, monkeypatch, settlement):
     database, actor, session, turn, admin, name = checkpoint_postgres
@@ -192,6 +171,7 @@ async def test_checkpoint_fallback_serializes_with_stop(checkpoint_postgres, mon
         assert (await db.get(Session, session.id)).active_turn is None
 
 
+@requires_postgres
 async def test_postgres_final_answer_settles_failed_action_before_backup(checkpoint_postgres, monkeypatch):
     database, actor, *_ = checkpoint_postgres
     session = await database.create_session(actor, NewSession())
@@ -206,7 +186,7 @@ async def test_postgres_final_answer_settles_failed_action_before_backup(checkpo
     )
     capture = AsyncMock(return_value="im-saved")
     monkeypatch.setattr(database.answers, "snapshots", SimpleNamespace(capture=capture))
-    await database.answers.save_computer(turn.id, REFERENCE, product=False)
+    await database.answers.save_computer(turn.id, REFERENCE, product=True)
     capture.assert_awaited_once()
     async with database.sessions() as db:
         current = await db.get(Session, session.id)
