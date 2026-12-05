@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import os
 import shutil
 from functools import wraps
 from pathlib import Path
 
 import product_database_fixtures as database_fixtures
+import product_runtime_fixtures as runtime_fixtures
 import pytest
 import pytest_asyncio
 from pydantic_ai.capabilities import LocalWorkspace
@@ -22,6 +24,9 @@ from moyai.settings import Settings
 
 prepared_product_database = database_fixtures.prepared_product_database
 product_database_template = database_fixtures.product_database_template
+product_runtime_template = runtime_fixtures.product_runtime_template
+product_runtime = runtime_fixtures.product_runtime
+product_actor = runtime_fixtures.product_actor
 
 
 @pytest.fixture(autouse=True)
@@ -93,3 +98,14 @@ async def active(runtime, actor):
     await runtime.database.claim_next()
     prepared = await runtime.admission.prepare(turn.id)
     return session, turn, prepared
+
+
+if os.environ.get("MOYAI_TEST_RUNTIME") == "product":
+    # Run the shared fixtures on the product's single-process runtime instead of the single-container one.
+    @pytest_asyncio.fixture(name="runtime")
+    async def runtime_on_product(product_runtime):
+        yield product_runtime
+
+    @pytest_asyncio.fixture(name="actor")
+    async def actor_on_product(product_actor):
+        return product_actor

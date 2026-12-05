@@ -101,6 +101,60 @@ jobs:
           name: native-tests-${{ matrix.shard }}
           path: native/test-results/
           if-no-files-found: warn
+  product-runtime-preview:
+    # A measurement, not a gate: the same suite with the shared fixtures on the product's
+    # single-process runtime, to count what still depends on the single-container runtime.
+    name: Product runtime preview (${{ matrix.shard }}/12)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_PASSWORD: native-test-only
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      MOYAI_TEST_POSTGRES: postgresql://postgres:native-test-only@127.0.0.1:5432/postgres
+      MOYAI_TEST_RUNTIME: product
+      SHARD: ${{ matrix.shard }}
+    defaults:
+      run:
+        working-directory: native
+    steps:
+      - uses: actions/checkout@v4.4.0
+      - uses: actions/setup-node@v4.4.0
+        with:
+          node-version: '22'
+          cache: npm
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.88.0'
+      - uses: astral-sh/setup-uv@v6.8.0
+        with:
+          python-version: '3.13'
+      - run: uv sync --frozen
+      - run: >-
+          uv run pytest -q --tb=line --durations=20
+          --splits 12 --group "$SHARD" --splitting-algorithm least_duration
+          --durations-path .test_durations
+          --junitxml="test-results/product-runtime-${SHARD}.xml"
+      - name: Save preview results
+        if: always()
+        uses: actions/upload-artifact@v4.6.2
+        with:
+          name: product-runtime-preview-${{ matrix.shard }}
+          path: native/test-results/
+          if-no-files-found: warn
   workspace-node:
     name: Coding computer Node (${{ matrix.platform }})
     runs-on: ubuntu-latest
