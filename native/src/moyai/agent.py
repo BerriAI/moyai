@@ -40,6 +40,7 @@ from pydantic_ai_harness import (
 from pydantic_ai_harness.ask_user import AskUserRequest, Question
 from pydantic_ai_harness.conversation_search import SnapshotHistorySource
 from pydantic_ai_harness.planning import PlanItem
+from pydantic_ai_harness.step_persistence import InMemoryStepStore
 from temporalio import workflow
 from temporalio.common import RetryPolicy
 
@@ -294,6 +295,16 @@ class WorkflowPlanning(Planning[RunScope]):
         ]
 
 
+class AgentStepPersistence(StepPersistence[RunScope]):
+    async def for_run(self, ctx: RunContext[RunScope]) -> AbstractCapability[RunScope]:
+        # A broker projecting a single guest operation is not a new agent run.
+        # Its causal graph and physical effects already have durable owners.
+        capability = await super().for_run(ctx)
+        if ctx.deps.guest is not None and isinstance(capability, StepPersistence):
+            return replace(capability, store=InMemoryStepStore())
+        return capability
+
+
 class Authority(AbstractCapability[RunScope]):
     """The application's current-authority check, through the native operation API."""
 
@@ -404,6 +415,10 @@ def workspace_image() -> modal.Image:
     )
 
 
+def agent_instructions() -> str:
+    return (PACKAGE_ROOT / "instructions.md").read_text()
+
+
 def make_agent(
     settings: Settings, database: Database, stores: NativeStores, objects: ObjectStore,
     *, models: dict[str, Model] | None = None,
@@ -450,7 +465,7 @@ def make_agent(
         deps_type=RunScope,
         output_type=[str, DeferredToolRequests],
         retries=2,
-        instructions=(PACKAGE_ROOT / "instructions.md").read_text(),
+        instructions=agent_instructions(),
         metadata=(lambda ctx: {
             "moyai_session_id": ctx.deps.session_id,
             "moyai_turn_id": ctx.deps.turn_id,
@@ -508,7 +523,7 @@ def make_agent(
                 namespace=lambda ctx: ctx.deps.memory_namespace, injection_errors="raise",
             ),
             BotMemoryFiles(database, stores),
-            StepPersistence(store=stores.steps, capture_frontier=True),
+            AgentStepPersistence(store=stores.steps, capture_frontier=True),
             DurableConversationSearch(SnapshotHistorySource(stores.steps), scope="conversation"),
             PrivateHistoryRecall(database),
             SummarizingCompaction(max_fraction=0.75, keep_messages=20, receipts=True),

@@ -21,7 +21,9 @@ from .contracts import InputImage, PreparedTurn, SteeringInput
 from .models import Upload, User
 
 if TYPE_CHECKING:
+    from .database import Database
     from .runtime import Runtime
+    from .storage import ObjectStore
 
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
 MEDIA_TYPES = {"PNG": "image/png", "JPEG": "image/jpeg", "GIF": "image/gif", "WEBP": "image/webp"}
@@ -64,10 +66,14 @@ def prompt_content(prompt: str, images: list[InputImage]) -> str | list[str | Bi
 
 
 async def hydrate(runtime: Runtime, value: PreparedTurn | SteeringInput) -> None:
+    await hydrate_from_store(runtime.database, runtime.objects, value)
+
+
+async def hydrate_from_store(database: Database, objects: ObjectStore, value: PreparedTurn | SteeringInput) -> None:
     async def load(images: list[InputImage]) -> None:
         for image in images:
             if image.media_type in MEDIA_TYPES.values():
-                image.data = base64.b64encode(await runtime.objects.get(image.digest)).decode()
+                image.data = base64.b64encode(await objects.get(image.digest)).decode()
     await load(value.images)
     if isinstance(value, PreparedTurn) and value.conversation:
         conversation = ConversationTypeAdapter.validate_json(value.conversation)
@@ -79,7 +85,7 @@ async def hydrate(runtime: Runtime, value: PreparedTurn | SteeringInput) -> None
         for message in conversation.messages:
             identity = (message.metadata or {}).get("moyai_public_turn")
             if isinstance(message, ModelRequest) and identity:
-                images = await runtime.database.input_images(identity, session_id=value.scope.session_id)
+                images = await database.input_images(identity, session_id=value.scope.session_id)
                 if images:
                     await load(images)
                     for part in message.parts:
@@ -92,7 +98,7 @@ async def hydrate(runtime: Runtime, value: PreparedTurn | SteeringInput) -> None
                         content = []
                         for item in part.content:
                             if isinstance(item, BinaryContent) and (
-                                runtime.security.object_id(item.data), item.media_type
+                                database.security.object_id(item.data), item.media_type
                             ) in inherited_images:
                                 # The child keeps its own upload references and receives
                                 # these bytes in the assignment appended to this history.

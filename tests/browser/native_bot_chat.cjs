@@ -90,7 +90,7 @@ async function open(t, options = {}) {
       if (path.endsWith("/workspace")) return json({ links: [], files: [], sources: [], subagents: [] });
       return json([]);
     }
-    if (path === "/api/skills" || path === "/api/connections" && url.searchParams.has("session_id")) {
+    if (path === "/api/skills" || path === "/api/connections") {
       state.unexpected.push(path); return json([], 403);
     }
     return route.fallback();

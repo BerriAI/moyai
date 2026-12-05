@@ -191,6 +191,8 @@ async def test_confirmed_guest_failure_allows_immediate_retry_release_and_agent_
     session = await finished_computer(runtime, actor)
 
     class FailedWorkspace:
+        ref = None
+
         async def write_bytes(self, *_args):
             pass
 

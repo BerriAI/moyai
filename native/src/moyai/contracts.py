@@ -207,6 +207,8 @@ class PreparedTurn:
     # Result settlement intent, retained if a checkpoint activity is interrupted.
     checkpoint_workspace: bool = False
     checkpoint_waiting: bool = False
+    # Recorded by preparation, never inferred from worker settings during replay.
+    execution: Literal["central", "lambda_guest"] = "central"
 
 
 @dataclass
@@ -226,6 +228,12 @@ class CompletedTurn:
     usage: dict[str, Any]
     deferred: bool = False
     checkpoint_workspace: bool = False
+
+
+@dataclass(frozen=True)
+class GuestObservation:
+    binding: GuestBinding
+    completed: CompletedTurn | None = None
 
 
 class NewSession(BaseModel):

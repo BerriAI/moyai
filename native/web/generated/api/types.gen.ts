@@ -7698,6 +7698,8 @@ export type GoalView = {
 
 /**
  * GuestHelperInput
+ *
+ * Existing public helper request schema.
  */
 export type GuestHelperInput = {
     /**
@@ -7770,6 +7772,26 @@ export type GuestOperationRef = {
      * Tool Call Id
      */
     tool_call_id: string | null;
+};
+
+/**
+ * GuestToolCallInput
+ */
+export type GuestToolCallInput = {
+    /**
+     * Tool Call Id
+     */
+    tool_call_id: string;
+};
+
+/**
+ * GuestToolResult
+ */
+export type GuestToolResult = {
+    /**
+     * Result
+     */
+    result: string;
 };
 
 /**
@@ -24447,6 +24469,40 @@ export type RegistrationAuthGithubRegisterGetResponses = {
     200: unknown;
 };
 
+export type ExecuteGuestApprovedToolData = {
+    body: GuestToolCallInput;
+    path: {
+        /**
+         * Execution Id
+         */
+        execution_id: string;
+        /**
+         * Operation Id
+         */
+        operation_id: string;
+    };
+    query?: never;
+    url: '/broker/native/guest/v2/{execution_id}/{operation_id}/approved-tool';
+};
+
+export type ExecuteGuestApprovedToolErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ExecuteGuestApprovedToolError = ExecuteGuestApprovedToolErrors[keyof ExecuteGuestApprovedToolErrors];
+
+export type ExecuteGuestApprovedToolResponses = {
+    /**
+     * Successful Response
+     */
+    200: GuestOperationRef;
+};
+
+export type ExecuteGuestApprovedToolResponse = ExecuteGuestApprovedToolResponses[keyof ExecuteGuestApprovedToolResponses];
+
 export type StartGuestHelperData = {
     body: GuestHelperInput;
     path: {
@@ -24460,7 +24516,7 @@ export type StartGuestHelperData = {
         operation_id: string;
     };
     query?: never;
-    url: '/broker/native/guest/v1/{execution_id}/{operation_id}/helper';
+    url: '/broker/native/guest/v2/{execution_id}/{operation_id}/helper';
 };
 
 export type StartGuestHelperErrors = {
@@ -24494,7 +24550,7 @@ export type FinishGuestHelperData = {
         operation_id: string;
     };
     query?: never;
-    url: '/broker/native/guest/v1/{execution_id}/{operation_id}/helper-result';
+    url: '/broker/native/guest/v2/{execution_id}/{operation_id}/helper-result';
 };
 
 export type FinishGuestHelperErrors = {
@@ -24528,7 +24584,7 @@ export type RequestGuestModelData = {
         operation_id: string;
     };
     query?: never;
-    url: '/broker/native/guest/v1/{execution_id}/{operation_id}/model';
+    url: '/broker/native/guest/v2/{execution_id}/{operation_id}/model';
 };
 
 export type RequestGuestModelErrors = {
@@ -24562,7 +24618,7 @@ export type AdvanceGuestModelData = {
         operation_id: string;
     };
     query?: never;
-    url: '/broker/native/guest/v1/{execution_id}/{operation_id}/next';
+    url: '/broker/native/guest/v2/{execution_id}/{operation_id}/next';
 };
 
 export type AdvanceGuestModelErrors = {
@@ -24582,6 +24638,74 @@ export type AdvanceGuestModelResponses = {
 };
 
 export type AdvanceGuestModelResponse = AdvanceGuestModelResponses[keyof AdvanceGuestModelResponses];
+
+export type FinishGuestApprovedInputData = {
+    body?: never;
+    path: {
+        /**
+         * Execution Id
+         */
+        execution_id: string;
+        /**
+         * Operation Id
+         */
+        operation_id: string;
+    };
+    query?: never;
+    url: '/broker/native/guest/v2/{execution_id}/{operation_id}/resolved-input';
+};
+
+export type FinishGuestApprovedInputErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type FinishGuestApprovedInputError = FinishGuestApprovedInputErrors[keyof FinishGuestApprovedInputErrors];
+
+export type FinishGuestApprovedInputResponses = {
+    /**
+     * Successful Response
+     */
+    200: GuestOperationRef;
+};
+
+export type FinishGuestApprovedInputResponse = FinishGuestApprovedInputResponses[keyof FinishGuestApprovedInputResponses];
+
+export type ExecuteGuestWorkspaceToolData = {
+    body: GuestToolCallInput;
+    path: {
+        /**
+         * Execution Id
+         */
+        execution_id: string;
+        /**
+         * Operation Id
+         */
+        operation_id: string;
+    };
+    query?: never;
+    url: '/broker/native/guest/v2/{execution_id}/{operation_id}/workspace-tool';
+};
+
+export type ExecuteGuestWorkspaceToolErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ExecuteGuestWorkspaceToolError = ExecuteGuestWorkspaceToolErrors[keyof ExecuteGuestWorkspaceToolErrors];
+
+export type ExecuteGuestWorkspaceToolResponses = {
+    /**
+     * Successful Response
+     */
+    200: GuestToolResult;
+};
+
+export type ExecuteGuestWorkspaceToolResponse = ExecuteGuestWorkspaceToolResponses[keyof ExecuteGuestWorkspaceToolResponses];
 
 export type InferBrokerNativeV1RoutePostData = {
     body?: never;

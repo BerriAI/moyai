@@ -15,7 +15,7 @@ function historyRow(row: SourcedHistorySession): Session {
 }
 
 /** Own the shared sidebar/home inventory, including reads invalidated by access or view changes. */
-export function useSessionInventory(me: Me | null, updates: SessionUpdates) {
+export function useSessionInventory(me: Me | null, updates: SessionUpdates, watchPersonalAccounts: boolean) {
   const [sessions, setSessions] = useState<Session[]>([])
   const [folders, setFolders] = useState<SessionFolder[]>([])
   const [connections, setConnections] = useState<ConnectionView[]>([])
@@ -34,6 +34,10 @@ export function useSessionInventory(me: Me | null, updates: SessionUpdates) {
   viewNow.current = view
   const sessionsNow = useRef(sessions)
   sessionsNow.current = sessions
+  // A surface change affects the optional catalog, not the sidebar read or its
+  // access-denial fence. The next refresh samples the current surface.
+  const watchAccountsNow = useRef(watchPersonalAccounts)
+  watchAccountsNow.current = watchPersonalAccounts
 
   // Refresh errors belong to the inventory. A successful mutation must not become
   // a failed send/rename merely because its subsequent inventory read failed.
@@ -83,7 +87,10 @@ export function useSessionInventory(me: Me | null, updates: SessionUpdates) {
           if (current() && reason instanceof ApiError && [401, 403, 404].includes(reason.status)) setSessions([])
           throw reason
         }),
-        listConnections({ signal }).then(({ data: accounts }) => { if (current()) setConnections(accounts) }),
+        watchAccountsNow.current && listConnections({ signal }).then(
+          ({ data: accounts }) => { if (current() && watchAccountsNow.current) setConnections(accounts) },
+          reason => { if (watchAccountsNow.current) throw reason },
+        ),
         listSessionFolders({ signal }).then(({ data: groups }) => { if (current()) setFolders(groups) }),
       ])
       if (!current()) return
@@ -136,5 +143,5 @@ export function useSessionInventory(me: Me | null, updates: SessionUpdates) {
     return updates.apply(sessionIsReadOnly(row) || !latest ? row : { ...row, pinned: latest.pinned, folder: latest.folder })
   }
 
-  return { sessions, folders, connections, view, state, error, refresh, forgetSession, loadMore, changeView, optimisticSession, dismissError: () => setError("") }
+  return { sessions, folders, connections: watchPersonalAccounts ? connections : [], view, state, error, refresh, forgetSession, loadMore, changeView, optimisticSession, dismissError: () => setError("") }
 }

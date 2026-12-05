@@ -48,6 +48,14 @@
 {{- end -}}
 
 {{- define "moyai.validateValues" -}}
+{{- with .Values.lambdaGuest.supervisorSecret -}}
+  {{- if has . (list $.Values.runtimeSecret $.Values.databaseSecret) -}}
+    {{- fail "lambdaGuest.supervisorSecret must be separate from the runtime and database Secrets" -}}
+  {{- end -}}
+  {{- if or $.Values.kubernetesSandbox.enabled (ne (get $.Values.config "SANDBOX_PROVIDER") "lambda") -}}
+    {{- fail "lambdaGuest.supervisorSecret requires config.SANDBOX_PROVIDER=lambda and kubernetesSandbox.enabled=false" -}}
+  {{- end -}}
+{{- end -}}
 {{- range $workload := list "application" "temporal" "postgresql" -}}
   {{- $_ := include "moyai.extraLabels" (dict "root" $ "workload" $workload) -}}
   {{- $_ := include "moyai.podPlacement" (dict "root" $ "workload" $workload) -}}

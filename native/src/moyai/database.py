@@ -965,6 +965,13 @@ class Database:
         ).limit(1))
 
     async def save_workspace_reference(self, scope: RunScope, reference: dict[str, Any]) -> None:
+        if scope.guest is not None:
+            # A guest operation may observe its recorded computer. Only the
+            # trusted lifecycle can allocate or replace that computer.
+            recorded = await self.guests.workspace(scope)
+            if reference != {"provider": recorded.provider, "id": recorded.id}:
+                raise PermissionError("A guest operation cannot change its session computer.")
+            return
         await self.authorize_scope(scope)
         async with self.sessions.begin() as db:
             await db.execute(update(Session).where(
@@ -1105,6 +1112,8 @@ class Database:
         await self.answers.stopped(turn_id, conversation)
 
     async def pending_steering(self) -> list[tuple[Turn, Turn]]:
+        from .guest_models import GuestExecution
+
         async with self.sessions() as db:
             cutoff = (datetime.now(UTC) - timedelta(seconds=5)).isoformat()
             children = await db.scalars(select(Turn).where(or_(
@@ -1112,7 +1121,10 @@ class Database:
                 and_(Turn.status == "signal_sent", or_(
                     Turn.accepted_at.is_(None), Turn.accepted_at < cutoff,
                 )),
-            )).order_by(
+            ), ~select(GuestExecution.id).where(
+                GuestExecution.turn_id == Turn.parent_turn, GuestExecution.retired_at.is_(None),
+                GuestExecution.expires_at > now(),
+            ).exists()).order_by(
                 self.guidance_order().asc().nulls_first(), Turn.created_at, Turn.id,
             ).limit(100))
             result = []
@@ -1172,9 +1184,13 @@ class Database:
                 turn.parent_turn = None
                 turn.accepted_at = None
             else:
-                turn.status = "accepted"
-                turn.enqueue_id = enqueue_id
-                turn.accepted_at = now()
+                self.mark_steering_accepted(turn, enqueue_id)
+
+    @staticmethod
+    def mark_steering_accepted(turn: Turn, enqueue_id: str) -> None:
+        turn.status = "accepted"
+        turn.enqueue_id = enqueue_id
+        turn.accepted_at = now()
 
     async def _fence_steering(self, db: AsyncSession, turn_id: str) -> Turn | None:
         """Session before Turn, matching admission, promotion, Stop and settlement."""

@@ -9,6 +9,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import secrets
 import time
 from collections.abc import Callable
 from contextlib import closing
@@ -39,7 +40,7 @@ class LambdaControl:
         self.settings = settings
         # Credential resolution is deferred until the first operation.
         self._session: Any = None
-        self._image_ports: dict[tuple[str, str], int] = {}
+        self._image_versions: dict[tuple[str, str], dict[str, Any]] = {}
 
     async def aws(self, service: str, method: str, **kwargs: Any) -> Any:
         def call():
@@ -112,19 +113,44 @@ class LambdaControl:
         vm = await self.aws("lambda-microvms", "get_microvm", microvmIdentifier=vm_id)
         return LambdaVM(self, vm)
 
+    async def get_if_present(self, identity: str) -> LambdaVM | None:
+        """Only GetMicrovm for the exact VM can attest that it is missing."""
+        try:
+            return await self.get(identity)
+        except WorkspaceUnavailableError:
+            return None
+
+    def launch_key(self, name: str) -> str:
+        return self.key("machines/" + hashlib.sha256(name.encode()).hexdigest() + ".json")
+
+    async def launch_terminated(self, name: str) -> bool:
+        # A missing S3 receipt, missing guest command, or failed health probe is
+        # never evidence that another provider launch is safe.
+        try:
+            record = await self.read(self.launch_key(name))
+        except WorkspaceUnavailableError:
+            return False
+        if not record.get("vm_id"):
+            return False
+        vm = await self.get_if_present(f"lambda:{self.settings.lambda_region}:{record['vm_id']}")
+        return vm is None or vm.vm["state"] == "TERMINATED"
+
+    async def image_version(self, arn: str, version: str) -> dict[str, Any]:
+        identity = (arn, version)
+        if identity not in self._image_versions:
+            self._image_versions[identity] = await self.aws(
+                "lambda-microvms", "get_microvm_image_version",
+                imageIdentifier=arn, imageVersion=version,
+            )
+        return self._image_versions[identity]
+
     async def image_port(self, vm: dict[str, Any]) -> int:
         """Transport belongs to the pinned image, including restored old images."""
-        identity = (vm["imageArn"], vm["imageVersion"])
-        if identity not in self._image_ports:
-            image = await self.aws(
-                "lambda-microvms", "get_microvm_image_version",
-                imageIdentifier=identity[0], imageVersion=identity[1],
-            )
-            port = image.get("hooks", {}).get("port")
-            if type(port) is not int or not 1 <= port <= 65535:
-                raise ValueError("Lambda image must declare its workspace transport port in hooks.port")
-            self._image_ports[identity] = port
-        return self._image_ports[identity]
+        image = await self.image_version(vm["imageArn"], vm["imageVersion"])
+        port = image.get("hooks", {}).get("port")
+        if type(port) is not int or not 1 <= port <= 65535:
+            raise ValueError("Lambda image must declare its workspace transport port in hooks.port")
+        return port
 
     async def create(
         self, name: str, *, checkpoint: str | None = None, created: Callable[[LambdaVM], None] | None = None,
@@ -133,7 +159,7 @@ class LambdaControl:
         started = time.perf_counter()
         manifest = await self.manifest(checkpoint) if checkpoint else None
         region = self.settings.lambda_region
-        registry = self.key("machines/" + hashlib.sha256(name.encode()).hexdigest() + ".json")
+        registry = self.launch_key(name)
         request: dict[str, Any] = {
             "clientToken": uuid4().hex,
             "imageIdentifier": manifest["image"] if manifest else self.settings.lambda_image,
@@ -152,7 +178,10 @@ class LambdaControl:
         }
         if self.settings.lambda_execution_role_arn:
             request["executionRoleArn"] = self.settings.lambda_execution_role_arn
-        record = {"created_at": time.time(), "checkpoint": checkpoint, "request": request}
+        record = {
+            "created_at": time.time(), "checkpoint": checkpoint, "request": request,
+            "transport_token": secrets.token_urlsafe(32),
+        }
         try:
             await self.write(registry, record, IfNoneMatch="*")
         except RuntimeError as error:
@@ -161,6 +190,13 @@ class LambdaControl:
             record = await self.read(registry)
             if record["checkpoint"] != checkpoint:
                 raise ValueError("Launch name has conflicting checkpoint")
+        # Check the recorded request (also on retry), before passing any role to
+        # AWS. Image-build roles never grant authority to a running workspace.
+        launch = record["request"]
+        if launch.get("executionRoleArn"):
+            pinned = await self.image_version(launch["imageIdentifier"], launch["imageVersion"])
+            if self.settings.guest_broker_enabled or pinned.get("additionalOsCapabilities"):
+                raise ValueError("Protected guest images must not receive an AWS execution role")
         if record.get("vm_id"):
             vm = await self.get(f"lambda:{region}:{record['vm_id']}")
         else:
@@ -173,6 +209,11 @@ class LambdaControl:
             await self.write(registry, {**record, "vm_id": result["microvmId"]})
         if created:
             created(vm)
+        if token := record.get("transport_token"):
+            # Persist before bootstrap: a lost reply or replacement observer
+            # recovers the same per-VM token through the trusted S3 control path.
+            await self.write(self.key(f"transports/{vm.vm['microvmId']}.json"), {"token": token})
+            vm.transport_token = token
         # A stored terminated launch never silently creates a replacement.
         await vm.running()
         try:
@@ -182,7 +223,12 @@ class LambdaControl:
         async with asyncio.timeout(180):
             while True:
                 try:
-                    if (await vm.request("/health", {})).get("bootstrapped"):
+                    health = await vm.request("/health", {})
+                    if health.get("protected_agent") and (
+                        self.settings.lambda_execution_role_arn or vm.vm.get("executionRoleArn")
+                    ):
+                        raise ValueError("Protected guest images must not receive an AWS execution role")
+                    if health.get("bootstrapped"):
                         break
                 except (ObservationError, httpx.TransportError):
                     pass
@@ -204,6 +250,7 @@ class LambdaVM:
         self.lock = LOCKS.setdefault(self.id, asyncio.Lock())
         self.auth_lock = asyncio.Lock()
         self.auth, self.auth_until = "", 0.0
+        self.transport_token: str | None = None
 
     async def alive(self) -> bool:
         try:
@@ -256,6 +303,18 @@ class LambdaVM:
 
     async def request(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
         port = await self.control.image_port(self.vm)
+        if self.transport_token is None and not self.control.settings.lambda_checkpoint_bucket:
+            self.transport_token = ""
+        if self.transport_token is None:
+            try:
+                saved = await self.control.read(self.control.key(f"transports/{self.vm['microvmId']}.json"))
+            except WorkspaceUnavailableError:
+                self.transport_token = ""  # Legacy workspace images do not require this credential.
+            else:
+                token = saved.get("token")
+                if not isinstance(token, str) or not 32 <= len(token) <= 128:
+                    raise ValueError("Invalid recorded workspace transport credential")
+                self.transport_token = token
         async with self.auth_lock:
             if time.time() >= self.auth_until:
                 result = await self.control.aws(
@@ -280,7 +339,10 @@ class LambdaVM:
                 try:
                     async with client.stream(
                         "POST", "https://" + url.netloc + path, json=body,
-                        headers={"X-aws-proxy-auth": self.auth, "X-aws-proxy-port": str(port)},
+                        headers={
+                            "X-aws-proxy-auth": self.auth, "X-aws-proxy-port": str(port),
+                            "X-Moyai-Sandbox-Token": self.transport_token,
+                        },
                     ) as response:
                         if response.status_code in {429, 500, 502, 503, 504}:
                             raise ObservationError(f"Lambda endpoint HTTP {response.status_code}")

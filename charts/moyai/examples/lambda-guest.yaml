@@ -1,0 +1,13 @@
+# Replace example endpoints, bucket and image before using this overlay.
+lambdaGuest:
+  supervisorSecret: moyai-guest-supervisor
+config:
+  SANDBOX_PROVIDER: lambda
+  LAMBDA_REGION: us-east-1
+  LAMBDA_IMAGE: arn:aws:lambda:us-east-1:111122223333:microvm-image:protected-ubuntu
+  LAMBDA_IMAGE_VERSION: "1.0"
+  LAMBDA_CHECKPOINT_BUCKET: example-moyai-checkpoints
+  LAMBDA_CHECKPOINT_PREFIX: example/guest
+  MOYAI_GUEST_BROKER_URL: https://guest-broker.example.test
+  MOYAI_GUEST_TEMPORAL_ADDRESS: guest-temporal.example.test:443
+  MOYAI_GUEST_TEMPORAL_ADMIN_ADDRESS: guest-temporal-admin.example.test:443

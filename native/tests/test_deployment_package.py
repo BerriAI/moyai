@@ -77,6 +77,36 @@ def prepared(environment):
     return state, configuration(environment, state)
 
 
+def test_helm_split_worker_resolves_lambda_guest_configuration(install_environment):
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from test_guest_credentials import private_key
+
+    from moyai.guest_supervisor import qualify_guest_role
+    from moyai.installation_context import load_entrypoint_config
+
+    install_environment.update(
+        MOYAI_INSTALL_TOPOLOGY="split", SANDBOX_PROVIDER="lambda",
+        LAMBDA_REGION="us-east-1", LAMBDA_IMAGE="pinned-image", LAMBDA_IMAGE_VERSION="1.0",
+        LAMBDA_CHECKPOINT_BUCKET="test-files", MOYAI_GUEST_BROKER_URL="https://guest.test/moyai",
+        MOYAI_GUEST_TEMPORAL_ADDRESS="guest.test:443",
+    )
+    state, _ = prepared(install_environment)
+    state["phase"] = "initialized"
+    write_state(install_environment, state)
+    signer = private_key(rsa.generate_private_key(public_exponent=65537, key_size=2048))
+    for role in ("api", "coordinator", "broker", "worker"):
+        secrets = {"MOYAI_GUEST_TEMPORAL_ADMIN_KEY": "test-admin",
+                   "MOYAI_GUEST_TEMPORAL_SIGNING_KEY": signer.get_secret_value()} if role == "worker" else {}
+        loaded = load_entrypoint_config({**install_environment, **secrets}, operation="serve", role=role)
+        settings = loaded.native_settings()
+        assert loaded.product_mode == "existing" and loaded.role == role
+        assert settings.guest_broker_enabled and settings.guest_broker_url == "https://guest.test/moyai"
+        assert settings.guest_temporal_address != settings.temporal_address
+        assert bool(settings.guest_temporal_admin_key.get_secret_value()) == (role == "worker")
+        assert bool(settings.guest_temporal_signing_key.get_secret_value()) == (role == "worker")
+        assert qualify_guest_role(settings, role) == "ordinary-chat-v1"
+
+
 def test_generated_authority_removes_equal_raw_case_duplicates(install_environment):
     install_environment.update(
         MOYAI_INSTALL_TOPOLOGY="split",

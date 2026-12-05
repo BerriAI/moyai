@@ -13703,6 +13703,7 @@
       },
       "GuestHelperInput": {
         "additionalProperties": false,
+        "description": "Existing public helper request schema.",
         "properties": {
           "tool_call_id": {
             "maxLength": 250,
@@ -13812,6 +13813,35 @@
           "tool_call_id"
         ],
         "title": "GuestOperationRef",
+        "type": "object"
+      },
+      "GuestToolCallInput": {
+        "additionalProperties": false,
+        "properties": {
+          "tool_call_id": {
+            "maxLength": 250,
+            "minLength": 1,
+            "title": "Tool Call Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "tool_call_id"
+        ],
+        "title": "GuestToolCallInput",
+        "type": "object"
+      },
+      "GuestToolResult": {
+        "properties": {
+          "result": {
+            "title": "Result",
+            "type": "string"
+          }
+        },
+        "required": [
+          "result"
+        ],
+        "title": "GuestToolResult",
         "type": "object"
       },
       "HTTPValidationError": {
@@ -40801,7 +40831,72 @@
         "summary": "Registration"
       }
     },
-    "/broker/native/guest/v1/{execution_id}/{operation_id}/helper": {
+    "/broker/native/guest/v2/{execution_id}/{operation_id}/approved-tool": {
+      "post": {
+        "operationId": "executeGuestApprovedTool",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "execution_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Execution Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "operation_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Operation Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GuestToolCallInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GuestOperationRef"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "GuestExecutionBearer": []
+          }
+        ],
+        "summary": "Approved"
+      }
+    },
+    "/broker/native/guest/v2/{execution_id}/{operation_id}/helper": {
       "post": {
         "operationId": "startGuestHelper",
         "parameters": [
@@ -40866,7 +40961,7 @@
         "summary": "Helper"
       }
     },
-    "/broker/native/guest/v1/{execution_id}/{operation_id}/helper-result": {
+    "/broker/native/guest/v2/{execution_id}/{operation_id}/helper-result": {
       "post": {
         "operationId": "finishGuestHelper",
         "parameters": [
@@ -40921,7 +41016,7 @@
         "summary": "Helper Result"
       }
     },
-    "/broker/native/guest/v1/{execution_id}/{operation_id}/model": {
+    "/broker/native/guest/v2/{execution_id}/{operation_id}/model": {
       "post": {
         "operationId": "requestGuestModel",
         "parameters": [
@@ -40976,7 +41071,7 @@
         "summary": "Model"
       }
     },
-    "/broker/native/guest/v1/{execution_id}/{operation_id}/next": {
+    "/broker/native/guest/v2/{execution_id}/{operation_id}/next": {
       "post": {
         "operationId": "advanceGuestModel",
         "parameters": [
@@ -41029,6 +41124,126 @@
           }
         ],
         "summary": "Advance"
+      }
+    },
+    "/broker/native/guest/v2/{execution_id}/{operation_id}/resolved-input": {
+      "post": {
+        "operationId": "finishGuestApprovedInput",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "execution_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Execution Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "operation_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Operation Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GuestOperationRef"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "GuestExecutionBearer": []
+          }
+        ],
+        "summary": "Resolved"
+      }
+    },
+    "/broker/native/guest/v2/{execution_id}/{operation_id}/workspace-tool": {
+      "post": {
+        "operationId": "executeGuestWorkspaceTool",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "execution_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Execution Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "operation_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Operation Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GuestToolCallInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GuestToolResult"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "GuestExecutionBearer": []
+          }
+        ],
+        "summary": "Workspace Tool"
       }
     },
     "/broker/native/v1/{route}": {

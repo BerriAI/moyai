@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from moyai.coding_image import node_install_script
+from moyai.desktop_bundle import read_bundle, revision
 from moyai.guest_contracts import GUEST_PROTOCOL
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -38,6 +39,8 @@ class WorkspaceImage:
             raise ValueError("Unknown workspace transport")
         if self.transport == "kubernetes" and self.user != "root":
             raise ValueError("The Kubernetes provider currently requires its root workspace image")
+        if self.guest_agent and (self.transport != "lambda" or self.distribution != "ubuntu"):
+            raise ValueError("The protected guest agent requires the Lambda Ubuntu image")
 
     @property
     def port(self) -> int:
@@ -45,10 +48,11 @@ class WorkspaceImage:
 
     def files(self) -> dict[str, bytes]:
         files = {"install-node.sh": node_install_script().encode()}
-        for name in ("service.py", "checkpoint.py"):
+        for name in ("service.py", "checkpoint.py", "workspace_runtime.py"):
             files[name] = (ROOT / "native/lambda_guest" / name).read_bytes()
-        for name in ("desktop.py", "browser_guest.py", "browser_driver.py", "ocu_guest.py"):
-            files[name] = (ROOT / "native" / name).read_bytes()
+        desktop = read_bundle(ROOT / "native")
+        files.update(desktop)
+        files["desktop.version"] = revision(desktop).encode("ascii")
         for name in ("package.json", "package-lock.json"):
             files["tools/" + name] = (ROOT / "native/src/moyai/tools" / name).read_bytes()
         for path in sorted((ROOT / "native/skills").rglob("*")):
@@ -64,6 +68,8 @@ class WorkspaceImage:
         defaults = {
             "PYTHON_IMAGE": BASE_IMAGES[self.distribution],
             "WORKSPACE_USER": "root" if self.user == "root" else "moyai",
+            "RUNTIME_USER": "root" if self.guest_agent or self.user == "root" else "moyai",
+            "RUNTIME_STAGE": "agent-runtime" if self.guest_agent else "workspace-runtime",
             "GUEST_PORT": str(self.port),
         }
         source = (ROOT / "native/lambda_guest/Dockerfile").read_text()

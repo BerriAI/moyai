@@ -43,6 +43,7 @@ def image_request(
         "buildRoleArn": role, "codeArtifact": {"uri": f"s3://{bucket}/{key}"},
         "cpuConfigurations": [{"architecture": ARCHITECTURES[architecture]}],
         "resources": [{"minimumMemoryInMiB": 8192}],
+        **({"additionalOsCapabilities": ["ALL"]} if image.guest_agent else {}),
         "egressNetworkConnectors": [
             f"arn:aws:lambda:{region}:aws:network-connector:aws-network-connector:INTERNET_EGRESS",
         ],

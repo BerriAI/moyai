@@ -136,10 +136,14 @@ function App() {
   const scopeKey = `${me?.user.id}:${me?.user.role}:${me?.user.individual}:${me?.csrf}`
   const personalDot = usePersonalDot(me, scopeKey, selected, setError)
   const sessionUpdates = useSessionUpdates(scopeKey)
+  // A direct session link can open a bot. Wait for its actual surface before
+  // polling personal accounts; bot members load them when they open review.
+  const watchPersonalAccounts = !botsOpen && (!selected || settingsOpen || historical
+    || (currentSession?.id === selected && currentSession.surface !== "bot"))
   const {
     sessions, folders, connections, view: listView, state: inventoryState, error: refreshError,
     refresh, forgetSession, loadMore, changeView, optimisticSession, dismissError: dismissRefreshError,
-  } = useSessionInventory(me, sessionUpdates)
+  } = useSessionInventory(me, sessionUpdates, watchPersonalAccounts)
   const routeScope = `${scopeKey}:${routeRevision}`, routeKey = `${routeScope}:${selected}`
   const originalId = historical ? decodeRoute(selected.slice(4)) : ""
   const acceptedStart = (initialConversation?.scope === scopeKey && initialConversation.value.session.id === selected)

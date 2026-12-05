@@ -7,12 +7,20 @@ trusted broker resolves them to an admitted RunScope.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal
+from typing import Final, Literal
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
-GUEST_PROTOCOL = 1
-GUEST_ROUTE_PREFIX = "/broker/native/guest/v1"
+GUEST_PROTOCOL = 2
+# These are image/broker compatibility contracts, not user feature flags.
+WORKSPACE_READ_PROFILE: Final = "workspace-reads-v1"
+WORKSPACE_TOOLS_PROFILE: Final = "workspace-tools-v1"
+WorkspaceProfile = Literal["workspace-reads-v1", "workspace-tools-v1", "ordinary-chat-v1"]
+ORDINARY_CHAT_PROFILE: Final = "ordinary-chat-v1"
+SUPPORTED_GUEST_PROFILES = (WORKSPACE_READ_PROFILE, WORKSPACE_TOOLS_PROFILE, ORDINARY_CHAT_PROFILE)
+
+GUEST_ROUTE_PREFIX = "/broker/native/guest/v2"
 
 
 @dataclass(frozen=True)
@@ -31,7 +39,8 @@ class GuestCredential(BaseModel):
     expires_at: str
     root_id: str
     model_operation_id: str
-    protocol: Literal[1] = GUEST_PROTOCOL
+    profile: WorkspaceProfile | None = None
+    protocol: Literal[2] = GUEST_PROTOCOL
 
 
 class GuestOperationRef(BaseModel):
@@ -44,10 +53,21 @@ class GuestOperationRef(BaseModel):
     tool_call_id: str | None = None
 
 
-class GuestHelperInput(BaseModel):
+class GuestToolCallInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     tool_call_id: str = Field(min_length=1, max_length=250)
+
+
+class GuestHelperInput(GuestToolCallInput):
+    """Existing public helper request schema."""
+
+
+class GuestToolResult(BaseModel):
+    model_config = ConfigDict(frozen=True, json_schema_serialization_defaults_required=True)
+
+    # SDK-encoded ToolReturnPart, produced and retained by the trusted broker.
+    result: str
 
 
 class GuestHelperStart(BaseModel):
@@ -61,6 +81,13 @@ class GuestHelperResult(BaseModel):
     model_config = ConfigDict(frozen=True, json_schema_serialization_defaults_required=True)
 
     output: str
+
+
+class GuestCompletion(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    protocol: Literal[2]
+    terminal_operation_id: UUID
 
 
 class GuestModelResult(BaseModel):

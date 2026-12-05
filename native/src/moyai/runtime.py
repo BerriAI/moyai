@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     from .billing.product_billing_routes import ProductBillingService
     from .continuations.product_continuation import ProductContinuationService
     from .continuations.product_continuation_workspace import ProductWorkspaceCompatibility
+    from .guest_supervisor import GuestSupervisor
     from .product_config import ProductConfig
     from .product_connections import ProductConnections
     from .product_drain import ProductDrainService
@@ -57,6 +58,7 @@ class Runtime:
                 require_startable(product_config)
             settings = Settings.model_validate({**settings.model_dump(), **product_config.native_overrides()})
         self.product_config = product_config
+        self._guest_supervisor: GuestSupervisor | None = None
         self.settings = settings
         configure_modal_runtime(settings)
         self.security = Security(settings.master_key)
@@ -264,6 +266,13 @@ class Runtime:
     @property
     def product_store(self):
         return self.product.store_proxy if self.product else None
+
+    async def guest_supervisor(self) -> GuestSupervisor:
+        from .guest_supervisor import GuestSupervisor
+
+        if self._guest_supervisor is None:
+            self._guest_supervisor = await GuestSupervisor.connect(self)
+        return self._guest_supervisor
 
     async def connect(self) -> Client:
         if self.client is None:

@@ -12,12 +12,13 @@ import hashlib
 import hmac
 import json
 import secrets
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import SecretStr, TypeAdapter
-from pydantic_ai import Conversation, ConversationTypeAdapter
+from pydantic_ai import Conversation, ConversationTypeAdapter, DeferredToolRequests
 from pydantic_ai.messages import (
     ModelMessage,
     ModelMessagesTypeAdapter,
@@ -30,21 +31,29 @@ from pydantic_ai.messages import (
 from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import WorkspaceRef
 from sqlalchemy import select, update
+from sqlalchemy.orm import aliased
 
-from .contracts import CompletedTurn, RunScope
+from .contracts import CompletedTurn, PreparedTurn, RunScope, SteeringInput
 from .effects import effect_fingerprint
 from .guest_agent_spec import helper_task
 from .guest_contracts import (
     GUEST_PROTOCOL,
+    ORDINARY_CHAT_PROFILE,
+    SUPPORTED_GUEST_PROFILES,
     GuestAccessDenied,
     GuestBinding,
     GuestCredential,
     GuestModelResult,
     GuestOperationConflict,
     GuestOperationRef,
+    WorkspaceProfile,
 )
-from .guest_models import GuestExecution, GuestOperation, GuestRun
-from .models import Session, new_id, now
+from .guest_models import GuestExecution, GuestNamespace, GuestOperation, GuestRun
+from .guest_resume import HumanDecisions, verify_resume
+from .guest_tool_receipts import GuestToolReceipt, assemble_tool_parts
+from .input_identity import history_input_identity, identified_prompt
+from .models import Session, Turn, new_id, now
+from .steering import guidance_request
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -59,6 +68,8 @@ MAX_CONTEXT_BYTES = 2 * 1024 * 1024
 
 
 def operation_ref(row: GuestOperation) -> GuestOperationRef:
+    if row.kind == "resume":
+        raise GuestOperationConflict()
     return GuestOperationRef(
         id=row.id, run_id=row.run_id, kind=row.kind, name=row.name,
         tool_call_id=row.slot if row.kind in {"tool", "helper"} else None,
@@ -86,18 +97,83 @@ class GuestExecutions:
     def __init__(self, database: Database):
         self.database = database
 
+    @staticmethod
+    async def successor(db: AsyncSession, parent: GuestOperation) -> GuestOperation | None:
+        # Read historical successors too; older workers used the literal "model".
+        return await db.scalar(select(GuestOperation).where(
+            GuestOperation.run_id == parent.run_id, GuestOperation.parent_id == parent.id,
+            GuestOperation.kind == "model",
+        ))
+
+    def append_model(self, db: AsyncSession, run: GuestRun, parent: GuestOperation, *,
+                     identity: str, name: str, messages: bytes) -> GuestOperationRef:
+        if run.head_id != parent.id:
+            raise GuestOperationConflict()
+        # Providers own the (nonempty) call IDs. Reserve only the empty sibling
+        # slot for a model successor so a perfectly valid call ID cannot collide.
+        successor = GuestOperation(id=identity, run_id=run.id, parent_id=parent.id, slot="", kind="model",
+                                   name=name, arguments=self.database.security.seal(messages))
+        db.add(successor)
+        run.head_id = identity
+        return operation_ref(successor)
+
+    async def binding_for_cleanup(self, scope: RunScope) -> GuestBinding | None:
+        """Recover the refs even if cancellation overtook the bootstrap reply."""
+        async with self.database.sessions() as db:
+            execution = await db.scalar(select(GuestExecution).where(GuestExecution.turn_id == scope.turn_id))
+            if execution is None:
+                return None
+            if (execution.session_id != scope.session_id or scope.guest is not None
+                    or TypeAdapter(RunScope).validate_json(self.database.security.unseal(execution.scope)) != scope):
+                raise GuestAccessDenied()
+            credential = GuestCredential.model_validate_json(self.database.security.unseal(execution.credential))
+            return GuestBinding(execution.id, execution.incarnation, credential.model_operation_id)
+
+    def _sealed_credential(self, credential: GuestCredential) -> str:
+        # SecretStr's normal serializer masks secrets. Plaintext is permitted
+        # only at this call to the existing encrypted store.
+        saved = credential.model_dump(mode="json")
+        saved["token"] = credential.token.get_secret_value()
+        return self.database.security.seal(saved)
+
+    def save_credential(self, execution: GuestExecution, credential: GuestCredential) -> None:
+        execution.incarnation = credential.incarnation
+        execution.token_hash = hashlib.sha256(credential.token.get_secret_value().encode()).hexdigest()
+        execution.credential = self._sealed_credential(credential)
+        execution.expires_at = credential.expires_at
+
+    @staticmethod
+    def fresh_incarnation(execution_id: str, root_id: str, operation_id: str,
+                          profile: WorkspaceProfile | None) -> GuestCredential:
+        return GuestCredential(
+            execution_id=execution_id, root_id=root_id, model_operation_id=operation_id, profile=profile,
+            incarnation=new_id(), token=SecretStr(secrets.token_urlsafe(32)),
+            expires_at=(datetime.now(UTC) + TOKEN_LIFETIME).isoformat(),
+        )
+
     async def start(
         self, scope: RunScope, workspace: WorkspaceRef, *, messages: list[ModelMessage],
+        profile: WorkspaceProfile | None = None, resume: PreparedTurn | None = None, objects: ObjectStore | None = None,
     ) -> GuestCredential:
         """Called by the trusted launcher after recording the session computer.
 
         A repeated launch recovers its original credential. It never replaces
         an expired/retired incarnation or silently resets the run frontier.
         """
-        if scope.guest is not None:
+        if scope.guest is not None or (profile is not None and (profile not in SUPPORTED_GUEST_PROFILES or workspace.provider != "lambda")):
             raise GuestAccessDenied()
         encoded_messages = ModelMessagesTypeAdapter.dump_json(messages)
         if not messages or len(encoded_messages) > MAX_CONTEXT_BYTES:
+            raise GuestOperationConflict()
+        if resume is not None and (profile != ORDINARY_CHAT_PROFILE or resume.scope != scope):
+            raise GuestAccessDenied()
+        seals = None
+        if resume is not None:
+            if objects is None:
+                raise GuestAccessDenied()
+            seals = await verify_resume(self.database, objects, resume)
+        decisions = HumanDecisions.load(resume) if resume is not None else None
+        if decisions is not None and (not decisions.approved or messages != decisions.conversation.messages):
             raise GuestOperationConflict()
         encoded_workspace = TypeAdapter(WorkspaceRef).dump_json(workspace).decode()
         async with self.database.sessions.begin() as db:
@@ -109,6 +185,12 @@ class GuestExecutions:
                 or TypeAdapter(WorkspaceRef).validate_json(session.workspace) != workspace
             ):
                 raise GuestAccessDenied()
+            if resume is not None:
+                # A trusted launcher still cannot create a decision that the user's
+                # actual admission did not save. Never accept decisions from the VM.
+                turn = await db.get(Turn, scope.turn_id)
+                if turn is None or (turn.preparation, turn.deferred_results) != seals:
+                    raise GuestAccessDenied()
             previous = await db.scalar(select(GuestExecution).where(GuestExecution.turn_id == scope.turn_id))
             if previous is not None:
                 if (
@@ -118,40 +200,92 @@ class GuestExecutions:
                 ):
                     raise GuestAccessDenied()
                 credential = GuestCredential.model_validate_json(self.database.security.unseal(previous.credential))
-                if credential.incarnation != previous.incarnation:
+                if credential.incarnation != previous.incarnation or credential.profile != profile:
                     raise GuestAccessDenied()
                 initial = await db.get(GuestOperation, credential.model_operation_id)
-                if initial is None or initial.arguments is None or input_fingerprint(
-                    ModelMessagesTypeAdapter.validate_json(self.database.security.unseal(initial.arguments)),
-                ) != input_fingerprint(messages):
+                if initial is None or initial.arguments is None or (initial.kind == 'resume') != (resume is not None):
+                    raise GuestOperationConflict()
+                initial_data = self.database.security.unseal(initial.arguments)
+                if resume is not None:
+                    if TypeAdapter(PreparedTurn).validate_json(initial_data) != resume:
+                        raise GuestOperationConflict()
+                elif input_fingerprint(ModelMessagesTypeAdapter.validate_json(initial_data)) != input_fingerprint(messages):
                     raise GuestOperationConflict()
                 return credential
             execution_id, root_id, operation_id = new_id(), new_id(), new_id()
-            token = secrets.token_urlsafe(32)
-            credential = GuestCredential(
-                execution_id=execution_id, incarnation=new_id(), token=SecretStr(token),
-                expires_at=(datetime.now(UTC) + TOKEN_LIFETIME).isoformat(),
-                root_id=root_id, model_operation_id=operation_id,
-            )
-            # SecretStr's ordinary JSON serializer intentionally masks values.
-            # The only plaintext serialization is directly into server encryption.
-            saved = credential.model_dump(mode="json")
-            saved["token"] = token
-            db.add(GuestExecution(
+            credential = self.fresh_incarnation(execution_id, root_id, operation_id, profile)
+            execution = GuestExecution(
                 id=execution_id, turn_id=scope.turn_id, session_id=scope.session_id,
-                incarnation=credential.incarnation, token_hash=hashlib.sha256(token.encode()).hexdigest(),
-                credential=self.database.security.seal(saved),
                 scope=self.database.security.seal(TypeAdapter(RunScope).dump_json(scope)),
-                workspace=encoded_workspace, expires_at=credential.expires_at, protocol=GUEST_PROTOCOL,
-            ))
+                workspace=encoded_workspace, protocol=GUEST_PROTOCOL,
+            )
+            self.save_credential(execution, credential)
+            db.add(execution)
             await db.flush()
             db.add(GuestRun(id=root_id, execution_id=execution_id, depth=0, head_id=operation_id))
             await db.flush()
             db.add(GuestOperation(
-                id=operation_id, run_id=root_id, slot="model", kind="model", name=scope.model,
-                arguments=self.database.security.seal(encoded_messages),
+                id=operation_id, run_id=root_id, slot="model", kind="resume" if resume is not None else "model",
+                name=scope.model, arguments=self.database.security.seal(
+                    TypeAdapter(PreparedTurn).dump_json(resume) if resume is not None else encoded_messages),
             ))
+            if decisions is not None:
+                for call in decisions.approved.values():
+                    raw = call.args_as_dict()
+                    db.add(GuestOperation(id=new_id(), run_id=root_id, parent_id=operation_id, slot=call.tool_call_id,
+                                          kind='tool', name=call.tool_name, arguments=self.database.security.seal(raw),
+                                          fingerprint=effect_fingerprint(call.tool_name, raw)))
             return credential
+
+    async def renew(self, scope: RunScope) -> GuestCredential:
+        """Extend a live incarnation without changing its history or token.
+
+        Only the trusted lifecycle owner calls this method. Expired, stopped or
+        replaced incarnations cannot revive themselves. Keeping the token during
+        the incarnation makes a lost bootstrap-refresh reply safe to reconcile.
+        """
+        binding = scope.guest
+        if binding is None:
+            raise GuestAccessDenied()
+        async with self.database.sessions.begin() as db:
+            await self.database.fence_scope(db, scope)
+            execution = await db.get(GuestExecution, binding.execution_id)
+            if execution is None:
+                raise GuestAccessDenied()
+            credential = GuestCredential.model_validate_json(self.database.security.unseal(execution.credential))
+            if credential.execution_id != execution.id or credential.incarnation != binding.incarnation:
+                raise GuestAccessDenied()
+            credential = credential.model_copy(update={
+                "expires_at": (datetime.now(UTC) + TOKEN_LIFETIME).isoformat(),
+            })
+            execution.expires_at = credential.expires_at
+            execution.credential = self._sealed_credential(credential)
+            return credential
+
+    async def bootstrap_decisions(self, scope: RunScope) -> tuple[str, ...]:
+        """Recover the original workflow input even after its worker was lost."""
+        async with self.database.sessions() as db:
+            await self.database.authorize_scope(scope, db=db)
+            assert scope.guest is not None
+            op = await db.get(GuestOperation, scope.guest.operation_id)
+            if op is None or op.parent_id or not op.arguments:
+                raise GuestOperationConflict()
+            if op.kind == "model":
+                return ()
+            if op.kind != "resume":
+                raise GuestOperationConflict()
+            resume = TypeAdapter(PreparedTurn).validate_json(self.database.security.unseal(op.arguments))
+            return tuple(HumanDecisions.load(resume).approved)
+
+    async def workspace(self, scope: RunScope) -> WorkspaceRef:
+        async with self.database.sessions() as db:
+            await self.database.authorize_scope(scope, db=db)
+            if scope.guest is None:
+                raise GuestAccessDenied()
+            execution = await db.get(GuestExecution, scope.guest.execution_id)
+            if execution is None:
+                raise GuestAccessDenied()
+            return TypeAdapter(WorkspaceRef).validate_json(execution.workspace)
 
     async def resolve(self, execution_id: str, token: str, operation_id: str) -> RunScope:
         """Authenticate and recover the original scope; never accept guest deps."""
@@ -179,8 +313,11 @@ class GuestExecutions:
         execution = await db.get(GuestExecution, binding.execution_id)
         operation = await db.get(GuestOperation, binding.operation_id)
         run = await db.get(GuestRun, operation.run_id) if operation is not None else None
+        session = await db.get(Session, scope.session_id)
         if (
             execution is None or operation is None or run is None
+            or session is None or session.workspace_scope != scope.workspace_key
+            or not session.workspace or json.loads(session.workspace) != json.loads(execution.workspace)
             or execution.turn_id != scope.turn_id or execution.session_id != scope.session_id
             or execution.incarnation != binding.incarnation or execution.retired_at is not None
             or execution.expires_at <= now() or execution.protocol != GUEST_PROTOCOL
@@ -191,7 +328,7 @@ class GuestExecutions:
             raise GuestAccessDenied()
         return operation
 
-    async def retire(self, scope: RunScope) -> None:
+    async def retire(self, scope: RunScope) -> WorkspaceRef:
         """Persist revocation before terminating the guest; no permission to restart."""
         if scope.guest is None:
             raise GuestAccessDenied()
@@ -210,6 +347,11 @@ class GuestExecutions:
                 GuestExecution.id == scope.guest.execution_id,
                 GuestExecution.incarnation == scope.guest.incarnation,
             ).values(retired_at=now()))
+            await db.execute(update(GuestNamespace).where(
+                GuestNamespace.execution_id == scope.guest.execution_id,
+                GuestNamespace.retired_at.is_(None),
+            ).values(retired_at=now()))
+            return TypeAdapter(WorkspaceRef).validate_json(execution.workspace)
 
     async def bind_model(self, scope: RunScope, fingerprint: str) -> str:
         """Bind one already-issued model operation to its materialized request.
@@ -238,6 +380,14 @@ class GuestExecutions:
             operation.fingerprint = fingerprint
         return f"guest/{scope.turn_id}/{operation.run_id}/{operation.id}"
 
+    async def workspace_profile(self, scope: RunScope) -> WorkspaceProfile | None:
+        async with self.database.sessions() as db:
+            await self.database.authorize_scope(scope, db=db)
+            assert scope.guest is not None
+            execution = await db.get(GuestExecution, scope.guest.execution_id)
+            assert execution is not None
+            return GuestCredential.model_validate_json(self.database.security.unseal(execution.credential)).profile
+
     async def tool(self, scope: RunScope) -> tuple[GuestOperationRef, dict[str, Any]]:
         """Return recorded model-selected arguments, not guest-supplied arguments."""
         async with self.database.sessions.begin() as db:
@@ -249,6 +399,67 @@ class GuestExecutions:
             if effect_fingerprint(operation.name, arguments) != operation.fingerprint:
                 raise GuestOperationConflict()
             return operation_ref(operation), arguments
+
+    async def selected_call(
+        self, parent: RunScope, objects: ObjectStore, call_id: str, *, kind: Literal["tool", "helper"],
+    ) -> tuple[RunScope, GuestOperationRef, GuestModelResult]:
+        result = await self.result(parent, objects)
+        call = next((item for item in result.calls if item.kind == kind and item.tool_call_id == call_id), None) if result else None
+        if parent.guest is None or call is None or result is None:
+            raise GuestOperationConflict()
+        if await self.workspace_profile(parent) == ORDINARY_CHAT_PROFILE:
+            # A guest must not reorder a side effect past an earlier SDK barrier.
+            # The ordinary guest deliberately runs the whole batch in model order.
+            ordered = MODEL_RESPONSE.validate_json(result.response).tool_calls
+            prior = set()
+            for item in ordered:
+                if item.tool_call_id == call_id:
+                    break
+                prior.add(item.tool_call_id)
+            else:
+                raise GuestOperationConflict()
+            if prior:
+                async with self.database.sessions() as db:
+                    incomplete = await db.scalar(select(GuestOperation.id).where(
+                        GuestOperation.parent_id == parent.guest.operation_id, GuestOperation.slot.in_(prior),
+                        GuestOperation.result_object.is_(None),
+                    ).limit(1))
+                    if incomplete is not None:
+                        raise GuestOperationConflict()
+        return replace(parent, guest=replace(parent.guest, operation_id=call.id)), call, result
+
+    async def tool_result(self, scope: RunScope, objects: ObjectStore) -> GuestToolReceipt | None:
+        async with self.database.sessions() as db:
+            await self.database.authorize_scope(scope, db=db)
+            operation = await self.authorize(db, scope)
+            if operation.kind != "tool":
+                raise GuestOperationConflict()
+            ref, name, slot = operation.result_object, operation.name, operation.slot
+        if ref is None:
+            return None
+        part = GuestToolReceipt.decode(await objects.get(ref), name, slot)
+        await self.database.authorize_scope(scope)
+        return part
+
+    async def retain_tool_result(self, scope: RunScope, objects: ObjectStore, receipt: GuestToolReceipt) -> GuestToolReceipt:
+        part = receipt.returned
+        encoded = receipt.encode()
+        if len(encoded) > MAX_CONTEXT_BYTES:
+            raise GuestOperationConflict()
+        reference = await objects.put(encoded)
+        async with self.database.sessions.begin() as db:
+            await self.database.fence_scope(db, scope)
+            op = await self.authorize(db, scope)
+            if op.kind != "tool" or (op.name, op.slot) != (part.tool_name, part.tool_call_id):
+                raise GuestOperationConflict()
+            # Concurrent reads may observe different bytes. The first durable
+            # observation wins; retrieval and successors use exactly those bytes.
+            if op.result_object is None:
+                op.result_object = reference
+            accepted, op_name, op_slot = op.result_object, op.name, op.slot
+        result = receipt if accepted == reference else GuestToolReceipt.decode(await objects.get(accepted), op_name, op_slot)
+        await self.database.authorize_scope(scope)
+        return result
 
     async def model_input(self, scope: RunScope) -> tuple[list[ModelMessage], int]:
         """Build requests from accepted state, never a guest-proposed transcript."""
@@ -354,7 +565,27 @@ class GuestExecutions:
         response = MODEL_RESPONSE.validate_json(await objects.get(reference))
         return GuestModelResult(response=MODEL_RESPONSE.dump_json(response).decode(), calls=calls)
 
-    async def next_model(self, scope: RunScope, objects: ObjectStore) -> GuestOperationRef:
+    async def call_receipts(self, calls: Sequence[GuestOperationRef], objects: ObjectStore) -> tuple[dict[str, str], dict[str, GuestToolReceipt]]:
+        references: dict[str, str] = {}
+        async with self.database.sessions() as db:
+            for call in calls:
+                row = await db.get(GuestOperation, call.id)
+                if row is None or row.result_object is None:
+                    raise GuestOperationConflict()
+                references[call.id] = row.result_object
+        returned = {}
+        for call in calls:
+            if call.tool_call_id is None:
+                raise GuestOperationConflict()
+            returned[call.tool_call_id] = GuestToolReceipt.decode(
+                await objects.get(references[call.id]), call.name, call.tool_call_id,
+            )
+        return references, returned
+
+    async def next_model(
+        self, scope: RunScope, objects: ObjectStore, *,
+        prepare_guidance: Callable[[str, str], Awaitable[SteeringInput]] | None = None,
+    ) -> GuestOperationRef:
         """Issue one successor after every model-selected call has a saved result."""
         if scope.guest is None:
             raise GuestAccessDenied()
@@ -363,27 +594,24 @@ class GuestExecutions:
         result = await self.result(scope, objects)
         if result is None or not result.calls:
             raise GuestOperationConflict()
-        messages, _ = await self.model_input(scope)
-        references: dict[str, str] = {}
-        async with self.database.sessions() as db:
-            for call in result.calls:
-                row = await db.get(GuestOperation, call.id)
-                if row is None or row.result_object is None:
-                    raise GuestOperationConflict()
-                references[call.id] = row.result_object
-        returned = {
-            call.tool_call_id: TOOL_RESULT.validate_json(await objects.get(references[call.id]))
-            for call in result.calls
-        }
-        if any(
-            returned[call.tool_call_id].tool_call_id != call.tool_call_id
-            or returned[call.tool_call_id].tool_name != call.name for call in result.calls
-        ):
-            raise GuestOperationConflict()
+        messages, depth = await self.model_input(scope)
+        references, returned = await self.call_receipts(result.calls, objects)
         response = MODEL_RESPONSE.validate_json(result.response)
-        messages += [response, ModelRequest(parts=[
-            returned[part.tool_call_id] for part in response.parts if isinstance(part, ToolCallPart)
-        ], instructions=messages[-1].instructions if isinstance(messages[-1], ModelRequest) else None)]
+        messages += [response, ModelRequest(
+            parts=assemble_tool_parts(returned[call.tool_call_id] for call in response.tool_calls),
+            instructions=messages[-1].instructions if isinstance(messages[-1], ModelRequest) else None,
+        )]
+        guidance = []
+        if prepare_guidance is not None and depth == 0:
+            async with self.database.sessions() as db:
+                pending = list(await db.scalars(select(Turn.id).where(
+                    Turn.parent_turn == scope.turn_id, Turn.status.in_(("steering", "signal_sent")),
+                ).order_by(self.database.guidance_order().asc().nulls_first(), Turn.created_at, Turn.id)))
+            for turn_id in pending:
+                value = await prepare_guidance(scope.turn_id, turn_id)
+                if value.turn_id != turn_id:
+                    raise GuestOperationConflict()
+                guidance.append(value)
         encoded = ModelMessagesTypeAdapter.dump_json(messages)
         if len(encoded) > MAX_CONTEXT_BYTES:
             raise GuestOperationConflict()
@@ -394,22 +622,27 @@ class GuestExecutions:
                 call = await db.get(GuestOperation, identity)
                 if call is None or call.parent_id != previous.id or call.result_object != reference:
                     raise GuestOperationConflict()
-            existing = await db.scalar(select(GuestOperation).where(
-                GuestOperation.run_id == previous.run_id, GuestOperation.parent_id == previous.id,
-                GuestOperation.slot == "model", GuestOperation.kind == "model",
-            ))
+            existing = await self.successor(db, previous)
             if existing is not None:
                 return operation_ref(existing)
             run = await db.get(GuestRun, previous.run_id)
             if run is None or run.head_id != previous.id:
                 raise GuestOperationConflict()
-            successor = GuestOperation(
-                id=new_id(), run_id=run.id, parent_id=previous.id, slot="model", kind="model", name=scope.model,
-                arguments=self.database.security.seal(encoded),
-            )
-            db.add(successor)
-            run.head_id = successor.id
-            return operation_ref(successor)
+            successor_id = new_id()
+            for value in guidance:
+                turn = await db.get(Turn, value.turn_id)
+                if (turn is None or turn.parent_turn != scope.turn_id or turn.session_id != scope.session_id
+                        or turn.actor_id != scope.actor_id or turn.model != scope.model
+                        or turn.status not in ("steering", "signal_sent")):
+                    raise GuestOperationConflict()
+                messages.append(guidance_request(value, scope.turn_id))
+                candidate = ModelMessagesTypeAdapter.dump_json(messages)
+                if len(candidate) > MAX_CONTEXT_BYTES:
+                    # Preserve this and later inputs as follow-ups; never acknowledge input we could not include.
+                    break
+                encoded = candidate
+                self.database.mark_steering_accepted(turn, successor_id)
+            return self.append_model(db, run, previous, identity=successor_id, name=scope.model, messages=encoded)
 
     async def helper(self, scope: RunScope) -> tuple[str, GuestOperationRef]:
         """Bind a synchronous child to a retained parent delegation, exactly once."""
@@ -432,6 +665,13 @@ class GuestExecutions:
             if child is None:
                 if parent.depth >= MAX_DEPTH:
                     raise GuestOperationConflict()
+                selected_by = await db.get(GuestOperation, operation.parent_id)
+                if selected_by is None or selected_by.kind != "model" or selected_by.arguments is None:
+                    raise GuestOperationConflict()
+                history = ModelMessagesTypeAdapter.validate_json(self.database.security.unseal(selected_by.arguments))
+                owner = history_input_identity(history, scope.turn_id)
+                await self.database.authorize_scope(scope, input_id=owner, db=db)
+                prompt = identified_prompt(task, owner, scope.turn_id) if owner != scope.turn_id else task
                 child = GuestRun(
                     id=new_id(), execution_id=parent.execution_id, parent_operation_id=operation.id,
                     depth=parent.depth + 1, head_id=new_id(),
@@ -441,7 +681,7 @@ class GuestExecutions:
                 db.add(GuestOperation(
                     id=child.head_id, run_id=child.id, slot="model", kind="model", name=scope.model,
                     arguments=self.database.security.seal(ModelMessagesTypeAdapter.dump_json([
-                        ModelRequest(parts=[UserPromptPart(task)]),
+                        ModelRequest(parts=[UserPromptPart(prompt)]),
                     ])),
                 ))
                 await db.flush()
@@ -479,12 +719,57 @@ class GuestExecutions:
             parent.result_object = reference
         return response.text
 
+    async def root_ready(self, scope: RunScope) -> bool:
+        """Cheap hint for polling; only completed() can verify a terminal answer."""
+        async with self.database.sessions() as db:
+            await self.database.authorize_scope(scope, db=db)
+            assert scope.guest is not None
+            call = aliased(GuestOperation)
+            batch = select(call.id).where(
+                call.parent_id == GuestOperation.id, call.kind.in_(("tool", "helper")),
+            )
+            # A batch of settled tools may be waiting for a human. A normal
+            # tool batch can also satisfy this hint briefly before it advances;
+            # only the protected worker receipt and completed() may settle it.
+            possible_terminal = ~batch.exists() | (
+                batch.where(call.kind == "tool").exists()
+                & ~batch.where(call.result_object.is_(None)).exists()
+            )
+            return await db.scalar(select(GuestOperation.id).join(
+                GuestRun, GuestRun.head_id == GuestOperation.id,
+            ).where(GuestRun.execution_id == scope.guest.execution_id, GuestRun.parent_operation_id == "",
+                    GuestOperation.result_object.is_not(None), possible_terminal)) is not None
+
     async def completed(self, scope: RunScope, objects: ObjectStore) -> CompletedTurn:
-        response = terminal_response(await self.result(scope, objects))
-        assert response.text is not None  # Validated by terminal_response.
-        if scope.guest is None:
+        result = await self.result(scope, objects)
+        if result is None or scope.guest is None:
             raise GuestOperationConflict()
         messages, _ = await self.model_input(scope)
+        pending = None
+        if result.calls:
+            if await self.workspace_profile(scope) != ORDINARY_CHAT_PROFILE:
+                raise GuestOperationConflict()
+            response = MODEL_RESPONSE.validate_json(result.response)
+            _, returned = await self.call_receipts(result.calls, objects)
+            pending = DeferredToolRequests()
+            settled = []
+            for call in response.tool_calls:
+                receipt = returned[call.tool_call_id]
+                if receipt.deferred is None:
+                    settled.append(receipt)
+                    continue
+                collection = pending.calls if receipt.deferred.disposition == 'external' else pending.approvals
+                collection.append(call)
+                if receipt.deferred.metadata is not None:
+                    pending.metadata[call.tool_call_id] = receipt.deferred.metadata
+            if not (pending.calls or pending.approvals):
+                raise GuestOperationConflict()
+            messages.append(response)
+            if settled:
+                messages.append(ModelRequest(parts=assemble_tool_parts(settled)))
+        else:
+            response = terminal_response(result)
+            messages.append(response)
         async with self.database.sessions() as db:
             operation = await self.authorize(db, scope)
             run = await db.get(GuestRun, operation.run_id)
@@ -505,9 +790,10 @@ class GuestExecutions:
             usage.incr(MODEL_RESPONSE.validate_json(await objects.get(reference)).usage)
             usage.requests += 1
         conversation = Conversation(
-            messages=[*messages, response], usage=usage, conversation_id=scope.conversation_id,
+            messages=messages, usage=usage, conversation_id=scope.conversation_id, deferred_tool_requests=pending,
         )
         return CompletedTurn(
             scope=scope, conversation=ConversationTypeAdapter.dump_json(conversation).decode(),
-            output=response.text, workspace=workspace, usage=TypeAdapter(RunUsage).dump_python(usage, mode="json"),
+            output="" if pending else response.text or "", deferred=pending is not None,
+            workspace=workspace, usage=TypeAdapter(RunUsage).dump_python(usage, mode="json"),
         )

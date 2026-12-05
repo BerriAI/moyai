@@ -106,7 +106,8 @@ CHAT_SHARING_SCHEMA_VERSION = "2026-12-01-chat-sharing-v59"
 RECOVERY_RESULTS_SCHEMA_VERSION = "2026-12-03-recovery-results-v60"
 GUEST_EXECUTION_SCHEMA_VERSION = "2026-12-03-guest-execution-v61"
 GATEWAY_LOGIN_SCHEMA_VERSION = "2026-12-04-gateway-login-v62"
-PRODUCT_SCHEMA_VERSION = GATEWAY_LOGIN_SCHEMA_VERSION
+GUEST_NAMESPACE_SCHEMA_VERSION = "2026-12-04-guest-namespace-v63"
+PRODUCT_SCHEMA_VERSION = GUEST_NAMESPACE_SCHEMA_VERSION
 RECEIPTS = "moyai_app_schema_versions"
 GRANT_TABLE = "moyai_product_turn_authority"
 GRANT_TRIGGER = "moyai_product_grant_immutable"
@@ -245,6 +246,7 @@ MIGRATIONS = (
         "moyai_guest_executions", "moyai_guest_runs", "moyai_guest_operations",
     })),
     (GATEWAY_LOGIN_SCHEMA_VERSION, frozenset({"moyai_gateway_credentials"})),
+    (GUEST_NAMESPACE_SCHEMA_VERSION, frozenset({"moyai_guest_namespaces"})),
 )
 
 # Existing tables can gain reviewed plain nullable columns without changing

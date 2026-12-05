@@ -78,3 +78,36 @@ async def test_disconnect_keeps_one_owned_producer_and_reuses_result(runtime, ac
     result = await waiting
     assert result == await inference.request(scope)
     assert dispatches == 1
+
+
+async def test_guest_provider_receives_ordinary_private_instructions_and_only_executable_tools(runtime, actor, active, monkeypatch, tmp_path):
+    from pydantic_ai.messages import ModelRequest
+    from pydantic_ai.models.function import DeltaToolCall, FunctionModel
+    from pydantic_ai.workspaces import LocalWorkspaceBackend
+    from test_private_instructions import TEXT, save
+
+    from moyai.guest_model_step import request_workspace_model
+    from moyai.guest_workspace_tools import GuestWorkspaceTools
+
+    await save(runtime, actor)
+    _, scope, reference = await start(runtime, active, profile='workspace-tools-v1')
+    workspace = tmp_path / 'computer'
+    class BoundWorkspace(LocalWorkspaceBackend):
+        @property
+        def ref(self):
+            return reference
+    monkeypatch.setattr('moyai.guest_workspace_tools.backend', lambda *_: BoundWorkspace(workspace))
+    observed = []
+    async def provider(messages, info):
+        observed.append((messages, info))
+        yield {0: DeltaToolCall(name="shell", json_args='{"command":"touch should-not-exist"}', tool_call_id="c")}
+    runtime.models[scope.model] = FunctionModel(stream_function=provider)
+    inputs = [ModelRequest.user_text_prompt('Carry out my task.')]
+    response = await request_workspace_model(runtime, GuestWorkspaceTools(runtime), scope, 'workspace-tools-v1', inputs,
+                                             depth=0, run_id='trusted-root')
+    assert response.tool_calls and response.run_id is None and not (workspace/'should-not-exist').exists()
+    assert len(observed) == 1
+    messages, info = observed[0]
+    assert TEXT in str(messages) and TEXT not in str(inputs)
+    names = {tool.name for tool in info.function_tools}
+    assert names == {'read_file','write_file','edit_file','list_files','grep','shell','delegate_task'}

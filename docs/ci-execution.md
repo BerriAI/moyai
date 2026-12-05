@@ -49,7 +49,7 @@ python scripts/update_test_durations.py /tmp/native-test-results/native-tests-*/
 Replace `RUN_ID` with that run's numeric ID and use an empty download directory.
 The command reports the number of timings written. Commit the updated timing
 file so every shard uses the same data. The checked-in timings were refreshed
-from all six shards of public CI run `45544458484`; they are scheduling estimates,
+from all twelve shards of public CI run `46724219793`; they are scheduling estimates,
 not performance thresholds.
 
 ## Docker startup

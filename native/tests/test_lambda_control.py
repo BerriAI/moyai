@@ -1,7 +1,9 @@
 import asyncio
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from pydantic_ai.workspaces import WorkspaceRef, WorkspaceUnavailableError
 
@@ -167,3 +169,71 @@ async def test_invalid_image_transport_cannot_request_a_proxy_token(port):
     with pytest.raises(ValueError, match="transport port"):
         await vm.request("/health", {})
     assert control.aws.await_count == 1
+
+
+@pytest.mark.parametrize("role_source", ["settings", "provider"])
+async def test_protected_workspace_rejects_execution_roles_before_initialization(monkeypatch, role_source):
+    control = LambdaControl(settings(**(
+        {"lambda_execution_role_arn": "arn:aws:iam::123456789012:role/test"}
+        if role_source == "settings" else {}
+    )))
+    control.write = AsyncMock()
+    control.aws = AsyncMock(return_value={
+        "microvmId": "created", **({"executionRoleArn": "provider-role"} if role_source == "provider" else {}),
+    })
+    monkeypatch.setattr(LambdaVM, "running", AsyncMock())
+    monkeypatch.setattr(LambdaVM, "request", AsyncMock(return_value={
+        "bootstrapped": True, "protected_agent": True,
+    }))
+    initialize = AsyncMock()
+    monkeypatch.setattr(LambdaVM, "job", initialize)
+    with pytest.raises(ValueError, match="must not receive an AWS execution role"):
+        await control.create("session:first-turn")
+    initialize.assert_not_awaited()
+
+
+async def test_expanded_os_capabilities_refuse_vm_role_before_launch():
+    control = LambdaControl(settings(lambda_execution_role_arn="test-role"))
+    control.write = AsyncMock()
+    control.aws = AsyncMock(return_value={"additionalOsCapabilities": ["ALL"]})
+    with pytest.raises(ValueError, match="must not receive an AWS execution role"):
+        await control.create("protected-workspace")
+    control.aws.assert_awaited_once_with(
+        "lambda-microvms", "get_microvm_image_version",
+        imageIdentifier=control.settings.lambda_image, imageVersion=control.settings.lambda_image_version,
+    )
+
+
+async def test_new_observer_recovers_existing_vm_transport_credential(monkeypatch):
+    control = LambdaControl(settings())
+    control.image_port = AsyncMock(return_value=8080)
+    control.read = AsyncMock(return_value={"token": "saved-token-" + "a" * 32})
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        return httpx.Response(200, json={"bootstrapped": True})
+
+    client_type = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx, "AsyncClient", lambda **kwargs: client_type(**kwargs, transport=httpx.MockTransport(handle)),
+    )
+    vm = LambdaVM(control, {
+        "microvmId": "existing", "endpoint": "test.lambda-microvm.us-east-1.on.aws",
+    })
+    vm.auth, vm.auth_until = "synthetic-aws-token", time.time() + 300
+    for _ in range(2):
+        assert await vm.request("/health", {}) == {"bootstrapped": True}
+    control.read.assert_awaited_once_with("installation/transports/existing.json")
+    assert all(request.headers["X-Moyai-Sandbox-Token"] == "saved-token-" + "a" * 32 for request in requests)
+
+
+async def test_transport_registry_access_failure_cannot_downgrade_authentication():
+    control = LambdaControl(settings())
+    control.image_port = AsyncMock(return_value=8080)
+    control.read = AsyncMock(side_effect=RuntimeError("S3 access denied"))
+    control.aws = AsyncMock()
+    vm = LambdaVM(control, {"microvmId": "existing"})
+    with pytest.raises(RuntimeError, match="S3 access denied"):
+        await vm.request("/command", {})
+    control.aws.assert_not_awaited()

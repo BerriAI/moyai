@@ -50,10 +50,9 @@ jobs:
   tests:
     name: Native tests (${{ matrix.shard }}/12)
     runs-on: ubuntu-latest
-    # Retain every test and the per-shard Postgres service. Cold schema/replay
-    # qualification exceeded 30 minutes even with twelve balanced shards.
-    # Keep enough time to finish and publish the diagnostic JUnit report.
-    timeout-minutes: 45
+    # Cold schema/replay shards can exceed 45 minutes on hosted runners.
+    # Leave room for variance and the complete diagnostic JUnit report.
+    timeout-minutes: 65
     strategy:
       fail-fast: false
       matrix:

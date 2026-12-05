@@ -75,6 +75,8 @@ def with_effect_result(tool: ToolDefinition) -> ToolDefinition:
 
 
 def effect_id(ctx: RunContext[RunScope], call: ToolCallPart) -> str:
+    if ctx.deps.guest is not None:
+        return ctx.deps.guest.operation_id
     return logical_effect_id(ctx.deps.turn_id, str(ctx.run_id), call.tool_call_id)
 
 
@@ -255,6 +257,10 @@ class EffectReceipts(AbstractCapability[RunScope]):
             reserved_args = (
                 to_jsonable_python(args) if (tool_def.metadata or {}).get(EFFECT_RESULTS_VERSION) else args
             )
+            if ctx.deps.guest is not None:
+                # The broker resumes the original model call. Its physical dispatcher
+                # independently validates normalized arguments with the installed tool.
+                reserved_args = call.args_as_dict()
             options = {"wire_arguments": True} if (tool_def.metadata or {}).get(EFFECT_RESULTS_VERSION) else {}
             try:
                 if tool_def.name == "shell" and (tool_def.metadata or {}).get(SHELL_RECOVERY_VERSION):

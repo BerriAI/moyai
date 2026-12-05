@@ -4,6 +4,17 @@ from temporalio.exceptions import ApplicationError
 
 PREPARATION_BLOCKED_TYPE = "ProductPreparationBlocked"
 MESSAGES = {
+    "guest_configuration_missing": (
+        "This chat requires a protected Lambda agent. Configure the guest broker and its authenticated "
+        "Temporal service before retrying. No central agent ran."
+    ),
+    "guest_profile_unavailable": (
+        "This Lambda installation does not support the full chat agent yet. "
+        "Your message is saved; no central agent ran."
+    ),
+    "guest_input_unsupported": (
+        "The Lambda guest cannot resume this input with its current protocol. Its saved history is preserved."
+    ),
     "workspace_checkpoint_missing": (
         "This conversation's computer expired without a current, verified checkpoint. "
         "Saved messages, approvals and downloads are retained. No action was replayed "

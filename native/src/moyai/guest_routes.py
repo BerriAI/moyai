@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+from functools import partial
 from typing import TYPE_CHECKING
 from uuid import UUID
 
@@ -16,10 +16,15 @@ from .guest_contracts import (
     GuestHelperResult,
     GuestHelperStart,
     GuestModelResult,
-    GuestOperationConflict,
     GuestOperationRef,
+    GuestToolCallInput,
+    GuestToolResult,
 )
+from .guest_execution import TOOL_RESULT
 from .guest_inference import GuestInference
+from .guest_resolution import GuestResumptions
+from .guest_workspace_tools import GuestWorkspaceTools
+from .steering import prepare_guidance
 
 if TYPE_CHECKING:
     from .runtime import Runtime
@@ -27,7 +32,9 @@ if TYPE_CHECKING:
 
 def guest_routes(runtime: Runtime) -> APIRouter:
     router = APIRouter(prefix=GUEST_ROUTE_PREFIX + "/{execution_id}/{operation_id}")
-    inference = GuestInference(runtime)
+    workspace = GuestWorkspaceTools(runtime)
+    inference = GuestInference(runtime, workspace=workspace)
+    resumptions = GuestResumptions(runtime, workspace)
     bearer = HTTPBearer(auto_error=False, scheme_name="GuestExecutionBearer")
 
     async def scope(
@@ -35,7 +42,7 @@ def guest_routes(runtime: Runtime) -> APIRouter:
         credential: HTTPAuthorizationCredentials | None = Depends(bearer),
     ) -> RunScope:
         if (
-            not runtime.settings.guest_execution_enabled or credential is None
+            not runtime.settings.guest_broker_enabled or credential is None
             or runtime.product_inference is None or runtime.product_inference.remote
         ):
             raise HTTPException(403, "Guest execution is unavailable.")
@@ -56,24 +63,44 @@ def guest_routes(runtime: Runtime) -> APIRouter:
     @router.post("/next", operation_id="advanceGuestModel")
     async def advance(admitted: RunScope = Depends(scope)) -> GuestOperationRef:
         try:
-            return await runtime.database.guests.next_model(admitted, runtime.objects)
+            return await runtime.database.guests.next_model(
+                admitted, runtime.objects, prepare_guidance=partial(prepare_guidance, runtime),
+            )
         except PermissionError:
             raise HTTPException(409, "The execution frontier has unresolved work.") from None
 
     @router.post("/helper", operation_id="startGuestHelper")
     async def helper(body: GuestHelperInput, admitted: RunScope = Depends(scope)) -> GuestHelperStart:
         try:
-            result = await runtime.database.guests.result(admitted, runtime.objects)
-            call = next((
-                call for call in result.calls if call.tool_call_id == body.tool_call_id and call.kind == "helper"
-            ), None) if result is not None else None
-            if call is None or admitted.guest is None:
-                raise GuestOperationConflict()
-            child_scope = replace(admitted, guest=replace(admitted.guest, operation_id=call.id))
+            child_scope, _, _ = await runtime.database.guests.selected_call(
+                admitted, runtime.objects, body.tool_call_id, kind="helper",
+            )
             task, operation = await runtime.database.guests.helper(child_scope)
             return GuestHelperStart(task=task, operation=operation)
         except PermissionError:
             raise HTTPException(409, "The helper is outside the accepted execution frontier.") from None
+
+    @router.post("/workspace-tool", operation_id="executeGuestWorkspaceTool")
+    async def workspace_tool(body: GuestToolCallInput, admitted: RunScope = Depends(scope)) -> GuestToolResult:
+        try:
+            part = await workspace.execute(admitted, body.tool_call_id)
+            return GuestToolResult(result=TOOL_RESULT.dump_json(part).decode())
+        except PermissionError:
+            raise HTTPException(409, "The workspace tool is outside the admitted execution.") from None
+
+    @router.post('/approved-tool', operation_id='executeGuestApprovedTool')
+    async def approved(body: GuestToolCallInput, admitted: RunScope = Depends(scope)) -> GuestOperationRef:
+        try:
+            return await resumptions.execute(admitted, body.tool_call_id)
+        except PermissionError:
+            raise HTTPException(409, 'The reviewed action could not be admitted.') from None
+
+    @router.post('/resolved-input', operation_id='finishGuestApprovedInput')
+    async def resolved(admitted: RunScope = Depends(scope)) -> GuestOperationRef:
+        try:
+            return await resumptions.finish(admitted)
+        except PermissionError:
+            raise HTTPException(409, 'The reviewed actions have unresolved work.') from None
 
     @router.post("/helper-result", operation_id="finishGuestHelper")
     async def helper_result(admitted: RunScope = Depends(scope)) -> GuestHelperResult:

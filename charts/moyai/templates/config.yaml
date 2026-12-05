@@ -50,6 +50,10 @@ apiVersion: v1
 kind: ConfigMap
 metadata:
   name: {{ $name }}-config
+  {{- if and (eq .Values.application.mode "externalFleets") .Values.lambdaGuest.supervisorSecret }}
+  annotations:
+    moyai.ai/lambda-guest-supervisor-secret: {{ .Values.lambdaGuest.supervisorSecret | quote }}
+  {{- end }}
 data:
   {{- range $key, $value := include "moyai.applicationEnv" . | fromJson }}
   {{ $key }}: {{ $value | toString | quote }}

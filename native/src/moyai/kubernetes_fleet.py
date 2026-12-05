@@ -38,7 +38,13 @@ def qualification(role: str) -> dict:
     require_startable(config)
     versions = check_runtime_dependencies()
     settings = cast(Settings, cast(type[BaseSettings], Settings)(_env_file=None))
+    native = config.native_settings()
+    guest = {}
+    if native.uses_guest_agent(native.sandbox_provider) and native.guest_broker_enabled:
+        from .guest_supervisor import qualify_guest_role
+        guest["guest_profile"] = qualify_guest_role(native, role)
     return {
+        **guest,
         "capabilities": capabilities(config),
         "contract": {
             "schema": SCHEMA_REVISION,
