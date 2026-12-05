@@ -94,13 +94,10 @@ class ComputerControlResult(BaseModel):
 
 
 async def authorize(runtime: Runtime, session_id: str, user: User) -> Session:
-    if runtime.settings.product_mode == "existing" and runtime.product_identity is None:
-        raise HTTPException(503, "Canonical product authority is unavailable.")
     current_user = await runtime.database.user(user.id)
     if current_user.auth_version != user.auth_version:
         raise HTTPException(401, "Your session expired.")
-    if runtime.product_identity is not None:
-        await runtime.product_identity.require_current(getattr(user, "product_grant", None))
+    await runtime.product_identity.require_current(getattr(user, "product_grant", None))
     async with runtime.database.sessions() as db:
         session = await runtime.database.allowed_session(db, session_id, user)
         active = await db.get(Turn, session.active_turn) if session.active_turn else None

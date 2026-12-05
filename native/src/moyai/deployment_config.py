@@ -269,7 +269,6 @@ def configuration(environment: Mapping[str, str], state: dict | None, *, role: s
         authority.update(state["secrets"])
     authority.update(
         MOYAI_CORE="pydantic",
-        MOYAI_PRODUCT_MODE="existing",
         MOYAI_RUNTIME_ROLE=role,
         MOYAI_NATIVE_SCHEMA_MODE="verify",
         MOYAI_DATABASE_INITIALIZE="false",

@@ -162,13 +162,6 @@ def test_raw_bound_commands_cannot_ignore_a_receipt_when_flag_is_omitted(tmp_pat
         load_entrypoint_config(environment, operation=command)
 
 
-def test_runtime_requires_explicit_existing_configuration(environment):
-    from moyai.runtime import Runtime
-    configured = load_product_config(environment)
-    with pytest.raises(ValueError, match="explicit ProductConfig"):
-        Runtime(configured.native_settings())
-
-
 async def test_identity_failure_precedes_resource_start_and_admission(environment, monkeypatch):
     from temporalio.client import Client
 

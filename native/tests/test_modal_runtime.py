@@ -11,7 +11,6 @@ from modal.config import config
 from pydantic import ValidationError
 
 from moyai.modal_runtime import configure_modal_runtime
-from moyai.runtime import Runtime
 from moyai.settings import Settings
 
 
@@ -22,21 +21,6 @@ def isolated_environment(monkeypatch):
     monkeypatch.setattr(os, "environ", os.environ.copy())
     monkeypatch.delenv("MOYAI_MODAL_RUNTIME", raising=False)
     monkeypatch.delenv("MODAL_FUNCTION_RUNTIME", raising=False)
-
-
-@pytest.mark.parametrize("name", ["MOYAI_MODAL_RUNTIME", "MODAL_FUNCTION_RUNTIME"])
-@pytest.mark.parametrize("selected", ["vm", "gvisor"])
-async def test_application_initializes_sdk_before_agent_or_recovery(tmp_path, monkeypatch, name, selected):
-    monkeypatch.setenv(name, selected)
-    settings = Settings(_env_file=None, data_dir=tmp_path)
-    runtime = Runtime(settings)
-    try:
-        assert settings.modal_runtime == selected
-        assert config.get("function_runtime") == selected
-        # Identical configuration in another Runtime is harmless.
-        configure_modal_runtime(settings)
-    finally:
-        await runtime.close()
 
 
 @pytest.mark.parametrize("selected", ["vm", "gvisor"])

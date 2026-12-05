@@ -57,8 +57,6 @@ async def execute(
         operation = DrainOperation(command)
     except ValueError:
         raise ProductDrainError("Unsupported native maintenance command.") from None
-    if config.product_mode != "existing":
-        raise ProductDrainError("Native maintenance requires existing-product configuration.")
     identity = config.expected_temporal_namespace_id
     if operation == DrainOperation.RESUME and config.installation is not None and (
         identity is not None or installation is not None

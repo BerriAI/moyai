@@ -46,8 +46,6 @@ async def run(apply: bool):
     from .runtime import Runtime
 
     config = load_entrypoint_config(dict(os.environ), operation="verify")
-    if config.product_mode != "existing":
-        raise RuntimeError("Configure the existing product environment before reviewing or applying repairs.")
     await verify_installation_identity(config)
     runtime = Runtime(config.native_settings(), product_config=config)
     try:

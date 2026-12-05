@@ -30,7 +30,6 @@ if TYPE_CHECKING:
 CORE_IDENTITY = "pydantic-v1"
 NATIVE_KEY_FORMAT = "sha256-text-fernet-v1"
 NATIVE_OBJECT_FORMAT = "fernet-hmac-sha256-v1"
-ProductMode = Literal["standalone", "existing"]
 Role = Literal["standalone", "api", "coordinator", "broker", "worker"]
 
 
@@ -95,7 +94,6 @@ def _source_settings(environment: Mapping[str, str]) -> SourceSettings:
 class ProductConfig:
     """Construct with load_product_config(); contains no readiness assertion."""
 
-    product_mode: ProductMode
     role: Role
     database_url: str = field(repr=False)
     product_schema: str | None
@@ -151,7 +149,6 @@ class ProductConfig:
         config inputs for the product storage adapter.
         """
         result: dict[str, Any] = {
-            "product_mode": self.product_mode,
             "database_url": self.database_url,
             "database_schema": self.native_schema or "",
             "native_schema_mode": self.native_schema_mode,
@@ -326,7 +323,7 @@ def load_product_config(
     if prefix == old_prefix or prefix.startswith(old_prefix + "/") or old_prefix.startswith(prefix + "/"):
         raise ProductConfigurationError("Native and product object prefixes must be separate.")
     return ProductConfig(
-        product_mode="existing", role=role,  # type: ignore[arg-type]
+        role=role,  # type: ignore[arg-type]
         database_url=database_url, product_schema=product_schema, native_schema=native_schema,
         native_schema_mode="verify", native_encryption_key=SecretStr(native_key),
         native_task_queue=queue, native_key_format=NATIVE_KEY_FORMAT,

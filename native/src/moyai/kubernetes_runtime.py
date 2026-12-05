@@ -56,7 +56,7 @@ def serve(role: str) -> None:
     close_ingress()
     try:
         config = load_entrypoint_config(dict(os.environ), operation="serve", role=role)
-        if config.installation is None or config.product_mode != "existing":
+        if config.installation is None:
             raise InstallationError("Use the initialized split installation and its exact image revision.")
         wait_for(DEPENDENCIES[role])
         start_product(config, host="0.0.0.0", port=PORTS[role])

@@ -58,10 +58,7 @@ async def verify_installation_identity(config: ProductConfig) -> None:
     if identity is None:
         return
     settings = _settings(config)
-    timeout = (
-        config.legacy_settings().temporal_startup_timeout_seconds
-        if config.product_mode == "existing" else 60
-    )
+    timeout = config.legacy_settings().temporal_startup_timeout_seconds
     try:
         async with asyncio.timeout(timeout):
             client = await Client.connect(
@@ -90,8 +87,7 @@ def create_application(
 
     runtime = _runtime(config)
     lifecycle = (
-        ProductRoleLifecycle(runtime)
-        if config.product_mode == "existing" and config.role != "standalone" else None
+        ProductRoleLifecycle(runtime) if config.role != "standalone" else None
     )
     app = create_app(runtime, run_dispatcher=plan.run_dispatcher and lifecycle is None)
     app.state.product_lifecycle = lifecycle
@@ -104,8 +100,7 @@ def create_application(
     @asynccontextmanager
     async def lifespan(application: FastAPI):
         try:
-            if config.product_mode == "existing":
-                await asyncio.to_thread(verify_product_schema, config)
+            await asyncio.to_thread(verify_product_schema, config)
             await runtime.start()
             async with AsyncExitStack() as stack:
                 if lifecycle is not None:
@@ -166,8 +161,8 @@ async def serve_worker(config: ProductConfig) -> None:
 
 async def prepare_native_schema(config: ProductConfig, *, apply: bool) -> dict[str, str]:
     """Explicit migration/verification; never starts a Runtime or an agent."""
-    if config.product_mode != "existing" or not config.native_schema or not config.product_schema:
-        raise ProductDeploymentError("Native schema commands require explicit existing-product schemas.")
+    if not config.native_schema or not config.product_schema:
+        raise ProductDeploymentError("Native schema commands require explicit schemas.")
     check_runtime_dependencies()
     await asyncio.to_thread(verify_product_schema, config)
     import asyncpg
@@ -278,7 +273,7 @@ def main(argv: list[str] | None = None) -> None:
                 asyncio.run(verify_installation_identity(config))
             # A binding check alone is not schema or service readiness.
             print(json.dumps({
-                "core": config.core_identity, "mode": config.product_mode, "role": config.role,
+                "core": config.core_identity, "role": config.role,
                 "configuration": "valid", "dependencies": versions, "readiness": "not_checked",
             }))
             return

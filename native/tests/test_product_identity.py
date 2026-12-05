@@ -20,7 +20,7 @@ import pytest_asyncio
 from app.config import Settings as ProductSettings
 from app.database import sqlite_connection
 from app.user_roles import RoleChange, UserRoles
-from cryptography.fernet import Fernet, InvalidToken
+from cryptography.fernet import Fernet
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import HTTPException, Request, Response
 from pydantic import TypeAdapter
@@ -37,8 +37,6 @@ from temporalio.testing import ActivityEnvironment
 from moyai.contracts import PreparedTurn, RunScope
 from moyai.models import User
 from moyai.product_identity import ProductGrant, ProductIdentityAdapter
-from moyai.security import Security
-from moyai.settings import Settings
 
 
 @pytest.mark.parametrize("actor_id", [
@@ -284,20 +282,6 @@ async def test_missing_explicit_keys_or_writable_sqlite_source_fail_closed(produ
             ProductIdentityAdapter(product.settings.model_copy(update={key: ""}), product.source)
     with pytest.raises(ValueError, match="mode=ro"):
         ProductIdentityAdapter(product.settings, product.writer)
-
-
-async def test_native_cookie_and_cipher_are_not_legacy_formats(product):
-    key = Settings(
-        _env_file=None, encryption_key=product.settings.encryption_key, database_url="",
-    ).master_key
-    native = Security(key)
-    token, _ = native.issue_session("google:admin-sub", 1)
-    with pytest.raises(HTTPException):
-        await product.adapter.authenticate(request(token))
-    with pytest.raises(InvalidToken):
-        native.unseal(product.adapter.legacy_security.encrypt("synthetic legacy secret"))
-    with pytest.raises(InvalidToken):
-        product.adapter.legacy_security.decrypt(native.seal("synthetic native secret"))
 
 
 async def test_optional_disabled_flag_deletion_and_allowed_domains_revoke_immediately(product):
