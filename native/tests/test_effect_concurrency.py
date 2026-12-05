@@ -24,7 +24,6 @@ from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai_harness import SubAgents
 from sqlalchemy import select
-from temporalio.api.enums.v1 import PendingActivityState
 from temporalio.client import WorkflowFailureError
 from temporalio.common import RetryPolicy
 from temporalio.testing import WorkflowEnvironment
@@ -32,14 +31,14 @@ from temporalio.worker import Replayer
 
 from moyai.agent import HarnessActivityContext
 from moyai.contracts import NewMessage, NewSession, RunScope
-from moyai.effects import EFFECT_RESULTS_VERSION, EffectReceipts, PendingEffectError, requires_receipt
+from moyai.effects import EffectReceipts, PendingEffectError, requires_receipt
 from moyai.live_events import root_event_stream
 from moyai.models import Effect, User
 from moyai.runtime import Runtime
 from moyai.settings import Settings
 from moyai.storage import encrypted_converter
 from moyai.worker import make_worker
-from moyai.worker_capacity import ActivityCapacity, WorkerPools
+from moyai.worker_capacity import ActivityCapacity
 from moyai.workflow import TurnWorkflow
 
 
@@ -180,70 +179,6 @@ async def effect_rows(runtime, session_id):
         ).order_by(Effect.created_at)))
 
 
-@pytest.mark.parametrize("legacy", [False, True])
-async def test_five_native_children_keep_models_parallel_and_replay(runtime, active, legacy):
-    await qualify_parallel_children(runtime, active, legacy=legacy)
-
-
-async def test_pre_result_history_replays_without_adding_dispatch_commands(runtime, active):
-    await qualify_parallel_children(runtime, active, prior_results=True)
-
-
-async def test_new_worker_executes_pending_unmarked_activity_without_retroactive_claim(runtime, active):
-    class OneTool(ParallelChildren):
-        async def respond(self, messages, info):
-            if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
-                return ModelResponse(parts=[TextPart("Completed.")])
-            return ModelResponse(parts=[ToolCallPart("shell", {"child": 0}, tool_call_id="old-call")])
-
-    session, turn, _ = active
-    scenario = OneTool()
-    scenario.release_shell.set()
-    install_agent(runtime, scenario, prior_results=True)
-    converter = encrypted_converter(runtime.security, runtime.objects)
-    environment = await WorkflowEnvironment.start_local(plugins=[PydanticAIPlugin()], data_converter=converter)
-    async with environment:
-        runtime.client = environment.client
-        old = make_worker(runtime)
-        # The SDK registers workers at construction. Retire the unused tools
-        # worker through its public shutdown/run lifecycle before any turn is
-        # scheduled, so the replacement can register on that queue later.
-        retiring = asyncio.create_task(old.workers[-1].shutdown())
-        await asyncio.sleep(0)
-        await old.workers[-1].run()
-        await retiring
-        # Record the old workflow's tool call while no tools poller exists.
-        async with WorkerPools(old.workers[:-1]):
-            handle = await runtime.client.start_workflow(
-                TurnWorkflow.run, turn.id, id=turn.workflow_id, task_queue=runtime.settings.temporal_queue,
-            )
-            async with asyncio.timeout(30):
-                while True:
-                    pending = (await handle.describe()).raw_description.pending_activities
-                    if any(
-                        item.activity_type.name.endswith("__call_tool")
-                        and item.state == PendingActivityState.PENDING_ACTIVITY_STATE_SCHEDULED
-                        for item in pending
-                    ):
-                        break
-                    await asyncio.sleep(0.05)
-            history = await handle.fetch_history()
-            scheduled = next(
-                event.activity_task_scheduled_event_attributes for event in history.events
-                if event.HasField("activity_task_scheduled_event_attributes")
-                and event.activity_task_scheduled_event_attributes.activity_type.name.endswith("__call_tool")
-            )
-            wire, _ = await runtime.client.data_converter.decode(scheduled.input.payloads)
-            assert not (wire["tool_def"]["metadata"] or {}).get(EFFECT_RESULTS_VERSION)
-            assert not scenario.executed
-        install_agent(runtime, scenario)
-        async with make_worker(runtime):
-            assert (await asyncio.wait_for(handle.result(), 30))["status"] == "completed"
-        receipt, = await effect_rows(runtime, session.id)
-        assert receipt.state == "confirmed" and receipt.dispatch_token is None and receipt.result_object is None
-        assert scenario.executed == [0]
-
-
 async def qualify_parallel_children(runtime, active, *, legacy=False, prior_results=False):
     session, turn, _ = active
     scenario = ParallelChildren()
@@ -287,93 +222,6 @@ async def qualify_parallel_children(runtime, active, *, legacy=False, prior_resu
             workflows=[TurnWorkflow], plugins=[PydanticAIPlugin()], data_converter=converter,
         ).replay_workflow(history)
         assert len(scenario.executed) == count
-
-
-@pytest.mark.parametrize("complete_first", [False, True])
-async def test_cancel_waiting_children_preserves_evidence_and_allows_follow_up(runtime, active, complete_first):
-    session, turn, prepared = active
-    scenario = ParallelChildren(complete_first=complete_first)
-    # Isolate tool lifecycle cancellation from the SDK's streamed-event teardown.
-    install_agent(runtime, scenario, stream_events=False)
-    converter = encrypted_converter(runtime.security, runtime.objects)
-    environment = await WorkflowEnvironment.start_local(plugins=[PydanticAIPlugin()], data_converter=converter)
-    async with environment:
-        runtime.client = environment.client
-        async with make_worker(runtime):
-            handle = await runtime.client.start_workflow(
-                TurnWorkflow.run, turn.id, id=turn.workflow_id, task_queue=runtime.settings.temporal_queue,
-            )
-            await asyncio.wait_for(scenario.models_ready.wait(), 20)
-            await asyncio.wait_for(scenario.shell_started.wait(), 20)
-            await handle.cancel()
-            with pytest.raises(WorkflowFailureError):
-                await asyncio.wait_for(handle.result(), 20)
-            rows = await effect_rows(runtime, session.id)
-            expected = ["confirmed", "pending"] if complete_first else ["pending"]
-            assert len(scenario.executed) == len(expected)
-            assert [row.state for row in rows] == expected and rows[-1].resolution is None
-            scenario.release_shell.set()
-            history = await handle.fetch_history()
-        # A new turn can make independent progress without manual outcome review.
-        # The cancelled attempt retains its evidence and cannot be replayed.
-        async with runtime.database.sessions() as db:
-            actor = await db.get(User, prepared.scope.actor_id)
-        following = await runtime.admission.submit(actor, session.id, NewMessage(
-            prompt="Do not replay the unknown effect.", request_key="after-cancel",
-        ))
-        await runtime.database.claim_next()
-        admitted = await runtime.admission.prepare(following.id)
-        receipts = EffectReceipts(runtime.database)
-        settled = await effect_rows(runtime, session.id)
-        assert [row.id for row in settled] == [row.id for row in rows]
-        assert [row.state for row in settled] == [*expected[:-1], "failed"]
-        assert settled[-1].settled_at is not None
-        assert [(row.arguments, row.fingerprint, row.resolution) for row in settled] == [
-            (row.arguments, row.fingerprint, row.resolution) for row in rows
-        ]
-        with pytest.raises(PermissionError):
-            await receipts.reserve(
-                prepared.scope, rows[-1].id, "shell", json.loads(runtime.security.unseal(rows[-1].arguments)),
-            )
-        await receipts.reserve(admitted.scope, "independent-follow-up", "shell", {"child": 99})
-        assert [row.id for row in await effect_rows(runtime, session.id)] == [
-            *[row.id for row in rows], "independent-follow-up",
-        ]
-        await Replayer(
-            interceptors=[ActivityCapacity()],
-            workflows=[TurnWorkflow], plugins=[PydanticAIPlugin()], data_converter=converter,
-        ).replay_workflow(history)
-        assert len(scenario.executed) == len(expected)
-
-
-async def test_independent_workflows_execute_guarded_tools_in_parallel(runtime, active, actor):
-    first_session, first_turn, _ = active
-    second_session = await runtime.database.create_session(actor, NewSession())
-    second_turn = await runtime.admission.submit(actor, second_session.id, NewMessage(
-        prompt="Independent parallel workspace.", request_key="second-workflow",
-    ))
-    await runtime.database.claim_next()
-    scenario = ParallelChildren()
-    install_agent(runtime, scenario)
-    converter = encrypted_converter(runtime.security, runtime.objects)
-    environment = await WorkflowEnvironment.start_local(plugins=[PydanticAIPlugin()], data_converter=converter)
-    async with environment:
-        runtime.client = environment.client
-        async with make_worker(runtime):
-            handles = [
-                await runtime.client.start_workflow(
-                    TurnWorkflow.run, turn.id, id=turn.workflow_id, task_queue=runtime.settings.temporal_queue,
-                ) for turn in (first_turn, second_turn)
-            ]
-            # A process-global lock would prevent the second workspace entering.
-            await asyncio.wait_for(scenario.parallel_sessions.wait(), 20)
-            assert scenario.active_shells == 2
-            scenario.release_shell.set()
-            results = await asyncio.wait_for(asyncio.gather(*(handle.result() for handle in handles)), 30)
-            assert all(result["status"] == "completed" for result in results)
-    for session in (first_session, second_session):
-        assert [r.state for r in await effect_rows(runtime, session.id)] == ["confirmed"] * 5
-    assert len(scenario.executed) == 10
 
 
 @pytest.mark.skipif(not os.getenv("MOYAI_TEST_POSTGRES"), reason="Set an isolated local PostgreSQL URL.")

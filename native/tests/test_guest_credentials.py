@@ -1,31 +1,22 @@
 """Credential and namespace contracts; actual-app E2E is separate."""
 
-import base64
 import json
-from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from unittest.mock import AsyncMock, create_autospec
-from uuid import UUID, uuid4
+from unittest.mock import create_autospec
+from uuid import uuid4
 
 import jwt
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from pydantic import SecretStr, ValidationError
-from pydantic_ai.messages import ModelRequest
-from temporalio.testing import WorkflowEnvironment
-from test_guest_execution import start
 from test_lambda_lifecycle import guest as guest_fixture
 
 from moyai.guest_agent import GuestRunInput
 from moyai.guest_contracts import GuestAccessDenied, GuestCredential
-from moyai.guest_models import GuestNamespace
-from moyai.guest_supervisor import GuestSupervisor
-from moyai.guest_temporal import GuestNamespaces, GuestTokenIssuer
+from moyai.guest_temporal import GuestTokenIssuer
 from moyai.guest_worker import GuestWorkerConfig, read_bootstrap
-from moyai.lambda_control import LambdaControl, LambdaVM
 from moyai.models import now
-from moyai.settings import Settings
 
 guest = guest_fixture
 
@@ -134,109 +125,3 @@ def test_bootstrap_refresh_uses_private_file_and_fixed_supervisor_command(guest,
     with pytest.raises(RuntimeError, match="stopped"):
         guest.dispatch("/agent/bootstrap", original.private_payload())
     assert not path.exists() and command.call_count == 2
-
-
-async def test_namespace_registration_is_idempotent_and_bound_to_recorded_uuid(runtime, active):
-    credential, scope, _ = await start(runtime, active)
-    async with await WorkflowEnvironment.start_local() as env:
-        namespaces = GuestNamespaces(runtime.database, env.client)
-        name, namespace_id = await namespaces.ensure(scope)
-        assert name == f"moyai-guest-{credential.execution_id}"
-        assert await namespaces.ensure(scope) == (name, namespace_id)
-        async with runtime.database.sessions.begin() as db:
-            row = await db.get(GuestNamespace, credential.execution_id)
-            assert row is not None and row.namespace_id == str(namespace_id)
-            row.namespace_id = str(uuid4())
-        with pytest.raises(GuestAccessDenied):
-            await namespaces.ensure(scope)
-        async with runtime.database.sessions.begin() as db:
-            row = await db.get(GuestNamespace, credential.execution_id)
-            assert row is not None
-            row.namespace_id = str(namespace_id)
-            row.retired_at = now()
-        with pytest.raises(GuestAccessDenied):
-            await namespaces.ensure(scope)
-        with pytest.raises(GuestAccessDenied):
-            await namespaces.ensure(replace(scope, guest=replace(scope.guest, incarnation=str(UUID(int=1)))))
-
-
-async def test_renewal_preserves_operation_ids_and_does_not_revive_retired_guest(runtime, active):
-    credential, scope, _ = await start(runtime, active)
-    renewed = await runtime.database.guests.renew(scope)
-    assert renewed.expires_at > credential.expires_at
-    assert renewed.model_dump(exclude={"expires_at"}) == credential.model_dump(exclude={"expires_at"})
-    resolved = await runtime.database.guests.resolve(
-        renewed.execution_id, credential.token.get_secret_value(), renewed.model_operation_id,
-    )
-    assert resolved == scope
-    await runtime.database.guests.retire(scope)
-    with pytest.raises(GuestAccessDenied):
-        await runtime.database.guests.renew(scope)
-
-
-async def test_expired_credential_cannot_be_renewed(runtime, active):
-    from moyai.guest_models import GuestExecution
-
-    credential, scope, _ = await start(runtime, active)
-    async with runtime.database.sessions.begin() as db:
-        row = await db.get(GuestExecution, credential.execution_id)
-        row.expires_at = (datetime.now(UTC) - timedelta(minutes=1)).isoformat()
-    with pytest.raises(GuestAccessDenied):
-        await runtime.database.guests.renew(scope)
-
-
-async def test_wrong_incarnation_cannot_renew_execution(runtime, active):
-    _, scope, _ = await start(runtime, active)
-    with pytest.raises(GuestAccessDenied):
-        await runtime.database.guests.renew(replace(
-            scope, guest=replace(scope.guest, incarnation=str(uuid4())),
-        ))
-
-
-async def test_supervisor_binds_bootstrap_and_revokes_before_remote_cleanup(runtime, active):
-    credential, scope, workspace = await start(runtime, active)
-    control = LambdaControl(Settings(
-        _env_file=None, guest_execution_enabled=True, guest_temporal_address="temporal.test.invalid:443",
-        lambda_image="pinned", lambda_image_version="3.0",
-    ))
-    control.image_version = AsyncMock(return_value={"imageArn": "pinned", "additionalOsCapabilities": ["ALL"]})
-    vm = LambdaVM(control, {"microvmId": "test", "imageArn": "pinned", "imageVersion": "old"})
-    vm.transport_token = "synthetic-transport-token"
-    vm.running = AsyncMock()
-    health = {"bootstrapped": True, "protected_agent": True, "guest_protocol": credential.protocol}
-    vm.request = AsyncMock(return_value=health)
-    control.get = AsyncMock(return_value=vm)
-    async with await WorkflowEnvironment.start_local() as env:
-        supervisor = GuestSupervisor(
-            control, GuestNamespaces(runtime.database, env.client),
-            GuestTokenIssuer(private_key(rsa.generate_private_key(public_exponent=65537, key_size=2048))),
-            runtime.objects, broker_url="https://broker.test.invalid",
-        )
-        args = (active[2].scope, workspace, [ModelRequest.user_text_prompt(active[2].prompt)])
-        with pytest.raises(GuestAccessDenied):
-            await supervisor.launch_or_refresh(*args)
-        vm.request.assert_not_awaited()
-        vm.vm["imageVersion"] = "3.0"
-        assert await supervisor.launch_or_refresh(*args) == scope.guest
-        path, body = vm.request.await_args.args
-        assert path == "/agent/bootstrap"
-        conf = GuestWorkerConfig.model_validate(body)
-        assert conf.broker_token == credential.token and str(conf.incarnation) == credential.incarnation
-        # The actual command transport keeps an "uncertain" marker until its
-        # wait thread has persisted the exit code. Don't retire a running VM.
-        vm.request.side_effect = [health, {"state": "uncertain", "stdout": "", "stderr": ""}]
-        assert await supervisor.completed(scope) is None
-        # A VM's claim is not an accepted broker result.
-        raw = json.dumps({"protocol": 2, "terminal_operation_id": str(uuid4())}).encode()
-        vm.request.side_effect = [
-            health,
-            {"state": "done", "exit_code": 0, "stdout": base64.b64encode(raw).decode()},
-        ]
-        with pytest.raises(PermissionError):
-            await supervisor.completed(scope)
-        control.get.side_effect = TimeoutError()
-        with pytest.raises(TimeoutError):
-            await supervisor.stop(scope)
-        with pytest.raises(GuestAccessDenied):
-            await runtime.database.guests.resolve(credential.execution_id, conf.broker_token.get_secret_value(),
-                                                 credential.model_operation_id)

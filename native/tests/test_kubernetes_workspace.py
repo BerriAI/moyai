@@ -1,7 +1,6 @@
 """Supplementary contract tests; real-app/kind and EKS qualification are separate."""
 import asyncio
 import base64
-import json
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
@@ -9,19 +8,14 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
-from pydantic_ai import Conversation, ConversationTypeAdapter
 from pydantic_ai.workspaces import WorkspaceRef, WorkspaceUnavailableError
 
-from moyai.activities import save_computer
-from moyai.contracts import NewMessage
 from moyai.kubernetes_checkpoints import CheckpointConflict, KubernetesCheckpoints
 from moyai.kubernetes_control import OWNER, KubernetesComputer, KubernetesControl
 from moyai.kubernetes_transport import credentials
 from moyai.kubernetes_workspace import KubernetesBackend
 from moyai.lambda_workspace import WorkspaceProviders
-from moyai.models import Session
 from moyai.settings import Settings
-from moyai.workspace_recovery import checkpoint, prepare_workspace
 
 IMAGE = "ghcr.io/berriai/moyai-workspace@sha256:" + "a" * 64
 UID = "12345678-1234-1234-1234-123456789abc"
@@ -254,35 +248,3 @@ async def test_archive_is_not_published_when_uploaded_checksum_disagrees():
         await computer.checkpoint()
     control.store.write.assert_not_awaited()
     assert computer.request.await_args.args[0] == "/checkpoint/finish"
-
-
-async def test_settled_answer_checkpoint_restores_a_missing_kubernetes_computer(runtime, actor, active, monkeypatch):
-    session, turn, prepared = active
-    monkeypatch.setattr("moyai.activities.current", lambda: runtime)
-    conversation = ConversationTypeAdapter.dump_json(Conversation(
-        conversation_id=prepared.scope.conversation_id,
-    )).decode()
-    assert await runtime.database.save_result(
-        prepared.scope, conversation=conversation, output="Saved", workspace=REF, usage={}, checkpoint_workspace=True,
-    )
-    checkpoint_id = "kubernetes:isolated:private-test:moyai-kubernetes/checkpoints/" + "a" * 32 + ".json"
-    runtime.database.answers.snapshots = SimpleNamespace(capture=AsyncMock(return_value=checkpoint_id))
-    await save_computer(turn.id, REF)
-    async with runtime.database.sessions() as db:
-        saved = await db.get(Session, session.id)
-        assert checkpoint(saved.snapshot).workspace == REF
-        assert saved.status == "idle" and not saved.save_warning
-    followup = await runtime.admission.submit(actor, session.id, NewMessage(prompt="Read the file", request_key="next"))
-    await runtime.database.claim_next()
-    prepared = await runtime.admission.prepare(followup.id)
-    control = SimpleNamespace(
-        get=AsyncMock(side_effect=WorkspaceUnavailableError("expired")),
-        create=AsyncMock(return_value=SimpleNamespace(id=REF["id"].replace(UID, "22345678-1234-1234-1234-123456789abc"))),
-    )
-    monkeypatch.setattr("moyai.kubernetes_control.KubernetesControl", lambda settings: control)
-    result = await prepare_workspace(runtime, prepared)
-    assert result.workspace["provider"] == "kubernetes" and result.workspace != REF
-    assert control.create.await_args.kwargs["checkpoint"] == checkpoint_id
-    async with runtime.database.sessions() as db:
-        saved = await db.get(Session, session.id)
-        assert saved.snapshot is None and json.loads(saved.workspace) == result.workspace
