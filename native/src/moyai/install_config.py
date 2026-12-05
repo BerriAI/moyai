@@ -122,12 +122,10 @@ def choice(label: str, options: tuple[str, ...], default: str) -> str:
 
 
 def prepare(
-    environment: Mapping[str, str], *, image: str, temporal: str, secrets_from_env: bool, local: bool = False,
+    environment: Mapping[str, str], *, image: str, temporal: str, secrets_from_env: bool,
 ) -> tuple[dict[str, str], dict | None]:
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/@:-]*", image):
         raise InstallationError("Select the image supplied with the release bundle.")
-    if local:
-        temporal = "bundled"
     if temporal not in {"external", "bundled"}:
         raise InstallationError("Choose external or bundled Temporal.")
     values = {name: environment.get(name, default) for name, default in DEFAULTS.items()}
@@ -151,20 +149,6 @@ def prepare(
         if not re.fullmatch(r"[A-Za-z0-9_-]+", values["MOYAI_TEMPORAL_DATABASE_PASSWORD"]):
             raise InstallationError("Use letters, digits, underscores or hyphens for MOYAI_TEMPORAL_DATABASE_PASSWORD.")
         values.update(TEMPORAL_ADDRESS="", TEMPORAL_TLS="false", TEMPORAL_API_KEY="")
-    bundled: dict[str, str] = {}
-    if local:
-        # A trial on one machine: the database and bucket run beside Moyai, and the roles reach the
-        # broker through the proxy, because a localhost URL names each container itself.
-        password = values["MOYAI_TEMPORAL_DATABASE_PASSWORD"]
-        bundled = {
-            "MOYAI_DATABASE_URL": f"postgresql://moyai:{password}@database:5432/moyai",
-            "OBJECT_STORAGE_BUCKET": "moyai", "OBJECT_STORAGE_ENDPOINT": "http://storage:8333",
-            "OBJECT_STORAGE_ACCESS_KEY_ID": "moyai", "OBJECT_STORAGE_SECRET_ACCESS_KEY": password,
-            "MOYAI_PUBLIC_URL": values["MOYAI_PUBLIC_URL"] or f"http://localhost:{values['MOYAI_PORT']}",
-            "MOYAI_BROKER_URL": "http://proxy:8080",
-        }
-        values.update(bundled)
-        files.append("compose.local.yaml")
     if values["TEMPORAL_TLS"] not in {"true", "false"}:
         raise InstallationError("TEMPORAL_TLS must be true or false.")
     for field, value in values.items():
@@ -180,15 +164,14 @@ def prepare(
         services = ["setup", "coordinator", "broker", "worker", "api", "activate"]
         if temporal == "bundled":
             services.append("temporal-namespace")
-        forwarded = [field for field in SECRETS if field != "MOYAI_TEMPORAL_DATABASE_PASSWORD" and field not in bundled]
+        forwarded = [field for field in SECRETS if field != "MOYAI_TEMPORAL_DATABASE_PASSWORD"]
         overlay = {"services": {
             service: {"environment": dict.fromkeys(forwarded)} for service in services
         }}
         files.append(ENVIRONMENT_FILE)
         values = {
             field: value for field, value in values.items()
-            if field not in SECRETS or field in bundled
-            or field == "MOYAI_TEMPORAL_DATABASE_PASSWORD" and (generated_temporal_password or local)
+            if field not in SECRETS or field == "MOYAI_TEMPORAL_DATABASE_PASSWORD" and generated_temporal_password
         }
     values["COMPOSE_FILE"] = ":".join(files)
     values["COMPOSE_PATH_SEPARATOR"] = ":"
@@ -241,7 +224,6 @@ def main() -> None:
     # Accepted so that scripts written when there was a choice keep working.
     parser.add_argument("--topology", choices=["split"], help=argparse.SUPPRESS)
     parser.add_argument("--temporal", choices=["external", "bundled"])
-    parser.add_argument("--local", action="store_true", help="Run the database, storage and Temporal beside Moyai.")
     parser.add_argument("--from-env", action="store_true", help="Use exported settings without prompting.")
     parser.add_argument("--secrets-from-env", action="store_true", help="Keep credentials in the invoking environment.")
     args = parser.parse_args()
@@ -258,8 +240,7 @@ def main() -> None:
             ):
                 raise InstallationError("The image and installation bundle do not describe the same release.")
         values = {field: os.environ.get(field, default) for field, default in DEFAULTS.items()}
-        local = args.local or os.environ.get("MOYAI_LOCAL") == "true"
-        temporal = "bundled" if local else args.temporal or (
+        temporal = args.temporal or (
             os.environ.get("MOYAI_TEMPORAL_MODE", "external") if args.from_env
             else choice("Temporal", ("bundled", "external"), "bundled")
         )
@@ -284,7 +265,7 @@ def main() -> None:
             **{name: os.environ[name] for name in ("MOYAI_INSTALL_TOPOLOGY",) if name in os.environ},
         )
         configured, overlay = prepare(values, image=args.image, temporal=temporal,
-                                      secrets_from_env=args.secrets_from_env, local=local)
+                                      secrets_from_env=args.secrets_from_env)
         write_configuration(directory, configured, overlay)
     except InstallationError as error:
         parser.exit(1, str(error) + "\n")

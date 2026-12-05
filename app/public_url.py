@@ -34,32 +34,20 @@ def cookie_name(name: str, public_url: str) -> str:
     return name + '_' + hashlib.sha256(path.encode()).hexdigest()[:16] if path else name
 
 
-def loopback_host(hostname: str | None) -> bool:
-    if not hostname or hostname == 'localhost':
-        return bool(hostname)
-    try:
-        return ipaddress.ip_address(hostname).is_loopback
-    except ValueError:
-        return False
-
-
-def private_host(hostname: str | None) -> bool:
-    """A host that plain HTTP may reach: this machine, or a single-label name that only resolves
-    inside a private network, such as another service of the same Compose project."""
-    return loopback_host(hostname) or bool(hostname) and '.' not in hostname and ':' not in hostname
-
-
 def broker_base_url(public_url: str, broker_url: str = '') -> str:
     """Resolve machine traffic without changing the browser origin or base path."""
     if not broker_url:
         return public_url.rstrip('/')
     try:
         parsed = urlsplit(broker_url)
+        loopback = parsed.hostname == 'localhost'
+        if parsed.hostname and not loopback:
+            try:
+                loopback = ipaddress.ip_address(parsed.hostname).is_loopback
+            except ValueError:
+                pass
         if (not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment
-                or not (parsed.scheme == 'https' or parsed.scheme == 'http' and (
-                    loopback_host(parsed.hostname)
-                    # A trial served from localhost reaches its broker through its own private network.
-                    or private_host(parsed.hostname) and urlsplit(public_url).scheme == 'http'))):
+                or not (parsed.scheme == 'https' or parsed.scheme == 'http' and loopback)):
             raise ValueError
         _ = parsed.port
         if base_path(broker_url) != base_path(public_url):
@@ -67,5 +55,5 @@ def broker_base_url(public_url: str, broker_url: str = '') -> str:
         return broker_url.rstrip('/')
     except ValueError:
         # Never include operator-provided URLs, which may contain credentials.
-        raise ValueError('MOYAI_BROKER_URL must use HTTPS (or HTTP on this machine or its private network), without credentials, '
+        raise ValueError('MOYAI_BROKER_URL must use HTTPS (or loopback HTTP), without credentials, '
                          'query or fragment, and have the same canonical base path as MOYAI_PUBLIC_URL.') from None
