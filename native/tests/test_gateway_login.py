@@ -50,6 +50,8 @@ class Gateway:
         self.keys: list[str] = []
         self.challenge = ""
         self.issued = 0
+        self.resource_scope = False
+        self.team_id = "team-a"
         self.refuse_token = False
         self.down = False
         self.user_role: str | None = None
@@ -60,6 +62,7 @@ class Gateway:
             return httpx.Response(200, json={
                 "issuer": GATEWAY, "resource": GATEWAY, "authorization_endpoint": GATEWAY + "/authorize",
                 "dpop_signing_alg_values_supported": ["ES256"],
+                **({"scopes_supported": ["moyai.resources"]} if self.resource_scope else {}),
             })
         if path == "/register":
             self.registered.append(json.loads(request.content)["redirect_uris"])
@@ -82,7 +85,8 @@ class Gateway:
         self.issued += 1
         return httpx.Response(200, json={
             "access_token": f"access-{self.issued}", "refresh_token": f"refresh-{self.issued}",
-            "token_type": self.token_type, "expires_in": self.expires_in, "user_id": "alice", "team_id": "team-a",
+            "token_type": self.token_type, "expires_in": self.expires_in, "user_id": "alice", "team_id": self.team_id,
+            **({"scope": "moyai.resources"} if self.resource_scope else {}),
             **({"user_role": self.user_role} if self.user_role else {}),
         })
 
@@ -112,6 +116,7 @@ async def sign_in(client: httpx.AsyncClient, gateway: Gateway, **callback) -> ht
     assert query == {
         "response_type": "code", "client_id": "client-1", "redirect_uri": CALLBACK, "state": query["state"],
         "code_challenge": query["code_challenge"], "code_challenge_method": "S256", "resource": GATEWAY,
+        **({"scope": "moyai.resources"} if gateway.resource_scope else {}),
     }
     flow_cookie = started.headers["set-cookie"].lower()
     assert "httponly" in flow_cookie and "secure" in flow_cookie and "samesite=lax" in flow_cookie

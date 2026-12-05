@@ -45,6 +45,7 @@ class TurnAdmission:
         delegated_authority: DelegatedAuthority | None = None,
         received_at: str | None = None,
         dot_accounts: bool = False,
+        web_request: bool = False,
         bot_input: AdmittedBotInput | None = None,
     ) -> Turn:
         admitted_at = now()
@@ -63,7 +64,7 @@ class TurnAdmission:
                 responsibility_generated=responsibility_generated,
                 delegated_authority=delegated_authority,
                 received_at=received_at, admitted_at=admitted_at,
-                dot_accounts=dot_accounts,
+                dot_accounts=dot_accounts, web_request=web_request,
                 bot_input=bot_input,
             )
         if (
@@ -74,7 +75,7 @@ class TurnAdmission:
         try:
             return await self._submit(
                 actor, session_id, body, fingerprint, received_at=received_at, admitted_at=admitted_at,
-                dot_accounts=dot_accounts,
+                dot_accounts=dot_accounts, web_request=web_request,
             )
         except IntegrityError:
             # Two requests can race the first lookup. The database's unique identity decides.
@@ -99,6 +100,7 @@ class TurnAdmission:
         responsibility_generated: bool = False,
         delegated_authority: DelegatedAuthority | None = None,
         dot_accounts: bool = False,
+        web_request: bool = False,
         bot_input: AdmittedBotInput | None = None,
     ) -> Turn:
         if db is None and not swarm_generated and not automation_generated and delegated_authority is None:
@@ -181,12 +183,26 @@ class TurnAdmission:
                 selections = list(dict.fromkeys([
                     *selections, *await self.database.dots.connected_accounts(transaction, actor.id, session),
                 ]))
+            direct_gateway = (
+                self.database.settings.gateway_login and web_request and session.owner_id == actor.id
+                and context == ExecutionContext("private", "web") and session.surface == "web"
+                and not (swarm_generated or automation_generated or responsibility_generated or delegated_authority or bot_input or mission)
+                and await transaction.get(DelegatedSession, session.id) is None
+            )
+            if direct_gateway:
+                from .gateway_login import active_resource_connection
+
+                login_id = await active_resource_connection(self.database, transaction, actor.id)
+                if login_id and login_id not in selections:
+                    selections.append(login_id)
             if responsibility_generated and selections:
                 raise PermissionError("Responsibility reviews cannot select connected accounts.")
             grants = bot_input.grants if bot_input is not None else await self.database.resolve_grants(
                 transaction, actor.id, selections, shared_session=context.visibility == "shared",
                 surface=context.surface,
             )
+            if not direct_gateway and any(grant.policy.get("gateway_login") for grant in grants):
+                raise HTTPException(403, "Use your Gateway login in a direct private web chat.")
             if delegated_authority is not None and grants != delegated_authority.grants:
                 raise PermissionError("Connection access changed before delegation.")
             selected_ids = [grant.id for grant in grants]

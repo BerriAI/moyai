@@ -1,5 +1,11 @@
 # Personal LiteLLM gateways
 
+With **Login via LiteLLM Gateway**, choose a team and approve Moyai access on the Gateway. If the Gateway advertises `moyai.resources`, Moyai connects that team automatically in private web chats. Search for an MCP tool by name, choose a skill in the `/` picker, or ask Moyai to list or message an A2A agent. Moyai asks for approval before calling a delegated MCP tool, sending an agent a message, or uploading a new skill. The Gateway decides whether an upload is published or submitted for review. The Gateway checks resource access when you use it, including changes made after sign-in. Signing out ends the connection. Sign in again to select another team.
+
+Older gateways support model sign-in only. A personal virtual key also supports the following setup.
+
+## Personal virtual key
+
 Connect a LiteLLM gateway in Settings > Connections using your personal virtual key. Moyai prefills the gateway URL from the deployment's inference configuration when available. Model selection and inference continue to use the deployment's configured models and key
 
 The connection belongs to the signed-in user and is available in private web chats. A gateway connection cannot be shared with the workspace. The key must have access to the requested MCP servers and Skills Hub resources; uploads also require a writable user identity in LiteLLM. Downstream MCP services may require separate account authorization in the gateway

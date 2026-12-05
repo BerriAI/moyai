@@ -37,17 +37,23 @@ class GatewayClient:
     def __init__(
         self, config: GatewayConfig, credential: str, allowed_origins: list[str],
         authorize: Callable[[], Awaitable[None]] | None = None,
+        sign: Callable[[httpx2.Request], Awaitable[None]] | None = None,
     ):
         self.config, self.credential = config, credential
-        self.allowed_origins, self.authorize = allowed_origins, authorize
+        self.allowed_origins, self.authorize, self.sign = allowed_origins, authorize, sign
 
     async def request(self, method: str, path: str, **kwargs) -> httpx2.Response:
         async with httpx2.AsyncClient(
             transport=MCPHTTPTransport(self.config.endpoint_config(), self.allowed_origins, self.authorize),
-            headers={"Authorization": "Bearer " + self.credential, "Accept-Encoding": "identity"},
+            headers={"Accept-Encoding": "identity"},
             timeout=30, follow_redirects=False, trust_env=False,
         ) as client:
-            response = await client.request(method, self.config.url + path, **kwargs)
+            request = client.build_request(method, self.config.url + path, **kwargs)
+            if self.sign is None:
+                request.headers["Authorization"] = "Bearer " + self.credential
+            else:
+                await self.sign(request)
+            response = await client.send(request)
         if self.authorize:
             await self.authorize()
         response.raise_for_status()
@@ -62,27 +68,31 @@ class GatewayClient:
             "next_offset": payload.get("next_offset"),
         })
 
+    async def skill_catalog(self) -> list[GatewaySkill]:
+        skills: list[GatewaySkill] = []
+        offset = 0
+        for _ in range(10):
+            page = await self.skills(offset=offset)
+            skills.extend(page.skills)
+            next_offset = page.next_offset
+            if next_offset is None:
+                break
+            if next_offset <= offset:
+                raise ValueError("The skill catalog exceeds the supported limit.")
+            offset = next_offset
+        else:
+            raise ValueError("The skill catalog exceeds the supported limit.")
+        if len({skill.name for skill in skills}) != len(skills):
+            raise ValueError("The skill catalog contains duplicate names.")
+        return skills
+
     async def discover(self) -> GatewayDiscovery:
         async def probe(name: str):
             if not getattr(self.config, name):
                 return GatewayCapability(status="disabled"), []
             try:
                 if name == "skills":
-                    skills: list[GatewaySkill] = []
-                    offset = 0
-                    for _ in range(10):
-                        page = await self.skills(offset=offset)
-                        skills.extend(page.skills)
-                        next_offset = page.next_offset
-                        if next_offset is None:
-                            break
-                        if next_offset <= offset:
-                            raise ValueError("The skill catalog exceeds the supported limit.")
-                        offset = next_offset
-                    else:
-                        raise ValueError("The skill catalog exceeds the supported limit.")
-                    if len({skill.name for skill in skills}) != len(skills):
-                        raise ValueError("The skill catalog contains duplicate names.")
+                    skills = await self.skill_catalog()
                     return GatewayCapability(status="ready", count=len(skills)), skills
                 async with remote_mcp_toolset(
                     self.config.endpoint_config("/mcp"), self.credential, self.allowed_origins,
@@ -158,10 +168,20 @@ async def gateway_rows(database: Database, actor_id: str, *, shared: bool = Fals
         ).order_by(Connection.id)))
 
 
-def gateway_client(database: Database, grant: Grant, authorize=None) -> GatewayClient:
+def gateway_client(database: Database, grant: Grant, authorize=None, *, actor_id: str | None = None) -> GatewayClient:
     policy = ConnectionPolicy.model_validate(grant.policy)
     if policy.gateway is None:
         raise PermissionError("This connection has no gateway.")
+    if policy.gateway_login:
+        from .gateway_login import authorize_request, origin
+
+        if not database.settings.gateway_login or not actor_id or policy.gateway.url != origin(database):
+            raise PermissionError("Gateway sign-in requires the original requester and gateway.")
+
+        async def sign(request: httpx2.Request) -> None:
+            await authorize_request(request, database, actor_id, connection_id=grant.id)
+
+        return GatewayClient(policy.gateway, "", [origin(database)], authorize, sign)
     return GatewayClient(
         policy.gateway, database.security.unseal(grant.credential).decode(),
         database.settings.mcp_allowed_origins, authorize,
