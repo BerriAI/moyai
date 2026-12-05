@@ -105,6 +105,7 @@ def apply(
             models=[{"model": row["model"] or "Unattributed model", **metrics(row)}
                     for row in financial["models"]],
             cumulative_cost_usd=chart_amount(financial["cumulative_spend"]),
+            cumulative_cost_usd_exact=financial["cumulative_spend"],
             cumulative_pricing_status=financial["cumulative_pricing_status"],
         )
     empty = metrics(billing_totals([]))
