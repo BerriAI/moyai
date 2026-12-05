@@ -398,25 +398,6 @@ async def test_cli_data_dir_override_does_not_hide_conflicting_raw_casing(tmp_pa
     constructor.assert_not_called()
 
 
-async def test_cli_data_dir_preserves_receipt_free_development(tmp_path, monkeypatch):
-    from moyai import cli
-
-    class BeforeRuntimeStart(Exception):
-        pass
-
-    environment = {"DATA_DIR": str(tmp_path / "previous")}
-    monkeypatch.setattr(os, "environ", environment)
-    monkeypatch.setattr(cli, "load_dotenv", Mock())
-    constructor = Mock(side_effect=BeforeRuntimeStart)
-    monkeypatch.setattr(cli, "Runtime", constructor)
-    with pytest.raises(BeforeRuntimeStart):
-        await cli.run(SimpleNamespace(command="dev", data_dir=str(tmp_path / "selected")))
-    settings, = constructor.call_args.args
-    assert settings.data_dir == tmp_path / "selected"
-    assert constructor.call_args.kwargs["product_config"] is None
-    assert environment == {"DATA_DIR": str(tmp_path / "previous")}
-
-
 async def test_transcript_repair_checks_identity_before_direct_database_start(environment, monkeypatch):
     import moyai.installation_context as adapter
     import moyai.runtime as resources

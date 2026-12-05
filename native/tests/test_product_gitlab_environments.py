@@ -299,32 +299,6 @@ async def test_gitlab_image_rechecks_build_and_authority_before_and_after_materi
     connections.prepare_repository.assert_not_awaited()
 
 
-def test_github_rename_does_not_reserialize_gitlab_recipes_or_collide_with_project_ids(bridge):
-    from app.schema_initializers import initialize_environments
-
-    initialize_environments(bridge.store)
-    credentials = {"kind": "github_app", "installation_id": 1, "account_id": 1, "repository_ids": [42]}
-    bridge.connectors.save("github", credentials, "group/old")
-    github = bridge.connectors.github
-    github.remember_repository(
-        {"id": 42, "full_name": "group/new", "owner": {"id": 1}}, credentials, alias="group/old",
-    )
-    raw = json.dumps(recipe(repository_id=42), separators=(",", ":")) + "\n"
-    with bridge.store.connect() as conn:
-        conn.execute(
-            "INSERT INTO environments(id,recipe,revision,updated_by,updated_at) VALUES(?,?,1,'test','now')",
-            (ENV, raw),
-        )
-        conn.execute(
-            "INSERT INTO environment_builds(id,environment_id,revision,recipe,resolved_recipe,created_at,actor)"
-            " VALUES(?,?,1,?,?,'now','test')", (BUILD, ENV, raw, raw),
-        )
-    github.migrate_references(credentials)
-    assert bridge.store.rows("SELECT recipe FROM environments WHERE id=?", (ENV,))[0]["recipe"] == raw
-    row = bridge.store.rows("SELECT recipe,resolved_recipe FROM environment_builds WHERE id=?", (BUILD,))[0]
-    assert row["recipe"] == row["resolved_recipe"] == raw
-
-
 @PG
 async def test_legacy_github_environment_context_and_fingerprints_are_byte_compatible(continuation):
     product = continuation

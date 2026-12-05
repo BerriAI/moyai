@@ -1,12 +1,7 @@
 # Sign-in and user roles
 
-Local trials use native accounts. Set `WORKSPACE_PASSWORD` before first start,
-sign in as `admin`, and manage users in Settings. Passwords are hashed; role and
-enabled-state changes invalidate prior authorization. The final enabled
-administrator cannot be removed or demoted.
-
-Existing-product mode uses the canonical Moyai identity directory, signing
-secret, cookie and role records. It cannot bootstrap a replacement native admin.
+Moyai uses its canonical identity directory, signing secret, cookie and role
+records. It cannot bootstrap a replacement native admin.
 Historical private ownership, personal credentials and Slack identity links keep
 their original account IDs. Native projections are created only after canonical
 authentication succeeds.

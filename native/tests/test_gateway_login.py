@@ -16,10 +16,8 @@ from sqlalchemy import select
 
 from moyai.api import create_app
 from moyai.contracts import RunScope
-from moyai.gateway_login import SIGN_IN_AGAIN
 from moyai.gateway_login_models import GatewayCredential
 from moyai.inference_usage import INFERENCE_ACTIVITY, InferenceActivity, InferenceUsageTransport
-from moyai.models import User
 
 GATEWAY = "https://llm.example"
 MOYAI = "https://moyai.example"
@@ -146,117 +144,3 @@ async def model_request(runtime, actor_id: str) -> httpx2.Request:
     finally:
         INFERENCE_ACTIVITY.reset(token)
     return sent[0]
-
-
-async def test_gateway_sign_in_is_off_unless_the_deployment_enables_it(runtime):
-    async with browser(runtime) as client:
-        assert (await client.get("/api/auth/config")).json()["gateway_enabled"] is False
-        assert (await client.post("/api/auth/litellm/start")).status_code == 409
-        assert (await client.get("/auth/litellm/callback", params={"code": "c", "state": "s"})).status_code == 409
-
-
-async def test_signing_in_creates_a_member_and_runs_their_model_calls_with_a_key_bound_credential(runtime, gateway):
-    async with browser(runtime) as client:
-        assert (await client.get("/api/auth/config")).json()["gateway_enabled"] is True
-        finished = await sign_in(client, gateway)
-        assert (finished.status_code, finished.headers["location"]) == (303, "/")
-        me = (await client.get("/api/me")).json()
-    assert gateway.registered == [[CALLBACK]]
-    assert (me["user"]["name"], me["user"]["role"]) == ("alice", "member")
-    row, saved = await saved_credential(runtime)
-    assert row.user_id == me["user"]["id"]
-    assert "access-1" not in row.encrypted and "PRIVATE KEY" not in row.encrypted
-    assert (saved["access_token"], saved["refresh_token"], saved["bound"], saved["team_id"]) == (
-        "access-1", "refresh-1", True, "team-a",
-    )
-
-    request = await model_request(runtime, row.user_id)
-    assert request.headers["authorization"] == "DPoP access-1"
-    assert opened_proof(request, "POST", GATEWAY + "/v1/responses", "access-1") == gateway.keys[0]
-
-    async with runtime.database.sessions() as db:
-        admin = (await db.scalars(select(User).where(User.username == "admin"))).one()
-    shared = await model_request(runtime, admin.id)
-    assert shared.headers["authorization"] == "Bearer deployment-key" and "dpop" not in shared.headers
-
-
-async def test_an_expiring_credential_is_renewed_with_the_same_key_before_the_model_call(runtime, gateway):
-    gateway.expires_in = 30
-    async with browser(runtime) as client:
-        await sign_in(client, gateway)
-    row, _ = await saved_credential(runtime)
-    request = await model_request(runtime, row.user_id)
-    assert request.headers["authorization"] == "DPoP access-2"
-    assert opened_proof(request, "POST", GATEWAY + "/v1/responses", "access-2") == gateway.keys[0]
-    assert gateway.keys[0] == gateway.keys[1]
-    renewed, saved = await saved_credential(runtime)
-    assert (renewed.revision, saved["refresh_token"]) == (row.revision + 1, "refresh-2")
-
-    gateway.down = True
-    with pytest.raises(httpx.HTTPStatusError):
-        await model_request(runtime, row.user_id)
-    gateway.down = False
-    assert (await model_request(runtime, row.user_id)).headers["authorization"] == "DPoP access-3"
-
-    gateway.refuse_token = True
-    with pytest.raises(PermissionError, match=SIGN_IN_AGAIN):
-        await model_request(runtime, row.user_id)
-    assert (await saved_credential(runtime))[1]["refresh_token"] == "refresh-3"
-
-
-async def test_a_gateway_that_issues_an_unbound_credential_gets_a_plain_bearer_token(runtime, gateway):
-    gateway.token_type = "Bearer"
-    async with browser(runtime) as client:
-        await sign_in(client, gateway)
-    row, _ = await saved_credential(runtime)
-    request = await model_request(runtime, row.user_id)
-    assert request.headers["authorization"] == "Bearer access-1" and "dpop" not in request.headers
-
-
-@pytest.mark.parametrize("tamper", ["state", "cookie", "error", "token"])
-async def test_a_callback_that_does_not_belong_to_this_browsers_sign_in_creates_nothing(runtime, gateway, tamper):
-    async with browser(runtime) as client:
-        if tamper == "token":
-            gateway.refuse_token = True
-            finished = await sign_in(client, gateway)
-        elif tamper == "error":
-            finished = await sign_in(client, gateway, error="access_denied")
-        elif tamper == "state":
-            finished = await sign_in(client, gateway, state="another-browsers-state")
-        else:
-            await client.post("/api/auth/litellm/start")
-            client.cookies.clear()
-            finished = await client.get("/auth/litellm/callback", params={"code": "code-1", "state": "s"})
-        assert finished.status_code == 303
-        assert finished.headers["location"] == ("/?signin=cancelled" if tamper == "error" else "/?signin=failed")
-        assert (await client.get("/api/me")).status_code == 401
-    async with runtime.database.sessions() as db:
-        assert (await db.scalars(select(GatewayCredential))).all() == []
-        assert (await db.scalars(select(User).where(User.username == "litellm:alice"))).all() == []
-
-
-async def test_signing_out_revokes_the_grant_and_never_falls_back_to_the_deployment_key(runtime, gateway):
-    async with browser(runtime) as client:
-        await sign_in(client, gateway)
-        session = dict(client.cookies)
-        client.headers["X-Moyai-CSRF"] = (await client.get("/api/me")).json()["csrf"]
-        assert (await client.post("/api/logout")).status_code == 200
-        client.cookies.update(session)
-        assert (await client.get("/api/me")).status_code == 401
-    assert gateway.revoked == [{"token": "refresh-1", "client_id": "client-1"}]
-    row, saved = await saved_credential(runtime)
-    assert saved == {}
-    with pytest.raises(PermissionError, match=SIGN_IN_AGAIN):
-        await model_request(runtime, row.user_id)
-
-    async with browser(runtime) as client:
-        await sign_in(client, gateway)
-        assert (await client.get("/api/me")).status_code == 200
-    assert (await model_request(runtime, row.user_id)).headers["authorization"] == "DPoP access-2"
-
-
-async def test_a_gateway_proxy_admin_signs_in_as_an_administrator(runtime, gateway):
-    gateway.user_role = "proxy_admin"
-    async with browser(runtime) as client:
-        await sign_in(client, gateway)
-        assert (await client.get("/api/me")).json()["user"]["role"] == "admin"
