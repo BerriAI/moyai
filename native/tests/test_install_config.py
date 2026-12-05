@@ -346,3 +346,23 @@ def test_asking_for_the_retired_single_container_layout_is_refused_not_ignored(i
             {**install_environment, "MOYAI_INSTALL_TOPOLOGY": "standalone"}, image=IMAGE, temporal="external",
             secrets_from_env=False,
         )
+
+
+@pytest.mark.parametrize("secrets_from_env", [False, True])
+def test_a_local_trial_runs_its_database_storage_and_temporal_beside_moyai(install_environment, secrets_from_env):
+    supplied = ("LITELLM_API_BASE", "LITELLM_API_KEY", "AGENT_MODEL", "MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET")
+    values, overlay = install_config.prepare(
+        {**{name: install_environment[name] for name in supplied}, "MOYAI_BUILD_SHA": "1" * 40},
+        image=IMAGE, temporal="external", secrets_from_env=secrets_from_env, local=True,
+    )
+    password = values["MOYAI_TEMPORAL_DATABASE_PASSWORD"]
+    assert values["COMPOSE_FILE"].split(":")[:3] == ["compose.split.yaml", "compose.temporal.yaml", "compose.local.yaml"]
+    assert values["MOYAI_DATABASE_URL"] == f"postgresql://moyai:{password}@database:5432/moyai"
+    assert (values["MOYAI_PUBLIC_URL"], values["MOYAI_BROKER_URL"]) == ("http://localhost:8787", "http://proxy:8080")
+    assert (values["OBJECT_STORAGE_BUCKET"], values["OBJECT_STORAGE_ENDPOINT"]) == ("moyai", "http://storage:8333")
+    assert values["OBJECT_STORAGE_SECRET_ACCESS_KEY"] == password and len(password) == 48
+    if secrets_from_env:
+        # What Moyai generated stays in its own configuration; only what the person supplied comes from their shell.
+        forwarded = set(overlay["services"]["api"]["environment"])
+        assert "LITELLM_API_KEY" in forwarded and "LITELLM_API_KEY" not in values
+        assert not forwarded & {"MOYAI_DATABASE_URL", "OBJECT_STORAGE_SECRET_ACCESS_KEY", "MOYAI_TEMPORAL_DATABASE_PASSWORD"}

@@ -227,6 +227,16 @@ def test_broker_url_rejects_unsafe_or_mismatched_destinations(broker):
         Settings(_env_file=None, public_url='https://private.test', broker_url=broker)
 
 
+def test_a_local_trial_reaches_its_broker_and_storage_inside_its_own_network():
+    local = Settings(_env_file=None, public_url='http://localhost:8787', broker_url='http://proxy:8080',
+                     object_storage_endpoint='http://storage:8333')
+    assert (local.broker_base_url, local.object_storage_endpoint) == ('http://proxy:8080', 'http://storage:8333')
+    with pytest.raises(ValidationError, match='MOYAI_BROKER_URL'):
+        Settings(_env_file=None, public_url='https://private.test', broker_url='http://proxy:8080')
+    with pytest.raises(ValidationError, match='object-storage endpoint'):
+        Settings(_env_file=None, object_storage_endpoint='http://storage.example.test:8333')
+
+
 def test_broker_url_environment_alias_and_loopback(monkeypatch):
     monkeypatch.setenv('MOYAI_BROKER_URL', 'http://127.0.0.1:8081')
     assert Settings(_env_file=None, public_url='http://127.0.0.1:8080').broker_base_url == 'http://127.0.0.1:8081'

@@ -427,11 +427,12 @@ class Settings(KubernetesSandboxConfig):
         from urllib.parse import urlsplit
         if not value:
             return value
+        from .public_url import private_host
         parsed = urlsplit(value)
-        local = parsed.hostname in {'127.0.0.1', 'localhost', '::1'}
+        local = private_host(parsed.hostname)
         if (not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment or
                 parsed.path not in {'', '/'} or (parsed.scheme != 'https' and not (local and parsed.scheme == 'http'))):
-            raise ValueError('Use an HTTPS object-storage endpoint without credentials or a path. HTTP is allowed only on loopback for testing.')
+            raise ValueError('Use an HTTPS object-storage endpoint without credentials or a path. HTTP is allowed only on this machine or its private network.')
         _ = parsed.port
         return value.rstrip('/')
 
