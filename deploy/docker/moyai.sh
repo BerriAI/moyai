@@ -8,7 +8,7 @@ python=/app/.venv/bin/python
 fail() { printf '%s\n' "$1" >&2; exit 1; }
 usage() {
     printf '%s\n' \
-        'Usage: sh moyai.sh configure [--from-env] [--secrets-from-env] [--temporal external|bundled] [--local]' \
+        'Usage: sh moyai.sh configure [--from-env] [--secrets-from-env] [--temporal external|bundled]' \
         '       sh moyai.sh up [--timeout SECONDS]' \
         '       sh moyai.sh status|validate|check|password|recover-setup' \
         '       sh moyai.sh pause|resume|maintenance-status' \
@@ -54,7 +54,7 @@ if [ "$action" = configure ]; then
     exec docker run --rm "$terminal" --network none --user "$identity" \
         --volume "$directory:/install" --workdir /install --env HOME=/tmp \
         --env MOYAI_INSTALLATION_ID --env COMPOSE_PROJECT_NAME \
-        --env MOYAI_INSTALL_TOPOLOGY --env MOYAI_TEMPORAL_MODE --env MOYAI_LOCAL \
+        --env MOYAI_INSTALL_TOPOLOGY --env MOYAI_TEMPORAL_MODE \
         --env MOYAI_BIND_ADDRESS --env MOYAI_PORT --env MOYAI_PUBLIC_URL \
         --env MOYAI_DATABASE_URL --env OBJECT_STORAGE_BUCKET --env OBJECT_STORAGE_REGION \
         --env OBJECT_STORAGE_ENDPOINT --env OBJECT_STORAGE_PREFIX --env MOYAI_NATIVE_OBJECT_PREFIX \
