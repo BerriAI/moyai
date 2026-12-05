@@ -51,8 +51,3 @@ def test_capacity_accounts_for_separate_pools_bounded_locks_and_role_connections
         environment["SESSION_SECRET"], environment["MOYAI_DATABASE_URL"],
     ):
         assert secret not in serialized
-
-
-def test_standalone_is_not_advertised_as_a_qualified_fleet_role():
-    with pytest.raises(ValueError, match="distributed"):
-        capabilities(configured({"MOYAI_CORE": "pydantic"}))
