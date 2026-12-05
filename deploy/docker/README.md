@@ -169,6 +169,30 @@ OAuth callbacks with the prefix. Keep Cloudflare provider endpoints such as
 `/cdn-cgi/access/logout` at the hostname root. Changing an existing installation's
 public URL/path requires an explicit migration.
 
+### Try it on one machine
+
+To try Moyai without your own PostgreSQL, bucket, Temporal or public URL, export
+the model gateway and computer settings and set `MOYAI_LOCAL=true`:
+
+```sh
+export LITELLM_API_BASE=https://your-gateway.example.com/v1
+export LITELLM_API_KEY=YOUR_MODEL_KEY
+export AGENT_MODEL=YOUR_RESPONSES_MODEL
+export MODAL_TOKEN_ID=YOUR_MODAL_ID
+export MODAL_TOKEN_SECRET=YOUR_MODAL_SECRET
+export MOYAI_LOCAL=true
+sh moyai.sh up
+sh moyai.sh password
+```
+
+Open <http://localhost:8787> and sign in with that password, leaving the username
+blank. The same four roles run. A PostgreSQL database, an S3-compatible bucket and
+Temporal run beside them in the Compose project (`compose.local.yaml` and
+`compose.temporal.yaml`), sharing one generated password, and keep their data in
+its volumes. The roles reach the broker through the proxy container, so the broker
+is reachable only inside this Compose project. This is a trial: for a team, bring
+your own services and an HTTPS URL as described above.
+
 ### Application roles
 
 The API, coordinator, broker, and worker run as separate containers; the helper
