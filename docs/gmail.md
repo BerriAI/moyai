@@ -203,12 +203,85 @@ unchanged checks do not extend that deadline. This periodic reconsideration is
 still needed because time and priorities can make unchanged mail relevant.
 It does not provide an exact-time follow-up guarantee.
 
-This is scheduled polling with a provider change gate, not Gmail push delivery.
-The existing account cohort rotation and hourly enrollment cadence are unchanged.
+This checkpoint is also reused by the optional push receiver below. Scheduled
+polling remains the recovery path; its account rotation and hourly enrollment
+cadence are unchanged.
 Schema v36 adds the nullable encrypted occurrence field; old records establish
 no baseline. The Temporal workflow uses a patch marker for existing histories.
 Use the installation's supported versioned/drained rollout when introducing
 the new activity.
+
+## Gmail change wakeups
+
+Deployments can enable Google Pub/Sub push for proactively connected Gmail
+accounts. The next admitted account check registers `users.watch` with the
+official Gmail SDK and the user's existing read-only OAuth grant. The user does
+not create a reminder or configure a subscription. The host reads `getProfile`
+to bind the watch to the provider-confirmed mailbox, rather than a connection
+label or callback-supplied account ID.
+
+The same attention checks renew watches daily, as Google recommends. A durable
+attempt fence and fifteen-minute retry cooldown cover failures and interrupted
+calls. Watch POSTs are not automatically replayed. A failed renewal retains its
+previous confirmed lease. Gmail watch expiration comes from the provider;
+shorter leases become eligible for renewal halfway through their remaining life.
+No `users.stop` is issued on disconnect: another authorized connection to the
+same mailbox may share its provider watch. Local authority is rechecked before
+admission, and unrenewed provider watches expire.
+
+`POST /hooks/dot/gmail` verifies the Google-signed Pub/Sub OIDC token using
+`google-auth`, including the exact receiver audience, configured sender email
+and verified-email claim. Certificate retrieval uses an HTTP-aware cache.
+The receiver requires the configured subscription, bounds the envelope before
+decoding, and maps the provider mailbox to currently authorized watch rows.
+Initial watch notifications and repeated or older history IDs do not enqueue
+work. Confirmed connections can accept a shared mailbox notification while an
+unconfirmed connection asks Pub/Sub to retry.
+
+The transport watermark and canonical inbox acceptance commit together. They
+never advance the accepted Gmail sync checkpoint. The existing inbox coalesces
+bursts, selects the changed account, enforces debounce/rate limits, and starts
+the ordinary discovery workflow. Its judgment decides whether to stay quiet,
+update Following, or notify the owner. Scheduled checks remain necessary:
+Google documents delayed/dropped notifications and a maximum notification rate
+of one event per second per watched user.
+
+### Deployment configuration
+
+Use the existing Google Cloud project that owns the per-user OAuth client.
+Google requires the watch topic's project to match that developer project.
+This requires infrastructure configuration once per installation, not a separate
+project or service account impersonating each user.
+
+| Setting | Value |
+| --- | --- |
+| `MOYAI_GMAIL_WATCH_TOPIC` | Full `projects/<project>/topics/<topic>` name |
+| `MOYAI_GMAIL_PUSH_SUBSCRIPTION` | Full subscription name in the same project |
+| `MOYAI_GMAIL_PUSH_SERVICE_ACCOUNT` | Dedicated authenticated-push sender email |
+| `MOYAI_GMAIL_WATCH_PUBLIC_URL` | Optional HTTPS receiver origin, retaining the app's base path; defaults to `MOYAI_PUBLIC_URL` |
+
+The topic, subscription and sender settings must be configured together. Create
+the Pub/Sub topic and an authenticated push subscription to the exact
+`<receiver-origin><base-path>/hooks/dot/gmail` endpoint. Set the OIDC audience
+to that exact URL. Grant `gmail-api-push@system.gserviceaccount.com` publish
+access on the topic and give the Pub/Sub service agent the documented ability
+to mint an OIDC token for the dedicated sender account. The provisioning identity
+also needs permission to attach that account. The sender requires no Gmail data
+access, service-account key, or domain-wide delegation.
+
+For a private UI, publish only the exact provider webhook paths through the
+installation's ingress. Do not expose the UI, API, or the entire `/hooks/` prefix.
+If Cloudflare Access protects the origin, add the exact Gmail receiver path to
+`CLOUDFLARE_ACCESS_WEBHOOK_PATHS` and its matching edge policy; Google token
+verification still applies. Do not send Google callbacks through the separate
+broker ingress, which intentionally exposes only broker routes.
+
+Native schema v47 adds the watch table and a frozen additive expansion. The V4
+input activity uses `moyai-dot-gmail-watch-v1`; existing V1/V2/V3 histories retain
+their prior path. Apply the supported schema expansion and versioned/drained
+worker rollout before enabling push. An unset configuration keeps polling
+operational. Verify actual Google delivery after deploying; local signed
+synthetic envelopes establish application behavior, not cloud IAM or routing.
 
 ## Typed boundaries
 
@@ -269,4 +342,7 @@ must exercise the real app, configured model and provider and record the result.
 - [Message reads and formats](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.messages/get)
 - [Thread reads](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.threads/get)
 - [Gmail scopes](https://developers.google.com/workspace/gmail/api/auth/scopes)
+- [Gmail push notifications and renewal](https://developers.google.com/workspace/gmail/api/guides/push)
+- [Watch registration](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users/watch)
+- [Authenticated Pub/Sub push](https://cloud.google.com/pubsub/docs/authenticate-push-subscriptions)
 - [Official Python SDK thread safety](https://googleapis.github.io/google-api-python-client/docs/thread_safety.html)

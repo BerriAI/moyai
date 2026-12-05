@@ -7,7 +7,6 @@ import json
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
-from app.config import Settings as ProductSettings
 from app.connector_errors import ConnectorError
 from app.slack_files import SlackFileError, SlackFiles
 from fastapi import HTTPException
@@ -89,10 +88,7 @@ class BotSlackFileReader(SlackFiles):
         self.source = source
         # Preview extraction is local. Keep audio originals, but do not invoke
         # the legacy unmetered transcription gateway on the creator's behalf.
-        limit = (
-            source.runtime.product.settings.attachment_storage_limit_mb if source.runtime.product is not None
-            else ProductSettings.model_fields["attachment_storage_limit_mb"].default
-        )
+        limit = source.runtime.product.settings.attachment_storage_limit_mb
         super().__init__(SimpleNamespace(
             connectors=source, settings=SimpleNamespace(
                 attachment_storage_limit_mb=limit,

@@ -89,7 +89,25 @@ BOT_SLACK_RUNTIME_SCHEMA_VERSION = "2026-11-30-bot-slack-runtime-v42"
 BOT_MODELS_SCHEMA_VERSION = "2026-11-30-bot-models-v43"
 BOT_USAGE_SCHEMA_VERSION = "2026-11-30-bot-usage-v44"
 BOT_INBOX_SCHEMA_VERSION = "2026-11-30-bot-inbox-v45"
-PRODUCT_SCHEMA_VERSION = BOT_INBOX_SCHEMA_VERSION
+DOT_CALENDAR_WATCH_SCHEMA_VERSION = "2026-11-30-dot-calendar-watch-v46"
+DOT_GMAIL_WATCH_SCHEMA_VERSION = "2026-11-30-dot-gmail-watch-v47"
+BOT_ACCESS_REQUEST_SCHEMA_VERSION = "2026-11-30-bot-access-requests-v48"
+BOT_PEER_SCHEMA_VERSION = "2026-11-30-bot-peers-v49"
+BOT_PEER_REQUEST_SCHEMA_VERSION = "2026-11-30-bot-peer-requests-v50"
+BOT_TEMPLATE_SCHEMA_VERSION = "2026-11-30-bot-templates-v51"
+BOT_SHARED_MEMORY_SCHEMA_VERSION = "2026-12-01-bot-shared-memory-v52"
+BOT_SHARED_COORDINATOR_SCHEMA_VERSION = "2026-12-01-bot-shared-coordinator-v53"
+BOT_SLACK_POLICY_SCHEMA_VERSION = "2026-12-01-bot-slack-policy-v54"
+BOT_AUTOMATION_POLICY_SCHEMA_VERSION = "2026-12-01-bot-automation-policy-v55"
+BOT_TASK_SCHEMA_VERSION = "2026-12-01-bot-tasks-v56"
+BOT_PROMISE_SCHEMA_VERSION = "2026-12-01-bot-promises-v57"
+BOT_TASK_ASSIGNEE_SCHEMA_VERSION = "2026-12-01-bot-task-assignees-v58"
+CHAT_SHARING_SCHEMA_VERSION = "2026-12-01-chat-sharing-v59"
+RECOVERY_RESULTS_SCHEMA_VERSION = "2026-12-03-recovery-results-v60"
+GUEST_EXECUTION_SCHEMA_VERSION = "2026-12-03-guest-execution-v61"
+GATEWAY_LOGIN_SCHEMA_VERSION = "2026-12-04-gateway-login-v62"
+GUEST_NAMESPACE_SCHEMA_VERSION = "2026-12-04-guest-namespace-v63"
+PRODUCT_SCHEMA_VERSION = GUEST_NAMESPACE_SCHEMA_VERSION
 RECEIPTS = "moyai_app_schema_versions"
 GRANT_TABLE = "moyai_product_turn_authority"
 GRANT_TRIGGER = "moyai_product_grant_immutable"
@@ -203,6 +221,32 @@ MIGRATIONS = (
     (BOT_MODELS_SCHEMA_VERSION, frozenset({"moyai_bot_model_defaults"})),
     (BOT_USAGE_SCHEMA_VERSION, frozenset({"moyai_bot_model_budgets"})),
     (BOT_INBOX_SCHEMA_VERSION, frozenset({"moyai_bot_inbox_notices", "moyai_bot_inbox_preferences"})),
+    (DOT_CALENDAR_WATCH_SCHEMA_VERSION, frozenset({"moyai_dot_calendar_watches"})),
+    (DOT_GMAIL_WATCH_SCHEMA_VERSION, frozenset({"moyai_dot_gmail_watches"})),
+    (BOT_ACCESS_REQUEST_SCHEMA_VERSION, frozenset({"moyai_bot_access_requests"})),
+    (BOT_PEER_SCHEMA_VERSION, frozenset({"moyai_bot_peer_grants"})),
+    (BOT_PEER_REQUEST_SCHEMA_VERSION, frozenset({"moyai_bot_peer_requests"})),
+    (BOT_TEMPLATE_SCHEMA_VERSION, frozenset({"moyai_bot_templates", "moyai_bot_template_changes"})),
+    (BOT_SHARED_MEMORY_SCHEMA_VERSION, frozenset({"moyai_bot_shared_memory"})),
+    (BOT_SHARED_COORDINATOR_SCHEMA_VERSION, frozenset({
+        "moyai_bot_shared_coordinators", "moyai_bot_slack_subscriptions", "moyai_bot_slack_turn_routes",
+    })),
+    (BOT_SLACK_POLICY_SCHEMA_VERSION, frozenset({"moyai_bot_slack_policies"})),
+    (BOT_AUTOMATION_POLICY_SCHEMA_VERSION, frozenset({"moyai_bot_automation_policies"})),
+    (BOT_TASK_SCHEMA_VERSION, frozenset({
+        "moyai_bot_task_boards", "moyai_bot_tasks", "moyai_bot_task_dependencies", "moyai_bot_task_changes",
+    })),
+    (BOT_PROMISE_SCHEMA_VERSION, frozenset({
+        "moyai_bot_promises", "moyai_bot_promise_changes", "moyai_bot_promise_wakes",
+    })),
+    (BOT_TASK_ASSIGNEE_SCHEMA_VERSION, frozenset({"moyai_bot_task_assignees"})),
+    (CHAT_SHARING_SCHEMA_VERSION, frozenset({"moyai_chat_memberships", "moyai_chat_turn_memberships"})),
+    (RECOVERY_RESULTS_SCHEMA_VERSION, frozenset()),
+    (GUEST_EXECUTION_SCHEMA_VERSION, frozenset({
+        "moyai_guest_executions", "moyai_guest_runs", "moyai_guest_operations",
+    })),
+    (GATEWAY_LOGIN_SCHEMA_VERSION, frozenset({"moyai_gateway_credentials"})),
+    (GUEST_NAMESPACE_SCHEMA_VERSION, frozenset({"moyai_guest_namespaces"})),
 )
 
 # Existing tables can gain reviewed plain nullable columns without changing
@@ -210,6 +254,11 @@ MIGRATIONS = (
 # migration version, alongside a frozen online expansion. No entries are
 # needed for columns introduced with their table.
 COLUMN_MIGRATIONS: dict[str, frozenset[tuple[str, str]]] = {
+    RECOVERY_RESULTS_SCHEMA_VERSION: frozenset({
+        ("moyai_effects", "dispatch_token"), ("moyai_effects", "result_object"),
+        ("moyai_product_inference_requests", "request_fingerprint"),
+        ("moyai_product_inference_requests", "result_object"),
+    }),
     DOT_SYNC_PROBE_SCHEMA_VERSION: frozenset({("moyai_dot_discovery_turns", "sync_probe")}),
     BOT_SLACK_EXECUTION_SCHEMA_VERSION: frozenset({("moyai_bot_connection_grants", "slack_allowed")}),
     OAUTH_AUTHORIZATION_SCHEMA_VERSION: frozenset({("moyai_oauth_credentials", "authorization_revision")}),
@@ -226,6 +275,9 @@ COLUMN_MIGRATIONS: dict[str, frozenset[tuple[str, str]]] = {
 
 class ProductSchemaError(RuntimeError):
     pass
+
+
+
 
 
 def _schema(value: str | None) -> str:
@@ -305,10 +357,16 @@ def application_metadata(schema: str, *, version: str = PRODUCT_SCHEMA_VERSION) 
         "responsibility_models",
         "dot_models",
         "bot_models",
+        "bot_task_models",
+        "bot_promise_models",
         "bot_usage",
         "bot_resource_models",
+        "bot_peer_models",
+        "bot_template_models",
         "bot_execution_models",
         "bot_slack_models",
+        "guest_models",
+        "gateway_login_models",
     ):
         import_module(f"{__package__}.{module}")
     included = frozenset().union(*(item[1] for item in MIGRATIONS[:versions.index(version) + 1]))

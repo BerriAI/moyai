@@ -6,7 +6,6 @@ import sys
 from pathlib import Path
 from unittest.mock import AsyncMock
 
-import httpx
 import pytest
 from test_deployment_package import install_environment as install_fixture
 from test_deployment_package import prepared
@@ -22,7 +21,7 @@ IMAGE = "ghcr.io/berriai/moyai@sha256:" + "a" * 64
 def test_installer_retains_explicit_computer_lifetime_and_idle_window(install_environment):
     values, _ = install_config.prepare(
         {**install_environment, "MOYAI_COMPUTER_TIMEOUT": "28800", "MOYAI_COMPUTER_IDLE_TIMEOUT": "60"},
-        image=IMAGE, topology="split", temporal="external", secrets_from_env=False,
+        image=IMAGE, temporal="external", secrets_from_env=False,
     )
     assert values["MOYAI_COMPUTER_TIMEOUT"] == "28800"
     assert values["MOYAI_COMPUTER_IDLE_TIMEOUT"] == "60"
@@ -41,7 +40,7 @@ def test_slack_configuration_survives_installation_without_leaking_external_secr
         "GOOGLE_ALLOWED_DOMAINS": "example.com",
     }
     values, overlay = install_config.prepare(
-        {**install_environment, **slack}, image=IMAGE, topology="split", temporal="external",
+        {**install_environment, **slack}, image=IMAGE, temporal="external",
         secrets_from_env=external_secrets,
     )
     install_config.write_configuration(tmp_path, values, overlay)
@@ -52,6 +51,24 @@ def test_slack_configuration_survives_installation_without_leaking_external_secr
             assert all(name in service["environment"] for service in overlay["services"].values())
         else:
             assert values[name] == value
+
+
+def test_split_installer_passes_entra_secret_through_environment(install_environment, tmp_path):
+    from uuid import uuid4
+
+    identity = {"ENTRA_TENANT_ID": str(uuid4()), "ENTRA_CLIENT_ID": str(uuid4()),
+                "ENTRA_CLIENT_SECRET": "synthetic-test-registration-value"}
+    values, overlay = install_config.prepare(
+        {**install_environment, **identity}, image=IMAGE, temporal="external",
+        secrets_from_env=True,
+    )
+    install_config.write_configuration(tmp_path, values, overlay)
+    for key in ("ENTRA_TENANT_ID", "ENTRA_CLIENT_ID"):
+        assert values[key] == identity[key]
+    assert all("ENTRA_CLIENT_SECRET" in service["environment"] for service in overlay["services"].values())
+    assert all(identity["ENTRA_CLIENT_SECRET"] not in path.read_text() for path in tmp_path.iterdir())
+    wrapper = (Path(__file__).parents[2] / "deploy/docker/moyai.sh").read_text()
+    assert all("--env " + key in wrapper for key in identity)
 
 
 @pytest.mark.parametrize("provider", ["modal", "lambda"])
@@ -78,7 +95,7 @@ def test_interactive_installer_requests_only_selected_sandbox_credentials(
     monkeypatch.setattr(install_config.os, "environ", environment)
     monkeypatch.setattr(sys, "argv", [
         "moyai.install_config", "--image", IMAGE, "--directory", str(tmp_path),
-        "--topology", "split", "--temporal", "external",
+        "--temporal", "external",
     ])
     install_config.main()
     assert ("Modal token ID" in labels) is (provider == "modal")
@@ -86,23 +103,22 @@ def test_interactive_installer_requests_only_selected_sandbox_credentials(
     assert f"SANDBOX_PROVIDER={provider}\n" in (tmp_path / ".env").read_text()
 
 
-@pytest.mark.parametrize("topology", ["standalone", "split"])
 @pytest.mark.parametrize("temporal", ["external", "bundled"])
 @pytest.mark.parametrize("external_secrets", [False, True])
 def test_configuration_selects_matching_services_and_temporal(
-    install_environment, topology, temporal, external_secrets, tmp_path,
+    install_environment, temporal, external_secrets, tmp_path,
 ):
     install_environment["MOYAI_TEMPORAL_DATABASE_PASSWORD"] = "test-temporal-password"
     values, overlay = install_config.prepare(
-        install_environment, image=IMAGE, topology=topology, temporal=temporal, secrets_from_env=external_secrets,
+        install_environment, image=IMAGE, temporal=temporal, secrets_from_env=external_secrets,
     )
-    expected = ["compose.yaml" if topology == "standalone" else "compose.split.yaml"]
+    expected = ["compose.split.yaml"]
     if temporal == "bundled":
         expected.append("compose.temporal.yaml")
     if external_secrets:
         expected.append(install_config.ENVIRONMENT_FILE)
     assert values["COMPOSE_FILE"].split(":") == expected
-    assert values["MOYAI_INSTALL_TOPOLOGY"] == topology
+    assert "MOYAI_INSTALL_TOPOLOGY" not in values
     assert values["MOYAI_TEMPORAL_MODE"] == temporal
     assert values["MOYAI_IMAGE"] == IMAGE
     install_config.write_configuration(tmp_path, values, overlay)
@@ -114,9 +130,7 @@ def test_configuration_selects_matching_services_and_temporal(
             secret = install_environment.get(key)
             if secret:
                 assert secret not in contents
-        services = {"setup", "app"} if topology == "standalone" else {
-            "setup", "coordinator", "broker", "worker", "api", "activate",
-        }
+        services = {"setup", "coordinator", "broker", "worker", "api", "activate"}
         if temporal == "bundled":
             services.add("temporal-namespace")
         assert set(overlay["services"]) == services
@@ -130,7 +144,7 @@ def test_configuration_preserves_literal_credentials_and_existing_files(install_
     literal = "\"literal$NOT_AN_ENV_VAR#'\\value"
     install_environment["LITELLM_API_KEY"] = literal
     values, overlay = install_config.prepare(
-        install_environment, image=IMAGE, topology="standalone", temporal="external", secrets_from_env=False,
+        install_environment, image=IMAGE, temporal="external", secrets_from_env=False,
     )
     install_config.write_configuration(tmp_path, values, overlay)
     original = (tmp_path / ".env").read_bytes()
@@ -145,7 +159,7 @@ def test_configuration_rejects_newline_injection_without_printing_secret(install
     with pytest.raises(InstallationError) as error:
         install_config.prepare(
             {**install_environment, "LITELLM_API_KEY": secret}, image=IMAGE,
-            topology="standalone", temporal="external", secrets_from_env=False,
+            temporal="external", secrets_from_env=False,
         )
     assert "LITELLM_API_KEY" in str(error.value) and "private-value" not in str(error.value)
 
@@ -155,7 +169,7 @@ def test_bundled_password_is_generated_and_retained_without_an_extra_input(
     install_environment, tmp_path, secrets_from_env,
 ):
     values, _ = install_config.prepare(
-        install_environment, image=IMAGE, topology="standalone", temporal="bundled", secrets_from_env=secrets_from_env,
+        install_environment, image=IMAGE, temporal="bundled", secrets_from_env=secrets_from_env,
     )
     assert len(values["MOYAI_TEMPORAL_DATABASE_PASSWORD"]) == 48
     assert values.get("TEMPORAL_API_KEY", "") == "" and values["TEMPORAL_TLS"] == "false"
@@ -265,21 +279,6 @@ async def test_readiness_never_reports_a_gated_installation_as_serving(install_e
         await deployment.ready(install_environment, state, values)
 
 
-async def test_standalone_readiness_reports_http_health_separately_from_model_execution(
-    install_environment, monkeypatch,
-):
-    state, values = prepared(install_environment)
-    state.update(phase="initialized", activation_pending=False)
-    client = httpx.AsyncClient
-    transport = httpx.MockTransport(lambda request: httpx.Response(200, json={
-        "status": "ok", "engine": "pydantic-ai", "durability": "temporal",
-    }))
-    monkeypatch.setattr(deployment.httpx, "AsyncClient", lambda **kwargs: client(**kwargs, transport=transport))
-    report = await deployment.ready(install_environment, state, values)
-    assert report["http"] == "healthy" and report["model_execution"] == "not_checked"
-    assert not any(secret in json.dumps(report) for secret in state["secrets"].values())
-
-
 @pytest.mark.parametrize("failure", ["before", "after", "paused"])
 async def test_initial_activation_recovers_only_its_original_resume(install_environment, monkeypatch, failure):
     install_environment["MOYAI_INSTALL_TOPOLOGY"] = "split"
@@ -337,5 +336,13 @@ def test_read_only_commands_do_not_wait_for_the_maintenance_file_lock(tmp_path, 
 
 def test_installer_preserves_explicit_broker_url(install_environment):
     install_environment['MOYAI_BROKER_URL'] = 'https://broker.example.test'
-    values, _ = install_config.prepare(install_environment, image=IMAGE, topology='split', temporal='external', secrets_from_env=False)
+    values, _ = install_config.prepare(install_environment, image=IMAGE, temporal='external', secrets_from_env=False)
     assert values['MOYAI_BROKER_URL'] == 'https://broker.example.test'
+
+
+def test_asking_for_the_retired_single_container_layout_is_refused_not_ignored(install_environment):
+    with pytest.raises(InstallationError, match="Single-container installations are no longer supported"):
+        install_config.prepare(
+            {**install_environment, "MOYAI_INSTALL_TOPOLOGY": "standalone"}, image=IMAGE, temporal="external",
+            secrets_from_env=False,
+        )

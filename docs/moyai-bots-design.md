@@ -28,9 +28,21 @@ resource-grant execution, managed child sessions, Slack, or full feature parity.
 
 Connection grants now refer to exact native or canonical accounts and preserve
 the giver's admitted identity and source authority. They store restrictions and
-references, not copied credentials. Configure permission adds a grant; sharing
-permission or the original giver removes it. Givers retain a revocation endpoint
-after losing bot membership. Sharing → What it can access displays provenance,
+references, not copied credentials. Configurers manage connections. A member with
+**Can use** can also grant one private, built-in provider account they own from
+**Sharing → What it can access**. Bot members can see the account label and
+who granted it. This grants read access to the bot. Future
+web inputs, scheduled runs, and requests from authorized peer bots can use it.
+A direct Slack input cannot use this grant. People may still see information
+already saved in shared history or returned by an authorized peer.
+
+Adding personal access does not change work already admitted, including a
+parked question or its continuation. Send a fresh message to use the account.
+Custom MCP servers and personal model gateway keys are ineligible for member
+self-consent. The existing connection and provider policies still apply.
+The giver can withdraw access in **Bots → Connections you’ve given** even after losing
+bot membership; the receipt then shows a bot ID instead of a private bot name.
+Revocation cannot erase results already saved. Sharing → What it can access displays provenance,
 effective limits, and unavailable access. Account changes require a new grant;
 regranting does not restore previously captured execution references.
 

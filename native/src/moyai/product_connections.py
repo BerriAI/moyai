@@ -664,6 +664,12 @@ class ProductConnections:
         for name, (provider, write, schema, description) in TOOLS.items():
             if provider != grant.kind or (write and grant.read_only):
                 continue
+            if provider == "google_calendar" and write:
+                from .calendar_changes import reviewed_tool
+                if (grant.policy.get("oauth") and grant.policy.get("calendar_event_writes") and not scope.attention
+                    and name.removeprefix("google_calendar_") in (grant.policy.get("allowed_tools") or [])):
+                    tools.append(reviewed_tool(self, grant, name))
+                continue
             # These old operations depend on canonical run-bound file/identity
             # services; the bot adapter exposes their explicit compatibility state.
             if provider == "slack" and name not in {"slack_search", "slack_channel", "slack_thread", "slack_me", "slack_send"}:

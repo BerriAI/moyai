@@ -17,6 +17,21 @@ desktop = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(desktop)
 
 
+def test_cold_browser_can_become_ready_after_ten_seconds_within_the_request(monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(desktop.time, "time", lambda: clock[0])
+    monkeypatch.setattr(desktop.time, "sleep", lambda delay: clock.__setitem__(0, clock[0] + delay))
+    process = Mock()
+    process.poll.return_value = None
+    assert desktop.wait_for_browser(lambda: ["window"] if clock[0] >= 145 else [], 150, process) == ["window"]
+    with pytest.raises(TimeoutError):
+        desktop.wait_for_browser(lambda: False, 146, process)
+    process.poll.return_value = 1
+    with pytest.raises(RuntimeError, match="exited"):
+        desktop.wait_for_browser(lambda: False, 150, process)
+    assert clock[0] == 146
+
+
 @pytest.fixture
 def services(monkeypatch):
     commands = {}

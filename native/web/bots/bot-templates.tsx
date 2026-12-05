@@ -1,6 +1,9 @@
-import { useEffect, useRef } from "react"
+import { useEffect, useRef, useState } from "react"
 import { ArrowLeft, ChevronRight, FileText } from "lucide-react"
 import { Button } from "@/components/ui/button"
+import { Input } from "@/components/ui/input"
+import { listBotTemplates, type ListBotTemplatesData } from "../generated/api"
+import { ReadNotice, useBotRead } from "./bot-state"
 import { CreateBotDialog, type BotCreationDefaults } from "./bot-create"
 import { BotTemplateChat } from "./bot-template-chat"
 
@@ -56,9 +59,48 @@ export function BotTemplates({ templateId }: { templateId?: string }) {
       <div className="bot-template-prompt" role="region" tabIndex={0} aria-label={`${template.name} instructions`}>{template.instructions}</div>
       <p className="bot-hint">Your bot gets its own copy. Later template changes will not update it. Accounts, secrets, memory, chats and automations are not copied.</p>
     </> : templateId ? <div className="bot-empty"><p>This template is not available. Choose one from the library.</p></div>
-      : <div className="bots-grid">{templates.map(item => <a className="bot-card bot-template-card" key={item.id} href={`#bots/templates/${item.id}`}>
+      : <TemplateLibrary />}
+  </section>
+}
+
+type LibraryView = NonNullable<NonNullable<ListBotTemplatesData["query"]>["view"]> | "moyai"
+
+function TemplateLibrary() {
+  const [view, setView] = useState<LibraryView>("all"), [query, setQuery] = useState(""), [before, setBefore] = useState<string>()
+  const read = useBotRead(`${view}:${before ?? ""}`, async signal => (await listBotTemplates({
+    query: { view: view === "moyai" ? "all" : view, before, limit: 50 }, signal,
+  })).data)
+  const match = (name: string, description: string) => `${name} ${description}`.toLowerCase().includes(query.toLowerCase())
+  const builtin = (view === "all" && !before || view === "moyai") ? templates.filter(item => match(item.name, item.description)) : []
+  const saved = view === "moyai" ? [] : read.data?.items.filter(item => match(item.content?.name ?? "Template draft", item.content?.description ?? "")) ?? []
+  return <>
+    <div className="bot-work-filters" role="group" aria-label="Template library">
+      {([
+        ["all", "All templates"], ["moyai", "Moyai"], ["mine", "Created by me"], ["organization", "Organization"],
+      ] satisfies [LibraryView, string][]).map(([value, label]) => <Button key={value} variant={view === value ? "secondary" : "outline"}
+        aria-pressed={view === value} onClick={() => { setView(value); setBefore(undefined) }}>{label}</Button>)}
+    </div>
+    <div className="bots-toolbar"><Input type="search" aria-label="Search loaded templates" placeholder="Search templates on this page"
+      value={query} onChange={event => setQuery(event.target.value)} /></div>
+    {view !== "moyai" && <ReadNotice error={read.error} retry={read.refresh} />}
+    <div className="bots-grid">
+      {builtin.map(item => <a className="bot-card bot-template-card" key={item.id} href={`#bots/templates/${item.id}`}>
         <div className="bot-card-top"><span className="bot-avatar"><FileText aria-hidden="true" /></span><span className="bot-state">Moyai</span></div>
         <h2>{item.name}</h2><p>{item.description}</p><div className="bot-card-footer"><span>Preview instructions</span><ChevronRight size={16} /></div>
-      </a>)}</div>}
-  </section>
+      </a>)}
+      {saved.map(item => <a className="bot-card bot-template-card" key={item.id} href={`#bots/templates/library/${item.id}`}>
+        <div className="bot-card-top"><span className="bot-avatar"><FileText aria-hidden="true" /></span><span className="bot-state">{item.visibility === "private" ? "Private draft" : "Organization"}</span></div>
+        <h2>{item.content?.name ?? (item.draft_status === "drafting" ? "Drafting template…" : "Draft needs attention")}</h2>
+        <p>{item.content?.description ?? "Open the draft to check its progress."}</p>
+        <div className="bot-card-footer"><span>By {item.author_name}</span><ChevronRight size={16} /></div>
+      </a>)}
+    </div>
+    {!builtin.length && !saved.length && <div className="bot-empty" role="status"><h2>{!read.data && view !== "moyai" && !read.error ? "Loading templates…" : query ? "No matching templates" : "No templates here yet"}</h2>
+      <p>{query ? "Try another search or clear it." : "Create a draft from a private bot’s General settings."}</p>
+      {query && <Button variant="outline" onClick={() => setQuery("")}>Clear search</Button>}</div>}
+    {view !== "moyai" && <div className="bot-actions">
+      {before && <Button variant="outline" onClick={() => setBefore(undefined)}>Newest templates</Button>}
+      {read.data?.next_before && <Button variant="outline" onClick={() => setBefore(read.data?.next_before ?? undefined)}>Older templates</Button>}
+    </div>}
+  </>
 }

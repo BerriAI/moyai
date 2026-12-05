@@ -12,11 +12,12 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
 
+from app.kubernetes_sandbox_config import KubernetesSandboxConfig
 from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import SettingsConfigDict
 
 
-class Settings(BaseSettings):
+class Settings(KubernetesSandboxConfig):
     model_config = SettingsConfigDict(
         env_file=".env", extra="ignore", populate_by_name=True, hide_input_in_errors=True,
     )
@@ -24,9 +25,6 @@ class Settings(BaseSettings):
     data_dir: Path = Field(default=Path(".data"), validation_alias="DATA_DIR")
     database_url: str = Field(default="", validation_alias="MOYAI_DATABASE_URL")
     database_pool_size: int = Field(default=8, ge=1, le=256, validation_alias="MOYAI_DATABASE_POOL_SIZE")
-    product_mode: Literal["standalone", "existing"] = Field(
-        default="standalone", validation_alias="MOYAI_PRODUCT_MODE",
-    )
     database_schema: str = Field(
         default="", pattern=r"^(?:[a-z][a-z0-9_]{0,62})?$",
         validation_alias="MOYAI_NATIVE_DATABASE_SCHEMA",
@@ -36,9 +34,9 @@ class Settings(BaseSettings):
     )
     encryption_key: SecretStr = Field(default=SecretStr(""), validation_alias="ENCRYPTION_KEY")
     workspace_password: SecretStr = Field(default=SecretStr(""), validation_alias="WORKSPACE_PASSWORD")
-    administrator: str = Field(default="admin", validation_alias="MOYAI_ADMIN_USER")
     gateway_url: str = Field(default="", validation_alias="LITELLM_API_BASE")
     gateway_key: SecretStr = Field(default=SecretStr(""), validation_alias="LITELLM_API_KEY")
+    gateway_login: bool = Field(default=False, validation_alias="MOYAI_GATEWAY_LOGIN")
     trace_endpoint: str = Field(default="", validation_alias="LITELLM_TRACE_ENDPOINT")
     trace_api_key: SecretStr = Field(default=SecretStr(""), validation_alias="LITELLM_TRACE_API_KEY")
     trace_include_content: bool = Field(default=False, validation_alias="LITELLM_TRACE_INCLUDE_CONTENT")
@@ -65,6 +63,16 @@ class Settings(BaseSettings):
     worker_adoption_bridge: bool = Field(default=False, validation_alias="MOYAI_WORKER_ADOPTION_BRIDGE")
     temporal_api_key: SecretStr = Field(default=SecretStr(""), validation_alias="TEMPORAL_API_KEY")
     temporal_tls: bool = Field(default=False, validation_alias="TEMPORAL_TLS")
+    guest_execution_enabled: bool | None = Field(default=None, validation_alias="MOYAI_GUEST_EXECUTION_ENABLED")
+    guest_broker_url: str = Field(default="", validation_alias="MOYAI_GUEST_BROKER_URL")
+    guest_broker_ca: str = Field(default="", validation_alias="MOYAI_GUEST_BROKER_CA")
+    guest_temporal_admin_address: str = Field(default="", validation_alias="MOYAI_GUEST_TEMPORAL_ADMIN_ADDRESS")
+    guest_temporal_address: str = Field(default="", validation_alias="MOYAI_GUEST_TEMPORAL_ADDRESS")
+    guest_temporal_admin_key: SecretStr = Field(default=SecretStr(""), validation_alias="MOYAI_GUEST_TEMPORAL_ADMIN_KEY")
+    guest_temporal_ca: str = Field(default="", validation_alias="MOYAI_GUEST_TEMPORAL_CA")
+    guest_temporal_signing_key: SecretStr = Field(
+        default=SecretStr(""), validation_alias="MOYAI_GUEST_TEMPORAL_SIGNING_KEY",
+    )
     compress_temporal_payloads: bool = Field(
         default=False, validation_alias="MOYAI_COMPRESS_TEMPORAL_PAYLOADS",
     )
@@ -93,7 +101,7 @@ class Settings(BaseSettings):
         default="vm",
         validation_alias=AliasChoices("MOYAI_MODAL_RUNTIME", "MODAL_FUNCTION_RUNTIME"),
     )
-    sandbox_provider: Literal["modal", "lambda"] = Field(default="modal", validation_alias="SANDBOX_PROVIDER")
+    sandbox_provider: Literal["modal", "lambda", "kubernetes"] = Field(default="modal", validation_alias="SANDBOX_PROVIDER")
     lambda_region: str = Field(default="us-east-1", validation_alias="LAMBDA_REGION")
     lambda_profile: str = Field(default="", validation_alias="LAMBDA_PROFILE")
     lambda_image: str = Field(default="", validation_alias="LAMBDA_IMAGE")
@@ -120,6 +128,19 @@ class Settings(BaseSettings):
     )
     secure_cookies: bool = Field(default=False, validation_alias="MOYAI_SECURE_COOKIES")
     public_url: str = Field(default="", validation_alias=AliasChoices("MOYAI_PUBLIC_URL", "PUBLIC_URL"))
+    calendar_watch_public_url: str = Field(
+        default="", max_length=2048, validation_alias="MOYAI_CALENDAR_WATCH_PUBLIC_URL",
+    )
+    gmail_watch_public_url: str = Field(
+        default="", max_length=2048, validation_alias="MOYAI_GMAIL_WATCH_PUBLIC_URL",
+    )
+    gmail_watch_topic: str = Field(default="", max_length=512, validation_alias="MOYAI_GMAIL_WATCH_TOPIC")
+    gmail_push_subscription: str = Field(
+        default="", max_length=512, validation_alias="MOYAI_GMAIL_PUSH_SUBSCRIPTION",
+    )
+    gmail_push_service_account: str = Field(
+        default="", max_length=320, validation_alias="MOYAI_GMAIL_PUSH_SERVICE_ACCOUNT",
+    )
     slack_signing_secret: SecretStr = Field(default=SecretStr(""), validation_alias="SLACK_SIGNING_SECRET")
     slack_bot_token: SecretStr = Field(default=SecretStr(""), validation_alias="SLACK_BOT_TOKEN")
     slack_team_id: str = Field(default="", validation_alias="SLACK_TEAM_ID")
@@ -153,6 +174,67 @@ class Settings(BaseSettings):
             _ = parsed.port
         return values
 
+    @field_validator("calendar_watch_public_url", "gmail_watch_public_url")
+    @classmethod
+    def calendar_receiver_origin(cls, value: str) -> str:
+        if value:
+            from app.public_url import base_path
+
+            parsed = urlsplit(value)
+            if (
+                parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password
+                or parsed.query or parsed.fragment or "\\" in value
+            ):
+                raise ValueError("Google webhook origins require HTTPS without credentials, query or fragment.")
+            _ = parsed.port
+            base_path(value)
+        return value
+
+    @model_validator(mode="after")
+    def calendar_receiver_path(self) -> Settings:
+        if self.calendar_watch_public_url:
+            from app.public_url import base_path
+
+            if base_path(self.calendar_watch_public_url) != base_path(self.public_url):
+                raise ValueError("Calendar receiver and browser URLs must use the same application base path.")
+        return self
+
+    @model_validator(mode="after")
+    def gmail_push_configuration(self) -> Settings:
+        import re
+
+        from app.public_url import base_path
+
+        configured = (self.gmail_watch_topic, self.gmail_push_subscription, self.gmail_push_service_account)
+        if any(configured) and not all(configured):
+            raise ValueError("Gmail push requires a topic, subscription and push service-account identity together.")
+        if self.gmail_watch_public_url:
+            if not all(configured):
+                raise ValueError("A Gmail receiver URL requires the complete Gmail push configuration.")
+            if base_path(self.gmail_watch_public_url) != base_path(self.public_url):
+                raise ValueError("Gmail receiver and browser URLs must use the same application base path.")
+        if all(configured):
+            project = r"projects/[a-z][a-z0-9-]{4,28}[a-z0-9]"
+            resource = r"[A-Za-z][A-Za-z0-9._~+%-]{2,254}"
+            if (
+                re.fullmatch(project + r"/topics/" + resource, self.gmail_watch_topic) is None
+                or re.fullmatch(project + r"/subscriptions/" + resource, self.gmail_push_subscription) is None
+                or self.gmail_watch_topic.rsplit("/", 1)[-1].startswith("goog")
+                or self.gmail_push_subscription.rsplit("/", 1)[-1].startswith("goog")
+                or self.gmail_watch_topic.split("/")[1] != self.gmail_push_subscription.split("/")[1]
+                or re.fullmatch(r"[a-z0-9-]+@[a-z0-9-]+\.iam\.gserviceaccount\.com",
+                                self.gmail_push_service_account) is None
+            ):
+                raise ValueError("Use a Gmail topic/subscription in one project and an exact push service-account email.")
+            parsed = urlsplit(self.gmail_watch_public_url or self.public_url)
+            if (
+                parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password
+                or parsed.query or parsed.fragment or "\\" in parsed.geturl()
+            ):
+                raise ValueError("Configured Gmail push requires a reachable HTTPS receiver origin.")
+            _ = parsed.port
+        return self
+
     @model_validator(mode="after")
     def tracing_configuration(self) -> Settings:
         if bool(self.trace_endpoint) != bool(self.trace_api_key.get_secret_value()):
@@ -179,8 +261,8 @@ class Settings(BaseSettings):
     def worker_version_is_complete(self) -> Settings:
         if bool(self.worker_deployment) != bool(self.worker_build_id):
             raise ValueError("Worker deployment name and build ID must be configured together.")
-        if self.worker_adoption_bridge and (self.product_mode != "existing" or not self.worker_deployment):
-            raise ValueError("Worker adoption bridging requires an existing product and an explicit worker version.")
+        if self.worker_adoption_bridge and not self.worker_deployment:
+            raise ValueError("Worker adoption bridging requires an explicit worker version.")
         return self
 
     @property
@@ -236,15 +318,17 @@ class Settings(BaseSettings):
         return value
 
     def validate_worker(self, *, brokered: bool = False) -> None:
+        if self.sandbox_provider == "kubernetes":
+            self.validate_kubernetes()
+            if not self.artifact_bucket:
+                raise ValueError("Kubernetes sandboxes require OBJECT_STORAGE_BUCKET.")
         if self.sandbox_provider == "lambda" and not all((
             self.lambda_region, self.lambda_image, self.lambda_image_version, self.lambda_checkpoint_bucket,
         )):
             raise ValueError("Lambda requires LAMBDA_REGION, LAMBDA_IMAGE, LAMBDA_IMAGE_VERSION and LAMBDA_CHECKPOINT_BUCKET.")
         if not self.gateway_url.strip():
             raise ValueError("Set LITELLM_API_BASE before starting an execution worker.")
-        if not self.gateway_key.get_secret_value() and not (
-            self.product_mode == "existing" and brokered
-        ):
+        if not self.gateway_key.get_secret_value() and not brokered:
             raise ValueError("Set LITELLM_API_KEY before starting an execution worker.")
         origin = urlsplit(self.gateway_url)
         if origin.username or origin.password or not (
@@ -252,4 +336,13 @@ class Settings(BaseSettings):
             or (origin.scheme == "http" and origin.hostname in {"localhost", "127.0.0.1", "::1"})
         ):
             raise ValueError("The model gateway must use HTTPS or an explicit loopback test endpoint.")
+
+    def uses_guest_agent(self, provider: str) -> bool:
+        """The guest broker authorizes inference against existing product accounts."""
+        return provider == "lambda"
+
+    @property
+    def guest_broker_enabled(self) -> bool:
+        """An operator refusal closes the broker; it never changes placement."""
+        return self.uses_guest_agent(self.sandbox_provider) if self.guest_execution_enabled is None else self.guest_execution_enabled
 

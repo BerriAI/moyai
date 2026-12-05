@@ -8,10 +8,10 @@ python=/app/.venv/bin/python
 fail() { printf '%s\n' "$1" >&2; exit 1; }
 usage() {
     printf '%s\n' \
-        'Usage: sh moyai.sh configure [--from-env] [--secrets-from-env] [--topology standalone|split] [--temporal external|bundled]' \
+        'Usage: sh moyai.sh configure [--from-env] [--secrets-from-env] [--temporal external|bundled]' \
         '       sh moyai.sh up [--timeout SECONDS]' \
         '       sh moyai.sh status|validate|check|password|recover-setup' \
-        '       sh moyai.sh pause|resume|maintenance-status  (split installations)' \
+        '       sh moyai.sh pause|resume|maintenance-status' \
         '       sh moyai.sh upgrade registry/image@sha256:digest'
 }
 
@@ -70,7 +70,7 @@ if [ "$action" = configure ]; then
         --env LINEAR_CLIENT_ID --env LINEAR_CLIENT_SECRET --env NOTION_CLIENT_ID --env NOTION_CLIENT_SECRET \
         --env SLACK_BOT_ENABLED --env SLACK_SESSION_USERS --env SLACK_THREAD_CHAT_ENABLED \
         --env SLACK_DM_ENABLED --env SLACK_IDENTITY_LINKING_ENABLED --env SLACK_BOT_TOKEN --env SLACK_TEAM_ID \
-        --env GOOGLE_ALLOWED_DOMAINS \
+        --env GOOGLE_ALLOWED_DOMAINS --env ENTRA_TENANT_ID --env ENTRA_CLIENT_ID --env ENTRA_CLIENT_SECRET \
         --env TEMPORAL_ADDRESS --env TEMPORAL_NAMESPACE --env TEMPORAL_TLS --env TEMPORAL_API_KEY \
         --env MOYAI_TEMPORAL_DATABASE_PASSWORD \
         --env CLOUDFLARE_ACCESS_CLIENT_ID --env CLOUDFLARE_ACCESS_CLIENT_SECRET \
@@ -138,9 +138,6 @@ case "$action" in
         ;;
     pause|resume|maintenance-status)
         [ "$#" -eq 0 ] || { usage; exit 1; }
-        if compose config --services | grep -qx app; then
-            fail 'Coordinated maintenance commands require the split topology.'
-        fi
         if [ "$action" = maintenance-status ]; then action=status; fi
         command_in_image "$action"
         ;;

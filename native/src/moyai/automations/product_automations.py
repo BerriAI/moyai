@@ -20,7 +20,7 @@ from temporalio import activity, workflow
 from temporalio.common import RetryPolicy, SearchAttributeKey
 
 with workflow.unsafe.imports_passed_through():
-    from app.automation_definitions import Definition, Trigger
+    from app.automation_definitions import Definition, Timing, Trigger
     from app.connector_errors import ConnectorError
     from app.repository_identity import repository_origin, repository_provider
     from fastapi import APIRouter, HTTPException, Query, Request
@@ -59,7 +59,8 @@ BindingState = Literal["active", "paused", "deleted"]
 EMPTY_ATTENTION_PAUSE = "google_empty_pause_generation"
 AUTOMATION_MUTATIONS = frozenset({
     f"automation_{action}" for action in (
-        "create", "update", "migrate", "enable", "pause", "retire", "grant", "self_update", "claim_item", "webhook_setup",
+        "create", "update", "migrate", "enable", "pause", "retire", "grant", "self_update", "claim_item",
+        "webhook_setup", "complete_current",
     )
 })
 
@@ -232,6 +233,15 @@ def _digest(value: Any) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
+def schedule_payload(timing: Timing) -> dict[str, Any]:
+    """Keep pre-window receipt identities for schedules without bounds."""
+    payload = timing.model_dump(mode="json")
+    for field in ("start_at", "end_at"):
+        if payload[field] is None:
+            payload.pop(field)
+    return payload
+
+
 def definition_payload(definition: Definition) -> dict[str, Any]:
     """Preserve existing receipts when new optional selections are absent."""
     payload = definition.model_dump(mode="json")
@@ -248,8 +258,10 @@ def definition_payload(definition: Definition) -> dict[str, Any]:
         payload.pop("visibility")
     if not payload["connection_ids"]:
         payload.pop("connection_ids")
-    for trigger in payload["triggers"]:
-        event = trigger.get("event")
+    for trigger, serialized in zip(definition.triggers, payload["triggers"], strict=True):
+        if trigger.schedule is not None:
+            serialized["schedule"] = schedule_payload(trigger.schedule)
+        event = serialized.get("event")
         if event is not None and not event.get("gitlab_origin"):
             event.pop("gitlab_origin", None)
     return payload
@@ -732,25 +744,25 @@ class ProductAutomationService:
         self, db: AsyncSession, binding: Binding, definition: Definition,
         connections: list[str], workspace: dict,
     ) -> tuple[list[str], dict]:
-        """Select one bounded cohort while the existing admission writer is held.
+        """Select a bounded initial scan without narrowing approved context.
 
-        Only committed admissions consume a cohort. The occurrence receipt and
-        turn retain the selection across retries, failures and process restarts.
+        Only committed scheduled/manual admissions consume a cohort. Account
+        hints start with their changed account and never advance pool rotation.
+        The receipt retains the selection across retries, failures and restarts.
         """
-        if definition.attention_mode != "discovery" or len(connections) <= DISCOVERY_BATCH_SIZE:
+        if definition.attention_mode != "discovery":
             return connections, workspace
-        from ..database import grant_fingerprint
+        from .product_automation_attention_events import PROVIDER as ATTENTION_HINT_PROVIDER
 
         admitted = await db.scalar(select(func.count()).select_from(Occurrence).where(
             Occurrence.automation_id == binding.id, Occurrence.generation == binding.generation,
-            Occurrence.turn_id.is_not(None),
+            Occurrence.turn_id.is_not(None), Occurrence.trigger_id != ATTENTION_HINT_PROVIDER,
         ))
         pool = sorted(connections)
         batches = (len(pool) + DISCOVERY_BATCH_SIZE - 1) // DISCOVERY_BATCH_SIZE
         start = (int(admitted or 0) % batches) * DISCOVERY_BATCH_SIZE
         selected = pool[start:start + DISCOVERY_BATCH_SIZE]
-        grants = await self.database.dots.grants(db, binding.owner_id, selected)
-        return selected, {**workspace, "grants_key": grant_fingerprint(grants)}
+        return connections, {**workspace, "scan_accounts": selected}
 
     @staticmethod
     def _binding_view(binding: Binding | None) -> dict[str, Any] | None:
@@ -946,7 +958,11 @@ class ProductAutomationService:
         await self.authorize_scope_in(db, scope)
         principal = await self.management_principal(db, scope)
         if scope.bot is not None:
-            await self.bots.tool_source(db, scope, principal)
+            if await self.bots.tool_source(db, scope, principal) == "scheduled":
+                scheduled, occurrence = await self.access.monitor_source(db, scope, run_id)
+                source = _definition(await self._row(db, occurrence.automation_id))
+                if scheduled.id != principal.id or source.bot_id != scope.bot.bot_id:
+                    raise HTTPException(403, "The scheduled bot's original authority changed.")
         else:
             await self._tool_source(db, scope, lock=True)
         return principal
@@ -1299,7 +1315,8 @@ class ProductAutomationService:
     async def mutate(
         self, grant: ProductGrant, action: Action, identity: str | None, body: Mutation,
         *, operation_scope: str = "http", scope: RunScope | None = None, effect: str | None = None,
-        effect_attempt: str | None = None,
+        effect_attempt: str | None = None, bot_approved: bool = False,
+        bot_auto_approval: bool = False,
     ) -> dict[str, Any]:
         if not re.fullmatch(r"[A-Za-z0-9_:-]{1,80}", operation_scope):
             raise HTTPException(422, "Invalid operation scope.")
@@ -1318,6 +1335,10 @@ class ProductAutomationService:
                 caller = await self.authorize_tool(scope, scope.root_run_id, db=db)
                 if caller.grant != grant:
                     raise HTTPException(403, "The automation caller changed.")
+                if scope.bot is not None and not bot_approved and not (
+                    bot_auto_approval and await self.bots.auto_approve(db, scope.bot.bot_id)
+                ):
+                    raise HTTPException(403, "Bot schedule changes require approval of this exact tool call.")
             await self.identity.project_native_user(db, principal)
             prior = await db.get(Operation, (principal.id, operation_scope, body.request_key))
             if prior is not None:
@@ -1519,6 +1540,7 @@ class ProductAutomationService:
                 db, turn, automation_id=binding.id, generation=binding.generation,
                 destination=definition.session_id, grants_key=workspace["grants_key"],
                 discovery=definition.attention_mode == "discovery",
+                scan_accounts=workspace.get("scan_accounts"),
                 sources=[
                     source.model_dump() for source in definition.attention_sources
                     if source.connection_id in connections
@@ -1570,6 +1592,12 @@ class ProductAutomationService:
                 return await receipt(db, row, binding, trigger_id, occurrence, "blocked", "Original owner authority is no longer current.")
             if datetime.now(UTC) - scheduled.astimezone(UTC) > timedelta(minutes=15):
                 return await receipt(db, row, binding, trigger_id, occurrence, "skipped", "Occurrence exceeded the fifteen-minute catch-up window.")
+            assert trigger.schedule is not None
+            if not trigger.schedule.within_window(scheduled) or not trigger.schedule.within_window(datetime.now(UTC)):
+                return await receipt(
+                    db, row, binding, trigger_id, occurrence, "skipped",
+                    "Occurrence is outside its schedule window. Already admitted work is retained.",
+                )
             if binding.sync_state != "ready" or binding.synced_generation != generation:
                 raise RuntimeError("Schedule synchronization is pending.")
             if await self._old_active(db, identity):

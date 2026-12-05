@@ -15,6 +15,7 @@ from .bot_slack_contracts import (
     BotSlackConfigure,
     BotSlackHookResponse,
     BotSlackOAuthStart,
+    BotSlackPolicySelection,
     BotSlackSetup,
     BotSlackView,
 )
@@ -39,8 +40,7 @@ def routes(runtime, actor) -> APIRouter:
         return await events.receive(bot_id, await bounded_body(request, MAX_EVENT_BYTES), request.headers)
 
     def session(request: Request) -> str:
-        name = "workspace_session" if runtime.product_identity is not None else "moyai_session"
-        return request.cookies.get(cookie_name(name, runtime.settings.public_url), "")
+        return request.cookies.get(cookie_name("workspace_session", runtime.settings.public_url), "")
 
     @router.get("/api/bots/{bot_id}/slack", operation_id="getBotSlack")
     async def view(bot_id: str, user: User = Depends(actor)) -> BotSlackView:
@@ -75,6 +75,12 @@ def routes(runtime, actor) -> APIRouter:
     @router.post("/api/bots/{bot_id}/slack/disconnect", operation_id="disconnectBotSlack")
     async def disconnect(bot_id: str, body: BotSlackAction, user: User = Depends(actor)) -> BotSlackView:
         return await installations.disconnect(user, bot_id, body)
+
+    @router.put("/api/bots/{bot_id}/slack/policy", operation_id="selectBotSlackPolicy")
+    async def select_policy(
+        bot_id: str, body: BotSlackPolicySelection, user: User = Depends(actor),
+    ) -> BotSlackView:
+        return await installations.select_policy(user, bot_id, body)
 
     @router.get(CALLBACK, include_in_schema=False)
     async def callback(

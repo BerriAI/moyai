@@ -210,6 +210,15 @@ installation**. This exercises actual AWS expiry, not an eight-hour soak. Restor
 the desired production settings through maintenance before retaining it.
 See the [detailed recovery acceptance guide](../../docs/aws-lambda-microvms.md#slack-and-checkpointrestore-acceptance).
 
+For new workspace images, Terraform accepts `workspace_architecture = "arm64"`
+or `"amd64"` (x86-64), `workspace_distribution = "ubuntu"` or `"debian"`, and
+`workspace_user = "nonroot"` or `"root"`. Defaults are ARM64, Ubuntu 24.04 and
+non-root. Select root for system package installation; non-root persists its
+workspace and home and supports project/user package installation. The quickstart
+uses the same image packager as the standalone Lambda CLI. It refuses to replace
+an existing image receipt when source or architecture changes; retain the old
+image for its checkpoints and build a deliberately new named image.
+
 ## Operations, upgrades and teardown
 
 - Daily EBS recovery points are **crash-consistent**, not a demonstrated cross-service

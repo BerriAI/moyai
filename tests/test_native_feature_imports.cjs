@@ -22,7 +22,7 @@ const features = {
     modules: ["api.ts", "debug-trace.ts", "attachment-files.ts", "attachment-uploads.ts",
       "conversations/conversation-state.ts", "conversations/live-transcript.ts", "conversations/work-timeline.ts",
       "workspace/workspace.tsx", "workspace/workspace-types.ts", "settings/settings.css",
-      "automations/automation-helpers.js", "automations/automation-helpers.d.ts"],
+      "automations/automation-helpers.js", "automations/automation-helpers.d.ts", "bots/bot-account-request.tsx"],
   },
 }
 

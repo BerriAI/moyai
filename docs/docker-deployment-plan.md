@@ -7,8 +7,8 @@ configuration and commands.
 
 A customer supplies PostgreSQL, private S3-compatible storage, an external
 Temporal namespace or the bundled-server choice, a LiteLLM gateway/model, and
-Modal credentials. One versioned image runs standalone or as the API,
-coordinator, broker, and execution worker.
+Modal credentials. One versioned image runs the API, coordinator, broker, and
+execution worker.
 
 ## Implemented
 
@@ -22,18 +22,18 @@ coordinator, broker, and execution worker.
 | Start and report readiness | `moyai.sh up` validates before replacing services, waits for service health and the split activation job, and reports HTTP readiness separately from real model execution. Read-only status checks remain available during maintenance. |
 | Prepare schemas | One-shot setup reuses the canonical and native migration code, including separate Harness receipts. Application startup verifies schemas. A PostgreSQL mutex prevents simultaneous installers from preparing the same namespace. |
 | Choose Temporal | External mode checks a supplied namespace. Bundled mode uses a pinned server, durable PostgreSQL persistence/visibility databases, and explicit namespace initialization. |
-| Choose topology | Standalone includes its worker and dispatcher. Split mode starts four roles with shared configuration and routes ordinary requests, `/hooks/*`, and `/broker/*` to their owners. |
+| Run four roles | The package starts four roles with shared configuration and routes ordinary requests, `/hooks/*`, and `/broker/*` to their owners. |
 | Activate execution | Split activation checks each role's release identity and the public broker's exact owner. Broker routing starts first; browser/webhook ingress opens only after resume is confirmed. Initial activation requires an untouched, drained bootstrap generation and retains its exact resume command for recovery after interruption. Later maintenance remains an explicit operation. |
 | Check dependencies | Diagnostics test PostgreSQL, a storage round trip, Temporal namespace access, the gateway model catalog, and Modal authentication. They report that real model/computer execution still needs a task check. |
 | Handle shutdown | The package shares its 240-second worker allowance across the four sequential Temporal pollers, with 270 seconds for HTTP shutdown and 300 seconds for Docker. Existing non-package defaults remain intact. |
-| Upgrade | Split upgrades preserve exact drain/resume commands and reconcile native receipts after interruption. They reject changed maintenance generations or workers. Standalone upgrades require stopped runtime ownership and no unfinished work or uncertain effects/requests. Failed or ambiguous migrations remain stopped for inspection. |
+| Upgrade | Upgrades preserve exact drain/resume commands and reconcile native receipts after interruption. They reject changed maintenance generations or workers. |
 
 ## Changes from the earlier plan
 
 - The execution engine is now Pydantic AI/Harness. The original Deep Agents
   assumptions no longer define this package.
-- Standalone and split modes use different identity/schema contracts. Switching
-  a Compose filename does not migrate an installation between them.
+- The single-container layout is retired. Its installations keep their previous
+  image; there is no in-place migration into the four roles.
 - The package currently supports Modal computers. The older repository's other
   sandbox adapters do not establish native-runtime support.
 - Native releases use maintenance. Compatible rolling upgrades remain subject

@@ -33,10 +33,12 @@ from .bot_slack_contracts import (
     BotSlackChannels,
     BotSlackChannelSelection,
     BotSlackConfigure,
+    BotSlackPolicySelection,
     BotSlackSetup,
     BotSlackView,
 )
 from .bot_slack_models import BotSlackApp, BotSlackAuthorization
+from .bot_slack_policy import BotSlackPolicies
 from .models import User, now
 
 if TYPE_CHECKING:
@@ -61,6 +63,7 @@ def digest(value: str) -> str:
 class BotSlackInstallations:
     def __init__(self, database: Database):
         self.database = database
+        self.policies = BotSlackPolicies(database)
 
     def client(self, token: str | None = None) -> AsyncWebClient:
         # Writes can succeed even if their response is lost. Do not replay them.
@@ -111,7 +114,7 @@ class BotSlackInstallations:
             raise PermissionError("The bot's Slack installation identity changed.")
         return value
 
-    def _view(self, actor: User, bot: Bot, app: BotSlackApp | None) -> BotSlackView:
+    async def _view(self, db: AsyncSession, actor: User, bot: Bot, app: BotSlackApp | None) -> BotSlackView:
         installation = self.installed(app) if app and app.installation else None
         return BotSlackView(
             bot_id=bot.id, revision=bot.revision,
@@ -122,12 +125,22 @@ class BotSlackInstallations:
             team_name=installation.team_name if installation else None,
             bot_user_id=app.bot_user_id if app else None,
             selected_channels=json.loads(app.channels) if app else [],
+            sender_policy=(await self.policies.current(db, bot.id)).sender_policy,
+            organization_policy_available=self.policies.organization_enabled,
         )
 
     async def view(self, actor: User, bot_id: str) -> BotSlackView:
         async with self.database.sessions.begin() as db:
             bot = await self._require(db, actor, bot_id)
-            return self._view(actor, bot, await db.get(BotSlackApp, bot.id))
+            return await self._view(db, actor, bot, await db.get(BotSlackApp, bot.id))
+
+    async def select_policy(self, actor: User, bot_id: str, body: BotSlackPolicySelection) -> BotSlackView:
+        async with self.database.sessions.begin() as db:
+            bot = await self._require(db, actor, bot_id, lock=True)
+            if bot.state == "archived":
+                raise HTTPException(409, "Unarchive this bot before changing Slack access.")
+            await self.policies.select(db, actor, bot, body)
+            return await self._view(db, actor, bot, await db.get(BotSlackApp, bot.id))
 
     async def setup(self, actor: User, bot_id: str) -> BotSlackSetup:
         url = self.public_url()
@@ -183,7 +196,7 @@ class BotSlackInstallations:
                 await db.execute(delete(BotSlackAuthorization).where(BotSlackAuthorization.bot_id == bot.id))
                 self.database.bots._change(db, actor, bot, "slack_configure", json.dumps({"app_id": app.app_id}))
                 await db.flush()
-                return self._view(actor, bot, app)
+                return await self._view(db, actor, bot, app)
         except IntegrityError:
             raise HTTPException(409, "This Slack app already belongs to another bot.") from None
 
@@ -397,7 +410,7 @@ class BotSlackInstallations:
             app.channels = json.dumps(body.channel_ids)
             app.updated_at = now()
             self.database.bots._change(db, actor, bot, "slack_channels", app.channels)
-            return self._view(actor, bot, app)
+            return await self._view(db, actor, bot, app)
 
     async def disconnect(self, actor: User, bot_id: str, body: BotSlackAction) -> BotSlackView:
         # This removes local credentials and authority. Remote uninstallation is
@@ -412,4 +425,4 @@ class BotSlackInstallations:
             app.channels, app.updated_at = "[]", now()
             await db.execute(delete(BotSlackAuthorization).where(BotSlackAuthorization.bot_id == bot_id))
             self.database.bots._change(db, actor, bot, "slack_disconnect", json.dumps({"app_id": app.app_id}))
-            return self._view(actor, bot, app)
+            return await self._view(db, actor, bot, app)

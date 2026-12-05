@@ -96,43 +96,24 @@ async def authenticate_socket(
     runtime: Runtime, socket: WebSocket, *, cookie_name: str,
 ) -> tuple[User, str, Request | None, ProductGrant | None]:
     """HTTP middleware does not protect upgrades; authenticate the original assertion here."""
-    if runtime.settings.product_mode == "existing" and runtime.product_identity is None:
-        raise HTTPException(503, "Canonical product authority is unavailable.")
-    if runtime.product_identity is not None:
-        request = Request({
-            **socket.scope, "type": "http", "method": "GET",
-            "scheme": "https" if socket.url.scheme == "wss" else "http", "state": {},
-        })
-        principal = await runtime.product_identity.authenticate(request, mutation=False)
-        async with runtime.database.sessions.begin() as db:
-            actor = await runtime.product_identity.project_native_user(db, principal)
-        return actor, "", request, principal.grant
-    token = socket.cookies.get(cookie_name, "")
-    identity = runtime.security.read_session(token)
-    if not identity:
-        raise HTTPException(401, "Sign in to view this computer.")
-    actor = await runtime.database.user(identity["user"])
-    if actor.auth_version != identity["version"]:
-        raise HTTPException(401, "Your sign-in expired.")
-    return actor, token, None, None
+    request = Request({
+        **socket.scope, "type": "http", "method": "GET",
+        "scheme": "https" if socket.url.scheme == "wss" else "http", "state": {},
+    })
+    principal = await runtime.product_identity.authenticate(request, mutation=False)
+    async with runtime.database.sessions.begin() as db:
+        actor = await runtime.product_identity.project_native_user(db, principal)
+    return actor, "", request, principal.grant
 
 
 async def validate(runtime: Runtime, access: StreamAccess) -> None:
-    if access.product_grant is not None:
-        identity = runtime.product_identity
-        if identity is None or access.product_request is None:
-            raise HTTPException(401, "The product sign-in configuration changed.")
-        # Re-authenticate the original cookie/CF assertion, including their
-        # expiry. Never replace the admitted grant with a later role/mapping.
-        principal = await identity.authenticate(access.product_request, mutation=False)
-        if principal.grant != access.product_grant:
-            raise HTTPException(401, "Your product authority changed.")
-    elif runtime.product_identity is not None:
+    if access.product_grant is None or access.product_request is None:
         raise HTTPException(401, "A verified product sign-in is required.")
-    elif access.session_token:
-        identity = runtime.security.read_session(access.session_token)
-        if not identity or identity["user"] != access.actor.id or identity["version"] != access.actor.auth_version:
-            raise HTTPException(401, "Your sign-in expired.")
+    # Re-authenticate the original cookie/CF assertion, including their
+    # expiry. Never replace the admitted grant with a later role/mapping.
+    principal = await runtime.product_identity.authenticate(access.product_request, mutation=False)
+    if principal.grant != access.product_grant:
+        raise HTTPException(401, "Your product authority changed.")
     # authorize also rechecks the actor's retained canonical grant and native
     # local enabled/auth version, for both streams and ordinary HTTP actions.
     session = await authorize(runtime, access.session_id, access.actor)

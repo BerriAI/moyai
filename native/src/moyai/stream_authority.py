@@ -33,4 +33,4 @@ async def authorize_stream_viewer(
         fresh = await db.get(User, user.id)
         if fresh is None or not fresh.enabled or fresh.auth_version != user.auth_version:
             raise HTTPException(401, "Your access changed.")
-        await database.allowed_session(db, session_id, user)
+        await database.allowed_session(db, session_id, user, access="viewer")

@@ -10,7 +10,13 @@ from urllib.parse import urlencode
 import httpx
 from pydantic import Field
 
-from . import gmail_tools, google_calendar_tools, notion_tools, slack_tools
+from . import (
+    gmail_tools,
+    google_calendar_changes,
+    google_calendar_tools,
+    notion_tools,
+    slack_tools,
+)
 from .connector_errors import ConnectorError
 from .connector_schemas import (
     Args,
@@ -103,6 +109,7 @@ class NotionAppend(NotionPage):
 TOOLS = {
     **gmail_tools.TOOLS,
     **google_calendar_tools.TOOLS,
+    **google_calendar_changes.TOOLS,
     **GITHUB_TOOLS,
     **notion_tools.TOOLS,
     **slack_tools.TOOLS,
@@ -245,6 +252,8 @@ class Connectors:
 
     def organization_allowed(self, name, *, connection=None, policy=None):
         """Organization catalog policy, without personal-account selection."""
+        if name in google_calendar_changes.TOOLS:
+            return False
         provider, write, _, _ = TOOLS[name]
         policy = policy if policy is not None else self.policy(provider, connection=connection)
         return policy["enabled"] and (not write or not policy["read_only"]) and bool(
@@ -394,7 +403,7 @@ class Connectors:
             COALESCE(linked.kind,u.kind) AS kind FROM users u
             LEFT JOIN users linked ON linked.id=u.linked_user_id WHERE u.id=?""", (user_id,))
         if not rows or rows[0]['kind'] not in {'google', 'cloudflare', 'okta'} or not rows[0]['email']:
-            raise ConnectorError('Sign in with Google or link your Slack identity before using My Linear tickets.', dispatched=False)
+            raise ConnectorError('My Linear tickets requires a verified work email from Google, Okta, Cloudflare Access, or a linked Slack identity.', dispatched=False)
         if rows[0]['email'].rpartition('@')[2] not in self.settings.identity_domains():
             raise ConnectorError('Your work email is no longer allowed in this workspace.', dispatched=False)
         if not self.allowed('linear_my_issues'):
@@ -425,6 +434,8 @@ class Connectors:
     async def call(self, name, arguments, *, run=None):
         if name == 'linear_my_issues':
             raise ConnectorError('My Linear tickets requires an authenticated session owner.', dispatched=False)
+        if name in google_calendar_changes.TOOLS:
+            raise ConnectorError("Meeting changes require the approved personal Calendar workflow.", dispatched=False)
         provider, _, schema, _ = TOOLS[name]
         args = schema.model_validate(arguments).model_dump()
         selection = None
@@ -730,11 +741,12 @@ class Connectors:
         path = "slack-dot" if provider == "slack_dot" else provider
         return f"{self.settings.public_url.rstrip('/')}/oauth/{path}/callback"
 
-    async def exchange(self, provider, *, code=None, refresh_token=None, code_verifier=None, personal=False):
+    async def exchange(self, provider, *, code=None, refresh_token=None, code_verifier=None, personal=False, calendar_event_writes=False):
         if provider in {"gmail", "google_calendar"} and personal:
             from .google_apps import exchange
             return await exchange(
                 self, provider, code=code, refresh_token=refresh_token, code_verifier=code_verifier,
+                calendar_event_writes=calendar_event_writes,
             )
         client_id, client_secret = self.oauth_client(provider, personal=personal)
         payload = {"grant_type": "refresh_token" if refresh_token else "authorization_code"}

@@ -2,10 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import os
-from urllib.parse import urlsplit, urlunsplit
-from uuid import uuid4
 
-import asyncpg
 import pytest
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
@@ -61,26 +58,23 @@ async def assert_one_connection(engine: AsyncEngine) -> None:
 
 
 @pytest.mark.skipif(not os.getenv("MOYAI_TEST_POSTGRES"), reason="Requires disposable local PostgreSQL.")
-async def test_all_native_pools_honor_one_connection_budget(tmp_path, environment):
-    base = urlsplit(os.environ["MOYAI_TEST_POSTGRES"])
-    assert base.hostname in {"localhost", "127.0.0.1", "::1"}
-    name = f"moyai_pool_{uuid4().hex}"
-    admin = await asyncpg.connect(urlunsplit(base))
-    await admin.execute(f'CREATE DATABASE "{name}" ENCODING \'UTF8\' TEMPLATE template0')
-    url = urlunsplit(base._replace(path=f"/{name}"))
-    settings = Settings(
-        _env_file=None, data_dir=tmp_path / "native", database_url=url, database_pool_size=1,
-        encryption_key="local-native-pool-budget-test-only",
+async def test_all_native_pools_honor_one_connection_budget(prepared_product_database, environment):
+    product = prepared_product_database
+    environment.update(
+        MOYAI_DATABASE_URL=product.settings.database_url,
+        MOYAI_NATIVE_SCHEMA=product.schema,
+        MOYAI_DATABASE_POOL_SIZE="1",
     )
+    config = configured(environment)
+    settings = Settings(_env_file=None, **config.native_overrides())
     database = Database(settings, Security(settings.master_key))
     stores = NativeStores(settings)
-    environment.update(MOYAI_DATABASE_URL=url, MOYAI_DATABASE_POOL_SIZE="1")
-    resources = ProductResources(configured(environment).legacy_settings(), database.engine)
+    resources = ProductResources(config.legacy_settings(), database.engine)
     pending = None
     try:
         await assert_one_connection(database.engine)
         await assert_one_connection(resources.engine)
-        await stores.start()
+        await stores.start(provision=True)
         assert stores.pool is not None
         async with stores.pool.acquire():
             pending = asyncio.create_task(stores.pool.fetchval("SELECT 1"))
@@ -94,5 +88,3 @@ async def test_all_native_pools_honor_one_connection_budget(tmp_path, environmen
         await stores.close()
         await database.close()
         await resources.engine.dispose()
-        await admin.execute(f'DROP DATABASE "{name}" WITH (FORCE)')
-        await admin.close()

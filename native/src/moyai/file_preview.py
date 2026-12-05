@@ -212,7 +212,7 @@ class FilePreviewService:
                     targets.append(candidate.session_id)
         await self.runtime.database.prefetch_session_audiences(user, targets)
         async with self.runtime.database.sessions() as db:
-            await self.runtime.database.allowed_session(db, session_id, user)
+            await self.runtime.database.allowed_session(db, session_id, user, access="viewer")
             row = await db.get(Artifact if kind == "artifact" else Upload, resource_id)
             if row is None:
                 raise HTTPException(404, "File not found in this session.")

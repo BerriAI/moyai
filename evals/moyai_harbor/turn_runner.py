@@ -111,7 +111,6 @@ def product_environment(
     gateway_key = os.getenv("LITELLM_API_KEY") or os.environ["LITELLM_GATEWAY_ADMIN_KEY"]
     return {
         "MOYAI_CORE": "pydantic",
-        "MOYAI_PRODUCT_MODE": "existing",
         "MOYAI_RUNTIME_ROLE": "standalone",
         "MOYAI_PRODUCT_LOCAL_REHEARSAL": "true",
         "MOYAI_DATABASE_URL": database_url,
@@ -246,7 +245,7 @@ async def run_runtime_turn(
     if product_config is None:
         raise RuntimeError("Could not load the eval's existing-product configuration.")
     settings = Settings.model_validate(product_config.native_overrides())
-    provisioner = NativeStores(settings.model_copy(update={"product_mode": "standalone"}))
+    provisioner = NativeStores(settings)
     try:
         await provisioner.start(provision=True)
     finally:

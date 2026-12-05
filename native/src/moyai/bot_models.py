@@ -31,6 +31,33 @@ class Bot(Base):
     updated_at: Mapped[str] = mapped_column(String(40), default=now, index=True)
 
 
+class BotSharedMemory(Base):
+    """Opt-in at creation, never a backfill of pre-existing private audiences."""
+
+    __tablename__ = "moyai_bot_shared_memory"
+
+    bot_id: Mapped[str] = mapped_column(ForeignKey("moyai_bots.id"), primary_key=True)
+    created_at: Mapped[str] = mapped_column(String(40), default=now)
+
+
+class BotSharedCoordinator(Base):
+    """New-bot conversation policy; historical private transcripts stay separate."""
+
+    __tablename__ = "moyai_bot_shared_coordinators"
+
+    bot_id: Mapped[str] = mapped_column(ForeignKey("moyai_bots.id"), primary_key=True)
+    created_at: Mapped[str] = mapped_column(String(40), default=now)
+
+
+class BotAutomationPolicy(Base):
+    """Explicit bot-owned delegation; a missing row retains exact-call approval."""
+
+    __tablename__ = "moyai_bot_automation_policies"
+
+    bot_id: Mapped[str] = mapped_column(ForeignKey("moyai_bots.id"), primary_key=True)
+    auto_approve: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
 class BotMembership(Base):
     __tablename__ = "moyai_bot_memberships"
 
@@ -40,6 +67,26 @@ class BotMembership(Base):
     can_configure: Mapped[bool] = mapped_column(Boolean, default=False)
     can_share: Mapped[bool] = mapped_column(Boolean, default=False)
     granted_by: Mapped[str] = mapped_column(ForeignKey("moyai_users.id"))
+    created_at: Mapped[str] = mapped_column(String(40), default=now)
+    updated_at: Mapped[str] = mapped_column(String(40), default=now)
+
+
+class BotAccessRequest(Base):
+    """An opaque request receipt; its existence never proves a bot exists.
+
+    Deliberately no bot FK: missing, archived and inaccessible targets must
+    support the same requester lifecycle. Only a live bot's sharers can review.
+    """
+
+    __tablename__ = "moyai_bot_access_requests"
+    __table_args__ = (UniqueConstraint("bot_id", "requester_id", name="bot_access_request_identity"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    bot_id: Mapped[str] = mapped_column(String(36), index=True)
+    requester_id: Mapped[str] = mapped_column(String(512), ForeignKey("moyai_users.id"), index=True)
+    state: Mapped[Literal["pending", "cancelled", "declined", "approved"]] = mapped_column(String(20))
+    reason: Mapped[str] = mapped_column(Text)  # encrypted; never model instructions
+    revision: Mapped[int] = mapped_column(Integer, default=1)
     created_at: Mapped[str] = mapped_column(String(40), default=now)
     updated_at: Mapped[str] = mapped_column(String(40), default=now)
 

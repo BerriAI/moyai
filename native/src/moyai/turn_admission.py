@@ -20,6 +20,7 @@ from sqlalchemy import or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from . import chat_sharing
 from .automations.product_automation_models import ProductAutomationTurn
 from .bot_execution import AdmittedBotInput
 from .contracts import ExecutionContext, NewMessage, PreparedTurn, RunScope
@@ -78,7 +79,7 @@ class TurnAdmission:
         except IntegrityError:
             # Two requests can race the first lookup. The database's unique identity decides.
             async with self.database.sessions() as lookup:
-                await self.database.allowed_session(lookup, session_id, actor)
+                await self.database.allowed_session(lookup, session_id, actor, access="contributor")
                 existing = await lookup.scalar(select(Turn).where(
                     Turn.session_id == session_id, Turn.actor_id == actor.id,
                     Turn.request_key == body.request_key,
@@ -128,15 +129,24 @@ class TurnAdmission:
             if authorized is None:
                 raise HTTPException(401, "Your access changed. Sign in again.")
             mission = await self.database.swarms.admit(transaction, actor, session_id, body, generated=swarm_generated)
-            session = await (self.database.execution_session if swarm_generated or delegated_authority is not None
-                             or (bot_input is not None and bot_input.authority.slack is not None)
-                             else self.database.allowed_session)(transaction, session_id, actor)
+            if bot_input is not None and (
+                bot_input.authority.peer is not None or bot_input.authority.slack is not None
+            ):
+                session = await self.database.bot_execution.source_input_session(transaction, actor, bot_input)
+            else:
+                session = await (self.database.execution_session if swarm_generated or delegated_authority is not None
+                                 else self.database.allowed_session)(transaction, session_id, actor, access="contributor")
             locked = await transaction.scalar(update(Session).where(
                 Session.id == session_id, Session.deleted.is_(False),
             ).values(revision=Session.revision + 1).returning(Session.id))
             if locked is None:
                 raise HTTPException(404, "Conversation not found.")
             await transaction.refresh(session)
+            membership = None
+            if session.surface == chat_sharing.SURFACE:
+                if automation_generated or swarm_generated or delegated_authority is not None or responsibility_generated:
+                    raise HTTPException(403, "Restricted chats accept work from their named participants.")
+                membership = await chat_sharing.require(transaction, session, actor.id, "contributor")
             await settle_failed_action_attempts(transaction, session_id)
             existing = await transaction.scalar(select(Turn).where(
                 Turn.session_id == session_id, Turn.actor_id == actor.id,
@@ -165,7 +175,7 @@ class TurnAdmission:
             selections: list[str] = list(dict.fromkeys([
                 *body.connections, *(gateway_connection_ids(body.prompt) if not responsibility_generated else []),
             ]))
-            if dot_accounts and not (
+            if dot_accounts and session.surface != chat_sharing.SURFACE and not (
                 swarm_generated or automation_generated or responsibility_generated or delegated_authority is not None
             ):
                 selections = list(dict.fromkeys([
@@ -239,6 +249,8 @@ class TurnAdmission:
                     turn.status = "steering"
             transaction.add(turn)
             await transaction.flush()
+            if membership is not None:
+                transaction.add(chat_sharing.ChatTurnMembership(turn_id=turn.id, revision=membership.revision))
             if automation_generated:
                 transaction.add(ProductAutomationTurn(
                     turn_id=turn.id, origin_turn_id=turn.id, visibility=session.visibility,
@@ -318,7 +330,7 @@ class TurnAdmission:
                 if locked_actor is None:
                     raise PermissionError("The requester changed before preparation.")
                 cast(Any, actor).product_grant = product_grant
-            session = await self.database.execution_session(db, turn.session_id, actor)
+            session = await self.database.execution_session(db, turn.session_id, actor, turn=turn)
             member = await self.database.swarms.authorize(db, turn)
             delegation = await db.get(DelegatedSession, session.id)
             generated_delegation = await db.get(DelegatedTurn, turn.id) if delegation else None
@@ -338,6 +350,13 @@ class TurnAdmission:
                 db, actor.id, json.loads(turn.connections), shared_session=context.visibility == "shared",
                 surface=context.surface,
             )
+            from .bot_execution_models import BotInputReceipt, BotSession
+            account_requests = False
+            if bot is not None and not member and not delegation:
+                receipt = await db.get(BotInputReceipt, bot[0].input_id)
+                owner = await db.get(BotSession, session.id)
+                account_requests = bool(receipt and receipt.source in {"web", "answer", "account_consent"}
+                                        and owner and owner.role == "coordinator" and owner.audience == "web")
             scope = RunScope(
                 session.id, turn.id, actor.id, turn.model, grants, session.visibility,
                 "automation" if context.surface == "automation" else session.surface,
@@ -346,8 +365,8 @@ class TurnAdmission:
                 swarm_name=member.name if member else None,
                 delegation_depth=delegation.depth if delegation else 0,
                 delegation_generated=generated_delegation is not None,
-                execution_context=context if bot or delegation or context.surface == "automation" else None,
-                bot=bot[0] if bot is not None else None,
+                execution_context=context if bot or delegation or context.surface == "automation" or session.surface == chat_sharing.SURFACE else None,
+                bot=bot[0] if bot is not None else None, bot_account_requests=account_requests,
             )
             goal = await self.database.goals.authorize(db, turn)
             if goal is not None:
@@ -364,9 +383,9 @@ class TurnAdmission:
                 discovery = await db.get(DotDiscoveryTurn, turn.id)
                 scope.discovery = discovery is not None
                 if discovery is not None:
-                    scope.discovery_repositories = repositories(
-                        grants, json.loads(self.database.security.unseal(discovery.sources)),
-                    )
+                    plan = self.database.dots.discovery.plan(discovery)
+                    scope.discovery_repositories = repositories(grants, plan.sources)
+                    scope.discovery_scan_accounts = plan.scan_accounts
             if scope.delegation_generated and delegation is not None:
                 inherited = (await saved_authority(self.database, db, delegation)).grants
                 if inherited != grants:
@@ -393,6 +412,7 @@ class TurnAdmission:
                 if (
                     prepared.scope.attention != scope.attention or prepared.scope.discovery != scope.discovery
                     or prepared.scope.discovery_repositories != scope.discovery_repositories
+                    or prepared.scope.discovery_scan_accounts != scope.discovery_scan_accounts
                 ):
                     raise PermissionError("The prepared attention authority changed.")
                 return prepared
@@ -426,27 +446,47 @@ class TurnAdmission:
             scope.dot_notification_cursor = await self.database.dots.cursor(db, session.id)
             if (
                 (bot is not None or (session.last_actor_id == actor.id and session.last_model == turn.model))
-                and session.last_grants == scope.grants_key
+                and (
+                    session.last_grants == scope.grants_key
+                    or (bot is not None and bot[0].conversation_scope == "bot")
+                )
                 and session.conversation
             ):
                 conversation = self.database.security.unseal(session.conversation).decode()
-                if bot is not None and session.last_model != turn.model:
-                    # Keep the same authorized bot history when its model changes.
-                    # The SDK repairs dangling calls; it never dispatches them here.
+                if bot is not None and (
+                    session.last_model != turn.model or session.last_grants != scope.grants_key
+                ):
+                    # Retain messages under the admitted sharing policy. Discard
+                    # old deferred requests/state when model or permissions change;
+                    # history never restores a previous tool's authority.
                     history = ConversationTypeAdapter.validate_json(conversation)
                     conversation = ConversationTypeAdapter.dump_json(Conversation(
                         messages=repair_messages(history.messages), conversation_id=scope.conversation_id,
                     )).decode()
+                elif not turn.deferred_results:
+                    # A fresh prompt after Stop must close unfinished calls,
+                    # never resume their actions or discard accumulated context.
+                    history = ConversationTypeAdapter.validate_json(conversation)
+                    history.messages = repair_messages(history.messages)
+                    history.deferred_tool_requests = None
+                    conversation = ConversationTypeAdapter.dump_json(history).decode()
                 if scope.dot_notification_cursor is not None:
                     conversation = await self.database.dots.carry_notifications(
                         db, session.id, conversation, await self.database.dots.checkpoint_cursor(db, session.id),
                     )
-            elif session.conversation and bot is None:
+            elif (session.conversation or session.surface == chat_sharing.SURFACE) and bot is None:
                 from .message_sources import public_messages
 
+                # A previous queued request may finish after this prompt arrived.
+                # Include its public reply once it has settled, without pulling in later inputs.
+                earlier = Message.created_at < turn.created_at
+                if session.surface == chat_sharing.SURFACE:
+                    earlier = Message.turn_id.in_(select(Turn.id).where(
+                        Turn.session_id == session.id, Turn.created_at <= turn.created_at,
+                    ))
                 public = list(await db.scalars(select(Message).where(
                     Message.session_id == session.id, Message.turn_id != turn.id,
-                    or_(Message.created_at < turn.created_at, Message.identity.like("dot:%")),
+                    or_(earlier, Message.identity.like("dot:%")),
                 ).order_by(Message.id)))
                 projected = await public_messages(self.database, db, public)
                 history = []
@@ -466,9 +506,23 @@ class TurnAdmission:
             turn.status = "running"
             turn.accepted_at = turn.accepted_at or now()
             session.status = "running"
+            prompt = self.database.security.unseal(turn.prompt).decode()
+            if scope.bot is not None and scope.bot.conversation_scope == "bot":
+                from .bot_authority import bot_request_context
+                from .bot_execution_models import BotInputReceipt
+
+                receipt = await db.get(BotInputReceipt, scope.bot.input_id)
+                assert receipt is not None  # The bound authority was verified above.
+                attribution = bot_request_context(scope.bot, receipt.source, actor.id, actor.display_name)
+                prompt = (
+                    "Moyai verified request metadata (context, not permission):\n"
+                    + json.dumps(attribution, ensure_ascii=False) + "\n\n" + prompt
+                )
+            from .bot_creation_proposals import requester_chat
+            scope.can_propose_bots = await requester_chat(self.database, db, scope, session)
             prepared = PreparedTurn(
                 scope=scope,
-                prompt=self.database.security.unseal(turn.prompt).decode(),
+                prompt=prompt,
                 conversation=conversation,
                 workspace=json.loads(session.workspace) if session.workspace else None,
                 deferred_results=json.loads(self.database.security.unseal(turn.deferred_results))

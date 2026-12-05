@@ -5,15 +5,18 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import sys
 from datetime import datetime
+from enum import StrEnum
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
+from .installation_context import InstallationContext, load_entrypoint_config
 from .postgres import create_engine
-from .product_config import ProductConfigurationError, load_product_config
+from .product_config import ProductConfig, ProductConfigurationError
 from .product_deployment import ProductDeploymentError, require_startable
 from .product_drain import ProductDrainError, ProductDrainService
 from .product_role_authority import ProductOwnershipLost, ProductRoleAuthority
@@ -38,21 +41,43 @@ class DrainCommand(BaseModel):
     request_key: str | None = Field(default=None, min_length=1, max_length=200)
 
 
-async def execute(command: str, body: DrainCommand) -> dict:
+class DrainOperation(StrEnum):
+    STATUS = "status"
+    REQUEST = "request"
+    RESUME = "resume"
+
+
+async def execute(
+    command: str, body: DrainCommand, *, config: ProductConfig,
+    installation: InstallationContext | None = None,
+) -> dict:
     from app.runtime_compatibility import worker_fingerprint
 
-    config = load_product_config()
-    if config is None or config.product_mode != "existing":
-        raise ProductDrainError("Native maintenance requires existing-product configuration.")
+    try:
+        operation = DrainOperation(command)
+    except ValueError:
+        raise ProductDrainError("Unsupported native maintenance command.") from None
+    identity = config.expected_temporal_namespace_id
+    if operation == DrainOperation.RESUME and config.installation is not None and (
+        identity is not None or installation is not None
+    ):
+        if installation is None or installation != config.installation:
+            raise ProductDrainError("Use deployment activate/resume for installation-backed maintenance.")
+        installation.require_resume(body.model_dump(exclude_none=True))
+    elif installation is not None and installation != config.installation:
+        raise ProductDrainError("The maintenance installation context changed.")
     require_startable(config)  # The production qualification gate remains closed.
     if body.native_schema != config.native_schema or body.task_queue != config.native_task_queue:
         raise ProductDrainError("The native maintenance scope changed.")
-    if command != "status" and (
+    if operation != DrainOperation.STATUS and (
         config.role != "worker" or body.expected_worker is None
         or body.expected_generation is None or body.request_key is None
     ):
         raise ProductDrainError("A maintenance write requires its worker, generation and intent.")
     source = config.legacy_settings()
+    if operation == DrainOperation.RESUME:
+        from .product_start import verify_installation_identity
+        await verify_installation_identity(config)
     expected = body.expected_worker
     authority = None
     if expected is not None:
@@ -83,13 +108,13 @@ async def execute(command: str, body: DrainCommand) -> dict:
     )
     try:
         async with asyncio.timeout(15):
-            if command == "status":
+            if operation == DrainOperation.STATUS:
                 return await service.status()
             assert body.expected_generation is not None and body.request_key is not None
-            if command == "resume" and source.maintenance_drain:
+            if operation == DrainOperation.RESUME and source.maintenance_drain:
                 raise ProductDrainError("The installed worker is still configured to drain.")
             return await service.request(
-                paused=command == "request", expected_generation=body.expected_generation,
+                paused=operation == DrainOperation.REQUEST, expected_generation=body.expected_generation,
                 request_key=body.request_key,
             )
     finally:
@@ -97,18 +122,25 @@ async def execute(command: str, body: DrainCommand) -> dict:
 
 
 def main() -> None:
+    from .deployment_config import InstallationError
+    from .temporal_identity import TemporalIdentityError
+
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["request", "status", "resume"])
+    parser.add_argument("command", choices=list(DrainOperation))
     arguments = parser.parse_args()
     try:
         raw = sys.stdin.buffer.read(16_385)
         if len(raw) > 16_384:
             raise ProductDrainError("The maintenance command exceeds its bound.")
         body = DrainCommand.model_validate_json(raw)
-        result = asyncio.run(execute(arguments.command, body))
+        config = load_entrypoint_config(dict(os.environ), operation=arguments.command)
+        result = asyncio.run(execute(arguments.command, body, config=config))
     except (ValidationError, ValueError, TypeError):
         parser.exit(1, "Invalid native maintenance command.\n")
-    except (ProductDrainError, ProductOwnershipLost, ProductConfigurationError, ProductDeploymentError) as error:
+    except (
+        ProductDrainError, ProductOwnershipLost, ProductConfigurationError, ProductDeploymentError,
+        InstallationError, TemporalIdentityError,
+    ) as error:
         parser.exit(1, str(error) + "\n")
     except Exception:  # noqa: BLE001 - SQL/transport failures must not expose credentials
         # SQL and transport exceptions can contain credential-bearing inputs.

@@ -160,6 +160,7 @@ class Dots:
         self, db: AsyncSession, turn: Turn, *, automation_id: str, generation: int,
         destination: str, grants_key: str, discovery: bool = False,
         sources: list[dict[str, str]] | None = None,
+        scan_accounts: list[str] | None = None,
     ) -> None:
         await self.own_session(db, turn.actor_id, destination)
         worker = await db.get(Session, turn.session_id)
@@ -174,10 +175,21 @@ class Dots:
             destination_session_id=destination, grants_key=grants_key,
         ))
         if discovery:
+            from .dot_contracts import DotResearchPlan
             from .dot_sources import repositories
             repositories(await self.grants(db, turn.actor_id, json.loads(turn.connections)), sources or [])
+            plan = DotResearchPlan(sources=sources or [], scan_accounts=scan_accounts)
+            if scan_accounts is not None and (
+                len(set(scan_accounts)) != len(scan_accounts)
+                or not set(scan_accounts) <= set(json.loads(turn.connections))
+            ):
+                raise PermissionError("Scan accounts must belong to the approved context.")
             await db.flush()
-            db.add(DotDiscoveryTurn(turn_id=turn.id, sources=self.database.security.seal(json.dumps(sources or []))))
+            db.add(DotDiscoveryTurn(
+                turn_id=turn.id, sources=self.database.security.seal(
+                    json.dumps(sources or []) if scan_accounts is None else plan.model_dump_json(),
+                ),
+            ))
 
     async def authorize(
         self, db: AsyncSession, turn: Turn, *, scope: RunScope | None = None, publication: bool = False,
@@ -199,8 +211,10 @@ class Dots:
         if scope is not None and scope.discovery:
             from .dot_sources import repositories
             assert discovery is not None
-            if scope.discovery_repositories != repositories(
-                scope.grants, json.loads(self.database.security.unseal(discovery.sources)),
+            plan = self.discovery.plan(discovery)
+            if (
+                scope.discovery_repositories != repositories(scope.grants, plan.sources)
+                or scope.discovery_scan_accounts != plan.scan_accounts
             ):
                 raise PermissionError("The discovery source scope changed.")
         if publication:
@@ -234,7 +248,14 @@ class Dots:
                     binding.id, record.generation, binding.owner_id, binding.authority_version, pool, workspace,
                 )
                 or not selected or len(set(selected)) != len(selected) or not set(selected) <= set(pool)
-                or (discovery is not None and len(selected) > DISCOVERY_BATCH_SIZE)
+                or (
+                    discovery is not None and self.discovery.plan(discovery).scan_accounts is None
+                    and len(selected) > DISCOVERY_BATCH_SIZE
+                )
+                or (
+                    discovery is not None and self.discovery.plan(discovery).scan_accounts is not None
+                    and sorted(selected) != sorted(pool)
+                )
                 or (discovery is None and sorted(selected) != sorted(pool))
             ):
                 raise PermissionError("The attention check's captured account selection changed.")

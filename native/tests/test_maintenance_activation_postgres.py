@@ -20,7 +20,7 @@ async def store(product_database, monkeypatch):
     product = product_database
     await migrate_product_schema(product.source, schema=product.schema, source_schema="moyai")
     config = SimpleNamespace(
-        product_mode="existing", product_schema="moyai", native_schema=product.schema,
+        product_schema="moyai", native_schema=product.schema,
         database_url=product.settings.postgres_url,
     )
     monkeypatch.setattr("moyai.product_config.load_product_config", lambda: config)

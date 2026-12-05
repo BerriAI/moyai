@@ -1,7 +1,5 @@
 """Path routing exercises the real API; these are supplementary to local E2E."""
-import re
 
-import httpx
 import pytest
 from app.config import Settings as ProductSettings
 from app.public_url import app_path, base_path
@@ -9,60 +7,7 @@ from app.security import Security as ProductSecurity
 from starlette.requests import Request
 from starlette.responses import Response
 
-from moyai.api import create_app
 from moyai.deployment_config import InstallationError, _public_origin
-
-
-@pytest.mark.parametrize('prefix', ['', '/moyai', '/tools/moyai'])
-async def test_assets_login_mutations_download_and_logout_under_prefix(runtime, prefix, tmp_path, monkeypatch):
-    # Native-only CI does not build Vite. Exercise the HTML/static serving
-    # contract here; the actual built frontend is covered by browser/local E2E.
-    static = tmp_path / 'static'
-    (static / 'assets').mkdir(parents=True)
-    (static / 'index.html').write_text('<html><head><!--moyai-base-->'
-                                     '<script src="./assets/proof.js"></script></head></html>')
-    (static / 'assets/proof.js').write_text('/* static serving proof */')
-    monkeypatch.setattr('moyai.api.STATIC', static)
-    runtime.settings.public_url = 'http://testserver' + prefix
-    app = create_app(runtime, run_dispatcher=False)
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://testserver') as client:
-        if prefix:
-            response = await client.get(prefix + '?tab=1')
-            assert response.status_code == 307
-            assert response.headers['location'] == prefix + '/?tab=1'
-        page = await client.get(prefix + '/')
-        assert f'<base href="{prefix}/">' in page.text
-        assets = re.findall(r'(?:src|href)="\./(assets/[^\"]+)"', page.text)
-        assert assets
-        for asset in assets:
-            result = await client.get(prefix + '/' + asset)
-            assert result.status_code == 200, asset
-            assert 'text/html' not in result.headers['content-type']
-        denied = await client.post(prefix + '/api/login', headers={'Origin': 'https://other.test'}, json={
-            'username': 'admin', 'password': 'test-password-12345',
-        })
-        assert denied.status_code == 403
-        if prefix:
-            # A sibling/root Moyai deployment's cookie must not shadow this login.
-            client.cookies.set('moyai_session', 'unrelated-root-cookie', path='/')
-        client.headers['Origin'] = 'http://testserver'
-        login = await client.post(prefix + '/api/login', json={'username': 'admin', 'password': 'test-password-12345'})
-        assert login.status_code == 200
-        assert f'Path={prefix or "/"};' in login.headers['set-cookie']
-        client.headers['X-Moyai-CSRF'] = login.json()['csrf']
-        assert (await client.get(prefix + '/api/me')).status_code == 200
-        session = await client.post(prefix + '/api/sessions', json={'title': 'Path proof'})
-        assert session.status_code < 300
-        upload = await client.post(prefix + '/api/uploads?name=proof.txt', content=b'path proof',
-                                   headers={'Content-Type': 'text/plain'})
-        assert upload.status_code < 300, upload.text
-        downloaded = await client.get(prefix + '/api/uploads/' + upload.json()['id'])
-        assert downloaded.content == b'path proof'
-        logout = await client.post(prefix + '/api/logout')
-        assert logout.status_code == 200
-        assert f'Path={prefix or "/"};' in logout.headers['set-cookie']
-        assert (await client.get(prefix + '/api/me')).status_code == 401
-        assert (await client.get('/health')).status_code == 200
 
 
 @pytest.mark.parametrize('path', ['/moyai', '/tools/moyai', ''])

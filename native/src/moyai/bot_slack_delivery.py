@@ -30,6 +30,7 @@ from .bot_authority import BotExecutionAuthority
 from .bot_execution_models import BotSession
 from .bot_models import Bot
 from .bot_slack_models import BotSlackApp, BotSlackTurnSource
+from .bot_slack_outbound_contracts import DM_ID, BotSlackOutboundDestination
 from .bot_slack_profiles import BotSlackProfiles
 from .models import Delivery, DeliverySchedule, Event, Session, Turn, new_id, now
 from .slack import confirmed_delivery
@@ -77,6 +78,16 @@ class BotSlackDestination(BaseModel):
         return f"{PREFIX}{turn_id}:{suffix}{self.part if part is None else part}"
 
 
+Destination = BotSlackDestination | BotSlackOutboundDestination
+
+
+def parse_destination(value: str) -> Destination:
+    content = json.loads(value)
+    if content.get("kind") == "outbound":
+        return BotSlackOutboundDestination.model_validate(content)
+    return BotSlackDestination.model_validate(content)
+
+
 async def enqueue(
     database: Database, db: AsyncSession, turn: Turn, authority: BotExecutionAuthority,
     content: str, *, kind: ReplyKind = "result", control_id: int | None = None,
@@ -118,8 +129,8 @@ class BotSlackDelivery:
             ).join(BotSlackTurnSource, BotSlackTurnSource.turn_id == Turn.id).where(
                 BotSlackTurnSource.stage_next_attempt <= now(),
                 or_(
-                    BotSession.role == "slack",
-                    and_(BotSession.role == "child", BotSession.audience != "web", Turn.status == "waiting"),
+                    BotSession.role.in_(["slack", "coordinator"]),
+                    and_(BotSession.role == "child", Turn.status == "waiting"),
                 ),
                 Turn.status.in_(["completed", "failed", "stopped", "waiting"]),
                 ~select(Event.id).where(
@@ -201,8 +212,11 @@ class BotSlackDelivery:
 
     async def authorized(
         self, db: AsyncSession, delivery: Delivery, *, lock: bool = False, reconcile: bool = False,
-    ) -> BotSlackDestination:
-        destination = BotSlackDestination.model_validate_json(delivery.destination)
+    ) -> Destination:
+        destination = parse_destination(delivery.destination)
+        if isinstance(destination, BotSlackOutboundDestination):
+            from .bot_slack_outbox import BotSlackOutbox
+            return await BotSlackOutbox(self.database).authorize(db, delivery, lock=lock, reconcile=reconcile)
         if (
             delivery.slack_app != BOT_SLACK_APP or destination.part < 0
             or delivery.identity != destination.identity(delivery.turn_id)
@@ -247,13 +261,13 @@ class BotSlackDelivery:
             raise PermissionError("The bot's original reply destination cannot be replaced.")
         source = authorized[0].slack
         assert source is not None
-        thread, _ = await self.database.bot_slack_inputs.origin(db, authorized[0])
-        if thread.session_id != turn.session_id:
-            root = await db.get(Session, thread.session_id, populate_existing=True)
+        root_id = await self.database.bot_slack_inputs.root_session_id(db, authorized[0])
+        if root_id != turn.session_id:
+            root = await db.get(Session, root_id, populate_existing=True)
             child = await db.get(BotSession, turn.session_id)
             if (
                 destination.kind == "result" or child is None or child.role != "child"
-                or child.audience != authorized[0].audience
+                or child.audience != authorized[0].session_audience
                 or root is None or root.deleted or root.archived
                 or (root.status == "stopped" and not (reconcile or stopped_root_control))
             ):
@@ -262,7 +276,11 @@ class BotSlackDelivery:
         return destination
 
     async def credentials(self, delivery: Delivery, *, reconcile: bool = False) -> tuple[BotSlackApp, str]:
-        await self.refresh_source(delivery.turn_id)
+        if isinstance(parse_destination(delivery.destination), BotSlackOutboundDestination):
+            from .bot_slack_outbox import BotSlackOutbox
+            await BotSlackOutbox(self.database).refresh(delivery, reconcile=reconcile)
+        else:
+            await self.refresh_source(delivery.turn_id)
 
         async def rotate():
             async with self.database.sessions.begin() as db:
@@ -280,7 +298,7 @@ class BotSlackDelivery:
             ).values(status="suppressed"))
 
     async def deliver(self, delivery: Delivery) -> None:
-        destination = BotSlackDestination.model_validate_json(delivery.destination)
+        destination = parse_destination(delivery.destination)
         if destination.part:
             async with self.database.sessions() as db:
                 predecessor = await db.scalar(select(Delivery).where(
@@ -325,11 +343,21 @@ class BotSlackDelivery:
                 text=content["text"], blocks=tuple(content.get("blocks") or ()),
                 attachments=tuple(content.get("attachments") or ()),
             )
-            request = message_request(
-                rendered, channel_id=destination.channel, thread_ts=destination.thread_ts,
-                metadata={"event_type": "moyai_delivery", "event_payload": {"id": current.id}},
-                fallback_blocks=False,
-            )
+            metadata = {"event_type": "moyai_delivery", "event_payload": {"id": current.id}}
+            if isinstance(destination, BotSlackOutboundDestination) and destination.recipient_id is not None:
+                # AgentChat's channel renderer intentionally accepts only C/G/D
+                # destinations. Slack also supports a verified U/W recipient;
+                # use that documented SDK request without inventing a DM id.
+                request = {"method": "chat.postMessage", "payload": {
+                    "channel": destination.channel, "text": rendered.text,
+                    "blocks": list(rendered.blocks), "attachments": list(rendered.attachments),
+                    "metadata": metadata, "unfurl_links": False, "unfurl_media": False,
+                }}
+            else:
+                request = message_request(
+                    rendered, channel_id=destination.channel, thread_ts=destination.thread_ts,
+                    metadata=metadata, fallback_blocks=False,
+                )
             try:
                 result = await self.database.bot_slack.client(token).api_call(
                     request["method"], json=request["payload"],
@@ -351,12 +379,17 @@ class BotSlackDelivery:
             except (ClientError, TimeoutError, OSError, ValueError):
                 return  # Persisted sending claim is evidence of uncertainty.
             stamp = result.get("ts")
+            channel = result.get("channel")
+            expected_channel = channel == destination.channel
+            if isinstance(destination, BotSlackOutboundDestination) and destination.recipient_id is not None:
+                # Slack accepts a U-id and returns the newly opened bot DM id.
+                expected_channel = isinstance(channel, str) and DM_ID.fullmatch(channel) is not None
             if (
-                result.get("ok") is True and result.get("channel") == destination.channel
+                result.get("ok") is True and expected_channel
                 and isinstance(stamp, str) and STAMP.fullmatch(stamp)
             ):
                 current.status = "sent"
-                current.receipt = self.database.security.seal({"ok": True, "channel": destination.channel, "ts": stamp})
+                current.receipt = self.database.security.seal({"ok": True, "channel": channel, "ts": stamp})
 
     async def reconcile(self, delivery: Delivery) -> None:
         if delivery.status != "sending" or not delivery.claimed_at:
@@ -367,23 +400,40 @@ class BotSlackDelivery:
             if isinstance(error, HTTPException) and error.status_code >= 500:
                 raise
             return  # Revocation never makes an uncertain write safe to repeat.
-        destination = BotSlackDestination.model_validate_json(delivery.destination)
+        destination = parse_destination(delivery.destination)
         client = self.database.bot_slack.client(token)
+        channel = destination.channel
+        if isinstance(destination, BotSlackOutboundDestination) and destination.recipient_id is not None:
+            from .bot_slack_outbox import BotSlackOutbox
+            resolved = await BotSlackOutbox(self.database).dm_channel(token, destination.channel)
+            if resolved is None:
+                return
+            channel = resolved
         oldest = str(datetime.fromisoformat(delivery.claimed_at).timestamp() - 30)
         cursor, matches = None, []
         for _ in range(5):
-            result = await client.conversations_replies(
-                channel=destination.channel, ts=destination.thread_ts,
-                cursor=cursor, limit=100, oldest=oldest, include_all_metadata=True,
-            )
+            if destination.thread_ts is None:
+                result = await client.conversations_history(
+                    channel=channel, cursor=cursor, limit=100, oldest=oldest, include_all_metadata=True,
+                )
+            else:
+                result = await client.conversations_replies(
+                    channel=channel, ts=destination.thread_ts,
+                    cursor=cursor, limit=100, oldest=oldest, include_all_metadata=True,
+                )
             matches.extend(message for message in result.get("messages", []) if (
                 message.get("user") == app.bot_user_id and message.get("app_id", app.app_id) == app.app_id
-                and message.get("thread_ts") == destination.thread_ts
+                and (
+                    message.get("thread_ts") == destination.thread_ts
+                    or (destination.thread_ts is None and message.get("thread_ts") == message.get("ts"))
+                )
                 and isinstance(message.get("ts"), str) and STAMP.fullmatch(message["ts"])
             ))
             cursor = (result.get("response_metadata") or {}).get("next_cursor")
             if not cursor:
                 break
+        if cursor and isinstance(destination, BotSlackOutboundDestination):
+            return
         found = confirmed_delivery(delivery.id, matches)
         if found is None:
             return  # A missing/truncated page cannot authorize a second post.
@@ -392,7 +442,7 @@ class BotSlackDelivery:
                 await db.execute(update(Delivery).where(
                     Delivery.id == delivery.id, Delivery.status == "sending",
                 ).values(status="sent", receipt=self.database.security.seal({
-                    "ok": True, "channel": destination.channel, "ts": found["ts"],
+                    "ok": True, "channel": channel, "ts": found["ts"],
                 })))
         await finish(asyncio.create_task(settle()))
 

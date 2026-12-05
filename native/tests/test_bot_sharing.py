@@ -8,7 +8,6 @@ import pytest_asyncio
 from fastapi import HTTPException
 from pydantic import ValidationError
 from sqlalchemy import func, select, text, update
-from test_bots import create, person
 from test_product_authority import admitted_product
 
 from moyai.bot_contracts import BotCreate, BotMemberEdit, BotMemberRemove, BotPermissions
@@ -173,23 +172,6 @@ async def test_history_ack_and_self_protection_survive_canonical_lookup(sharing)
     async with f.product.database.sessions() as db:
         assert await db.get(User, f.target) is None  # failed grant rolls projection back
         assert (await db.get(Bot, f.bot.id)).revision == 1
-
-
-async def test_standalone_keeps_username_lookup_and_id_edit_cannot_add_an_unknown_member(runtime, actor):
-    bot = (await create(runtime, actor)).bot
-    member = await person(runtime)
-    bots = runtime.database.bots
-    with pytest.raises(HTTPException) as error:
-        await bots.set_member(actor, bot.id, BotMemberEdit(
-            revision=1, user_id=member.id, permissions=BotPermissions(can_share=True),
-        ))
-    assert error.value.status_code == 404
-    result = await bots.set_member(actor, bot.id, add(username=member.username))
-    assert result.member_lookup == "username" and result.members[1].username == member.username
-    result = await bots.set_member(actor, bot.id, BotMemberEdit(
-        revision=2, user_id=member.id, permissions=BotPermissions(can_configure=True),
-    ))
-    assert result.members[1].permissions == BotPermissions(can_configure=True)
 
 
 @pytest.mark.parametrize("identifiers", [{}, {"user_id": "one", "username": "two"}])

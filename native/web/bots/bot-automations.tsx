@@ -2,13 +2,14 @@ import { useEffect, useId, useRef, useState } from "react"
 import { CalendarClock, Plus, RefreshCw } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
+import { Switch } from "@/components/ui/switch"
 import { Textarea } from "@/components/ui/textarea"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import {
   createProductAutomation, getProductAutomationPreview, listProductAutomationHistory,
   listProductAutomations, migrateProductAutomation, runProductAutomation, setProductAutomationState,
-  updateProductAutomation, type BotSummary, type ProductAutomationDefinition,
+  updateProductAutomation, getBotAutomationPolicy, setBotAutomationPolicy, type BotSummary, type ProductAutomationDefinition,
   type ProductAutomationPreview, type ProductAutomationInventory, type ProductAutomationSummary,
 } from "../generated/api"
 import { TimingFields } from "../automations/product-automations"
@@ -44,6 +45,7 @@ export function BotAutomationsPage({ bot }: { bot: BotSummary }) {
   return <div className="product-automations">
     <p className="ns-help">Send scheduled instructions to {bot.name}. Runs use the bot’s current accounts, models and conversation, including after a restart.</p>
     <p className="ns-help">Pausing or archiving the bot skips occurrences. Missed work is not replayed when it resumes.</p>
+    <BotAutomationPolicy key={bot.id} bot={bot} onAccessLost={read.clear} />
     <ReadNotice error={read.error} retry={read.refresh} />
     <div className="ns-toolbar">
       <Input type="search" aria-label="Search bot automations" placeholder="Search automations…" value={search} onChange={event => setSearch(event.target.value)} />
@@ -69,6 +71,30 @@ export function BotAutomationsPage({ bot }: { bot: BotSummary }) {
     {selected && <BotAutomationDialog key={selected} bot={bot} identity={selected === "new" ? undefined : selected}
       onClose={() => setSelected(null)} onSaved={read.refresh} onAccessLost={() => { setSelected(null); read.clear() }} />}
   </div>
+}
+
+function BotAutomationPolicy({ bot, onAccessLost }: { bot: BotSummary; onAccessLost: () => void }) {
+  const id = useId()
+  const read = useBotRead(`${bot.id}:automation-policy`, async signal => (
+    await getBotAutomationPolicy({ path: { bot_id: bot.id }, signal })
+  ).data, { clearOnError: true })
+  const write = useBotWrite(() => { read.clear(); onAccessLost() })
+  const [saved, setSaved] = useState("")
+  if (!read.data) return <ReadState error={read.error} retry={read.refresh} />
+  const policy = read.data
+  return <section className="ns-record" aria-label="Automation approvals">
+    <div className="ns-record-copy">
+      <label htmlFor={id}>Auto-approve automations</label>
+      <p id={`${id}-help`}>Allow this bot to create, enable, edit, pause and remove its schedules without approval cards, including during scheduled runs. Direct chat requests still require Can configure.</p>
+      <p>Turning this off requires approval for new chat changes. Existing schedules keep running. Changing this setting invalidates work admitted under the previous policy.</p>
+      {write.error && <p role="alert">{write.error} <Button variant="outline" size="sm" onClick={read.refresh}>Reload policy</Button></p>}
+      {saved && <p role="status">{saved}</p>}
+    </div>
+    <Switch id={id} aria-describedby={`${id}-help`} checked={policy.auto_approve} disabled={write.busy}
+      onCheckedChange={auto_approve => { void write.run(async () => (
+        await setBotAutomationPolicy({ path: { bot_id: bot.id }, body: { revision: policy.revision, auto_approve } })
+      ).data, result => { setSaved(result.auto_approve ? "Auto-approve enabled." : "Approval required for new chat changes."); read.refresh() }) }} />
+  </section>
 }
 
 function BotAutomationDialog({ bot, identity, onClose, onSaved, onAccessLost }: {

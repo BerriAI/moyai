@@ -3,8 +3,6 @@ services:
     extends:
       file: compose.common.yaml
       service: setup
-    environment:
-      MOYAI_INSTALL_TOPOLOGY: split
     volumes:
       - moyai-ingress:/data/ingress
   coordinator:
@@ -12,8 +10,6 @@ services:
       file: compose.common.yaml
       service: runtime
     command: ["/app/.venv/bin/python", "-m", "moyai.deployment", "serve", "coordinator"]
-    environment:
-      MOYAI_INSTALL_TOPOLOGY: split
     depends_on:
       setup:
         condition: service_completed_successfully
@@ -22,8 +18,6 @@ services:
       file: compose.common.yaml
       service: runtime
     command: ["/app/.venv/bin/python", "-m", "moyai.deployment", "serve", "broker"]
-    environment:
-      MOYAI_INSTALL_TOPOLOGY: split
     depends_on:
       coordinator:
         condition: service_healthy
@@ -32,8 +26,6 @@ services:
       file: compose.common.yaml
       service: runtime
     command: ["/app/.venv/bin/python", "-m", "moyai.deployment", "serve", "worker"]
-    environment:
-      MOYAI_INSTALL_TOPOLOGY: split
     depends_on:
       broker:
         condition: service_healthy
@@ -42,8 +34,6 @@ services:
       file: compose.common.yaml
       service: runtime
     command: ["/app/.venv/bin/python", "-m", "moyai.deployment", "serve", "api"]
-    environment:
-      MOYAI_INSTALL_TOPOLOGY: split
     depends_on:
       coordinator:
         condition: service_healthy
@@ -52,8 +42,6 @@ services:
       file: compose.common.yaml
       service: setup
     command: ["/app/.venv/bin/python", "-m", "moyai.deployment", "activate"]
-    environment:
-      MOYAI_INSTALL_TOPOLOGY: split
     volumes:
       - moyai-ingress:/data/ingress
     depends_on:

@@ -16,7 +16,11 @@ PLATFORMS = {("linux", "amd64"), ("linux", "arm64")}
 
 
 def verify_ci(revision: str) -> None:
-    """Require the latest main-push Docker run, including publication, to pass."""
+    """Require the latest main-push Docker smoke run for this source to pass.
+
+    Publishing is owned by BerriAI/moyai-releaser. This public helper verifies
+    source CI and anonymous image identity; it is not publisher authorization.
+    """
     result = subprocess.run(
         [
             "gh",

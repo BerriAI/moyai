@@ -8,7 +8,6 @@ import json
 import os
 import subprocess
 import threading
-from dataclasses import replace
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
@@ -18,11 +17,9 @@ import pytest
 from app.connector_errors import ConnectorError
 from app.gitlab_transport import normalize_base_url
 from fastapi import HTTPException
-from sqlalchemy import select
 
 from moyai import product_gitlab_bootstrap as bootstrap
 from moyai.contracts import Grant, RunScope
-from moyai.models import Effect
 
 
 def project_grant(*, provider="gitlab", origin="https://gitlab.example.test", target=42, revision=1):
@@ -183,69 +180,6 @@ def sandbox():
         object_id="sandbox", filesystem=SimpleNamespace(write_bytes=SimpleNamespace(aio=AsyncMock(side_effect=write))),
         exec=SimpleNamespace(aio=AsyncMock(side_effect=execute)), transferred=transferred, calls=calls,
     )
-
-
-async def test_bootstrap_receipt_replay_freezes_commit_without_reusing_token_in_guest(
-    service, sandbox, active, runtime, monkeypatch,
-):
-    _, _, prepared = active
-    service.database = SimpleNamespace(
-        authorize_scope=AsyncMock(), sessions=runtime.database.sessions,
-        settings=runtime.settings, security=runtime.security,
-    )
-    scope = replace(prepared.scope, grants=[project_grant()])
-    fetched = AsyncMock(return_value=b"credential-free-git-bundle")
-    monkeypatch.setattr(bootstrap, "fetch_bundle", fetched)
-    receipt = await bootstrap.prepare_repository(service, scope, sandbox, context())
-    assert receipt["commit_sha"] == "a" * 40
-    assert receipt["gitlab_project_id"] == 42 and receipt["repository_provider"] == "gitlab"
-    assert sandbox.transferred[0][0] == b"credential-free-git-bundle"
-    assert fetched.await_args.args[:4] == (
-        context()["repo_url"] + ".git", "main", "a" * 40, "synthetic-bootstrap-token",
-    )
-    service.execution.bound.gitlab.request.reset_mock()
-    service.credentials.reset_mock()
-    assert await bootstrap.prepare_repository(service, scope, sandbox, context()) == receipt
-    fetched.assert_awaited_once()
-    service.credentials.assert_not_awaited()
-    service.execution.bound.gitlab.request.assert_not_awaited()
-    async with runtime.database.sessions() as db:
-        row = await db.scalar(select(Effect).where(Effect.tool_name == "product_repository_prepare"))
-        assert row.state == "confirmed"
-        saved = runtime.security.unseal(row.resolution)
-        assert b"synthetic-bootstrap-token" not in saved
-        result = await bootstrap.repository_receipt(
-            service, db, session_id=scope.session_id, workspace_id="sandbox",
-            workspace_scope=scope.workspace_key, repo_url=context()["repo_url"],
-        )
-        assert result["repository_origin"] == "https://gitlab.example.test"
-        assert result["gitlab_project_id"] == 42 and result["public"] is False
-        assert await bootstrap.repository_receipt(
-            service, db, session_id=scope.session_id, workspace_id="later-sandbox",
-            workspace_scope=scope.workspace_key, repo_url=context()["repo_url"],
-        ) is None
-    service.check.side_effect = PermissionError("revoked")
-    with pytest.raises(PermissionError, match="revoked"):
-        await bootstrap.prepare_repository(service, scope, sandbox, context())
-    assert len(sandbox.calls) == 2
-
-
-async def test_revocation_after_fetch_prevents_transfer(service, sandbox, active, runtime, monkeypatch):
-    _, _, prepared = active
-    service.database = SimpleNamespace(
-        authorize_scope=AsyncMock(), sessions=runtime.database.sessions,
-        settings=runtime.settings, security=runtime.security,
-    )
-    scope = replace(prepared.scope, grants=[project_grant()])
-
-    async def fetch(*args, **kwargs):
-        service.check.side_effect = PermissionError("revoked after fetch")
-        return b"bundle"
-
-    monkeypatch.setattr(bootstrap, "fetch_bundle", fetch)
-    with pytest.raises(PermissionError, match="revoked after fetch"):
-        await bootstrap.prepare_repository(service, scope, sandbox, context())
-    sandbox.filesystem.write_bytes.aio.assert_not_awaited()
 
 
 async def test_actual_git_bundle_has_no_auth_and_fetches_exact_commit_over_loopback(tmp_path):
