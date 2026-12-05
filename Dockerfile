@@ -43,7 +43,8 @@ COPY native/skills ./native/skills
 COPY native/instructions.md native/desktop.py native/browser_guest.py native/browser_driver.py native/ocu_guest.py native/hatch_build.py ./native/
 # Clear build caches in the same layer that creates them.
 RUN uv sync --frozen --no-dev --no-editable \
-    && uv cache clean
+    && uv cache clean \
+    && rm -rf /root/.cache/uv
 COPY render_start.py build_workspace_image.py docker_start.py docker_healthcheck.py ./
 ENV PYTHONPATH=/app
 RUN /app/.venv/bin/python -c "from moyai.product_deployment import check_runtime_dependencies; check_runtime_dependencies()"
