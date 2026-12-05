@@ -415,15 +415,11 @@ Publishing does not deploy Moyai or migrate a customer's data. A
 [Helm chart](../../charts/moyai/README.md) accompanies the image; AWS provisioning
 remains external.
 
-## Publish the quickstart image
+## Publish the image
 
-The root README's `docker run` quickstart uses the same application image with
-the `moyai dev` command. It keeps SQLite, encrypted objects and a Temporal
-development server in the local data volume. This local trial is separate from
-the production installation bundle above.
-
-The public **Docker startup** workflow runs real-container startup,
-authentication and persistence checks without publishing. The private
+The public **Docker startup** workflow checks the image's packaging, its data
+directory handling and that it refuses to start without configuration, without
+publishing. The private
 releaser's **Publish images** workflow checks for a qualified main revision
 every 30 minutes when enabled, or can be run manually by a maintainer.
 It builds and smoke-tests AMD64 and ARM64 images without registry write access;
@@ -438,12 +434,10 @@ The existing `moyai` package remains public, so customers do not need GitHub
 credentials. Maintainers configure package Actions access for the private
 releaser before enabling publication.
 
-Publication is not ready for the public quickstart until the final check confirms
-anonymous access to both CPU architectures. Until then, use the README's local
-build fallback. A registry push alone does not establish that customers can pull
-the image.
+Publication is not ready until the final check confirms anonymous access to both
+CPU architectures. A registry push alone does not establish that customers can
+pull the image.
 
-The `quickstart` tag follows main and is intended for local trials. For production,
-use a published release's digest-pinned bundle and its maintenance procedure.
-Publishing the quickstart image does not create a GitHub release or deploy an
-application.
+The `quickstart` tag follows main. For an installation, use a published release's
+digest-pinned bundle and its maintenance procedure. Publishing the image does not
+create a GitHub release or deploy an application.
