@@ -159,6 +159,10 @@ class ProductRoleLifecycle:
         )
         maintenance = BrokerMaintenance(
             product.store, None, ReceiptMaintenance(spend.recovery, inference.recovery),
+            repository_context=(
+                self.runtime.product_connections.connectors.github.context_index
+                if self.runtime.product_connections is not None else None
+            ),
         )
         self.broker = BrokerRequests(work, inference.slots, maintenance, background_tasks=inference.responses)
         await self.broker.start()
