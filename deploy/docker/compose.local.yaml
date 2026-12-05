@@ -1,5 +1,5 @@
 # A trial on one machine: the application database and object storage run beside Moyai.
-# Add this to compose.split.yaml and compose.temporal.yaml; `sh moyai.sh up` does so when no database is configured.
+# Add this to compose.split.yaml and compose.temporal.yaml; `sh moyai.sh up` does so when MOYAI_LOCAL=true.
 # The bundled services share the password generated for the bundled Temporal database.
 services:
   setup:

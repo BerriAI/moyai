@@ -81,7 +81,7 @@ DEFAULTS = {
 PROMPTS = (
     ("MOYAI_INSTALLATION_ID", "Installation ID (1–8 lowercase letters/digits)", False),
     ("MOYAI_PUBLIC_URL", "Public HTTPS URL (optional path)", False),
-    ("MOYAI_DATABASE_URL", "PostgreSQL connection URL (blank to run everything on this machine)", True),
+    ("MOYAI_DATABASE_URL", "PostgreSQL connection URL", True),
     ("OBJECT_STORAGE_BUCKET", "Private S3 bucket", False),
     ("OBJECT_STORAGE_REGION", "S3 region", False),
     ("OBJECT_STORAGE_ENDPOINT", "S3 endpoint (blank for AWS)", False),
@@ -122,17 +122,15 @@ def choice(label: str, options: tuple[str, ...], default: str) -> str:
 
 
 def prepare(
-    environment: Mapping[str, str], *, image: str, temporal: str, secrets_from_env: bool,
+    environment: Mapping[str, str], *, image: str, temporal: str, secrets_from_env: bool, local: bool = False,
 ) -> tuple[dict[str, str], dict | None]:
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/@:-]*", image):
         raise InstallationError("Select the image supplied with the release bundle.")
-    values = {name: environment.get(name, default) for name, default in DEFAULTS.items()}
-    # Given no database, this is a trial on one machine: the database, bucket and Temporal run beside Moyai.
-    local = not values["MOYAI_DATABASE_URL"]
     if local:
         temporal = "bundled"
     if temporal not in {"external", "bundled"}:
         raise InstallationError("Choose external or bundled Temporal.")
+    values = {name: environment.get(name, default) for name, default in DEFAULTS.items()}
     values.update(MOYAI_IMAGE=image, MOYAI_TEMPORAL_MODE=temporal)
     if "MOYAI_INSTALL_TOPOLOGY" in environment:
         # Carried only so that asking for the retired single-container layout is refused, not ignored.
@@ -155,7 +153,8 @@ def prepare(
         values.update(TEMPORAL_ADDRESS="", TEMPORAL_TLS="false", TEMPORAL_API_KEY="")
     bundled: dict[str, str] = {}
     if local:
-        # The roles reach the broker through the proxy, because a localhost URL names each container itself.
+        # A trial on one machine: the database and bucket run beside Moyai, and the roles reach the
+        # broker through the proxy, because a localhost URL names each container itself.
         password = values["MOYAI_TEMPORAL_DATABASE_PASSWORD"]
         bundled = {
             "MOYAI_DATABASE_URL": f"postgresql://moyai:{password}@database:5432/moyai",
@@ -242,6 +241,7 @@ def main() -> None:
     # Accepted so that scripts written when there was a choice keep working.
     parser.add_argument("--topology", choices=["split"], help=argparse.SUPPRESS)
     parser.add_argument("--temporal", choices=["external", "bundled"])
+    parser.add_argument("--local", action="store_true", help="Run the database, storage and Temporal beside Moyai.")
     parser.add_argument("--from-env", action="store_true", help="Use exported settings without prompting.")
     parser.add_argument("--secrets-from-env", action="store_true", help="Keep credentials in the invoking environment.")
     args = parser.parse_args()
@@ -258,7 +258,8 @@ def main() -> None:
             ):
                 raise InstallationError("The image and installation bundle do not describe the same release.")
         values = {field: os.environ.get(field, default) for field, default in DEFAULTS.items()}
-        temporal = args.temporal or (
+        local = args.local or os.environ.get("MOYAI_LOCAL") == "true"
+        temporal = "bundled" if local else args.temporal or (
             os.environ.get("MOYAI_TEMPORAL_MODE", "external") if args.from_env
             else choice("Temporal", ("bundled", "external"), "bundled")
         )
@@ -283,7 +284,7 @@ def main() -> None:
             **{name: os.environ[name] for name in ("MOYAI_INSTALL_TOPOLOGY",) if name in os.environ},
         )
         configured, overlay = prepare(values, image=args.image, temporal=temporal,
-                                      secrets_from_env=args.secrets_from_env)
+                                      secrets_from_env=args.secrets_from_env, local=local)
         write_configuration(directory, configured, overlay)
     except InstallationError as error:
         parser.exit(1, str(error) + "\n")
