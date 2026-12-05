@@ -9,20 +9,26 @@ that leaks on its own is useless.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
 import json
 import secrets
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from http.cookiejar import Cookie, CookieJar, DefaultCookiePolicy
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlencode, urlsplit
+from urllib.request import Request as CookieRequest
 
 import httpx
 import jwt
 from app.db import database as source_io
 from app.oidc_sso import SignInRedirect
 from app.public_url import app_path, cookie_name
+from app.scheduling_diagnostics import elapsed_ms, record
 from cryptography.fernet import InvalidToken
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -31,6 +37,7 @@ from fastapi.responses import RedirectResponse
 from jwt.algorithms import ECAlgorithm
 
 from .gateway_login_models import GatewayCredential
+from .gateway_registration import GatewayRegistration, callback_url, register
 from .models import User
 
 if TYPE_CHECKING:
@@ -48,8 +55,74 @@ def origin(database: Database) -> str:
     return database.settings.gateway_url.rstrip("/").removesuffix("/v1")
 
 
-def _client(database: Database) -> httpx.AsyncClient:
-    return httpx.AsyncClient(timeout=20, transport=getattr(database, "gateway_login_transport", None))
+class _NoCookies(DefaultCookiePolicy):
+    def set_ok(self, cookie: Cookie, request: CookieRequest) -> bool:
+        return False
+
+
+class GatewayLoginClient:
+    """One connection pool per runtime. User tokens and proofs are passed per request."""
+
+    def __init__(self) -> None:
+        self._client: httpx.AsyncClient | None = None
+        self._pool_lock = asyncio.Lock()
+        self._lock = asyncio.Lock()
+        self._registration: GatewayRegistration | None = None
+        self._renew_at = 0.0
+
+    async def http(self, database: Database) -> httpx.AsyncClient:
+        async with self._pool_lock:
+            if self._client is None:
+                # Loading the host's TLS trust store can block unrelated API requests.
+                self._client = await asyncio.to_thread(
+                    httpx.AsyncClient,
+                    timeout=20,
+                    limits=httpx.Limits(max_connections=100, max_keepalive_connections=20, keepalive_expiry=60),
+                    cookies=CookieJar(policy=_NoCookies()),
+                    transport=getattr(database, "gateway_login_transport", None),
+                )
+            return self._client
+
+    async def registration(self, database: Database, callback: str) -> GatewayRegistration:
+        gateway = origin(database)
+        async with self._lock:
+            value = self._registration
+            if value and (value.gateway, value.callback) == (gateway, callback) and time.monotonic() < self._renew_at:
+                return value
+            if configured := database.settings.gateway_login_registration:
+                value = GatewayRegistration.model_validate_json(configured)
+                if (value.gateway, value.callback) != (gateway, callback):
+                    raise ValueError("Register this gateway and callback URL before signing in.")
+                self._renew_at = float("inf")
+            else:
+                value = await register(await self.http(database), gateway, callback)
+                # Old installations discover a fresh registration after a gateway key rotation.
+                self._renew_at = time.monotonic() + 300
+            self._registration = value
+            return value
+
+    async def warm(self, database: Database, callback: str) -> None:
+        try:
+            await self.http(database)
+            await self.registration(database, callback)
+        except (httpx.HTTPError, ValueError, KeyError, TypeError):
+            # A later sign-in retries when the gateway was unavailable at startup.
+            record("gateway_login_warmup_failed")
+
+    async def close(self) -> None:
+        if self._client is not None:
+            await self._client.aclose()
+            self._client = None
+        self._registration = None
+
+
+@contextmanager
+def _timing(phase: str) -> Iterator[None]:
+    started = time.monotonic()
+    try:
+        yield
+    finally:
+        record("gateway_login_timing", phase=phase, duration_ms=elapsed_ms(started))
 
 
 def _digest(value: str) -> str:
@@ -66,27 +139,14 @@ def proof(key: str, method: str, url: str, token: str | None = None) -> str:
     return jwt.encode(claims, private, algorithm="ES256", headers={"typ": "dpop+jwt", "jwk": jwk})
 
 
-async def _issuer(client: httpx.AsyncClient, gateway: str) -> tuple[str, str]:
-    """The gateway's public URL, which names the grant and every proof, and where the browser signs in."""
-    response = await client.get(gateway + "/.well-known/litellm-cli-auth")
-    response.raise_for_status()
-    contract = response.json()
-    issuer, authorize = contract["issuer"].rstrip("/"), contract["authorization_endpoint"]
-    if contract["resource"].rstrip("/") != issuer or not authorize.startswith(issuer + "/"):
-        raise ValueError("The gateway sign-in document is inconsistent.")
-    if "ES256" not in contract.get("dpop_signing_alg_values_supported", ()):
-        raise ValueError("This gateway cannot bind a credential to a key.")
-    return issuer, authorize
-
-
 async def _grant(database: Database, saved: dict[str, Any], grant: dict[str, str]) -> dict[str, Any]:
     """Redeem a code or a refresh token. The gateway decides whether the credential is key-bound."""
-    async with _client(database) as client:
-        response = await client.post(
-            origin(database) + "/token",
-            data={**grant, "client_id": saved["client_id"], "resource": saved["issuer"]},
-            headers={"DPoP": proof(saved["key"], "POST", saved["issuer"] + "/token")},
-        )
+    client = await database.gateway_login_client.http(database)
+    response = await client.post(
+        origin(database) + "/token",
+        data={**grant, "client_id": saved["client_id"], "resource": saved["issuer"]},
+        headers={"DPoP": proof(saved["key"], "POST", saved["issuer"] + "/token")},
+    )
     response.raise_for_status()
     issued = response.json()
     for name in ("access_token", "refresh_token", "user_id"):
@@ -150,10 +210,10 @@ async def sign_out(database: Database, user_id: str) -> None:
         row.encrypted, row.revision = database.security.seal({}), row.revision + 1
         user.auth_version += 1
     try:
-        async with _client(database) as client:
-            await client.post(origin(database) + "/revoke", data={
-                "token": saved["refresh_token"], "client_id": saved["client_id"],
-            })
+        client = await database.gateway_login_client.http(database)
+        await client.post(origin(database) + "/revoke", data={
+            "token": saved["refresh_token"], "client_id": saved["client_id"],
+        })
     except httpx.HTTPError:
         pass
 
@@ -161,7 +221,7 @@ async def sign_out(database: Database, user_id: str) -> None:
 def routes(runtime: Runtime, *, enabled: bool) -> APIRouter:
     router = APIRouter()
     settings, database, security, product = runtime.settings, runtime.database, runtime.security, runtime.product
-    callback_url = settings.public_url.rstrip("/") + "/auth/litellm/callback"
+    callback_uri = callback_url(settings.public_url)
     flow_cookie = cookie_name(COOKIE, settings.public_url)
     flow_path = app_path(settings.public_url, "/auth/litellm")
 
@@ -176,21 +236,18 @@ def routes(runtime: Runtime, *, enabled: bool) -> APIRouter:
             raise HTTPException(409, "LiteLLM Gateway sign-in is not enabled.")
         await database.limit_login(request.client.host if request.client else "unknown", "litellm-gateway")
         try:
-            async with _client(database) as client:
-                issuer, authorize = await _issuer(client, origin(database))
-                registered = await client.post(origin(database) + "/register", json={"redirect_uris": [callback_url]})
-                registered.raise_for_status()
-                client_id = registered.json()["client_id"]
+            with _timing("registration"):
+                registration = await database.gateway_login_client.registration(database, callback_uri)
         except (httpx.HTTPError, ValueError, KeyError, TypeError):
             raise HTTPException(503, "LiteLLM Gateway sign-in is temporarily unavailable.") from None
         state, verifier = secrets.token_urlsafe(32), secrets.token_urlsafe(48)
         response.set_cookie(
-            flow_cookie, security.seal({"state": state, "verifier": verifier, "client_id": client_id, "issuer": issuer}),
+            flow_cookie, security.seal({"state": state, "verifier": verifier, "client_id": registration.client_id, "issuer": registration.issuer}),
             max_age=FLOW_SECONDS, httponly=True, secure=settings.secure_cookies, samesite="lax", path=flow_path,
         )
-        return SignInRedirect(url=authorize + "?" + urlencode({
-            "response_type": "code", "client_id": client_id, "redirect_uri": callback_url, "state": state,
-            "code_challenge": _digest(verifier), "code_challenge_method": "S256", "resource": issuer,
+        return SignInRedirect(url=registration.authorize + "?" + urlencode({
+            "response_type": "code", "client_id": registration.client_id, "redirect_uri": callback_uri, "state": state,
+            "code_challenge": _digest(verifier), "code_challenge_method": "S256", "resource": registration.issuer,
         }))
 
     @router.get("/auth/litellm/callback", response_class=RedirectResponse, include_in_schema=False)
@@ -207,10 +264,11 @@ def routes(runtime: Runtime, *, enabled: bool) -> APIRouter:
             serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption(),
         ).decode()
         try:
-            saved = await _grant(database, {"client_id": flow["client_id"], "issuer": flow["issuer"], "key": key}, {
-                "grant_type": "authorization_code", "code": code, "redirect_uri": callback_url,
-                "code_verifier": flow["verifier"],
-            })
+            with _timing("token_exchange"):
+                saved = await _grant(database, {"client_id": flow["client_id"], "issuer": flow["issuer"], "key": key}, {
+                    "grant_type": "authorization_code", "code": code, "redirect_uri": callback_uri,
+                    "code_verifier": flow["verifier"],
+                })
         except (httpx.HTTPError, ValueError, KeyError, TypeError):
             return finished("/?signin=failed")
         if len(saved["user_id"]) > 255:
@@ -220,25 +278,28 @@ def routes(runtime: Runtime, *, enabled: bool) -> APIRouter:
         role = saved["user_role"] and ("admin" if saved["user_role"] == "proxy_admin" else "member")
         try:
             # The product owns its accounts: enroll the person there, then mirror them for this core.
-            account = await source_io(product.store_proxy.oidc_identity, "litellm", identity)
-            if role:
-                await source_io(product.roles.follow, account, role, "LiteLLM Gateway")
-            principal = await product.identity.current(account)
-            async with database.sessions.begin() as db:
-                user = await product.identity.project_native_user(db, principal)
-                row = await db.get(GatewayCredential, user.id)
-                if row is None:
-                    db.add(GatewayCredential(user_id=user.id, encrypted=security.seal(saved)))
-                else:
-                    row.encrypted, row.revision = security.seal(saved), row.revision + 1
-                version = user.auth_version
+            with _timing("account_lookup"):
+                account = await source_io(product.store_proxy.oidc_identity, "litellm", identity)
+                if role:
+                    await source_io(product.roles.follow, account, role, "LiteLLM Gateway")
+                principal = await product.identity.current(account)
+            with _timing("session_persistence"):
+                async with database.sessions.begin() as db:
+                    user = await product.identity.project_native_user(db, principal)
+                    row = await db.get(GatewayCredential, user.id)
+                    if row is None:
+                        db.add(GatewayCredential(user_id=user.id, encrypted=security.seal(saved)))
+                    else:
+                        row.encrypted, row.revision = security.seal(saved), row.revision + 1
+                    version = user.auth_version
         except (ValueError, HTTPException):
             return finished("/?signin=failed")
         response = finished("/")
         # Signing out raises the version, which ends every product session of this person.
-        product.security.new_session(
-            response, principal.role, identity={**identity, "epoch": version}, method="litellm", oidc_bound=True,
-        )
+        with _timing("session_cookie"):
+            product.security.new_session(
+                response, principal.role, identity={**identity, "epoch": version}, method="litellm", oidc_bound=True,
+            )
         return response
 
     return router

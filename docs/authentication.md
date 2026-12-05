@@ -48,6 +48,20 @@ Set it up once:
 2. On the gateway, a proxy admin sets the `moyai_url` UI setting to the same URL
    (or connects Moyai from the gateway dashboard). The gateway refuses the sign-in
    until this is done.
+3. To remove gateway discovery and client registration from the sign-in request,
+   run this command from the Moyai environment with the installation's URLs.
+
+   ```sh
+   python -m moyai.gateway_registration --gateway "$LITELLM_API_BASE" --moyai "$PUBLIC_URL"
+   ```
+
+   Set `MOYAI_GATEWAY_LOGIN_REGISTRATION` to the emitted JSON for the installation.
+   It identifies the public OAuth client and its exact callback URL. Generate it
+   again when changing either URL, the gateway's public issuer, or the key the
+   gateway uses to seal client registrations. Installations that omit this setting
+   register in the background at API startup and reuse the result for five minutes.
+   After expiry the next sign-in refreshes it. Each login gets a fresh state and
+   PKCE challenge, and the gateway checks consent on every flow.
 
 The gateway issues a credential that expires in ten minutes, is limited to its
 inference routes and is bound to a key generated here (DPoP, RFC 9449). Moyai

@@ -39,6 +39,7 @@ from .contracts import (
 from .delegation_authority import session_context
 from .delegation_models import DelegatedSession, DelegatedTurn
 from .dispatch_wakeups import notify_dispatch
+from .gateway_login import GatewayLoginClient
 from .goal_models import Goal
 from .goals import Goals
 from .goals import dispatchable as goal_dispatchable
@@ -94,6 +95,7 @@ class Database:
         self.settings = settings
         self.security = security
         self.tracing: LensTracing | None = None
+        self.gateway_login_client = GatewayLoginClient()
         self.performance_tasks: set[asyncio.Task[None]] = set()
         from .performance import DispatchRecorder
         self.dispatch_timings = DispatchRecorder(self)
@@ -167,6 +169,7 @@ class Database:
     async def close(self) -> None:
         if self.performance_tasks:
             await asyncio.gather(*self.performance_tasks, return_exceptions=True)
+        await self.gateway_login_client.close()
         await self.engine.dispose()
 
     @property
