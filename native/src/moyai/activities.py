@@ -21,7 +21,6 @@ from .lifecycle_tracing import scope_attributes, task_state
 from .maintenance_workspace import MAINTENANCE_ACTIVITIES
 from .runtime import current
 from .steering import prepare_guidance
-from .workspace_recovery import prepare_workspace
 
 
 @activity.defn(name="moyai_prepare_turn_v1")
@@ -41,11 +40,8 @@ async def _prepare_turn(turn_id: str, recover_workspace: bool) -> PreparedTurn:
             # The captured packet is complete. Do not hydrate skills, files,
             # project context or computers for a generated evidence review.
             return prepared
-        if recover_workspace and runtime.product is None:
-            prepared = await prepare_workspace(runtime, prepared)
-        if runtime.product is not None:
-            from .continuations.product_continuation import prepare_product_turn
-            prepared = await prepare_product_turn(runtime, prepared, recover_workspace=recover_workspace)
+        from .continuations.product_continuation import prepare_product_turn
+        prepared = await prepare_product_turn(runtime, prepared, recover_workspace=recover_workspace)
         prepared.images = await runtime.database.input_images(turn_id, session_id=prepared.scope.session_id)
         await hydrate(runtime, prepared)
         if prepared.deferred_results is not None:
@@ -151,7 +147,7 @@ async def _dot_sync_input(
 @activity.defn(name="moyai_save_computer_v1")
 async def save_computer(turn_id: str, reference: dict | None) -> None:
     runtime = current()
-    await runtime.database.answers.save_computer(turn_id, reference, product=runtime.product is not None)
+    await runtime.database.answers.save_computer(turn_id, reference, product=True)
     await task_state(runtime.database, turn_id)
 
 

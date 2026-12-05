@@ -3,115 +3,13 @@
 import asyncio
 import itertools
 import json
-import os
-import shutil
-from pathlib import Path
-from urllib.parse import urlsplit, urlunsplit
-from uuid import uuid4
 
-import asyncpg
 import httpx
-import pytest
-from pydantic_ai.capabilities import LocalWorkspace
-from pydantic_ai.durable_exec.temporal import PydanticAIPlugin
-from scenarios import integration_model
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
-from temporalio.testing import WorkflowEnvironment
-from test_delegation_temporal import dispatching
 
 from moyai.api import create_app
-from moyai.computer import DESKTOP_VERSION, lease
-from moyai.computer_stream import bind, release, validate
-from moyai.contracts import NewMessage, NewSession
-from moyai.delegation_models import DelegatedSession
-from moyai.models import Artifact, ComputerDesktop, Delivery, Session, Turn, User, new_id
-from moyai.runtime import Runtime
-from moyai.settings import Settings
+from moyai.models import Delivery, new_id
 from moyai.slack import deliver_one
-from moyai.storage import encrypted_converter
-from moyai.worker import make_worker
-from moyai.workflow import TurnWorkflow
-
-
-@pytest.mark.skipif(not os.getenv("MOYAI_TEST_POSTGRES"), reason="Set a disposable local PostgreSQL URL.")
-async def test_native_postgres_stores_in_temporal(tmp_path, monkeypatch):
-    base = urlsplit(os.environ["MOYAI_TEST_POSTGRES"])
-    assert base.hostname in {"localhost", "127.0.0.1", "::1"}
-    name = f"moyai_test_{uuid4().hex}"
-    admin = await asyncpg.connect(urlunsplit(base))
-    await admin.execute(f'CREATE DATABASE {name} ENCODING \'UTF8\' TEMPLATE template0')
-    runtime = Runtime(Settings(
-        _env_file=None, data_dir=tmp_path / "data",
-        database_url=urlunsplit(base._replace(path=f"/{name}")),
-        encryption_key="local-postgres-qualification-key-2026-only",
-        workspace_password="test-password-12345", default_model="test",
-    ))
-    workspace = tmp_path / "computer"
-    workspace.mkdir()
-    shutil.copytree(Path(__file__).parents[1] / "skills", workspace / "skills")
-    try:
-        await runtime.start(
-            models={"test": integration_model("tools")},
-            workspace=LocalWorkspace(workspace), skills_directory="skills",
-        )
-        async with runtime.database.sessions() as db:
-            actor = await db.scalar(select(User))
-        session = await runtime.database.create_session(actor, NewSession())
-        turn = await runtime.admission.submit(actor, session.id, NewMessage(
-            prompt="Verify the native stores.", request_key="postgres-proof"
-        ))
-        await runtime.database.claim_next()
-        environment = await WorkflowEnvironment.start_local(
-            plugins=[PydanticAIPlugin()],
-            data_converter=encrypted_converter(runtime.security, runtime.objects),
-        )
-        async with environment:
-            runtime.client = environment.client
-            async with make_worker(runtime), dispatching(runtime):
-                result = await asyncio.wait_for(runtime.client.execute_workflow(
-                    TurnWorkflow.run, turn.id, id=turn.workflow_id,
-                    task_queue=runtime.settings.temporal_queue,
-                ), timeout=60)
-        assert result["status"] == "completed"
-        assert len(await runtime.stores.plan(session.id).get_items()) == 1
-        snapshot = await runtime.stores.steps.latest_snapshot(run_id=turn.id)
-        assert snapshot is not None and snapshot.messages
-        async with runtime.database.sessions() as db:
-            saved = await db.scalar(select(Artifact).where(Artifact.turn_id == turn.id))
-            assert saved.name == "proof.txt"
-            child = await db.scalar(select(DelegatedSession).where(DelegatedSession.parent_turn_id == turn.id))
-            assert child is not None
-            assert (await db.get(Turn, child.initial_turn_id)).status == "completed"
-        assert len(await runtime.stores.plan(child.session_id).get_items()) == 1
-        await qualify_pool_wait(runtime, session.id, turn.id, monkeypatch)
-        # Qualify the admission policy in PostgreSQL without making a provider
-        # call: the real Modal desktop is exercised by the separate live proof.
-        async with runtime.database.sessions.begin() as db:
-            saved_session = await db.get(Session, session.id)
-            saved_session.workspace = json.dumps({"provider": "modal", "id": "policy-only"})
-        await lease(runtime, session.id, actor, "claim")
-        following = await runtime.admission.submit(actor, session.id, NewMessage(
-            prompt="Continue after handoff.", request_key="postgres-human-control",
-        ))
-        assert (await runtime.database.claim_next()).id == following.id
-        await lease(runtime, session.id, actor, "release")
-        assert await runtime.database.claim_next() is None
-        async with runtime.database.sessions.begin() as db:
-            desktop = await db.get(ComputerDesktop, session.id)
-            desktop.workspace_id = "policy-only"
-            desktop.version = DESKTOP_VERSION
-        client_id = new_id()
-        await lease(runtime, session.id, actor, "claim", client_id)
-        previous = await bind(runtime, session.id, actor, client_id, controlling=True)
-        current = await bind(runtime, session.id, actor, client_id, controlling=True)
-        await release(runtime, previous)
-        await validate(runtime, current)
-        await release(runtime, current)
-    finally:
-        await runtime.close()
-        await admin.execute(f"DROP DATABASE {name} WITH (FORCE)")
-        await admin.close()
 
 
 async def qualify_pool_wait(runtime, session_id, turn_id, monkeypatch):

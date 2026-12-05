@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "fingerprint": "df4152abeee3ec88f69eb3deaf678d1765aed4de1fbfe708910412c4f818ca31",
+  "fingerprint": "d668a56e37b26451e518cfd6c61938aafa45106fbf6da47bb844bce7db71b2cb",
   "fields": [
     {"consumer": "product", "field": "agent_harness", "kind": "public", "names": ["AGENT_HARNESS"]},
     {"consumer": "product", "field": "agent_model", "kind": "public", "names": ["AGENT_MODEL"]},
@@ -202,7 +202,6 @@
     {"consumer": "product", "field": "trusted_proxy_hops", "kind": "public", "names": ["TRUSTED_PROXY_HOPS"]},
     {"consumer": "product", "field": "workspace_member_password", "kind": "credential", "names": ["WORKSPACE_MEMBER_PASSWORD"]},
     {"consumer": "product", "field": "workspace_password", "kind": "credential", "names": ["WORKSPACE_PASSWORD"]},
-    {"consumer": "native", "field": "administrator", "kind": "public", "names": ["MOYAI_ADMIN_USER", "ADMINISTRATOR"]},
     {"consumer": "native", "field": "artifact_access_key_id", "kind": "credential", "names": ["OBJECT_STORAGE_ACCESS_KEY_ID", "ARTIFACT_ACCESS_KEY_ID"]},
     {"consumer": "native", "field": "artifact_bucket", "kind": "public", "names": ["MOYAI_ARTIFACT_BUCKET", "ARTIFACT_BUCKET"]},
     {"consumer": "native", "field": "artifact_endpoint", "kind": "public", "names": ["MOYAI_ARTIFACT_ENDPOINT", "ARTIFACT_ENDPOINT"]},
@@ -268,7 +267,6 @@
     {"consumer": "native", "field": "model_timeout_seconds", "kind": "public", "names": ["MOYAI_MODEL_TIMEOUT", "MODEL_TIMEOUT_SECONDS"]},
     {"consumer": "native", "field": "native_schema_mode", "kind": "public", "names": ["MOYAI_NATIVE_SCHEMA_MODE", "NATIVE_SCHEMA_MODE"]},
     {"consumer": "native", "field": "optional_question_timeout_seconds", "kind": "public", "names": ["MOYAI_OPTIONAL_QUESTION_TIMEOUT", "OPTIONAL_QUESTION_TIMEOUT_SECONDS"]},
-    {"consumer": "native", "field": "product_mode", "kind": "public", "names": ["MOYAI_PRODUCT_MODE", "PRODUCT_MODE"]},
     {"consumer": "native", "field": "public_url", "kind": "public", "names": ["MOYAI_PUBLIC_URL", "PUBLIC_URL"]},
     {"consumer": "native", "field": "sandbox_provider", "kind": "public", "names": ["SANDBOX_PROVIDER"]},
     {"consumer": "native", "field": "secure_cookies", "kind": "public", "names": ["MOYAI_SECURE_COOKIES", "SECURE_COOKIES"]},

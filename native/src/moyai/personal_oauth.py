@@ -210,17 +210,16 @@ def routes(runtime: Runtime, actor) -> APIRouter:
 
     def session_cookie() -> str:
         # Resolve lazily; constructing unrelated routers needs no product session.
-        return cookie_name("workspace_session" if runtime.product_identity is not None else "moyai_session", settings.public_url)
+        return cookie_name("workspace_session", settings.public_url)
 
     def require_individual(request: Request) -> None:
         principal = getattr(request.state, "product_principal", None)
-        if runtime.product_identity is not None and (principal is None or not principal.individual):
+        if principal is None or not principal.individual:
             raise HTTPException(403, "Sign in with your individual work account to connect personal apps.")
 
     async def current(request: Request, user: User) -> None:
         require_individual(request)
-        if runtime.product_identity is not None:
-            await runtime.product_identity.require_request_current(request)
+        await runtime.product_identity.require_request_current(request)
         fresh = await database.user(user.id)
         if not fresh.enabled or fresh.auth_version != user.auth_version:
             raise HTTPException(401, "Your account changed. Sign in again.")

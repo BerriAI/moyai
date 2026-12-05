@@ -4,16 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
-import shutil
 from dataclasses import replace
 from datetime import timedelta
-from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
-from uuid import uuid4
 
-import asyncpg
 import pytest
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import durable_operation
@@ -30,12 +24,10 @@ from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Replayer
 
 from moyai.agent import HarnessActivityContext
-from moyai.contracts import NewMessage, NewSession, RunScope
+from moyai.contracts import RunScope
 from moyai.effects import EffectReceipts, PendingEffectError, requires_receipt
 from moyai.live_events import root_event_stream
-from moyai.models import Effect, User
-from moyai.runtime import Runtime
-from moyai.settings import Settings
+from moyai.models import Effect
 from moyai.storage import encrypted_converter
 from moyai.worker import make_worker
 from moyai.worker_capacity import ActivityCapacity
@@ -222,42 +214,6 @@ async def qualify_parallel_children(runtime, active, *, legacy=False, prior_resu
             workflows=[TurnWorkflow], plugins=[PydanticAIPlugin()], data_converter=converter,
         ).replay_workflow(history)
         assert len(scenario.executed) == count
-
-
-@pytest.mark.skipif(not os.getenv("MOYAI_TEST_POSTGRES"), reason="Set an isolated local PostgreSQL URL.")
-async def test_five_children_with_real_postgres_uncertainty_index(tmp_path):
-    base = urlsplit(os.environ["MOYAI_TEST_POSTGRES"])
-    assert base.hostname in {"localhost", "127.0.0.1", "::1"}
-    name = f"moyai_effect_test_{uuid4().hex}"
-    admin = await asyncpg.connect(urlunsplit(base))
-    await admin.execute(f'CREATE DATABASE {name} ENCODING \'UTF8\' TEMPLATE template0')
-    runtime = Runtime(Settings(
-        _env_file=None, data_dir=tmp_path / "data",
-        database_url=urlunsplit(base._replace(path=f"/{name}")),
-        encryption_key="effect-concurrency-local-test-key-only",
-        workspace_password="test-password-12345", default_model="test",
-    ))
-    from pydantic_ai.capabilities import LocalWorkspace
-    from scenarios import integration_model
-
-    computer = tmp_path / "computer"
-    computer.mkdir()
-    shutil.copytree(Path(__file__).parents[1] / "skills", computer / "skills")
-    try:
-        await runtime.start(models={"test": integration_model("test")}, workspace=LocalWorkspace(computer))
-        async with runtime.database.sessions() as db:
-            actor = await db.scalar(select(User))
-        session = await runtime.database.create_session(actor, NewSession())
-        turn = await runtime.admission.submit(actor, session.id, NewMessage(
-            prompt="Five native children.", request_key="postgres-effects",
-        ))
-        await runtime.database.claim_next()
-        prepared = await runtime.admission.prepare(turn.id)
-        await qualify_parallel_children(runtime, (session, turn, prepared))
-    finally:
-        await runtime.close()
-        await admin.execute(f'DROP DATABASE {name} WITH (FORCE)')
-        await admin.close()
 
 
 def test_receipt_registration_preserves_parallel_non_effect_tools():

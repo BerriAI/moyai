@@ -15,8 +15,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 from cryptography.fernet import InvalidToken
 from fastapi import HTTPException
 from pydantic import TypeAdapter
-from sqlalchemy import and_, delete, event, func, or_, select, text, update
-from sqlalchemy import insert as sql_insert
+from sqlalchemy import and_, delete, func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
@@ -44,7 +43,6 @@ from .goal_models import Goal
 from .goals import Goals
 from .goals import dispatchable as goal_dispatchable
 from .models import (
-    Base,
     ComputerOperation,
     Connection,
     Event,
@@ -52,8 +50,6 @@ from .models import (
     Message,
     ProductTurnAuthority,
     Session,
-    SessionFolder,
-    SessionPreference,
     Turn,
     TurnImage,
     Upload,
@@ -65,7 +61,7 @@ from .oauth_models import OAuthCredential
 from .postgres import create_engine
 from .preferences.settings_models import SettingAutomationRun
 from .product_identity import ProductGrant, ProductIdentityAdapter
-from .security import Security, password_hash
+from .security import Security
 from .settings import Settings
 from .swarm_models import SwarmMember
 from .swarm_service import SwarmService, dispatchable
@@ -111,17 +107,14 @@ class Database:
         self.product_inference: ProductInferenceService | None = None
         self.product_memory_review: ProductMemoryReviewService | None = None
         self.product_skill_learning: SkillLearningService | None = None
-        self.product_mode = getattr(settings, "product_mode", "standalone")
         self.execution_schema = getattr(settings, "database_schema", None)
         self.native_schema_mode = getattr(settings, "native_schema_mode", "auto")
         if self.execution_schema and not re.fullmatch(r"[a-z][a-z0-9_]{0,62}", self.execution_schema):
             raise ValueError("Invalid native database schema.")
         if self.native_schema_mode not in {"auto", "bootstrap", "verify"}:
             raise ValueError("Unsupported native schema mode.")
-        if self.product_mode == "existing" and (
-            not settings.postgres_url or not self.execution_schema or self.native_schema_mode != "verify"
-        ):
-            raise ValueError("Existing-product mode requires PostgreSQL, an explicit native schema and verify mode.")
+        if not settings.postgres_url or not self.execution_schema or self.native_schema_mode != "verify":
+            raise ValueError("The native database requires PostgreSQL, an explicit native schema and verify mode.")
         connect_args = {}
         if self.execution_schema:
             if not settings.postgres_url:
@@ -163,63 +156,13 @@ class Database:
         self.admission = TurnAdmission(self)
         from .guest_execution import GuestExecutions
         self.guests = GuestExecutions(self)
-        if settings.sqlalchemy_url.startswith("sqlite"):
-            @event.listens_for(self.engine.sync_engine, "connect")
-            def configure_sqlite(connection, _record):
-                cursor = connection.cursor()
-                cursor.execute("PRAGMA foreign_keys=ON")
-                cursor.execute("PRAGMA busy_timeout=5000")
-                cursor.close()
 
     async def start(self) -> None:
-        if self.product_authority_enabled and (
-            not self.settings.postgres_url or not self.execution_schema or self.native_schema_mode != "verify"
-        ):
-            raise RuntimeError("Product authority requires explicit PostgreSQL schema verification, not bootstrap.")
-        if self.native_schema_mode == "verify" or self.product_mode == "existing":
-            from .product_schema import verify_product_schema
-            if self.product_mode == "existing" and self.product_identity is None:
-                raise RuntimeError("Configure canonical product identity before starting the native database.")
-            await verify_product_schema(self.engine, schema=self.execution_schema or "")
-            return  # No create_all, local state directory, folder backfill or admin bootstrap.
-        self.settings.data_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        async with self.engine.begin() as conn:
-            if self.settings.postgres_url:
-                if self.execution_schema and not await conn.scalar(text(
-                    "SELECT 1 FROM pg_namespace WHERE nspname=:schema"
-                ), {"schema": self.execution_schema}):
-                    raise RuntimeError("The explicit native schema is missing; provision it first.")
-                await conn.execute(text("SELECT pg_advisory_xact_lock(hashtext('moyai-native-schema-v1'))"))
-            else:
-                await conn.exec_driver_sql("BEGIN IMMEDIATE")
-            await conn.run_sync(Base.metadata.create_all)
-            from .product_schema import bootstrap_additive_columns
-
-            await bootstrap_additive_columns(conn)
-            # Adopt folder names saved by the original native API. This is
-            # additive and runs under the schema lock on both supported DBs.
-            existing = select(SessionFolder.id).where(
-                SessionFolder.user_id == SessionPreference.user_id,
-                SessionFolder.name == SessionPreference.folder,
-            ).exists()
-            legacy = (await conn.execute(select(
-                SessionPreference.user_id, SessionPreference.folder,
-            ).where(SessionPreference.folder != "", ~existing).distinct())).all()
-            for user_id, name in legacy:
-                await conn.execute(sql_insert(SessionFolder).values(id=new_id(), user_id=user_id, name=name))
-        password = self.settings.workspace_password.get_secret_value()
-        if password:
-            async with self.sessions.begin() as db:
-                existing = await db.scalar(select(User).where(User.username == self.settings.administrator))
-                if existing is None:
-                    encoded = await asyncio.to_thread(password_hash, password)
-                    insert = postgres_insert if self.settings.postgres_url else sqlite_insert
-                    await db.execute(insert(User).values(
-                        username=self.settings.administrator,
-                        display_name="Administrator",
-                        password=encoded,
-                        role="admin",
-                    ).on_conflict_do_nothing(index_elements=["username"]))
+        """Verify the provisioned schema. Nothing is created, backfilled or seeded here."""
+        from .product_schema import verify_product_schema
+        if self.product_identity is None:
+            raise RuntimeError("Configure canonical product identity before starting the native database.")
+        await verify_product_schema(self.engine, schema=self.execution_schema or "")
 
     async def close(self) -> None:
         if self.performance_tasks:
@@ -228,7 +171,7 @@ class Database:
 
     @property
     def product_authority_enabled(self) -> bool:
-        return self.product_mode == "existing" or self.product_identity is not None
+        return True
 
     def _identity(self) -> ProductIdentityAdapter:
         if self.product_identity is None:
