@@ -25,6 +25,7 @@ from sqlalchemy import func, select, update
 from temporalio.service import RPCError
 
 from . import gateway_login
+from .lens import FRAME_POLICY, LensProxy, is_lens_path
 from .api_views import (
     AuthConfig,
     ConnectionCheck,
@@ -178,6 +179,7 @@ def create_app(runtime: Runtime, *, run_dispatcher: bool = True) -> FastAPI:
     session_cookie = cookie_name(COOKIE, runtime.settings.public_url)
     session_reads = SessionReads(runtime)
     gateway_sign_in = runtime.settings.gateway_login and not runtime.product.settings.cloudflare_access_login
+    lens = LensProxy(runtime.settings.lens_url, runtime.settings.public_url) if runtime.settings.lens_url else None
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -279,6 +281,12 @@ def create_app(runtime: Runtime, *, run_dispatcher: bool = True) -> FastAPI:
 
     if runtime.product_slack is not None:
         app.include_router(runtime.product_slack.web.routes(actor))
+
+    if lens is not None:
+        async def lens_actor(request: Request) -> None:
+            await runtime.product_identity.authenticate(request)
+
+        app.include_router(lens.router(lens_actor))
 
     # UUID matching keeps this route distinct from the canonical provider check
     # registered below, while OpenAPI retains the ordinary connection_id path.
@@ -477,10 +485,12 @@ def create_app(runtime: Runtime, *, run_dispatcher: bool = True) -> FastAPI:
                 response = JSONResponse({"detail": error.detail}, status_code=error.status_code)
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers.setdefault("Referrer-Policy", "same-origin")
-        response.headers["X-Frame-Options"] = "DENY"
         origin_url = urlsplit(runtime.settings.public_url or str(request.base_url))
         stream_origin = f"{'wss' if origin_url.scheme == 'https' else 'ws'}://{origin_url.netloc}"
+        frame = lens is not None and is_lens_path(request.url.path)
+        response.headers["X-Frame-Options"] = "SAMEORIGIN" if frame else "DENY"
         response.headers["Content-Security-Policy"] = (
+            FRAME_POLICY if frame else
             "default-src 'self'; script-src 'self'; "
             "style-src 'self' 'unsafe-inline' https://api.fontshare.com; "
             f"img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' {stream_origin}; "
@@ -517,6 +527,8 @@ def create_app(runtime: Runtime, *, run_dispatcher: bool = True) -> FastAPI:
             # Signing out ended this person's product authority on purpose; do not answer 401 for it.
             request.state.product_identity_grant = None
         response.delete_cookie(runtime.product.security.session_cookie, path=base_path(runtime.settings.public_url) or "/")
+        if lens is not None:
+            lens.clear_cookie(response)
         if runtime.product.settings.cloudflare_access_login:
             return LogoutResult(signed_out=True, logout_url="/cdn-cgi/access/logout")
         return LogoutResult(signed_out=True)
@@ -544,6 +556,8 @@ def create_app(runtime: Runtime, *, run_dispatcher: bool = True) -> FastAPI:
             default_model=runtime.settings.default_model,
             preferences=await preferences_for_user(runtime.database, user),
             product_mode="existing",
+            lens_enabled=lens is not None,
+            lens_ui_url=lens.ui_url if lens is not None else None,
         )
 
     @app.get("/api/sessions", operation_id="listSessions")
@@ -1280,6 +1294,8 @@ def create_app(runtime: Runtime, *, run_dispatcher: bool = True) -> FastAPI:
 
     @app.get("/{path:path}")
     async def frontend(path: str):
+        if is_lens_path("/" + path):
+            raise HTTPException(404, "Lens is not enabled.")
         index = STATIC / "index.html"
         if index.is_file():
             html = index.read_text().replace("<!--moyai-base-->",

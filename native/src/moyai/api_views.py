@@ -43,6 +43,8 @@ class Me(BaseModel):
     default_model: str
     preferences: GeneralPreferences
     product_mode: Literal["existing", "standalone"]
+    lens_enabled: bool
+    lens_ui_url: str | None
 
 
 class ApiView(BaseModel):

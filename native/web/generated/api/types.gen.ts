@@ -8659,6 +8659,14 @@ export type Me = {
      */
     default_model: string;
     /**
+     * Lens Enabled
+     */
+    lens_enabled: boolean;
+    /**
+     * Lens Ui Url
+     */
+    lens_ui_url: string | null;
+    /**
      * Models
      */
     models: Array<string>;

@@ -452,12 +452,15 @@ class Settings(KubernetesSandboxConfig):
 
     @field_validator('litellm_trace_endpoint', 'raindrop_trace_endpoint')
     @classmethod
-    def validate_trace_endpoint(cls, value):
+    def validate_trace_endpoint(cls, value, info):
         from urllib.parse import urlsplit
         parsed = urlsplit(value)
-        if value and (parsed.scheme != 'https' or not parsed.hostname or parsed.username or
-                      parsed.password or parsed.query or parsed.fragment or not parsed.path.endswith('/v1/traces')):
-            raise ValueError('Use an HTTPS trace endpoint ending in /v1/traces, without credentials or query parameters.')
+        loopback_lens = (info.field_name == 'litellm_trace_endpoint' and parsed.scheme == 'http'
+                         and parsed.hostname in {'localhost', '127.0.0.1', '::1'})
+        if value and ((parsed.scheme != 'https' and not loopback_lens) or not parsed.hostname or
+                      parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment
+                      or not parsed.path.endswith('/v1/traces')):
+            raise ValueError('Use an HTTPS trace endpoint or a loopback Lens endpoint ending in /v1/traces, without credentials or query parameters.')
         return value
 
     @field_validator('lens_feedback_endpoint')
