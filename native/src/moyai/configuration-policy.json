@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "fingerprint": "145c5df0877eb1539f0726e064aa36ec7e6cd3cf7cfdf06121537d0748468432",
+  "fingerprint": "498434a63dd12a26dd5e04a20625495c4d253c6d49b1479742928024dba9968a",
   "fields": [
     {"consumer": "product", "field": "agent_harness", "kind": "public", "names": ["AGENT_HARNESS"]},
     {"consumer": "product", "field": "agent_model", "kind": "public", "names": ["AGENT_MODEL"]},
@@ -260,6 +260,7 @@
     {"consumer": "native", "field": "lambda_image_version", "kind": "public", "names": ["LAMBDA_IMAGE_VERSION"]},
     {"consumer": "native", "field": "lambda_profile", "kind": "reference", "names": ["LAMBDA_PROFILE"]},
     {"consumer": "native", "field": "lambda_region", "kind": "public", "names": ["LAMBDA_REGION"]},
+    {"consumer": "native", "field": "lens_url", "kind": "public", "names": ["MOYAI_LENS_URL", "LENS_URL"]},
     {"consumer": "native", "field": "mcp_allowed_origins", "kind": "public", "names": ["MOYAI_MCP_ALLOWED_ORIGINS", "MCP_ALLOWED_ORIGINS"]},
     {"consumer": "native", "field": "modal_app", "kind": "public", "names": ["MOYAI_MODAL_APP", "MODAL_APP_NAME", "MODAL_APP"]},
     {"consumer": "native", "field": "modal_runtime", "kind": "public", "names": ["MOYAI_MODAL_RUNTIME", "MODAL_FUNCTION_RUNTIME", "MODAL_RUNTIME"]},

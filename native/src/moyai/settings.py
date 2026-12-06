@@ -16,6 +16,8 @@ from app.kubernetes_sandbox_config import KubernetesSandboxConfig
 from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import SettingsConfigDict
 
+from .lens import validate_url as validate_lens_url
+
 
 class Settings(KubernetesSandboxConfig):
     model_config = SettingsConfigDict(
@@ -38,6 +40,7 @@ class Settings(KubernetesSandboxConfig):
     gateway_key: SecretStr = Field(default=SecretStr(""), validation_alias="LITELLM_API_KEY")
     gateway_login: bool = Field(default=False, validation_alias="MOYAI_GATEWAY_LOGIN")
     gateway_login_registration: str = Field(default="", validation_alias="MOYAI_GATEWAY_LOGIN_REGISTRATION")
+    lens_url: str = Field(default="", validation_alias="MOYAI_LENS_URL")
     trace_endpoint: str = Field(default="", validation_alias="LITELLM_TRACE_ENDPOINT")
     trace_api_key: SecretStr = Field(default=SecretStr(""), validation_alias="LITELLM_TRACE_API_KEY")
     trace_include_content: bool = Field(default=False, validation_alias="LITELLM_TRACE_INCLUDE_CONTENT")
@@ -158,6 +161,11 @@ class Settings(KubernetesSandboxConfig):
     artifact_session_token: SecretStr = Field(
         default=SecretStr(""), validation_alias="OBJECT_STORAGE_SESSION_TOKEN",
     )
+
+    @field_validator("lens_url")
+    @classmethod
+    def lens_origin(cls, value: str) -> str:
+        return validate_lens_url(value)
 
     @field_validator("mcp_allowed_origins")
     @classmethod
@@ -346,4 +354,3 @@ class Settings(KubernetesSandboxConfig):
     def guest_broker_enabled(self) -> bool:
         """An operator refusal closes the broker; it never changes placement."""
         return self.uses_guest_agent(self.sandbox_provider) if self.guest_execution_enabled is None else self.guest_execution_enabled
-

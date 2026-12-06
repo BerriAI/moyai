@@ -15256,6 +15256,21 @@
             "title": "Default Model",
             "type": "string"
           },
+          "lens_enabled": {
+            "title": "Lens Enabled",
+            "type": "boolean"
+          },
+          "lens_ui_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Lens Ui Url"
+          },
           "models": {
             "items": {
               "type": "string"
@@ -15284,7 +15299,9 @@
           "models",
           "default_model",
           "preferences",
-          "product_mode"
+          "product_mode",
+          "lens_enabled",
+          "lens_ui_url"
         ],
         "title": "Me",
         "type": "object"

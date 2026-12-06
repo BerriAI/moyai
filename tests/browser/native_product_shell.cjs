@@ -24,6 +24,9 @@ function pendingView(pending) {
 }
 async function handle(req,res,next) {
   const url=new URL(req.url,'http://localhost');
+  if(url.pathname==='/lens/ui/'){
+    res.writeHead(200,{'Content-Type':'text/html'});res.end('<h1>Lens fixture</h1>');return;
+  }
   if(!url.pathname.startsWith('/api/'))return next();
   let body=''; for await(const chunk of req)body+=chunk;
   const data=body?JSON.parse(body):null;
@@ -41,7 +44,7 @@ async function handle(req,res,next) {
   if(url.pathname==='/api/auth/google/start')return json({url:'https://accounts.google.com/fixture'});
   if(url.pathname==='/api/logout'){state.signedIn=false;return json({signed_out:true});}
   if(!state.signedIn)return json({detail:'Sign in.'},401);
-  if(url.pathname==='/api/me')return json({user:{id:'viewer',name:state.viewerName||'Test viewer',role:'admin',individual:state.individual},csrf:'fixture-csrf',models:state.models||['test-model'],default_model:state.defaultModel||'test-model',product_mode:state.mode,preferences:generalPreferences()});
+  if(url.pathname==='/api/me')return json({user:{id:'viewer',name:state.viewerName||'Test viewer',role:'admin',individual:state.individual},csrf:'fixture-csrf',models:state.models||['test-model'],default_model:state.defaultModel||'test-model',product_mode:state.mode,preferences:generalPreferences(),lens_enabled:!!state.lens,lens_ui_url:state.lens?'/lens/ui/':null});
   if(url.pathname==='/api/sessions'&&req.method==='POST'){state.createdSession=true;const id='c'.repeat(32);state.sessionOverrides={...state.sessionOverrides,[id]:{...state.sessionOverrides?.[id],model:data.model||'test-model'}};return json(session(id));}
   if(url.pathname==='/api/sessions')return json(state.denied?[]:[session(),...(state.createdSession?[session('c'.repeat(32))]:[])]);
   if(url.pathname==='/api/connections') {
@@ -446,6 +449,29 @@ before(async()=>{
   await server.listen();base=`http://127.0.0.1:${server.httpServer.address().port}`;browser=await chromium.launch({headless:true});
 });
 after(async()=>{for(const client of clients)client.end();await browser?.close();await server?.close();});
+
+test('Lens opens in the workspace and session inspection preserves the session filter',async t=>{
+  reset({status:'idle',lens:true});
+  const page=await pageFor(t);
+  const inspect=page.getByRole('link',{name:'Inspect in Lens',exact:true});
+  await inspect.click();
+  const frame=page.frameLocator('iframe[title="Lens"]');
+  await frame.getByRole('heading',{name:'Lens fixture'}).waitFor();
+  assert.equal(await page.locator('iframe[title="Lens"]').getAttribute('src'),`/lens/ui/?tab=traces&moyai_session=${sessionId}`);
+  assert.equal(new URL(page.url()).hash,`#lens?tab=traces&moyai_session=${sessionId}`);
+  assert.ok(!state.requests.some(request=>request.path.startsWith('/api/sessions/lens')));
+  await page.getByRole('link',{name:'Lens',exact:true}).click();
+  await page.frameLocator('iframe[title="Lens"][src="/lens/ui/"]').getByRole('heading',{name:'Lens fixture'}).waitFor();
+});
+
+test('A disabled Lens deep link does not open a conversation or iframe',async t=>{
+  reset({status:'idle'});
+  const page=await pageFor(t,'#lens');
+  await page.getByText('Lens is not enabled for this workspace.').waitFor();
+  assert.equal(await page.getByRole('link',{name:'Lens',exact:true}).count(),0);
+  assert.equal(await page.locator('iframe[title="Lens"]').count(),0);
+  assert.ok(!state.requests.some(request=>request.path.startsWith('/api/sessions/lens')));
+});
 
 const renameRequests=()=>state.requests.filter(row=>row.method==='PATCH'&&row.body?.title!==undefined);
 const preferenceRequests=()=>state.requests.filter(row=>row.method==='PATCH'&&(row.body?.pinned!==undefined||row.body?.folder!==undefined));

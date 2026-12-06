@@ -16,6 +16,15 @@ spans and Moyai's native spans share a trace and access scope. Keep the complete
 endpoint path, including any deployment prefix. A direct Lens endpoint instead
 requires a Lens ingestion key and records a separate ingestion scope.
 
+To show Lens inside Moyai, set `MOYAI_LENS_URL` to the origin of a trusted Lens
+sidecar. It must match Lens's `LENS_PUBLIC_URL`, including the hostname and port,
+so Lens accepts its own sign-in and API writes. For local development, both can
+use `http://127.0.0.1:4318`. The sidebar appears after Moyai sign-in and Lens
+then asks for its own sign-in. **Inspect in Lens** opens the latest traced turn
+for the current conversation. Set the trace endpoint and ingestion key
+separately. The embed does not translate Moyai users or permissions into Lens
+identities, so use a dedicated Lens instance for a single-admin trial.
+
 In a split deployment, configure the endpoint and tracing key on the API,
 coordinator and workers through the deployment's secret mechanism. Workers
 propagate W3C trace context through Temporal and the authenticated model broker.

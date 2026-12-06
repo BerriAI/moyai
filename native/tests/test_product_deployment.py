@@ -61,6 +61,14 @@ def configured(env):
     return config
 
 
+def test_product_config_accepts_local_lens_trace_endpoint(environment):
+    endpoint = "http://127.0.0.1:4318/v1/traces"
+    environment.update(LITELLM_TRACE_ENDPOINT=endpoint, LITELLM_TRACE_API_KEY="test")
+    config = configured(environment)
+    assert config.native_settings().trace_endpoint == endpoint
+    assert config.legacy_settings().litellm_trace_endpoint == endpoint
+
+
 def test_worker_versions_share_a_contract_but_require_explicit_adoption(environment):
     from app.native_contract import core_contract
 

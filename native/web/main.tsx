@@ -1,8 +1,9 @@
 import { ApiError, appPath, internalPath } from "./api"
 import { SlackMessage } from "./messages/slack-content"
+import { inspectInLens, isLensRoute, LensView } from "./lens-view"
 import React, { useCallback, useEffect, useId, useLayoutEffect, useReducer, useRef, useState } from "react"
 import { createRoot } from "react-dom/client"
-import { Send, Bug, Download, FileText, Check, Clock, ExternalLink, Inbox, Link2, ListTodo, LockKeyhole, LogOut, Menu, MessageSquare, PanelRight, Plus, Search, Settings, Square, SquarePen, Users, X } from "lucide-react"
+import { Send, Bug, Download, FileText, Check, Clock, ExternalLink, Inbox, Link2, ListTodo, LockKeyhole, LogOut, Menu, MessageSquare, PanelRight, Plus, Search, Settings, Square, SquarePen, Users, X, ScanLine } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
@@ -85,6 +86,7 @@ const settingsDestinations = [
 ]
 function currentRoute() {
   const hash = location.hash.slice(1)
+  if (isLensRoute(hash)) return hash
   if (hash === "tasks") return ""
   if (hash === "spend") return "settings/usage"
   if (settingsDestinations.some(item => item.page === hash)) return `settings/${hash}`
@@ -129,6 +131,7 @@ function App() {
   continuedNow.current = continued
   const [nativeRoute, setNativeRoute] = useState<{ key: string; ready?: boolean; error?: string; view?: View } | null>(null)
   const lastConversation = useRef("")
+  const lensOpen = isLensRoute(selected)
   const botsOpen = selected === "bots" || selected.startsWith("bots/")
   const settingsOpen = selected === "settings" || selected.startsWith("settings/")
     || botsOpen && selected.split("/")[1] !== "templates" && Boolean(selected.split("/")[2]) && selected.split("/")[2] !== "chat"
@@ -148,12 +151,12 @@ function App() {
   const originalId = historical ? decodeRoute(selected.slice(4)) : ""
   const acceptedStart = (initialConversation?.scope === scopeKey && initialConversation.value.session.id === selected)
     || currentSession?.id === selected
-  const nativeSelected = !selected || settingsOpen || botsOpen ? "" : historical
+  const nativeSelected = !selected || settingsOpen || botsOpen || lensOpen ? "" : historical
     ? continued?.scope === routeScope && continued.original === originalId ? continued.id : ""
     : me?.product_mode !== "existing" || acceptedStart || (nativeRoute?.key === routeKey && nativeRoute.ready) ? selected : ""
   const routeError = nativeRoute?.key === routeKey ? nativeRoute.error : undefined
   useEffect(() => {
-    if (!me || me.product_mode !== "existing" || !selected || settingsOpen || botsOpen || historical) return
+    if (!me || me.product_mode !== "existing" || !selected || settingsOpen || botsOpen || historical || lensOpen) return
     const controller = new AbortController(), key = routeKey
     // A native UUID can itself be an alias. Only the authenticated read adapter
     // may supply that mapping; ordinary session reads still enforce native ACLs.
@@ -177,7 +180,7 @@ function App() {
       }
     })
     return () => controller.abort()
-  }, [me?.product_mode, selected, settingsOpen, historical, routeKey, routeScope, forgetSession])
+  }, [me?.product_mode, selected, settingsOpen, historical, lensOpen, routeKey, routeScope, forgetSession])
   function openHistorySession(reference: SessionReference) {
     if (reference.source !== "native") { openSessionReference(reference); return }
     if (!historical || currentRoute() !== selected) return
@@ -258,6 +261,7 @@ function App() {
         <Button variant="ghost" className="rail-button" onClick={() => navigateSettings("automations")}><Clock />Automations</Button>
         {me.user.individual !== false && <Button variant="ghost" className="rail-button" aria-current={personalDot.dot?.session_id === nativeSelected ? "page" : undefined} disabled={personalDot.opening} onClick={() => void personalDot.open()}><MessageSquare />{personalDot.opening ? "Opening Dot…" : "Your Dot"}</Button>}
         <Button variant="ghost" className="rail-button" onClick={() => navigateSettings("connections")}><Link2 />Connections</Button>
+        {me.lens_enabled && <Button asChild variant="ghost" className="rail-button" aria-current={lensOpen ? "page" : undefined}><a href="#lens" onClick={() => setMobileNav(false)}><ScanLine />Lens</a></Button>}
       </nav>
       <SessionSidebar key={me.user.id} sessions={sessions.map(row => ({ ...sessionUpdates.apply(row), pull_requests: sessionIsReadOnly(row) ? [] : prStates[row.id] ?? [] }))} folders={folders} selected={nativeSelected || selected} userId={me.user.id} view={listView}
         hasMore={inventoryState.hasMore} loading={inventoryState.loading} notice={inventoryState.notice} onLoadMore={loadMore}
@@ -278,7 +282,11 @@ function App() {
     <main className="main">
       {!settingsOpen && <Button className="mobile-menu" variant="outline" size="icon" aria-label="Toggle conversations" onClick={() => setMobileNav(!mobileNav)}>{mobileNav ? <X /> : <Menu />}</Button>}
       {(error || refreshError) && <div className="error global-error" role="alert">{error || refreshError}<Button variant="ghost" onClick={() => error ? setError("") : dismissRefreshError()}>Dismiss</Button></div>}
-      {botsOpen
+      {lensOpen
+        ? me.lens_enabled && me.lens_ui_url
+          ? <LensView key={selected} uiUrl={me.lens_ui_url} route={selected} />
+          : <div className="center" role="status">Lens is not enabled for this workspace.</div>
+        : botsOpen
         ? <React.Suspense fallback={<div className="center muted">Opening bots…</div>}><BotsPage key={routeScope} route={selected} userId={me.user.id}
           renderConversation={id => <Conversation key={`${routeScope}:${id}`} id={id} me={me} connections={connections} connectionVersion={connectionVersion}
             refreshList={refresh} forgetSession={forgetSession} workspaceRequest={workspaceRequest?.sessionId === id ? workspaceRequest : null}
@@ -980,6 +988,7 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, for
             : <span className="privacy-icon" title={session.surface === "slack" ? "Replies are delivered to Slack" : session.visibility === "restricted" ? "Shared with named people" : session.visibility === "private" ? "Private conversation" : "Shared conversation"} aria-label={session.surface === "slack" ? "Slack conversation" : `${session.visibility} conversation`}>{session.visibility === "private" ? <LockKeyhole size={13} /> : <Users size={13} />}</span>}
         </div>
         <div className="header-controls">
+          {me.lens_enabled && <Button asChild variant="outline" size="sm"><a href={inspectInLens(session.id)}>Inspect in Lens</a></Button>}
           {session.surface === "web" && me.user.individual !== false && (session.can_manage || session.visibility === "restricted") &&
             <ShareChat key={session.id} sessionId={session.id} restricted={session.visibility === "restricted"} onCreated={next => {
               void refreshList(); location.hash = next
