@@ -5,14 +5,13 @@ from urllib.parse import quote, urlencode, urlsplit
 from uuid import UUID
 
 import httpx
+from app.public_url import app_path, origin
 from fastapi import APIRouter, Depends, HTTPException, Request
 from starlette.responses import HTMLResponse, RedirectResponse, Response, StreamingResponse
 
-from app.public_url import app_path, origin
-
 COOKIE = "lens_session"
 MOUNT_COOKIE = "moyai_lens_session"
-METHODS = ("GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE")
+METHODS = ["GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"]
 SAFE_METHODS = frozenset(("GET", "HEAD", "OPTIONS"))
 HOP_HEADERS = frozenset((
     b"connection", b"keep-alive", b"proxy-authenticate", b"proxy-authorization",
@@ -203,13 +202,12 @@ class LensProxy:
 
     async def ui_entry(self, client: httpx.AsyncClient, request: Request) -> Response | None:
         value = request.query_params.get("moyai_session")
-        if value:
-            try:
-                session_id = UUID(value)
-            except ValueError:
-                raise HTTPException(400, "Invalid Moyai session ID.") from None
+        try:
+            session_id = UUID(value) if value else None
+        except ValueError:
+            raise HTTPException(400, "Invalid Moyai session ID.") from None
         if MOUNT_COOKIE in request.cookies:
-            if value:
+            if session_id is not None:
                 query = await self.resolve_session(client, request, session_id)
                 if query is not None:
                     return RedirectResponse(f"{self.ui_url}?{query}", status_code=303)
@@ -232,10 +230,13 @@ class LensProxy:
         upstream = upstream_path(path)
         client = httpx.AsyncClient(base_url=self.url, transport=self.transport, trust_env=False, timeout=30)
         try:
-            if request.method in {"GET", "HEAD"} and upstream == "/ui/":
-                if entry := await self.ui_entry(client, request):
-                    await client.aclose()
-                    return entry
+            if (
+                request.method in {"GET", "HEAD"}
+                and upstream == "/ui/"
+                and (entry := await self.ui_entry(client, request)) is not None
+            ):
+                await client.aclose()
+                return entry
             query = request.scope.get("query_string", b"")
             url = httpx.URL(upstream).copy_with(query=query or None)
             outbound = client.build_request(

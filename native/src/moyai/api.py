@@ -25,7 +25,6 @@ from sqlalchemy import func, select, update
 from temporalio.service import RPCError
 
 from . import gateway_login
-from .lens import FRAME_POLICY, LensProxy, is_lens_path
 from .api_views import (
     AuthConfig,
     ConnectionCheck,
@@ -73,6 +72,7 @@ from .file_preview import routes as file_preview_routes
 from .gateway_config import GatewayConfig, GatewayDefaults, GatewayDiscovery
 from .history_handoff import is_turn_run
 from .images import routes as image_routes
+from .lens import FRAME_POLICY, LensProxy, is_lens_path
 from .live_events import PUBLIC_TOPIC
 from .live_stream import authorized_events
 from .mcp_remote import remote_mcp_toolset, validate_mcp_endpoint
