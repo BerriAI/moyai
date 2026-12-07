@@ -14,6 +14,10 @@ installationId: moyai
 # Changing this value alone does not initialize or migrate a fleet.
 application:
   mode: singlePod
+  highAvailability:
+    replicas: 2
+    # Existing Secret with the activated installation.json for this exact image.
+    installationSecret: ""
   fleetIngress: ""
   # Fresh dependency staging, or an already-drained maintenance window.
   suspended: false

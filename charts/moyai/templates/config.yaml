@@ -4,7 +4,7 @@
 {{- if and (eq .Values.application.mode "externalFleets") (not .Values.kubernetesSandbox.externalFleet) -}}
 {{- fail "externalFleets requires kubernetesSandbox.externalFleet matching the qualified fleet's moyai.ai/fleet label; its controller must provision the projected API token" -}}
 {{- end -}}
-{{- if and (eq .Values.application.mode "singlePod") .Values.kubernetesSandbox.externalFleet -}}
+{{- if and (ne .Values.application.mode "externalFleets") .Values.kubernetesSandbox.externalFleet -}}
 {{- fail "kubernetesSandbox.externalFleet is only valid with application.mode=externalFleets" -}}
 {{- end -}}
 {{- if not (semverCompare ">=1.36.0-0" .Capabilities.KubeVersion.Version) -}}
@@ -24,8 +24,8 @@
 {{- else if eq (get .Values.config "SANDBOX_PROVIDER") "kubernetes" -}}
 {{- fail "Enable kubernetesSandbox to install the provider configuration and access controls" -}}
 {{- end -}}
-{{- if not (has .Values.application.mode (list "singlePod" "externalFleets")) -}}
-{{- fail "application.mode must be singlePod or externalFleets" -}}
+{{- if not (has .Values.application.mode (list "singlePod" "highAvailability" "externalFleets")) -}}
+{{- fail "application.mode must be singlePod, highAvailability or externalFleets" -}}
 {{- end -}}
 {{- if and (eq .Values.application.mode "externalFleets") (not (regexMatch "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$" .Values.application.fleetIngress)) -}}
 {{- fail "externalFleets requires application.fleetIngress naming the qualified stable ingress" -}}

@@ -1,0 +1,10 @@
+{{- if eq .Values.application.mode "highAvailability" }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "moyai.name" . }}
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels: {{ include "moyai.applicationSelector" . }}
+{{- end }}

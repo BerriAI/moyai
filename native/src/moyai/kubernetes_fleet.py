@@ -97,7 +97,7 @@ def environment(role: str) -> dict[str, str]:
     return values
 
 
-def prepare(snapshot: Path) -> None:
+def prepare(snapshot: Path, *, replica: bool = False) -> None:
     """Copy a projected Secret into a private, process-local directory.
 
     Kubernetes projected volumes use symlinks; normal installation reads reject
@@ -106,18 +106,26 @@ def prepare(snapshot: Path) -> None:
     """
     import stat
 
-    from .deployment_config import state_path
+    from .deployment_config import read_private_bytes, state_path, validate_state, write_private_bytes
 
+    target = state_path(os.environ)
+    if not replica and (target.exists() or target.is_symlink()):
+        raise FileExistsError(target)
     if not snapshot.is_absolute():
         raise InstallationError("The installation snapshot must have an absolute path.")
-    raw = snapshot.read_bytes()
+    with snapshot.open("rb") as source:
+        raw = source.read(65537)
     if len(raw) > 65536:
         raise InstallationError("The installation snapshot exceeds its size limit.")
     try:
-        json.loads(raw)
+        decoded = json.loads(raw)
     except (ValueError, UnicodeError):
         raise InstallationError("The installation snapshot is invalid.") from None
-    target = state_path(os.environ)
+    if not isinstance(decoded, dict):
+        raise InstallationError("The installation snapshot is invalid.")
+    state = validate_state(decoded)
+    if state["phase"] != "initialized" or state.get("activation_pending") is not False or state.get("upgrade") is not None:
+        raise InstallationError("The snapshot must describe a completed installation.")
     target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     parent = target.parent.lstat()
     if (
@@ -125,21 +133,18 @@ def prepare(snapshot: Path) -> None:
         or stat.S_IMODE(parent.st_mode) & 0o077
     ):
         raise InstallationError("The private runtime directory has unsafe permissions.")
-    descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    try:
-        with os.fdopen(descriptor, "wb") as handle:
-            handle.write(raw)
-            handle.flush()
-            os.fsync(handle.fileno())
-        state = read_state(os.environ)
-        if (
-            state is None or state["phase"] != "initialized"
-            or state.get("activation_pending") is not False or state.get("upgrade") is not None
-        ):
-            raise InstallationError("The snapshot must describe a completed installation.")
-    except BaseException:
-        target.unlink(missing_ok=True)
-        raise
+    if replica:
+        # An HA replica may only join the exact activated build and data scope.
+        # Only the init container mounts the snapshot. A retry may reuse its own
+        # complete copy, including after kubelet lost the success acknowledgement.
+        values = configuration(os.environ, state)
+        if state.get("revision") != values["MOYAI_BUILD_SHA"]:
+            raise InstallationError("The replica image differs from the activated installation revision.")
+        if target.exists() or target.is_symlink():
+            if read_private_bytes(target) != raw:
+                raise InstallationError("The replica already contains a different installation snapshot.")
+            return
+    write_private_bytes(target, raw, replace=False)
 
 
 def main(argv: list[str] | None = None) -> None:

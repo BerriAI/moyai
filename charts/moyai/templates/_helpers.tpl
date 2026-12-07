@@ -75,9 +75,18 @@ volumeMounts:
           name: kube-root-ca.crt
           items: [{key: ca.crt, path: ca.crt}]
 {{- end }}
+{{- if eq .root.Values.application.mode "highAvailability" }}
+- name: state
+  emptyDir: {}
+- name: installation
+  secret:
+    secretName: {{ .root.Values.application.highAvailability.installationSecret | quote }}
+    items: [{key: installation.json, path: installation.json}]
+{{- else }}
 - name: state
   persistentVolumeClaim:
     claimName: {{ default (printf "%s-state" (include "moyai.name" .root)) .root.Values.persistence.existingClaim }}
+{{- end }}
 {{- if not .operation }}
 - name: ingress
   emptyDir: {}

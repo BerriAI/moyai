@@ -48,6 +48,15 @@
 {{- end -}}
 
 {{- define "moyai.validateValues" -}}
+{{- if eq .Values.application.mode "highAvailability" -}}
+  {{- $secret := .Values.application.highAvailability.installationSecret -}}
+  {{- if or (not $secret) (has $secret (list .Values.databaseSecret .Values.runtimeSecret .Values.lambdaGuest.supervisorSecret)) -}}
+    {{- fail "highAvailability requires a dedicated application.highAvailability.installationSecret containing the activated installation.json" -}}
+  {{- end -}}
+  {{- if or .Values.postgresql.enabled .Values.temporal.bundled -}}
+    {{- fail "highAvailability requires external highly available PostgreSQL and Temporal services" -}}
+  {{- end -}}
+{{- end -}}
 {{- with .Values.lambdaGuest.supervisorSecret -}}
   {{- if has . (list $.Values.runtimeSecret $.Values.databaseSecret) -}}
     {{- fail "lambdaGuest.supervisorSecret must be separate from the runtime and database Secrets" -}}
@@ -61,7 +70,7 @@
   {{- $_ := include "moyai.podPlacement" (dict "root" $ "workload" $workload) -}}
 {{- end -}}
 {{- if and .Values.application.suspended (ne .Values.application.mode "singlePod") -}}
-  {{- fail "application.suspended requires application.mode=singlePod; external fleets are not chart-owned" -}}
+  {{- fail "application.suspended requires application.mode=singlePod" -}}
 {{- end -}}
 {{- with .Values.temporal.persistence -}}
   {{- $persistence := . -}}
