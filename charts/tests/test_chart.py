@@ -147,7 +147,14 @@ def test_ha_replicas_join_with_private_state_and_only_receive_ready_traffic():
     objects = render('external', 'test', '--set', 'application.mode=highAvailability',
                      '--set', 'application.highAvailability.installationSecret=activated',
                      '--set', 'brokerUrl=https://broker.example.com')
-    deployment = named(objects, 'Deployment', 'test-moyai')['spec']
+    # A scaled rollout on the singleton Deployment could scale its old ReplicaSet
+    # and start a second installer on the same writable volume.
+    deployment = named(objects, 'Deployment', 'test-moyai-ha')['spec']
+    singleton = named(render('external'), 'Deployment', 'test-moyai')['spec']
+    assert singleton['selector']['matchLabels']['app.kubernetes.io/component'] != (
+        deployment['selector']['matchLabels']['app.kubernetes.io/component']
+    )
+    assert not any(o['kind'] == 'Deployment' and o['metadata']['name'] == 'test-moyai' for o in objects)
     pod = deployment['template']['spec']
     selector = deployment['selector']
     assert deployment['replicas'] == 2

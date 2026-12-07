@@ -11,7 +11,8 @@
 {{- default (include "moyai.name" .) .Values.serviceAccount.name -}}
 {{- end -}}
 {{- define "moyai.applicationSelector" -}}
-{{- dict "app.kubernetes.io/instance" .Release.Name "app.kubernetes.io/component" "moyai" | toJson -}}
+{{- $component := ternary "moyai-ha" "moyai" (eq .Values.application.mode "highAvailability") -}}
+{{- dict "app.kubernetes.io/instance" .Release.Name "app.kubernetes.io/component" $component | toJson -}}
 {{- end -}}
 {{- define "moyai.applicationPodSettings" -}}
 serviceAccountName: {{ include "moyai.account" . }}

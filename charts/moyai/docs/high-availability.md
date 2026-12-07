@@ -45,7 +45,11 @@ completed or uncertain operations. The sandbox provider stays as configured.
      jq '.immutable = true' | kubectl -n "$NAMESPACE" create -f -
    ```
 
-3. Upgrade the **same release** with its original installation values, the
+3. Schedule a maintenance window for adoption. The chart replaces the singleton
+   Deployment with `<release>-moyai-ha`. Both Services keep their names and begin
+   selecting `app.kubernetes.io/component=moyai-ha`. Allow that label in any
+   operator-managed NetworkPolicies before switching. Traffic resumes as the
+   new replicas become ready. Upgrade the **same release** with its original installation values, the
    same pinned image and this overlay. Retain its original public and broker
    URLs, installation ID, credentials, database, object prefixes and namespace.
 
