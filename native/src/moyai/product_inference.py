@@ -23,6 +23,7 @@ import httpx2 as httpx
 from sqlalchemy import Integer, String, func, select
 from sqlalchemy.orm import Mapped, mapped_column
 
+from .billing.workspace_policy import payer_grant as resolve_payer_grant
 from .chat_sharing import requester_lost_access
 from .inference_identity import attribute_request
 from .inference_usage import InferenceUsage
@@ -276,12 +277,12 @@ class ProductInferenceService:
                 grant = await self.database._check_product_turn_binding(db, turn, scope.product_grant)
                 principal = await self.database._identity().authorize_admission(db, grant)
                 bot = await self.database.bot_execution.authorize(db, turn, scope=scope, lock=True)
-                payer_grant = bot[0].payer_product_grant if bot is not None else grant
+                payer_grant = resolve_payer_grant(turn, principal.grant, bot[0].payer_product_grant if bot else None)
                 payer = (
                     await self.database._identity().authorize_admission(db, payer_grant)
-                    if bot is not None else principal
+                    if payer_grant != principal.grant else principal
                 )
-                if payer_grant is None or payer.id != scope.payer_id:
+                if payer.id != scope.payer_id:
                     raise InferenceAdmissionError("The original inference payer is unavailable.")
                 # Source deletion/archival and responsibility controls serialize
                 # before this worker's session fence and inference receipt.
@@ -358,8 +359,7 @@ class ProductInferenceService:
                     request_fingerprint=fingerprint,
                 ))
                 db.add(InferenceUsage(**capture.values))
-            # Bot payer authority is sealed at admission; Turn and Message keep
-            # the actual sender. Ordinary work retains requester-based billing.
+            # Account selection and message authorship retain the requester.
             attribute_request(
                 request, actor_id=scope.payer_id, email=payer.email,
                 organization=self.settings.moyai_customer_org_alias,

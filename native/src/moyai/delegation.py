@@ -278,7 +278,7 @@ class DelegationService:
             # saved authority and audience checks through DelegatedAuthority.
             child_model = (scope.bot.child_model or scope.model) if scope.bot is not None else scope.model
             child = Session(
-                id=new_id(), owner_id=scope.payer_id if scope.bot is not None else actor.id, title=name,
+                id=new_id(), owner_id=scope.bot.payer_id if scope.bot is not None else actor.id, title=name,
                 visibility="private", model=child_model, surface="bot" if scope.bot is not None else "web",
             )
             db.add(child)
@@ -300,7 +300,7 @@ class DelegationService:
                 request_key=request_key,
                 model=child_model, connections=[item.id for item in granted],
                 attachments=attachments,
-            ), db=db, delegated_authority=authority, bot_input=bot_input)
+            ), db=db, delegated_authority=authority, bot_input=bot_input, billing_origin=parent_turn)
             if messages:
                 # Freeze the current model-visible history at admission. The SDK
                 # closes pending calls without dispatching them in the child.

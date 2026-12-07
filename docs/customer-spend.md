@@ -1,10 +1,18 @@
 # Customer spend attribution
 
-Moyai attaches the authenticated turn actor to each tracked model request sent
-through its configured LiteLLM gateway. Existing product deployments use the
-canonical account email, normalized to lowercase. Standalone accounts use the
-stable `moyai:<actor-id>` identifier. Shared conversations and delegated work keep
-the identity of the actor whose turn initiated the request.
+Under **Settings → Administration → Admin settings**, a workspace administrator
+can choose **Who pays for model usage?** Select **Message sender** to bill each
+participant for their own messages, or **Session creator** to bill the person who
+created the conversation. In bots, the creator is the bot creator. The choice
+applies to newly accepted messages across existing and new conversations,
+including Slack. Before the first choice, ordinary chats bill the sender and
+bots bill their creator. Scheduled bot work continues to use its creator.
+
+The requester retains their own permissions and connected accounts. Retries,
+approval continuations and delegated model calls keep the original payer. The
+broker applies the payer to usage records, LiteLLM attribution, and any inference
+credential obtained through Gateway sign-in. A revoked grant stops dispatch.
+Historical costs keep their recorded attribution.
 
 The server overwrites caller-supplied customer attribution after admission.
 When a customer organization alias is configured, it sends only the two customer

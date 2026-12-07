@@ -3896,6 +3896,59 @@
         "title": "BillingModelTotals",
         "type": "object"
       },
+      "BillingPolicyEdit": {
+        "additionalProperties": false,
+        "properties": {
+          "mode": {
+            "enum": [
+              "message_sender",
+              "session_creator"
+            ],
+            "title": "Mode",
+            "type": "string"
+          },
+          "revision": {
+            "minimum": 0.0,
+            "title": "Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "mode",
+          "revision"
+        ],
+        "title": "BillingPolicyEdit",
+        "type": "object"
+      },
+      "BillingPolicyView": {
+        "properties": {
+          "mode": {
+            "anyOf": [
+              {
+                "enum": [
+                  "message_sender",
+                  "session_creator"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mode"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "mode",
+          "revision"
+        ],
+        "title": "BillingPolicyView",
+        "type": "object"
+      },
       "BillingReport": {
         "properties": {
           "activity": {
@@ -13527,6 +13580,17 @@
             "title": "Actor Id",
             "type": "string"
           },
+          "billing_payer_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Billing Payer Id"
+          },
           "connections": {
             "items": {
               "type": "string"
@@ -13614,6 +13678,7 @@
           }
         },
         "required": [
+          "billing_payer_id",
           "id",
           "session_id",
           "actor_id",
@@ -23892,6 +23957,17 @@
             "title": "Actor Id",
             "type": "string"
           },
+          "billing_payer_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Billing Payer Id"
+          },
           "connections": {
             "items": {
               "type": "string"
@@ -23991,6 +24067,7 @@
           }
         },
         "required": [
+          "billing_payer_id",
           "id",
           "session_id",
           "actor_id",
@@ -26302,6 +26379,17 @@
             "title": "Actor Id",
             "type": "string"
           },
+          "billing_payer_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Billing Payer Id"
+          },
           "connections": {
             "items": {
               "type": "string"
@@ -26386,6 +26474,7 @@
           }
         },
         "required": [
+          "billing_payer_id",
           "id",
           "session_id",
           "actor_id",
@@ -38619,6 +38708,66 @@
           }
         },
         "summary": "Overview"
+      }
+    },
+    "/api/settings/admin/billing": {
+      "get": {
+        "operationId": "getWorkspaceBillingPolicy",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingPolicyView"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Read Billing Policy",
+        "tags": [
+          "settings"
+        ]
+      },
+      "put": {
+        "operationId": "updateWorkspaceBillingPolicy",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BillingPolicyEdit"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingPolicyView"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Write Billing Policy",
+        "tags": [
+          "settings"
+        ]
       }
     },
     "/api/settings/automations": {

@@ -22,6 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from . import chat_sharing
 from .automations.product_automation_models import ProductAutomationTurn
+from .billing.workspace_policy import bind_payer
 from .bot_execution import AdmittedBotInput
 from .contracts import ExecutionContext, NewMessage, PreparedTurn, RunScope
 from .delegation_authority import DelegatedAuthority, saved_authority
@@ -42,6 +43,7 @@ class TurnAdmission:
         swarm_generated: bool = False,
         automation_generated: bool = False,
         responsibility_generated: bool = False,
+        billing_origin: Turn | None = None,
         delegated_authority: DelegatedAuthority | None = None,
         received_at: str | None = None,
         dot_accounts: bool = False,
@@ -62,14 +64,14 @@ class TurnAdmission:
                 actor, session_id, body, fingerprint, db=db, swarm_generated=swarm_generated,
                 automation_generated=automation_generated,
                 responsibility_generated=responsibility_generated,
-                delegated_authority=delegated_authority,
+                delegated_authority=delegated_authority, billing_origin=billing_origin,
                 received_at=received_at, admitted_at=admitted_at,
                 dot_accounts=dot_accounts, web_request=web_request,
                 bot_input=bot_input,
             )
         if (
             swarm_generated or automation_generated or responsibility_generated
-            or delegated_authority is not None or bot_input is not None
+            or delegated_authority is not None or bot_input is not None or billing_origin is not None
         ):
             raise ValueError("Generated input requires its admission transaction.")
         try:
@@ -98,6 +100,7 @@ class TurnAdmission:
         swarm_generated: bool = False, admitted_at: str | None = None,
         automation_generated: bool = False,
         responsibility_generated: bool = False,
+        billing_origin: Turn | None = None,
         delegated_authority: DelegatedAuthority | None = None,
         dot_accounts: bool = False,
         web_request: bool = False,
@@ -245,6 +248,8 @@ class TurnAdmission:
                 model=model, mode=body.mode, connections=json.dumps(selected_ids),
                 workflow_id=f"moyai-turn-{turn_id}",
             )
+            await bind_payer(self.database, transaction, turn, session, bot=bot_input,
+                             origin=billing_origin or (bot_input.parent if bot_input else None))
             if body.mode == "asap" and session.active_turn and not automation_generated and bot_input is None:
                 active = await transaction.get(Turn, session.active_turn)
                 same_authority = True
@@ -256,7 +261,7 @@ class TurnAdmission:
                     )
                 if (
                     active and active.status == "running" and active.actor_id == actor.id
-                    and active.model == model
+                    and active.model == model and active.same_payer(turn)
                     and set(json.loads(active.connections)) == set(selected_ids)
                     and same_authority
                     and (self.database.product_drain is None or await self.database.product_drain.admit(transaction))
@@ -376,7 +381,7 @@ class TurnAdmission:
             scope = RunScope(
                 session.id, turn.id, actor.id, turn.model, grants, session.visibility,
                 "automation" if context.surface == "automation" else session.surface,
-                product_grant=product_grant,
+                product_grant=product_grant, billing_payer_id=turn.billing_payer_id,
                 swarm_id=member.mission_id if member else None,
                 swarm_name=member.name if member else None,
                 delegation_depth=delegation.depth if delegation else 0,

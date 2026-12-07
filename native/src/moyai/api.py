@@ -179,6 +179,7 @@ def connection_view(connection: Connection) -> dict[str, Any]:
 def create_app(runtime: Runtime, *, run_dispatcher: bool = True) -> FastAPI:
     session_cookie = cookie_name(COOKIE, runtime.settings.public_url)
     session_reads = SessionReads(runtime)
+    gateway_sign_in = runtime.settings.gateway_login and not runtime.product.settings.cloudflare_access_login
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -186,6 +187,10 @@ def create_app(runtime: Runtime, *, run_dispatcher: bool = True) -> FastAPI:
             asyncio.create_task(dispatcher(runtime)),
             asyncio.create_task(reconcile_workflows(runtime)),
         ] if run_dispatcher else []
+        if gateway_sign_in:
+            tasks.append(asyncio.create_task(runtime.database.gateway_login_client.warm(
+                runtime.database, gateway_login.callback_url(runtime.settings.public_url),
+            )))
         # Distributed product roles start Slack under CoordinatorHandoff.
         # The explicit loopback-only combined rehearsal owns its local product
         # store exclusively and must run the same inbox/outbox service too.
@@ -356,7 +361,6 @@ def create_app(runtime: Runtime, *, run_dispatcher: bool = True) -> FastAPI:
     app.include_router(pull_request_routes(runtime, actor))
     from .product_auth import routes as product_auth_routes
     app.include_router(product_auth_routes(runtime, actor))
-    gateway_sign_in = runtime.settings.gateway_login and not runtime.product.settings.cloudflare_access_login
     app.include_router(gateway_login.routes(runtime, enabled=gateway_sign_in))
     if runtime.product_connections is not None:
         from .product_connections import routes as product_connection_routes

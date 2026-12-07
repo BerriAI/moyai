@@ -80,6 +80,7 @@ const settingsDestinations = [
   { page: "skills", label: "Skills" }, { page: "automations", label: "Automations" }, { page: "memory", label: "Memory" },
   { page: "connections", label: "Connections" }, { page: "secrets", label: "Secrets" },
   { page: "personal-slack", label: "Personal Slack", productOnly: true },
+  { page: "admin", label: "Admin settings", adminOnly: true },
   { page: "users", label: "Users", adminOnly: true }, { page: "performance", label: "Performance", adminOnly: true },
   { page: "usage", label: "Spend & usage", adminOnly: true },
 ]
@@ -337,7 +338,8 @@ function Login({ onLogin }: { onLogin: (me: Me) => void }) {
   const signInResult = new URLSearchParams(location.search).get("signin")
   const [error, setError] = useState(signInResult === "link_required"
     ? "This email already has a Moyai account. Sign in with your existing method, then open Settings → Sign-in to link another provider." : "")
-  const [busy, setBusy] = useState(false)
+  const [pending, setPending] = useState<"sso" | "gateway" | "password" | null>(null)
+  const busy = pending !== null
   const [retry, setRetry] = useState(0)
   useEffect(() => {
     const controller = new AbortController()
@@ -350,27 +352,27 @@ function Login({ onLogin }: { onLogin: (me: Me) => void }) {
     {!busy && !error && signInResult === "failed" && <p role="status">Sign-in did not complete. Try again.</p>}
     {!config && !error && <p role="status">Loading sign-in options…</p>}
     {config?.google_enabled && <Button variant="outline" disabled={busy} onClick={async () => {
-      setBusy(true); setError("")
+      setPending("sso"); setError("")
       try { const { data: result } = await startGoogleSignIn({ body: { return_to: "/" } }); navigateAuth(result.url) }
-      catch (reason) { setError(String(reason)); setBusy(false) }
+      catch (reason) { setError(String(reason)); setPending(null) }
     }}>Continue with Google</Button>}
     {config?.okta_enabled && <Button variant="outline" disabled={busy} onClick={async () => {
-      setBusy(true); setError("")
+      setPending("sso"); setError("")
       try { const { data: result } = await startOktaSignIn({ body: { return_to: "/" } }); navigateAuth(result.url) }
-      catch (reason) { setError(String(reason)); setBusy(false) }
+      catch (reason) { setError(String(reason)); setPending(null) }
     }}>Continue with Okta</Button>}
     {config?.entra_enabled && <Button variant="outline" disabled={busy} onClick={async () => {
-      setBusy(true); setError("")
+      setPending("sso"); setError("")
       try { const { data: result } = await startEntraSignIn({ body: { return_to: "/" } }); navigateAuth(result.url) }
-      catch (reason) { setError(String(reason)); setBusy(false) }
+      catch (reason) { setError(String(reason)); setPending(null) }
     }}>Sign in with Microsoft</Button>}
     {config?.gateway_enabled && <Button variant="outline" disabled={busy} onClick={async () => {
-      setBusy(true); setError("")
+      setPending("gateway"); setError("")
       try { const { data: result } = await startGatewaySignIn(); navigateAuth(result.url) }
-      catch (reason) { setError(String(reason)); setBusy(false) }
-    }}>Login via LiteLLM Gateway</Button>}
+      catch (reason) { setError(String(reason)); setPending(null) }
+    }}><span aria-live="polite">{pending === "gateway" ? "Opening LiteLLM…" : "Login via LiteLLM Gateway"}</span></Button>}
     {config?.password_enabled && <form className="login-password" onSubmit={async event => {
-      event.preventDefault(); setBusy(true); setError("")
+      event.preventDefault(); setPending("password"); setError("")
       const form = new FormData(event.currentTarget)
       try {
         const { data: result } = await loginWithPassword({ body: {
@@ -379,11 +381,11 @@ function Login({ onLogin }: { onLogin: (me: Me) => void }) {
         } })
         if (result.csrf) setCsrf(result.csrf)
         onLogin((await getMe()).data)
-      } catch (reason) { setError(String(reason)) } finally { setBusy(false) }
+      } catch (reason) { setError(String(reason)) } finally { setPending(null) }
     }}>
       <label>Username<Input name="username" autoComplete="username" required={config.mode === "standalone"} autoFocus={config.mode === "standalone"} disabled={busy} placeholder={config.mode === "existing" ? "Leave blank to use the workspace password" : undefined} /></label>
       <label>Password<Input name="password" type="password" autoComplete="current-password" required autoFocus={config.mode === "existing" && !config.google_enabled && !config.okta_enabled && !config.entra_enabled} disabled={busy} /></label>
-      <Button type="submit" disabled={busy}>{busy ? "Signing in…" : "Sign in"}</Button>
+      <Button type="submit" disabled={busy}>{pending === "password" ? "Signing in…" : "Sign in"}</Button>
     </form>}
     {config?.access_enabled && <><p>Your organization uses Cloudflare Access. Continue through your organization’s sign-in to open Moyai.</p><Button onClick={() => location.reload()}>Continue to workspace</Button></>}
     {config && !config.password_enabled && !config.google_enabled && !config.okta_enabled && !config.entra_enabled && !config.access_enabled && !config.gateway_enabled && <p>No sign-in method is enabled. Contact your workspace administrator.</p>}
@@ -844,7 +846,8 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, for
                 {message.attachment_status?.filter(file => file.error || file.preview_error).map((file, index) => <p role="status" key={file.file_id ?? index}>{file.name || "Slack attachment"}: {file.error ? "File unavailable. Open the message in Slack to retry or share it again." : "Preview unavailable. The original file is attached."}</p>)}
               </div>
               {session.chat_role && message.role === "user" && turn && <details><summary>Execution details</summary>
-                  <p>Requester and payer: {message.author_name || turn.actor_id}</p>
+                  <p>Requested by {message.author_name || turn.actor_id}</p>
+                  <p>Billed to {turn.billing_payer_id && turn.billing_payer_id !== turn.actor_id ? "session creator" : (message.author_name || turn.actor_id)}</p>
                   <p>Connected accounts: {turn.connections.length ? turn.connections.join(", ") : "None"}</p>
                 </details>}
                 {message.role === "user" && message.sent_as_goal && <GoalMessageLabel />}

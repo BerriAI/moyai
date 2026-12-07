@@ -10,6 +10,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { ApiError, csrfToken } from "../api"
+import { getWorkspaceBillingPolicy, updateWorkspaceBillingPolicy, type BillingPolicyEdit } from "../generated/api"
 import { getGatewayDefaults, checkConnection, createConnection, listConnections, listSessions, updateConnection, type ConnectionInputWritable, type ConnectionPolicy, type ConnectionView } from "../generated/api"
 import { AnalyticsPage } from "../analytics/analytics"
 import { ProductAutomationsPage } from "../automations/product-automations"
@@ -127,6 +128,7 @@ const destinations = [
   { id: "connections", title: "Connections", description: "Choose the accounts Moyai can use in your sessions.", group: "Integrations", Icon: Link2 },
   { id: "personal-slack", title: "Personal Slack", description: "Use your Slack account in private chats with Moyai.", group: "Integrations", Icon: LockKeyhole, productOnly: true },
   { id: "secrets", title: "Secrets", description: "Manage personal and shared service credentials.", group: "Integrations", Icon: KeyRound },
+  { id: "admin", title: "Admin settings", description: "Manage workspace-wide settings for Moyai.", group: "Administration", Icon: Shield, admin: true },
   { id: "users", title: "Users", description: "Manage workspace members, roles, and access.", group: "Administration", Icon: Users, admin: true },
   { id: "performance", title: "Performance", description: "Review recorded turn timings across the workspace.", group: "Administration", Icon: Gauge, admin: true },
   { id: "usage", title: "Spend & usage", description: "Review recorded model usage and cost coverage.", group: "Administration", Icon: Wallet, admin: true },
@@ -1345,6 +1347,33 @@ function SignInPage() {
   </>
 }
 
+function WorkspaceAdminPage() {
+  const resource = useResource("/settings/admin/billing", signal => getWorkspaceBillingPolicy({ signal }).then(({ data }) => data))
+  const mutation = useMutation()
+  const [draft, setDraft] = useState<BillingPolicyEdit["mode"] | null>(null)
+  const [saved, setSaved] = useState(false)
+  return <LoadState resource={resource}>{policy => <section className="ns-billing-settings">
+    <div className="ns-billing-payer"><label htmlFor="workspace-payer">Who pays for model usage?</label>
+      <Choice id="workspace-payer" label="Who pays for model usage?" value={draft ?? policy.mode ?? ""}
+        options={[{ value: "message_sender", label: "Message sender" }, { value: "session_creator", label: "Session creator" }]}
+        disabled={mutation.busy || resource.loading} onChange={value => {
+          if (value === "message_sender" || value === "session_creator") { setDraft(value); setSaved(false) }
+        }} />
+      <p className="ns-field-hint">Applies to new messages in chats and bots across the workspace. For bots, the session creator is the bot creator.</p>
+      {policy.mode === null && <p className="ns-field-hint">Currently, message senders pay for chats and bot creators pay for bots.</p>}
+    </div>
+    <div className="ns-actions"><Button disabled={!draft || draft === policy.mode || mutation.busy || resource.loading} onClick={() => {
+      if (!draft) return
+      void mutation.run(async () => {
+        try { await updateWorkspaceBillingPolicy({ body: { mode: draft, revision: policy.revision } }) }
+        catch (error) { if (error instanceof ApiError && error.status === 409) resource.refresh(); throw error }
+      }, () => { setDraft(null); setSaved(true); resource.refresh() })
+    }}>Save changes</Button></div>
+    {mutation.error && <p className="ns-error" role="alert">{mutation.error}</p>}
+    {saved && <p className="ns-notice" role="status">Workspace billing setting saved.</p>}
+  </section>}</LoadState>
+}
+
 function OverviewPage({ user, navigate, productMode }: { user: SettingsUser; navigate: (page: string) => void; productMode: "standalone" | "existing" }) {
   // Native-store totals do not describe canonical product data. Navigation
   // remains available without publishing false zero counts during cutover.
@@ -1407,6 +1436,7 @@ export function SettingsPage({ user, page, productMode = "standalone", onNavigat
                     : current === "connections" ? productMode === "existing" ? <ProductConnectionsPage user={user} onStartPrivateChat={onStartPrivateChat} /> : <ConnectionsPage user={user} />
                       : current === "personal-slack" ? <ProductPersonalSlack key={user.id} onStartPrivateChat={onStartPrivateChat} individual={user.individual !== false} />
                       : current === "secrets" ? productMode === "existing" ? <ProductSecretsPage user={user} /> : <SecretsPage user={user} />
+                        : current === "admin" ? <WorkspaceAdminPage />
                         : current === "users" ? <UsersPage user={user} />
                           : current === "performance" || current === "usage" ? <AnalyticsPage kind={current} productMode={productMode} headingRef={heading} />
                             : <div className="ns-empty"><p>This settings page does not exist.</p><Button variant="outline" onClick={() => navigate("overview")}>Back to overview<ArrowRight /></Button></div>}

@@ -570,12 +570,15 @@ class ProductIdentityAdapter:
     async def require_request_current(self, request: Request) -> ProductPrincipal:
         return await self.require_current(getattr(request.state, "product_identity_grant", None))
 
+    async def current_for_admission(self, db: AsyncSession, user_id: str) -> ProductPrincipal:
+        await self.admission_gate(db)
+        return await self._current(db, user_id, await self._native_controls(user_id, db))
+
     async def authorize_admission(
         self, db: AsyncSession, grant: ProductGrant | ProductPrincipal | None,
     ) -> ProductPrincipal:
         grant = self._grant(grant)
-        await self.admission_gate(db)
-        principal = await self._current(db, grant.user_id, await self._native_controls(grant.user_id, db))
+        principal = await self.current_for_admission(db, grant.user_id)
         if not hmac.compare_digest(principal.authority_version, grant.authority_version):
             raise HTTPException(401, "Product authority changed before admission.")
         return principal

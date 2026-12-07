@@ -39,6 +39,7 @@ from .contracts import (
 from .delegation_authority import session_context
 from .delegation_models import DelegatedSession, DelegatedTurn
 from .dispatch_wakeups import notify_dispatch
+from .gateway_login import GatewayLoginClient
 from .goal_models import Goal
 from .goals import Goals
 from .goals import dispatchable as goal_dispatchable
@@ -94,6 +95,7 @@ class Database:
         self.settings = settings
         self.security = security
         self.tracing: LensTracing | None = None
+        self.gateway_login_client = GatewayLoginClient()
         self.performance_tasks: set[asyncio.Task[None]] = set()
         from .performance import DispatchRecorder
         self.dispatch_timings = DispatchRecorder(self)
@@ -167,6 +169,7 @@ class Database:
     async def close(self) -> None:
         if self.performance_tasks:
             await asyncio.gather(*self.performance_tasks, return_exceptions=True)
+        await self.gateway_login_client.close()
         await self.engine.dispose()
 
     @property
@@ -796,7 +799,7 @@ class Database:
                 await self._check_product_turn(db, active, actor_grant)
                 if (
                     active.status != "running" or active.actor_id != actor.id
-                    or active.model != turn.model
+                    or active.model != turn.model or not active.same_payer(turn)
                     or set(json.loads(active.connections)) != set(json.loads(turn.connections))
                 ):
                     raise HTTPException(409, "This message needs its own run. It will start after the active task.")
@@ -1115,7 +1118,7 @@ class Database:
             parent = await db.get(Turn, parent_id)
             if (
                 turn is None or parent is None or turn.parent_turn != parent.id
-                or turn.actor_id != parent.actor_id or turn.model != parent.model
+                or turn.actor_id != parent.actor_id or turn.model != parent.model or not turn.same_payer(parent)
                 or turn.status not in ("steering", "signal_sent", "accepted")
             ):
                 raise PermissionError("The correction is no longer eligible for this run.")
@@ -1287,6 +1290,7 @@ class Database:
                 workflow_id=f"moyai-turn-{turn_id}", connections=previous.connections,
                 deferred_results=self.security.seal(results),
             )
+            turn.inherit_payer(previous)
             claimed = await db.scalar(update(Session).where(
                 Session.id == session.id, Session.active_turn == previous.id, Session.status == "waiting",
             ).values(active_turn=turn_id, status="queued", updated_at=now()).returning(Session.id))

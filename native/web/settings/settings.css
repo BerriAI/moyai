@@ -219,3 +219,8 @@
 .ns-google-attention p { margin-top: 6px; }
 .native-settings .ns-oauth-connected { color: var(--ui-success); background: var(--ui-success-bg); display: inline-flex; align-items: center; gap: .25rem; }
 .ns-advanced-connections { margin-top: 2rem; }
+
+.native-settings .ns-billing-settings { display: grid; gap: 16px; max-width: 42rem; }
+.native-settings .ns-billing-payer { display: grid; gap: 8px; padding: 20px; border: 1px solid var(--ui-border); border-radius: 8px; }
+.native-settings .ns-billing-payer label { font-weight: 500; }
+.native-settings .ns-billing-payer [data-slot="select-trigger"] { width: min(100%, 19rem); }

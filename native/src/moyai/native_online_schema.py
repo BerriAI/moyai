@@ -73,6 +73,7 @@ CHAT_SHARING_VERSION = "2026-12-01-chat-sharing-v59"
 RECOVERY_RESULTS_VERSION = "2026-12-03-recovery-results-v60"
 GUEST_EXECUTION_VERSION = "2026-12-03-guest-execution-v61"
 GATEWAY_LOGIN_VERSION = "2026-12-04-gateway-login-v62"
+BILLING_POLICY_VERSION = "2026-12-07-workspace-billing-v64"
 GUEST_NAMESPACE_VERSION = "2026-12-04-guest-namespace-v63"
 BOT_SHARED_COORDINATOR_VERSION = "2026-12-01-bot-shared-coordinator-v53"
 BOT_SLACK_POLICY_VERSION = "2026-12-01-bot-slack-policy-v54"
@@ -1038,6 +1039,16 @@ def _guest_namespace_tables(metadata: MetaData, schema: str) -> None:
     )
 
 
+def _billing_policy(metadata: MetaData, schema: str) -> None:
+    Table("moyai_workspace_billing_policy", metadata,
+          Column("id", Integer, primary_key=True, autoincrement=False), Column("mode", String(20), nullable=False),
+          Column("revision", Integer, nullable=False),
+          Column("updated_by", String(512), ForeignKey(f"{schema}.moyai_users.id"), nullable=False), schema=schema)
+    turns = metadata.tables[f"{schema}.moyai_turns"]
+    turns.append_column(Column("billing_payer_id", String(512), nullable=True))
+    turns.append_column(Column("billing_payer_version", String(64), nullable=True))
+
+
 EXPANSIONS = (
     Expansion(FROM_VERSION, TO_VERSION, ADDED, (), _goal_tables),
     Expansion(TO_VERSION, AUTOMATION_CHAT_VERSION, frozenset({"moyai_product_automation_turns"}), (),
@@ -1136,6 +1147,8 @@ EXPANSIONS = (
     Expansion(GATEWAY_LOGIN_VERSION, GUEST_NAMESPACE_VERSION, frozenset({
         "moyai_guest_namespaces",
     }), (), _guest_namespace_tables),
+    Expansion(GUEST_NAMESPACE_VERSION, BILLING_POLICY_VERSION, frozenset({"moyai_workspace_billing_policy"}),
+              (("moyai_turns", "billing_payer_id"), ("moyai_turns", "billing_payer_version")), _billing_policy),
 )
 
 
@@ -1531,51 +1544,81 @@ def _verify_added(
 ) -> None:
     dialect = postgresql.dialect()
     names = tables | {name for name, _ in columns}
-    if names:
-        connection.execute(sql.SQL("LOCK TABLE {} IN ACCESS SHARE MODE NOWAIT").format(
-            sql.SQL(",").join(_table(schema, name) for name in sorted(names)),
-        ))
-    for name in sorted(tables):
+    if not names:
+        return
+    connection.execute(sql.SQL("LOCK TABLE {} IN ACCESS SHARE MODE NOWAIT").format(
+        sql.SQL(",").join(_table(schema, name) for name in sorted(names)),
+    ))
+    # Read each catalog once for all locked relations. Each online transaction
+    # verifies the complete history several times within its two-second budget.
+    relations = [schema + "." + name for name in sorted(tables)]
+
+    def catalog_rows(query: str) -> dict[int, list[tuple]]:
+        grouped: dict[int, list[tuple]] = {}
+        for oid, *values in connection.execute(query, (relations,)).fetchall():
+            grouped.setdefault(oid, []).append(tuple(values))
+        return grouped
+
+    kinds = connection.execute("""
+        SELECT relname,oid,relkind,relrowsecurity,relforcerowsecurity,relhasrules,relpersistence,
+            EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid=pg_class.oid AND NOT tgisinternal),
+            EXISTS(SELECT 1 FROM pg_inherits WHERE inhrelid=pg_class.oid OR inhparent=pg_class.oid),
+            NOT EXISTS(SELECT 1 FROM pg_constraint c WHERE c.conrelid=pg_class.oid AND c.contype='n'
+                AND NOT (c.convalidated AND coalesce((to_jsonb(c)->>'conenforced')::boolean,true)))
+        FROM pg_class WHERE oid=ANY(%s::regclass[])
+    """, (relations,)).fetchall()
+    relation_ids = {}
+    for name, oid, *shape in kinds:
+        require(tuple(shape) == ("r", False, False, False, "p", False, False, True), "target_structure_changed")
+        relation_ids[name] = oid
+    require(set(relation_ids) == tables, "target_structure_changed")
+    actual_columns = catalog_rows("""
+        SELECT a.attrelid,a.attname,format_type(a.atttypid,a.atttypmod),NOT a.attnotnull,
+            pg_get_expr(d.adbin,d.adrelid),a.attidentity,a.attgenerated,a.attcollation=t.typcollation
+        FROM pg_attribute a JOIN pg_type t ON t.oid=a.atttypid
+        LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum
+        WHERE a.attrelid=ANY(%s::regclass[]) AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attrelid,a.attnum
+    """)
+    constraints = catalog_rows("""
+        SELECT c.conrelid,c.contype,
+            ARRAY(SELECT a.attname FROM unnest(c.conkey) WITH ORDINALITY k(id,n)
+                JOIN pg_attribute a ON a.attrelid=c.conrelid AND a.attnum=k.id ORDER BY k.n),
+            n.nspname,r.relname,
+            ARRAY(SELECT a.attname FROM unnest(c.confkey) WITH ORDINALITY k(id,n)
+                JOIN pg_attribute a ON a.attrelid=c.confrelid AND a.attnum=k.id ORDER BY k.n),
+            c.convalidated AND coalesce((to_jsonb(c)->>'conenforced')::boolean,true)
+                AND CASE WHEN c.contype IN ('p','u') THEN
+                    i.indisvalid AND i.indisready AND NOT i.indnullsnotdistinct
+                    AND i.indpred IS NULL AND i.indexprs IS NULL ELSE true END,
+            c.condeferrable,
+            CASE WHEN c.contype='f' THEN c.confupdtype::text||c.confdeltype::text||c.confmatchtype::text ELSE '' END
+        FROM pg_constraint c LEFT JOIN pg_class r ON r.oid=c.confrelid
+        LEFT JOIN pg_namespace n ON n.oid=r.relnamespace
+        LEFT JOIN pg_index i ON i.indexrelid=c.conindid
+        WHERE c.conrelid=ANY(%s::regclass[]) AND c.contype!='n'
+    """)
+    indexes = catalog_rows("""
+        SELECT i.indrelid,r.relname,i.indisunique,i.indisvalid,i.indisready,
+            ARRAY(SELECT a.attname FROM unnest(i.indkey) WITH ORDINALITY k(id,n)
+                JOIN pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=k.id ORDER BY k.n),
+            i.indpred IS NULL,i.indexprs IS NULL,am.amname,
+            NOT i.indnullsnotdistinct AND r.reloptions IS NULL
+                AND NOT EXISTS(SELECT 1 FROM unnest(i.indclass) k(id)
+                    JOIN pg_opclass o ON o.oid=k.id WHERE NOT o.opcdefault)
+                AND NOT EXISTS(SELECT 1 FROM unnest(i.indkey,i.indcollation,i.indoption) k(id,coll,opts)
+                    JOIN pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=k.id
+                    WHERE k.coll!=a.attcollation OR k.opts!=0)
+        FROM pg_index i JOIN pg_class r ON r.oid=i.indexrelid JOIN pg_am am ON am.oid=r.relam
+        WHERE i.indrelid=ANY(%s::regclass[]) AND NOT EXISTS(
+            SELECT 1 FROM pg_constraint c WHERE c.conindid=i.indexrelid AND c.contype IN ('p','u'))
+    """)
+    for name, oid in relation_ids.items():
         table = metadata.tables[f"{schema}.{name}"]
-        relation = schema + "." + name
-        kind = connection.execute("""
-            SELECT relkind,relrowsecurity,relforcerowsecurity,relhasrules,relpersistence,
-                EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid=pg_class.oid AND NOT tgisinternal),
-                EXISTS(SELECT 1 FROM pg_inherits WHERE inhrelid=pg_class.oid OR inhparent=pg_class.oid)
-            FROM pg_class WHERE oid=to_regclass(%s)
-        """, (relation,)).fetchone()
-        require(kind == ("r", False, False, False, "p", False, False), "target_structure_changed")
-        actual_columns = connection.execute("""
-            SELECT a.attname,format_type(a.atttypid,a.atttypmod),NOT a.attnotnull,
-                pg_get_expr(d.adbin,d.adrelid),a.attidentity,a.attgenerated,a.attcollation=t.typcollation
-            FROM pg_attribute a JOIN pg_type t ON t.oid=a.atttypid
-            LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum
-            WHERE a.attrelid=%s::regclass AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum
-        """, (relation,)).fetchall()
         expected = [(column.name, str(column.type.compile(dialect=dialect)).lower().replace(
             "varchar", "character varying"), column.nullable, None, "", "", True) for column in table.columns]
-        require(actual_columns == expected, "target_structure_changed")
-        _verify_not_null_constraints(connection, relation, "target_structure_changed")
-        constraints = connection.execute("""
-            SELECT c.contype,
-                ARRAY(SELECT a.attname FROM unnest(c.conkey) WITH ORDINALITY k(id,n)
-                    JOIN pg_attribute a ON a.attrelid=c.conrelid AND a.attnum=k.id ORDER BY k.n),
-                n.nspname,r.relname,
-                ARRAY(SELECT a.attname FROM unnest(c.confkey) WITH ORDINALITY k(id,n)
-                    JOIN pg_attribute a ON a.attrelid=c.confrelid AND a.attnum=k.id ORDER BY k.n),
-                c.convalidated AND coalesce((to_jsonb(c)->>'conenforced')::boolean,true)
-                    AND CASE WHEN c.contype IN ('p','u') THEN
-                        i.indisvalid AND i.indisready AND NOT i.indnullsnotdistinct
-                        AND i.indpred IS NULL AND i.indexprs IS NULL ELSE true END,
-                c.condeferrable,
-                CASE WHEN c.contype='f' THEN c.confupdtype::text||c.confdeltype::text||c.confmatchtype::text ELSE '' END
-            FROM pg_constraint c LEFT JOIN pg_class r ON r.oid=c.confrelid
-            LEFT JOIN pg_namespace n ON n.oid=r.relnamespace
-            LEFT JOIN pg_index i ON i.indexrelid=c.conindid
-            WHERE c.conrelid=%s::regclass AND c.contype!='n'
-        """, (relation,)).fetchall()
+        require(actual_columns.get(oid, []) == expected, "target_structure_changed")
         actual = {(kind, tuple(cols), ns, ref, tuple(refcols), valid, deferred, actions)
-                  for kind, cols, ns, ref, refcols, valid, deferred, actions in constraints}
+                  for kind, cols, ns, ref, refcols, valid, deferred, actions in constraints.get(oid, [])}
         wanted: set[tuple[str, tuple[str, ...], str | None, str | None, tuple[str, ...], bool, bool, str]] = {
             ("p", tuple(column.name for column in table.primary_key.columns), None, None, (), True, False, ""),
         }
@@ -1588,25 +1631,10 @@ def _verify_added(
             ("u", tuple(column.name for column in constraint.columns), None, None, (), True, False, "")
             for constraint in table.constraints if isinstance(constraint, UniqueConstraint)
         )
-        require(actual == wanted and len(actual) == len(constraints), "target_structure_changed")
-        indexes = connection.execute("""
-            SELECT r.relname,i.indisunique,i.indisvalid,i.indisready,
-                ARRAY(SELECT a.attname FROM unnest(i.indkey) WITH ORDINALITY k(id,n)
-                    JOIN pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=k.id ORDER BY k.n),
-                i.indpred IS NULL,i.indexprs IS NULL,am.amname,
-                NOT i.indnullsnotdistinct AND r.reloptions IS NULL
-                    AND NOT EXISTS(SELECT 1 FROM unnest(i.indclass) k(id)
-                        JOIN pg_opclass o ON o.oid=k.id WHERE NOT o.opcdefault)
-                    AND NOT EXISTS(SELECT 1 FROM unnest(i.indkey,i.indcollation,i.indoption) k(id,coll,opts)
-                        JOIN pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=k.id
-                        WHERE k.coll!=a.attcollation OR k.opts!=0)
-            FROM pg_index i JOIN pg_class r ON r.oid=i.indexrelid JOIN pg_am am ON am.oid=r.relam
-            WHERE i.indrelid=%s::regclass AND NOT EXISTS(
-                SELECT 1 FROM pg_constraint c WHERE c.conindid=i.indexrelid AND c.contype IN ('p','u'))
-        """, (relation,)).fetchall()
+        require(actual == wanted and len(actual) == len(constraints.get(oid, [])), "target_structure_changed")
         require(
             {(name, unique, valid, ready, tuple(cols), full, plain, method, ordinary)
-             for name, unique, valid, ready, cols, full, plain, method, ordinary in indexes}
+             for name, unique, valid, ready, cols, full, plain, method, ordinary in indexes.get(oid, [])}
             == {(dialect.identifier_preparer.format_index(index).strip('"'), bool(index.unique),
                  True, True, tuple(column.name for column in index.columns), True, True, "btree", True)
                 for index in table.indexes},

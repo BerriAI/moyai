@@ -23,6 +23,7 @@ from pydantic import TypeAdapter
 from sqlalchemy import bindparam, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from .. import chat_sharing
 from ..contracts import Grant, PreparedTurn, RunScope
 from ..models import Session, Turn
 from ..product_identity import ProductGrant, ProductPrincipal
@@ -546,11 +547,19 @@ class ProductWorkspaceCompatibility:
             await connections.check(scope, selected)
 
     async def repository_session(
-        self, db: AsyncSession, native_session_id: str, current: ProductPrincipal,
+        self, db: AsyncSession, native_session_id: str, current: ProductPrincipal, *, turn_id: str | None = None,
     ) -> Session:
         session = await db.get(Session, native_session_id)
         if session is None or session.deleted:
             raise PermissionError("The project session is no longer accessible.")
+        if session.surface == chat_sharing.SURFACE and session.owner_id != current.id:
+            turn = await db.get(Turn, turn_id) if turn_id else None
+            if (
+                turn is None or turn.session_id != session.id or turn.actor_id != current.id
+                or await chat_sharing.requester_lost_access(db, session, turn)
+            ):
+                raise PermissionError("The project session is no longer accessible.")
+            return session
         if session.visibility == "private":
             context = await self.runtime.database.execution_context(db, session)
             # Private child presentation does not revoke its Slack owner's
@@ -571,7 +580,7 @@ class ProductWorkspaceCompatibility:
         saved_preparation = None
         connections = getattr(self.runtime, "product_connections", None)
         async with self.runtime.database.sessions() as db:
-            session = await self.repository_session(db, native_session_id, current)
+            session = await self.repository_session(db, native_session_id, current, turn_id=turn_id)
             query = select(ProductExecutionContext).join(Turn, Turn.id == ProductExecutionContext.turn_id).where(
                 Turn.session_id == native_session_id,
             )
@@ -646,7 +655,7 @@ class ProductWorkspaceCompatibility:
             await self._check_gitlab_scope(context, prepared.scope, historical=True)
             current = await self.identity.require_current(grant)
             async with self.runtime.database.sessions() as db:
-                session = await self.repository_session(db, native_session_id, current)
+                session = await self.repository_session(db, native_session_id, current, turn_id=turn_id)
                 turn = await db.get(Turn, prepared.scope.turn_id)
                 if (
                     turn is None or turn.preparation != saved_preparation
@@ -688,7 +697,7 @@ class ProductWorkspaceCompatibility:
             current = await self.identity.require_current(grant)
             await connections.require_scope(prepared.scope)
             async with self.runtime.database.sessions() as db:
-                session = await self.repository_session(db, native_session_id, current)
+                session = await self.repository_session(db, native_session_id, current, turn_id=turn_id)
                 turn = await db.get(Turn, prepared.scope.turn_id)
                 if (
                     session is None or session.deleted or turn is None or turn.preparation != saved_preparation

@@ -79,7 +79,11 @@ def gateway_toolset(database: Database, scope: RunScope, grant: Grant) -> Abstra
         async def agents_list() -> list[dict]:
             """List A2A agents visible to the signed-in user and selected team."""
             try:
-                return (await client.request("GET", "/agents")).json()
+                agents = (await client.request("GET", "/v1/agents")).json()
+                return [{
+                    "agent_id": agent["agent_id"], "agent_name": agent["agent_name"],
+                    "description": (agent.get("agent_card_params") or {}).get("description") or "",
+                } for agent in agents]
             except Exception:  # noqa: BLE001 - provider errors may echo credentials
                 raise ToolFailed("Could not list agents for this Gateway login.") from None
 

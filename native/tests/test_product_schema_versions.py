@@ -15,6 +15,7 @@ from moyai.product_schema import (
     AUTOMATION_CONTEXT_TABLE,
     AUTOMATION_CONTEXT_TRIGGER,
     AUTOMATION_SCHEMA_VERSION,
+    BILLING_POLICY_SCHEMA_VERSION,
     BILLING_STORAGE_SCHEMA_VERSION,
     BOT_ACCESS_REQUEST_SCHEMA_VERSION,
     BOT_AUTOMATION_POLICY_SCHEMA_VERSION,
@@ -233,6 +234,7 @@ async def test_additive_versions_preserve_every_earlier_receipt(product_database
         GUEST_EXECUTION_SCHEMA_VERSION,
         GATEWAY_LOGIN_SCHEMA_VERSION,
         GUEST_NAMESPACE_SCHEMA_VERSION,
+        BILLING_POLICY_SCHEMA_VERSION,
     ):
         await migrate_product_schema(product.source, schema=product.schema, source_schema="moyai", version=version)
         current = await receipts(product)

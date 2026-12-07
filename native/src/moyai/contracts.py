@@ -90,6 +90,7 @@ class RunScope:
     # Added only by the trusted guest broker after resolving its opaque token.
     # A guest must never receive or supply this credential-bearing RunScope.
     guest: GuestBinding | None = None
+    billing_payer_id: str | None = None
 
     @property
     def root_run_id(self) -> str:
@@ -103,7 +104,7 @@ class RunScope:
 
     @property
     def payer_id(self) -> str:
-        return self.bot.payer_id if self.bot is not None else self.actor_id
+        return self.billing_payer_id or (self.bot.payer_id if self.bot is not None else self.actor_id)
 
     @property
     def gateway_login_connection_id(self) -> str | None:

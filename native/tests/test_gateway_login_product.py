@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import psycopg
@@ -11,7 +13,7 @@ import pytest
 import pytest_asyncio
 from app.schema_migrations import migrate
 from pydantic_ai.models.test import TestModel as LocalTestModel
-from test_gateway_login import GATEWAY, MOYAI, Gateway, saved_credential, sign_in
+from test_gateway_login import CALLBACK, GATEWAY, MOYAI, Gateway, saved_credential, sign_in
 from test_product_deployment import configured
 from test_product_deployment import environment as deployment_environment
 from test_product_deployment import isolated_postgres as postgres_fixture
@@ -193,7 +195,6 @@ async def test_delegated_login_is_bound_to_the_current_team_and_ends_at_logout(p
     from moyai.gateway_login import authorize_request
 
     runtime, gateway, browser = product
-    gateway.resource_scope = True
     async with browser() as alice, browser() as another:
         await sign_in(alice, gateway)
         connection, = (await alice.get("/api/connections")).json()
@@ -203,12 +204,12 @@ async def test_delegated_login_is_bound_to_the_current_team_and_ends_at_logout(p
         await sign_in(another, gateway)
         assert (await another.get("/api/connections")).json()[0]["id"] == original
         assert (await alice.get("/api/me")).status_code == 200
-        resource = httpx.Request("GET", GATEWAY + "/agents")
+        resource = httpx.Request("GET", GATEWAY + "/v1/agents")
         await authorize_request(resource, runtime.database, ACCOUNT, connection_id=original)
         opened = resource.headers["Authorization"]
         assert opened.startswith("DPoP ")
         with pytest.raises(PermissionError):
-            await authorize_request(httpx.Request("GET", MOYAI + "/agents"), runtime.database, ACCOUNT, connection_id=original)
+            await authorize_request(httpx.Request("GET", MOYAI + "/v1/agents"), runtime.database, ACCOUNT, connection_id=original)
         gateway.team_id = "team-b"
         await sign_in(another, gateway)
         current, = (await another.get("/api/connections")).json()
@@ -220,3 +221,60 @@ async def test_delegated_login_is_bound_to_the_current_team_and_ends_at_logout(p
         assert (await another.post("/api/logout")).status_code == 200
         with pytest.raises(PermissionError):
             await authorize_request(resource, runtime.database, ACCOUNT, connection_id=current["id"])
+
+
+async def test_concurrent_starts_share_registration_but_each_has_its_own_flow(product):
+    _, gateway, browser = product
+    async with browser() as first, browser() as second:
+        results = await asyncio.gather(*(client.post("/api/auth/litellm/start") for client in (first, second)))
+        assert [response.status_code for response in results] == [200, 200]
+        queries = [parse_qs(urlsplit(response.json()["url"]).query) for response in results]
+        assert gateway.registered == [[CALLBACK]]
+        assert queries[0]["client_id"] == queries[1]["client_id"]
+        for name in ("state", "code_challenge"):
+            assert queries[0][name] != queries[1][name]
+
+
+async def test_preconfigured_start_checks_installation_and_makes_no_gateway_request(product):
+    runtime, _, browser = product
+
+    def unexpected(request):
+        raise AssertionError(f"Unexpected gateway request to {request.url.path}")
+
+    runtime.database.gateway_login_transport = httpx.MockTransport(unexpected)
+    registration = {
+        "gateway": GATEWAY, "callback": CALLBACK, "issuer": GATEWAY,
+        "authorize": GATEWAY + "/authorize", "client_id": "installed",
+    }
+    async with browser() as client:
+        for mismatch in (
+            {"callback": MOYAI + "/wrong"}, {"gateway": "https://other.example"},
+            {"authorize": "https://other.example/authorize"},
+        ):
+            runtime.settings.gateway_login_registration = json.dumps({**registration, **mismatch})
+            assert (await client.post("/api/auth/litellm/start")).status_code == 503
+        runtime.settings.gateway_login_registration = json.dumps(registration)
+        await runtime.database.gateway_login_client.warm(runtime.database, CALLBACK)
+        response = await client.post("/api/auth/litellm/start")
+        assert response.status_code == 200
+        assert parse_qs(urlsplit(response.json()["url"]).query)["client_id"] == ["installed"]
+
+
+async def test_failed_warmup_retries_and_pool_discards_gateway_cookies(product):
+    runtime, gateway, browser = product
+    paths = []
+
+    def upstream(request):
+        assert "cookie" not in request.headers
+        paths.append(request.url.path)
+        if len(paths) == 1:
+            return httpx.Response(503)
+        response = gateway(request)
+        response.headers["set-cookie"] = "gateway_session=personal; Path=/; Secure"
+        return response
+
+    runtime.database.gateway_login_transport = httpx.MockTransport(upstream)
+    await runtime.database.gateway_login_client.warm(runtime.database, CALLBACK)
+    async with browser() as client:
+        assert (await sign_in(client, gateway)).headers["location"] == "/"
+    assert paths == ["/.well-known/litellm-cli-auth", "/.well-known/litellm-cli-auth", "/register", "/token"]
