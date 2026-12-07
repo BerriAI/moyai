@@ -62,6 +62,18 @@ http {
       proxy_pass http://127.0.0.1:8787;
     }
   }
+  {{- if eq .Values.application.mode "highAvailability" }}
+  # Kubelet uses the pod network directly. Neither public Service routes this port.
+  server {
+    listen 8082;
+    access_log off;
+    location = /ready {
+      if (!-f /ingress/ready) { return 503; }
+      return 204;
+    }
+    location / { return 404; }
+  }
+  {{- end }}
   {{- if .Values.brokerUrl }}
   # The tunnel has no route to the UI, hooks, or readiness marker.
   server {

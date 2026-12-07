@@ -173,6 +173,14 @@ def test_ha_replicas_join_with_private_state_and_only_receive_ready_traffic():
     readers = [c['name'] for c in pod['initContainers'] + pod['containers']
                if any(m['name'] == 'installation' for m in c['volumeMounts'])]
     assert readers == ['prepare-replica']
+    assert all('httpGet' in c['readinessProbe'] for c in pod['containers'])
+    for c in pod['containers']:
+        if c['name'] in ('api', 'broker', 'coordinator', 'worker'):
+            probe = c['startupProbe']['httpGet']
+            assert probe == c['readinessProbe']['httpGet']
+            assert probe['port'] == c['name'] and probe['httpHeaders'][0]['name'] == 'Host'
+    nginx = named(objects, 'ConfigMap', 'test-moyai-scripts')['data']['nginx.conf']
+    assert 'listen 8082;' in nginx and 'location = /ready' in nginx
     assert next(c for c in pod['containers'] if c['name'] == 'activation')['command'][-1] == 'join-replica'
 
 

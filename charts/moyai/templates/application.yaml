@@ -103,12 +103,20 @@ spec:
           {{- include "moyai.applicationContainer" (dict "root" $ "pullPolicy" true "role" $role) | nindent 10 }}
           ports: [{name: {{ $role }}, containerPort: {{ $port }}}]
           startupProbe:
+            {{- if $ha }}
+            httpGet: {path: /health, port: {{ $role }}, httpHeaders: [{name: Host, value: {{ (urlParse $.Values.publicUrl).host | quote }}}]}
+            {{- else }}
             exec: {command: [/app/.venv/bin/python, -m, moyai.kubernetes_runtime, probe, {{ $role }}]}
+            {{- end }}
             periodSeconds: 5
             timeoutSeconds: 5
             failureThreshold: 180
           readinessProbe:
+            {{- if $ha }}
+            httpGet: {path: /health, port: {{ $role }}, httpHeaders: [{name: Host, value: {{ (urlParse $.Values.publicUrl).host | quote }}}]}
+            {{- else }}
             exec: {command: [/app/.venv/bin/python, -m, moyai.kubernetes_runtime, probe, {{ $role }}]}
+            {{- end }}
             timeoutSeconds: 5
           lifecycle:
             preStop:
@@ -118,7 +126,11 @@ spec:
           command: [/app/.venv/bin/python, -m, moyai.kubernetes_runtime, {{ ternary "join-replica" "activate" $ha }}]
           {{- include "moyai.applicationContainer" (dict "root" .) | nindent 10 }}
           readinessProbe:
+            {{- if $ha }}
+            httpGet: {path: /ready, port: 8082}
+            {{- else }}
             exec: {command: [/bin/sh, -ec, "test -f /data/ingress/ready"]}
+            {{- end }}
             periodSeconds: 5
         - name: proxy
           image: {{ .Values.proxy.image }}
