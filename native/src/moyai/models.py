@@ -8,6 +8,8 @@ from uuid import uuid4
 from sqlalchemy import Boolean, Double, ForeignKey, Index, Integer, String, Text, UniqueConstraint, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
+from .billing import PayerMode
+
 
 def new_id() -> str:
     return str(uuid4())
@@ -153,7 +155,7 @@ class Turn(Base):
     billing_payer_id: Mapped[str | None] = mapped_column(String(512))
     billing_payer_version: Mapped[str | None] = mapped_column(String(64))
 
-    tool_ownership: Mapped[str | None] = mapped_column(String(20))
+    tool_ownership: Mapped[PayerMode | None] = mapped_column(String(20))
 
     @property
     def tool_actor_id(self) -> str:

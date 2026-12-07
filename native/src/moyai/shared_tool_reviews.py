@@ -55,9 +55,11 @@ async def visible_requests(database: Database, db: AsyncSession, session: Sessio
         matches: list[Grant] = []
         for grant in scope.grants:
             prefix = f"{grant.kind}_{grant.id[:8]}_"
-            if call.tool_name.startswith(prefix) and ConnectionPolicy.model_validate(grant.policy).allows(call.tool_name[len(prefix):]):
-                matches.append(grant)
-            elif grant_id == grant.id and call.tool_name.startswith("github_") and grant.kind == "github":
+            named_tool_allowed = call.tool_name.startswith(prefix) and ConnectionPolicy.model_validate(
+                grant.policy
+            ).allows(call.tool_name[len(prefix):])
+            github_connection = grant_id == grant.id and grant.kind == "github" and call.tool_name.startswith("github_")
+            if named_tool_allowed or github_connection:
                 matches.append(grant)
         if not matches:
             # Personal consent, account setup and other unbound requests retain

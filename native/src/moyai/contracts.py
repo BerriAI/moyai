@@ -10,6 +10,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, PrivateAttr, model_validator
 
+from .billing import PayerMode
 from .bot_authority import BotExecutionAuthority, bot_grants_key, bot_memory_namespace
 from .guest_contracts import GuestBinding
 from .inbound_events import InboundEvent
@@ -92,7 +93,7 @@ class RunScope:
     # A guest must never receive or supply this credential-bearing RunScope.
     guest: GuestBinding | None = None
     billing_payer_id: str | None = None
-    tool_ownership: Literal["session_creator", "message_sender"] | None = None
+    tool_ownership: PayerMode | None = None
 
     @property
     def tool_actor_id(self) -> str:

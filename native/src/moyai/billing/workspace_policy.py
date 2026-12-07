@@ -1,7 +1,7 @@
 """Freeze workspace spend and shared-chat tool ownership at message admission."""
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING
 
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
@@ -12,12 +12,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..models import Session, Turn, User, WorkspaceBillingPolicy
 from ..product_identity import ProductGrant
+from . import PayerMode
 
 if TYPE_CHECKING:
     from ..bot_execution import AdmittedBotInput
     from ..database import Database
 
-PayerMode = Literal["message_sender", "session_creator"]
 PAYER_MODE = TypeAdapter(PayerMode)
 
 
