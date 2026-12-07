@@ -1,6 +1,7 @@
 """Run co-located Kubernetes roles with the installer's state and activation guards."""
 from __future__ import annotations
 
+import asyncio
 import os
 import signal
 import subprocess
@@ -64,7 +65,46 @@ def serve(role: str) -> None:
         close_ingress()
 
 
-def activate() -> None:
+async def join_replica() -> None:
+    """Maintain this pod's ingress marker using a read-only check of shared admission."""
+    import psycopg
+    from psycopg import sql
+
+    from .deployment import ingress, installation_context, verify_identity
+    from .deployment_config import InstallationError, configuration, read_state
+    from .product_drain_models import ProductDrainState
+
+    environment = dict(os.environ)
+    state = read_state(environment)
+    if state is None or state.get("activation_pending") is not False:
+        raise InstallationError("An HA replica requires a completed installation.")
+    values = configuration(environment, state)
+    installation_context(values, state).require_operation("ready")
+    await verify_identity(values, state)
+    query = sql.SQL("SELECT paused FROM {} WHERE id = 1").format(
+        sql.Identifier(values["MOYAI_NATIVE_SCHEMA"], ProductDrainState.__tablename__)
+    )
+    while True:
+        try:
+            async with await psycopg.AsyncConnection.connect(
+                values["MOYAI_DATABASE_URL"], connect_timeout=5, autocommit=True,
+            ) as connection:
+                while True:
+                    async with asyncio.timeout(5):
+                        result = await connection.execute(query)
+                        admitted = await result.fetchone() == (False,)
+                    if admitted and all(healthy(role) for role in PORTS):
+                        if not MARKER.exists():
+                            ingress(environment, ready=True)
+                    else:
+                        close_ingress()
+                    await asyncio.sleep(5)
+        except (psycopg.OperationalError, TimeoutError):
+            close_ingress()
+            await asyncio.sleep(5)
+
+
+def activate(*, replica: bool = False) -> None:
     def stop(*_args: object) -> None:
         close_ingress()
         raise SystemExit(0)
@@ -72,10 +112,16 @@ def activate() -> None:
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
     close_ingress()
+    if replica:
+        # Checking the public Service here could select another broker, or
+        # deadlock a cold start when every endpoint is waiting for admission.
+        try:
+            asyncio.run(join_replica())
+        finally:
+            close_ingress()
+        return
     while True:
         wait_for(tuple(PORTS))
-        # Upstream activation persists and reconciles the original resume intent.
-        # It verifies the public broker route before opening the ingress marker.
         result = subprocess.run([sys.executable, "-m", "moyai.deployment", "activate"], check=False)
         if result.returncode:
             close_ingress()
@@ -87,7 +133,19 @@ def activate() -> None:
 
 def main() -> None:
     command, *arguments = sys.argv[1:]
-    if command in PORTS and not arguments:
+    if command in {"prepare-replica", "join-replica"} and not arguments:
+        from .deployment_config import InstallationError
+        try:
+            if command == "prepare-replica":
+                from .kubernetes_fleet import prepare
+                prepare(Path("/installation/installation.json"), replica=True)
+            else:
+                activate(replica=True)
+        except InstallationError as error:
+            raise SystemExit(str(error)) from None
+        except Exception as error:  # noqa: BLE001 - settings and driver errors may contain credentials
+            raise SystemExit(f"{type(error).__name__}: {command} failed.") from None
+    elif command in PORTS and not arguments:
         serve(command)
     elif command == "activate" and not arguments:
         activate()
@@ -96,7 +154,7 @@ def main() -> None:
     elif command == "close-ingress" and not arguments:
         close_ingress()
     else:
-        raise SystemExit("Expected a product role, activate, probe ROLE, or close-ingress.")
+        raise SystemExit("Expected a product role, prepare-replica, join-replica, activate, probe ROLE, or close-ingress.")
 
 
 if __name__ == "__main__":

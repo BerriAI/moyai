@@ -141,3 +141,54 @@ def test_entra_identifiers_and_runtime_secret_reach_the_api():
     pod = named(objects, 'Deployment', 'test-moyai')['spec']['template']['spec']
     api = next(container for container in pod['containers'] if container['name'] == 'api')
     assert {'secretRef': {'name': 'entra-test'}} in api['envFrom']
+
+
+def test_ha_replicas_join_with_private_state_and_only_receive_ready_traffic():
+    objects = render('external', 'test', '--set', 'application.mode=highAvailability',
+                     '--set', 'application.highAvailability.installationSecret=activated',
+                     '--set', 'brokerUrl=https://broker.example.com')
+    # A scaled rollout on the singleton Deployment could scale its old ReplicaSet
+    # and start a second installer on the same writable volume.
+    deployment = named(objects, 'Deployment', 'test-moyai-ha')['spec']
+    singleton = named(render('external'), 'Deployment', 'test-moyai')['spec']
+    assert singleton['selector']['matchLabels']['app.kubernetes.io/component'] != (
+        deployment['selector']['matchLabels']['app.kubernetes.io/component']
+    )
+    assert not any(o['kind'] == 'Deployment' and o['metadata']['name'] == 'test-moyai' for o in objects)
+    pod = deployment['template']['spec']
+    selector = deployment['selector']
+    assert deployment['replicas'] == 2
+    assert deployment['strategy']['rollingUpdate'] == {'maxUnavailable': 0, 'maxSurge': 1}
+    constraints = pod['topologySpreadConstraints']
+    assert {c['topologyKey'] for c in constraints} == {'topology.kubernetes.io/zone', 'kubernetes.io/hostname'}
+    assert all(c['labelSelector'] == selector and c['maxSkew'] == 1 and c['minDomains'] == 2
+               and c['whenUnsatisfiable'] == 'DoNotSchedule' for c in constraints)
+    assert named(objects, 'PodDisruptionBudget', 'test-moyai')['spec'] == {'maxUnavailable': 1, 'selector': selector}
+    for name in ('test-moyai', 'test-moyai-broker'):
+        service = named(objects, 'Service', name)['spec']
+        assert service['selector'] == selector['matchLabels'] and not service.get('publishNotReadyAddresses')
+    volumes = {v['name']: v for v in pod['volumes']}
+    assert 'emptyDir' in volumes['state'] and volumes['installation']['secret']['secretName'] == 'activated'
+    assert [c['name'] for c in pod['initContainers']] == ['permissions', 'prepare-replica']
+    readers = [c['name'] for c in pod['initContainers'] + pod['containers']
+               if any(m['name'] == 'installation' for m in c['volumeMounts'])]
+    assert readers == ['prepare-replica']
+    assert all('httpGet' in c['readinessProbe'] for c in pod['containers'])
+    for c in pod['containers']:
+        if c['name'] in ('api', 'broker', 'coordinator', 'worker'):
+            probe = c['startupProbe']['httpGet']
+            assert probe == c['readinessProbe']['httpGet']
+            assert probe['port'] == c['name'] and probe['httpHeaders'][0]['name'] == 'Host'
+    nginx = named(objects, 'ConfigMap', 'test-moyai-scripts')['data']['nginx.conf']
+    assert 'listen 8082;' in nginx and 'location = /ready' in nginx
+    assert next(c for c in pod['containers'] if c['name'] == 'activation')['command'][-1] == 'join-replica'
+
+
+@pytest.mark.parametrize('setting', ['application.highAvailability.replicas=1',
+                                    'application.highAvailability.installationSecret=',
+                                    'application.highAvailability.installationSecret=moyai-runtime',
+                                    'temporal.bundled=true', 'postgresql.enabled=true'])
+def test_ha_rejects_incomplete_or_singleton_topologies(setting):
+    with pytest.raises(subprocess.CalledProcessError):
+        render('external', 'test', '--set', 'application.mode=highAvailability',
+               '--set', 'application.highAvailability.installationSecret=activated', '--set', setting)

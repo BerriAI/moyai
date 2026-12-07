@@ -1,17 +1,25 @@
-{{- if eq .Values.application.mode "singlePod" -}}
+{{- if ne .Values.application.mode "externalFleets" -}}
+{{- $ha := eq .Values.application.mode "highAvailability" -}}
 {{- $name := include "moyai.name" . -}}
 {{- $labels := include "moyai.extraLabels" (dict "root" . "workload" "application") | fromJson -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ $name }}
+  name: {{ $name }}{{ if $ha }}-ha{{ end }}
   {{- with $labels }}
   labels: {{ . | toJson }}
   {{- end }}
 spec:
+  {{- if $ha }}
+  replicas: {{ .Values.application.highAvailability.replicas }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: {maxUnavailable: 0, maxSurge: 1}
+  {{- else }}
   # Shared private installation state and exclusive role ownership: never scale.
   replicas: {{ ternary 0 1 .Values.application.suspended }}
   strategy: {type: Recreate}
+  {{- end }}
   selector:
     matchLabels: {{ include "moyai.applicationSelector" . }}
   template:
@@ -21,6 +29,17 @@ spec:
         checksum/config: {{ include "moyai.consumerConfig" (dict "root" . "consumer" "application") | sha256sum }}
     spec:
       {{- include "moyai.applicationPodSettings" . | nindent 6 }}
+      {{- if $ha }}
+      topologySpreadConstraints:
+        {{- range $key := list "kubernetes.io/hostname" "topology.kubernetes.io/zone" }}
+        - maxSkew: 1
+          minDomains: 2
+          topologyKey: {{ $key }}
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels: {{ include "moyai.applicationSelector" $ }}
+        {{- end }}
+      {{- end }}
       initContainers:
         - name: permissions
           image: {{ include "moyai.image" . }}
@@ -57,6 +76,17 @@ spec:
             allowPrivilegeEscalation: false
             capabilities: {drop: [ALL], add: [CHOWN, FOWNER, DAC_OVERRIDE]}
           {{- include "moyai.mounts" (dict "root" .) | nindent 10 }}
+        {{- if $ha }}
+        - name: prepare-replica
+          command: [/app/.venv/bin/python, -m, moyai.kubernetes_runtime, prepare-replica]
+          image: {{ include "moyai.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- include "moyai.env" (dict "root" .) | nindent 10 }}
+          {{- include "moyai.security" . | nindent 10 }}
+          volumeMounts:
+            - {name: state, mountPath: /data}
+            - {name: installation, mountPath: /installation, readOnly: true}
+        {{- else }}
         {{- $steps := list "initialize" -}}
         {{- if .Values.temporal.persistence }}{{ $steps = list "initialize-temporal" }}
         {{- else if .Values.temporal.bundled }}{{ $steps = prepend $steps "namespace" }}{{ end }}
@@ -65,6 +95,7 @@ spec:
           command: [/app/.venv/bin/python, -m, moyai.deployment, {{ . }}]
           {{- include "moyai.applicationContainer" (dict "root" $ "pullPolicy" true) | nindent 10 }}
         {{- end }}
+        {{- end }}
       containers:
         {{- range $role, $port := dict "api" 8787 "coordinator" 8788 "broker" 8789 "worker" 8790 }}
         - name: {{ $role }}
@@ -72,22 +103,34 @@ spec:
           {{- include "moyai.applicationContainer" (dict "root" $ "pullPolicy" true "role" $role) | nindent 10 }}
           ports: [{name: {{ $role }}, containerPort: {{ $port }}}]
           startupProbe:
+            {{- if $ha }}
+            httpGet: {path: /health, port: {{ $role }}, httpHeaders: [{name: Host, value: {{ (urlParse $.Values.publicUrl).host | quote }}}]}
+            {{- else }}
             exec: {command: [/app/.venv/bin/python, -m, moyai.kubernetes_runtime, probe, {{ $role }}]}
+            {{- end }}
             periodSeconds: 5
             timeoutSeconds: 5
             failureThreshold: 180
           readinessProbe:
+            {{- if $ha }}
+            httpGet: {path: /health, port: {{ $role }}, httpHeaders: [{name: Host, value: {{ (urlParse $.Values.publicUrl).host | quote }}}]}
+            {{- else }}
             exec: {command: [/app/.venv/bin/python, -m, moyai.kubernetes_runtime, probe, {{ $role }}]}
+            {{- end }}
             timeoutSeconds: 5
           lifecycle:
             preStop:
               exec: {command: [/app/.venv/bin/python, -m, moyai.kubernetes_runtime, close-ingress]}
         {{- end }}
         - name: activation
-          command: [/app/.venv/bin/python, -m, moyai.kubernetes_runtime, activate]
+          command: [/app/.venv/bin/python, -m, moyai.kubernetes_runtime, {{ ternary "join-replica" "activate" $ha }}]
           {{- include "moyai.applicationContainer" (dict "root" .) | nindent 10 }}
           readinessProbe:
+            {{- if $ha }}
+            httpGet: {path: /ready, port: 8082}
+            {{- else }}
             exec: {command: [/bin/sh, -ec, "test -f /data/ingress/ready"]}
+            {{- end }}
             periodSeconds: 5
         - name: proxy
           image: {{ .Values.proxy.image }}

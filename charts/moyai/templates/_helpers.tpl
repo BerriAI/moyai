@@ -11,7 +11,8 @@
 {{- default (include "moyai.name" .) .Values.serviceAccount.name -}}
 {{- end -}}
 {{- define "moyai.applicationSelector" -}}
-{{- dict "app.kubernetes.io/instance" .Release.Name "app.kubernetes.io/component" "moyai" | toJson -}}
+{{- $component := ternary "moyai-ha" "moyai" (eq .Values.application.mode "highAvailability") -}}
+{{- dict "app.kubernetes.io/instance" .Release.Name "app.kubernetes.io/component" $component | toJson -}}
 {{- end -}}
 {{- define "moyai.applicationPodSettings" -}}
 serviceAccountName: {{ include "moyai.account" . }}
@@ -75,9 +76,18 @@ volumeMounts:
           name: kube-root-ca.crt
           items: [{key: ca.crt, path: ca.crt}]
 {{- end }}
+{{- if eq .root.Values.application.mode "highAvailability" }}
+- name: state
+  emptyDir: {}
+- name: installation
+  secret:
+    secretName: {{ .root.Values.application.highAvailability.installationSecret | quote }}
+    items: [{key: installation.json, path: installation.json}]
+{{- else }}
 - name: state
   persistentVolumeClaim:
     claimName: {{ default (printf "%s-state" (include "moyai.name" .root)) .root.Values.persistence.existingClaim }}
+{{- end }}
 {{- if not .operation }}
 - name: ingress
   emptyDir: {}
