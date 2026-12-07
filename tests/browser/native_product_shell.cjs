@@ -10,7 +10,7 @@ const sessionId='a'.repeat(32), legacyId='b'.repeat(32), turnId='turn-root';
 const clients=new Set();
 function reset(overrides={}) {
   for(const client of clients) client.end(); clients.clear();
-  state={signedIn:true, individual:true, mode:'existing', google:true, password:true, access:false, denied:false, status:'running',
+  state={signedIn:true, individual:true, google:true, password:true, access:false, denied:false, status:'running',
     messages:[{id:1,turn_id:turnId,role:'user',author_id:'viewer',content:'Inspect this repository.'}], requests:[], streams:[], ...overrides};
 }
 function session(id=sessionId) {return {id,title:'Current native work',owner_id:state.ownerId??'viewer',visibility:'private',surface:'web',model:'test-model',status:state.status,active_turn:['running','saving','waiting'].includes(state.status)?turnId:null,archived:false,pinned:false,...(state.swarm?{swarm_id:sessionId}:{}),...(state.sessionOverrides?.[id]||{}),...(state.titles?.[id]===undefined?{}:{title:state.titles[id]})};}
@@ -36,12 +36,12 @@ async function handle(req,res,next) {
     res.writeHead(failure.status,{'Content-Type':failure.type||'text/plain','Cache-Control':'no-store'});
     res.end(failure.body??'Internal Server Error');return;
   }
-  if(url.pathname==='/api/auth/config')return json({mode:state.mode,password_enabled:state.password,google_enabled:state.google,access_enabled:state.access});
+  if(url.pathname==='/api/auth/config')return json({password_enabled:state.password,google_enabled:state.google,access_enabled:state.access});
   if(url.pathname==='/api/login'){state.signedIn=true;return json({csrf:'fixture-csrf'});}
   if(url.pathname==='/api/auth/google/start')return json({url:'https://accounts.google.com/fixture'});
   if(url.pathname==='/api/logout'){state.signedIn=false;return json({signed_out:true});}
   if(!state.signedIn)return json({detail:'Sign in.'},401);
-  if(url.pathname==='/api/me')return json({user:{id:'viewer',name:state.viewerName||'Test viewer',role:'admin',individual:state.individual},csrf:'fixture-csrf',models:state.models||['test-model'],default_model:state.defaultModel||'test-model',product_mode:state.mode,preferences:generalPreferences()});
+  if(url.pathname==='/api/me')return json({user:{id:'viewer',name:state.viewerName||'Test viewer',role:'admin',individual:state.individual},csrf:'fixture-csrf',models:state.models||['test-model'],default_model:state.defaultModel||'test-model',preferences:generalPreferences()});
   if(url.pathname==='/api/sessions'&&req.method==='POST'){state.createdSession=true;const id='c'.repeat(32);state.sessionOverrides={...state.sessionOverrides,[id]:{...state.sessionOverrides?.[id],model:data.model||'test-model'}};return json(session(id));}
   if(url.pathname==='/api/sessions')return json(state.denied?[]:[session(),...(state.createdSession?[session('c'.repeat(32))]:[])]);
   if(url.pathname==='/api/connections') {
@@ -1437,10 +1437,10 @@ function savedComposer(overrides={}) {
     ...overrides});
 }
 
-for(const entry of ['resolved','older-server','standalone'])for(const failure of [false,true])
+for(const entry of ['resolved','older-server'])for(const failure of [false,true])
 test(`saved composer settings precede ${failure?'failed':'pending'} read receipt: ${entry}`,async t=>{
   let release;const held=new Promise(resolve=>{release=resolve;});t.after(()=>release());
-  savedComposer({mode:entry==='standalone'?'standalone':'existing',omitInitialMessages:entry==='older-server',
+  savedComposer({omitInitialMessages:entry==='older-server',
     holds:failure?{}:{[`/api/sessions/${sessionId}/read`]:held},readError:failure});
   const page=await pageFor(t);
   await page.getByRole('textbox',{name:'Message Moyai'}).waitFor();
@@ -1770,7 +1770,7 @@ test('skill catalog retries and excludes personal skills in shared sessions',asy
 const testGoal=()=>({objective:'Verify the original result.',status:'active',generation:1,owner_id:'viewer',
   elapsed_seconds:0,tokens_used:0,token_budget:null,turns:0,blocked_count:0,reason:'',created_at:''});
 test('chat goal retries keep their request identity and preserve the edit after a failure',async t=>{
-  reset({mode:'standalone',status:'idle',goal:testGoal(),goalError:true});
+  reset({status:'idle',goal:testGoal(),goalError:true});
   const page=await pageFor(t);
   await page.getByRole('button',{name:'Expand goal',exact:true}).click();
   const dialog=page.getByRole('form',{name:'Edit goal',exact:true});
@@ -1786,7 +1786,7 @@ test('chat goal retries keep their request identity and preserve the edit after 
   assert.deepEqual(requests[0].body,requests[1].body);
 });
 test('confirmed chat goal edits recover refresh errors without resubmitting',async t=>{
-  reset({mode:'standalone',status:'idle',goal:testGoal(),goalRefreshError:true});
+  reset({status:'idle',goal:testGoal(),goalRefreshError:true});
   const page=await pageFor(t);
   await page.getByRole('button',{name:'Expand goal',exact:true}).click();
   const dialog=page.getByRole('form',{name:'Edit goal',exact:true});
@@ -1803,7 +1803,7 @@ test('confirmed chat goal edits recover refresh errors without resubmitting',asy
   assert.equal(state.requests.filter(row=>row.method==='POST'&&row.body?.prompt?.startsWith('/goal ')).length,1);
 });
 test('typed goal controls preserve staged files and work while connection selection is unavailable',async t=>{
-  reset({mode:'standalone',status:'idle',goal:testGoal(),connectionError:true,
+  reset({status:'idle',goal:testGoal(),connectionError:true,
     preferences:{delivery_mode:'when_idle',connection_ids:['missing']}});
   const page=await pageFor(t);
   await page.route('**/api/uploads?**',route=>route.fulfill({json:{id:'staged-file',name:'draft.txt',media_type:'text/plain',size:5}}));
@@ -2449,7 +2449,7 @@ test('capability-driven product/standalone login and shared session admission',a
   await page.getByRole('textbox',{name:'Message Moyai'}).fill('A shared task');await page.getByRole('button',{name:'Send message',exact:true}).click();
   await waitFor(()=>state.requests.some(req=>req.path==='/api/sessions'&&req.method==='POST'));assert.equal(state.requests.find(req=>req.path==='/api/sessions'&&req.method==='POST').body.visibility,'shared');
   const login=state.requests.find(req=>req.path==='/api/login');assert.equal(login.body.username,undefined);
-  reset({signedIn:false,mode:'standalone',google:false});await page.goto(base+'/');await page.getByLabel('Username',{exact:true}).waitFor();assert.equal(await page.getByRole('button',{name:'Continue with Google'}).count(),0);
+  reset({signedIn:false,google:false});await page.goto(base+'/');await page.getByLabel('Username',{exact:true}).waitFor();assert.equal(await page.getByRole('button',{name:'Continue with Google'}).count(),0);
 });
 
 for(const privateSession of [false,true])test(`individual home defaults to shared with private opt-in: ${privateSession}`,async t=>{
@@ -2971,7 +2971,7 @@ test('workspace subagent action opens the right-panel conversation without leavi
 
 test('standalone child pickers use its server-scoped catalogs instead of private presentation',async t=>{
   const childId='d'.repeat(32);
-  reset({mode:'standalone',status:'idle',
+  reset({status:'idle',
     sessionOverrides:{[childId]:{title:'Curie',visibility:'private',parent_session_id:sessionId}},
     connections:[{id:'personal',name:'Personal test connector',kind:'linear',enabled:true,shared:false,read_only:true}],
     connectionsBySession:{[childId]:[]},
@@ -3037,7 +3037,7 @@ test('failed General preference save preserves the previous setting and can be r
 });
 
 for(const isPrivate of [false,true])test(`saved connection choices respect ${isPrivate?'private':'shared'} Home scope`,async t=>{
-  reset({mode:'standalone',status:'idle',preferences:{delivery_mode:'when_idle',connection_ids:['team','mine','unavailable']},
+  reset({status:'idle',preferences:{delivery_mode:'when_idle',connection_ids:['team','mine','unavailable']},
     connections:[{id:'team',name:'Team',enabled:true,shared:true},{id:'mine',name:'Mine',enabled:true,shared:false},{id:'disabled',name:'Disabled',enabled:false,shared:true}]});
   const page=await pageFor(t,'#');
   if(isPrivate)await page.getByRole('button',{name:'Private session',exact:true}).click();

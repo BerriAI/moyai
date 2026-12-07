@@ -1477,10 +1477,6 @@ export type AuthConfig = {
      */
     google_enabled: boolean;
     /**
-     * Mode
-     */
-    mode: 'existing' | 'standalone';
-    /**
      * Okta Enabled
      */
     okta_enabled: boolean;
@@ -8704,10 +8700,6 @@ export type Me = {
      */
     models: Array<string>;
     preferences: GeneralPreferencesOutput;
-    /**
-     * Product Mode
-     */
-    product_mode: 'existing' | 'standalone';
     user: MeUser;
 };
 

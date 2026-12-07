@@ -42,9 +42,9 @@ before(async () => {
         let value = [];
         if (url.pathname === '/api/me') value = {
           user: {id: 'viewer', name: 'Test viewer', role: 'admin'}, csrf: 'fixture',
-          models: ['native-root'], product_mode: 'existing',
+          models: ['native-root'],
         };
-        if (url.pathname === '/api/auth/config') value = {mode: 'existing', password_enabled: true};
+        if (url.pathname === '/api/auth/config') value = {password_enabled: true};
         if (url.pathname === '/api/settings/billing') {
           calls.push(url);
           value = invalid ? {total: {spend: '3.000000'}} :

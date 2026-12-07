@@ -25,6 +25,7 @@ function Fixture() {
   const [space, setSpace] = useState(false);
   window.swarmFixture = { setId, setSpace };
   if (location.search === '?home') return <Home recentSessions={[]} recentLoading={false} onSearchSessions={() => {}} models={['test-model']} defaultModel="test-model"
+    preferences={{ delivery_mode: 'when_idle', connection_ids: [] }}
     onCreated={async () => {}} onStarted={value => { window.startedConversation = value; }} />;
   return <main>
     <div className={'chat' + (space ? ' swarm-space-mode' : '')} style={{height:700}}>

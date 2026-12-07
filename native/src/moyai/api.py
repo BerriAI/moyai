@@ -534,7 +534,6 @@ def create_app(runtime: Runtime, *, run_dispatcher: bool = True) -> FastAPI:
         from .product_auth import accounts_enabled
         product, access = runtime.product.settings, runtime.product.settings.cloudflare_access_login
         return AuthConfig(
-            mode="existing",
             password_enabled=accounts_enabled(runtime),
             google_enabled=product.google_enabled() and not access,
             entra_enabled=product.entra_enabled() and not access,
@@ -554,7 +553,6 @@ def create_app(runtime: Runtime, *, run_dispatcher: bool = True) -> FastAPI:
             csrf=principal.csrf_token, models=runtime.settings.models,
             default_model=runtime.settings.default_model,
             preferences=await preferences_for_user(runtime.database, user),
-            product_mode="existing",
         )
 
     @app.get("/api/sessions", operation_id="listSessions")

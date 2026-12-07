@@ -37,7 +37,7 @@ async function open(t, options = {}) {
     const json = (data, status = 200) => route.fulfill({ json: data, status });
     if (path === "/api/me") return json({
       user: { id: "viewer", name: "Sam Reviewer", role: "member", individual: true }, csrf: "fixture-csrf",
-      product_mode: "standalone", models: ["personal-model"], default_model: "personal-model",
+      models: ["personal-model"], default_model: "personal-model",
       preferences: { connection_ids: ["personal-account"], delivery_mode: "asap" },
     });
     if (path === "/api/bots") return json({ items: [state.bot] });
@@ -75,7 +75,7 @@ async function open(t, options = {}) {
       if (state.sessionStatus !== 200) return json({ detail: "Conversation access removed." }, state.sessionStatus);
       if (path.endsWith("/peer-requests")) return json({ items: [], next_before: null });
       if (path === "/api/sessions/bot-chat") return json({
-        session: state.session, bot: { bot: state.bot, role: state.role, can_send: state.canSend && state.bot.state === "active" },
+        session: state.session, reference: { id: "bot-chat", source: "native" }, bot: { bot: state.bot, role: state.role, can_send: state.canSend && state.bot.state === "active" },
         turns: state.turns, messages: state.messages, transcript_version: String(state.messages.length), pending: null,
         bot_questions: state.botQuestions, more_bot_questions: state.moreBotQuestions,
         can_answer: Boolean(state.session.active_turn), can_reply_with_text: Boolean(state.session.active_turn),

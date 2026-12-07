@@ -5,7 +5,7 @@ import { Input } from "@/components/ui/input"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { appPath, ApiError } from "../api"
-import { getBillingReport, getSettingsPerformance, getSettingsUsage } from "../generated/api"
+import { getBillingReport, getSettingsPerformance } from "../generated/api"
 import { AnalyticsChart, AnalyticsDatePicker, AnalyticsLegend, AnalyticsMetrics, ReportTable } from "./analytics-shared"
 import { StartupPerformance } from "./performance"
 import { timingReason, timingSource } from "./performance-labels"
@@ -229,14 +229,14 @@ function PerformanceReport({ data }: { data: AnalyticsReport }) {
   </>
 }
 
-export function AnalyticsPage({ kind, productMode, headingRef }: { kind: ReportKind; productMode?: "standalone" | "existing"; headingRef?: React.Ref<HTMLHeadingElement> }) {
+export function AnalyticsPage({ kind, headingRef }: { kind: ReportKind; headingRef?: React.Ref<HTMLHeadingElement> }) {
   const [range, setRange] = useState<AnalyticsRange>(() => presetAnalyticsRange())
   const [filters, setFilters] = useState<Filters>(allFilters), [view, setView] = useState<ReportView>("overall")
   const [offset, setOffset] = useState(0), [revision, setRevision] = useState(0), [search, setSearch] = useState("")
   const [userSort, setUserSort] = useState<UserSort>({ key: "spend", direction: "desc" })
   const [modelOptions, setModelOptions] = useState<string[]>([]), [userOptions, setUserOptions] = useState<ReportUser[]>([])
   const params = queryFor(range, filters)
-  const billing = kind === "usage" && productMode === "existing"
+  const billing = kind === "usage"
   if (billing) {
     if (params.has("model")) { params.set("root_model", params.get("model")!); params.delete("model") }
     if (params.has("status")) { params.set("turn_status", params.get("status")!); params.delete("status") }
@@ -252,7 +252,7 @@ export function AnalyticsPage({ kind, productMode, headingRef }: { kind: ReportK
       if (!data.activity) throw new Error("The usage report is unavailable.")
       return data.activity
     })
-    : (kind === "usage" ? getSettingsUsage : getSettingsPerformance)({
+    : getSettingsPerformance({
       query: { ...range, model: filter(filters.model), status: filter(filters.status), user_id: filter(filters.user_id), limit: 50, offset }, signal,
     }).then(({ data }) => data))
   useEffect(() => {

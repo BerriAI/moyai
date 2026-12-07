@@ -2634,14 +2634,6 @@
             "title": "Google Enabled",
             "type": "boolean"
           },
-          "mode": {
-            "enum": [
-              "existing",
-              "standalone"
-            ],
-            "title": "Mode",
-            "type": "string"
-          },
           "okta_enabled": {
             "title": "Okta Enabled",
             "type": "boolean"
@@ -2652,7 +2644,6 @@
           }
         },
         "required": [
-          "mode",
           "password_enabled",
           "google_enabled",
           "entra_enabled",
@@ -15344,14 +15335,6 @@
           "preferences": {
             "$ref": "#/components/schemas/GeneralPreferences-Output"
           },
-          "product_mode": {
-            "enum": [
-              "existing",
-              "standalone"
-            ],
-            "title": "Product Mode",
-            "type": "string"
-          },
           "user": {
             "$ref": "#/components/schemas/MeUser"
           }
@@ -15362,8 +15345,7 @@
           "models",
           "default_model",
           "preferences",
-          "features",
-          "product_mode"
+          "features"
         ],
         "title": "Me",
         "type": "object"

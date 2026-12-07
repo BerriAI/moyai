@@ -19,7 +19,7 @@ const gatewayConnection = (patch={}) => mcpConnection({
 });
 function defaults() {
   return {
-    requests: [], individual: true, role:'admin', userId:'viewer', productMode:'existing', connections:[],
+    requests: [], individual: true, role:'admin', userId:'viewer', connections:[],
     personalApps: [['linear','Linear'],['notion','Notion'],['github','GitHub'],['google_calendar','Google Calendar'],['gmail','Gmail']].map(([provider,name])=>({
       provider,name,configured:['linear','notion'].includes(provider),connected:false,connection_id:null,
       revision:0,use_proactively:true,attention_status:'disabled',
@@ -64,7 +64,7 @@ async function settingsFixture() {
           import "/@fs/${path.resolve('frontend/theme.css')}";
           const root=createRoot(document.getElementById("settings-root"));
           window.renderSettingsUser=user=>root.render(React.createElement(SettingsPage,{
-            user,page:"connections",productMode:"existing",sidebarCollapsed:false,
+            user,page:"connections",sidebarCollapsed:false,
             onNavigate(){},onBack(){},onStartPrivateChat(){},onToggleSidebar(){},onPreferences(){}
           }));
           window.renderSettingsUser({id:"viewer",name:"Alex Example",role:"admin",individual:true});
@@ -76,7 +76,7 @@ async function settingsFixture() {
       const body=raw?JSON.parse(raw):null;
       state.requests.push({path:url.pathname,method:req.method,body});
       const json=(value,status=200)=>{res.writeHead(status,{'Content-Type':'application/json','Cache-Control':'no-store'});res.end(JSON.stringify(value));};
-      if(url.pathname==='/api/me')return json({user:{id:state.userId,name:'Alex Example',role:state.role,individual:state.individual},csrf:'fixture-csrf',models:['test-model'],default_model:'test-model',product_mode:state.productMode});
+      if(url.pathname==='/api/me')return json({user:{id:state.userId,name:'Alex Example',role:state.role,individual:state.individual},csrf:'fixture-csrf',models:['test-model'],default_model:'test-model'});
       if(url.pathname==='/api/bot-access-requests')return json({items:[],next_cursor:null,total:0});
       if(url.pathname==='/api/bot-peer-access-requests')return json({items:[],next_cursor:null,total:0});
       if(url.pathname==='/api/personal-connections'){

@@ -42,8 +42,8 @@ async function scenario(t, options = {}) {
       ? json({ detail: "Sign in again." }, 401)
       : json({ user: { id: "viewer", name: "Test viewer", role: "admin", individual: true },
         csrf: "test-csrf", models: ["test-model"], default_model: "test-model",
-        product_mode: "standalone", preferences: { connection_ids: [], delivery_mode: "when_idle" } });
-    if (pathname === "/api/auth/config") return json({ mode: "standalone", password_enabled: true });
+        preferences: { connection_ids: [], delivery_mode: "when_idle" } });
+    if (pathname === "/api/auth/config") return json({ password_enabled: true });
     if (pathname === "/api/history/sessions") {
       if (state.posts.length && options.sidebar) await options.sidebar.promise;
       if (state.posts.length && (typeof options.sidebarFailure === "function" ? options.sidebarFailure() : options.sidebarFailure)) {
@@ -76,7 +76,7 @@ async function scenario(t, options = {}) {
         state.session.active_turn = state.turns[0].id;
         state.session.status = "running";
       }
-      return json({ session: state.session, turns: state.turns, messages: options.history?.() ?? state.messages,
+      return json({ session: state.session, reference: { id: "chat", source: "native" }, turns: state.turns, messages: options.history?.() ?? state.messages,
         transcript_version: String(state.messages.length), pending: null });
     }
     if (pathname === "/api/sessions/chat/messages") {

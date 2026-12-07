@@ -94,7 +94,6 @@ for (const width of [320, 768, 1440]) {
 
 test("a denied conversation disappears from the sidebar even when an older inventory read finishes", { timeout: 45000 }, async t => {
   fixture.reset();
-  fixture.state.productMode = "standalone";
   const page = await browser.newPage();
   t.after(() => page.close());
   const row = { id: "team-chat", title: "Design review", source: "native", owner_id: "owner", participated: true,
