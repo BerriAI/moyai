@@ -124,81 +124,69 @@ class Runtime:
         try:
             await self._verify_initial_identity()
             self.configure_tracing()
-            if self.product is not None:
-                await self.product.start()
+            await self.product.start()
             await self.database.start()
             await self.stores.start()
-            if self.product is not None:
-                from .continuations.product_continuation_schema import verify_source_continuation_fence
-                await verify_source_continuation_fence(
-                    self.database.engine,
-                    source_schema=self.product.settings.moyai_database_schema,
-                    native_schema=self.settings.database_schema,
-                )
-                authority = await self.product.admit_role()
-                if authority is not None:
-                    self.database.sessions = authority.sessions(self.database.engine)
-                    self.stores.bind_authority(authority)
+            from .continuations.product_continuation_schema import verify_source_continuation_fence
+            await verify_source_continuation_fence(
+                self.database.engine,
+                source_schema=self.product.settings.moyai_database_schema,
+                native_schema=self.settings.database_schema,
+            )
+            authority = await self.product.admit_role()
+            if authority is not None:
+                self.database.sessions = authority.sessions(self.database.engine)
+                self.stores.bind_authority(authority)
             if self.product_drain is not None:
                 from .product_drain import ProductDrainError
                 from .product_drain_models import ProductDrainState
                 async with self.database.sessions() as db:
                     if await db.get(ProductDrainState, 1) is None:
                         raise ProductDrainError("The maintenance bootstrap receipt is missing.")
-            if self.product_inference is not None:
-                await self.product_inference.start(
-                    recovery=bool(self.product_config and self.product_config.role == "standalone"),
-                )
+            await self.product_inference.start(
+                recovery=bool(self.product_config and self.product_config.role == "standalone"),
+            )
             self.models = models or inference_models(self.settings)
             self._models_owned = not models
             product_capabilities: list[AbstractCapability[RunScope]] = []
-            if self.product_skill_learning is not None:
-                self.product_skill_learning.configure(self.models)
-            memory = None
-            if self.product_memory is not None:
-                from .product_memory_review import ProductMemoryReviewService
-                from .product_memory_store import memory_capability
-                memory = memory_capability(
-                    self.product_memory,
-                    repository_scope=self.product_workspace.repository_scope if self.product_workspace else None,
-                    native_store=self.stores.memory,
-                )
-                self.product_memory_review = ProductMemoryReviewService(
-                    self.product_memory, self.models,
-                    repository_scope=self.product_workspace.repository_scope if self.product_workspace else None,
-                    runtime=self,
-                )
-                self.database.product_memory_review = self.product_memory_review
-                if self.product_inference is not None:
-                    self.product_inference.memory_review = self.product_memory_review
-                # Availability is reported only after both actual Temporal
-                # poller types advertise the registered review capability.
-                self.product_memory_review.mark_registered()
+            self.product_skill_learning.configure(self.models)
+            from .product_memory_review import ProductMemoryReviewService
+            from .product_memory_store import memory_capability
+            memory = memory_capability(
+                self.product_memory,
+                repository_scope=self.product_workspace.repository_scope if self.product_workspace else None,
+                native_store=self.stores.memory,
+            )
+            self.product_memory_review = ProductMemoryReviewService(
+                self.product_memory, self.models,
+                repository_scope=self.product_workspace.repository_scope if self.product_workspace else None,
+                runtime=self,
+            )
+            self.database.product_memory_review = self.product_memory_review
+            self.product_inference.memory_review = self.product_memory_review
+            # Availability is reported only after both actual Temporal
+            # poller types advertise the registered review capability.
+            self.product_memory_review.mark_registered()
             if self.product_automations is not None:
                 from .automations.product_automation_tools import capability
                 product_capabilities.append(capability(self.product_automations))
-                if self.product_skill_catalog is not None:
-                    from .product_skill_tools import capability as skill_capability
-                    product_capabilities.append(skill_capability(self.product_skill_catalog, self.product_automations))
-            if self.product_secrets is not None:
-                from .product_credential_tools import capability as credential_capability
-                product_capabilities.append(credential_capability(self.product_secrets.execution))
-            if self.product is not None and self.product_connections is not None:
-                from .context import ContextSource, SessionContext
-                from .context.github import GitHubRepositories, make_repository_names
-                from .context.gitlab import GitLabProjects
-                from .context.slack import SlackThread, make_slack_thread_reader
+                from .product_skill_tools import capability as skill_capability
+                product_capabilities.append(skill_capability(self.product_skill_catalog, self.product_automations))
+            from .product_credential_tools import capability as credential_capability
+            product_capabilities.append(credential_capability(self.product_secrets.execution))
+            from .context import ContextSource, SessionContext
+            from .context.github import GitHubRepositories, make_repository_names
+            from .context.gitlab import GitLabProjects
+            from .context.slack import SlackThread, make_slack_thread_reader
 
-                sources: list[ContextSource] = [
-                    GitHubRepositories(make_repository_names(self.product_connections)),
-                    GitLabProjects(self.product_connections),
-                ]
-                if self.product_skill_learning is not None:
-                    from .context.learned_skills import LearnedSkills
-                    sources.append(LearnedSkills(self.product_skill_learning))
-                if self.product_slack is not None:
-                    sources.append(SlackThread(make_slack_thread_reader(self.product_slack)))
-                product_capabilities.append(SessionContext(sources=sources))
+            sources: list[ContextSource] = [
+                GitHubRepositories(make_repository_names(self.product_connections)),
+                GitLabProjects(self.product_connections),
+            ]
+            from .context.learned_skills import LearnedSkills
+            sources.append(LearnedSkills(self.product_skill_learning))
+            sources.append(SlackThread(make_slack_thread_reader(self.product_slack)))
+            product_capabilities.append(SessionContext(sources=sources))
             self.agent, self.durability = make_agent(
                 self.settings, self.database, self.stores, self.objects, models=self.models, workspace=workspace,
                 skills_directory=skills_directory, product_capabilities=product_capabilities, memory=memory,
@@ -214,12 +202,9 @@ class Runtime:
                 self.database, self.models, instrumentation=self.tracing.instrumentation if self.tracing else None,
             )
             from .dot_discovery_agent import make_discovery_agents
-            discovery_memory = None
-            if self.product_memory is not None:
-                from .product_memory_store import memory_capability
-                discovery_memory = memory_capability(
-                    self.product_memory, native_store=self.stores.memory, read_only=True,
-                )
+            discovery_memory = memory_capability(
+                self.product_memory, native_store=self.stores.memory, read_only=True,
+            )
             self.discovery_agent, self.dot_judgment_agent, self.dot_context_agent = make_discovery_agents(
                 self.database, self.models, memory=discovery_memory,
                 instrumentation=self.tracing.instrumentation if self.tracing else None,
@@ -286,8 +271,7 @@ class Runtime:
     async def close(self) -> None:
         self.work_progress.clear()
         try:
-            if self.product_inference is not None:
-                await self.product_inference.close()
+            await self.product_inference.close()
         finally:
             try:
                 if self._models_owned:
@@ -309,8 +293,7 @@ class Runtime:
                         await self.database.close()
                     finally:
                         try:
-                            if self.product is not None:
-                                await self.product.close()
+                            await self.product.close()
                         finally:
                             if self.tracing is not None:
                                 tracing, self.tracing = self.tracing, None

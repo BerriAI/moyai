@@ -37,7 +37,7 @@ class GuestInference:
         runtime = self.runtime
         service = runtime.product_inference
         binding = scope.guest
-        if binding is None or service is None:
+        if binding is None:
             raise GuestAccessDenied()
         saved = await runtime.database.guests.result(scope, runtime.objects)
         if saved is not None:

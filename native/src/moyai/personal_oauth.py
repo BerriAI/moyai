@@ -204,8 +204,6 @@ def routes(runtime: Runtime, actor) -> APIRouter:
     settings, database, security = runtime.settings, runtime.database, runtime.security
 
     def service():
-        if runtime.product_connections is None:
-            raise HTTPException(409, "This installation does not have deployment-managed app connections.")
         return runtime.product_connections
 
     def session_cookie() -> str:
@@ -227,8 +225,6 @@ def routes(runtime: Runtime, actor) -> APIRouter:
     @router.get("/api/personal-connections", operation_id="listPersonalConnections")
     async def inventory(request: Request, user: User = Depends(actor)) -> list[PersonalOAuthView]:
         require_individual(request)
-        if runtime.product_connections is None:
-            return []
         async with database.sessions() as db:
             rows = {row.kind: row for row in await db.scalars(select(Connection).join(
                 OAuthCredential, OAuthCredential.connection_id == Connection.id,

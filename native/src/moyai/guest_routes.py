@@ -42,8 +42,7 @@ def guest_routes(runtime: Runtime) -> APIRouter:
         credential: HTTPAuthorizationCredentials | None = Depends(bearer),
     ) -> RunScope:
         if (
-            not runtime.settings.guest_broker_enabled or credential is None
-            or runtime.product_inference is None or runtime.product_inference.remote
+            not runtime.settings.guest_broker_enabled or credential is None or runtime.product_inference.remote
         ):
             raise HTTPException(403, "Guest execution is unavailable.")
         try:

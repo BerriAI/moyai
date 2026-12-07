@@ -37,12 +37,11 @@ async def authorize_mutation(runtime: Runtime, db: AsyncSession, request: Reques
     """Recheck the original request authority on the transaction that will commit."""
     if runtime.product_automations is not None:
         await runtime.product_automations._writer(db)
-    if runtime.product_identity is not None:
-        principal = await runtime.product_identity.authorize_admission(
-            db, getattr(request.state, "product_identity_grant", None),
-        )
-        if principal.id != user.id:
-            raise HTTPException(401, "The signed-in account changed.")
+    principal = await runtime.product_identity.authorize_admission(
+        db, getattr(request.state, "product_identity_grant", None),
+    )
+    if principal.id != user.id:
+        raise HTTPException(401, "The signed-in account changed.")
     fresh = await db.scalar(select(User).where(User.id == user.id).with_for_update().execution_options(
         populate_existing=True,
     ))

@@ -191,8 +191,7 @@ async def save_history_checkpoint(checkpoint: AgentCheckpoint) -> CheckpointSave
         from .product_inference import ProductInferenceRequest
 
         ledgers: list[type[InferenceUsage | ProductInferenceRequest]] = [InferenceUsage]
-        if runtime.product_inference is not None:
-            ledgers.append(ProductInferenceRequest)
+        ledgers.append(ProductInferenceRequest)
         async with runtime.database.sessions() as db:
             for ledger in ledgers:
                 if await db.scalar(select(ledger.id).where(

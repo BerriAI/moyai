@@ -191,12 +191,11 @@ class ProductSlack:
         runtime.database.slack_prefetch = lambda actor, ids, deleted=False: prefetch_sessions(
             self, actor, ids, deleted=deleted,
         )
-        if runtime.product_history is not None:
-            runtime.product_history.slack_prefetch = lambda principal, ids: prefetch_historical(self, principal, ids)
-            runtime.product_history.slack_access = lambda conn, principal, ids, **options: historical_access(
-                self, conn, principal, ids, **options,
-            )
-            runtime.product_history.decorate_messages = lambda conn, principal, run, rows: historical_messages(self, conn, principal, run, rows)
+        runtime.product_history.slack_prefetch = lambda principal, ids: prefetch_historical(self, principal, ids)
+        runtime.product_history.slack_access = lambda conn, principal, ids, **options: historical_access(
+            self, conn, principal, ids, **options,
+        )
+        runtime.product_history.decorate_messages = lambda conn, principal, run, rows: historical_messages(self, conn, principal, run, rows)
         self.inbox = HookInbox(self.store, self, list, security=self.product.security)
         self.delivery_task: asyncio.Task[None] | None = None
         self.activity_task: asyncio.Task[None] | None = None

@@ -301,7 +301,7 @@ async def restore_computer(
                 await validate_checkpoint(
                     database, db, current, scope, reference, require_image=False, allow_stopped=True,
                 )
-            if restoring and runtime.product is not None:
+            if restoring:
                 await preserve_restoration(db, session.id, reference["id"], replacement["id"], scope.workspace_key)
             current.workspace = json.dumps(replacement)
             # Files are still the saved image until a person takes control.

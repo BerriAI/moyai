@@ -105,8 +105,6 @@ def main(argv: list[str] | None = None) -> None:
         configure_environment()
     from .product_config import load_product_config
     config = load_product_config()
-    if config is None:
-        parser.error("Select the native execution core.")
     print(json.dumps(capabilities(config)))
 
 

@@ -52,8 +52,6 @@ class _CoordinatorClient:
 
 class ProductRoleLifecycle:
     def __init__(self, runtime: Runtime):
-        if runtime.product is None or runtime.product_config is None:
-            raise ValueError("Product roles require canonical resources.")
         if runtime.product_config.role not in {"api", "coordinator", "broker", "worker"}:
             raise ValueError("Use the standalone preview lifecycle for local combined execution.")
         self.runtime = runtime
@@ -109,8 +107,7 @@ class ProductRoleLifecycle:
         slack = self.runtime.product_slack
         bot_slack = getattr(self.runtime, "bot_slack", None)
         try:
-            if slack is not None:
-                slack.start()
+            slack.start()
             if bot_slack is not None:
                 bot_slack.start()
             tasks = [
@@ -134,8 +131,7 @@ class ProductRoleLifecycle:
                 if bot_slack is not None:
                     await bot_slack.close()
             finally:
-                if slack is not None:
-                    await slack.close()
+                await slack.close()
             if self.quiescence.requested:
                 for result in results:
                     if isinstance(result, BaseException):
@@ -149,7 +145,7 @@ class ProductRoleLifecycle:
 
         product, inference = self.runtime.product, self.runtime.product_inference
         assert product is not None
-        if inference is None or inference.remote or inference.recovery is None:
+        if inference.remote or inference.recovery is None:
             raise RuntimeError("The broker requires its admitted inference service.")
         # These canonical constructors may read PostgreSQL. Never run them on
         # the event loop, and do not construct a legacy execution manager.
@@ -243,10 +239,9 @@ class ProductRoleLifecycle:
             elif self.role == "coordinator":
                 from app.coordinator_handoff import CoordinatorHandoff
                 slack = self.runtime.product_slack
-                if slack is not None:
-                    # HTTP intake acknowledgements also exist on a standby.
-                    # Keep their cleanup inside the process's resource lifetime.
-                    stack.push_async_callback(slack.close)
+                # HTTP intake acknowledgements also exist on a standby.
+                # Keep their cleanup inside the process's resource lifetime.
+                stack.push_async_callback(slack.close)
                 self.handoff = CoordinatorHandoff(product.store, _CoordinatorClient(self.runtime))
                 await stack.enter_async_context(self.handoff.lifespan(self.coordinator_background))
             self.ready = True

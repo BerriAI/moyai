@@ -103,8 +103,6 @@ def product_service() -> ProductConnections:
     from .runtime import current
 
     product = current().product_connections
-    if product is None:
-        raise PermissionError("Canonical product connections are not configured.")
     return product
 
 

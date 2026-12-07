@@ -724,7 +724,7 @@ class ProductCatalogToolset(CatalogToolset):
         from .runtime import current
 
         service = current().product_connections
-        if service is None or not ctx.deps.grants or any(
+        if not ctx.deps.grants or any(
             not grant.policy.get("product") for grant in ctx.deps.grants
         ):
             raise PermissionError("Canonical product connections are required for schema reuse.")

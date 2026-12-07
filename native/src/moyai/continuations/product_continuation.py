@@ -109,7 +109,7 @@ class ProductContinuationService:
         self.runtime = runtime
         identity, history = runtime.product_identity, runtime.product_history
         self.workspace = workspace or ProductWorkspaceCompatibility(runtime)
-        if identity is None or history is None or not identity.schema:
+        if not identity.schema:
             raise ValueError("Existing-product continuation requires canonical identity/history.")
         self.identity, self.history = identity, history
         self.source_schema = identity.schema
@@ -538,8 +538,6 @@ class ProductContinuationService:
         await db.flush()
         if target_surface == "slack":
             slack = self.runtime.product_slack
-            if slack is None:
-                raise HTTPException(503, "Slack must be connected before continuing this conversation.")
             await slack.events.conversations.bind_history(db, target, source_id, actor, provenance)
         grants = await self.runtime.database.resolve_grants(
             db, actor.id, body.connections, shared_session=visibility == "shared", surface=target_surface,

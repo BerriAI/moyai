@@ -192,28 +192,18 @@ class SkillInvocations:
                     "description": skill.description, "scope": connection.name,
                     "reference": f"gateway-{connection.id}:{skill.name}", "icon": "sparkles",
                 } for skill in policy.gateway_discovery.skill_catalog)
-        # Gateway metadata is a bounded prefix; page canonical records directly
-        # instead of reading the user's entire library on every picker request.
-        if catalog is not None:
-            grant = getattr(user, "product_grant", None)
-            if grant is None:
-                raise HTTPException(403, "Refresh your sign-in before selecting a skill.")
-            prefix = rows[offset:offset + limit]
-            available = limit - len(prefix)
-            page = await catalog.listing(
-                grant, shared=shared, offset=max(0, offset - len(rows)), limit=max(1, available),
-            )
-            has_more = (len(rows) > offset + limit or bool(page["skills"]) or page["has_more"]) if not available else page["has_more"]
-            return {
-                **page, "skills": prefix + (page["skills"] if available else []),
-                "has_more": has_more, "next_offset": offset + limit if has_more else None,
-            }
-        rows.extend(await self.native_rows(user.id, shared))
+        grant = getattr(user, "product_grant", None)
+        if grant is None:
+            raise HTTPException(403, "Refresh your sign-in before selecting a skill.")
+        prefix = rows[offset:offset + limit]
+        available = limit - len(prefix)
+        page = await catalog.listing(
+            grant, shared=shared, offset=max(0, offset - len(rows)), limit=max(1, available),
+        )
+        has_more = (len(rows) > offset + limit or bool(page["skills"]) or page["has_more"]) if not available else page["has_more"]
         return {
-            "skills": [{key: row[key] for key in ("id", "name", "description", "scope", "reference", "icon")}
-                       for row in rows[offset:offset + limit]],
-            "has_more": len(rows) > offset + limit,
-            "next_offset": offset + limit if len(rows) > offset + limit else None,
+            **page, "skills": prefix + (page["skills"] if available else []),
+            "has_more": has_more, "next_offset": offset + limit if has_more else None,
         }
 
     async def resolve(
@@ -230,14 +220,13 @@ class SkillInvocations:
         if surface not in {"web", "slack"}:
             raise HTTPException(403, "Invoke skills in an authenticated web or Slack conversation.")
         if surface == "slack":
-            if visibility != "shared" or grant is None or self.runtime.product_identity is None:
+            if visibility != "shared" or grant is None:
                 raise HTTPException(403, "Slack skills require a verified requester in a shared conversation.")
             principal = await self.runtime.product_identity.require_current(grant)
             if principal.id != actor_id or principal.kind != "slack":
                 raise HTTPException(403, "The skill requester does not match the verified Slack identity.")
         shared = visibility != "private"
         catalog = self.runtime.product_skill_catalog
-        native = await self.native_rows(actor_id, shared) if catalog is None else []
         selected: dict[str, dict[str, Any]] = {}
         for name in names:
             if name.startswith("gateway-") and ":" in name:
@@ -256,7 +245,7 @@ class SkillInvocations:
                     raise HTTPException(404, "This hub skill is unavailable. Refresh the gateway connection.")
 
                 async def authorize(connection_id=connection_id, admitted=admitted) -> None:
-                    if grant is not None and self.runtime.product_identity is not None:
+                    if grant is not None:
                         await self.runtime.product_identity.require_current(grant)
                     async with self.runtime.database.sessions() as db:
                         fresh = await self.runtime.database.native_grants(
@@ -278,7 +267,7 @@ class SkillInvocations:
                     "reference": name, "name": metadata.name, "icon": "sparkles",
                     "instructions": files.pop("SKILL.md", ""), "supporting_files": files,
                 }
-            elif catalog is not None:
+            else:
                 if grant is None:
                     raise HTTPException(403, "Refresh your sign-in before invoking a skill.")
                 try:
@@ -290,15 +279,6 @@ class SkillInvocations:
                             "scoped name such as /org:team.",
                         ) from None
                     raise
-            else:
-                matches = [row for row in native if (row["reference"] if ":" in name else row["name"]) == name]
-                if len(matches) != 1:
-                    raise HTTPException(422, f"Cannot invoke /{name}. Choose an available, scoped skill from the / picker.")
-                row = matches[0]
-                content = row.get("content")
-                if content is None:
-                    content = self.runtime.security.unseal(row["encrypted"]).decode()
-                row = {**row, "instructions": content, "supporting_files": {}}
             selected[row["reference"]] = row
         return list(selected.values()), display_text(remaining)
 

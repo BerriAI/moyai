@@ -63,10 +63,9 @@ async def prepare_policy(
         raise HTTPException(409, "Background attention is unavailable on this installation.")
 
     async def authorize() -> None:
-        if runtime.product_identity is not None:
-            principal = await runtime.product_identity.require_request_current(request)
-            if not principal.individual:
-                raise HTTPException(403, "Sign in with your individual work account.")
+        principal = await runtime.product_identity.require_request_current(request)
+        if not principal.individual:
+            raise HTTPException(403, "Sign in with your individual work account.")
         fresh_user = await runtime.database.user(user.id)
         if not fresh_user.enabled or fresh_user.auth_version != user.auth_version:
             raise HTTPException(401, "Your account changed. Sign in again.")

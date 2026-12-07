@@ -54,8 +54,6 @@ async def selection(
     runtime: Runtime, user: User, session: Session, context: ExecutionContext,
 ) -> ReviewSelection | None:
     service = runtime.product_connections
-    if service is None:
-        return None
     product_grant = getattr(user, "product_grant", None)
     product = getattr(service, "product", None)
     if product is not None:
@@ -126,8 +124,6 @@ class GitLabReviews:
             raise PermissionError(ERROR)
         if expected.product_grant is not None:
             product = self.runtime.product_connections
-            if product is None:
-                raise PermissionError(ERROR)
             await product.product.identity.require_current(expected.product_grant)
             cast(Any, user).product_grant = expected.product_grant
         async with self.runtime.database.sessions() as db:
@@ -159,7 +155,7 @@ class GitLabReviews:
 
         selected = scope.gitlab
         service = self.runtime.product_connections
-        if selected is None or service is None:
+        if selected is None:
             return Result(error=ERROR)
         try:
             await self.check(selected)

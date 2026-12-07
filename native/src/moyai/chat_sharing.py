@@ -89,12 +89,11 @@ async def sharing(runtime: Runtime, db: AsyncSession, chat: Session, actor: User
                              .order_by(User.display_name, User.id))).all()
     for user, member in rows:
         members.append(ChatMember.model_validate({**person(user), "role": member.role, "revision": member.revision}))
-    if runtime.product_identity is not None:
-        profiles = await runtime.product_identity.account_profiles(db, [m.id for m in members])
-        for member in members:
-            profile = profiles.get(member.id)
-            if profile:
-                member.name, member.username = profile.name, profile.email or member.id
+    profiles = await runtime.product_identity.account_profiles(db, [m.id for m in members])
+    for member in members:
+        profile = profiles.get(member.id)
+        if profile:
+            member.name, member.username = profile.name, profile.email or member.id
     return ChatSharing(members=members, role=next(m.role for m in members if m.id == actor.id))
 
 
@@ -121,9 +120,7 @@ def routes(runtime: Runtime, actor) -> APIRouter:
                 return []
             identity = runtime.product_identity
             match = User.id == query
-            if identity is None:
-                match |= User.display_name.icontains(query, autoescape=True) | User.username.icontains(query, autoescape=True)
-            elif "@" in query:
+            if "@" in query:
                 recipient = await identity.individual_recipient(db, email=query)
                 if recipient is not None:
                     match |= User.id == recipient.id
@@ -138,7 +135,7 @@ def routes(runtime: Runtime, actor) -> APIRouter:
             result = []
             for candidate, revision in rows:
                 profile = profiles.get(candidate.id)
-                if identity is not None and profile is None:
+                if profile is None:
                     continue
                 result.append(ChatCandidate(id=candidate.id, name=profile.name if profile else candidate.display_name,
                     username=(profile.email or candidate.id) if profile else candidate.username, revision=revision or 0))

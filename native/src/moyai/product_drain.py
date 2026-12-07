@@ -65,7 +65,7 @@ class ProductDrainService:
     @classmethod
     def from_runtime(cls, runtime: Runtime) -> ProductDrainService:
         product, config = runtime.product, runtime.product_config
-        if product is None or config is None or config.role == "standalone":
+        if config.role == "standalone":
             raise ProductDrainError("Maintenance control requires a distributed product role.")
         return cls(
             sessions=lambda: runtime.database.sessions, authority=lambda: product.authority,

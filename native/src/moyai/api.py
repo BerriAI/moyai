@@ -99,7 +99,6 @@ from .runtime import Runtime
 from .session_reads import SessionReads
 from .sidebar import folders_for, lock_sidebar
 from .sidebar import routes as sidebar_routes
-from .slack import routes as slack_routes
 from .worker import dispatcher, reconcile_workflows
 from .workspace import routes as workspace_routes
 from .workspace_features import FeatureName, require_feature, workspace_features
@@ -222,10 +221,7 @@ def create_app(runtime: Runtime, *, run_dispatcher: bool = True) -> FastAPI:
     app.state.runtime = runtime
     if tracing := runtime.configure_tracing():
         tracing.instrument_app(app)
-    if runtime.product_slack is not None:
-        app.include_router(runtime.product_slack.routes())
-    else:
-        app.include_router(slack_routes(runtime))
+    app.include_router(runtime.product_slack.routes())
 
     @app.exception_handler(RequestValidationError)
     async def safe_validation(_request: Request, error: RequestValidationError):
@@ -262,8 +258,6 @@ def create_app(runtime: Runtime, *, run_dispatcher: bool = True) -> FastAPI:
 
     async def prefetch_request_audience(request: Request, user: User) -> None:
         """HTTP mutations must not discover provider work after taking write locks."""
-        if runtime.product_slack is None:
-            return
         session_id = request.path_params.get("session_id")
         if session_id is None:
             turn_id = request.path_params.get("turn_id")
@@ -277,9 +271,7 @@ def create_app(runtime: Runtime, *, run_dispatcher: bool = True) -> FastAPI:
             await runtime.database.prefetch_session_audiences(
                 user, [session_id], deleted=request.url.path.endswith("/restore"),
             )
-
-    if runtime.product_slack is not None:
-        app.include_router(runtime.product_slack.web.routes(actor))
+    app.include_router(runtime.product_slack.web.routes(actor))
 
     # UUID matching keeps this route distinct from the canonical provider check
     # registered below, while OpenAPI retains the ordinary connection_id path.
@@ -368,28 +360,21 @@ def create_app(runtime: Runtime, *, run_dispatcher: bool = True) -> FastAPI:
     from .product_auth import routes as product_auth_routes
     app.include_router(product_auth_routes(runtime, actor))
     app.include_router(gateway_login.routes(runtime, enabled=gateway_sign_in))
-    if runtime.product_connections is not None:
-        from .product_connections import routes as product_connection_routes
-        app.include_router(product_connection_routes(runtime.product_connections, runtime=runtime))
-    if runtime.product_secrets is not None:
-        app.include_router(runtime.product_secrets.routes())
-    if runtime.product_inference is not None:
-        from .product_inference_routes import product_inference_routes
-        app.include_router(product_inference_routes(runtime.product_inference))
-        from .guest_routes import guest_routes
-        app.include_router(guest_routes(runtime))
-    if runtime.product_memory is not None:
-        from .product_memory import routes as product_memory_routes
-        app.include_router(product_memory_routes(runtime.product_memory))
-    if runtime.product_skill_catalog is not None:
-        from .product_skill_catalog import routes as product_skill_routes
-        app.include_router(product_skill_routes(runtime.product_skill_catalog))
-    if runtime.product_skill_learning is not None:
-        from .product_skill_learning import routes as skill_learning_routes
-        app.include_router(skill_learning_routes(runtime.product_skill_learning))
-    if runtime.product_billing is not None:
-        from .billing.product_billing_routes import routes as product_billing_routes
-        app.include_router(product_billing_routes(runtime.product_billing, runtime=runtime))
+    from .product_connections import routes as product_connection_routes
+    app.include_router(product_connection_routes(runtime.product_connections, runtime=runtime))
+    app.include_router(runtime.product_secrets.routes())
+    from .product_inference_routes import product_inference_routes
+    app.include_router(product_inference_routes(runtime.product_inference))
+    from .guest_routes import guest_routes
+    app.include_router(guest_routes(runtime))
+    from .product_memory import routes as product_memory_routes
+    app.include_router(product_memory_routes(runtime.product_memory))
+    from .product_skill_catalog import routes as product_skill_routes
+    app.include_router(product_skill_routes(runtime.product_skill_catalog))
+    from .product_skill_learning import routes as skill_learning_routes
+    app.include_router(skill_learning_routes(runtime.product_skill_learning))
+    from .billing.product_billing_routes import routes as product_billing_routes
+    app.include_router(product_billing_routes(runtime.product_billing, runtime=runtime))
     if runtime.product_automations is not None:
         from .automations.product_automations import routes as product_automation_routes
         from .dot_calendar_watch import routes as calendar_watch_routes
@@ -475,8 +460,7 @@ def create_app(runtime: Runtime, *, run_dispatcher: bool = True) -> FastAPI:
         else:
             response = await call_next(request)
         if (
-            runtime.product_identity is not None
-            and getattr(request.state, "product_identity_grant", None) is not None
+            getattr(request.state, "product_identity_grant", None) is not None
             and response.status_code < 400
         ):
             try:
@@ -875,11 +859,9 @@ def create_app(runtime: Runtime, *, run_dispatcher: bool = True) -> FastAPI:
                 return TurnView.model_validate(turn_view(reviewed))
         resumed_actor = await answer_actor(runtime, user, turn)
         async with runtime.database.sessions() as db:
-            calls, approvals = {}, {}
-            if runtime.product_secrets is not None:
-                from .product_slack_controls import stored_replies
-                calls, approvals = await stored_replies(runtime, db, turn)
-                calls.update(await runtime.product_secrets.execution.resolved_calls(db, turn, resumed_actor))
+            from .product_slack_controls import stored_replies
+            calls, approvals = await stored_replies(runtime, db, turn)
+            calls.update(await runtime.product_secrets.execution.resolved_calls(db, turn, resumed_actor))
             if collaborative:
                 approvals.update(await shared_tool_reviews.decisions(runtime.database, db, turn))
             questions = {call.tool_call_id: call for call in pending.calls}
@@ -1000,19 +982,15 @@ def create_app(runtime: Runtime, *, run_dispatcher: bool = True) -> FastAPI:
         elif shared:
             async with runtime.database.sessions() as db:
                 personal_mcp = (await policy(db)).includes_tool_access
-        if runtime.product_connections is not None:
-            canonical = [ConnectionView.model_validate(item) for item in await runtime.product_connections.catalog(
-                tool_actor, shared_session=shared, surface=surface,
-            )]
-        else:
-            canonical = []
+        canonical = [ConnectionView.model_validate(item) for item in await runtime.product_connections.catalog(
+            tool_actor, shared_session=shared, surface=surface,
+        )]
         async with runtime.database.sessions() as db:
             query = select(Connection).where(
                 (Connection.owner_id == tool_actor) | Connection.shared.is_(True)
             )
-            if runtime.product_connections is not None:
-                from .personal_oauth import native_connections
-                query = query.where(native_connections())
+            from .personal_oauth import native_connections
+            query = query.where(native_connections())
             rows = await db.scalars(query.order_by(Connection.id))
             result = canonical + [
                 ConnectionView.model_validate(connection_view(row)) for row in rows if not shared or row.shared or (personal_mcp and row.kind == "mcp")
@@ -1038,7 +1016,7 @@ def create_app(runtime: Runtime, *, run_dispatcher: bool = True) -> FastAPI:
         from .connection_attention import view as attention_view
         from .connection_attention_discovery import prepare_policy
 
-        if runtime.product_connections is not None and body.kind not in {"mcp", "litellm"}:
+        if body.kind not in {"mcp", "litellm"}:
             raise HTTPException(409, "Manage the existing product accounts in Connections.")
         if body.shared and user.role != "admin":
             raise HTTPException(403, "Only administrators can publish a shared connection.")
@@ -1089,7 +1067,7 @@ def create_app(runtime: Runtime, *, run_dispatcher: bool = True) -> FastAPI:
         from .connection_attention import view as attention_view
         from .connection_attention_discovery import prepare_policy
 
-        if runtime.product_connections is not None and body.kind not in {"mcp", "litellm"}:
+        if body.kind not in {"mcp", "litellm"}:
             raise HTTPException(409, "Manage the existing product accounts in Connections.")
         async with runtime.database.sessions() as db:
             row = await db.get(Connection, connection_id)
@@ -1099,7 +1077,7 @@ def create_app(runtime: Runtime, *, run_dispatcher: bool = True) -> FastAPI:
             previous = ConnectionPolicy.model_validate_json(row.policy)
             if previous.oauth:
                 raise HTTPException(409, "Manage this account through personal Connect and Disconnect.")
-            if runtime.product_connections is not None and row.kind not in {"mcp", "litellm"}:
+            if row.kind not in {"mcp", "litellm"}:
                 raise HTTPException(409, "Manage the existing product accounts in Connections.")
             if body.kind != row.kind:
                 raise HTTPException(422, "Create a new connection to change its service.")
