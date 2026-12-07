@@ -28,6 +28,17 @@ async def original_requester(database: Database, db: AsyncSession, user: User, t
         own = await identity.personal_memory_owner(db, turn.actor_id) == caller.id
     if not own:
         raise HTTPException(403, "Only the original requester or their currently verified linked sign-in may answer.")
+    return await bound_requester(database, db, turn)
+
+
+async def bound_requester(database: Database, db: AsyncSession, turn: Turn) -> User:
+    """Recover the admitted principal after the caller authorizes the review."""
+    if not database.product_authority_enabled:
+        actor = await db.get(User, turn.actor_id)
+        if actor is None or not actor.enabled:
+            raise HTTPException(403, "The original requester is unavailable.")
+        return actor
+    identity = database._identity()
     original = await identity.authorize_admission(db, await database._saved_product_grant(db, turn))
     actor = await db.get(User, turn.actor_id)
     if actor is None or not actor.enabled or actor.auth_version != original.native_auth_version:

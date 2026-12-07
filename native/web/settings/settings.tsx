@@ -1384,24 +1384,27 @@ function WorkspaceAdminPage() {
   const [draft, setDraft] = useState<BillingPolicyEdit["mode"] | null>(null)
   const [saved, setSaved] = useState(false)
   return <LoadState resource={resource}>{policy => <section className="ns-billing-settings">
-    <div className="ns-billing-payer"><label htmlFor="workspace-payer">Who pays for model usage?</label>
-      <Choice id="workspace-payer" label="Who pays for model usage?" value={draft ?? policy.mode ?? ""}
-        options={[{ value: "message_sender", label: "Message sender" }, { value: "session_creator", label: "Session creator" }]}
+    <div className="ns-section-heading"><h2>Spend attribution and tool access</h2></div>
+    <div className="ns-billing-payer"><label htmlFor="workspace-payer">Shared chat ownership</label>
+      <Choice id="workspace-payer" label="Shared chat ownership" value={draft ?? (policy.includes_tool_access ? policy.mode : null) ?? ""}
+        options={[{ value: "session_creator", label: "Session creator owned" }, { value: "message_sender", label: "User specific" }]}
         disabled={mutation.busy || resource.loading} onChange={value => {
           if (value === "message_sender" || value === "session_creator") { setDraft(value); setSaved(false) }
         }} />
-      <p className="ns-field-hint">Applies to new messages in chats and bots across the workspace. For bots, the session creator is the bot creator.</p>
-      {policy.mode === null && <p className="ns-field-hint">Currently, message senders pay for chats and bot creators pay for bots.</p>}
+      <p className="ns-field-hint"><strong>Session creator owned.</strong> The creator pays for every message. Contributors use the creator’s eligible tools, and the creator reviews tool approvals.</p>
+      <p className="ns-field-hint"><strong>User specific.</strong> Each sender pays for their messages and uses their own eligible tools. Any contributor with access to the requested tool on the same connection can approve it.</p>
+      <p className="ns-field-hint">Applies to new messages. Tool ownership applies to shared web chats. The spend setting also applies to bots, where the bot creator is the session creator.</p>
+      {!policy.includes_tool_access && <p className="ns-field-hint">Current billing uses {policy.mode === "session_creator" ? "the session creator" : policy.mode === "message_sender" ? "the message sender" : "the message sender for chats and the creator for bots"}. Select an ownership mode to apply it to tools.</p>}
     </div>
-    <div className="ns-actions"><Button disabled={!draft || draft === policy.mode || mutation.busy || resource.loading} onClick={() => {
+    <div className="ns-actions"><Button disabled={!draft || (draft === policy.mode && policy.includes_tool_access) || mutation.busy || resource.loading} onClick={() => {
       if (!draft) return
       void mutation.run(async () => {
-        try { await updateWorkspaceBillingPolicy({ body: { mode: draft, revision: policy.revision } }) }
+        try { await updateWorkspaceBillingPolicy({ body: { mode: draft, revision: policy.revision, include_tool_access: true } }) }
         catch (error) { if (error instanceof ApiError && error.status === 409) resource.refresh(); throw error }
       }, () => { setDraft(null); setSaved(true); resource.refresh() })
     }}>Save changes</Button></div>
     {mutation.error && <p className="ns-error" role="alert">{mutation.error}</p>}
-    {saved && <p className="ns-notice" role="status">Workspace billing setting saved.</p>}
+    {saved && <p className="ns-notice" role="status">Shared chat ownership saved.</p>}
   </section>}</LoadState>
 }
 

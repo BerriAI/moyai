@@ -3899,6 +3899,11 @@
       "BillingPolicyEdit": {
         "additionalProperties": false,
         "properties": {
+          "include_tool_access": {
+            "default": false,
+            "title": "Include Tool Access",
+            "type": "boolean"
+          },
           "mode": {
             "enum": [
               "message_sender",
@@ -3922,6 +3927,10 @@
       },
       "BillingPolicyView": {
         "properties": {
+          "includes_tool_access": {
+            "title": "Includes Tool Access",
+            "type": "boolean"
+          },
           "mode": {
             "anyOf": [
               {
@@ -3943,6 +3952,7 @@
           }
         },
         "required": [
+          "includes_tool_access",
           "mode",
           "revision"
         ],

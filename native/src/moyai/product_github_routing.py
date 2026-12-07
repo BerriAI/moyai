@@ -211,7 +211,7 @@ class RoutedGitHubToolset(AbstractToolset[RunScope]):
         grant = await resolve_grant(self.service, self.scope, self.grants, target, operation, writing=writing)
         policy = ConnectionPolicy.model_validate(grant.policy)
         if policy.needs_approval(approval_requirement(original.tool_def)) and not ctx.tool_call_approved:
-            raise ApprovalRequired
+            raise ApprovalRequired(metadata={"moyai_connection_id": grant.id})
         arguments = (
             {key: value for key, value in tool_args.items() if key not in {"repository", "repository_id"}}
             if operation in SEARCHES else tool_args

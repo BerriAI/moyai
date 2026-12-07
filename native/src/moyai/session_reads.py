@@ -82,7 +82,7 @@ class SessionReads:
                 # execution advanced while the source audience was checked.
                 await db.refresh(row, ["status", "active_turn", "conversation"])
         turn_columns = load_only(
-            Turn.id, Turn.session_id, Turn.actor_id, Turn.billing_payer_id, Turn.model, Turn.status, Turn.mode,
+            Turn.id, Turn.session_id, Turn.actor_id, Turn.billing_payer_id, Turn.tool_ownership, Turn.model, Turn.status, Turn.mode,
             Turn.parent_turn, Turn.enqueue_id, Turn.connections, Turn.accepted_at, Turn.usage,
             Turn.error, Turn.created_at, Turn.finished_at,
         )
@@ -187,10 +187,25 @@ class SessionReads:
         if row.status == "waiting" and row.conversation and active_turn is not None:
             # Requester-link checks take their own transaction. Do not hold a
             # native connection while awaiting them (including one-slot pools).
-            result["can_answer"] = result["session"].get("chat_role") != "viewer" and await can_answer(runtime, user, active_turn)
+            from . import shared_tool_reviews
+            pending = ConversationTypeAdapter.validate_json(runtime.security.unseal(row.conversation)).deferred_tool_requests
+            contributor = result["session"].get("chat_role") != "viewer"
+            collaborative = shared_tool_reviews.reviewable(row, active_turn, pending)
+            if contributor and collaborative and pending is not None:
+                async with runtime.database.sessions() as db:
+                    current = await db.get_one(Turn, active_turn.id)
+                    try:
+                        pending = await shared_tool_reviews.visible_requests(runtime.database, db, row, current, user,
+                            pending, await shared_tool_reviews.decisions(runtime.database, db, current))
+                    except HTTPException as error:
+                        if error.status_code not in {401, 403, 404}:
+                            raise
+                        pending = None
+                result["can_answer"] = pending is not None
+            else:
+                result["can_answer"] = contributor and await can_answer(runtime, user, active_turn)
             if result["can_answer"]:
-                conversation = ConversationTypeAdapter.validate_json(runtime.security.unseal(row.conversation))
-                result["pending"] = TypeAdapter(Any).dump_python(conversation.deferred_tool_requests, mode="json")
+                result["pending"] = TypeAdapter(Any).dump_python(pending, mode="json")
                 if row.surface == "bot" and runtime.product_automations is not None:
                     from .automations.automation_approvals import present_bot_approvals
                     result["pending"] = await present_bot_approvals(
@@ -199,7 +214,7 @@ class SessionReads:
                     )
                 result["can_reply_with_text"] = (
                     (row.surface != "bot" or result["bot"].can_send)
-                    and can_reply_with_text(conversation.deferred_tool_requests)
+                    and can_reply_with_text(pending) and not collaborative
                 )
                 async with runtime.database.sessions() as db:
                     deadline = await db.scalar(select(Event).where(

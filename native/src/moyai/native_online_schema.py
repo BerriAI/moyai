@@ -1055,6 +1055,11 @@ def _workspace_features(metadata: MetaData, schema: str) -> None:
           Column("name", String(32), primary_key=True), Column("enabled", Boolean, nullable=False), schema=schema)
 
 
+def _shared_tool_ownership(metadata: MetaData, schema: str) -> None:
+    metadata.tables[f"{schema}.moyai_turns"].append_column(Column("tool_ownership", String(20), nullable=True))
+    metadata.tables[f"{schema}.moyai_workspace_billing_policy"].append_column(Column("includes_tool_access", Boolean, nullable=True))
+
+
 EXPANSIONS = (
     Expansion(FROM_VERSION, TO_VERSION, ADDED, (), _goal_tables),
     Expansion(TO_VERSION, AUTOMATION_CHAT_VERSION, frozenset({"moyai_product_automation_turns"}), (),
@@ -1157,6 +1162,9 @@ EXPANSIONS = (
               (("moyai_turns", "billing_payer_id"), ("moyai_turns", "billing_payer_version")), _billing_policy),
     Expansion(BILLING_POLICY_VERSION, WORKSPACE_FEATURES_VERSION, frozenset({"moyai_workspace_features"}), (),
               _workspace_features),
+    Expansion(WORKSPACE_FEATURES_VERSION, "2026-12-07-shared-tool-ownership-v66", frozenset(),
+              (("moyai_turns", "tool_ownership"), ("moyai_workspace_billing_policy", "includes_tool_access")),
+              _shared_tool_ownership),
 )
 
 

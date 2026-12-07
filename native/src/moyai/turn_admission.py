@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from fastapi import HTTPException
@@ -22,7 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from . import chat_sharing
 from .automations.product_automation_models import ProductAutomationTurn
-from .billing.workspace_policy import bind_payer
+from .billing.workspace_policy import bind_payer, require_tool_owner, shared_web_chat
 from .bot_execution import AdmittedBotInput
 from .contracts import ExecutionContext, NewMessage, PreparedTurn, RunScope
 from .delegation_authority import DelegatedAuthority, saved_authority
@@ -37,6 +38,24 @@ if TYPE_CHECKING:
 class TurnAdmission:
     def __init__(self, database: Database):
         self.database = database
+
+    async def workspace_matches(self, db: AsyncSession, session: Session, scope: RunScope) -> bool:
+        if not session.workspace or session.workspace_scope == scope.workspace_key:
+            return True
+        if scope.tool_ownership is None or not shared_web_chat(session):
+            return False
+        # An existing computer may still carry the pre-policy key. Verify its
+        # original binding before discounting broker-only MCP connections.
+        if replace(scope, tool_ownership=None).workspace_key == session.workspace_scope:
+            return True
+        saved = await db.scalar(select(Turn.preparation).where(
+            Turn.session_id == session.id, Turn.preparation.is_not(None),
+        ).order_by(Turn.created_at.desc(), Turn.id.desc()).limit(1))
+        if saved is None:
+            return False
+        previous = TypeAdapter(PreparedTurn).validate_json(self.database.security.unseal(saved)).scope
+        return (previous.session_id == session.id and previous.workspace_key == session.workspace_scope
+                and replace(previous, tool_ownership=scope.tool_ownership).workspace_key == scope.workspace_key)
 
     async def submit(
         self, actor: User, session_id: str, body: NewMessage, *, db: AsyncSession | None = None,
@@ -186,18 +205,31 @@ class TurnAdmission:
                 ]))
             if responsibility_generated and selections:
                 raise PermissionError("Responsibility reviews cannot select connected accounts.")
+            turn_id = new_id()
+            turn = Turn(
+                id=turn_id, session_id=session_id, actor_id=actor.id,
+                request_key=body.request_key, request_fingerprint=fingerprint,
+                prompt=self.database.security.seal(body.prompt),
+                model=model, mode=body.mode,
+                workflow_id=f"moyai-turn-{turn_id}",
+            )
+            await bind_payer(self.database, transaction, turn, session, bot=bot_input,
+                             origin=billing_origin or (bot_input.parent if bot_input else None),
+                             interactive=not (swarm_generated or automation_generated or responsibility_generated or delegated_authority))
             grants = bot_input.grants if bot_input is not None else await self.database.resolve_grants(
-                transaction, actor.id, selections, shared_session=context.visibility == "shared",
+                transaction, turn.tool_actor_id, selections, shared_session=context.visibility == "shared",
+                personal_mcp=turn.tool_ownership is not None,
                 surface=context.surface,
             )
             if delegated_authority is not None and grants != delegated_authority.grants:
                 raise PermissionError("Connection access changed before delegation.")
             selected_ids = [grant.id for grant in grants]
+            turn.connections = json.dumps(selected_ids)
             proposed = RunScope(
                 session.id, "", actor.id, model, grants, session.visibility, session.surface,
-                bot=bot_input.authority if bot_input is not None else None,
+                bot=bot_input.authority if bot_input is not None else None, tool_ownership=turn.tool_ownership,
             )
-            if session.workspace and session.workspace_scope != proposed.workspace_key:
+            if not await self.workspace_matches(transaction, session, proposed):
                 raise HTTPException(
                     409, "Select this computer's original account context, "
                     "or start a new conversation for the changed accounts."
@@ -224,16 +256,6 @@ class TurnAdmission:
                         text_results(pending, body.prompt), fingerprint,
                         received_at=received_at, admitted_at=admitted_at, transaction=transaction, reply=body,
                     )
-            turn_id = new_id()
-            turn = Turn(
-                id=turn_id, session_id=session_id, actor_id=actor.id,
-                request_key=body.request_key, request_fingerprint=fingerprint,
-                prompt=self.database.security.seal(body.prompt),
-                model=model, mode=body.mode, connections=json.dumps(selected_ids),
-                workflow_id=f"moyai-turn-{turn_id}",
-            )
-            await bind_payer(self.database, transaction, turn, session, bot=bot_input,
-                             origin=billing_origin or (bot_input.parent if bot_input else None))
             if body.mode == "asap" and session.active_turn and not automation_generated and bot_input is None:
                 active = await transaction.get(Turn, session.active_turn)
                 same_authority = True
@@ -351,8 +373,10 @@ class TurnAdmission:
                 raise PermissionError("This turn is no longer authorized to execute.")
             context = await self.database.execution_context(db, session, turn_id=turn.id)
             bot = await self.database.bot_execution.authorize(db, turn)
+            await require_tool_owner(self.database, db, turn)
             grants = bot[1] if bot is not None else await self.database.resolve_grants(
-                db, actor.id, json.loads(turn.connections), shared_session=context.visibility == "shared",
+                db, turn.tool_actor_id, json.loads(turn.connections), shared_session=context.visibility == "shared",
+                personal_mcp=turn.tool_ownership is not None,
                 surface=context.surface,
             )
             from .bot_execution_models import BotInputReceipt, BotSession
@@ -365,7 +389,7 @@ class TurnAdmission:
             scope = RunScope(
                 session.id, turn.id, actor.id, turn.model, grants, session.visibility,
                 "automation" if context.surface == "automation" else session.surface,
-                product_grant=product_grant, billing_payer_id=turn.billing_payer_id,
+                product_grant=product_grant, billing_payer_id=turn.billing_payer_id, tool_ownership=turn.tool_ownership,
                 swarm_id=member.mission_id if member else None,
                 swarm_name=member.name if member else None,
                 delegation_depth=delegation.depth if delegation else 0,
@@ -398,11 +422,13 @@ class TurnAdmission:
                 grants = scope.grants = inherited
             if context.surface == "slack" and grants and self.database.product_connections is None:
                 raise PermissionError("Connected accounts are not enabled for Slack delivery.")
-            if session.workspace and session.workspace_scope != scope.workspace_key:
+            if not await self.workspace_matches(db, session, scope):
                 raise PermissionError(
                     "This computer belongs to a different account context. "
                     "Start a new conversation for the changed account selection."
                 )
+            if session.workspace and scope.tool_ownership is not None:
+                session.workspace_scope = scope.workspace_key
             if turn.preparation:
                 prepared = TypeAdapter(PreparedTurn).validate_json(self.database.security.unseal(turn.preparation))
                 await self.database.bot_execution.authorize(db, turn, scope=prepared.scope)

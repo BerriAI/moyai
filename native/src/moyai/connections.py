@@ -111,6 +111,7 @@ def product_service() -> ProductConnections:
 class GitHubAllowed(BaseModel):
     kind: Literal["allowed"] = "allowed"
     requires_approval: bool
+    connection_id: str | None = None
 
 
 class GitHubRefused(BaseModel):
@@ -132,7 +133,7 @@ class ConnectionTools(Toolset[RunScope]):
         except ToolFailed as error:
             return GitHubRefused(message=str(error))
         policy = ConnectionPolicy.model_validate(grant.policy)
-        return GitHubAllowed(requires_approval=policy.needs_approval(requirement))
+        return GitHubAllowed(requires_approval=policy.needs_approval(requirement), connection_id=grant.id)
 
     async def after_tool_validate(
         self, ctx: RunContext[RunScope], *, call: ToolCallPart,
@@ -153,9 +154,9 @@ class ConnectionTools(Toolset[RunScope]):
         match decision:
             case GitHubRefused(message=message):
                 raise ToolFailed(message)
-            case GitHubAllowed(requires_approval=required):
+            case GitHubAllowed(requires_approval=required, connection_id=connection_id):
                 if required and not ctx.tool_call_approved:
-                    raise ApprovalRequired
+                    raise ApprovalRequired(metadata={"moyai_connection_id": connection_id})
             case _:
                 assert_never(decision)
         return args

@@ -65,6 +65,7 @@ from moyai.product_schema import (
     RECOVERY_RESULTS_SCHEMA_VERSION,
     RESPONSIBILITY_SCHEMA_VERSION,
     RESPONSIBILITY_WORKFLOW_SCHEMA_VERSION,
+    SHARED_TOOL_OWNERSHIP_VERSION,
     SKILL_LEARNING_SCHEMA_VERSION,
     SLACK_APPS_SCHEMA_VERSION,
     SLACK_WEB_SCHEMA_VERSION,
@@ -166,12 +167,12 @@ async def test_private_automation_expansion_preserves_existing_shared_turns_and_
         session = Session(owner_id=user.id, model="test")
         db.add(session)
         await db.flush()
-        turn = Turn(session_id=session.id, actor_id=user.id, request_key="before-private",
-                    request_fingerprint="a" * 64, prompt="Old shared schedule", model="test",
-                    workflow_id="old-shared-schedule")
-        db.add(turn)
-        await db.flush()
-        turn_id = turn.id
+        # A historical writer only sends the columns present in that release.
+        turn_id = await db.scalar(Turn.__table__.insert().values(
+            session_id=session.id, actor_id=user.id, request_key="before-private",
+            request_fingerprint="a" * 64, prompt="Old shared schedule", model="test",
+            workflow_id="old-shared-schedule",
+        ).returning(Turn.id))
         await db.execute(text(
             f'INSERT INTO "{product.schema}".moyai_product_automation_turns (turn_id,origin_turn_id) VALUES (:id,:id)'
         ), {"id": turn_id})
@@ -185,6 +186,8 @@ async def test_private_automation_expansion_preserves_existing_shared_turns_and_
         assert apply(connection, value, guard=lambda _: None)["status"] == "already_applied"
         assert set(original) <= set(connection.execute(sql.SQL("SELECT * FROM {}").format(receipts)).fetchall())
     await verify_product_schema(product.source, schema=product.schema, version=PRIVATE_AUTOMATION_SCHEMA_VERSION)
+    # Exercise today's runtime reader against the fully upgraded database.
+    await migrate_product_schema(product.source, schema=product.schema, source_schema="moyai")
     async with product.database.sessions() as db:
         provenance = await db.get(ProductAutomationTurn, turn_id)
         assert provenance.visibility is None and provenance.origin_turn_id == turn_id
@@ -253,6 +256,7 @@ async def test_slack_web_expansion_preserves_existing_receipts(product_database)
     (GATEWAY_LOGIN_SCHEMA_VERSION, GUEST_NAMESPACE_SCHEMA_VERSION),
     (GUEST_NAMESPACE_SCHEMA_VERSION, BILLING_POLICY_SCHEMA_VERSION),
     (BILLING_POLICY_SCHEMA_VERSION, WORKSPACE_FEATURES_SCHEMA_VERSION),
+    (WORKSPACE_FEATURES_SCHEMA_VERSION, SHARED_TOOL_OWNERSHIP_VERSION),
 ])
 async def test_latest_expansions_match_runtime_and_preserve_receipts(product_database, before, target):
     product = product_database
@@ -302,16 +306,14 @@ async def test_dot_sync_probe_preserves_legacy_discovery_rows_and_encrypted_plan
         db.add_all([session, binding])
         await db.flush()
         for index in range(3):
-            turn = Turn(
+            turn_id = await db.scalar(Turn.__table__.insert().values(
                 session_id=session.id, actor_id=user.id, request_key=f"legacy-probe-{index}",
                 request_fingerprint="c" * 64, prompt="synthetic", model="test",
                 workflow_id=f"legacy-probe-{index}",
-            )
-            db.add(turn)
-            await db.flush()
-            turn_ids.append(turn.id)
+            ).returning(Turn.id))
+            turn_ids.append(turn_id)
             db.add(DotAttentionTurn(
-                turn_id=turn.id, automation_id=binding.id, generation=1,
+                turn_id=turn_id, automation_id=binding.id, generation=1,
                 destination_session_id=session.id, grants_key="d" * 64,
             ))
             await db.flush()
@@ -320,7 +322,7 @@ async def test_dot_sync_probe_preserves_legacy_discovery_rows_and_encrypted_plan
                 await db.execute(text(
                     f'INSERT INTO "{product.schema}".moyai_dot_discovery_turns (turn_id,snapshot,sources) '
                     "VALUES (:id,:snapshot,:sources)"
-                ), {"id": turn.id, "snapshot": snapshot if index == 0 else None, "sources": sources})
+                ), {"id": turn_id, "snapshot": snapshot if index == 0 else None, "sources": sources})
 
     value = plan(
         "moyai", product.schema, "dot-sync-probe-test",
