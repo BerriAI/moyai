@@ -10,7 +10,8 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { ApiError, csrfToken } from "../api"
-import { getWorkspaceBillingPolicy, updateWorkspaceBillingPolicy, type BillingPolicyEdit } from "../generated/api"
+import { useWorkspaceFeatures } from "../workspace-features"
+import { updateWorkspaceFeature, type WorkspaceFeatures, getWorkspaceBillingPolicy, updateWorkspaceBillingPolicy, type BillingPolicyEdit } from "../generated/api"
 import { getGatewayDefaults, checkConnection, createConnection, listConnections, listSessions, updateConnection, type ConnectionInputWritable, type ConnectionPolicy, type ConnectionView } from "../generated/api"
 import { AnalyticsPage } from "../analytics/analytics"
 import { ProductAutomationsPage } from "../automations/product-automations"
@@ -47,7 +48,7 @@ import { listHistorySessions, type HistorySessionList, type SourcedHistorySessio
 import "./settings.css"
 
 type SettingsUser = { id: string; name: string; role: string; individual?: boolean }
-type SettingsPageProps = { user: SettingsUser; page: string; productMode?: "standalone" | "existing"; onNavigate: (page: string) => void; onBack: () => void; onStartPrivateChat: () => void; sidebarCollapsed: boolean; onToggleSidebar: () => void; onPreferences: (preferences: GeneralPreferences) => void }
+type SettingsPageProps = { onFeatures: (features: WorkspaceFeatures) => void; user: SettingsUser; page: string; productMode?: "standalone" | "existing"; onNavigate: (page: string) => void; onBack: () => void; onStartPrivateChat: () => void; sidebarCollapsed: boolean; onToggleSidebar: () => void; onPreferences: (preferences: GeneralPreferences) => void }
 type Capabilities = { read?: boolean; create?: boolean; update?: boolean; delete?: boolean; roles?: boolean; preferences?: boolean; review?: boolean; reason?: string; runtime_available?: boolean; shared?: boolean; run?: boolean; agent_access?: boolean }
 type Collection = { capabilities?: Capabilities; reason?: string }
 type CredentialDraft = {
@@ -770,6 +771,7 @@ export function ProductConnectionRows({ connections, admin, onManage, onConnect,
   </article>)}</div>
 }
 function ProductConnectionsPage({ user, onStartPrivateChat }: { user: SettingsUser; onStartPrivateChat: () => void }) {
+  const { automations } = useWorkspaceFeatures()
   const resource = useResource("/product/connections", signal => listOrganizationConnections({ signal }).then(({ data }) => data))
   const mutation = useMutation()
   const [search, setSearch] = useState(""), [filter, setFilter] = useState("all")
@@ -815,12 +817,12 @@ function ProductConnectionsPage({ user, onStartPrivateChat }: { user: SettingsUs
     <section className="ns-mcp-connections" aria-label="LiteLLM gateways">
       <h2>LiteLLM gateways</h2>
       <p className="ns-help">Connect your personal key for Skills Hub and MCP tools in private chats. Model access is managed by your workspace.</p>
-      <ConnectionsPage user={user} initialKind="litellm" allowedKinds={["litellm"]} dotAttention />
+      <ConnectionsPage user={user} initialKind="litellm" allowedKinds={["litellm"]} dotAttention={automations} />
     </section>
     <section className="ns-mcp-connections" aria-label="MCP connections">
       <h2>MCP connections</h2>
       <p className="ns-help">Connect a remote MCP server or gateway. Personal connections work in private chats; administrators can share their connections with the workspace.</p>
-      <ConnectionsPage user={user} initialKind="mcp" allowedKinds={["mcp"]} dotAttention />
+      <ConnectionsPage user={user} initialKind="mcp" allowedKinds={["mcp"]} dotAttention={automations} />
     </section>
   </>
 }
@@ -948,6 +950,7 @@ function ProductPersonalSlack({ individual, onStartPrivateChat, embedded = false
   const resource = useResource(`/connections/slack/personal:${individual}:${accessVersion}`, signal => getPersonalSlack({ signal }).then(({ data }) => data))
   const mutation = useMutation(), [disconnect, setDisconnect] = useState(false)
   const [checked, setChecked] = useState(false)
+  const { automations } = useWorkspaceFeatures()
   const [proactive, setProactive] = useState(true)
   const proactiveId = useId()
   useEffect(() => {
@@ -967,7 +970,7 @@ function ProductPersonalSlack({ individual, onStartPrivateChat, embedded = false
   return <LoadState resource={resource}>{data => {
     const healthy = data.connected && data.health === "healthy"
     const canStart = data.available && individual
-    const attentionAvailable = data.attention?.reason !== "automation_unavailable" && data.attention?.reason !== "provider_disabled"
+    const attentionAvailable = automations && data.attention?.reason !== "automation_unavailable" && data.attention?.reason !== "provider_disabled"
     const connect = () => {
       let url: string
       void mutation.run(async () => {
@@ -987,11 +990,11 @@ function ProductPersonalSlack({ individual, onStartPrivateChat, embedded = false
             <span className={`ns-connection-status ${healthy ? "is-connected" : ""}`}><span aria-hidden="true" />{data.connected ? healthy ? "Connected" : "Needs attention" : "Not connected"}</span>
           </div>
         </div>
-        <p className="ns-help">Available in your private chats. With “Use proactively” enabled, your Dot also checks your Slack account for useful updates using read-only tools.</p>
-        {data.connected && data.connection_id && data.attention && <ConnectionAttention connection={{
+        <p className="ns-help">Available in your private chats.{automations && " With “Use proactively” enabled, your Dot also checks your Slack account for useful updates using read-only tools."}</p>
+        {automations && data.connected && data.connection_id && data.attention && <ConnectionAttention connection={{
           id: data.connection_id, revision: data.revision, shared: false, attention: data.attention,
         }} onUpdated={resource.refresh} />}
-        {!data.connected && data.available && <div className="ns-google-attention">
+        {automations && !data.connected && data.available && <div className="ns-google-attention">
           <label htmlFor={proactiveId}><Switch id={proactiveId} checked={proactive && attentionAvailable}
             disabled={mutation.busy || !data.oauth_configured || !attentionAvailable}
             onCheckedChange={setProactive} />Use proactively</label>
@@ -1347,6 +1350,34 @@ function SignInPage() {
   </>
 }
 
+const featureRows = [
+  { feature: "bots", label: "Bots", description: "Let people create, share, and chat with bots." },
+  { feature: "automations", label: "Automations and schedules", description: "Let people automate work and run it on a schedule." },
+] as const
+
+function WorkspaceFeatureSettings({ onFeatures }: Pick<SettingsPageProps, "onFeatures">) {
+  const features = useWorkspaceFeatures()
+  const mutation = useMutation()
+  const [notice, setNotice] = useState("")
+  return <section className="ns-workspace-features" aria-labelledby="workspace-features-title">
+    <h2 id="workspace-features-title">Workspace features</h2>
+    <p className="ns-field-hint">Changes apply to everyone. Turning a feature back on restores access to existing bots or automations.</p>
+    {featureRows.map(({ feature, label, description }) => <div className="ns-feature-row" key={feature}>
+      <div><label htmlFor={`feature-${feature}`}>{label}</label><p id={`hint-${feature}`} className="ns-field-hint">{description}</p></div>
+      <Switch id={`feature-${feature}`} aria-describedby={`hint-${feature}`} checked={features[feature]} disabled={mutation.busy}
+        onCheckedChange={enabled => {
+          setNotice("")
+          void mutation.run(async () => {
+            const { data } = await updateWorkspaceFeature({ body: { feature, enabled } })
+            onFeatures(data)
+          }, () => setNotice(`${label} ${enabled ? "enabled" : "disabled"} for everyone.`))
+        }} />
+    </div>)}
+    {mutation.error && <p className="ns-error" role="alert">{mutation.error}</p>}
+    {notice && <p className="ns-field-hint" role="status">{notice}</p>}
+  </section>
+}
+
 function WorkspaceAdminPage() {
   const resource = useResource("/settings/admin/billing", signal => getWorkspaceBillingPolicy({ signal }).then(({ data }) => data))
   const mutation = useMutation()
@@ -1378,6 +1409,7 @@ function WorkspaceAdminPage() {
 }
 
 function OverviewPage({ user, navigate, productMode }: { user: SettingsUser; navigate: (page: string) => void; productMode: "standalone" | "existing" }) {
+  const features = useWorkspaceFeatures()
   // Native-store totals do not describe canonical product data. Navigation
   // remains available without publishing false zero counts during cutover.
   const resource = useResource(productMode === "existing" ? null : "/settings/overview", signal => getSettingsOverview({ signal }).then(({ data }) => data))
@@ -1385,7 +1417,7 @@ function OverviewPage({ user, navigate, productMode }: { user: SettingsUser; nav
     {resource.error && <p className="ns-notice" role="alert">Overview counts could not be loaded. {resource.error} <Button variant="ghost" onClick={resource.refresh}>Try again</Button></p>}
     {resource.loading && <p className="ns-muted" role="status">Loading overview counts…</p>}
     <div className="ns-overview-grid">{groups.filter(group => group !== "Administration" || user.role === "admin").map(group => <section key={group} className="ns-overview-group"><div className="ns-section-heading"><h2>{group}</h2>{group === "Administration" && <span className="ns-badge">Admin</span>}</div>
-      <div>{destinations.filter(item => item.group === group && (!item.productOnly || productMode === "existing")).map(item => <SettingsLink key={item.id} page={item.id} navigate={navigate} className="ns-overview-link"><item.Icon size={20} aria-hidden="true" /><span><strong>{item.title}</strong><span>{item.description}</span></span>
+      <div>{destinations.filter(item => item.group === group && (item.id !== "automations" || features.automations) && (!item.productOnly || productMode === "existing")).map(item => <SettingsLink key={item.id} page={item.id} navigate={navigate} className="ns-overview-link"><item.Icon size={20} aria-hidden="true" /><span><strong>{item.title}</strong><span>{item.description}</span></span>
         {resource.data?.counts[item.id] !== undefined && <small>{count(resource.data.counts[item.id])}</small>}<ChevronRight size={18} aria-hidden="true" /></SettingsLink>)}</div>
     </section>)}</div>
   </>
@@ -1398,8 +1430,9 @@ function SettingsLink({ page, navigate, children, ...props }: { page: string; na
   }}>{children}</a>
 }
 
-export function SettingsPage({ user, page, productMode = "standalone", onNavigate, onBack, onStartPrivateChat, sidebarCollapsed, onToggleSidebar, onPreferences }: SettingsPageProps) {
+export function SettingsPage({ user, page, productMode = "standalone", onNavigate, onBack, onStartPrivateChat, sidebarCollapsed, onToggleSidebar, onPreferences, onFeatures }: SettingsPageProps) {
   const current = !page || page === "settings" ? "overview" : page === "spend" ? "usage" : page
+  const features = useWorkspaceFeatures()
   const destination = destinations.find(item => item.id === current)
   const [navOpen, setNavOpen] = useState(false)
   const heading = useRef<HTMLHeadingElement>(null)
@@ -1421,7 +1454,7 @@ export function SettingsPage({ user, page, productMode = "standalone", onNavigat
       <Button className="ns-back" variant="ghost" onClick={onBack}><ArrowLeft size={16} />Back to workspace</Button>
       <nav id="native-settings-navigation" className={navOpen ? "ns-navigation open" : "ns-navigation"} aria-label="Settings">
         <p className="ns-nav-title">Settings</p>{navLink("overview", "Overview", <LayoutGrid size={17} aria-hidden="true" />)}
-        {groups.filter(group => group !== "Administration" || user.role === "admin").map(group => <section className="ns-nav-group" key={group}><h2>{group}</h2>{destinations.filter(item => item.group === group && (!item.productOnly || productMode === "existing")).map(item => <React.Fragment key={item.id}>{navLink(item.id, item.title, <item.Icon size={17} aria-hidden="true" />)}</React.Fragment>)}</section>)}
+        {groups.filter(group => group !== "Administration" || user.role === "admin").map(group => <section className="ns-nav-group" key={group}><h2>{group}</h2>{destinations.filter(item => item.group === group && (item.id !== "automations" || features.automations) && (!item.productOnly || productMode === "existing")).map(item => <React.Fragment key={item.id}>{navLink(item.id, item.title, <item.Icon size={17} aria-hidden="true" />)}</React.Fragment>)}</section>)}
       </nav><div className="ns-account"><span>{user.name}</span><small>{user.role === "admin" ? "Administrator" : "Workspace member"}</small></div>
     </aside>
     <div className="ns-main"><div className="ns-breadcrumb" aria-label="Breadcrumb"><SettingsLink page="overview" navigate={navigate}>Settings</SettingsLink>{current !== "overview" && <><ChevronRight size={14} aria-hidden="true" /><span>{title}</span></>}<AppearanceToggle /></div>
@@ -1434,12 +1467,13 @@ export function SettingsPage({ user, page, productMode = "standalone", onNavigat
               : current === "general" ? <GeneralPage key={`${user.id}:${user.individual !== false}:${csrfToken()}`} individual={user.individual !== false} onPreferences={onPreferences} />
               : current === "responsibilities" ? <ResponsibilitiesPage key={`${user.id}:${csrfToken()}`} userId={user.id} />
               : current === "skills" ? productMode === "existing" ? <ProductSkillsPage /> : <SkillsPage user={user} />
+                : current === "automations" && !features.automations ? <p role="status">Automations and schedules are disabled for this workspace.</p>
                 : current === "automations" ? productMode === "existing" ? <ProductAutomationsPage userId={user.id} /> : <AutomationsPage user={user} />
                   : current === "memory" ? productMode === "existing" ? <ProductMemoryPage /> : <MemoryPage />
                     : current === "connections" ? productMode === "existing" ? <ProductConnectionsPage user={user} onStartPrivateChat={onStartPrivateChat} /> : <ConnectionsPage user={user} />
                       : current === "personal-slack" ? <ProductPersonalSlack key={user.id} onStartPrivateChat={onStartPrivateChat} individual={user.individual !== false} />
                       : current === "secrets" ? productMode === "existing" ? <ProductSecretsPage user={user} /> : <SecretsPage user={user} />
-                        : current === "admin" ? <WorkspaceAdminPage />
+                        : current === "admin" ? <><WorkspaceFeatureSettings onFeatures={onFeatures} /><WorkspaceAdminPage /></>
                         : current === "users" ? <UsersPage user={user} />
                           : current === "performance" || current === "usage" ? <AnalyticsPage kind={current} productMode={productMode} headingRef={heading} />
                             : <div className="ns-empty"><p>This settings page does not exist.</p><Button variant="outline" onClick={() => navigate("overview")}>Back to overview<ArrowRight /></Button></div>}

@@ -74,6 +74,7 @@ from moyai.product_schema import (
     SLACK_TURN_SOURCE_SCHEMA_VERSION,
     SLACK_WEB_SCHEMA_VERSION,
     SWARM_SCHEMA_VERSION,
+    WORKSPACE_FEATURES_SCHEMA_VERSION,
     ProductSchemaError,
     migrate_product_schema,
     verify_product_schema,
@@ -236,6 +237,7 @@ async def test_additive_versions_preserve_every_earlier_receipt(product_database
         GATEWAY_LOGIN_SCHEMA_VERSION,
         GUEST_NAMESPACE_SCHEMA_VERSION,
         BILLING_POLICY_SCHEMA_VERSION,
+        WORKSPACE_FEATURES_SCHEMA_VERSION,
         SHARED_TOOL_OWNERSHIP_VERSION,
     ):
         await migrate_product_schema(product.source, schema=product.schema, source_schema="moyai", version=version)

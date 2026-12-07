@@ -69,6 +69,7 @@ from moyai.product_schema import (
     SKILL_LEARNING_SCHEMA_VERSION,
     SLACK_APPS_SCHEMA_VERSION,
     SLACK_WEB_SCHEMA_VERSION,
+    WORKSPACE_FEATURES_SCHEMA_VERSION,
     _manifest,
     application_metadata,
     migrate_product_schema,
@@ -254,7 +255,8 @@ async def test_slack_web_expansion_preserves_existing_receipts(product_database)
     (GUEST_EXECUTION_SCHEMA_VERSION, GATEWAY_LOGIN_SCHEMA_VERSION),
     (GATEWAY_LOGIN_SCHEMA_VERSION, GUEST_NAMESPACE_SCHEMA_VERSION),
     (GUEST_NAMESPACE_SCHEMA_VERSION, BILLING_POLICY_SCHEMA_VERSION),
-    (BILLING_POLICY_SCHEMA_VERSION, SHARED_TOOL_OWNERSHIP_VERSION),
+    (BILLING_POLICY_SCHEMA_VERSION, WORKSPACE_FEATURES_SCHEMA_VERSION),
+    (WORKSPACE_FEATURES_SCHEMA_VERSION, SHARED_TOOL_OWNERSHIP_VERSION),
 ])
 async def test_latest_expansions_match_runtime_and_preserve_receipts(product_database, before, target):
     product = product_database

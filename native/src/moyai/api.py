@@ -102,6 +102,7 @@ from .sidebar import routes as sidebar_routes
 from .slack import routes as slack_routes
 from .worker import dispatcher, reconcile_workflows
 from .workspace import routes as workspace_routes
+from .workspace_features import FeatureName, require_feature, workspace_features
 
 COOKIE = "moyai_session"
 STATIC = Path(__file__).parent / "static"
@@ -348,12 +349,19 @@ def create_app(runtime: Runtime, *, run_dispatcher: bool = True) -> FastAPI:
     app.include_router(responsibility_routes(runtime, actor))
     from .dot_routes import routes as dot_routes
     app.include_router(dot_routes(runtime, actor))
+    def feature_guard(feature: FeatureName):
+        async def check() -> None:
+            async with runtime.database.sessions() as db:
+                await require_feature(db, feature)
+        return Depends(check)
+
+    bots_enabled = feature_guard("bots")
     from .bot_routes import routes as bot_routes
-    app.include_router(bot_routes(runtime, actor))
+    app.include_router(bot_routes(runtime, actor), dependencies=[bots_enabled])
     from .bot_peer_responses import routes as bot_peer_response_routes
-    app.include_router(bot_peer_response_routes(runtime, actor))
+    app.include_router(bot_peer_response_routes(runtime, actor), dependencies=[bots_enabled])
     from .bot_slack_routes import routes as bot_slack_routes
-    app.include_router(bot_slack_routes(runtime, actor))
+    app.include_router(bot_slack_routes(runtime, actor), dependencies=[bots_enabled])
     app.include_router(workspace_routes(runtime, actor))
     app.include_router(file_preview_routes(runtime, actor))
     app.include_router(pull_request_routes(runtime, actor))
@@ -386,7 +394,7 @@ def create_app(runtime: Runtime, *, run_dispatcher: bool = True) -> FastAPI:
         from .automations.product_automations import routes as product_automation_routes
         from .dot_calendar_watch import routes as calendar_watch_routes
         from .dot_gmail_watch import routes as gmail_watch_routes
-        app.include_router(product_automation_routes(runtime.product_automations))
+        app.include_router(product_automation_routes(runtime.product_automations), dependencies=[feature_guard("automations")])
         app.include_router(calendar_watch_routes(runtime.product_automations))
         app.include_router(gmail_watch_routes(runtime.product_automations))
     from .product_routes import routes as product_routes
@@ -538,7 +546,10 @@ def create_app(runtime: Runtime, *, run_dispatcher: bool = True) -> FastAPI:
     @app.get("/api/me", operation_id="getMe")
     async def me(request: Request, user: User = Depends(actor)) -> Me:
         principal = request.state.product_principal
+        async with runtime.database.sessions() as db:
+            features = await workspace_features(db)
         return Me(
+            features=features,
             user=MeUser(id=user.id, name=user.display_name, role=user.role, individual=principal.individual),
             csrf=principal.csrf_token, models=runtime.settings.models,
             default_model=runtime.settings.default_model,

@@ -550,7 +550,10 @@ class TurnAdmission:
                     + json.dumps(attribution, ensure_ascii=False) + "\n\n" + prompt
                 )
             from .bot_creation_proposals import requester_chat
-            scope.can_propose_bots = await requester_chat(self.database, db, scope, session)
+            from .workspace_features import workspace_features
+            features = await workspace_features(db)
+            scope.automations_enabled = features.automations
+            scope.can_propose_bots = features.bots and await requester_chat(self.database, db, scope, session)
             prepared = PreparedTurn(
                 scope=scope,
                 prompt=prompt,

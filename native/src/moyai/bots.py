@@ -37,6 +37,7 @@ from .bot_models import (
     BotSharedMemory,
 )
 from .models import User, new_id, now
+from .workspace_features import require_feature
 
 if TYPE_CHECKING:
     from .database import Database
@@ -51,6 +52,7 @@ class Bots:
 
         expected_auth = actor.auth_version
         grant = await self.database._actor_product_grant(db, actor)
+        await require_feature(db, "bots")
         if not await individual(self.database, db, actor, grant=grant):
             raise HTTPException(403, "Bots require an individual sign-in.")
         query = select(User).where(User.id == actor.id).execution_options(populate_existing=True)
@@ -197,6 +199,7 @@ class Bots:
 
     async def automation_policy(self, actor: User, bot_id: str) -> BotAutomationPolicyView:
         async with self.database.sessions.begin() as db:
+            await require_feature(db, "automations")
             bot = await self.require(db, actor, bot_id, "configure")
             row = await db.get(BotAutomationPolicy, bot.id, populate_existing=True)
             return BotAutomationPolicyView(
@@ -207,6 +210,7 @@ class Bots:
         self, actor: User, bot_id: str, body: BotAutomationPolicyEdit,
     ) -> BotAutomationPolicyView:
         async with self.database.sessions.begin() as db:
+            await require_feature(db, "automations")
             bot = await self.require(db, actor, bot_id, "configure", lock=True)
             await self._advance(db, bot, body.revision, authority=True)
             row = await db.get(BotAutomationPolicy, bot.id, populate_existing=True)

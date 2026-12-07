@@ -135,6 +135,19 @@ def test_shared_verifier_generic_signed_timestamp_and_body_bounds():
 
 
 @requires_pg
+async def test_disabled_workspace_skips_queued_events_and_ignores_new_deliveries(events):
+    from moyai.workspace_features import WorkspaceFeatureEdit, set_feature
+
+    row = await event_automation(events)
+    assert (await deliver(events, row))["status"] == "accepted"
+    queued, = await pending(events)
+    async with events.product.database.sessions.begin() as db:
+        await set_feature(db, WorkspaceFeatureEdit(feature="automations", enabled=False))
+    assert (await events.events.admit(queued["occurrence"]))["status"] == "skipped"
+    assert (await deliver(events, row, number=2))["status"] == "ignored"
+
+
+@requires_pg
 async def test_native_event_inbox_isolated_from_old_dispatch_and_admission_dedup(events):
     ctx = events
     row = await event_automation(ctx)

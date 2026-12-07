@@ -74,6 +74,7 @@ RECOVERY_RESULTS_VERSION = "2026-12-03-recovery-results-v60"
 GUEST_EXECUTION_VERSION = "2026-12-03-guest-execution-v61"
 GATEWAY_LOGIN_VERSION = "2026-12-04-gateway-login-v62"
 BILLING_POLICY_VERSION = "2026-12-07-workspace-billing-v64"
+WORKSPACE_FEATURES_VERSION = "2026-12-07-workspace-features-v65"
 GUEST_NAMESPACE_VERSION = "2026-12-04-guest-namespace-v63"
 BOT_SHARED_COORDINATOR_VERSION = "2026-12-01-bot-shared-coordinator-v53"
 BOT_SLACK_POLICY_VERSION = "2026-12-01-bot-slack-policy-v54"
@@ -1049,6 +1050,11 @@ def _billing_policy(metadata: MetaData, schema: str) -> None:
     turns.append_column(Column("billing_payer_version", String(64), nullable=True))
 
 
+def _workspace_features(metadata: MetaData, schema: str) -> None:
+    Table("moyai_workspace_features", metadata,
+          Column("name", String(32), primary_key=True), Column("enabled", Boolean, nullable=False), schema=schema)
+
+
 def _shared_tool_ownership(metadata: MetaData, schema: str) -> None:
     metadata.tables[f"{schema}.moyai_turns"].append_column(Column("tool_ownership", String(20), nullable=True))
     metadata.tables[f"{schema}.moyai_workspace_billing_policy"].append_column(Column("includes_tool_access", Boolean, nullable=True))
@@ -1154,7 +1160,9 @@ EXPANSIONS = (
     }), (), _guest_namespace_tables),
     Expansion(GUEST_NAMESPACE_VERSION, BILLING_POLICY_VERSION, frozenset({"moyai_workspace_billing_policy"}),
               (("moyai_turns", "billing_payer_id"), ("moyai_turns", "billing_payer_version")), _billing_policy),
-    Expansion(BILLING_POLICY_VERSION, "2026-12-07-shared-tool-ownership-v65", frozenset(),
+    Expansion(BILLING_POLICY_VERSION, WORKSPACE_FEATURES_VERSION, frozenset({"moyai_workspace_features"}), (),
+              _workspace_features),
+    Expansion(WORKSPACE_FEATURES_VERSION, "2026-12-07-shared-tool-ownership-v66", frozenset(),
               (("moyai_turns", "tool_ownership"), ("moyai_workspace_billing_policy", "includes_tool_access")),
               _shared_tool_ownership),
 )

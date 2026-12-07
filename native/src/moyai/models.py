@@ -34,6 +34,12 @@ class User(Base):
     preferences: Mapped[str] = mapped_column(Text, default="{}")
 
 
+class WorkspaceFeature(Base):
+    __tablename__ = "moyai_workspace_features"
+    name: Mapped[str] = mapped_column(String(32), primary_key=True)
+    enabled: Mapped[bool] = mapped_column(Boolean)
+
+
 class WorkspaceBillingPolicy(Base):
     __tablename__ = "moyai_workspace_billing_policy"
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)

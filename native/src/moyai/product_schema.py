@@ -108,7 +108,8 @@ GUEST_EXECUTION_SCHEMA_VERSION = "2026-12-03-guest-execution-v61"
 GATEWAY_LOGIN_SCHEMA_VERSION = "2026-12-04-gateway-login-v62"
 GUEST_NAMESPACE_SCHEMA_VERSION = "2026-12-04-guest-namespace-v63"
 BILLING_POLICY_SCHEMA_VERSION = "2026-12-07-workspace-billing-v64"
-SHARED_TOOL_OWNERSHIP_VERSION = "2026-12-07-shared-tool-ownership-v65"
+WORKSPACE_FEATURES_SCHEMA_VERSION = "2026-12-07-workspace-features-v65"
+SHARED_TOOL_OWNERSHIP_VERSION = "2026-12-07-shared-tool-ownership-v66"
 PRODUCT_SCHEMA_VERSION = SHARED_TOOL_OWNERSHIP_VERSION
 RECEIPTS = "moyai_app_schema_versions"
 GRANT_TABLE = "moyai_product_turn_authority"
@@ -250,6 +251,7 @@ MIGRATIONS = (
     (GATEWAY_LOGIN_SCHEMA_VERSION, frozenset({"moyai_gateway_credentials"})),
     (GUEST_NAMESPACE_SCHEMA_VERSION, frozenset({"moyai_guest_namespaces"})),
     (BILLING_POLICY_SCHEMA_VERSION, frozenset({"moyai_workspace_billing_policy"})),
+    (WORKSPACE_FEATURES_SCHEMA_VERSION, frozenset({"moyai_workspace_features"})),
     (SHARED_TOOL_OWNERSHIP_VERSION, frozenset()),
 )
 
