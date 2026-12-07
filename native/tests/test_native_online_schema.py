@@ -149,11 +149,24 @@ async def test_automation_chat_expansion_preserves_history_and_matches_offline_s
     await verify_product_schema(product.source, schema=product.schema, version=AUTOMATION_CHAT_SCHEMA_VERSION)
 
 
+async def _legacy_turn(db, **values) -> str:
+    """Write a turn as the older schema's own writer did: only the columns that schema has."""
+    from uuid import uuid4
+
+    from sqlalchemy import insert
+
+    from moyai.models import Turn
+
+    identity = str(uuid4())
+    await db.execute(insert(Turn.__table__).values(id=identity, model="test", **values))
+    return identity
+
+
 async def test_private_automation_expansion_preserves_existing_shared_turns_and_receipts(product_database):
     from sqlalchemy import text
 
     from moyai.automations.product_automation_models import ProductAutomationTurn
-    from moyai.models import Session, Turn, User
+    from moyai.models import Session, User
 
     product = product_database
     await migrate_product_schema(
@@ -166,12 +179,10 @@ async def test_private_automation_expansion_preserves_existing_shared_turns_and_
         session = Session(owner_id=user.id, model="test")
         db.add(session)
         await db.flush()
-        turn = Turn(session_id=session.id, actor_id=user.id, request_key="before-private",
-                    request_fingerprint="a" * 64, prompt="Old shared schedule", model="test",
-                    workflow_id="old-shared-schedule")
-        db.add(turn)
-        await db.flush()
-        turn_id = turn.id
+        turn_id = await _legacy_turn(
+            db, session_id=session.id, actor_id=user.id, request_key="before-private",
+            request_fingerprint="a" * 64, prompt="Old shared schedule", workflow_id="old-shared-schedule",
+        )
         await db.execute(text(
             f'INSERT INTO "{product.schema}".moyai_product_automation_turns (turn_id,origin_turn_id) VALUES (:id,:id)'
         ), {"id": turn_id})
@@ -185,6 +196,8 @@ async def test_private_automation_expansion_preserves_existing_shared_turns_and_
         assert apply(connection, value, guard=lambda _: None)["status"] == "already_applied"
         assert set(original) <= set(connection.execute(sql.SQL("SELECT * FROM {}").format(receipts)).fetchall())
     await verify_product_schema(product.source, schema=product.schema, version=PRIVATE_AUTOMATION_SCHEMA_VERSION)
+    # Current code reads turn columns born after this expansion; bring the schema up to it before reading.
+    await migrate_product_schema(product.source, schema=product.schema, source_schema="moyai")
     async with product.database.sessions() as db:
         provenance = await db.get(ProductAutomationTurn, turn_id)
         assert provenance.visibility is None and provenance.origin_turn_id == turn_id
@@ -281,7 +294,7 @@ async def test_dot_sync_probe_preserves_legacy_discovery_rows_and_encrypted_plan
 
     from moyai.automations.product_automation_models import ProductAutomationBinding
     from moyai.dot_models import DotAttentionTurn, DotDiscoveryTurn
-    from moyai.models import Session, Turn, User
+    from moyai.models import Session, User
 
     product = product_database
     await migrate_product_schema(
@@ -302,16 +315,13 @@ async def test_dot_sync_probe_preserves_legacy_discovery_rows_and_encrypted_plan
         db.add_all([session, binding])
         await db.flush()
         for index in range(3):
-            turn = Turn(
-                session_id=session.id, actor_id=user.id, request_key=f"legacy-probe-{index}",
-                request_fingerprint="c" * 64, prompt="synthetic", model="test",
-                workflow_id=f"legacy-probe-{index}",
+            turn_id = await _legacy_turn(
+                db, session_id=session.id, actor_id=user.id, request_key=f"legacy-probe-{index}",
+                request_fingerprint="c" * 64, prompt="synthetic", workflow_id=f"legacy-probe-{index}",
             )
-            db.add(turn)
-            await db.flush()
-            turn_ids.append(turn.id)
+            turn_ids.append(turn_id)
             db.add(DotAttentionTurn(
-                turn_id=turn.id, automation_id=binding.id, generation=1,
+                turn_id=turn_id, automation_id=binding.id, generation=1,
                 destination_session_id=session.id, grants_key="d" * 64,
             ))
             await db.flush()
@@ -320,7 +330,7 @@ async def test_dot_sync_probe_preserves_legacy_discovery_rows_and_encrypted_plan
                 await db.execute(text(
                     f'INSERT INTO "{product.schema}".moyai_dot_discovery_turns (turn_id,snapshot,sources) '
                     "VALUES (:id,:snapshot,:sources)"
-                ), {"id": turn.id, "snapshot": snapshot if index == 0 else None, "sources": sources})
+                ), {"id": turn_id, "snapshot": snapshot if index == 0 else None, "sources": sources})
 
     value = plan(
         "moyai", product.schema, "dot-sync-probe-test",
