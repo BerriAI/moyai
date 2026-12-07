@@ -19,6 +19,7 @@ from .models import Connection, User, now
 from .oauth_models import OAuthCredential
 from .preferences.general_preferences import preference_document
 from .product_config import CORE_IDENTITY
+from .workspace_features import feature_enabled
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -122,7 +123,7 @@ async def view(
     reason: AttentionReason | None = None
     if shared or (reference is not None and not personal_slack):
         reason = "shared_account"
-    elif service is None:
+    elif service is None or not await feature_enabled(db, "automations"):
         reason = "automation_unavailable"
     elif not enabled:
         reason = "disconnected"

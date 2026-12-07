@@ -43,22 +43,22 @@ export function usePersonalDot(me: Me | null, scope: string, route: string, onEr
   }
 }
 
-export function DotWelcome({ dot, onDraft, hasDraft }: { dot: DotView; onDraft: (text: string) => void; hasDraft: boolean }) {
+export function DotWelcome({ dot, automations, onDraft, hasDraft }: { dot: DotView; automations: boolean; onDraft: (text: string) => void; hasDraft: boolean }) {
   return <div className="empty-chat">
     <h2>What should I know about your day?</h2>
     <p className="muted">This is your private, ongoing conversation. Tell me your priorities, ask for help, or pick up where we left off.</p>
-    {dot.attention_available
+    {automations && (dot.attention_available
       ? <p className="muted">Connect your personal accounts with “Use proactively” enabled, and I’ll check them automatically for useful developments and unfinished work. No reminders or schedules to set up.</p>
-      : <p className="muted">You can chat here now. Proactive checks need the product automation service.</p>}
+      : <p className="muted">You can chat here now. Proactive checks need the product automation service.</p>)}
     <div className="dot-starters">
       {["Help me decide what to focus on today.", "Help me prepare for my upcoming meetings."].map(text =>
         <Button key={text} variant="outline" disabled={hasDraft} onClick={() => onDraft(text)}>{text}</Button>)}
     </div>
-    <p><a href="#settings/connections">Connect an account</a> · <a href="#settings/automations">Manage schedules</a> · <a href="#settings/responsibilities">Chat follow-ups</a></p>
+    <p><a href="#settings/connections">Connect an account</a>{automations && <> · <a href="#settings/automations">Manage schedules</a></>} · <a href="#settings/responsibilities">Chat follow-ups</a></p>
   </div>
 }
 
-export function DotFollowing({ onDraft, hasDraft }: { onDraft: (text: string) => void; hasDraft: boolean }) {
+export function DotFollowing({ automations, onDraft, hasDraft }: { automations: boolean; onDraft: (text: string) => void; hasDraft: boolean }) {
   const [open, setOpen] = useState(false)
   const [data, setData] = useState<DotItemsView | null>(null)
   const [error, setError] = useState("")
@@ -139,8 +139,8 @@ export function DotFollowing({ onDraft, hasDraft }: { onDraft: (text: string) =>
         </article>)}
         {data.limited && <p className="muted">Showing the 100 most recently checked items.</p>}
       </div>}
-      <a href="#settings/automations">Manage attention schedule</a>
+      {automations && <a href="#settings/automations">Manage attention schedule</a>}
       <p className="muted">“Work on this” prepares a message for you to review and send. Your current draft is preserved.</p>
     </DialogContent>
-  </Dialog><DotActivity /><DotNotifications /></div>
+  </Dialog>{automations && <DotActivity />}<DotNotifications /></div>
 }

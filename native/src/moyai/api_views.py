@@ -24,6 +24,7 @@ from .gateway_config import GatewayConfig, GatewayDiscovery
 from .mcp_remote import RemoteMCPConfig
 from .preferences.general_preferences import GeneralPreferences
 from .product_history import absent
+from .workspace_features import WorkspaceFeatures
 
 if TYPE_CHECKING:
     from .models import Session, Turn
@@ -42,6 +43,7 @@ class Me(BaseModel):
     models: list[str]
     default_model: str
     preferences: GeneralPreferences
+    features: WorkspaceFeatures
     product_mode: Literal["existing", "standalone"]
 
 

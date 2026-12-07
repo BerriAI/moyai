@@ -15330,6 +15330,9 @@
             "title": "Default Model",
             "type": "string"
           },
+          "features": {
+            "$ref": "#/components/schemas/WorkspaceFeatures"
+          },
           "models": {
             "items": {
               "type": "string"
@@ -15358,6 +15361,7 @@
           "models",
           "default_model",
           "preferences",
+          "features",
           "product_mode"
         ],
         "title": "Me",
@@ -27070,6 +27074,47 @@
         "title": "WorkToolProgress",
         "type": "object"
       },
+      "WorkspaceFeatureEdit": {
+        "additionalProperties": false,
+        "properties": {
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "feature": {
+            "enum": [
+              "bots",
+              "automations"
+            ],
+            "title": "Feature",
+            "type": "string"
+          }
+        },
+        "required": [
+          "feature",
+          "enabled"
+        ],
+        "title": "WorkspaceFeatureEdit",
+        "type": "object"
+      },
+      "WorkspaceFeatures": {
+        "properties": {
+          "automations": {
+            "title": "Automations",
+            "type": "boolean"
+          },
+          "bots": {
+            "title": "Bots",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "bots",
+          "automations"
+        ],
+        "title": "WorkspaceFeatures",
+        "type": "object"
+      },
       "WorkspaceFile": {
         "properties": {
           "id": {
@@ -38770,6 +38815,47 @@
         ]
       }
     },
+    "/api/settings/admin/features": {
+      "patch": {
+        "operationId": "updateWorkspaceFeature",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WorkspaceFeatureEdit"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceFeatures"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Change Feature",
+        "tags": [
+          "settings"
+        ]
+      }
+    },
     "/api/settings/automations": {
       "get": {
         "operationId": "listSettingsAutomations",
@@ -39173,6 +39259,27 @@
         "summary": "Report",
         "tags": [
           "product-billing"
+        ]
+      }
+    },
+    "/api/settings/features": {
+      "get": {
+        "operationId": "getWorkspaceFeatures",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceFeatures"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Features",
+        "tags": [
+          "settings"
         ]
       }
     },

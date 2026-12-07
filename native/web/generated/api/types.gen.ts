@@ -8698,6 +8698,7 @@ export type Me = {
      * Default Model
      */
     default_model: string;
+    features: WorkspaceFeatures;
     /**
      * Models
      */
@@ -15315,6 +15316,34 @@ export type WorkToolProgress = {
      * Status
      */
     status: 'running' | 'completed' | 'failed' | 'interrupted';
+};
+
+/**
+ * WorkspaceFeatureEdit
+ */
+export type WorkspaceFeatureEdit = {
+    /**
+     * Enabled
+     */
+    enabled: boolean;
+    /**
+     * Feature
+     */
+    feature: 'bots' | 'automations';
+};
+
+/**
+ * WorkspaceFeatures
+ */
+export type WorkspaceFeatures = {
+    /**
+     * Automations
+     */
+    automations: boolean;
+    /**
+     * Bots
+     */
+    bots: boolean;
 };
 
 /**
@@ -23365,6 +23394,31 @@ export type UpdateWorkspaceBillingPolicyResponses = {
 
 export type UpdateWorkspaceBillingPolicyResponse = UpdateWorkspaceBillingPolicyResponses[keyof UpdateWorkspaceBillingPolicyResponses];
 
+export type UpdateWorkspaceFeatureData = {
+    body: WorkspaceFeatureEdit;
+    path?: never;
+    query?: never;
+    url: '/api/settings/admin/features';
+};
+
+export type UpdateWorkspaceFeatureErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type UpdateWorkspaceFeatureError = UpdateWorkspaceFeatureErrors[keyof UpdateWorkspaceFeatureErrors];
+
+export type UpdateWorkspaceFeatureResponses = {
+    /**
+     * Successful Response
+     */
+    200: WorkspaceFeatures;
+};
+
+export type UpdateWorkspaceFeatureResponse = UpdateWorkspaceFeatureResponses[keyof UpdateWorkspaceFeatureResponses];
+
 export type ListSettingsAutomationsData = {
     body?: never;
     path?: never;
@@ -23569,6 +23623,22 @@ export type GetBillingReportResponses = {
 };
 
 export type GetBillingReportResponse = GetBillingReportResponses[keyof GetBillingReportResponses];
+
+export type GetWorkspaceFeaturesData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/settings/features';
+};
+
+export type GetWorkspaceFeaturesResponses = {
+    /**
+     * Successful Response
+     */
+    200: WorkspaceFeatures;
+};
+
+export type GetWorkspaceFeaturesResponse = GetWorkspaceFeaturesResponses[keyof GetWorkspaceFeaturesResponses];
 
 export type GetSettingsGeneralData = {
     body?: never;

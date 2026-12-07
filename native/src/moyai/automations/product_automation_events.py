@@ -26,6 +26,7 @@ with workflow.unsafe.imports_passed_through():
     from ..models import Message, Session, Turn, now
     from ..product_config import CORE_IDENTITY
     from ..product_identity import ProductGrant
+    from ..workspace_features import feature_enabled
     from . import product_automation_attention_events as attention_events
     from .product_automation_context_models import ProductAutomationEventCursor as Cursor
     from .product_automation_context_models import ProductAutomationExecutionContext as ExecutionContext
@@ -257,7 +258,7 @@ class ProductAutomationEvents:
         *, hint: attention_events.AttentionHint | None = None,
     ) -> bool:
         from .product_automations import definition_digest
-        if not binding or (
+        if not binding or not await feature_enabled(db, "automations") or (
             binding.state != "active" or binding.sync_state not in {"ready", "pending"}
             or binding.owner_id != row["owner_id"] or binding.source_revision != row["revision"]
             or not row["paused"] or definition.harness != CORE_IDENTITY

@@ -87,6 +87,7 @@ class RunScope:
     bot_account_requests: bool = False
     # Frozen when a human web turn is prepared. Historical workflows lack the tool.
     can_propose_bots: bool = False
+    automations_enabled: bool = True
     # Added only by the trusted guest broker after resolving its opaque token.
     # A guest must never receive or supply this credential-bearing RunScope.
     guest: GuestBinding | None = None

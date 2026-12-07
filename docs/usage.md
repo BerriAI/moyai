@@ -568,3 +568,12 @@ up the database. Application secrets, saved artifacts and Temporal payloads,
 including encoded failure attributes, are encrypted. Large Temporal payloads are
 offloaded to immutable private objects. Keep those objects for the lifetime of
 the corresponding workflow histories.
+
+### Workspace features
+
+Under **Settings → Admin settings → Workspace features**, an administrator can turn
+**Bots** and **Automations and schedules** on or off independently for everyone.
+Both start enabled on new and existing installations. Disabling a feature hides
+its controls and blocks new work through that feature. Existing definitions are
+preserved. When automations are re-enabled, active schedules can run on their
+next occurrence and individually paused schedules stay paused.

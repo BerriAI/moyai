@@ -1,6 +1,6 @@
 # Personal LiteLLM gateways
 
-With **Login via LiteLLM Gateway**, choose a team and approve Moyai access on the Gateway. Moyai connects that team automatically in private web chats, with the MCP tools, skills, and A2A agents the Gateway already grants you and that team. Search for an MCP tool by name, choose a skill in the `/` picker, or ask Moyai to list or message an A2A agent. Moyai asks for approval before calling a delegated MCP tool, sending an agent a message, or uploading a new skill. The Gateway decides whether an upload is published or submitted for review. The Gateway checks resource access when you use it, including changes made after sign-in. Signing out ends the connection. Sign in again to select another team.
+With **Login via LiteLLM Gateway**, the Gateway asks which team to use when you belong to several. Moyai connects that team automatically in private web chats, with the MCP tools, skills, and A2A agents the Gateway already grants you and that team. Search for an MCP tool by name, choose a skill in the `/` picker, or ask Moyai to list or message an A2A agent. Moyai asks for approval before calling a delegated MCP tool, sending an agent a message, or uploading a new skill. The Gateway decides whether an upload is published or submitted for review. The Gateway checks resource access when you use it, including changes made after sign-in. Signing out ends the connection. Sign in again to select another team.
 
 A personal virtual key also supports the following setup.
 
