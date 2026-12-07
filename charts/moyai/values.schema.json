@@ -26,8 +26,21 @@
         "mode": {
           "enum": [
             "singlePod",
+            "highAvailability",
             "externalFleets"
           ]
+        },
+        "highAvailability": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["replicas", "installationSecret"],
+          "properties": {
+            "replicas": {"type": "integer", "minimum": 2},
+            "installationSecret": {
+              "type": "string", "maxLength": 253,
+              "pattern": "^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
+            }
+          }
         },
         "fleetIngress": {
           "type": "string"

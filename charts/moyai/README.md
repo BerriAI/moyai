@@ -9,8 +9,8 @@ For Lambda session computers in existing-product mode, see
 [protected guest workers](docs/lambda-guest.md) and the
 [example values overlay](examples/lambda-guest.yaml).
 
-This is a single-instance deployment, not an HA chart. Do not scale the pod:
-private installation state and canonical role ownership must remain exclusive.
+The default `singlePod` deployment keeps one writable installation receipt. For
+replicas on separate nodes and zones, see [high availability](docs/high-availability.md).
 Bundled PostgreSQL/Temporal are persistent development dependencies. Use external
 services when availability requirements exceed this layout. No Terraform, cloud
 resources, DNS or Cloudflare policies are created.
@@ -175,8 +175,8 @@ using the external path; the app normalizes it before authentication and routing
 deployments use the same image and chart. Probes use internal /health. Disable
 buffering and allow long-lived streams/WebSockets in additional ingress layers.
 
-The public /moyai/broker/health must reach the broker before activation. The
-Service deliberately publishes not-ready endpoints to break that dependency.
+During single-pod activation the public /moyai/broker/health must reach the
+broker. The singleton Service publishes not-ready endpoints to allow this check.
 The proxy returns 503 for browser/webhook routes until role identities match,
 the public broker check succeeds and the persisted resume receipt is confirmed.
 The proxy mounts only a nonsecret activation marker, never private state.
@@ -282,8 +282,8 @@ check. Cookies, OAuth redirects and browser origin checks still use
 
 When configured, `<release>-moyai-broker:8080` is a **ClusterIP** Service targeting
 a dedicated proxy listener. Only `<basePath>/broker/*` reaches the broker role;
-UI, login, hooks and all other paths return 404. It publishes unready endpoints
-so activation can verify the route before admitting browser traffic. Point an
+UI, login, hooks and all other paths return 404. Single-pod activation publishes
+unready endpoints for route verification. HA Services select ready replicas. Point an
 existing authenticated Cloudflare tunnel at this Service; no extra Ingress or
 AWS load balancer is created. The chart does not create DNS or Access policies.
 

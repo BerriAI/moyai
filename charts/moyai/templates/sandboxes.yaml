@@ -95,9 +95,7 @@ spec:
                 operator: In
                 values: [api, broker, coordinator, worker]
             {{- else }}
-            matchLabels:
-              app.kubernetes.io/instance: {{ .Release.Name | quote }}
-              app.kubernetes.io/component: moyai
+            matchLabels: {{ include "moyai.applicationSelector" . }}
             {{- end }}
       ports: [{protocol: TCP, port: 8443}]
   egress:
