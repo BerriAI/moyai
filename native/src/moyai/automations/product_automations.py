@@ -36,6 +36,7 @@ with workflow.unsafe.imports_passed_through():
     from ..models import Effect, Session, Turn, User, now
     from ..product_config import CORE_IDENTITY
     from ..product_identity import ProductGrant, ProductPrincipal
+    from ..workspace_features import feature_enabled, require_feature
     from .product_automation_context_models import ProductAutomationExecutionContext as ExecutionContext
     from .product_automation_models import (
         ProductAutomationBinding as Binding,
@@ -955,6 +956,7 @@ class ProductAutomationService:
             async with self.database.sessions.begin() as transaction:
                 await self._writer(transaction)
                 return await self.authorize_tool(scope, run_id, db=transaction)
+        await require_feature(db, "automations")
         await self.authorize_scope_in(db, scope)
         principal = await self.management_principal(db, scope)
         if scope.bot is not None:
@@ -1249,7 +1251,7 @@ class ProductAutomationService:
             return live[0][0].id
         record, binding = live[0] if live else (None, None)
         if record is None:
-            if initial is None:
+            if initial is None or not await feature_enabled(db, "automations"):
                 return None
             definition = self.normalize_definition(initial)
             identity = uuid4().hex
@@ -1329,6 +1331,7 @@ class ProductAutomationService:
         )
         touched_binding = False
         async with self.database.sessions.begin() as db:
+            await require_feature(db, "automations")
             await self._writer(db)
             principal = await self.identity.authorize_admission(db, grant)
             if scope is not None:
@@ -1573,6 +1576,8 @@ class ProductAutomationService:
                 if previous.automation_id != identity:
                     raise ValueError("Occurrence belongs to another automation.")
                 return {"status": previous.status, "session_id": previous.session_id, "turn_id": previous.turn_id}
+            if not await feature_enabled(db, "automations"):
+                return await receipt(db, row, binding, trigger_id, occurrence, "skipped", "Automations are disabled for this workspace.")
             definition = _definition(row)
             trigger = next((item for item in definition.triggers if item.id == trigger_id and item.schedule), None)
             if (
@@ -1653,6 +1658,7 @@ class ProductAutomationService:
         """Owner-requested one-off admission; never enables a recurring schedule."""
         key = f"manual:{identity}:{body.request_key}"
         async with self.database.sessions.begin() as db:
+            await require_feature(db, "automations")
             await self._writer(db)
             principal = await self.identity.authorize_admission(db, grant)
             row = await self._row(db, identity)

@@ -475,6 +475,8 @@ class AutomationTools(Toolset[RunScope]):
             return False
 
     async def prepare_tools(self, ctx, tool_defs):
+        if not ctx.deps.automations_enabled:
+            return [tool for tool in tool_defs if not tool.name.startswith("automation_")]
         policy_enabled = ctx.deps.bot is not None and (
             not workflow.in_workflow() or workflow.patched(BOT_POLICY_VERSION)
         )

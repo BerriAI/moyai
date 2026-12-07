@@ -28,6 +28,8 @@ import { MoyaiBrand, SidebarToggle } from "./brand"
 import { initializeAppearance } from "./appearance"
 import { AppearanceToggle } from "./appearance-toggle"
 import { SpaceBackdrop } from "./space-backdrop"
+import { getWorkspaceFeatures } from "./generated/api"
+import { WorkspaceFeaturesContext, defaultFeatures, useWorkspaceFeatures } from "./workspace-features"
 import { activeSession, pollVisible } from "./polling"
 import { SessionSidebar } from "./navigation/sidebar"
 import { SessionActionsProvider, SessionMenu, useSessionActions } from "./navigation/session-actions"
@@ -224,6 +226,16 @@ function App() {
     window.addEventListener("keydown", shortcut)
     return () => { window.removeEventListener("moyai:access-changed", accessChanged); window.removeEventListener("moyai:signed-out", signedOut); window.removeEventListener("hashchange", navigate); window.removeEventListener("keydown", shortcut) }
   }, [])
+  const features = me?.features ?? defaultFeatures
+  useEffect(() => {
+    if (!me?.features) return
+    return pollVisible(async signal => {
+      const { data } = await getWorkspaceFeatures({ signal })
+      if (!signal.aborted) setMe(current => current && current.csrf === me.csrf && (
+        current.features.bots !== data.bots || current.features.automations !== data.automations
+      ) ? { ...current, features: data } : current)
+    }, () => 30_000, () => {})
+  }, [me?.csrf, me?.features])
   const prSessionIds = [...new Set([...sessions.filter(row => !row.deleted && !sessionIsReadOnly(row)).map(row => row.id), ...(nativeSelected ? [nativeSelected] : []),
     ...(botsOpen && currentSession ? [currentSession.id] : [])])].sort().join(",")
   const connectionVersion = JSON.stringify(connections.map(item => [item.id, item.enabled, item.shared, item.revision]))
@@ -245,7 +257,7 @@ function App() {
   const newSession = () => { setStartPrivate(false); location.hash = ""; setMobileNav(false); setWorkspaceRequest(null); setSidebarReset(value => value + 1) }
   const navigateSettings = (page: string) => { if (selected && !settingsOpen) lastConversation.current = selected; location.hash = `settings/${page}` }
   const toggleSidebar = () => { if (matchMedia("(max-width: 600px)").matches) setMobileNav(value => !value); else setSidebarHidden(value => !value) }
-  return <PanelRatioProvider key={JSON.stringify([me.product_mode || "standalone", me.user.id])} scope={me.product_mode || "standalone"} userId={me.user.id}><SessionActionsProvider key={scopeKey} productMode={me.product_mode} userId={me.user.id} folders={folders} refresh={refresh} updates={sessionUpdates} optimisticSession={optimisticSession} onNewSession={newSession} onDeleted={id => { if (nativeSelected === id) newSession() }} onOpenComputer={sessionId => {
+  return <WorkspaceFeaturesContext.Provider value={features}><PanelRatioProvider key={JSON.stringify([me.product_mode || "standalone", me.user.id])} scope={me.product_mode || "standalone"} userId={me.user.id}><SessionActionsProvider key={scopeKey} productMode={me.product_mode} userId={me.user.id} folders={folders} refresh={refresh} updates={sessionUpdates} optimisticSession={optimisticSession} onNewSession={newSession} onDeleted={id => { if (nativeSelected === id) newSession() }} onOpenComputer={sessionId => {
     setWorkspaceRequest(previous => ({ sessionId, sequence: (previous?.sequence ?? 0) + 1, tab: "computer" }))
     location.hash = sessionId; setMobileNav(false)
   }}><div className={`app ${settingsOpen ? "settings-open" : ""} ${sidebarHidden ? "sidebar-collapsed" : ""}`}>
@@ -254,9 +266,9 @@ function App() {
       <div className="sidebar-brand-row"><MoyaiBrand /><Button variant="ghost" size="icon-sm" className="rail-palette-trigger" aria-label="Search sessions & commands" title="Search sessions & commands (⌘K)" aria-haspopup="dialog" aria-controls={COMMAND_PALETTE_ID} onClick={() => setPaletteOpen(true)}><Search size={15} /></Button><SidebarToggle collapsed={sidebarHidden} onToggle={toggleSidebar} /></div>
       <Button variant="secondary" className="new-chat" onClick={newSession}><Plus />New session<span className="key-hint">⌘⇧O</span></Button>
       <nav className="rail-destinations" aria-label="Workspace tools">
-        {me.user.individual !== false && <Button variant="ghost" className="rail-button" aria-current={botsOpen ? "page" : undefined} onClick={() => { location.hash = "bots"; setMobileNav(false) }}><Users />Bots</Button>}
+        {features.bots && me.user.individual !== false && <Button variant="ghost" className="rail-button" aria-current={botsOpen ? "page" : undefined} onClick={() => { location.hash = "bots"; setMobileNav(false) }}><Users />Bots</Button>}
         <Button variant="ghost" className="rail-button" onClick={() => navigateSettings("skills")}><FileText />Skills</Button>
-        <Button variant="ghost" className="rail-button" onClick={() => navigateSettings("automations")}><Clock />Automations</Button>
+        {features.automations && <Button variant="ghost" className="rail-button" onClick={() => navigateSettings("automations")}><Clock />Automations</Button>}
         {me.user.individual !== false && <Button variant="ghost" className="rail-button" aria-current={personalDot.dot?.session_id === nativeSelected ? "page" : undefined} disabled={personalDot.opening} onClick={() => void personalDot.open()}><MessageSquare />{personalDot.opening ? "Opening Dot…" : "Your Dot"}</Button>}
         <Button variant="ghost" className="rail-button" onClick={() => navigateSettings("connections")}><Link2 />Connections</Button>
       </nav>
@@ -279,13 +291,15 @@ function App() {
     <main className="main">
       {!settingsOpen && <Button className="mobile-menu" variant="outline" size="icon" aria-label="Toggle conversations" onClick={() => setMobileNav(!mobileNav)}>{mobileNav ? <X /> : <Menu />}</Button>}
       {(error || refreshError) && <div className="error global-error" role="alert">{error || refreshError}<Button variant="ghost" onClick={() => error ? setError("") : dismissRefreshError()}>Dismiss</Button></div>}
-      {botsOpen
+      {botsOpen && !features.bots
+        ? <div className="center" role="status">Bots are disabled for this workspace. <a href="#">Back to workspace</a></div>
+        : botsOpen
         ? <React.Suspense fallback={<div className="center muted">Opening bots…</div>}><BotsPage key={routeScope} route={selected} userId={me.user.id}
           renderConversation={id => <Conversation key={`${routeScope}:${id}`} id={id} me={me} connections={connections} connectionVersion={connectionVersion}
             refreshList={refresh} forgetSession={forgetSession} workspaceRequest={workspaceRequest?.sessionId === id ? workspaceRequest : null}
             pullRequests={prStates[id] ?? []} onPRUpdated={() => setPrRefresh(value => value + 1)} authorityKey={routeScope} onSession={setCurrentSession} />} /></React.Suspense>
         : settingsOpen
-        ? <React.Suspense fallback={<div className="center muted">Opening settings…</div>}><SettingsPage onStartPrivateChat={() => { newSession(); setStartPrivate(true) }} user={me.user} productMode={me.product_mode} page={selected.split("/")[1] || "overview"} onNavigate={page => { location.hash = `settings/${page}` }} onBack={() => { location.hash = lastConversation.current }} sidebarCollapsed={sidebarHidden} onToggleSidebar={toggleSidebar} onPreferences={preferences => setMe(current => current?.user.id === me.user.id && current.csrf === me.csrf ? { ...current, preferences } : current)} /></React.Suspense>
+        ? <React.Suspense fallback={<div className="center muted">Opening settings…</div>}><SettingsPage onFeatures={next => setMe(current => current?.csrf === me.csrf ? { ...current, features: next } : current)} onStartPrivateChat={() => { newSession(); setStartPrivate(true) }} user={me.user} productMode={me.product_mode} page={selected.split("/")[1] || "overview"} onNavigate={page => { location.hash = `settings/${page}` }} onBack={() => { location.hash = lastConversation.current }} sidebarCollapsed={sidebarHidden} onToggleSidebar={toggleSidebar} onPreferences={preferences => setMe(current => current?.user.id === me.user.id && current.csrf === me.csrf ? { ...current, preferences } : current)} /></React.Suspense>
         : historical && !nativeSelected
         ? <React.Suspense fallback={<div className="center muted">Opening saved history…</div>}><ProductHistory key={`${routeScope}:${selected}`} sessionId={originalId} scopeKey={routeScope} onOpenSession={openHistorySession} onStartNewNative={newSession} /></React.Suspense>
         : nativeSelected
@@ -308,7 +322,7 @@ function App() {
     <AppCommandPalette open={paletteOpen} onOpenChange={setPaletteOpen} scopeKey={`${scopeKey}:${selected}`} role={me.user.role} productMode={me.product_mode}
       current={currentSession?.id === nativeSelected ? { ...currentSession, url: originalId ? `/#run=${originalId}` : currentSession.url } : sessions.find(row => !sessionIsReadOnly(row) && row.id === nativeSelected)}
       historicalId={historical && !nativeSelected ? originalId : undefined} onNewSession={newSession} onToggleSidebar={toggleSidebar} onOpenSettings={navigateSettings} onError={setError} />
-  </div></SessionActionsProvider></PanelRatioProvider>
+  </div></SessionActionsProvider></PanelRatioProvider></WorkspaceFeaturesContext.Provider>
 }
 
 function AppCommandPalette({ current, historicalId, productMode, ...props }: {
@@ -316,11 +330,12 @@ function AppCommandPalette({ current, historicalId, productMode, ...props }: {
   onNewSession: () => void; onToggleSidebar: () => void; onOpenSettings: (page: string) => void; onError: (error: string) => void
 }) {
   const actions = useSessionActions()
+  const features = useWorkspaceFeatures()
   const session: PaletteCurrentSession | undefined = current && current.surface !== "bot" ? {
     ...actions.optimisticSession(current), source: "native", capabilities: { read: true, rename: current.can_manage ?? current.owner_id === actions.userId, pin: true, move: true },
   } : historicalId ? { id: historicalId, title: "Saved session", source: "legacy", read_only: true } : undefined
   return <CommandPalette {...props} scopeLabel="Your accessible sessions" currentSession={session} busy={actions.busy} search={searchSessions}
-    destinations={settingsDestinations.filter(item => !item.productOnly || productMode === "existing")} onOpenSession={openSessionReference}
+    destinations={settingsDestinations.filter(item => (!item.productOnly || productMode === "existing") && (item.page !== "automations" || features.automations))} onOpenSession={openSessionReference}
     onNewFolder={() => actions.openEditor({ action: "folder-create" })}
     onCopySessionLink={async row => { await navigator.clipboard.writeText(`${location.origin}${appPath("/")}#${sessionReferenceHash(row)}`) }}
     onRenameSession={() => { if (current) actions.openEditor({ action: "rename", session: current }) }}
@@ -803,7 +818,7 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, for
       <div className="chat-layout"><div className="chat-content">
         {!space && <SpaceBackdrop variant="chat" />}
         {fileDrop.dragging && <FileDropOverlay />}
-        {dot && <DotFollowing key={`${authorityKey}:${connectionVersion}:${id}`}
+        {dot && <DotFollowing automations={me.features?.automations !== false} key={`${authorityKey}:${connectionVersion}:${id}`}
           hasDraft={Boolean(draft.trim())} onDraft={text => { setDraft(text); setComposerFocus(value => value + 1) }} />}
         {sideMode && view.goal && <Dialog open={goalEditorOpen} onOpenChange={setGoalEditorOpen}><DialogContent className="goal-side-dialog">
           <DialogHeader><DialogTitle>Edit goal</DialogTitle><DialogDescription>Review the objective and its budget.</DialogDescription></DialogHeader>
@@ -821,7 +836,7 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, for
           }}
           onClickCapture={event => previewFileLink(event, id, sideMode ? onOpenFile : openOutput)}>
           {historyState.complete && !messages.length && (dot
-            ? <DotWelcome dot={dot} hasDraft={Boolean(draft.trim())} onDraft={text => { setDraft(text); setComposerFocus(value => value + 1) }} />
+            ? <DotWelcome automations={me.features?.automations !== false} dot={dot} hasDraft={Boolean(draft.trim())} onDraft={text => { setDraft(text); setComposerFocus(value => value + 1) }} />
             : bot ? <div className="empty-chat"><h2>Talk to {bot.name}</h2><p className="muted">{bot.description || "Give this bot a task or ask a question."}</p><p className="muted">This conversation and the bot’s memory are available to everyone with permission to use it.</p></div>
             : <div className="empty-chat"><h2>Start with a task or a question.</h2><p className="muted">Your work and saved outputs stay with this conversation.</p></div>)}
           {visibleMessages.map(message => {

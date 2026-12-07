@@ -224,3 +224,8 @@
 .native-settings .ns-billing-payer { display: grid; gap: 8px; padding: 20px; border: 1px solid var(--ui-border); border-radius: 8px; }
 .native-settings .ns-billing-payer label { font-weight: 500; }
 .native-settings .ns-billing-payer [data-slot="select-trigger"] { width: min(100%, 19rem); }
+
+.native-settings .ns-workspace-features { display: grid; gap: 8px; max-width: 42rem; margin-bottom: 24px; }
+.native-settings .ns-workspace-features h2 { margin: 0; font-size: 1rem; }
+.native-settings .ns-feature-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 12px 0; border-bottom: 1px solid var(--ui-border); }
+.native-settings .ns-feature-row label { font-weight: 500; }

@@ -5,11 +5,18 @@ from .dot_notifications import DotNotificationEdit, DotNotifications, DotNotific
 from .dot_status import DotActivityView
 from .dot_status import read as read_activity
 from .models import User
+from .workspace_features import feature_enabled
 
 
 def routes(runtime, actor) -> APIRouter:
     router = APIRouter()
     notifications = DotNotifications(runtime)
+
+    async def attention_available() -> bool:
+        if runtime.product_automations is None:
+            return False
+        async with runtime.database.sessions() as db:
+            return await feature_enabled(db, "automations")
 
     @router.get("/api/dot/notifications", operation_id="getDotNotifications")
     async def notification_settings(user: User = Depends(actor)) -> DotNotificationSettings:
@@ -23,14 +30,14 @@ def routes(runtime, actor) -> APIRouter:
     async def read(user: User = Depends(actor)) -> DotView:
         return DotView(
             session_id=await runtime.database.dots.read(user),
-            attention_available=runtime.product_automations is not None,
+            attention_available=await attention_available(),
         )
 
     @router.post("/api/dot", operation_id="openPersonalDot")
     async def open_dot(user: User = Depends(actor)) -> DotView:
         return DotView(
             session_id=await runtime.database.dots.open(user),
-            attention_available=runtime.product_automations is not None,
+            attention_available=await attention_available(),
         )
 
     @router.get("/api/dot/items", operation_id="listDotItems")

@@ -15,6 +15,7 @@ from ..contracts import RunScope
 from ..models import Session, Turn, now
 from ..product_config import CORE_IDENTITY
 from ..product_identity import ProductGrant
+from ..workspace_features import require_feature
 from .product_automation_access_models import ProductAutomationChatGrant as ChatGrant
 from .product_automation_models import ProductAutomationBinding as Binding
 from .product_automation_models import ProductAutomationOccurrence as Occurrence
@@ -42,6 +43,7 @@ class ProductAutomationAccess:
         ):
             raise HTTPException(403, "Only the originating bot monitor can complete itself.")
         service = self.service
+        await require_feature(db, "automations")
         await service.authorize_scope_in(db, scope)
         link = await db.get(BotSession, scope.session_id)
         generated = await db.get(ProductAutomationTurn, scope.turn_id)
@@ -137,6 +139,7 @@ class ProductAutomationAccess:
         self, db: AsyncSession, scope: RunScope, *, individual: bool = True,
     ) -> tuple[Any, Occurrence | None]:
         service = self.service
+        await require_feature(db, "automations")
         await service.authorize_scope_in(db, scope)
         if scope.product_grant is None:
             raise HTTPException(403, "A current product requester is required.")

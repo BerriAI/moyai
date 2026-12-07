@@ -110,6 +110,9 @@ async def read(
     if db is None:
         async with database.sessions.begin() as transaction:
             return await read(database, actor, automations, db=transaction)
+    from .workspace_features import feature_enabled
+    if automations is not None and not await feature_enabled(db, "automations"):
+        automations = None
     discovery = database.dots.discovery
     destination = await discovery.owner_session(db, actor)
     grants = {grant.id: grant for grant in await discovery.visible_grants(db, actor)}
