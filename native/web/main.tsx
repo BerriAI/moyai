@@ -80,6 +80,7 @@ const settingsDestinations = [
   { page: "skills", label: "Skills" }, { page: "automations", label: "Automations" }, { page: "memory", label: "Memory" },
   { page: "connections", label: "Connections" }, { page: "secrets", label: "Secrets" },
   { page: "personal-slack", label: "Personal Slack", productOnly: true },
+  { page: "admin", label: "Admin settings", adminOnly: true },
   { page: "users", label: "Users", adminOnly: true }, { page: "performance", label: "Performance", adminOnly: true },
   { page: "usage", label: "Spend & usage", adminOnly: true },
 ]
@@ -845,7 +846,8 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, for
                 {message.attachment_status?.filter(file => file.error || file.preview_error).map((file, index) => <p role="status" key={file.file_id ?? index}>{file.name || "Slack attachment"}: {file.error ? "File unavailable. Open the message in Slack to retry or share it again." : "Preview unavailable. The original file is attached."}</p>)}
               </div>
               {session.chat_role && message.role === "user" && turn && <details><summary>Execution details</summary>
-                  <p>Requester and payer: {message.author_name || turn.actor_id}</p>
+                  <p>Requested by {message.author_name || turn.actor_id}</p>
+                  <p>Billed to {turn.billing_payer_id && turn.billing_payer_id !== turn.actor_id ? "session creator" : (message.author_name || turn.actor_id)}</p>
                   <p>Connected accounts: {turn.connections.length ? turn.connections.join(", ") : "None"}</p>
                 </details>}
                 {message.role === "user" && message.sent_as_goal && <GoalMessageLabel />}

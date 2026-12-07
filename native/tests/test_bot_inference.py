@@ -15,6 +15,7 @@ from test_product_authority import admitted_product, demote
 from test_product_identity import google_cookie, request
 from test_product_inference import inference, install_broker_upstream, perform
 
+from moyai.billing.workspace_policy import BillingPolicyEdit, change_policy
 from moyai.bot_contracts import BotConnectionAdd, BotCreate, BotMemberEdit, BotPermissions
 from moyai.contracts import NewMessage
 from moyai.delegation import DelegationService
@@ -77,24 +78,33 @@ async def shared_bot(ctx, *, connected=False):
 
 
 @pytest.mark.parametrize("child", [False, True])
-async def test_inference_uses_creator_payer_and_preserves_shared_sender(inference, child):
+@pytest.mark.parametrize("sender_pays", [False, True])
+async def test_inference_uses_workspace_payer_and_preserves_shared_sender(inference, child, sender_pays):
     ctx = inference
     ctx.service.settings.moyai_customer_org_alias = "moyai"
+    if sender_pays:
+        async with ctx.product.database.sessions.begin() as db:
+            await change_policy(db, BillingPolicyEdit(mode="message_sender", revision=0), ctx.product.actor)
     member, _ = await shared_bot(ctx)
+    if sender_pays:
+        async with ctx.product.database.sessions.begin() as db:
+            await change_policy(db, BillingPolicyEdit(mode="session_creator", revision=1), ctx.product.actor)
     if child:
         await DelegationService(ctx.product.database).start(ctx.scope, "child", "Bounded child.")
         ctx.turn = await ctx.product.database.claim_next()
         ctx.scope = (await ctx.product.database.admission.prepare(ctx.turn.id)).scope
     response = await perform(ctx)
     assert response.status_code == 200 and len(ctx.calls) == 1
-    assert ctx.calls[0]["x-litellm-customer-member-id"] == "moyai:admin@example.test"
+    expected = "member@example.test" if sender_pays else "admin@example.test"
+    assert ctx.calls[0]["x-litellm-customer-member-id"] == f"moyai:{expected}"
     async with ctx.product.database.sessions() as db:
         request_row = await db.scalar(select(ProductInferenceRequest))
         usage = await db.scalar(select(InferenceUsage))
         turn = await db.get(Turn, ctx.turn.id)
         provenance = await db.get(ProductTurnAuthority, turn.id)
-        assert request_row.actor_id == usage.actor_id == ctx.product.actor.id
-        assert request_row.authority_version == ctx.product.principal.authority_version
+        assert request_row.actor_id == usage.actor_id == (member.id if sender_pays else ctx.product.actor.id)
+        expected_version = provenance.authority_version if sender_pays else ctx.product.principal.authority_version
+        assert request_row.authority_version == expected_version
         assert turn.actor_id == provenance.actor_id == member.id
 
 

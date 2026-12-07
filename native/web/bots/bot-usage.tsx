@@ -17,7 +17,7 @@ export function BotUsagePage({ bot, onChanged, onAccessLost }: {
   const usage = read.data, total = usage.total
   return <div className="bot-usage">
     <ReadNotice error={read.error} retry={read.refresh} />
-    <p>Model spending for this bot’s chat, Slack conversations, and every session it starts. Billed to the creator.</p>
+    <p>Model spending for this bot’s chat, Slack conversations, and every session it starts.</p>
     <div className="bot-section-heading"><p>{date(usage.start_at)} – {date(usage.resets_at)} · UTC</p>
       <Button variant="outline" size="sm" onClick={read.refresh}>Refresh usage</Button></div>
     <dl className="bot-usage-totals">

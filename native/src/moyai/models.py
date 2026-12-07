@@ -34,6 +34,14 @@ class User(Base):
     preferences: Mapped[str] = mapped_column(Text, default="{}")
 
 
+class WorkspaceBillingPolicy(Base):
+    __tablename__ = "moyai_workspace_billing_policy"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    mode: Mapped[str] = mapped_column(String(20))
+    revision: Mapped[int] = mapped_column(Integer)
+    updated_by: Mapped[str] = mapped_column(ForeignKey("moyai_users.id"))
+
+
 class LoginAttempt(Base):
     __tablename__ = "moyai_login_attempts"
     id: Mapped[str] = mapped_column(String(128), primary_key=True)
@@ -134,6 +142,18 @@ class Turn(Base):
     accepted_at: Mapped[str | None] = mapped_column(String(40), nullable=True)
     created_at: Mapped[str] = mapped_column(String(40), default=now)
     finished_at: Mapped[str | None] = mapped_column(String(40), nullable=True)
+
+    billing_payer_id: Mapped[str | None] = mapped_column(String(512))
+    billing_payer_version: Mapped[str | None] = mapped_column(String(64))
+
+    def inherit_payer(self, previous: Turn) -> None:
+        self.billing_payer_id = previous.billing_payer_id
+        self.billing_payer_version = previous.billing_payer_version
+
+    def same_payer(self, other: Turn) -> bool:
+        return (self.billing_payer_id or self.actor_id, self.billing_payer_version) == (
+            other.billing_payer_id or other.actor_id, other.billing_payer_version,
+        )
 
 
 class ProductTurnAuthority(Base):

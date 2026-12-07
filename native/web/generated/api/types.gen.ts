@@ -2116,6 +2116,34 @@ export type BillingModelTotals = {
 };
 
 /**
+ * BillingPolicyEdit
+ */
+export type BillingPolicyEdit = {
+    /**
+     * Mode
+     */
+    mode: 'message_sender' | 'session_creator';
+    /**
+     * Revision
+     */
+    revision: number;
+};
+
+/**
+ * BillingPolicyView
+ */
+export type BillingPolicyView = {
+    /**
+     * Mode
+     */
+    mode: 'message_sender' | 'session_creator' | null;
+    /**
+     * Revision
+     */
+    revision: number;
+};
+
+/**
  * BillingReport
  */
 export type BillingReport = {
@@ -7593,6 +7621,10 @@ export type GoalStartedResult = {
      * Actor Id
      */
     actor_id: string;
+    /**
+     * Billing Payer Id
+     */
+    billing_payer_id: string | null;
     /**
      * Connections
      */
@@ -13426,6 +13458,10 @@ export type SessionTurn = {
      */
     actor_id: string;
     /**
+     * Billing Payer Id
+     */
+    billing_payer_id: string | null;
+    /**
      * Connections
      */
     connections: Array<string>;
@@ -14901,6 +14937,10 @@ export type TurnView = {
      * Actor Id
      */
     actor_id: string;
+    /**
+     * Billing Payer Id
+     */
+    billing_payer_id: string | null;
     /**
      * Connections
      */
@@ -23275,6 +23315,47 @@ export type GetWorkspaceResponses = {
 };
 
 export type GetWorkspaceResponse = GetWorkspaceResponses[keyof GetWorkspaceResponses];
+
+export type GetWorkspaceBillingPolicyData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/settings/admin/billing';
+};
+
+export type GetWorkspaceBillingPolicyResponses = {
+    /**
+     * Successful Response
+     */
+    200: BillingPolicyView;
+};
+
+export type GetWorkspaceBillingPolicyResponse = GetWorkspaceBillingPolicyResponses[keyof GetWorkspaceBillingPolicyResponses];
+
+export type UpdateWorkspaceBillingPolicyData = {
+    body: BillingPolicyEdit;
+    path?: never;
+    query?: never;
+    url: '/api/settings/admin/billing';
+};
+
+export type UpdateWorkspaceBillingPolicyErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type UpdateWorkspaceBillingPolicyError = UpdateWorkspaceBillingPolicyErrors[keyof UpdateWorkspaceBillingPolicyErrors];
+
+export type UpdateWorkspaceBillingPolicyResponses = {
+    /**
+     * Successful Response
+     */
+    200: BillingPolicyView;
+};
+
+export type UpdateWorkspaceBillingPolicyResponse = UpdateWorkspaceBillingPolicyResponses[keyof UpdateWorkspaceBillingPolicyResponses];
 
 export type ListSettingsAutomationsData = {
     body?: never;

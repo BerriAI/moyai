@@ -209,7 +209,7 @@ class SwarmService:
             prompt="Host-generated swarm wake (not a new human instruction).\n" + prompt,
             request_key=f"swarm:{mission.generation}:{identity}",
             model=member.model, connections=json.loads(mission.connections), attachments=attachments or [],
-        ), db=db, swarm_generated=True)
+        ), db=db, swarm_generated=True, billing_origin=await db.get(Turn, mission.source_turn_id))
 
     async def admit(
         self, db: AsyncSession, actor: User, session_id: str, body: NewMessage,

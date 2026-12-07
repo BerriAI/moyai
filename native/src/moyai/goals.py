@@ -330,7 +330,7 @@ class Goals:
         turn = await self.database.admission.submit(actor, goal.session_id, NewMessage(
             prompt=prompt, request_key=key, model=goal.model, connections=json.loads(goal.connections),
             attachments=attachments or [],
-        ), db=db)
+        ), db=db, billing_origin=await db.get(Turn, goal.source_turn_id) if generated and goal.source_turn_id else None)
         await db.flush()
         binding = await db.get(GoalTurn, turn.id)
         assert binding is not None
