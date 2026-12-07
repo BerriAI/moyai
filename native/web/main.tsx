@@ -512,7 +512,7 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, for
     }
   }
   const accountScope = view ? `${id}:${view.session.visibility}:${view.session.surface}:${connectionVersion}:${accountRevision}` : ""
-  const effectiveConnections = accountCatalog.scope === accountScope ? accountCatalog.rows.filter(row => row.enabled) : []
+  const effectiveConnections = accountCatalog.scope === accountScope ? accountCatalog.rows.filter(row => row.enabled && (view?.session.visibility === "private" || row.shared || row.kind === "mcp")) : []
   const preferredAccounts = me.preferences?.connection_ids ?? selectedAccounts
   const skipAccounts = skippedAccountScope === accountScope
   const sendAccounts = skipAccounts ? [] : preferredAccounts.filter(id => effectiveConnections.some(row => row.id === id))
