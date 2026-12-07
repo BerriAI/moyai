@@ -1,15 +1,27 @@
 # Customer spend attribution
 
 Under **Settings → Administration → Admin settings**, a workspace administrator
-can choose **Who pays for model usage?** Select **Message sender** to bill each
-participant for their own messages, or **Session creator** to bill the person who
-created the conversation. In bots, the creator is the bot creator. The choice
-applies to newly accepted messages across existing and new conversations,
-including Slack. Before the first choice, ordinary chats bill the sender and
-bots bill their creator. Scheduled bot work continues to use its creator.
+can choose **Shared chat ownership** under **Spend attribution and tool access**.
 
-The requester retains their own permissions and connected accounts. Retries,
-approval continuations and delegated model calls keep the original payer. The
+- **Session creator owned** charges each message to the creator. Contributors in
+  shared web chats use the creator’s eligible connections. The creator reviews
+  connected tool calls that require approval.
+- **User specific** charges each message to its sender and runs connected tools
+  with that sender’s access. Any contributor who can use the same tool on the
+  same connection can approve or decline the call. A viewer cannot review it.
+
+The setting applies to new messages. Existing billing-only settings retain their
+original behavior until an admin selects and saves shared chat ownership. An
+unconfigured workspace bills ordinary chats to the sender and bots to the bot
+creator. Bot and Slack billing follows the selected mode. Bot resources,
+Slack account permissions and scheduled bot work retain their existing policies.
+
+In shared web chats (including invite-only chats), participants see the results
+of tools used in the conversation. Eligible connections include workspace
+connections and the selected owner’s remote MCP connections. Provider accounts
+restricted to private conversations retain that restriction. Turning off an
+account or revoking access stops further authorized use. Approval continuations
+and delegated model calls keep the original payer. The
 broker applies the payer to usage records, LiteLLM attribution, and any inference
 credential obtained through Gateway sign-in. A revoked grant stops dispatch.
 Historical costs keep their recorded attribution.

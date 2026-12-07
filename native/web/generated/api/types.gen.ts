@@ -2120,6 +2120,10 @@ export type BillingModelTotals = {
  */
 export type BillingPolicyEdit = {
     /**
+     * Include Tool Access
+     */
+    include_tool_access?: boolean;
+    /**
      * Mode
      */
     mode: 'message_sender' | 'session_creator';
@@ -2133,6 +2137,10 @@ export type BillingPolicyEdit = {
  * BillingPolicyView
  */
 export type BillingPolicyView = {
+    /**
+     * Includes Tool Access
+     */
+    includes_tool_access: boolean;
     /**
      * Mode
      */

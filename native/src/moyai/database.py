@@ -557,19 +557,19 @@ class Database:
 
     async def resolve_grants(
         self, db: AsyncSession, actor_id: str, ids: list[str], *, shared_session: bool = False,
-        surface: str = "web",
+        surface: str = "web", personal_mcp: bool = False,
     ) -> list[Grant]:
         if self.product_connections is not None:
             return await self.product_connections.resolve_grants(
-                actor_id, ids, shared_session=shared_session, surface=surface, db=db,
+                actor_id, ids, shared_session=shared_session, surface=surface, db=db, personal_mcp=personal_mcp,
             )
         if self.product_authority_enabled and ids:
             raise HTTPException(503, "Canonical product connections are not configured.")
-        return await self.native_grants(db, actor_id, ids, shared_session=shared_session, surface=surface)
+        return await self.native_grants(db, actor_id, ids, shared_session=shared_session, surface=surface, personal_mcp=personal_mcp)
 
     async def native_grants(
         self, db: AsyncSession, actor_id: str, ids: list[str], *, shared_session: bool = False,
-        kinds: frozenset[str] | None = None, surface: str = "web",
+        kinds: frozenset[str] | None = None, surface: str = "web", personal_mcp: bool = False,
     ) -> list[Grant]:
         """Resolve stored native grants on the caller's admission transaction."""
         grants: list[Grant] = []
@@ -587,7 +587,8 @@ class Database:
             ):
                 raise HTTPException(403, "A selected connection is no longer available.")
             slack_github = surface == "slack" and row.kind == "github" and policy.get("oauth") and owner
-            if shared_session and not row.shared and not slack_github:
+            owned_mcp = personal_mcp and surface == "web" and row.kind == "mcp" and not row.shared
+            if shared_session and not row.shared and not (slack_github or owned_mcp):
                 raise HTTPException(403, "Use a private conversation for a personal connection.")
             if policy.get("oauth") and (
                 row.shared or owner is None or row.owner_id != owner
@@ -600,7 +601,7 @@ class Database:
                 raise HTTPException(403, "This personal OAuth connection is unavailable.")
             grants.append(Grant(
                 id=row.id, kind=row.kind, revision=row.revision,
-                credential=row.credential, read_only=row.read_only, policy=policy,
+                credential=row.credential, read_only=row.read_only, policy=policy, personal_chat_tool=owned_mcp,
             ))
         return grants
 
@@ -677,6 +678,10 @@ class Database:
         turn = await db.get(Turn, scope.turn_id)
         if turn is None or turn.session_id != session.id:
             raise PermissionError("The execution's original turn is unavailable.")
+        from .billing.workspace_policy import require_tool_owner
+        if scope.tool_ownership != turn.tool_ownership or scope.tool_actor_id != turn.tool_actor_id:
+            raise PermissionError("The task's original tool authority changed.")
+        await require_tool_owner(self, db, turn)
         bot = await self.bot_execution.authorize(db, turn, scope=scope)
         if bot is not None:
             return bot[1]
@@ -696,7 +701,7 @@ class Database:
             # context before capability catalogs or credentials release content.
             scope.execution_context = context
         return await self.resolve_grants(
-            db, scope.actor_id, [grant.id for grant in scope.grants],
+            db, turn.tool_actor_id, [grant.id for grant in scope.grants], personal_mcp=turn.tool_ownership is not None,
             shared_session=context.visibility == "shared", surface=context.surface,
         )
 
@@ -1151,12 +1156,16 @@ class Database:
     async def resume(
         self, actor: User, session_id: str, previous_id: str,
         request_key: str, results: dict[str, Any], *, received_at: str | None = None,
-        reviewed_bot_decisions: dict[str, bool] | None = None,
+        reviewed_bot_decisions: dict[str, bool] | None = None, transaction: AsyncSession | None = None,
     ) -> Turn:
         admitted_at = now()
         fingerprint = hashlib.sha256(json.dumps(
             {"previous": previous_id, "results": results}, sort_keys=True
         ).encode()).hexdigest()
+        if transaction is not None:
+            return await self._resume(actor, session_id, previous_id, request_key, results, fingerprint,
+                                      transaction=transaction, received_at=received_at, admitted_at=admitted_at,
+                                      reviewed_bot_decisions=reviewed_bot_decisions)
         try:
             return await self._resume(
                 actor, session_id, previous_id, request_key, results, fingerprint,
@@ -1254,6 +1263,11 @@ class Database:
                 (g.id, g.revision) for g in original.scope.grants
             ]:
                 raise HTTPException(403, "Access changed while waiting. This approval cannot restore it.")
+            if previous.tool_ownership and results.get("approvals"):
+                from .shared_tool_reviews import decisions
+                approved = await decisions(self, db, previous)
+                if approved != results["approvals"]:
+                    raise HTTPException(403, "Review each tool call with its authorized account in the shared chat.")
             from .bot_account_contracts import ACCOUNT_TOOL
             from .questions import pending_questions
             pending = pending_questions(self, previous)

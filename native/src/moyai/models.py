@@ -40,6 +40,7 @@ class WorkspaceBillingPolicy(Base):
     mode: Mapped[str] = mapped_column(String(20))
     revision: Mapped[int] = mapped_column(Integer)
     updated_by: Mapped[str] = mapped_column(ForeignKey("moyai_users.id"))
+    includes_tool_access: Mapped[bool | None] = mapped_column(Boolean)
 
 
 class LoginAttempt(Base):
@@ -146,12 +147,21 @@ class Turn(Base):
     billing_payer_id: Mapped[str | None] = mapped_column(String(512))
     billing_payer_version: Mapped[str | None] = mapped_column(String(64))
 
+    tool_ownership: Mapped[str | None] = mapped_column(String(20))
+
+    @property
+    def tool_actor_id(self) -> str:
+        if self.tool_ownership == "session_creator" and self.billing_payer_id:
+            return self.billing_payer_id
+        return self.actor_id
+
     def inherit_payer(self, previous: Turn) -> None:
+        self.tool_ownership = previous.tool_ownership
         self.billing_payer_id = previous.billing_payer_id
         self.billing_payer_version = previous.billing_payer_version
 
     def same_payer(self, other: Turn) -> bool:
-        return (self.billing_payer_id or self.actor_id, self.billing_payer_version) == (
+        return self.tool_ownership == other.tool_ownership and (self.billing_payer_id or self.actor_id, self.billing_payer_version) == (
             other.billing_payer_id or other.actor_id, other.billing_payer_version,
         )
 

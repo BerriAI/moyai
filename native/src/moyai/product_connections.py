@@ -218,7 +218,7 @@ class ProductConnections:
 
     async def resolve_grants(
         self, actor_id: str, selections: list[str], *,
-        shared_session: bool = False, surface: str = "web", db: AsyncSession | None = None,
+        shared_session: bool = False, surface: str = "web", db: AsyncSession | None = None, personal_mcp: bool = False,
     ) -> list[Grant]:
         if not selections:
             return []
@@ -237,7 +237,7 @@ class ProductConnections:
                     ),
                 )))
                 return await self.database.native_grants(
-                    transaction, actor_id, identities, shared_session=shared_session, surface=surface,
+                    transaction, actor_id, identities, shared_session=shared_session, surface=surface, personal_mcp=personal_mcp,
                 )
 
             if db is not None:
@@ -302,7 +302,7 @@ class ProductConnections:
         return await db.run_sync(snapshot)
 
     async def require_scope(self, scope: RunScope) -> None:
-        if scope.bot is not None:
+        if scope.bot is not None or scope.tool_ownership is not None:
             self._check_grants(scope, await self.database.authorize_scope(scope))
             return
         current = await self.resolve_grants(
@@ -433,7 +433,7 @@ class ProductConnections:
                 ProductSlackBinding.session_id == scope.session_id, SlackThread.channel_id == channel,
             ))
         if owner is None or not (
-            owner == scope.actor_id or await source_database(self.identities.same_requester, scope.actor_id, owner)
+            owner == scope.tool_actor_id or await source_database(self.identities.same_requester, scope.tool_actor_id, owner)
         ):
             raise ToolFailed(
                 "Bot DM reads are limited to this Slack conversation's verified requester. "

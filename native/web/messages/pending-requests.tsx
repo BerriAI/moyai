@@ -62,9 +62,13 @@ export function PendingRequests({ pending, turnId, sessionId, submitted, onAccep
       return { header: question.header, selected: nextCustom[key]?.trim() ? [] : nextValues[key] ?? [], custom_answer: nextCustom[key]?.trim() || null }
     }) }]))
     const body: ApprovalReply = { turn_id: turnId, request_key: requestKey.current, approvals, answers, ...(logins.length ? { browser_logins: nextLogins } : {}) }
+    let completed = true
     try {
       if (submitAnswer) await submitAnswer(body)
-      else await createSessionAnswer({ path: { session_id: sessionId }, body })
+      else {
+        const { data } = await createSessionAnswer({ path: { session_id: sessionId }, body })
+        completed = data.status !== "waiting"
+      }
     }
     catch (e) {
       submitting.current = false
@@ -73,7 +77,12 @@ export function PendingRequests({ pending, turnId, sessionId, submitted, onAccep
     }
     // Once accepted, only refresh the conversation; never reopen this answer.
     restoreFocus.current = null
-    onAccepted()
+    if (completed) onAccepted()
+    else {
+      submitting.current = false
+      requestKey.current = crypto.randomUUID()
+      setApprovals({})
+    }
     await refreshSubmitted()
   }
   if (pending.account_request) return botId && userId && pending.calls[0]

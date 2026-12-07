@@ -22,7 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from . import chat_sharing
 from .automations.product_automation_models import ProductAutomationTurn
-from .billing.workspace_policy import bind_payer
+from .billing.workspace_policy import bind_payer, require_tool_owner
 from .bot_execution import AdmittedBotInput
 from .contracts import ExecutionContext, NewMessage, PreparedTurn, RunScope
 from .delegation_authority import DelegatedAuthority, saved_authority
@@ -186,16 +186,29 @@ class TurnAdmission:
                 ]))
             if responsibility_generated and selections:
                 raise PermissionError("Responsibility reviews cannot select connected accounts.")
+            turn_id = new_id()
+            turn = Turn(
+                id=turn_id, session_id=session_id, actor_id=actor.id,
+                request_key=body.request_key, request_fingerprint=fingerprint,
+                prompt=self.database.security.seal(body.prompt),
+                model=model, mode=body.mode,
+                workflow_id=f"moyai-turn-{turn_id}",
+            )
+            await bind_payer(self.database, transaction, turn, session, bot=bot_input,
+                             origin=billing_origin or (bot_input.parent if bot_input else None),
+                             interactive=not (swarm_generated or automation_generated or responsibility_generated or delegated_authority))
             grants = bot_input.grants if bot_input is not None else await self.database.resolve_grants(
-                transaction, actor.id, selections, shared_session=context.visibility == "shared",
+                transaction, turn.tool_actor_id, selections, shared_session=context.visibility == "shared",
+                personal_mcp=turn.tool_ownership is not None,
                 surface=context.surface,
             )
             if delegated_authority is not None and grants != delegated_authority.grants:
                 raise PermissionError("Connection access changed before delegation.")
             selected_ids = [grant.id for grant in grants]
+            turn.connections = json.dumps(selected_ids)
             proposed = RunScope(
                 session.id, "", actor.id, model, grants, session.visibility, session.surface,
-                bot=bot_input.authority if bot_input is not None else None,
+                bot=bot_input.authority if bot_input is not None else None, tool_ownership=turn.tool_ownership,
             )
             if session.workspace and session.workspace_scope != proposed.workspace_key:
                 raise HTTPException(
@@ -224,16 +237,6 @@ class TurnAdmission:
                         text_results(pending, body.prompt), fingerprint,
                         received_at=received_at, admitted_at=admitted_at, transaction=transaction, reply=body,
                     )
-            turn_id = new_id()
-            turn = Turn(
-                id=turn_id, session_id=session_id, actor_id=actor.id,
-                request_key=body.request_key, request_fingerprint=fingerprint,
-                prompt=self.database.security.seal(body.prompt),
-                model=model, mode=body.mode, connections=json.dumps(selected_ids),
-                workflow_id=f"moyai-turn-{turn_id}",
-            )
-            await bind_payer(self.database, transaction, turn, session, bot=bot_input,
-                             origin=billing_origin or (bot_input.parent if bot_input else None))
             if body.mode == "asap" and session.active_turn and not automation_generated and bot_input is None:
                 active = await transaction.get(Turn, session.active_turn)
                 same_authority = True
@@ -351,8 +354,10 @@ class TurnAdmission:
                 raise PermissionError("This turn is no longer authorized to execute.")
             context = await self.database.execution_context(db, session, turn_id=turn.id)
             bot = await self.database.bot_execution.authorize(db, turn)
+            await require_tool_owner(self.database, db, turn)
             grants = bot[1] if bot is not None else await self.database.resolve_grants(
-                db, actor.id, json.loads(turn.connections), shared_session=context.visibility == "shared",
+                db, turn.tool_actor_id, json.loads(turn.connections), shared_session=context.visibility == "shared",
+                personal_mcp=turn.tool_ownership is not None,
                 surface=context.surface,
             )
             from .bot_execution_models import BotInputReceipt, BotSession
@@ -365,7 +370,7 @@ class TurnAdmission:
             scope = RunScope(
                 session.id, turn.id, actor.id, turn.model, grants, session.visibility,
                 "automation" if context.surface == "automation" else session.surface,
-                product_grant=product_grant, billing_payer_id=turn.billing_payer_id,
+                product_grant=product_grant, billing_payer_id=turn.billing_payer_id, tool_ownership=turn.tool_ownership,
                 swarm_id=member.mission_id if member else None,
                 swarm_name=member.name if member else None,
                 delegation_depth=delegation.depth if delegation else 0,

@@ -90,7 +90,7 @@ class CanonicalConnectorExecution:
     async def tool(self, scope: RunScope, grant: Grant, name: str, arguments: dict[str, Any]) -> Any:
         """Execute a selected canonical tool without exposing helper rebinding."""
         service = self.connections
-        account_actor = scope.actor_id
+        account_actor = scope.tool_actor_id
         if scope.bot is not None:
             async with service.database.sessions.begin() as db:
                 account_actor = await service.database.bot_execution.connection_giver(db, scope, grant)

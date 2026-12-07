@@ -768,11 +768,12 @@ def create_app(runtime: Runtime, *, run_dispatcher: bool = True) -> FastAPI:
             if selections != connections:
                 context = await runtime.database.execution_context(db, session, turn_id=turn.id)
                 grants = await runtime.database.resolve_grants(
-                    db, turn.actor_id, selections,
+                    db, turn.tool_actor_id, selections, personal_mcp=turn.tool_ownership is not None,
                     shared_session=context.visibility == "shared", surface=context.surface,
                 )
                 proposed = RunScope(
                     session.id, turn.id, turn.actor_id, turn.model, grants, session.visibility, session.surface,
+                    tool_ownership=turn.tool_ownership, billing_payer_id=turn.billing_payer_id,
                 )
                 if session.workspace and session.workspace_scope != proposed.workspace_key:
                     raise HTTPException(409, "Start a new conversation for the changed gateway connection.")
@@ -846,7 +847,7 @@ def create_app(runtime: Runtime, *, run_dispatcher: bool = True) -> FastAPI:
         session_id: str, body: ApprovalReply, request: Request, user: User = Depends(actor),
     ) -> TurnView:
         async with runtime.database.sessions() as db:
-            await runtime.database.allowed_session(db, session_id, user, access="contributor")
+            chat = await runtime.database.allowed_session(db, session_id, user, access="contributor")
             turn = await db.get(Turn, body.turn_id)
             if not turn or turn.session_id != session_id or not turn.conversation:
                 raise HTTPException(409, "This conversation is not waiting for an answer.")
@@ -854,6 +855,13 @@ def create_app(runtime: Runtime, *, run_dispatcher: bool = True) -> FastAPI:
             pending = conversation.deferred_tool_requests
             if pending is None:
                 raise HTTPException(409, "There are no pending requests.")
+        from . import shared_tool_reviews
+        collaborative = shared_tool_reviews.reviewable(chat, turn, pending)
+        if collaborative:
+            reviewed = await shared_tool_reviews.submit(runtime.database, user, session_id, body, pending,
+                                                        request.state.moyai_received_at)
+            if reviewed is not None:
+                return TurnView.model_validate(turn_view(reviewed))
         resumed_actor = await answer_actor(runtime, user, turn)
         async with runtime.database.sessions() as db:
             calls, approvals = {}, {}
@@ -861,6 +869,8 @@ def create_app(runtime: Runtime, *, run_dispatcher: bool = True) -> FastAPI:
                 from .product_slack_controls import stored_replies
                 calls, approvals = await stored_replies(runtime, db, turn)
                 calls.update(await runtime.product_secrets.execution.resolved_calls(db, turn, resumed_actor))
+            if collaborative:
+                approvals.update(await shared_tool_reviews.decisions(runtime.database, db, turn))
             questions = {call.tool_call_id: call for call in pending.calls}
             if body.browser_logins:
                 from .browser_login import TOOL_NAME, login_result
@@ -958,29 +968,39 @@ def create_app(runtime: Runtime, *, run_dispatcher: bool = True) -> FastAPI:
     async def connections(
         user: User = Depends(actor), session_id: str | None = None, shared: bool = False,
     ) -> list[ConnectionView]:
+        from .billing.workspace_policy import policy, shared_web_chat
         surface = "web"
+        tool_actor = user.id
+        personal_mcp = False
         if session_id is not None:
             await runtime.database.prefetch_session_audiences(user, [session_id])
             async with runtime.database.sessions() as db:
                 session = await runtime.database.allowed_session(db, session_id, user, access="viewer")
                 context = await runtime.database.execution_context(db, session)
                 shared, surface = context.visibility == "shared", context.surface
+                if shared_web_chat(session):
+                    setting = await policy(db)
+                    if setting.includes_tool_access:
+                        await runtime.database.allowed_session(db, session_id, user, access="contributor")
+                        personal_mcp = True
+                        if setting.mode == "session_creator":
+                            tool_actor = session.owner_id
         if runtime.product_connections is not None:
             canonical = [ConnectionView.model_validate(item) for item in await runtime.product_connections.catalog(
-                user.id, shared_session=shared, surface=surface,
+                tool_actor, shared_session=shared, surface=surface,
             )]
         else:
             canonical = []
         async with runtime.database.sessions() as db:
             query = select(Connection).where(
-                (Connection.owner_id == user.id) | Connection.shared.is_(True)
+                (Connection.owner_id == tool_actor) | Connection.shared.is_(True)
             )
             if runtime.product_connections is not None:
                 from .personal_oauth import native_connections
                 query = query.where(native_connections())
             rows = await db.scalars(query.order_by(Connection.id))
             result = canonical + [
-                ConnectionView.model_validate(connection_view(row)) for row in rows if not shared or row.shared
+                ConnectionView.model_validate(connection_view(row)) for row in rows if not shared or row.shared or (personal_mcp and row.kind == "mcp")
             ]
             from .connection_attention import view as attention_view
             from .contracts import Grant

@@ -28,6 +28,7 @@ class Grant:
     credential: str  # Encrypted; opened only on the trusted worker.
     read_only: bool = True
     policy: dict[str, Any] = field(default_factory=dict)
+    personal_chat_tool: bool = False
 
 
 @dataclass(frozen=True)
@@ -91,6 +92,11 @@ class RunScope:
     # A guest must never receive or supply this credential-bearing RunScope.
     guest: GuestBinding | None = None
     billing_payer_id: str | None = None
+    tool_ownership: Literal["session_creator", "message_sender"] | None = None
+
+    @property
+    def tool_actor_id(self) -> str:
+        return self.payer_id if self.tool_ownership == "session_creator" else self.actor_id
 
     @property
     def root_run_id(self) -> str:
@@ -147,15 +153,21 @@ class RunScope:
 
     @property
     def workspace_key(self) -> str:
+        grants_key = self.grants_key
+        if any(grant.personal_chat_tool for grant in self.grants):
+            # Remote MCP credentials stay on the broker. Participants can share
+            # the same computer while each turn retains its exact tool grants.
+            grants_key = hashlib.sha256(json.dumps(sorted(
+                (grant.id, grant.revision) for grant in self.grants if not grant.personal_chat_tool
+            )).encode()).hexdigest()
         if self.surface == "restricted_web":
-            return hashlib.sha256(json.dumps(["restricted", self.session_id, self.grants_key]).encode()).hexdigest()
+            return hashlib.sha256(json.dumps(["restricted", self.session_id, grants_key]).encode()).hexdigest()
         if self.bot is not None:
             if self.bot.conversation_scope == "bot":
                 return hashlib.sha256(json.dumps(["bot-shared-v1", self.bot.bot_id]).encode()).hexdigest()
             return hashlib.sha256(json.dumps([
                 "bot", self.bot.bot_id, self.bot.audience, self.grants_key,
             ]).encode()).hexdigest()
-        grants_key = self.grants_key
         shared_slack = self.visibility == "shared" and self.authority.surface == "slack"
         private_google = (
             self.visibility == self.authority.visibility == "private"
