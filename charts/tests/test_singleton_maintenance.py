@@ -170,10 +170,10 @@ def test_widened_application_selector_cannot_admit_maintenance(tmp_path, values)
     chart = tmp_path / "chart"
     shutil.copytree(CHART, chart)
     helpers = chart / "templates/_helpers.tpl"
-    helpers.write_text(helpers.read_text().replace(
-        'dict "app.kubernetes.io/instance" .Release.Name "app.kubernetes.io/component" "moyai" | toJson',
-        'dict "app.kubernetes.io/instance" .Release.Name | toJson',
-    ))
+    # Exercise the guard independently of how each application mode builds its selector.
+    source = helpers.read_text().replace('define "moyai.applicationSelector"', 'define "test.originalSelector"')
+    helpers.write_text(source + '\n{{- define "moyai.applicationSelector" -}}'
+                       '{{- dict "app.kubernetes.io/instance" .Release.Name | toJson -}}{{- end -}}\n')
     failure(render_values(tmp_path, values, chart=chart, extra=SHOW_JOB), "route traffic")
 
 
