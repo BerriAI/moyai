@@ -28,7 +28,6 @@ class Grant:
     credential: str  # Encrypted; opened only on the trusted worker.
     read_only: bool = True
     policy: dict[str, Any] = field(default_factory=dict)
-    personal_chat_tool: bool = False
 
 
 @dataclass(frozen=True)
@@ -154,11 +153,11 @@ class RunScope:
     @property
     def workspace_key(self) -> str:
         grants_key = self.grants_key
-        if any(grant.personal_chat_tool for grant in self.grants):
+        if self.tool_ownership is not None and (self.surface == "restricted_web" or self.authority == ExecutionContext("shared", "web")):
             # Remote MCP credentials stay on the broker. Participants can share
             # the same computer while each turn retains its exact tool grants.
             grants_key = hashlib.sha256(json.dumps(sorted(
-                (grant.id, grant.revision) for grant in self.grants if not grant.personal_chat_tool
+                (grant.id, grant.revision) for grant in self.grants if grant.kind != "mcp"
             )).encode()).hexdigest()
         if self.surface == "restricted_web":
             return hashlib.sha256(json.dumps(["restricted", self.session_id, grants_key]).encode()).hexdigest()

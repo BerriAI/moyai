@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from fastapi import HTTPException
@@ -22,7 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from . import chat_sharing
 from .automations.product_automation_models import ProductAutomationTurn
-from .billing.workspace_policy import bind_payer, require_tool_owner
+from .billing.workspace_policy import bind_payer, require_tool_owner, shared_web_chat
 from .bot_execution import AdmittedBotInput
 from .contracts import ExecutionContext, NewMessage, PreparedTurn, RunScope
 from .delegation_authority import DelegatedAuthority, saved_authority
@@ -37,6 +38,24 @@ if TYPE_CHECKING:
 class TurnAdmission:
     def __init__(self, database: Database):
         self.database = database
+
+    async def workspace_matches(self, db: AsyncSession, session: Session, scope: RunScope) -> bool:
+        if not session.workspace or session.workspace_scope == scope.workspace_key:
+            return True
+        if scope.tool_ownership is None or not shared_web_chat(session):
+            return False
+        # An existing computer may still carry the pre-policy key. Verify its
+        # original binding before discounting broker-only MCP connections.
+        if replace(scope, tool_ownership=None).workspace_key == session.workspace_scope:
+            return True
+        saved = await db.scalar(select(Turn.preparation).where(
+            Turn.session_id == session.id, Turn.preparation.is_not(None),
+        ).order_by(Turn.created_at.desc(), Turn.id.desc()).limit(1))
+        if saved is None:
+            return False
+        previous = TypeAdapter(PreparedTurn).validate_json(self.database.security.unseal(saved)).scope
+        return (previous.session_id == session.id and previous.workspace_key == session.workspace_scope
+                and replace(previous, tool_ownership=scope.tool_ownership).workspace_key == scope.workspace_key)
 
     async def submit(
         self, actor: User, session_id: str, body: NewMessage, *, db: AsyncSession | None = None,
@@ -210,7 +229,7 @@ class TurnAdmission:
                 session.id, "", actor.id, model, grants, session.visibility, session.surface,
                 bot=bot_input.authority if bot_input is not None else None, tool_ownership=turn.tool_ownership,
             )
-            if session.workspace and session.workspace_scope != proposed.workspace_key:
+            if not await self.workspace_matches(transaction, session, proposed):
                 raise HTTPException(
                     409, "Select this computer's original account context, "
                     "or start a new conversation for the changed accounts."
@@ -403,11 +422,13 @@ class TurnAdmission:
                 grants = scope.grants = inherited
             if context.surface == "slack" and grants and self.database.product_connections is None:
                 raise PermissionError("Connected accounts are not enabled for Slack delivery.")
-            if session.workspace and session.workspace_scope != scope.workspace_key:
+            if not await self.workspace_matches(db, session, scope):
                 raise PermissionError(
                     "This computer belongs to a different account context. "
                     "Start a new conversation for the changed account selection."
                 )
+            if session.workspace and scope.tool_ownership is not None:
+                session.workspace_scope = scope.workspace_key
             if turn.preparation:
                 prepared = TypeAdapter(PreparedTurn).validate_json(self.database.security.unseal(turn.preparation))
                 await self.database.bot_execution.authorize(db, turn, scope=prepared.scope)

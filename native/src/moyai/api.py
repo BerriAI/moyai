@@ -775,7 +775,7 @@ def create_app(runtime: Runtime, *, run_dispatcher: bool = True) -> FastAPI:
                     session.id, turn.id, turn.actor_id, turn.model, grants, session.visibility, session.surface,
                     tool_ownership=turn.tool_ownership, billing_payer_id=turn.billing_payer_id,
                 )
-                if session.workspace and session.workspace_scope != proposed.workspace_key:
+                if not await runtime.database.admission.workspace_matches(db, session, proposed):
                     raise HTTPException(409, "Start a new conversation for the changed gateway connection.")
             from .models import MessageSource
             message = await db.scalar(select(Message).where(Message.identity == f"user:{turn.id}"))
@@ -981,10 +981,14 @@ def create_app(runtime: Runtime, *, run_dispatcher: bool = True) -> FastAPI:
                 if shared_web_chat(session):
                     setting = await policy(db)
                     if setting.includes_tool_access:
-                        await runtime.database.allowed_session(db, session_id, user, access="contributor")
-                        personal_mcp = True
-                        if setting.mode == "session_creator":
+                        from .chat_sharing import SURFACE, require
+                        member = await require(db, session, user.id, "viewer") if session.surface == SURFACE else None
+                        personal_mcp = member is None or member.role == "contributor"
+                        if personal_mcp and setting.mode == "session_creator":
                             tool_actor = session.owner_id
+        elif shared:
+            async with runtime.database.sessions() as db:
+                personal_mcp = (await policy(db)).includes_tool_access
         if runtime.product_connections is not None:
             canonical = [ConnectionView.model_validate(item) for item in await runtime.product_connections.catalog(
                 tool_actor, shared_session=shared, surface=surface,

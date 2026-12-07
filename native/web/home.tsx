@@ -64,7 +64,7 @@ export function Home({ models, defaultModel, initiallyPrivate = false, individua
     setCatalog({ scope, rows: [], loading: true, error: "" })
     void listConnections({ query: { shared: !isPrivate }, signal: controller.signal }).then(({ data: rows }) => {
       if (controller.signal.aborted) return
-      const eligible = rows.filter(row => row.enabled && (isPrivate || row.shared))
+      const eligible = rows.filter(row => row.enabled)
       setCatalog({ scope, rows: eligible, loading: false, error: "" })
     }, reason => { if (!controller.signal.aborted) setCatalog({ scope, rows: [], loading: false, error: String(reason) }) })
     return () => controller.abort()

@@ -601,7 +601,7 @@ class Database:
                 raise HTTPException(403, "This personal OAuth connection is unavailable.")
             grants.append(Grant(
                 id=row.id, kind=row.kind, revision=row.revision,
-                credential=row.credential, read_only=row.read_only, policy=policy, personal_chat_tool=owned_mcp,
+                credential=row.credential, read_only=row.read_only, policy=policy,
             ))
         return grants
 

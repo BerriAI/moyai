@@ -21,7 +21,7 @@ from moyai.shared_tool_reviews import visible_requests
 async def test_review_projects_only_calls_on_the_reviewers_connections(mode, reviewer, expected):
     owner = 'alice' if mode == 'session_creator' else 'bob'
     common = Grant('11111111-common', 'mcp', 4, 'sealed', False)
-    personal = Grant('22222222-personal', 'mcp', 2, 'sealed', False, personal_chat_tool=True)
+    personal = Grant('22222222-personal', 'mcp', 2, 'sealed', False)
     scope = RunScope('room', 'turn', 'bob', 'model', [common, personal], visibility='shared', billing_payer_id=owner, tool_ownership=mode)
     prepared = PreparedTurn(scope, prompt='Use inventory', conversation=None, workspace=None)
     turn = Turn(id='turn', session_id='room', actor_id='bob', billing_payer_id=owner, tool_ownership=mode,
@@ -47,4 +47,4 @@ async def test_review_projects_only_calls_on_the_reviewers_connections(mode, rev
     assert ({call.tool_call_id for call in projection.approvals} if projection else set()) == expected
     assert (set(projection.metadata) if projection else set()) == expected
     assert scope.tool_actor_id == turn.tool_actor_id == owner
-    assert scope.workspace_key == RunScope('room', 'another', 'carol', 'model', [common], visibility='shared').workspace_key
+    assert scope.workspace_key == RunScope('room', 'another', 'carol', 'model', [], visibility='shared').workspace_key
