@@ -31,6 +31,13 @@ from ..product_auth import ACCOUNT, ProductUserDirectory, save_account, user_dir
 from ..product_secrets import CredentialInventory
 from ..pull_requests import PullRequestService
 from ..reporting.analytics_service import report as analytics_report
+from ..workspace_features import (
+    WorkspaceFeatureEdit,
+    WorkspaceFeatures,
+    require_feature,
+    set_feature,
+    workspace_features,
+)
 from .general_preferences import (
     GeneralPreferences,
     general_preferences,
@@ -303,6 +310,24 @@ def routes(runtime: Any, actor: Any) -> APIRouter:
             return checked
 
     router = APIRouter(prefix="/api/settings", tags=["settings"], route_class=RuntimeSettingsRoute)
+
+    @router.get("/features", operation_id="getWorkspaceFeatures")
+    async def features(user: User = Depends(actor)) -> WorkspaceFeatures:
+        async with runtime.database.sessions() as db:
+            return await workspace_features(db)
+
+    @router.patch("/admin/features", operation_id="updateWorkspaceFeature")
+    async def change_feature(body: WorkspaceFeatureEdit, user: User = Depends(actor)) -> WorkspaceFeatures:
+        admin(user)
+        async with runtime.database.sessions.begin() as db:
+            # Serialize the switch with native admissions and canonical schedule dispatch.
+            # Take the exclusive writer before checking the actor's shared product grant.
+            if runtime.product_automations is not None:
+                await runtime.product_automations._writer(db)
+            await runtime.database._actor_product_grant(db, user)
+            await lock_actor(db, user)
+            admin(await db.get(User, user.id))
+            return await set_feature(db, body)
 
     @router.get("/admin/billing", operation_id="getWorkspaceBillingPolicy")
     async def read_billing_policy(user: User = Depends(actor)) -> BillingPolicyView:
@@ -601,7 +626,11 @@ def routes(runtime: Any, actor: Any) -> APIRouter:
         except (RPCError, TimeoutError, RuntimeError, OSError):
             raise HTTPException(503, "Temporal did not confirm this change. Saved intent is pending; retry.") from None
 
-    @router.get("/automations", operation_id="listSettingsAutomations")
+    async def automations_enabled(user: User = Depends(actor)) -> None:
+        async with runtime.database.sessions() as db:
+            await require_feature(db, "automations")
+
+    @router.get("/automations", dependencies=[Depends(automations_enabled)], operation_id="listSettingsAutomations")
     async def automations(user: User = Depends(actor)) -> SettingsAutomationList:
         available = await automation_readiness(runtime)
         async with runtime.database.sessions() as db:
@@ -613,7 +642,7 @@ def routes(runtime: Any, actor: Any) -> APIRouter:
                 capabilities=SettingsAutomationCapabilities.model_validate(available), reason=available["reason"],
             )
 
-    @router.post("/automations", status_code=201, operation_id="createSettingsAutomation")
+    @router.post("/automations", dependencies=[Depends(automations_enabled)], status_code=201, operation_id="createSettingsAutomation")
     async def create_automation(body: AutomationInput, user: User = Depends(actor)) -> SettingsAutomation:
         available = await automation_readiness(runtime)
         if not available["create"]:
@@ -643,7 +672,7 @@ def routes(runtime: Any, actor: Any) -> APIRouter:
         async with runtime.database.sessions() as db:
             return automation_view(runtime, await own_automation(db, identity, user))
 
-    @router.patch("/automations/{identity}", operation_id="updateSettingsAutomation")
+    @router.patch("/automations/{identity}", dependencies=[Depends(automations_enabled)], operation_id="updateSettingsAutomation")
     async def edit_automation(identity: str, body: AutomationEdit, user: User = Depends(actor)) -> SettingsAutomation:
         async with runtime.database.sessions.begin() as db:
             await lock_actor(db, user)
@@ -661,7 +690,7 @@ def routes(runtime: Any, actor: Any) -> APIRouter:
         async with runtime.database.sessions() as db:
             return automation_view(runtime, await own_automation(db, identity, user))
 
-    @router.delete("/automations/{identity}", operation_id="deleteSettingsAutomation")
+    @router.delete("/automations/{identity}", dependencies=[Depends(automations_enabled)], operation_id="deleteSettingsAutomation")
     async def delete_automation(identity: str, user: User = Depends(actor)) -> SettingsDeleted:
         async with runtime.database.sessions.begin() as db:
             await lock_actor(db, user)
@@ -674,7 +703,7 @@ def routes(runtime: Any, actor: Any) -> APIRouter:
         await sync_automation(identity)
         return SettingsDeleted(deleted=True)
 
-    @router.get("/automations/{identity}/logs", operation_id="listSettingsAutomationLogs")
+    @router.get("/automations/{identity}/logs", dependencies=[Depends(automations_enabled)], operation_id="listSettingsAutomationLogs")
     async def automation_logs(identity: str, user: User = Depends(actor)) -> SettingsAutomationLogs:
         async with runtime.database.sessions() as db:
             await own_automation(db, identity, user)

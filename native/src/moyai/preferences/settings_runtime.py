@@ -42,6 +42,7 @@ with workflow.unsafe.imports_passed_through():
     from ..contracts import NewMessage, RunScope
     from ..database import Database
     from ..models import Turn, now
+    from ..workspace_features import feature_enabled
     from .settings_models import SettingAutomation, SettingAutomationRun, SettingSkill
 
 SETTINGS_WORKER_PREFIX = "moyai-settings-v1-"
@@ -234,7 +235,7 @@ async def admit_automation(runtime: Any, automation_id: str, occurrence_id: str)
         locked = await db.scalar(update(SettingAutomation).where(
             SettingAutomation.id == automation_id,
         ).values(revision=SettingAutomation.revision).returning(SettingAutomation.id))
-        if locked is None:
+        if locked is None or not await feature_enabled(db, "automations"):
             return {"status": "skipped"}
         receipt = await db.get(SettingAutomationRun, identity)
         row = await db.get(SettingAutomation, automation_id)

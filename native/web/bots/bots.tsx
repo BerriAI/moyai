@@ -36,6 +36,7 @@ import { BotInboxPage } from "./bot-inbox"
 import { BotAccessNotification, BotAccessRequestPage, BotAccessRequestsPage, BotAccessReviewList } from "./bot-access-requests"
 import slackLogo from "../assets/slack-logo.svg"
 import "../settings/settings.css"
+import { useWorkspaceFeatures } from "../workspace-features"
 import "./bots.css"
 
 const openBot = (id: string, page = "chat") => { location.hash = `bots/${id}/${page}` }
@@ -138,6 +139,7 @@ function BotChat({ bot, renderConversation }: { bot: BotSummary; renderConversat
 }
 
 function BotPage({ botId, page, route, userId, renderConversation }: { botId: string; page: string; route: string; userId: string; renderConversation: (id: string) => ReactNode }) {
+  const features = useWorkspaceFeatures()
   const read = useBotRead(botId, async signal => (await getBot({ path: { bot_id: botId }, signal })).data)
   const heading = useRef<HTMLHeadingElement>(null)
   const sharingPage = page === "sharing" || page === "access"
@@ -168,7 +170,7 @@ function BotPage({ botId, page, route, userId, renderConversation }: { botId: st
           {bot.permissions.can_use && <a href={`#bots/${botId}/tasks`}><ListTodo size={17} />Tasks</a>}
           {bot.permissions.can_use && <a href={`#bots/${botId}/inbox`} aria-current={page === "inbox" ? "page" : undefined}><Inbox size={17} />Needs you</a>}
           <a href={`#bots/${botId}/general`} aria-current={!sharingPage && !["slack", "models", "memory", "history", "work", "automations", "usage", "secrets", "inbox"].includes(page) ? "page" : undefined}><Settings2 size={17} />General</a>
-          {bot.permissions.can_configure && <a href={`#bots/${botId}/automations`} aria-current={page === "automations" ? "page" : undefined}><CalendarClock size={17} />Automations</a>}
+          {features.automations && bot.permissions.can_configure && <a href={`#bots/${botId}/automations`} aria-current={page === "automations" ? "page" : undefined}><CalendarClock size={17} />Automations</a>}
           {bot.can_manage_usage && <a href={`#bots/${botId}/usage`} aria-current={page === "usage" ? "page" : undefined}><Gauge size={17} />Usage &amp; limits</a>}
           {bot.permissions.can_configure && <a href={`#bots/${botId}/secrets`} aria-current={page === "secrets" ? "page" : undefined}><LockKeyhole size={17} />Secrets</a>}
           {bot.permissions.can_configure && <a href={`#bots/${botId}/models`} aria-current={page === "models" ? "page" : undefined}><Cpu size={17} />Agent models</a>}
@@ -189,6 +191,7 @@ function BotPage({ botId, page, route, userId, renderConversation }: { botId: st
         ? bot.permissions.can_configure
           ? <BotSecretsPage key={`${botId}:secrets`} bot={bot} onChanged={read.refresh} onAccessLost={read.clear} />
           : <p role="alert">You do not have permission to configure this bot’s secrets.</p>
+        : page === "automations" && !features.automations ? <p role="status">Automations and schedules are disabled for this workspace.</p>
         : page === "automations"
         ? bot.permissions.can_configure
           ? <BotAutomationsPage key={`${botId}:automations`} bot={bot} />

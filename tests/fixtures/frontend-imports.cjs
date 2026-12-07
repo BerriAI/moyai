@@ -7,7 +7,7 @@ const root = path.resolve(__dirname, "../..")
 const web = path.join(root, "native/web")
 const configFile = ts.readConfigFile(path.join(web, "tsconfig.json"), ts.sys.readFile)
 const config = ts.parseJsonConfigFileContent(configFile.config, ts.sys, web)
-const shared = new Set(["api.ts", "api-client.ts", "polling.ts", "attachment-uploads.ts", "attachment-files.ts"]
+const shared = new Set(["api.ts", "api-client.ts", "polling.ts", "attachment-uploads.ts", "attachment-files.ts", "workspace-features.ts"]
   .map(name => path.join(web, name)))
 const inside = (file, directory) => file.startsWith(directory + path.sep)
 

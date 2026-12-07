@@ -1,3 +1,4 @@
+import { useWorkspaceFeatures } from "../workspace-features"
 import React, { useEffect, useRef, useState } from "react"
 import { ArrowRight, CalendarDays, Check, Github, Link2, Mail } from "lucide-react"
 import { Button } from "@/components/ui/button"
@@ -30,6 +31,7 @@ function connectedNotice(row: PersonalOAuthView) {
 }
 
 export function PersonalConnections({ userId, individual, children }: { userId: string; individual: boolean; children?: React.ReactNode }) {
+  const { automations } = useWorkspaceFeatures()
   const [revision, setRevision] = useState(0)
   const [state, setState] = useState<{ userId: string; rows?: PersonalOAuthView[]; error?: string }>({ userId })
   const [busy, setBusy] = useState<{ provider: PersonalOAuthView["provider"]; action: "connect" | "disconnect" | "attention" } | null>(null)
@@ -90,7 +92,7 @@ export function PersonalConnections({ userId, individual, children }: { userId: 
       if (action === "connect") {
         const { data } = await startPersonalConnection({
           path: { provider: row.provider },
-          body: { use_proactively: proactive[row.provider] ?? row.use_proactively ?? false,
+          body: { use_proactively: automations ? proactive[row.provider] ?? row.use_proactively ?? false : row.connected && (row.use_proactively ?? false),
             ...(row.provider === "google_calendar" && (calendarWrites ?? row.calendar_event_writes) ? { calendar_event_writes: true } : {}),
             ...(row.provider === "google_calendar" && (calendarExisting ?? row.calendar_existing_changes) ? { calendar_existing_changes: true } : {}) },
         })
@@ -141,7 +143,7 @@ export function PersonalConnections({ userId, individual, children }: { userId: 
         : outcome === "failed" ? "The provider did not confirm authorization. Click Connect to try again." : ""
   return <section className="ns-personal-connections" aria-label="Your apps">
     <h2>Your apps</h2>
-    <p className="ns-help">Connect your own account and approve access. With “Use proactively” enabled, your Dot checks for useful updates automatically. Background checks only read; changes you request in chat still require approval.</p>
+    <p className="ns-help">Connect your own account and approve access.{automations && " With “Use proactively” enabled, your Dot checks for useful updates automatically. Background checks only read; changes you request in chat still require approval."}</p>
     {!individual ? <p className="ns-notice">Sign in with your individual work account to connect your apps.</p> : <>
       {(notice || callbackNotice) && <p className="ns-notice" role="status">{notice || callbackNotice}</p>}
       {state.error && <div className="ns-error" role="alert">{state.error} <Button variant="outline" onClick={() => setRevision(value => value + 1)}>Retry</Button></div>}
@@ -165,7 +167,7 @@ export function PersonalConnections({ userId, individual, children }: { userId: 
                 onCheckedChange={setCalendarExisting} />Allow meeting edits and cancellations</label>
               <p className="ns-help">{row.connected ? "Reconnect to apply these choices. " : ""}You review each change before Moyai sends it to Google.</p>
             </div>}
-            {typeof row.use_proactively === "boolean" && <div className="ns-google-attention">
+            {automations && typeof row.use_proactively === "boolean" && <div className="ns-google-attention">
               <label htmlFor={`proactive-${row.provider}`}><Switch id={`proactive-${row.provider}`}
                 checked={row.connected ? row.use_proactively : proactive[row.provider] ?? row.use_proactively}
                 disabled={busy !== null || !row.configured}

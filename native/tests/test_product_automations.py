@@ -47,6 +47,7 @@ from moyai.effects import EffectReceipts, effect_id
 from moyai.models import Effect, Session, Turn
 from moyai.product_connections import ProductConnections
 from moyai.storage import ObjectStore, encrypted_converter
+from moyai.workspace_features import WorkspaceFeatureEdit, set_feature
 
 pytestmark = pytest.mark.skipif(
     not os.getenv("MOYAI_TEST_POSTGRES"), reason="Set a disposable local PostgreSQL URL.",
@@ -280,6 +281,20 @@ async def test_migration_fences_old_schedules_and_native_admission_is_atomic_ide
     assert (await ctx.service.history(ctx.grant, row["id"]))["history"][0]["turn_id"] == results[0]["turn_id"]
     with pytest.raises(ValueError, match="harness"):
         ctx.service.settings.harness_model("pydantic-v1", "test")
+
+
+async def test_workspace_disabled_skips_each_occurrence_and_preserves_schedule(automations):
+    ctx = automations
+    row, binding = await activate(ctx)
+    stamp = datetime.now(UTC)
+    async with ctx.product.database.sessions.begin() as db:
+        await set_feature(db, WorkspaceFeatureEdit(feature="automations", enabled=False))
+    skipped = await occurrence(ctx, row, binding, stamp=stamp)
+    assert skipped == {"status": "skipped", "session_id": None, "turn_id": None}
+    async with ctx.product.database.sessions.begin() as db:
+        await set_feature(db, WorkspaceFeatureEdit(feature="automations", enabled=True))
+    assert await occurrence(ctx, row, binding, stamp=stamp) == skipped
+    assert (await occurrence(ctx, row, binding, stamp=stamp + timedelta(minutes=1)))["status"] == "admitted"
 
 
 async def test_lost_mutation_ack_reuses_receipt_and_does_not_reenable_after_change(automations):

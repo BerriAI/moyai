@@ -39,6 +39,7 @@ from .bot_resource_models import BotConnectionGrant
 from .contracts import ExecutionContext, Grant, NewMessage, RunScope
 from .models import Session, Turn, User, new_id
 from .product_identity import ProductGrant
+from .workspace_features import require_feature
 
 if TYPE_CHECKING:
     from .database import Database
@@ -364,6 +365,7 @@ class BotExecution:
         promise: BotPromiseSource | None = None, ceiling: BotExecutionAuthority | None = None,
     ) -> AdmittedBotInput:
         """Capture bot configuration and grants after the adapter admits its source."""
+        await require_feature(db, "bots")
         await self._check_budget(db, bot.id)
         state = await db.get(BotRuntimeState, bot.id)
         link = await db.get(BotSession, session.id)
