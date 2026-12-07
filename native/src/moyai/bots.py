@@ -50,9 +50,9 @@ class Bots:
     async def _actor(self, db: AsyncSession, actor: User, *, lock: bool = False) -> None:
         from .private_instructions import individual
 
-        await require_feature(db, "bots")
         expected_auth = actor.auth_version
         grant = await self.database._actor_product_grant(db, actor)
+        await require_feature(db, "bots")
         if not await individual(self.database, db, actor, grant=grant):
             raise HTTPException(403, "Bots require an individual sign-in.")
         query = select(User).where(User.id == actor.id).execution_options(populate_existing=True)

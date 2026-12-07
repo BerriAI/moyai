@@ -231,7 +231,7 @@ function App() {
     if (!me?.features) return
     return pollVisible(async signal => {
       const { data } = await getWorkspaceFeatures({ signal })
-      if (!signal.aborted) setMe(current => current && current.csrf === me.csrf && (
+      if (!signal.aborted) setMe(current => current && current.csrf === me.csrf && current.features === me.features && (
         current.features.bots !== data.bots || current.features.automations !== data.automations
       ) ? { ...current, features: data } : current)
     }, () => 30_000, () => {})

@@ -1331,8 +1331,8 @@ class ProductAutomationService:
         )
         touched_binding = False
         async with self.database.sessions.begin() as db:
-            await require_feature(db, "automations")
             await self._writer(db)
+            await require_feature(db, "automations")
             principal = await self.identity.authorize_admission(db, grant)
             if scope is not None:
                 caller = await self.authorize_tool(scope, scope.root_run_id, db=db)
@@ -1658,8 +1658,8 @@ class ProductAutomationService:
         """Owner-requested one-off admission; never enables a recurring schedule."""
         key = f"manual:{identity}:{body.request_key}"
         async with self.database.sessions.begin() as db:
-            await require_feature(db, "automations")
             await self._writer(db)
+            await require_feature(db, "automations")
             principal = await self.identity.authorize_admission(db, grant)
             row = await self._row(db, identity)
             await self._owner(db, row, principal)

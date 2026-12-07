@@ -320,6 +320,10 @@ def routes(runtime: Any, actor: Any) -> APIRouter:
     async def change_feature(body: WorkspaceFeatureEdit, user: User = Depends(actor)) -> WorkspaceFeatures:
         admin(user)
         async with runtime.database.sessions.begin() as db:
+            # Serialize the switch with native admissions and canonical schedule dispatch.
+            # Take the exclusive writer before checking the actor's shared product grant.
+            if runtime.product_automations is not None:
+                await runtime.product_automations._writer(db)
             await runtime.database._actor_product_grant(db, user)
             await lock_actor(db, user)
             admin(await db.get(User, user.id))
