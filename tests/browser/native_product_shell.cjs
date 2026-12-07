@@ -278,7 +278,7 @@ for(const width of [1440,768,320])test(`ordinary question accepts a composer ans
 test('another participant can queue a message without answering the requester question',async t=>{
   reset({status:'waiting',canAnswer:false,canReply:false});
   const page=await pageFor(t);
-  await page.getByText('Waiting for the original requester’s response. New messages will be queued.',{exact:true}).waitFor();
+  await page.getByText('Waiting for someone with permission to respond. New messages will be queued.',{exact:true}).waitFor();
   await page.getByRole('textbox',{name:'Message Moyai'}).fill('Additional context for later.');
   await page.getByRole('button',{name:'Send message',exact:true}).click();
   await waitFor(()=>state.requests.some(row=>row.path.endsWith('/messages')&&row.method==='POST'));
