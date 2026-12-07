@@ -142,6 +142,7 @@ class SessionDetailSession(SessionSummary):
 
 
 class TurnView(ApiView):
+    billing_payer_id: str | None = None
     id: str
     session_id: str
     actor_id: str
@@ -650,7 +651,7 @@ def session_view(session: Session) -> dict[str, Any]:
 
 def turn_view(turn: Turn) -> dict[str, Any]:
     return {
-        "id": turn.id, "session_id": turn.session_id, "actor_id": turn.actor_id,
+        "id": turn.id, "session_id": turn.session_id, "actor_id": turn.actor_id, "billing_payer_id": turn.billing_payer_id,
         "model": turn.model, "status": turn.status, "mode": turn.mode,
         "parent_turn": turn.parent_turn, "enqueue_id": turn.enqueue_id,
         "connections": json.loads(turn.connections),

@@ -73,6 +73,7 @@ CHAT_SHARING_VERSION = "2026-12-01-chat-sharing-v59"
 RECOVERY_RESULTS_VERSION = "2026-12-03-recovery-results-v60"
 GUEST_EXECUTION_VERSION = "2026-12-03-guest-execution-v61"
 GATEWAY_LOGIN_VERSION = "2026-12-04-gateway-login-v62"
+BILLING_POLICY_VERSION = "2026-12-07-workspace-billing-v64"
 GUEST_NAMESPACE_VERSION = "2026-12-04-guest-namespace-v63"
 BOT_SHARED_COORDINATOR_VERSION = "2026-12-01-bot-shared-coordinator-v53"
 BOT_SLACK_POLICY_VERSION = "2026-12-01-bot-slack-policy-v54"
@@ -1038,6 +1039,16 @@ def _guest_namespace_tables(metadata: MetaData, schema: str) -> None:
     )
 
 
+def _billing_policy(metadata: MetaData, schema: str) -> None:
+    Table("moyai_workspace_billing_policy", metadata,
+          Column("id", Integer, primary_key=True, autoincrement=False), Column("mode", String(20), nullable=False),
+          Column("revision", Integer, nullable=False),
+          Column("updated_by", String(512), ForeignKey(f"{schema}.moyai_users.id"), nullable=False), schema=schema)
+    turns = metadata.tables[f"{schema}.moyai_turns"]
+    turns.append_column(Column("billing_payer_id", String(512), nullable=True))
+    turns.append_column(Column("billing_payer_version", String(64), nullable=True))
+
+
 EXPANSIONS = (
     Expansion(FROM_VERSION, TO_VERSION, ADDED, (), _goal_tables),
     Expansion(TO_VERSION, AUTOMATION_CHAT_VERSION, frozenset({"moyai_product_automation_turns"}), (),
@@ -1136,6 +1147,8 @@ EXPANSIONS = (
     Expansion(GATEWAY_LOGIN_VERSION, GUEST_NAMESPACE_VERSION, frozenset({
         "moyai_guest_namespaces",
     }), (), _guest_namespace_tables),
+    Expansion(GUEST_NAMESPACE_VERSION, BILLING_POLICY_VERSION, frozenset({"moyai_workspace_billing_policy"}),
+              (("moyai_turns", "billing_payer_id"), ("moyai_turns", "billing_payer_version")), _billing_policy),
 )
 
 

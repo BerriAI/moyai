@@ -54,6 +54,8 @@ class AdmittedBotInput:
     instructions: str
     grants: list[Grant]
     model: str
+    source: str = "web"
+    parent: Turn | None = None
 
 
 class BotExecution:
@@ -415,7 +417,7 @@ class BotExecution:
         }, ensure_ascii=False)
         return AdmittedBotInput(
             session.id, authority, instructions, [item.grant for item in resolved],
-            session.model if link.role == "child" else coordinator_model,
+            session.model if link.role == "child" else coordinator_model, source=source,
         )
 
     async def require_child(self, db: AsyncSession, link: BotSession) -> None:
@@ -501,7 +503,7 @@ class BotExecution:
         return AdmittedBotInput(
             session.id, replace(authority, input_id=receipt.id),
             self.database.security.unseal(binding.instructions).decode(), grants,
-            session.model if source == "delegation" else previous.model,
+            session.model if source == "delegation" else previous.model, source=source, parent=previous,
         )
 
     async def saved(self, db: AsyncSession, turn: Turn) -> BotExecutionAuthority | None:

@@ -46,7 +46,7 @@ older broker from silently ignoring the policy.
 ## Coverage limits
 
 This is model spending only. Computer, storage and connected-service costs are
-not allocated to bots. The creator remains payer; included quotas, separate
+not allocated to bots. The [workspace billing policy](customer-spend.md) determines the payer for new human messages. Included quotas, separate
 enterprise budgets, billing-cycle configuration, projections and additional
 usage requests are not implemented. Standalone mode reports recorded native
 usage but cannot configure a limit without product inference admission.

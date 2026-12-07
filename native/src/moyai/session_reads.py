@@ -82,7 +82,7 @@ class SessionReads:
                 # execution advanced while the source audience was checked.
                 await db.refresh(row, ["status", "active_turn", "conversation"])
         turn_columns = load_only(
-            Turn.id, Turn.session_id, Turn.actor_id, Turn.model, Turn.status, Turn.mode,
+            Turn.id, Turn.session_id, Turn.actor_id, Turn.billing_payer_id, Turn.model, Turn.status, Turn.mode,
             Turn.parent_turn, Turn.enqueue_id, Turn.connections, Turn.accepted_at, Turn.usage,
             Turn.error, Turn.created_at, Turn.finished_at,
         )

@@ -23,6 +23,7 @@ from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from temporalio.service import RPCError
 
+from ..billing.workspace_policy import BillingPolicyEdit, BillingPolicyView, change_policy, policy
 from ..contracts import PreparedTurn, RunScope
 from ..models import Connection, Turn, User, now
 from ..private_instructions import individual, preferences_for_user
@@ -302,6 +303,21 @@ def routes(runtime: Any, actor: Any) -> APIRouter:
             return checked
 
     router = APIRouter(prefix="/api/settings", tags=["settings"], route_class=RuntimeSettingsRoute)
+
+    @router.get("/admin/billing", operation_id="getWorkspaceBillingPolicy")
+    async def read_billing_policy(user: User = Depends(actor)) -> BillingPolicyView:
+        admin(user)
+        async with runtime.database.sessions() as db:
+            return await policy(db)
+
+    @router.put("/admin/billing", operation_id="updateWorkspaceBillingPolicy")
+    async def write_billing_policy(body: BillingPolicyEdit, user: User = Depends(actor)) -> BillingPolicyView:
+        admin(user)
+        async with runtime.database.sessions.begin() as db:
+            await runtime.database._actor_product_grant(db, user)
+            await lock_actor(db, user)
+            admin(await db.get(User, user.id))
+            return await change_policy(db, body, user)
 
     @router.get("/general", operation_id="getSettingsGeneral")
     async def general(user: User = Depends(actor)) -> GeneralPreferences:
