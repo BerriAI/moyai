@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from typing import Literal
 from uuid import uuid4
 
 from sqlalchemy import Boolean, Double, ForeignKey, Index, Integer, String, Text, UniqueConstraint, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
-
-from .billing import PayerMode
 
 
 def new_id() -> str:
@@ -40,6 +39,9 @@ class WorkspaceFeature(Base):
     __tablename__ = "moyai_workspace_features"
     name: Mapped[str] = mapped_column(String(32), primary_key=True)
     enabled: Mapped[bool] = mapped_column(Boolean)
+
+
+PayerMode = Literal["message_sender", "session_creator"]
 
 
 class WorkspaceBillingPolicy(Base):

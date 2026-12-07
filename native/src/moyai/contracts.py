@@ -10,10 +10,10 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, PrivateAttr, model_validator
 
-from .billing import PayerMode
 from .bot_authority import BotExecutionAuthority, bot_grants_key, bot_memory_namespace
 from .guest_contracts import GuestBinding
 from .inbound_events import InboundEvent
+from .models import PayerMode
 from .product_identity import ProductGrant
 
 
