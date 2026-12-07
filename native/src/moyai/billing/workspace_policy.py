@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING, Literal
 
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
-from sqlalchemy import update
+from sqlalchemy import or_, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -53,7 +53,11 @@ async def change_policy(db: AsyncSession, edit: BillingPolicyEdit, admin: User) 
     else:
         statement = update(WorkspaceBillingPolicy).where(
             WorkspaceBillingPolicy.id == 1, WorkspaceBillingPolicy.revision == edit.revision,
-        ).values(**values)
+        )
+        if not edit.include_tool_access:
+            statement = statement.where(or_(WorkspaceBillingPolicy.includes_tool_access.is_not(True),
+                                            WorkspaceBillingPolicy.mode == edit.mode))
+        statement = statement.values(**values)
     updated = (await db.execute(statement.returning(WorkspaceBillingPolicy.includes_tool_access))).first()
     if updated is None:
         raise HTTPException(409, "Another administrator changed this setting. Reload to see their choice.")

@@ -1263,7 +1263,9 @@ class Database:
                 (g.id, g.revision) for g in original.scope.grants
             ]:
                 raise HTTPException(403, "Access changed while waiting. This approval cannot restore it.")
-            if previous.tool_ownership and results.get("approvals"):
+            from .billing.workspace_policy import shared_web_chat
+            if (previous.tool_ownership and results.get("approvals")
+                and (shared_web_chat(session) or previous.tool_actor_id != previous.actor_id)):
                 from .shared_tool_reviews import decisions
                 approved = await decisions(self, db, previous)
                 if approved != results["approvals"]:
