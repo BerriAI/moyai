@@ -113,12 +113,13 @@ class Candidate:
 
     setup: Setup
     estimate: float  # estimated pass probability
-    cost: float  # expected USD per run used in the utility
+    cost: float  # USD per run charged in the utility; see cost_known
     utility: float  # estimate - cost_weight * cost
     score: float  # utility plus any exploration bonus; the ranking key
     level: Level  # finest level that had results
     passes: int  # passes at that level
     trials: int  # trials at that level
+    cost_known: bool = True  # False: nothing is known, so cost is the pool's highest known cost, not 0
 
     @property
     def name(self) -> str:
@@ -129,6 +130,7 @@ class Candidate:
             "setup": self.name,
             "estimate": round(self.estimate, 4),
             "cost": round(self.cost, 4),
+            "cost_known": self.cost_known,
             "utility": round(self.utility, 4),
             "level": self.level.value,
             "passes": self.passes,
@@ -173,7 +175,7 @@ class SetupStats:
     runs: int  # counted runs; infra failures are separate
     infra: int
     tasks: int  # tasks with at least one counted run
-    cost: float  # expected USD per run
+    cost: float | None  # expected USD per run; None when no cost was registered or recorded
     minutes: float | None  # mean wall-clock minutes of timed runs
 
     @property

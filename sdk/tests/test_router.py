@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from moyai_sdk.errors import NoSetupsError, UnknownNameError
+from moyai_sdk.errors import NoSetupsError, UnknownNameError, UserError
 from moyai_sdk.router import (
     EstimatorConfig,
     Exploration,
@@ -208,3 +208,43 @@ def test_stats_rank_setups_and_count_infra_apart():
     assert (best.setup.name, best.passes, best.runs, best.infra, best.pass_rate) == ("strong", 3, 4, 1, 0.75)
     assert untried.setup.name == "cheap" and untried.pass_rate is None
     assert "2 setups" in repr(router) and "4 counted runs" in repr(router)
+
+
+def test_a_verifier_that_said_no_counts_and_one_that_crashed_does_not():
+    router = make()
+    router.record("t", "cheap", False, failure="verifier_failed")
+    router.record("t", "cheap", False, failure=FailureClass.VERIFIER_FAILED)
+    router.record("t", "cheap", False)
+    router.record("t", "cheap", False, failure="verifier_crashed")
+    counts = router.table.global_counts("cheap")
+    assert (counts.passes, counts.trials, router.table.infra_count("cheap")) == (0, 3, 1)
+    assert not FailureClass.VERIFIER_FAILED.is_infra and FailureClass.VERIFIER_CRASHED.is_infra
+
+
+def test_the_old_ambiguous_verifier_error_name_is_refused_with_both_choices():
+    router = make()
+    with pytest.raises(UserError, match="verifier_failed.*verifier_crashed"):
+        router.record("t", "cheap", False, failure="verifier_error")
+    assert router.table.global_counts("cheap").trials == 0 and router.table.infra_count("cheap") == 0
+
+
+def test_an_unknown_cost_is_none_and_is_not_ranked_as_free():
+    router = Router()
+    router.register("priced", cost=5.0)
+    router.register("unpriced")
+    for setup in ("priced", "unpriced"):
+        feed(router, "t", setup, 3, 1)
+        router.record("t", setup, True, cost=None)
+    assert router.expected_cost("unpriced") is None
+    assert router.expected_cost("priced") == 5.0
+    assert {row.setup.name: row.cost for row in router.stats()} == {"priced": 5.0, "unpriced": None}
+
+    pick = router.pick("t")
+    unpriced = next(c for c in pick.ranked if c.name == "unpriced")
+    assert (unpriced.cost, unpriced.cost_known) == (5.0, False)
+    assert pick.setup.name == "priced"
+    assert "cost unknown" in router.pick("t", pool=["unpriced"]).reason
+
+    router.record("t", "unpriced", True, cost=0.0)
+    assert router.expected_cost("unpriced") == 0.0
+    assert router.pick("t").setup.name == "unpriced"

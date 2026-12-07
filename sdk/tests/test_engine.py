@@ -6,6 +6,7 @@ from moyai_sdk import (
     MoyaiSDKClient,
     NoSetupsError,
     ResultMessage,
+    Setup,
     SystemMessage,
     UnknownNameError,
     UserError,
@@ -151,3 +152,11 @@ async def test_client_routes_the_first_turn_and_continues_the_session_after(stat
             _ = [message async for message in client.receive_response()]
     assert last.result == "done: second" and not strong.tasks
     assert [task.options.resume for task in cheap.tasks] == [None, "session-1"]
+
+
+async def test_a_budget_leaves_out_setups_whose_cost_is_unknown(state, fakes):
+    cheap, strong = fakes
+    cheap.setups = [Setup("Cheap + small", harness=cheap.name, model="small")]
+    assert (await run(state=state, harnesses=fakes, max_budget_usd=100.0))[-1].setup == strong.setups[0].name
+    with pytest.raises(NoSetupsError, match="none of them has a known cost"):
+        await run(state=state, harnesses=[cheap], max_budget_usd=100.0)

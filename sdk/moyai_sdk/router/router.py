@@ -31,6 +31,12 @@ def _task_meta(meta: TaskMeta | Mapping[str, Any] | None) -> TaskMeta | None:
     return meta if meta is None or isinstance(meta, TaskMeta) else TaskMeta.from_dict(meta)
 
 
+def _cost_text(candidate: Candidate) -> str:
+    if candidate.cost_known:
+        return f"cost ${candidate.cost:.2f}"
+    return f"cost unknown so charged ${candidate.cost:.2f}, the highest known cost in the pool"
+
+
 def _failure(failure: FailureClass | str | None) -> FailureClass | None:
     return FailureClass.parse(failure) if isinstance(failure, str) else failure
 
@@ -107,13 +113,13 @@ class Router:
             raise unknown_name("setup", key, self.table.setups)
         return self.table.setups[key]
 
-    def expected_cost(self, name: str) -> float:
-        """Registered cost blended with observed costs; 0 when nothing is known."""
+    def expected_cost(self, name: str) -> float | None:
+        """Registered cost blended with recorded costs; None when neither exists, which is not the same as free."""
         registered = self.setup(name).cost
         spend = self.table.spend.get(name) or Spend()
         prior = COST_PRIOR_RUNS if registered is not None else 0.0
         runs = prior + spend.costed_runs
-        return ((registered or 0.0) * prior + spend.usd) / runs if runs else 0.0
+        return ((registered or 0.0) * prior + spend.usd) / runs if runs else None
 
     # ---- pick ----
 
@@ -129,7 +135,9 @@ class Router:
         if task_key is not None and meta:
             self.table.set_meta(task_key, meta)
         weight = self.cost_weight if cost_weight is None else cost_weight
-        candidates = [self._candidate(task_key, meta, name, weight) for name in names]
+        costs = {name: self.expected_cost(name) for name in names}
+        unknown_charge = max((cost for cost in costs.values() if cost is not None), default=0.0)
+        candidates = [self._candidate(task_key, meta, name, weight, costs[name], unknown_charge) for name in names]
         greedy = self._rank(candidates, lambda c: c.utility)
         ranked = self._rank(candidates, lambda c: c.score)
         chosen = ranked[0]
@@ -145,12 +153,23 @@ class Router:
             )
         return names
 
-    def _candidate(self, task_key: str | None, meta: TaskMeta | None, name: str, weight: float) -> Candidate:
+    def _candidate(
+        self,
+        task_key: str | None,
+        meta: TaskMeta | None,
+        name: str,
+        weight: float,
+        known_cost: float | None,
+        unknown_charge: float,
+    ) -> Candidate:
         est = self.estimator.estimate(task_key, name, meta)
-        cost = self.expected_cost(name)
+        cost = unknown_charge if known_cost is None else known_cost
         utility = est.mean - weight * cost
         score = self.explore.value(est) - weight * cost if self.explore else utility
-        return Candidate(self.table.setups[name], est.mean, cost, utility, score, est.level, est.passes, est.trials)
+        setup = self.table.setups[name]
+        return Candidate(
+            setup, est.mean, cost, utility, score, est.level, est.passes, est.trials, known_cost is not None
+        )
 
     @staticmethod
     def _rank(candidates: list[Candidate], key: Callable[[Candidate], float]) -> list[Candidate]:
@@ -162,7 +181,7 @@ class Router:
     def _reason(self, chosen: Candidate, ranked: list[Candidate], explored: bool) -> str:
         text = (
             f"{chosen.name}: estimate {chosen.estimate:.1%} from {_SOURCES[chosen.level]} "
-            f"({chosen.passes}/{chosen.trials} passed), cost ${chosen.cost:.2f}, utility {chosen.utility:.3f}"
+            f"({chosen.passes}/{chosen.trials} passed), {_cost_text(chosen)}, utility {chosen.utility:.3f}"
         )
         if explored and self.explore is not None:
             return text + f"; exploration ({self.explore.policy.value})"
@@ -182,7 +201,13 @@ class Router:
         failure: FailureClass | str | None = None,
         task_meta: TaskMeta | Mapping[str, Any] | None = None,
     ) -> None:
-        """Add one outcome. A failed run whose failure is an infra class is logged but never counted."""
+        """Add one outcome.
+
+        passed=False counts as a failed trial unless failure is an infra class (FailureClass.is_infra), which is
+        logged and never counted. A verifier that finished and rejected the work is a failed trial: leave failure
+        unset or pass VERIFIER_FAILED. VERIFIER_CRASHED is only for a verifier that broke before giving a verdict.
+        cost=None means the cost is unknown: the run is counted but leaves the setup's expected cost untouched.
+        """
         name = setup.name if isinstance(setup, Setup) else setup
         meta = _task_meta(task_meta)
         failure = _failure(failure)
@@ -206,7 +231,9 @@ class Router:
     def stats(self) -> list[SetupStats]:
         """One row per setup, best pass rate first; setups with no runs come last."""
         rows = [self._setup_stats(setup) for setup in self.table.setups.values()]
-        return sorted(rows, key=lambda row: (row.pass_rate is None, -(row.pass_rate or 0.0), row.cost, row.setup.name))
+        return sorted(
+            rows, key=lambda row: (row.pass_rate is None, -(row.pass_rate or 0.0), row.cost or 0.0, row.setup.name)
+        )
 
     def _setup_stats(self, setup: Setup) -> SetupStats:
         counts = self.table.global_counts(setup.name)

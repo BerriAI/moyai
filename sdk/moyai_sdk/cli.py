@@ -92,6 +92,12 @@ async def _run(args: argparse.Namespace) -> int:
     return 0 if result is not None and not result.is_error and result.passed is not False else 1
 
 
+def _cost(cost: float | None, known: bool = True) -> str:
+    if cost is None:
+        return "unknown"
+    return f"{cost:.2f}" if known else f"?{cost:.2f}"
+
+
 def format_pick(pick: Pick, skipped: dict[str, str]) -> str:
     lines = [
         f"pick: {pick.setup.name}",
@@ -100,10 +106,12 @@ def format_pick(pick: Pick, skipped: dict[str, str]) -> str:
         f"{'#':>2}  {'setup':<44} {'est.':>6} {'cost':>7} {'utility':>8}  from",
     ]
     lines += [
-        f"{rank:>2}  {c.name:<44} {c.estimate:>6.1%} {c.cost:>7.2f} {c.utility:>8.3f}  "
+        f"{rank:>2}  {c.name:<44} {c.estimate:>6.1%} {_cost(c.cost, c.cost_known):>7} {c.utility:>8.3f}  "
         f"{c.level.value} {c.passes}/{c.trials}"
         for rank, c in enumerate(pick.ranked, start=1)
     ]
+    if not all(c.cost_known for c in pick.ranked):
+        lines.append("?: cost unknown, charged at the highest known cost in the pool")
     lines += [f"skipped harness {name}: {why}" for name, why in skipped.items()]
     return "\n".join(lines)
 
@@ -113,7 +121,7 @@ def format_stats(router: Router) -> str:
         rate = "-" if stats.pass_rate is None else f"{stats.pass_rate:.1%}"
         minutes = "-" if stats.minutes is None else f"{stats.minutes:.1f}"
         counts = f"{stats.runs:>5} {stats.tasks:>6} {stats.infra:>6}"
-        return f"{stats.setup.name:<44} {rate:>6} {counts} {stats.cost:>7.2f} {minutes:>7}"
+        return f"{stats.setup.name:<44} {rate:>6} {counts} {_cost(stats.cost):>7} {minutes:>7}"
 
     header = f"{'setup':<44} {'pass':>6} {'runs':>5} {'tasks':>6} {'infra':>6} {'cost':>7} {'minutes':>7}"
     return "\n".join([repr(router), header, *map(row, router.stats())])

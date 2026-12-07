@@ -3,31 +3,16 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from ..errors import ProcessError
+from ..router.pricing import Price
 from ..types import AssistantMessage, TextBlock, ThinkingBlock, ToolResultBlock, ToolUseBlock, UserMessage
 from .base import CLIHarness, HarnessEvent, HarnessResult, HarnessTask
 
-MILLION = 1_000_000
 SANDBOX = {"default": "read-only", "plan": "read-only", "acceptEdits": "workspace-write"}
 BYPASS = "--dangerously-bypass-approvals-and-sandbox"
-
-
-@dataclass(frozen=True)
-class Price:
-    """USD per million tokens. Codex reports token usage, not cost, so cost is usage times these."""
-
-    input: float
-    cached_input: float
-    output: float
-
-    def cost(self, usage: dict[str, Any]) -> float:
-        cached = usage.get("cached_input_tokens", 0)
-        fresh = usage.get("input_tokens", 0) - cached
-        return (fresh * self.input + cached * self.cached_input + usage.get("output_tokens", 0) * self.output) / MILLION
 
 
 # List prices from LiteLLM's model_prices_and_context_window.json, read 2026-12-06.
@@ -97,7 +82,7 @@ class Codex(CLIHarness):
             result.num_turns += 1
             usage = event.get("usage") or {}
             price = self.prices.get(model)
-            result.usage, result.total_cost_usd = usage, price.cost(usage) if price else None
+            result.usage, result.total_cost_usd = usage, _cost(price, usage) if price else None
         elif kind in ("turn.failed", "error"):
             error = event.get("error") or event
             result.is_error, result.subtype = True, "error_during_execution"
@@ -132,3 +117,7 @@ def item_messages(
     details = {key: value for key, value in item.items() if key not in ("id", "type")}
     use = AssistantMessage([ToolUseBlock(item_id, kind, details)], model, session_id=session_id)
     return [use, UserMessage([ToolResultBlock(item_id, str(item.get("status", "")), item.get("status") == "failed")])]
+
+
+def _cost(price: Price, usage: dict[str, Any]) -> float:
+    return price.cost(usage.get("input_tokens", 0), usage.get("cached_input_tokens", 0), usage.get("output_tokens", 0))

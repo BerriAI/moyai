@@ -209,6 +209,7 @@ router = Router.open("router.json")  # created and seeded on first use
 pick = router.pick("fix-flaky-test")  # pick.setup, pick.reason, pick.ranked
 router.record("fix-flaky-test", pick.setup, passed=True, cost=0.92, minutes=3.5)
 router.record("fix-flaky-test", pick.setup, passed=False, failure="rate_limit")  # infra, not counted
+router.record("fix-flaky-test", pick.setup, passed=False, failure="verifier_failed")  # counted as a failed trial
 print(router, router.stats()[0])
 ```
 
@@ -217,6 +218,16 @@ ties. The estimate shrinks a task's own record toward the setup's global record,
 from how much that setup varies across tasks. `Router(estimator=EstimatorConfig(backoff=(Level.TYPE, Level.TAGS)))`
 adds task metadata levels between the two, and `Router(explore=Exploration(ExplorationPolicy.UCB))` turns on
 exploration. Both are off by default.
+
+A failed run counts against the setup unless its `failure` is an infra class. A verifier that ran to the end and
+rejected the work is a failed trial: leave `failure` unset or pass `verifier_failed`. Use `verifier_crashed` only
+when the verifier itself broke before giving a verdict, which is infra and is not counted. The older name
+`verifier_error` covered both and is refused, so a real reward of 0 cannot be dropped by mistake.
+
+A cost you do not have is `cost=None`, never 0. The run is still counted, and the setup's expected cost stays as it
+was. A setup with no registered cost and no recorded cost has an unknown cost (`router.expected_cost(name)` is
+`None`). In a pick it is charged at the highest known cost in the pool instead of being treated as free, the
+candidate carries `cost_known=False`, and it is left out when `max_budget_usd` is set.
 
 To seed from your own results, start empty and replay them:
 
@@ -231,6 +242,25 @@ for row in my_results:  # task, setup, passed, cost
 
 `moyai_sdk.router.seeds.build_seed` builds a seed file from a leaderboard export, and
 `moyai_sdk.router.harbor.HarborAdapter` maps setups to Harbor jobs and records Harbor trial results.
+
+```python
+from moyai_sdk.router import Price
+from moyai_sdk.router.harbor import HarborAdapter
+
+prices = {
+    "Claude Code + Kimi K3.1 Pro (max)": Price(input=1.0, cached_input=0.5, output=4.0)
+}  # your rates, USD per million tokens
+harbor = HarborAdapter(router, models={"Kimi K3.1 Pro": "<provider model id>"}, prices=prices)
+setup, job, reason = harbor.pick_job("fix-git")
+job.argv("terminal-bench@4.1", "fix-git")  # harbor run --dataset ... --task-name ...
+job.argv(path="./tasks/fix-git")  # harbor run --path ..., for a local task checkout
+harbor.record_trial("fix-git", setup, trial)
+```
+
+`record_trial` counts a trial that finished with reward 0 and no exception as a failed trial. When Harbor reports
+`cost_usd: null`, which it does for model ids it cannot resolve such as Fireworks-hosted models, the cost comes from
+the trial's token counts (`n_input_tokens`, `n_cache_tokens`, `n_output_tokens`) and that setup's entry in
+`prices`. With no entry the cost is recorded as unknown.
 
 ## Evaluator numbers
 
@@ -250,6 +280,10 @@ ship a driver for.
 - A new task falls back to one setup, the best by overall record. Per-task picks need history under a `task_key`.
 - Seeded costs are leaderboard averages per setup, so `max_budget_usd` and `prefer` act on what a setup usually
   costs on Terminal-Bench until your own runs replace them.
+- The seed is a prediction, and live runs can differ from it. In one live Terminal-Bench shard routed with this
+  SDK over a wide pool, the open-model picks (Kimi and similar) solved fewer tasks and cost more than their
+  leaderboard record predicted: 5 of 12 tasks at $3.31 a task. Measure score and cost for a wide pool on your own
+  machines before trusting the seed, and let your recorded runs replace it.
 - Runs without `verify` or `mark()` teach the router nothing.
 - Only Codex and Claude Code have drivers, and only for the OpenAI and Anthropic models listed in each driver. The
   seeded setups for other harnesses, and for third-party models behind Claude Code, are never picked.

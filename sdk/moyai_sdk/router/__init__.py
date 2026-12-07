@@ -4,6 +4,7 @@ from .estimator import Estimate, Estimator, EstimatorConfig
 from .exploration import Exploration, ExplorationPolicy
 from .failures import FailureClass, classify_exception
 from .models import Candidate, Cell, Counts, Level, Pick, Setup, SetupStats, TaskMeta
+from .pricing import Price
 from .router import Router
 from .store import JSONFileStore, MemoryStore, Store
 from .table import Table
@@ -22,6 +23,7 @@ __all__ = [
     "Level",
     "MemoryStore",
     "Pick",
+    "Price",
     "Router",
     "Setup",
     "SetupStats",

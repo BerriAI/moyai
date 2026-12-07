@@ -1,7 +1,7 @@
 import pytest
 
-from moyai_sdk.errors import UnknownNameError
-from moyai_sdk.router import Router
+from moyai_sdk.errors import UnknownNameError, UserError
+from moyai_sdk.router import Price, Router
 from moyai_sdk.router.evaluate import Replay, main
 from moyai_sdk.router.harbor import HarborAdapter
 from moyai_sdk.router.seeds import FRONTIER4, MID8, load_seed, seed_router
@@ -72,3 +72,60 @@ def test_harbor_mapping_and_record(seed):
     assert counts(router, SOL) == (passes + 1, trials + 2)
     with pytest.raises(UnknownNameError):
         harbor.job(router.setups["Antigravity CLI + Gemini 4 Carbon (high)"])
+
+
+def harbor_job(seed):
+    router = seed_router(Router(), seed, pool="frontier4")
+    return HarborAdapter(router, MODELS).job(router.setups[SOL])
+
+
+def test_harbor_argv_runs_a_local_task_checkout(seed):
+    job = harbor_job(seed)
+    local = job.argv(path="./tasks/fix-git")
+    assert local[:4] == ["harbor", "run", "--path", "./tasks/fix-git"]
+    assert "--dataset" not in local and "--task-name" not in local and "codex" in local
+    one_of_many = job.argv(path="./tasks", task="fix-git")
+    assert one_of_many[2:6] == ["--path", "./tasks", "--task-name", "fix-git"]
+    registry = job.argv("terminal-bench@4.1", "fix-git")
+    assert registry[2:6] == ["--dataset", "terminal-bench@4.1", "--task-name", "fix-git"]
+
+
+@pytest.mark.parametrize("kwargs", [{}, {"dataset": "d", "task": "t", "path": "p"}, {"dataset": "d"}])
+def test_harbor_argv_rejects_an_ambiguous_task_source(seed, kwargs):
+    with pytest.raises(UserError):
+        harbor_job(seed).argv(**kwargs)
+
+
+def test_harbor_reward_zero_without_an_exception_is_a_failed_trial(seed):
+    router = seed_router(Router(), seed, pool="frontier4")
+    harbor = HarborAdapter(router, MODELS)
+    setup = router.setups[SOL]
+    passes, trials = counts(router, SOL)
+    harbor.record_trial("new-task", setup, {"reward": 0})
+    harbor.record_trial("new-task", setup, {"reward": 0.0, "exception": None})
+    assert counts(router, SOL) == (passes, trials + 2)
+    assert router.table.infra_count(SOL) == 0
+    harbor.record_trial("new-task", setup, {"reward": 0, "exception": "VerifierTimeoutError"})
+    harbor.record_trial("new-task", setup, {})  # no reward at all: the verifier never gave a verdict
+    assert counts(router, SOL) == (passes, trials + 2)
+    assert router.table.infra_count(SOL) == 2
+
+
+def test_harbor_prices_a_trial_from_tokens_when_cost_is_missing():
+    router = Router()
+    router.register("OpenCode + Kimi", harness="OpenCode", model="Kimi")
+    router.register("OpenCode + Flash", harness="OpenCode", model="Flash")
+    prices = {"OpenCode + Kimi": Price(input=1.0, cached_input=0.5, output=4.0)}
+    harbor = HarborAdapter(router, {"Kimi": "fireworks/kimi", "Flash": "fireworks/flash"}, prices=prices)
+    kimi, flash = router.setups["OpenCode + Kimi"], router.setups["OpenCode + Flash"]
+    tokens = {"n_input_tokens": 3_000_000, "n_cache_tokens": 2_000_000, "n_output_tokens": 500_000}
+
+    assert harbor.trial_cost(kimi, {"cost_usd": None, **tokens}) == pytest.approx(1.0 + 1.0 + 2.0)
+    assert harbor.trial_cost(kimi, {"cost_usd": 9.0, **tokens}) == 9.0
+    assert harbor.trial_cost(kimi, {"cost_usd": None}) is None
+    assert harbor.trial_cost(flash, {"cost_usd": None, **tokens}) is None
+
+    harbor.record_trial("t", kimi, {"reward": 1, "cost_usd": None, **tokens})
+    harbor.record_trial("t", flash, {"reward": 1, "cost_usd": None, **tokens})
+    assert router.expected_cost("OpenCode + Kimi") == pytest.approx(4.0)
+    assert router.expected_cost("OpenCode + Flash") is None

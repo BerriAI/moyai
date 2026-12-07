@@ -90,15 +90,23 @@ def _pool(options: RunOptions, router: Router, usable: dict[str, Harness]) -> li
         allowed = list(options.models)
         runnable = [s for s in runnable if any(_is_model(name, s, usable[s.harness or ""]) for name in allowed)]
     budget = options.max_budget_usd
-    pool = [s for s in runnable if budget is None or router.expected_cost(s.name) <= budget]
+    if budget is None:
+        return _some(runnable, options, usable)
+    costs = {setup.name: router.expected_cost(setup.name) for setup in _some(runnable, options, usable)}
+    known = [cost for cost in costs.values() if cost is not None]
+    pool = [setup for setup in runnable if (cost := costs[setup.name]) is not None and cost <= budget]
     if pool:
         return pool
-    if runnable and budget is not None:
-        cheapest = min(router.expected_cost(setup.name) for setup in runnable)
-        raise NoSetupsError(
-            f"No setup is expected to cost at most ${budget:.2f}; the cheapest costs ${cheapest:.2f} a run. "
-            "Raise max_budget_usd."
-        )
+    cheapest = f"the cheapest costs ${min(known):.2f} a run" if known else "none of them has a known cost"
+    raise NoSetupsError(
+        f"No setup is expected to cost at most ${budget:.2f}; {cheapest}. Raise max_budget_usd, "
+        "or give setups a cost= so the budget can be checked."
+    )
+
+
+def _some(runnable: list[Setup], options: RunOptions, usable: dict[str, Harness]) -> list[Setup]:
+    if runnable:
+        return runnable
     raise NoSetupsError(
         f"No setup matches harness={options.harness!r}, effort={options.effort!r}, models={options.models!r} "
         f"among the harnesses that can run here ({', '.join(usable)}). Loosen one of them."
@@ -181,7 +189,7 @@ async def run(
         try:
             passed = await _verify(options, result)
         except Exception:
-            router.record(task_key, setup, False, failure=FailureClass.VERIFIER_ERROR)
+            router.record(task_key, setup, False, failure=FailureClass.VERIFIER_CRASHED)
             raise
         result.mark(passed=passed)
     yield result
