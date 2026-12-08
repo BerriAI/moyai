@@ -99,12 +99,11 @@ export function SessionMenu({ session, header = false, onOpenSideChat }: {
   }}</ActionMenu>
 }
 
-export function SessionActionsProvider({ userId, folders, refresh, updates, optimisticSession, onOpenComputer, onNewSession, onDeleted, children, productMode }: {
+export function SessionActionsProvider({ userId, folders, refresh, updates, optimisticSession, onOpenComputer, onNewSession, onDeleted, children }: {
   userId: string; folders: SessionFolder[]; refresh: () => Promise<void>
   updates: SessionUpdates; optimisticSession: <T extends SidebarSession>(row: T) => T
   onOpenComputer: (id: string) => void; onNewSession: () => void; onDeleted: (id: string) => void
   children: React.ReactNode
-  productMode?: "existing" | "standalone"
 }) {
   const [slackSession, setSlackSession] = useState<string | null>(null)
   useEffect(() => {
@@ -178,7 +177,7 @@ export function SessionActionsProvider({ userId, folders, refresh, updates, opti
   const named = editor && ["rename", "folder-create", "folder-rename"].includes(editor.action)
   return <ActionsContext.Provider value={{
     userId, busy, updates, optimisticSession, openEditor, edit, openComputer: onOpenComputer, newSession: onNewSession,
-    continueInSlack: productMode === "existing" ? row => setSlackSession(row.id) : undefined,
+    continueInSlack: row => setSlackSession(row.id),
     copy: row => { void navigator.clipboard.writeText(`${location.origin}${appPath("/")}#${sessionHash(row)}`).then(
       () => setNotice("Session link copied."),
       () => setError("Could not copy the link. Open the session and copy its address."),

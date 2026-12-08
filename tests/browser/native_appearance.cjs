@@ -23,13 +23,13 @@ before(async () => {
           if (!url.pathname.startsWith('/api/')) return next();
           const json = value => {res.writeHead(200,{'Content-Type':'application/json','Cache-Control':'no-store'});res.end(JSON.stringify(value));};
           if (url.pathname === '/api/me') return json({user:{id:'viewer',name:'Test viewer',role:'admin',individual:true},
-            csrf:'fixture-csrf',models:['test-model'],default_model:'test-model',product_mode:'standalone'});
+            csrf:'fixture-csrf',models:['test-model'],default_model:'test-model'});
           if (url.pathname === '/api/history/sessions') return json({sessions:[{...session,source:'native',url:'/#'+sessionId}],ancestors:[],has_more:false});
           if (['/api/session-folders','/api/connections'].includes(url.pathname)) return json([]);
           if (url.pathname === '/api/skills') return json({skills:[],has_more:false});
           if (url.pathname === '/api/pull-requests/statuses') return json({});
           if (url.pathname === '/api/settings/overview') return json({counts:{},capabilities:{}});
-          if (url.pathname === `/api/sessions/${sessionId}`) return json({session,turns:[],messages:[],pending:{calls:[],approvals:[]}});
+          if (url.pathname === `/api/sessions/${sessionId}`) return json({session,reference:{id:sessionId,source:'native'},turns:[],messages:[],pending:{calls:[],approvals:[]}});
           if (url.pathname.endsWith('/events')) {
             res.writeHead(200,{'Content-Type':'text/event-stream','Cache-Control':'no-store'});
             res.write('event: connected\ndata: {}\n\n');clients.add(res);res.on('close',()=>clients.delete(res));return;

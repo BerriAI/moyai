@@ -277,7 +277,6 @@ async def test_fixture_metadata_obeys_native_audience_assertion(
     # Only the admitted identity and database rows are fixtures. Both production
     # access predicates run unchanged, including linked-identity and provider checks.
     database = Database.__new__(Database)
-    database.product_mode = "existing"
     database.product_identity = identity
     reads, network_calls = [], []
 

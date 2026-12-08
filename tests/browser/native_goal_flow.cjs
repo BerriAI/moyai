@@ -22,8 +22,8 @@ async function scenario(t,width=1440,light=false){
   await page.route(/^https?:\/\/[^/]+\/api\//,async route=>{
     const request=route.request(),p=new URL(request.url()).pathname;
     const json=(data,status=200)=>route.fulfill({json:data,status});
-    if(p==='/api/me')return json({user:{id:'viewer',name:'Test viewer',role:'admin',individual:true},csrf:'test',models:['test-model'],default_model:'test-model',product_mode:'standalone',preferences:{connection_ids:[],delivery_mode:'when_idle'}});
-    if(p==='/api/auth/config')return json({mode:'standalone',password_enabled:true});
+    if(p==='/api/me')return json({user:{id:'viewer',name:'Test viewer',role:'admin',individual:true},csrf:'test',models:['test-model'],default_model:'test-model',preferences:{connection_ids:[],delivery_mode:'when_idle'}});
+    if(p==='/api/auth/config')return json({password_enabled:true});
     if(p==='/api/history/sessions')return json({sessions:[],ancestors:[],has_more:false,next_cursor:null});
     if(p==='/api/sessions'&&request.method()==='POST')return json(state.session);
     if(p==='/api/sessions/chat/messages'&&request.method()==='POST'){
@@ -54,7 +54,7 @@ async function scenario(t,width=1440,light=false){
       return json({stopped:true},202);
     }
     if(p==='/api/sessions/chat'&&state.holdReload)await state.holdReload;
-    if(p==='/api/sessions/chat')return state.deny?json({detail:'Access revoked.'},403):json({session:state.session,turns:state.turns,messages:state.messages,goal:state.goal,transcript_version:String(state.messages.length),pending:null});
+    if(p==='/api/sessions/chat')return state.deny?json({detail:'Access revoked.'},403):json({session:state.session,reference:{id:'chat',source:'native'},turns:state.turns,messages:state.messages,goal:state.goal,transcript_version:String(state.messages.length),pending:null});
     if(p==='/api/sessions/chat/messages')return json(state.messages);
     if(p.endsWith('/events'))return route.fulfill({contentType:'text/event-stream',body:'event: connected\ndata: {}\n\n'});
     if(p.endsWith('/work')||p.includes('/progress/'))return json({messages:[],tools:[],subagents:[]});

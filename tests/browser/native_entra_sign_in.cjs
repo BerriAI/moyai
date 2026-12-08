@@ -13,7 +13,7 @@ for (const width of [320, 768, 1440]) {
     const starts = [];
     await page.route("**/api/me", route => route.fulfill({ status: 401, json: { detail: "Sign in." } }));
     await page.route("**/api/auth/config", route => route.fulfill({ json: {
-      mode: "existing", entra_enabled: true, google_enabled: false, okta_enabled: false,
+      entra_enabled: true, google_enabled: false, okta_enabled: false,
       access_enabled: false, password_enabled: false,
     } }));
     await page.route("**/api/auth/entra/start", route => {

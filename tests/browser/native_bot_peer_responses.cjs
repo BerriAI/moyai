@@ -37,7 +37,7 @@ async function open(t, { width = 1440, theme = "dark", approval = false, secure 
     const request = route.request(), url = new URL(request.url()), path = url.pathname;
     const json = (data, status = 200) => route.fulfill({ json: data, status });
     if (path === "/api/me") return json({ user: { id: "viewer", name: "Original requester", role: "member", individual: true },
-      csrf: "fixture-csrf", product_mode: "standalone", models: ["test-model"], default_model: "test-model",
+      csrf: "fixture-csrf", models: ["test-model"], default_model: "test-model",
       preferences: { connection_ids: [], delivery_mode: "asap" } });
     if (path === "/api/bots") return json({ items: [bot] });
     if (path.startsWith("/api/bots/source-bot")) return json(path.endsWith("/conversation") ? session : bot);

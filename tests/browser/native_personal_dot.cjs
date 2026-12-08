@@ -7,7 +7,7 @@ let fixture,browser;
 before(async()=>{fixture=await settingsFixture();browser=await chromium.launch();});
 after(async()=>{await browser?.close();await fixture?.close();});
 async function scenario(t,width=1440){
- fixture.reset();fixture.state.productMode='standalone';
+ fixture.reset();
  const page=await browser.newPage({viewport:{width,height:900},reducedMotion:'reduce'});
  t.after(()=>page.close());const errors=[];page.on('pageerror',e=>errors.push(e.message));t.after(()=>assert.deepEqual(errors,[]));
  const state={opened:0,messages:[],available:true};
@@ -19,7 +19,7 @@ async function scenario(t,width=1440){
   if(url.pathname.endsWith('/work'))return route.fulfill({json:{messages:[],tools:[],subagents:[]}});
   if(url.pathname.endsWith('/workspace'))return route.fulfill({json:{links:[],files:[],sources:[],subagents:[]}});
   if(url.pathname.endsWith('/progress'))return route.fulfill({json:{messages:[],tools:[],subagents:[]}});
-  return route.fulfill({json:{session:{id:'dot-chat',title:'Your Dot',status:'idle',active_turn:null,model:'test-model',visibility:'private',surface:'web',owner_id:'viewer'},turns:[],messages:state.messages,transcript_version:String(state.messages.length),pending:null}});
+  return route.fulfill({json:{session:{id:'dot-chat',title:'Your Dot',status:'idle',active_turn:null,model:'test-model',visibility:'private',surface:'web',owner_id:'viewer'},reference:{id:'dot-chat',source:'native'},turns:[],messages:state.messages,transcript_version:String(state.messages.length),pending:null}});
  });
  await page.goto(fixture.base);
  if(width<600)await page.getByRole('button',{name:'Toggle conversations'}).click();

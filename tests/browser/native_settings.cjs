@@ -404,19 +404,14 @@ test('Members can inspect organization access without initiating authorization',
   assert.equal(fixture.state.requests.filter(r=>r.path.endsWith('/oauth')).length,0);
 });
 
-for(const mode of ['existing','standalone'])test(`LiteLLM creation in ${mode} waits for defaults and sends a personal key through the generated API`,async t=>{
-  fixture.reset();fixture.state.productMode=mode;
+test('LiteLLM creation waits for defaults and sends a personal key through the generated API',async t=>{
+  fixture.reset();
   let release;fixture.state.gatewayDefaultsGate=new Promise(resolve=>{release=resolve;});t.after(()=>release());
   const page=await open(t,'connections');
-  const add=page.getByRole('button',{name:mode==='existing'?'Connect LiteLLM Gateway':'Add connection',exact:true});
+  const add=page.getByRole('button',{name:'Connect LiteLLM Gateway',exact:true});
   await add.waitFor();assert.equal(await add.isEnabled(),false);
   release();await add.click();
   const dialog=page.getByRole('dialog');
-  if(mode==='standalone'){
-    await dialog.getByLabel('Share with workspace members',{exact:true}).check();
-    await dialog.getByRole('combobox',{name:'Service',exact:true}).click();
-    await page.getByRole('option',{name:'LiteLLM Gateway',exact:true}).click();
-  }
   assert.equal(await dialog.getByLabel('Gateway URL',{exact:true}).inputValue(),fixture.state.gatewayDefaults.url);
   const key=dialog.getByLabel('Personal LiteLLM key',{exact:true});
   assert.equal(await key.inputValue(),'');assert.equal(await key.getAttribute('type'),'password');
@@ -432,7 +427,7 @@ for(const mode of ['existing','standalone'])test(`LiteLLM creation in ${mode} wa
   await page.getByRole('heading',{name:'My personal gateway',exact:true}).waitFor();
   assert.deepEqual(connectionWrites().map(({method,body})=>({method,body})),[{method:'POST',body:{
     name:'My personal gateway',kind:'litellm',credential:'synthetic-personal-key',shared:false,read_only:true,enabled:true,
-    policy:{require_approval:true,use_proactively:mode==='existing',mcp:null,gateway:{url:fixture.state.gatewayDefaults.url,skills:true,mcp:true}},
+    policy:{require_approval:true,use_proactively:true,mcp:null,gateway:{url:fixture.state.gatewayDefaults.url,skills:true,mcp:true}},
   }}]);
   assert.doesNotMatch(await page.locator('.ns-content').innerText(),/synthetic-personal-key/);
 });
@@ -726,26 +721,6 @@ test('MCP ownership, admin publication and individual sign-in govern editing con
   await section.getByText('Sign in with your individual work account to add or edit connections.',{exact:true}).waitFor();
   assert.equal(await section.getByRole('button',{name:'Add MCP connection',exact:true}).isEnabled(),false);
   assert.equal(await section.getByRole('button',{name:/Edit |Check connection|Disable /}).count(),0);
-});
-
-test('Standalone connection kinds retain token requirements and can switch to remote MCP',async t=>{
-  fixture.reset();fixture.state.productMode='standalone';const page=await open(t,'connections');
-  await page.getByRole('button',{name:'Add connection',exact:true}).click();
-  const dialog=page.getByRole('dialog',{name:'Add connection',exact:true});
-  const service=dialog.getByRole('combobox',{name:'Service',exact:true});
-  for(const name of ['GitHub','Slack','Linear','Notion']){
-    await service.click();await page.getByRole('option',{name,exact:true}).click();
-    assert.notEqual(await dialog.getByLabel('Access token',{exact:true}).getAttribute('required'),null);
-    assert.equal(await dialog.getByLabel('Server URL',{exact:true}).count(),0);
-  }
-  await service.click();await page.getByRole('option',{name:'MCP server / gateway',exact:true}).click();
-  assert.equal(await dialog.getByLabel('Bearer token (optional)',{exact:true}).getAttribute('required'),null);
-  await dialog.getByLabel('Server URL',{exact:true}).fill('https://gateway.example.com/mcp');
-  await service.click();await page.getByRole('option',{name:'Slack',exact:true}).click();
-  await dialog.getByLabel('Account name',{exact:true}).fill('My Slack');
-  await dialog.getByLabel('Access token',{exact:true}).fill('synthetic-slack-token');
-  await dialog.getByRole('button',{name:'Save',exact:true}).click();await dialog.waitFor({state:'hidden'});
-  const body=connectionWrites()[0].body;assert.equal(body.kind,'slack');assert.equal(body.policy.mcp,undefined);assert.equal(body.clear_credential,undefined);
 });
 
 for(const theme of ['dark','light'])for(const width of [1440,768,320])test(`MCP list, editor and tool preview fit ${width}px in ${theme}`,async t=>{

@@ -1,6 +1,6 @@
 import { appPath } from "../api"
 import React, { useCallback, useEffect, useId, useRef, useState } from "react"
-import { ArrowLeft, ArrowRight, BookOpen, CalendarClock, ChevronRight, Gauge, KeyRound, LayoutGrid, Link2, LockKeyhole, Menu, Pencil, Plus, RefreshCw, Search, Shield, Slack, SlidersHorizontal, FileText, Trash2, Users, Wallet, X } from "lucide-react"
+import { ArrowLeft, ArrowRight, BookOpen, CalendarClock, ChevronRight, Gauge, KeyRound, LayoutGrid, Link2, LockKeyhole, Menu, Plus, RefreshCw, Search, Shield, Slack, SlidersHorizontal, FileText, Trash2, Users, Wallet, X } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
@@ -12,7 +12,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { ApiError, csrfToken } from "../api"
 import { useWorkspaceFeatures } from "../workspace-features"
 import { updateWorkspaceFeature, type WorkspaceFeatures, getWorkspaceBillingPolicy, updateWorkspaceBillingPolicy, type BillingPolicyEdit } from "../generated/api"
-import { getGatewayDefaults, checkConnection, createConnection, listConnections, listSessions, updateConnection, type ConnectionInputWritable, type ConnectionPolicy, type ConnectionView } from "../generated/api"
+import { getGatewayDefaults, checkConnection, createConnection, listConnections, updateConnection, type ConnectionInputWritable, type ConnectionPolicy, type ConnectionView } from "../generated/api"
 import { AnalyticsPage } from "../analytics/analytics"
 import { ProductAutomationsPage } from "../automations/product-automations"
 import { ResponsibilitiesPage } from "./responsibilities"
@@ -20,7 +20,7 @@ import { onceUtcInput, onceUtcInstant } from "../automations/product-automation-
 import { listSettingsUsers, updateProductUserRole, type ProductDirectoryUser, type SettingsAccount } from "../generated/api"
 import {
   listLinkedSignIns, startGoogleSignIn, startOktaSignIn, startEntraSignIn,
-  checkPersonalSlack, connectExistingGitHubApp, disconnectPersonalSlack, getMe, getPersonalSlack, listGitHubRepositories,
+  checkPersonalSlack, connectExistingGitHubApp, disconnectPersonalSlack, getPersonalSlack, listGitHubRepositories,
   selectGitHubRepositories, startGitHubConnection, startPersonalSlackOAuth,
 } from "../generated/api"
 import { MoyaiBrand, SidebarToggle } from "../brand"
@@ -38,17 +38,17 @@ import {
   type CredentialInventory, type CredentialProvider, type CredentialSecretMetadata, type Note as ProductMemoryWriteBody,
   type OrganizationConnection, type ProductMemoryNote as ProductMemoryNoteData, type ProductSaveSecretWritable,
   type ProductSkillDetail, type ProductSkillLibrary, type ProductSkillSummary, type ProductUpdateSecretWritable,
-  createSettingsAutomation, createSettingsSecret, createSettingsSkill, createSettingsUser, deleteSettingsAutomation, deleteSettingsMemory,
-  deleteSettingsSecret, deleteSettingsSkill, deleteSettingsUser, getSettingsGeneral, getSettingsOverview, listSettingsAutomationLogs,
-  listSettingsAutomations, listSettingsMemory, listSettingsSecrets, listSettingsSkills, updateSettingsAutomation, updateSettingsGeneral,
-  updateSettingsSecret, updateSettingsSkill, updateSettingsUser, writeSettingsMemory,
-  type SecretEditWritable, type SettingsAutomation, type SettingsMemoryFile, type SettingsSecret, type SettingsSkill, type UserEditWritable,
+  createSettingsUser,
+  deleteSettingsUser, getSettingsGeneral,
+  updateSettingsGeneral,
+  updateSettingsUser,
+  type UserEditWritable,
 } from "../generated/api"
 import { listHistorySessions, type HistorySessionList, type SourcedHistorySession } from "../generated/api"
 import "./settings.css"
 
 type SettingsUser = { id: string; name: string; role: string; individual?: boolean }
-type SettingsPageProps = { onFeatures: (features: WorkspaceFeatures) => void; user: SettingsUser; page: string; productMode?: "standalone" | "existing"; onNavigate: (page: string) => void; onBack: () => void; onStartPrivateChat: () => void; sidebarCollapsed: boolean; onToggleSidebar: () => void; onPreferences: (preferences: GeneralPreferences) => void }
+type SettingsPageProps = { onFeatures: (features: WorkspaceFeatures) => void; user: SettingsUser; page: string; onNavigate: (page: string) => void; onBack: () => void; onStartPrivateChat: () => void; sidebarCollapsed: boolean; onToggleSidebar: () => void; onPreferences: (preferences: GeneralPreferences) => void }
 type Capabilities = { read?: boolean; create?: boolean; update?: boolean; delete?: boolean; roles?: boolean; preferences?: boolean; review?: boolean; reason?: string; runtime_available?: boolean; shared?: boolean; run?: boolean; agent_access?: boolean }
 type Collection = { capabilities?: Capabilities; reason?: string }
 type CredentialDraft = {
@@ -68,7 +68,6 @@ async function loadUsers(signal: AbortSignal): Promise<UserDirectory> {
 }
 type Connection = ConnectionView
 const loadConnections = async (signal: AbortSignal) => (await listConnections({ signal })).data
-const loadSessions = async (signal: AbortSignal) => (await listSessions({ signal })).data
 const connectionServices = [
   { value: "litellm", label: "LiteLLM Gateway" },
   { value: "github", label: "GitHub" }, { value: "slack", label: "Slack" },
@@ -120,14 +119,14 @@ type FormValues = Record<string, string | number | boolean>
 type Field = { name: string; label: string; type?: "text" | "password" | "textarea" | "select" | "checkbox" | "number" | "url"; required?: boolean; hint?: string; options?: Option[]; disabled?: boolean; min?: number; max?: number; minLength?: number; maxLength?: number; pattern?: string }
 
 const destinations = [
-  { id: "sign-in", title: "Sign-in", description: "Manage how you sign into this Moyai account.", group: "Preferences", Icon: KeyRound, productOnly: true },
+  { id: "sign-in", title: "Sign-in", description: "Manage how you sign into this Moyai account.", group: "Preferences", Icon: KeyRound },
   { id: "general", title: "General", description: "Set your chat preferences.", group: "Preferences", Icon: SlidersHorizontal },
   { id: "skills", title: "Skills", description: "Choose reusable instructions for your chats.", group: "Workflows", Icon: FileText },
   { id: "automations", title: "Automations", description: "Schedule recurring work and review past runs.", group: "Workflows", Icon: CalendarClock },
   { id: "responsibilities", title: "Dot", description: "Ongoing responsibilities and your private inbox.", group: "Workflows", Icon: BookOpen },
   { id: "memory", title: "Memory", description: "Manage what Moyai remembers about your work.", group: "Workflows", Icon: BookOpen },
   { id: "connections", title: "Connections", description: "Choose the accounts Moyai can use in your sessions.", group: "Integrations", Icon: Link2 },
-  { id: "personal-slack", title: "Personal Slack", description: "Use your Slack account in private chats with Moyai.", group: "Integrations", Icon: LockKeyhole, productOnly: true },
+  { id: "personal-slack", title: "Personal Slack", description: "Use your Slack account in private chats with Moyai.", group: "Integrations", Icon: LockKeyhole },
   { id: "secrets", title: "Secrets", description: "Manage personal and shared service credentials.", group: "Integrations", Icon: KeyRound },
   { id: "admin", title: "Admin settings", description: "Manage workspace-wide settings for Moyai.", group: "Administration", Icon: Shield, admin: true },
   { id: "users", title: "Users", description: "Manage workspace members, roles, and access.", group: "Administration", Icon: Users, admin: true },
@@ -135,16 +134,12 @@ const destinations = [
   { id: "usage", title: "Spend & usage", description: "Review recorded model usage and cost coverage.", group: "Administration", Icon: Wallet, admin: true },
 ]
 const groups = ["Preferences", "Workflows", "Integrations", "Administration"]
-const scopeOptions = [{ value: "all", label: "All scopes" }, { value: "personal", label: "Personal" }, { value: "shared", label: "Shared" }, { value: "bundled", label: "Bundled" }]
-const scopes = (user: SettingsUser, capabilities?: Capabilities) => scopeOptions.filter(option => option.value === "personal" || (user.role === "admin" && capabilities?.shared === true && option.value === "shared"))
 const contains = (query: string, ...values: (string | undefined)[]) => values.join(" ").toLocaleLowerCase().includes(query.trim().toLocaleLowerCase())
 const count = (value: number | null | undefined) => typeof value === "number" && Number.isFinite(value) ? value.toLocaleString() : "Unavailable"
 const dateTime = (value?: string | null) => value && Number.isFinite(Date.parse(value)) ? new Date(value).toLocaleString() : "Not recorded"
 const errorText = (error: unknown) => error instanceof ApiError && error.status === 404
   ? "This settings endpoint is not available on this server."
   : error instanceof Error ? error.message : "The request could not be completed."
-
-const scopeInput = (value: FormValues[string]) => value === "shared" ? "shared" as const : "personal" as const
 
 /** `path` keys the read (and its cache); `load` performs it with a generated SDK call. */
 function useResource<T>(path: string | null, load: (signal: AbortSignal) => Promise<T>): Resource<T> {
@@ -272,76 +267,6 @@ function Confirm({ title, description, label, onConfirm, onClose }: { title: str
     {mutation.error && <p className="ns-error" role="alert">{mutation.error}</p>}
     <div className="ns-dialog-actions"><Button autoFocus variant="outline" disabled={mutation.busy} onClick={onClose}>Cancel</Button><Button variant="destructive" disabled={mutation.busy} onClick={() => void mutation.run(onConfirm, onClose)}>{mutation.busy ? "Saving…" : label}</Button></div>
   </DialogContent></Dialog>
-}
-
-function SkillsPage({ user }: { user: SettingsUser }) {
-  const resource = useResource("/settings/skills", signal => listSettingsSkills({ signal }).then(({ data }) => data))
-  const [search, setSearch] = useState(""), [scope, setScope] = useState("all")
-  const [editor, setEditor] = useState<SettingsSkill | "new" | null>(null), [remove, setRemove] = useState<SettingsSkill | null>(null)
-  const clear = () => { setSearch(""); setScope("all") }
-  return <LoadState resource={resource}>{data => {
-    const rows = data.skills.filter(row => contains(search, row.name, row.description, row.content) && (scope === "all" || row.scope === scope))
-    return <><CapabilityNote {...data} />
-      <Toolbar search={search} setSearch={setSearch} count={rows.length} resource={resource} filter={<Choice label="Skill scope" value={scope} onChange={setScope} options={scopeOptions} />}
-        action={data.capabilities?.create && <Button onClick={() => setEditor("new")}><Plus />New skill</Button>} />
-      {rows.length ? <div className="ns-records">{rows.map(row => <article className="ns-record" key={row.id}>
-        <div className="ns-record-copy"><div className="ns-record-title"><h2>{row.name}</h2><span className="ns-badge">{row.scope}</span>{!row.enabled && <span className="ns-badge">Disabled</span>}</div><p>{row.description}</p>
-          <details><summary>View instructions</summary><pre>{row.content}</pre></details><small>Updated {dateTime(row.updated_at)}</small></div>
-        <div className="ns-row-actions">{row.editable && data.capabilities?.update && <Button variant="outline" size="sm" onClick={() => setEditor(row)} aria-label={`Edit ${row.name}`}><Pencil />Edit</Button>}
-          {row.editable && data.capabilities?.delete && <Button variant="ghost" size="icon-sm" aria-label={`Delete ${row.name}`} onClick={() => setRemove(row)}><Trash2 /></Button>}</div>
-      </article>)}</div> : <Empty filtered={Boolean(search) || scope !== "all"} noun="skills" onClear={clear} />}
-      {editor && <Editor title={editor === "new" ? "New skill" : "Edit skill"} description="Instructions are available to the selected scope. Bundled skills are managed by the server." fields={[
-        { name: "name", label: "Name", required: true, maxLength: 64, pattern: "[a-z0-9]+(?:-[a-z0-9]+)*", hint: "Lowercase letters and numbers, separated by hyphens." }, { name: "description", label: "Description", required: true, maxLength: 1024 },
-        { name: "scope", label: "Scope", type: "select", options: scopes(user, data.capabilities) }, { name: "content", label: "Instructions", type: "textarea", required: true, maxLength: 65536 },
-        { name: "enabled", label: "Enable this skill", type: "checkbox" },
-      ]} initial={editor === "new" ? { name: "", description: "", scope: "personal", content: "", enabled: true } : { name: editor.name, description: editor.description, scope: editor.scope, content: editor.content, enabled: editor.enabled }}
-        onSave={async values => {
-          const body = { name: String(values.name), description: String(values.description), content: String(values.content), scope: scopeInput(values.scope), enabled: values.enabled === true }
-          if (editor === "new") await createSettingsSkill({ body })
-          else await updateSettingsSkill({ path: { identity: editor.id }, body })
-          resource.refresh()
-        }} onClose={() => setEditor(null)} />}
-      {remove && <Confirm title={`Delete ${remove.name}?`} description="This removes the saved skill. Existing conversations are kept." label="Delete skill" onConfirm={async () => { await deleteSettingsSkill({ path: { identity: remove.id } }); resource.refresh() }} onClose={() => setRemove(null)} />}
-    </>
-  }}</LoadState>
-}
-
-function SecretsPage({ user }: { user: SettingsUser }) {
-  const resource = useResource("/settings/secrets", async signal => {
-    const { data } = await listSettingsSecrets({ signal })
-    // Product mode answers with the credential inventory; that mode renders ProductSecretsPage.
-    if ("providers" in data) throw new Error("Saved secrets are managed under Credentials.")
-    return data
-  })
-  const [search, setSearch] = useState(""), [scope, setScope] = useState("all")
-  const [editor, setEditor] = useState<SettingsSecret | "new" | null>(null), [remove, setRemove] = useState<SettingsSecret | null>(null)
-  return <LoadState resource={resource}>{data => {
-    const rows = data.secrets.filter(row => contains(search, row.name, row.description) && (scope === "all" || row.scope === scope))
-    const editable = (row: SettingsSecret) => row.editable !== false && (row.scope === "personal" || user.role === "admin")
-    return <><p className="ns-help">For GitHub, Slack, and other supported services, use <a className="ns-link" href="#settings/connections">Connections</a>.</p>
-      <Toolbar search={search} setSearch={setSearch} count={rows.length} resource={resource} filter={<Choice label="Secret scope" value={scope} onChange={setScope} options={scopeOptions.filter(item => item.value !== "bundled")} />}
-        action={data.capabilities?.create && <Button onClick={() => setEditor("new")}><Plus />Add secret</Button>} />
-      {rows.length ? <RecordTable label="Saved secrets" headings={["Name", "Scope", "Value", "Updated", "Actions"]}>{rows.map(row => <TableRow key={row.id}>
-        <TableCell><strong>{row.name}</strong><small>{row.description}</small></TableCell><TableCell>{row.scope}</TableCell><TableCell><span aria-label="Value hidden">••••••••</span></TableCell><TableCell>{dateTime(row.updated_at)}</TableCell>
-        <TableCell><div className="ns-row-actions">{editable(row) && data.capabilities?.update && <Button variant="outline" size="sm" onClick={() => setEditor(row)}>Edit<span className="visually-hidden"> {row.name}</span></Button>}
-          {editable(row) && data.capabilities?.delete && <Button variant="ghost" size="icon-sm" aria-label={`Delete ${row.name}`} onClick={() => setRemove(row)}><Trash2 /></Button>}</div></TableCell>
-      </TableRow>)}</RecordTable> : <Empty filtered={Boolean(search) || scope !== "all"} noun="secrets" onClear={() => { setSearch(""); setScope("all") }} />}
-      {editor && <Editor title={editor === "new" ? "Add secret" : "Edit secret"} description="The value is saved securely and stays hidden after saving." initial={editor === "new" ? { name: "", description: "", scope: "personal", value: "" } : { name: editor.name, description: editor.description, scope: editor.scope, value: "" }} fields={[
-        { name: "name", label: "Name", required: true, maxLength: 100, pattern: "[A-Za-z][A-Za-z0-9_.\\-]*", hint: "Start with a letter; use letters, numbers, underscores, dots, or hyphens." }, { name: "description", label: "Description", maxLength: 1000 },
-        { name: "scope", label: "Scope", type: "select", options: scopes(user, data.capabilities) },
-        { name: "value", label: editor === "new" ? "Secret value" : "Replacement value", type: "password", required: editor === "new", maxLength: 65536, hint: editor === "new" ? "This value will not be displayed again." : "Leave blank to keep the current value." },
-      ]} onSave={async values => {
-        const fields = { name: String(values.name), description: String(values.description), scope: scopeInput(values.scope) }
-        if (editor === "new") await createSettingsSecret({ body: { ...fields, value: String(values.value) } })
-        else {
-          const body: SecretEditWritable = values.value ? { ...fields, value: String(values.value) } : fields
-          await updateSettingsSecret({ path: { identity: editor.id }, body })
-        }
-        resource.refresh()
-      }} onClose={() => setEditor(null)} />}
-      {remove && <Confirm title={`Delete ${remove.name}?`} description="Future work that needs this credential may fail until a replacement is saved." label="Delete secret" onConfirm={async () => { await deleteSettingsSecret({ path: { identity: remove.id } }); resource.refresh() }} onClose={() => setRemove(null)} />}
-    </>
-  }}</LoadState>
 }
 
 export function ProductSecretRows({ secrets, providers, capabilities, onEdit, onRevoke }: {
@@ -514,34 +439,6 @@ function ProductCredentialEditor({ user, inventory, existing, onePassword, onClo
       <div className="ns-dialog-actions"><Button type="button" variant="outline" disabled={mutation.busy} onClick={onClose}>Cancel</Button><Button type="submit" disabled={mutation.busy}>{mutation.busy ? "Saving…" : "Save credential"}</Button></div>
     </form>
   </DialogContent></Dialog>
-}
-
-function MemoryPage() {
-  const [namespace, setNamespace] = useState("")
-  const resource = useResource(`/settings/memory${namespace ? `?${new URLSearchParams({ namespace })}` : ""}`, signal => listSettingsMemory({ query: namespace ? { namespace } : undefined, signal }).then(({ data }) => data))
-  const [options, setOptions] = useState<Option[]>([])
-  const [search, setSearch] = useState("")
-  const [editor, setEditor] = useState<SettingsMemoryFile | "new" | null>(null), [remove, setRemove] = useState<SettingsMemoryFile | null>(null)
-  useEffect(() => { if (resource.data) setOptions(resource.data.namespaces.map(item => ({ value: item.id, label: item.label }))) }, [resource.data])
-  return <>
-    {options.length > 0 && <div className="ns-scope-picker"><label htmlFor="memory-namespace">Memory namespace</label><Choice id="memory-namespace" label="Memory namespace" value={namespace || resource.data?.namespace || resource.data?.default_namespace || options[0].value} onChange={value => { setNamespace(value); setEditor(null); setRemove(null) }} options={options} /></div>}
-    <LoadState resource={resource}>{data => {
-      const rows = data.memories.filter(row => contains(search, row.path, row.content))
-      return <><CapabilityNote {...data} />{data.truncated && <p className="ns-notice">Showing the first {count(data.memories.length)} memory files in this namespace. Additional files are not included in this list.</p>}<Toolbar search={search} setSearch={setSearch} count={rows.length} resource={resource}
-        action={data.capabilities?.create && <Button onClick={() => setEditor("new")}><Plus />Add memory</Button>} />
-        {rows.length ? <div className="ns-records">{rows.map(row => <article key={`${row.namespace}/${row.path}`} className="ns-record">
-          <div className="ns-record-copy"><h2>{row.path}</h2><details><summary>View memory</summary><pre>{row.content}</pre></details>{row.truncated && <p>This preview is truncated. Editing is unavailable to avoid overwriting unseen content.</p>}</div>
-          <div className="ns-row-actions">{data.capabilities?.update && !row.truncated && <Button size="sm" variant="outline" onClick={() => setEditor(row)}>Edit<span className="visually-hidden"> {row.path}</span></Button>}
-            {data.capabilities?.delete && <Button size="icon-sm" variant="ghost" aria-label={`Delete ${row.path}`} onClick={() => setRemove(row)}><Trash2 /></Button>}</div>
-        </article>)}</div> : <Empty filtered={Boolean(search)} noun="memories" onClear={() => setSearch("")} />}
-        {editor && <Editor title={editor === "new" ? "Add memory" : "Edit memory"} description="Changes apply to the selected namespace. A newer saved version will not be overwritten." initial={{ path: editor === "new" ? "" : editor.path, content: editor === "new" ? "" : editor.content }} fields={[
-          { name: "path", label: "Path", required: true, disabled: editor !== "new", pattern: "(?!.*\\.\\.)[A-Za-z0-9_][A-Za-z0-9_.\\-]{0,199}\\.md", maxLength: 203, hint: "Use a Markdown filename such as preferences.md, without directory segments." },
-          { name: "content", label: "Memory content", type: "textarea", required: true, maxLength: 65536 },
-        ]} onSave={async values => { await writeSettingsMemory({ query: { namespace: editor === "new" ? data.namespace : editor.namespace, path: String(values.path) }, body: { content: String(values.content), version: editor === "new" ? null : editor.version } }); resource.refresh() }} onClose={() => setEditor(null)} />}
-        {remove && <Confirm title={`Delete ${remove.path}?`} description="This removes the saved memory from this namespace. Existing conversations are kept." label="Delete memory" onConfirm={async () => { await deleteSettingsMemory({ query: { namespace: remove.namespace, path: remove.path, ...(remove.version ? { version: remove.version } : {}) } }); resource.refresh() }} onClose={() => setRemove(null)} />}
-      </>
-    }}</LoadState>
-  </>
 }
 
 const productMemoryKinds: { value: ProductMemoryNote["kind"]; label: string }[] = [{ value: "preference", label: "Preference" }, { value: "feedback", label: "Correction" }, { value: "project", label: "Project context" }, { value: "reference", label: "Reference" }]
@@ -1263,64 +1160,6 @@ function UsersPage({ user }: { user: SettingsUser }) {
   }}</LoadState>
 }
 
-function AutomationEditor({ user, onClose, refresh }: { user: SettingsUser; onClose: () => void; refresh: () => void }) {
-  const sessions = useResource("/sessions", loadSessions)
-  const models = useResource("/me", signal => getMe({ signal }).then(({ data }) => data))
-  const connections = useResource("/connections", loadConnections)
-  if (sessions.error || models.error || connections.error || !sessions.data || !models.data || !connections.data) return <Dialog open onOpenChange={open => { if (!open) onClose() }}><DialogContent className="native-settings-dialog"><DialogHeader><DialogTitle>New automation</DialogTitle><DialogDescription>Choose an active session and a model available to your account.</DialogDescription></DialogHeader>
-    {sessions.error || models.error || connections.error ? <><p className="ns-error" role="alert">{sessions.error || models.error || connections.error}</p><Button variant="outline" onClick={() => { sessions.refresh(); models.refresh(); connections.refresh() }}>Try again</Button></> : <p role="status">Loading sessions and models…</p>}
-  </DialogContent></Dialog>
-  const eligible = sessions.data.filter(row => row.owner_id === user.id && !row.archived && !row.deleted && row.surface === "web" && row.visibility === "private")
-  if (!eligible.length || !models.data.models.length) return <Dialog open onOpenChange={open => { if (!open) onClose() }}><DialogContent className="native-settings-dialog"><DialogHeader><DialogTitle>New automation</DialogTitle><DialogDescription>{!eligible.length ? "Create an active web session you own before scheduling work." : "No models are available to this account. Ask an administrator to configure model access."}</DialogDescription></DialogHeader><Button variant="outline" onClick={onClose}>Close</Button></DialogContent></Dialog>
-  const availableConnections = connections.data.filter(row => row.enabled)
-  const modelOptions = models.data.models.map(value => ({ value, label: value }))
-  return <Editor title="New automation" description="Recurring work runs in the selected session using the chosen model and accounts. Review the prompt and interval before saving." submitLabel="Create automation"
-    initial={{ name: "", prompt: "", session_id: eligible[0].id, model: modelOptions.some(row => row.value === models.data?.default_model) ? models.data.default_model : modelOptions[0].value, interval_minutes: 1440 }} fields={values => [
-      { name: "name", label: "Name", required: true, maxLength: 150 }, { name: "prompt", label: "Instructions", type: "textarea", required: true, maxLength: 100000 },
-      { name: "session_id", label: "Session", type: "select", options: eligible.map(row => ({ value: row.id, label: row.title })) },
-      { name: "model", label: "Model", type: "select", options: modelOptions }, { name: "interval_minutes", label: "Repeat every (minutes)", type: "number", required: true, min: 5, max: 525600 },
-      ...availableConnections.filter(row => eligible.find(session => session.id === values.session_id)?.visibility === "private" || row.shared).map(row => ({ name: `connection:${row.id}`, label: `Use ${row.name}${row.read_only ? " (read only)" : ""}`, type: "checkbox" as const })),
-    ]} onSave={async values => {
-      const selected = eligible.find(row => row.id === values.session_id)
-      const selectedConnections = availableConnections.filter(row => values[`connection:${row.id}`] === true && (selected?.visibility === "private" || row.shared)).map(row => row.id)
-      await createSettingsAutomation({ body: { name: String(values.name), prompt: String(values.prompt), session_id: String(values.session_id), model: String(values.model), interval_minutes: Number(values.interval_minutes), connections: selectedConnections } }); refresh()
-    }} onClose={onClose} />
-}
-
-function AutomationLogs({ automation, onClose }: { automation: SettingsAutomation; onClose: () => void }) {
-  const resource = useResource(`/settings/automations/${encodeURIComponent(automation.id)}/logs`, signal => listSettingsAutomationLogs({ path: { identity: automation.id }, signal }).then(({ data }) => data))
-  const returnFocus = useRef<HTMLElement | null>(document.activeElement instanceof HTMLElement ? document.activeElement : null)
-  return <Dialog open onOpenChange={open => { if (!open) onClose() }}><DialogContent className="native-settings-dialog" onCloseAutoFocus={event => { event.preventDefault(); returnFocus.current?.focus() }}>
-    <DialogHeader><DialogTitle>{automation.name}: run history</DialogTitle><DialogDescription>Recorded admissions and their status. Open the session to review a turn’s output.</DialogDescription></DialogHeader>
-    <LoadState resource={resource}>{data => data.logs.length ? <RecordTable label="Automation run history" headings={["Created", "Status", "Turn"]}>{data.logs.map(row => <TableRow key={row.id}><TableCell>{dateTime(row.created_at)}</TableCell><TableCell>{row.status}</TableCell><TableCell>{row.turn_id ? <a className="ns-link" href={`#${automation.session_id}`}>{row.turn_id}</a> : "No turn admitted"}</TableCell></TableRow>)}</RecordTable> : <p className="ns-muted">No recorded runs yet.</p>}</LoadState>
-    <Button variant="outline" disabled={resource.loading} onClick={resource.refresh}><RefreshCw />Refresh history</Button>
-  </DialogContent></Dialog>
-}
-
-function AutomationsPage({ user }: { user: SettingsUser }) {
-  const resource = useResource("/settings/automations", signal => listSettingsAutomations({ signal }).then(({ data }) => data))
-  const [search, setSearch] = useState(""), [filter, setFilter] = useState("all")
-  const [create, setCreate] = useState(false), [remove, setRemove] = useState<SettingsAutomation | null>(null), [logs, setLogs] = useState<SettingsAutomation | null>(null)
-  const mutation = useMutation()
-  return <LoadState resource={resource}>{data => {
-    const rows = data.automations.filter(row => contains(search, row.name, row.prompt) && (filter === "all" || (filter === "paused" ? row.paused : !row.paused)))
-    return <><CapabilityNote {...data} /><Toolbar search={search} setSearch={setSearch} count={rows.length} resource={resource}
-      filter={<Choice label="Automation state" value={filter} onChange={setFilter} options={[{ value: "all", label: "All automations" }, { value: "active", label: "Not paused" }, { value: "paused", label: "Paused" }]} />}
-      action={data.capabilities?.create && <Button onClick={() => setCreate(true)}><Plus />New automation</Button>} />
-      {mutation.error && <p className="ns-error" role="alert">{mutation.error}</p>}
-      {rows.length ? <div className="ns-records">{rows.map(row => <article key={row.id} className="ns-record"><CalendarClock className="ns-record-icon" aria-hidden="true" /><div className="ns-record-copy"><div className="ns-record-title"><h2>{row.name}</h2><span className="ns-badge">{row.paused ? "Paused" : row.state}</span></div>
-        <p>Every {count(row.interval_minutes)} minutes · {row.model}</p><details><summary>View instructions</summary><pre>{row.prompt}</pre></details><a className="ns-link" href={`#${row.session_id}`}>Open session</a></div>
-        <div className="ns-row-actions"><Button variant="outline" size="sm" onClick={() => setLogs(row)}>Run history<span className="visually-hidden"> for {row.name}</span></Button>
-          {data.capabilities?.update && <Button variant="outline" size="sm" disabled={mutation.busy} onClick={() => void mutation.run(() => updateSettingsAutomation({ path: { identity: row.id }, body: { paused: !row.paused } }), resource.refresh)}>{row.paused ? "Resume" : "Pause"}<span className="visually-hidden"> {row.name}</span></Button>}
-          {data.capabilities?.delete && <Button variant="ghost" size="icon-sm" aria-label={`Delete ${row.name}`} disabled={mutation.busy} onClick={() => setRemove(row)}><Trash2 /></Button>}</div>
-      </article>)}</div> : <Empty filtered={Boolean(search) || filter !== "all"} noun="automations" onClear={() => { setSearch(""); setFilter("all") }} />}
-      {create && <AutomationEditor user={user} refresh={resource.refresh} onClose={() => setCreate(false)} />}
-      {logs && <AutomationLogs automation={logs} onClose={() => setLogs(null)} />}
-      {remove && <Confirm title={`Delete ${remove.name}?`} description="Future scheduled admissions stop. Work already admitted to a session and its history are kept." label="Delete automation" onConfirm={async () => { await deleteSettingsAutomation({ path: { identity: remove.id } }); resource.refresh() }} onClose={() => setRemove(null)} />}
-    </>
-  }}</LoadState>
-}
-
 function SignInPage() {
   const resource = useResource("/auth/identities", signal => listLinkedSignIns({ signal }).then(({ data }) => data))
   const mutation = useMutation()
@@ -1408,19 +1247,12 @@ function WorkspaceAdminPage() {
   </section>}</LoadState>
 }
 
-function OverviewPage({ user, navigate, productMode }: { user: SettingsUser; navigate: (page: string) => void; productMode: "standalone" | "existing" }) {
+function OverviewPage({ user, navigate }: { user: SettingsUser; navigate: (page: string) => void }) {
   const features = useWorkspaceFeatures()
-  // Native-store totals do not describe canonical product data. Navigation
-  // remains available without publishing false zero counts during cutover.
-  const resource = useResource(productMode === "existing" ? null : "/settings/overview", signal => getSettingsOverview({ signal }).then(({ data }) => data))
-  return <>
-    {resource.error && <p className="ns-notice" role="alert">Overview counts could not be loaded. {resource.error} <Button variant="ghost" onClick={resource.refresh}>Try again</Button></p>}
-    {resource.loading && <p className="ns-muted" role="status">Loading overview counts…</p>}
-    <div className="ns-overview-grid">{groups.filter(group => group !== "Administration" || user.role === "admin").map(group => <section key={group} className="ns-overview-group"><div className="ns-section-heading"><h2>{group}</h2>{group === "Administration" && <span className="ns-badge">Admin</span>}</div>
-      <div>{destinations.filter(item => item.group === group && (item.id !== "automations" || features.automations) && (!item.productOnly || productMode === "existing")).map(item => <SettingsLink key={item.id} page={item.id} navigate={navigate} className="ns-overview-link"><item.Icon size={20} aria-hidden="true" /><span><strong>{item.title}</strong><span>{item.description}</span></span>
-        {resource.data?.counts[item.id] !== undefined && <small>{count(resource.data.counts[item.id])}</small>}<ChevronRight size={18} aria-hidden="true" /></SettingsLink>)}</div>
+  return <div className="ns-overview-grid">{groups.filter(group => group !== "Administration" || user.role === "admin").map(group => <section key={group} className="ns-overview-group"><div className="ns-section-heading"><h2>{group}</h2>{group === "Administration" && <span className="ns-badge">Admin</span>}</div>
+      <div>{destinations.filter(item => item.group === group && (item.id !== "automations" || features.automations)).map(item => <SettingsLink key={item.id} page={item.id} navigate={navigate} className="ns-overview-link"><item.Icon size={20} aria-hidden="true" /><span><strong>{item.title}</strong><span>{item.description}</span></span>
+        <ChevronRight size={18} aria-hidden="true" /></SettingsLink>)}</div>
     </section>)}</div>
-  </>
 }
 
 function SettingsLink({ page, navigate, children, ...props }: { page: string; navigate: (page: string) => void; children: React.ReactNode } & Omit<React.ComponentProps<"a">, "href" | "onClick">) {
@@ -1430,7 +1262,7 @@ function SettingsLink({ page, navigate, children, ...props }: { page: string; na
   }}>{children}</a>
 }
 
-export function SettingsPage({ user, page, productMode = "standalone", onNavigate, onBack, onStartPrivateChat, sidebarCollapsed, onToggleSidebar, onPreferences, onFeatures }: SettingsPageProps) {
+export function SettingsPage({ user, page, onNavigate, onBack, onStartPrivateChat, sidebarCollapsed, onToggleSidebar, onPreferences, onFeatures }: SettingsPageProps) {
   const current = !page || page === "settings" ? "overview" : page === "spend" ? "usage" : page
   const features = useWorkspaceFeatures()
   const destination = destinations.find(item => item.id === current)
@@ -1454,28 +1286,27 @@ export function SettingsPage({ user, page, productMode = "standalone", onNavigat
       <Button className="ns-back" variant="ghost" onClick={onBack}><ArrowLeft size={16} />Back to workspace</Button>
       <nav id="native-settings-navigation" className={navOpen ? "ns-navigation open" : "ns-navigation"} aria-label="Settings">
         <p className="ns-nav-title">Settings</p>{navLink("overview", "Overview", <LayoutGrid size={17} aria-hidden="true" />)}
-        {groups.filter(group => group !== "Administration" || user.role === "admin").map(group => <section className="ns-nav-group" key={group}><h2>{group}</h2>{destinations.filter(item => item.group === group && (item.id !== "automations" || features.automations) && (!item.productOnly || productMode === "existing")).map(item => <React.Fragment key={item.id}>{navLink(item.id, item.title, <item.Icon size={17} aria-hidden="true" />)}</React.Fragment>)}</section>)}
+        {groups.filter(group => group !== "Administration" || user.role === "admin").map(group => <section className="ns-nav-group" key={group}><h2>{group}</h2>{destinations.filter(item => item.group === group && (item.id !== "automations" || features.automations)).map(item => <React.Fragment key={item.id}>{navLink(item.id, item.title, <item.Icon size={17} aria-hidden="true" />)}</React.Fragment>)}</section>)}
       </nav><div className="ns-account"><span>{user.name}</span><small>{user.role === "admin" ? "Administrator" : "Workspace member"}</small></div>
     </aside>
     <div className="ns-main"><div className="ns-breadcrumb" aria-label="Breadcrumb"><SettingsLink page="overview" navigate={navigate}>Settings</SettingsLink>{current !== "overview" && <><ChevronRight size={14} aria-hidden="true" /><span>{title}</span></>}<AppearanceToggle /></div>
       <div className="ns-content" id="native-settings-content" ref={content}>{!reportPage && <header className="ns-page-heading"><h1 ref={heading} tabIndex={-1}>{title}</h1>{destination?.description && current !== "general" && <p>{destination.description}</p>}</header>}
         <div key={`${user.id}:${current}`}>
-          {destination?.productOnly && productMode !== "existing" ? <div className="ns-empty"><h2>Existing product accounts required</h2><p>This page is available when Moyai uses the existing product account service.</p></div>
-            : destination?.admin && user.role !== "admin" ? <div className="ns-empty" role="alert"><Shield size={24} /><h2>Administrator access required</h2><p>This page is available to workspace administrators.</p><Button variant="outline" onClick={() => navigate("overview")}>Back to overview</Button></div>
-            : current === "overview" ? <OverviewPage user={user} navigate={navigate} productMode={productMode} />
+          {destination?.admin && user.role !== "admin" ? <div className="ns-empty" role="alert"><Shield size={24} /><h2>Administrator access required</h2><p>This page is available to workspace administrators.</p><Button variant="outline" onClick={() => navigate("overview")}>Back to overview</Button></div>
+            : current === "overview" ? <OverviewPage user={user} navigate={navigate} />
               : current === "sign-in" ? <SignInPage />
               : current === "general" ? <GeneralPage key={`${user.id}:${user.individual !== false}:${csrfToken()}`} individual={user.individual !== false} onPreferences={onPreferences} />
               : current === "responsibilities" ? <ResponsibilitiesPage key={`${user.id}:${csrfToken()}`} userId={user.id} />
-              : current === "skills" ? productMode === "existing" ? <ProductSkillsPage /> : <SkillsPage user={user} />
+              : current === "skills" ? <ProductSkillsPage />
                 : current === "automations" && !features.automations ? <p role="status">Automations and schedules are disabled for this workspace.</p>
-                : current === "automations" ? productMode === "existing" ? <ProductAutomationsPage userId={user.id} /> : <AutomationsPage user={user} />
-                  : current === "memory" ? productMode === "existing" ? <ProductMemoryPage /> : <MemoryPage />
-                    : current === "connections" ? productMode === "existing" ? <ProductConnectionsPage user={user} onStartPrivateChat={onStartPrivateChat} /> : <ConnectionsPage user={user} />
+                : current === "automations" ? <ProductAutomationsPage userId={user.id} />
+                  : current === "memory" ? <ProductMemoryPage />
+                    : current === "connections" ? <ProductConnectionsPage user={user} onStartPrivateChat={onStartPrivateChat} />
                       : current === "personal-slack" ? <ProductPersonalSlack key={user.id} onStartPrivateChat={onStartPrivateChat} individual={user.individual !== false} />
-                      : current === "secrets" ? productMode === "existing" ? <ProductSecretsPage user={user} /> : <SecretsPage user={user} />
+                      : current === "secrets" ? <ProductSecretsPage user={user} />
                         : current === "admin" ? <><WorkspaceFeatureSettings onFeatures={onFeatures} /><WorkspaceAdminPage /></>
                         : current === "users" ? <UsersPage user={user} />
-                          : current === "performance" || current === "usage" ? <AnalyticsPage kind={current} productMode={productMode} headingRef={heading} />
+                          : current === "performance" || current === "usage" ? <AnalyticsPage kind={current} headingRef={heading} />
                             : <div className="ns-empty"><p>This settings page does not exist.</p><Button variant="outline" onClick={() => navigate("overview")}>Back to overview<ArrowRight /></Button></div>}
         </div>
       </div>

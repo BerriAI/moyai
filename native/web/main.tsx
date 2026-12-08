@@ -81,7 +81,7 @@ const settingsDestinations = [
   { page: "general", label: "General" },
   { page: "skills", label: "Skills" }, { page: "automations", label: "Automations" }, { page: "memory", label: "Memory" },
   { page: "connections", label: "Connections" }, { page: "secrets", label: "Secrets" },
-  { page: "personal-slack", label: "Personal Slack", productOnly: true },
+  { page: "personal-slack", label: "Personal Slack" },
   { page: "admin", label: "Admin settings", adminOnly: true },
   { page: "users", label: "Users", adminOnly: true }, { page: "performance", label: "Performance", adminOnly: true },
   { page: "usage", label: "Spend & usage", adminOnly: true },
@@ -153,10 +153,10 @@ function App() {
     || currentSession?.id === selected
   const nativeSelected = !selected || settingsOpen || botsOpen ? "" : historical
     ? continued?.scope === routeScope && continued.original === originalId ? continued.id : ""
-    : me?.product_mode !== "existing" || acceptedStart || (nativeRoute?.key === routeKey && nativeRoute.ready) ? selected : ""
+    : acceptedStart || (nativeRoute?.key === routeKey && nativeRoute.ready) ? selected : ""
   const routeError = nativeRoute?.key === routeKey ? nativeRoute.error : undefined
   useEffect(() => {
-    if (!me || me.product_mode !== "existing" || !selected || settingsOpen || botsOpen || historical) return
+    if (!me || !selected || settingsOpen || botsOpen || historical) return
     const controller = new AbortController(), key = routeKey
     // A native UUID can itself be an alias. Only the authenticated read adapter
     // may supply that mapping; ordinary session reads still enforce native ACLs.
@@ -180,7 +180,7 @@ function App() {
       }
     })
     return () => controller.abort()
-  }, [me?.product_mode, selected, settingsOpen, historical, routeKey, routeScope, forgetSession])
+  }, [me?.user.id, selected, settingsOpen, historical, routeKey, routeScope, forgetSession])
   function openHistorySession(reference: SessionReference) {
     if (reference.source !== "native") { openSessionReference(reference); return }
     if (!historical || currentRoute() !== selected) return
@@ -257,7 +257,7 @@ function App() {
   const newSession = () => { setStartPrivate(false); location.hash = ""; setMobileNav(false); setWorkspaceRequest(null); setSidebarReset(value => value + 1) }
   const navigateSettings = (page: string) => { if (selected && !settingsOpen) lastConversation.current = selected; location.hash = `settings/${page}` }
   const toggleSidebar = () => { if (matchMedia("(max-width: 600px)").matches) setMobileNav(value => !value); else setSidebarHidden(value => !value) }
-  return <WorkspaceFeaturesContext.Provider value={features}><PanelRatioProvider key={JSON.stringify([me.product_mode || "standalone", me.user.id])} scope={me.product_mode || "standalone"} userId={me.user.id}><SessionActionsProvider key={scopeKey} productMode={me.product_mode} userId={me.user.id} folders={folders} refresh={refresh} updates={sessionUpdates} optimisticSession={optimisticSession} onNewSession={newSession} onDeleted={id => { if (nativeSelected === id) newSession() }} onOpenComputer={sessionId => {
+  return <WorkspaceFeaturesContext.Provider value={features}><PanelRatioProvider key={JSON.stringify(["existing", me.user.id])} scope="existing" userId={me.user.id}><SessionActionsProvider key={scopeKey} userId={me.user.id} folders={folders} refresh={refresh} updates={sessionUpdates} optimisticSession={optimisticSession} onNewSession={newSession} onDeleted={id => { if (nativeSelected === id) newSession() }} onOpenComputer={sessionId => {
     setWorkspaceRequest(previous => ({ sessionId, sequence: (previous?.sequence ?? 0) + 1, tab: "computer" }))
     location.hash = sessionId; setMobileNav(false)
   }}><div className={`app ${settingsOpen ? "settings-open" : ""} ${sidebarHidden ? "sidebar-collapsed" : ""}`}>
@@ -299,7 +299,7 @@ function App() {
             refreshList={refresh} forgetSession={forgetSession} workspaceRequest={workspaceRequest?.sessionId === id ? workspaceRequest : null}
             pullRequests={prStates[id] ?? []} onPRUpdated={() => setPrRefresh(value => value + 1)} authorityKey={routeScope} onSession={setCurrentSession} />} /></React.Suspense>
         : settingsOpen
-        ? <React.Suspense fallback={<div className="center muted">Opening settings…</div>}><SettingsPage onFeatures={next => setMe(current => current?.csrf === me.csrf ? { ...current, features: next } : current)} onStartPrivateChat={() => { newSession(); setStartPrivate(true) }} user={me.user} productMode={me.product_mode} page={selected.split("/")[1] || "overview"} onNavigate={page => { location.hash = `settings/${page}` }} onBack={() => { location.hash = lastConversation.current }} sidebarCollapsed={sidebarHidden} onToggleSidebar={toggleSidebar} onPreferences={preferences => setMe(current => current?.user.id === me.user.id && current.csrf === me.csrf ? { ...current, preferences } : current)} /></React.Suspense>
+        ? <React.Suspense fallback={<div className="center muted">Opening settings…</div>}><SettingsPage onFeatures={next => setMe(current => current?.csrf === me.csrf ? { ...current, features: next } : current)} onStartPrivateChat={() => { newSession(); setStartPrivate(true) }} user={me.user} page={selected.split("/")[1] || "overview"} onNavigate={page => { location.hash = `settings/${page}` }} onBack={() => { location.hash = lastConversation.current }} sidebarCollapsed={sidebarHidden} onToggleSidebar={toggleSidebar} onPreferences={preferences => setMe(current => current?.user.id === me.user.id && current.csrf === me.csrf ? { ...current, preferences } : current)} /></React.Suspense>
         : historical && !nativeSelected
         ? <React.Suspense fallback={<div className="center muted">Opening saved history…</div>}><ProductHistory key={`${routeScope}:${selected}`} sessionId={originalId} scopeKey={routeScope} onOpenSession={openHistorySession} onStartNewNative={newSession} /></React.Suspense>
         : nativeSelected
@@ -311,7 +311,7 @@ function App() {
           onSession={session => { setCurrentSession(session); setInitialConversation(previous => previous?.value.session.id === (session?.id ?? nativeSelected) ? null : previous) }} />
         : selected
         ? <div className="center" role={routeError ? "alert" : "status"}>{routeError || "Opening conversation…"}{routeError && <Button variant="outline" onClick={() => setRouteRevision(value => value + 1)}>Retry</Button>}</div>
-        : <Home initiallyPrivate={startPrivate} preferences={me.preferences} models={me.models} defaultModel={me.default_model} individual={me.user.individual !== false} productMode={me.product_mode} connectionVersion={connectionVersion} onCreated={refresh}
+        : <Home initiallyPrivate={startPrivate} preferences={me.preferences} models={me.models} defaultModel={me.default_model} individual={me.user.individual !== false} connectionVersion={connectionVersion} onCreated={refresh}
           recentSessions={listView === "active" ? sessions.map(row => sessionUpdates.apply(row))
             .filter(row => sessionCreatedByMe(row, me.user.id) && !row.parent_session_id && !row.archived && !row.deleted)
             .sort((a, b) => (Date.parse(b.updated_at ?? "") || 0) - (Date.parse(a.updated_at ?? "") || 0)).slice(0, 5)
@@ -319,14 +319,14 @@ function App() {
           recentLoading={!inventoryState.loaded && inventoryState.loading} onSearchSessions={() => setPaletteOpen(true)}
           onStarted={value => { setInitialConversation({ scope: scopeKey, value }); setSelected(value.session.id); location.hash = value.session.id }} />}
     </main>
-    <AppCommandPalette open={paletteOpen} onOpenChange={setPaletteOpen} scopeKey={`${scopeKey}:${selected}`} role={me.user.role} productMode={me.product_mode}
+    <AppCommandPalette open={paletteOpen} onOpenChange={setPaletteOpen} scopeKey={`${scopeKey}:${selected}`} role={me.user.role}
       current={currentSession?.id === nativeSelected ? { ...currentSession, url: originalId ? `/#run=${originalId}` : currentSession.url } : sessions.find(row => !sessionIsReadOnly(row) && row.id === nativeSelected)}
       historicalId={historical && !nativeSelected ? originalId : undefined} onNewSession={newSession} onToggleSidebar={toggleSidebar} onOpenSettings={navigateSettings} onError={setError} />
   </div></SessionActionsProvider></PanelRatioProvider></WorkspaceFeaturesContext.Provider>
 }
 
-function AppCommandPalette({ current, historicalId, productMode, ...props }: {
-  current?: Session; historicalId?: string; productMode?: Me["product_mode"]; open: boolean; onOpenChange: (open: boolean) => void; scopeKey: string; role: string
+function AppCommandPalette({ current, historicalId, ...props }: {
+  current?: Session; historicalId?: string; open: boolean; onOpenChange: (open: boolean) => void; scopeKey: string; role: string
   onNewSession: () => void; onToggleSidebar: () => void; onOpenSettings: (page: string) => void; onError: (error: string) => void
 }) {
   const actions = useSessionActions()
@@ -335,7 +335,7 @@ function AppCommandPalette({ current, historicalId, productMode, ...props }: {
     ...actions.optimisticSession(current), source: "native", capabilities: { read: true, rename: current.can_manage ?? current.owner_id === actions.userId, pin: true, move: true },
   } : historicalId ? { id: historicalId, title: "Saved session", source: "legacy", read_only: true } : undefined
   return <CommandPalette {...props} scopeLabel="Your accessible sessions" currentSession={session} busy={actions.busy} search={searchSessions}
-    destinations={settingsDestinations.filter(item => (!item.productOnly || productMode === "existing") && (item.page !== "automations" || features.automations))} onOpenSession={openSessionReference}
+    destinations={settingsDestinations.filter(item => item.page !== "automations" || features.automations)} onOpenSession={openSessionReference}
     onNewFolder={() => actions.openEditor({ action: "folder-create" })}
     onCopySessionLink={async row => { await navigator.clipboard.writeText(`${location.origin}${appPath("/")}#${sessionReferenceHash(row)}`) }}
     onRenameSession={() => { if (current) actions.openEditor({ action: "rename", session: current }) }}
@@ -398,8 +398,8 @@ function Login({ onLogin }: { onLogin: (me: Me) => void }) {
         onLogin((await getMe()).data)
       } catch (reason) { setError(String(reason)) } finally { setPending(null) }
     }}>
-      <label>Username<Input name="username" autoComplete="username" required={config.mode === "standalone"} autoFocus={config.mode === "standalone"} disabled={busy} placeholder={config.mode === "existing" ? "Leave blank to use the workspace password" : undefined} /></label>
-      <label>Password<Input name="password" type="password" autoComplete="current-password" required autoFocus={config.mode === "existing" && !config.google_enabled && !config.okta_enabled && !config.entra_enabled} disabled={busy} /></label>
+      <label>Username<Input name="username" autoComplete="username" disabled={busy} placeholder="Leave blank to use the workspace password" /></label>
+      <label>Password<Input name="password" type="password" autoComplete="current-password" required autoFocus={!config.google_enabled && !config.okta_enabled && !config.entra_enabled} disabled={busy} /></label>
       <Button type="submit" disabled={busy}>{pending === "password" ? "Signing in…" : "Sign in"}</Button>
     </form>}
     {config?.access_enabled && <><p>Your organization uses Cloudflare Access. Continue through your organization’s sign-in to open Moyai.</p><Button onClick={() => location.reload()}>Continue to workspace</Button></>}

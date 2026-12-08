@@ -44,7 +44,6 @@ class Me(BaseModel):
     default_model: str
     preferences: GeneralPreferences
     features: WorkspaceFeatures
-    product_mode: Literal["existing", "standalone"]
 
 
 class ApiView(BaseModel):
@@ -60,7 +59,6 @@ class HealthStatus(ApiView):
 
 
 class AuthConfig(ApiView):
-    mode: Literal["existing", "standalone"]
     password_enabled: bool
     google_enabled: bool
     entra_enabled: bool = False

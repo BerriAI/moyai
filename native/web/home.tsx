@@ -26,8 +26,8 @@ export function homeSubmission(prompt: string, model: string, privateSession: bo
   return { body, visibility, signature: JSON.stringify([visibility, body]) }
 }
 
-export function Home({ models, defaultModel, initiallyPrivate = false, individual = true, productMode = "standalone", connectionVersion = "", preferences, recentSessions, recentLoading, onSearchSessions, onCreated, onStarted }: {
-  models: string[]; defaultModel: string; initiallyPrivate?: boolean; individual?: boolean; productMode?: "standalone" | "existing"; connectionVersion?: string; preferences?: GeneralPreferences
+export function Home({ models, defaultModel, initiallyPrivate = false, individual = true, connectionVersion = "", preferences, recentSessions, recentLoading, onSearchSessions, onCreated, onStarted }: {
+  models: string[]; defaultModel: string; initiallyPrivate?: boolean; individual?: boolean; connectionVersion?: string; preferences?: GeneralPreferences
   recentSessions: { key: string; title: Session["title"]; href: string }[]; recentLoading: boolean; onSearchSessions: () => void
   onCreated: () => Promise<void>; onStarted: (conversation: NewConversation) => void
 }) {
@@ -46,7 +46,7 @@ export function Home({ models, defaultModel, initiallyPrivate = false, individua
   const accountScope = `${isPrivate ? "private" : "shared"}:${connectionVersion}:${accountsVersion}`
   const accounts = catalog.scope === accountScope ? catalog.rows : []
   const skipAccounts = skippedScope === accountScope
-  const needsAccounts = preferences?.connection_ids != null ? preferences.connection_ids.length > 0 : productMode === "existing"
+  const needsAccounts = preferences?.connection_ids != null ? preferences.connection_ids.length > 0 : true
   const selectedAccounts = skipAccounts || !needsAccounts ? [] : accounts.filter(row => preferences?.connection_ids == null || preferences.connection_ids.includes(row.id)).map(row => row.id)
   const accountsReady = !needsAccounts || skipAccounts || (catalog.scope === accountScope && !catalog.loading && !catalog.error)
   const [composerFocus, setComposerFocus] = useState(0)
