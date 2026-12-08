@@ -52,12 +52,6 @@ class Input(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
 
-class MemoryInput(Input):
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=False)
-    content: str = Field(max_length=65_536)
-    version: str | None = Field(default=None, max_length=200)
-
-
 class UserInput(Input):
     username: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.@+-]*$", max_length=200)
     display_name: str = Field(min_length=1, max_length=200)

@@ -14,43 +14,10 @@ class View(BaseModel):
     model_config = ConfigDict(json_schema_serialization_defaults_required=True)
 
 
-class SettingsDeleted(View):
-    deleted: bool
-
-
 class SettingsCrudCapabilities(View):
     create: bool
     update: bool
     delete: bool
-
-
-class SettingsMemoryFile(View):
-    namespace: str
-    path: str
-    content: str
-    version: str
-    truncated: bool
-
-
-class SettingsMemoryNamespace(View):
-    id: str
-    label: str
-
-
-class SettingsMemoryList(View):
-    memories: list[SettingsMemoryFile]
-    namespaces: list[SettingsMemoryNamespace]
-    default_namespace: str
-    namespace: str
-    truncated: bool
-    capabilities: SettingsCrudCapabilities
-
-
-class SettingsMemoryWrite(View):
-    namespace: str
-    path: str
-    content: str
-    version: str | None
 
 
 class SettingsAccount(View):
