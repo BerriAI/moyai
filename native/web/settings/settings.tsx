@@ -1108,6 +1108,8 @@ function ConnectionsPage({ user, initialKind = "github", allowedKinds, dotAttent
                 <dd>{status === "disabled" ? "Disabled" : status === "ready" ? `${count(result?.count)} available` : status === "unauthorized" ? "Key needs access" : status === "unavailable" ? "Unavailable" : status === "error" ? "Needs attention" : "Not checked"}
                   {hint && <p className="ns-help">{hint}</p>}</dd></div>
             })}</dl>}
+            {row.enabled && (row.policy.gateway_discovery?.mcp_catalog?.length ?? 0) > 0 && <details><summary>MCP tools from this gateway</summary>
+              <ul className="ns-supporting-files" aria-label="Gateway MCP tools">{row.policy.gateway_discovery?.mcp_catalog?.map(tool => <li key={tool.name}><code>{tool.name}</code>{tool.description && <p>{tool.description}</p>}</li>)}</ul></details>}
             <p className="ns-help">MCP tools load through tool search. Select a skill with / in chat to use it.</p>
           </>}
           {dotAttention && canManage(row) && <ConnectionAttention connection={row} onUpdated={resource.refresh} />}

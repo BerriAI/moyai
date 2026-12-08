@@ -25,6 +25,7 @@ from .gateway_config import (
 )
 from .mcp_remote import MCPHTTPTransport, remote_mcp_toolset
 from .models import Connection
+from .presentation import redact
 
 if TYPE_CHECKING:
     from .database import Database
@@ -99,7 +100,10 @@ class GatewayClient:
                     identity="gateway_discovery", authorize=self.authorize,
                 ) as tools:
                     catalog = await tools.list_tools()
-                return GatewayCapability(status="ready", count=len(catalog)), []
+                return GatewayCapability(status="ready", count=len(catalog)), [{
+                    "name": str(redact(tool.name, [self.credential]))[:200],
+                    "description": str(redact(tool.description or "", [self.credential]))[:300],
+                } for tool in catalog[:200]]
             except httpx2.HTTPStatusError as error:
                 code = error.response.status_code
                 status = "unauthorized" if code in {401, 403} else "unavailable" if code in {404, 405, 503} else "error"
@@ -113,7 +117,7 @@ class GatewayClient:
         skills, mcp = await asyncio.gather(*(probe(name) for name in ("skills", "mcp")))
         return GatewayDiscovery.model_validate({
             "skills": skills[0], "mcp": mcp[0],
-            "skill_catalog": skills[1],
+            "skill_catalog": skills[1], "mcp_catalog": mcp[1],
         })
 
     async def skill(self, name: str) -> tuple[GatewaySkill, dict[str, str]]:

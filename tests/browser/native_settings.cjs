@@ -107,6 +107,17 @@ test('Other settings keep useful guidance without internal migration banners',as
   }
 });
 
+test('A connected gateway lists its MCP tools on its card',async t=>{
+  fixture.reset();const row=gatewayConnection();
+  row.policy.gateway_discovery.mcp_catalog=[{name:'search_issues',description:'Find issues.'},{name:'create_issue',description:''}];
+  fixture.state.connections=[row];
+  const page=await open(t,'connections');
+  const tools=page.getByRole('list',{name:'Gateway MCP tools',exact:true});
+  await page.getByText('MCP tools from this gateway',{exact:true}).click();await tools.waitFor();
+  assert.deepEqual(await tools.locator('code').allInnerTexts(),['search_issues','create_issue']);
+  assert.match(await tools.innerText(),/Find issues\./);
+});
+
 test('Skills lists gateway skills beside your own, and your own can be added, edited and deleted',async t=>{
   fixture.reset();
   fixture.state.gatewaySkills=[{id:'hub:sql-review',name:'sql-review',description:'Review a query.',scope:'Team gateway',reference:'gateway-hub:sql-review',icon:'sparkles'}];
