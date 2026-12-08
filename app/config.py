@@ -373,10 +373,17 @@ class Settings(KubernetesSandboxConfig):
     linear_client_secret: str = ""
     github_client_id: str = ""
     github_client_secret: str = ""
-    # Personal user access uses a classic OAuth App, independently of the
-    # installation-based GitHub App used by organization automation.
+    # Personal GitHub authorizations use one deployment-owned registration.
     github_oauth_client_id: str = ""
     github_oauth_client_secret: str = Field(default="", repr=False)
+    github_user_app_client_id: str = ""
+    github_user_app_client_secret: str = Field(default="", repr=False)
+
+    @property
+    def github_user_app_selected(self) -> bool:
+        # A partial pair must require operator setup, even if classic OAuth is configured.
+        return bool(self.github_user_app_client_id or self.github_user_app_client_secret)
+
     slack_client_id: str = ""
     slack_client_secret: str = ""
     slack_signing_secret: str = ""

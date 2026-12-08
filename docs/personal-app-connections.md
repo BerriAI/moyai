@@ -5,10 +5,9 @@ choose **Connect**, and approve the provider's consent screen. Select the accoun
 in a private chat. Users do not register developer apps or paste tokens.
 
 Each provider has one deployment-owned app registration, reused by every user.
-Each person receives a separate grant and encrypted tokens. GitHub uses a
-classic OAuth App so the person can authorize their repositories without an
-organization GitHub App installation. Moyai does not copy a developer's local
-`gh` credentials to the server.
+Each person receives a separate grant and encrypted tokens. For GitHub, the
+operator chooses a GitHub App or a classic OAuth App. Both open pull requests
+as the person who authorized Moyai.
 
 ## Existing services
 
@@ -16,12 +15,12 @@ organization GitHub App installation. Moyai does not copy a developer's local
 | --- | --- | --- |
 | Linear | Existing `LINEAR_CLIENT_ID` and `LINEAR_CLIENT_SECRET` | `/oauth/linear/callback` |
 | Notion | Existing `NOTION_CLIENT_ID` and `NOTION_CLIENT_SECRET` | `/oauth/notion/callback` |
-| GitHub | `GITHUB_OAUTH_CLIENT_ID` and `GITHUB_OAUTH_CLIENT_SECRET` from a classic OAuth App | `/oauth/github/callback` |
+| GitHub | `GITHUB_USER_APP_CLIENT_ID` and `GITHUB_USER_APP_CLIENT_SECRET` for a GitHub App, or `GITHUB_OAUTH_CLIENT_ID` and `GITHUB_OAUTH_CLIENT_SECRET` for a classic OAuth App | `/oauth/github/callback` |
 | Slack | Existing Personal Slack service and `SLACK_CLIENT_ID` / `SLACK_CLIENT_SECRET` | Existing `/oauth/slack/callback` |
 
 Linear and Notion delegate authorization, code exchange, refresh, verification,
-and tool execution to `app.connectors.Connectors`. GitHub uses its personal
-OAuth App pair and the existing GitHub capability for repository, commit, issue
+and tool execution to `app.connectors.Connectors`. GitHub uses the selected
+personal registration and the existing GitHub capability for repository, commit, issue
 and PR tools. The encrypted `github_app` registration and `GITHUB_CLIENT_ID` /
 `GITHUB_CLIENT_SECRET` remain separate installation-based configuration for
 organization workflows. They are never a fallback for personal consent.
@@ -45,7 +44,21 @@ organization restrictions can still require an administrator's approval.
 
 Linear uses its existing `read,write` user consent and S256 PKCE. Notion retains
 the capabilities configured on the shared connection and the pages authorized
-by the person. GitHub requests `repo read:org` and S256 PKCE. `repo` grants broad
+by the person. Both GitHub registration types use S256 PKCE.
+
+**GitHub App.** Install the app once in the organization. For branch pushes
+and pull requests, grant repository **Contents** and **Pull requests** read
+and write access. GitHub includes **Metadata** read access. Select the
+repositories users should be able to work in. With **All repositories**,
+each user's existing repository permissions still apply. Register the
+deployment's `/oauth/github/callback` as a user authorization callback and
+configure the `GITHUB_USER_APP_` client pair from the same registration.
+Each person clicks **Connect** and authorizes the app once. Moyai verifies the
+authenticated GitHub account and uses its user access token for personal tools.
+GitHub enforces the installation's repository selection and permissions on
+each request. Expiring tokens renew through the same app registration.
+
+**Classic OAuth App.** GitHub requests `repo read:org`. `repo` grants broad
 read/write access across public and private repositories the person can
 authorize; it does not offer a repository picker or bypass organization OAuth
 approval and SSO restrictions. It does not grant the separate `workflow` scope
@@ -57,12 +70,14 @@ under `GITHUB_OAUTH_CLIENT_ID` / `GITHUB_OAUTH_CLIENT_SECRET`. Users only click
 Connect; they never create an app. A local test registration can use a loopback
 callback and should remain separate from production.
 
-Setting either personal GitHub configuration field enables personal GitHub
-selection for private web chats and Slack. Neither an absent personal grant,
+Setting either GitHub App user field selects that registration, even when a
+classic OAuth pair is also configured. Both fields must be present to connect.
+Setting either personal pair enables personal GitHub selection for private web
+chats and Slack. Neither an absent personal grant,
 a disconnect, nor a partially configured pair falls back to the organization's
 GitHub bot on those surfaces. Shared web/automation installation workflows
-remain independent. Existing personal GitHub grants created with a GitHub App
-client must reconnect: dispatch fences the changed client identity.
+remain independent. When the registration changes, Settings prompts users
+to reconnect. The worker rejects grants from the prior registration.
 Start a new Slack conversation if an existing computer was created with the
 organization GitHub account: its stored account boundary remains enforced
 when the deployment switches to personal GitHub.

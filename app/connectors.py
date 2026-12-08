@@ -695,10 +695,12 @@ class Connectors:
         return {**result, 'channel': parts[0]['channel'], 'ts': parts[0]['ts'], 'parts': parts, 'complete': True}
 
     def oauth_client(self, provider, *, personal=False):
-        """Personal GitHub uses a separate OAuth App, never an installation token."""
+        """Select the registration used to obtain the requesting person's grant."""
         if provider in {"gmail", "google_calendar"} and personal:
             return self.settings.google_apps_client_id, self.settings.google_apps_client_secret
         if provider == "github" and personal:
+            if self.settings.github_user_app_selected:
+                return self.settings.github_user_app_client_id, self.settings.github_user_app_client_secret
             return self.settings.github_oauth_client_id, self.settings.github_oauth_client_secret
         if provider == "github":
             app = self.github.app_config()
@@ -714,10 +716,8 @@ class Connectors:
             base = "https://linear.app/oauth/authorize"
         elif provider == "github":
             base = "https://github.com/login/oauth/authorize"
-            if personal:
+            if personal and not self.settings.github_user_app_selected:
                 params["scope"] = "repo read:org"
-            # The organization GitHub App path still uses installation
-            # permissions rather than OAuth App scopes.
         elif provider == "slack":
             params.update(user_scope="search:read,channels:history,groups:history,im:history,mpim:history")
             if self.settings.slack_bot_enabled:
@@ -785,10 +785,16 @@ class Connectors:
         if not result.get("access_token"):
             raise ConnectorError("The app did not return an access token. Reconnect with the required user scopes.", dispatched=False)
         if provider == "github" and personal:
-            scopes = set(re.split(r"[\s,]+", result.get("scope", "")))
-            # GitHub normalizes previously granted scopes to their superset.
-            if "repo" not in scopes or not scopes.intersection({"read:org", "write:org", "admin:org"}):
-                raise ConnectorError("Approve repository and organization read access to connect GitHub.", dispatched=False)
+            if self.settings.github_user_app_selected:
+                # GitHub identifies App user access tokens with the ghu_ prefix.
+                # The same OAuth endpoints also issue classic OAuth App tokens.
+                if not isinstance(result["access_token"], str) or not result["access_token"].startswith("ghu_"):
+                    raise ConnectorError("GitHub did not issue a GitHub App user access token.", dispatched=False)
+            else:
+                scopes = set(re.split(r"[\s,]+", result.get("scope", "")))
+                # GitHub normalizes previously granted scopes to their superset.
+                if "repo" not in scopes or not scopes.intersection({"read:org", "write:org", "admin:org"}):
+                    raise ConnectorError("Approve repository and organization read access to connect GitHub.", dispatched=False)
         result["kind"] = "oauth_user" if provider == "github" else "oauth"
         if "expires_in" in result:
             lifetime = result["expires_in"]

@@ -104,6 +104,7 @@ class PersonalOAuthView(BaseModel):
     name: str
     configured: bool
     connected: bool
+    reconnect_required: bool = False
     calendar_event_writes: bool = False
     calendar_existing_changes: bool = False
     connection_id: str | None
@@ -225,15 +226,28 @@ def routes(runtime: Runtime, actor) -> APIRouter:
     @router.get("/api/personal-connections", operation_id="listPersonalConnections")
     async def inventory(request: Request, user: User = Depends(actor)) -> list[PersonalOAuthView]:
         require_individual(request)
+        clients = {provider: await client_identity(service(), provider) for provider in PROVIDERS}
         async with database.sessions() as db:
             rows = {row.kind: row for row in await db.scalars(select(Connection).join(
                 OAuthCredential, OAuthCredential.connection_id == Connection.id,
             ).where(Connection.owner_id == user.id, Connection.shared.is_(False)))}
+            github = rows.get("github")
+            reconnect_github = False
+            if github and github.enabled:
+                saved = await db.get(OAuthCredential, github.id)
+                saved_client = (
+                    json.loads(security.unseal(saved.encrypted)).get("client_id") if saved and saved.encrypted else None
+                )
+                reconnect_github = not clients["github"] or clients["github"] != saved_client
+            connected = {
+                provider: row.id for provider, row in rows.items()
+                if row.enabled and not (provider == "github" and reconnect_github)
+            }
             from .connection_attention import native_grant, view
             attention = {
                 provider: await view(
                     runtime.product_automations, database, db, user.id, native_grant(row),
-                    shared=row.shared, enabled=row.enabled,
+                    shared=row.shared, enabled=provider in connected,
                 ) for provider, row in rows.items()
             }
         calendar_account = rows.get("google_calendar")
@@ -244,11 +258,12 @@ def routes(runtime: Runtime, actor) -> APIRouter:
                 calendar_tools.update(policy.allowed_tools or [])
         return [
             PersonalOAuthView(
-                provider=provider, name=name, configured=bool(await client_identity(service(), provider)),
-                connected=bool(rows.get(provider) and rows[provider].enabled),
+                provider=provider, name=name, configured=bool(clients[provider]),
+                connected=provider in connected,
+                reconnect_required=provider == "github" and reconnect_github,
                 calendar_event_writes=provider == "google_calendar" and "create_event" in calendar_tools,
                 calendar_existing_changes=provider == "google_calendar" and {"edit_event", "cancel_event"} <= calendar_tools,
-                connection_id=rows[provider].id if rows.get(provider) and rows[provider].enabled else None,
+                connection_id=connected.get(provider),
                 revision=rows[provider].revision if rows.get(provider) else 0,
                 use_proactively=(
                     ConnectionPolicy.model_validate_json(rows[provider].policy).use_proactively

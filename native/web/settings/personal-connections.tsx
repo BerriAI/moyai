@@ -13,7 +13,7 @@ import {
 const descriptions: Record<PersonalOAuthView["provider"], string> = {
   linear: "Work with your issues, projects, and teams.",
   notion: "Find and update the pages you authorize.",
-  github: "Read commits, work with issues, and open pull requests as your GitHub account. No organization app installation required.",
+  github: "Read commits, work with issues, and open pull requests as your GitHub account.",
   google_calendar: "Let Moyai read your calendars and help you prepare for upcoming meetings.",
   gmail: "Let Moyai read your email and suggest replies or follow-ups.",
 }
@@ -151,12 +151,15 @@ export function PersonalConnections({ userId, individual, children }: { userId: 
       {rows && <div className="ns-records">{rows.map(row => {
         const Icon = row.provider === "github" ? Github : row.provider === "gmail" ? Mail : row.provider === "google_calendar" ? CalendarDays : Link2
         const readOnly = row.provider === "gmail" || (row.provider === "google_calendar" && !row.calendar_event_writes && !row.calendar_existing_changes)
+        const hasGrant = row.connected || row.reconnect_required
+        const connectLabel = hasGrant ? "Reconnect" : "Connect"
         return <article className="ns-record" key={row.provider}>
           <Icon className="ns-record-icon" aria-hidden="true" />
           <div className="ns-record-copy">
             <div className="ns-record-title"><h3>{row.name}</h3>{row.connected && <span className="ns-badge ns-oauth-connected"><Check size={13} aria-hidden="true" />Connected</span>}</div>
             <p>{descriptions[row.provider]}</p>
-            {row.provider === "github" && <p className="ns-help">GitHub grants repository access across the repositories your account can authorize, including private repositories, plus organization read access. Organization approval or SSO may still be required. Slack must use the same verified work email; results and files requested there are visible to the conversation.</p>}
+            {row.provider === "github" && <p className="ns-help">With a GitHub App, you can use repositories that both you and the installation can access. Your organization may require approval or SSO. Slack requests use your verified work email and share results with the conversation.</p>}
+            {row.reconnect_required && <p className="ns-notice">Your workspace changed its GitHub connection. Reconnect to authorize the current app.</p>}
             <small>{row.connected ? readOnly ? "Your account · Read-only access" : "Your account · Changes require your approval" : row.configured ? "Approve access on the provider’s website." : "Not enabled on this Moyai deployment yet. Ask your administrator."}</small>
             {row.provider === "google_calendar" && <div className="ns-google-attention">
               <label htmlFor="personal-calendar-event-writes"><Switch id="personal-calendar-event-writes"
@@ -182,9 +185,9 @@ export function PersonalConnections({ userId, individual, children }: { userId: 
           </div>
           <div className="ns-row-actions">
             <Button size="sm" variant={row.connected ? "outline" : "default"} disabled={busy !== null || !row.configured}
-              aria-label={`${row.connected ? "Reconnect" : "Connect"} personal ${row.name}`}
-              onClick={() => void run(row, "connect")}>{busy?.provider === row.provider && busy.action === "connect" ? "Connecting…" : row.connected ? "Reconnect" : "Connect"}<ArrowRight aria-hidden="true" /></Button>
-            {row.connected && <Button size="sm" variant="ghost" disabled={busy !== null} aria-label={`Disconnect personal ${row.name}`} onClick={() => setDisconnect(row)}>Disconnect</Button>}
+              aria-label={`${connectLabel} personal ${row.name}`}
+              onClick={() => void run(row, "connect")}>{busy?.provider === row.provider && busy.action === "connect" ? "Connecting…" : connectLabel}<ArrowRight aria-hidden="true" /></Button>
+            {hasGrant && <Button size="sm" variant="ghost" disabled={busy !== null} aria-label={`Disconnect personal ${row.name}`} onClick={() => setDisconnect(row)}>Disconnect</Button>}
           </div>
         </article>
       })}</div>}

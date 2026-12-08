@@ -1,0 +1,90 @@
+"""Protocol tests for both deployment-owned personal GitHub registrations."""
+
+from types import SimpleNamespace
+from urllib.parse import parse_qs, urlsplit
+
+import pytest
+from app.connector_errors import ConnectorError
+from app.db import Store
+from app.security import Security
+from test_product_identity import settings_for
+
+from moyai.oauth_providers import authorization_url, client_identity, exchange
+from moyai.product_connections import ProductConnections
+
+
+@pytest.fixture
+def service(tmp_path):
+    settings = settings_for(tmp_path, github_oauth_client_id="classic", github_oauth_client_secret="classic-secret")
+    store = Store(settings.data_dir, settings.agent_model)
+    service = ProductConnections(
+        SimpleNamespace(settings=settings, store_proxy=store, security=Security(settings)), SimpleNamespace(),
+    )
+    yield service
+    store.close()
+
+
+@pytest.mark.parametrize("field", ["github_user_app_client_id", "github_user_app_client_secret"])
+async def test_partial_user_app_supersedes_classic_and_keeps_personal_routing(service, field):
+    classic = await client_identity(service, "github")
+    setattr(service.settings, field, "partial")
+    assert service.personal_github
+    assert not await client_identity(service, "github")
+    with pytest.raises(ConnectorError, match="configuration changed"):
+        await exchange(service, "github", classic, code="pending-classic-code")
+    service.settings.github_oauth_client_id = service.settings.github_oauth_client_secret = ""
+    assert service.personal_github
+
+
+@pytest.mark.parametrize("app_mode", [True, False])
+async def test_personal_registration_authorizes_exchanges_and_refreshes(service, monkeypatch, app_mode):
+    if app_mode:
+        service.settings.github_user_app_client_id = "user-app"
+        service.settings.github_user_app_client_secret = "app-secret"
+    expected_client = "user-app" if app_mode else "classic"
+    expected_secret = "app-secret" if app_mode else "classic-secret"
+    identity = await client_identity(service, "github")
+    url = await authorization_url(service, "github", "test-state", "test-verifier")
+    query = parse_qs(urlsplit(url).query)
+    assert query["client_id"] == [expected_client]
+    assert query.get("scope") == (None if app_mode else ["repo read:org"])
+    assert query["code_challenge_method"] == ["S256"]
+    assert query["redirect_uri"] == [service.settings.public_url + "/oauth/github/callback"]
+    requests = []
+    access = "ghu_synthetic" if app_mode else "gho_synthetic"
+
+    async def redeem(method, url, *, headers, data):
+        assert method == "POST" and url == "https://github.com/login/oauth/access_token"
+        assert (data["client_id"], data["client_secret"]) == (expected_client, expected_secret)
+        requests.append(data)
+        return {"access_token": access, "refresh_token": "synthetic-refresh", "scope": "" if app_mode else "repo,read:org"}
+
+    async def verify(method, path, *, token):
+        assert (method, path, token) == ("GET", "/user", access)
+        return {"id": 123, "login": "test-user"}
+
+    monkeypatch.setattr(service.connectors, "request", redeem)
+    monkeypatch.setattr(service.connectors.github, "request", verify)
+    saved = await exchange(service, "github", identity, code="test-code", verifier="test-verifier")
+    renewed = await exchange(service, "github", identity, previous=saved)
+    assert renewed["access_token"] == access and renewed["label"] == "test-user"
+    assert requests[0]["code_verifier"] == "test-verifier" and requests[1]["refresh_token"] == "synthetic-refresh"
+    assert saved["client_id"] == renewed["client_id"] == identity
+
+
+@pytest.mark.parametrize("token", ["gho_classic", "ghs_installation", "github_pat_personal"])
+async def test_app_mode_rejects_other_token_types_and_prior_registration(service, monkeypatch, token):
+    previous = await client_identity(service, "github")
+    service.settings.github_user_app_client_id = service.settings.github_oauth_client_id
+    service.settings.github_user_app_client_secret = "app-secret"
+    identity = await client_identity(service, "github")
+    assert identity != previous
+    with pytest.raises(ConnectorError, match="configuration changed"):
+        await exchange(service, "github", previous, previous={"refresh_token": "old-grant"})
+
+    async def wrong_token(*args, **kwargs):
+        return {"access_token": token, "scope": "repo,read:org"}
+
+    monkeypatch.setattr(service.connectors, "request", wrong_token)
+    with pytest.raises(ConnectorError, match="GitHub App user access token"):
+        await exchange(service, "github", identity, code="test-code")

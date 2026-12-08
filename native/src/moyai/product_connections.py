@@ -80,7 +80,9 @@ class ProductConnections:
     @property
     def personal_github(self) -> bool:
         # A partial configuration fails closed too; never fall back to the bot.
-        return bool(self.settings.github_oauth_client_id or self.settings.github_oauth_client_secret)
+        return self.settings.github_user_app_selected or bool(
+            self.settings.github_oauth_client_id or self.settings.github_oauth_client_secret
+        )
 
     def __init__(self, product: ProductResources, database: Database):
         from app.connectors import Connectors

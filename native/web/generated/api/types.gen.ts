@@ -9428,6 +9428,10 @@ export type PersonalOAuthView = {
      */
     provider: 'linear' | 'notion' | 'github' | 'google_calendar' | 'gmail';
     /**
+     * Reconnect Required
+     */
+    reconnect_required: boolean;
+    /**
      * Revision
      */
     revision: number;
