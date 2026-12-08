@@ -36,6 +36,15 @@ the runner keeps its resume state in `~/.moyai/harness.json`, so a follow-up mes
 continues the same CLI conversation, including after the computer is restored from
 a snapshot.
 
+## Attachments
+
+A coding CLI takes an attachment as a file on its own disk: Codex with `--image <file>`,
+OpenCode with `--file <file>`, Claude Code with a path named in the prompt. So before the
+turn starts the worker writes each file or image uploaded with the message to
+`/workspace/attachments/<upload id>/<file name>` in the computer and adds those paths to
+the prompt it sends the CLI. The CLI opens them with its own file and image reading. The
+saved message stays what the person wrote.
+
 ## What the chat shows
 
 Text, tool calls and tool results appear live and in the saved work timeline. Text
@@ -59,7 +68,6 @@ turn for about a minute.
 
 ## Limits
 
-- Attached images and files are not passed to the CLI.
 - Moyai connections, private repository checkout and gateway MCP servers are not
   configured for the CLI yet.
 - A message sent while a turn runs waits for the next turn; it does not steer the CLI.
