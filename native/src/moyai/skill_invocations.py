@@ -14,11 +14,9 @@ from typing import TYPE_CHECKING, Any
 import httpx
 import httpx2
 from fastapi import HTTPException
-from sqlalchemy import or_, select
 
 from .contracts import ExecutionContext, RunScope
 from .models import MessageSource, Turn, User
-from .preferences.settings_models import SettingSkill
 from .product_identity import ProductGrant
 from .skill_mentions import display_text, marker, mentions
 
@@ -158,28 +156,6 @@ def gateway_connection_ids(prompt: str) -> list[str]:
 class SkillInvocations:
     def __init__(self, runtime: Runtime):
         self.runtime = runtime
-
-    async def native_rows(self, actor_id: str, shared: bool) -> list[dict[str, Any]]:
-        from .preferences.settings_api import bundled_skills
-
-        rows = [
-            {**row, "reference": f"bundled:{row['name']}", "icon": "sparkles"}
-            for row in bundled_skills()
-        ]
-        async with self.runtime.database.sessions() as db:
-            visible = SettingSkill.scope_key == "shared"
-            if not shared:
-                visible = or_(visible, SettingSkill.scope_key == actor_id)
-            saved = await db.scalars(select(SettingSkill).where(
-                visible, SettingSkill.enabled.is_(True),
-            ).order_by(SettingSkill.name, SettingSkill.id))
-            rows.extend({
-                "id": row.id, "name": row.name, "description": row.description,
-                "scope": "shared" if row.scope_key == "shared" else "personal",
-                "reference": f"{'shared' if row.scope_key == 'shared' else 'personal'}:{row.name}",
-                "icon": "sparkles", "encrypted": row.content,
-            } for row in saved)
-        return rows
 
     async def listing(self, user: User, *, shared: bool, offset: int, limit: int) -> dict[str, Any]:
         from .connection_attention import native_grant

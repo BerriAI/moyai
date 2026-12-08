@@ -37,13 +37,13 @@ with workflow.unsafe.imports_passed_through():
     from fastapi import HTTPException
     from pydantic_ai import RunContext
     from pydantic_ai.capabilities import AbstractCapability, CombinedCapability
-    from sqlalchemy import or_, select, update
+    from sqlalchemy import select, update
 
     from ..contracts import NewMessage, RunScope
     from ..database import Database
     from ..models import Turn, now
     from ..workspace_features import feature_enabled
-    from .settings_models import SettingAutomation, SettingAutomationRun, SettingSkill
+    from .settings_models import SettingAutomation, SettingAutomationRun
 
 SETTINGS_WORKER_PREFIX = "moyai-settings-v1-"
 
@@ -114,20 +114,10 @@ class SettingsSkills(AbstractCapability[RunScope]):
         self.database = database
 
     async def catalog(self, scope: RunScope) -> list[dict[str, Any]]:
+        # The product skill library is the only skill store. This read stays, empty, so a chat that was
+        # open across the upgrade replays the step it already recorded.
         await self.database.authorize_scope(scope)
-        if scope.authority.surface == "slack":
-            return []
-        async with self.database.sessions() as db:
-            visible = SettingSkill.scope_key == "shared"
-            if scope.bot is None and scope.authority.visibility == "private":
-                visible = or_(visible, SettingSkill.scope_key == scope.actor_id)
-            rows = await db.scalars(select(SettingSkill).where(
-                visible, SettingSkill.enabled.is_(True),
-            ).order_by(SettingSkill.name, SettingSkill.id))
-            return [{
-                "id": row.id, "name": row.name, "description": row.description,
-                "content": self.database.security.unseal(row.content).decode(),
-            } for row in rows]
+        return []
 
     async def for_run(self, ctx: RunContext[RunScope]) -> AbstractCapability[RunScope]:
         # for_run executes before native capability-operation wrapping. Do not
