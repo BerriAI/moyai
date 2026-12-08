@@ -1,9 +1,8 @@
 # L4 guest execution protocol
 
-New ordinary Lambda turns in **existing-product mode** select the session VM
+New ordinary Lambda turns select the session VM
 before their first model request. The coordinator does not retry them centrally.
-Standalone installations do not have the product inference broker and retain their
-existing execution path. Worker and broker must agree on `ordinary-chat-v1`;
+Worker and broker must agree on `ordinary-chat-v1`;
 an older image cannot silently run a reduced agent. Advertising the protocol in
 a candidate does not qualify that release for a fleet rollout.
 
@@ -201,7 +200,7 @@ Stopping revokes broker authority before attempting remote process cleanup.
 
 ## Deployment prerequisites and release acceptance
 
-For an existing-product Lambda installation, guest broker routes are enabled by default. An
+For a Lambda installation, guest broker routes are enabled by default. An
 operator can explicitly deny guest traffic with `MOYAI_GUEST_EXECUTION_ENABLED=false`;
 this blocks new Lambda chat execution without changing its placement. Existing
 session workspace references take precedence over the installation default.

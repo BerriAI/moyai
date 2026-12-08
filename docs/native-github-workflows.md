@@ -132,7 +132,7 @@ These tests use the real native SQL/effect machinery and provider protocol
 fixtures. They are supplementary to actual application E2E.
 
 For live acceptance, run baseline and final revisions through the supported
-local existing-product deployment with isolated stores and the scoped E2E
+local deployment with isolated stores and the scoped E2E
 launcher. Configure the approved GitHub App for a selected test repository and
 a real development model. In the real chat, check out a selected ref, publish a
 new disposable branch without a PR, open its chosen-base ready-for-review PR,

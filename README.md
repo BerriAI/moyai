@@ -71,7 +71,7 @@ uv sync --frozen
 
 `moyai dev` runs every role in one process against those local services, with a
 Temporal development server. Export the settings described under
-[local rehearsal](docs/pydantic-deployment.md#local-existing-product-rehearsal), then:
+[local rehearsal](docs/pydantic-deployment.md#local-rehearsal), then:
 
 ```sh
 uv run --frozen moyai dev --port 8787

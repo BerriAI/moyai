@@ -39,8 +39,7 @@ provenance are shared with ordinary automations. Paused/archived bots skip work;
 occurrences before the last resume are not backfilled. Removing a schedule
 retains its canonical history and does not stop work already admitted.
 
-This requires existing-product mode and its PostgreSQL/Temporal services.
-Standalone interval automations are not an alternative bot scheduler.
+This requires the product's PostgreSQL/Temporal services.
 In a bot's web coordinator or verified Slack task, an individual with Can use and Can configure may
 list, preview, create, edit, enable, pause and remove its calendar schedules.
 Every chat mutation uses the SDK's approval-required toolset and the existing

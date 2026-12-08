@@ -5,7 +5,7 @@ a path such as https://gateway.example.com/moyai. API, coordinator, broker and
 worker use the same immutable application image in one pod. A small proxy routes
 requests; the image owns startup, role identity and activation logic.
 
-For Lambda session computers in existing-product mode, see
+For Lambda session computers, see
 [protected guest workers](docs/lambda-guest.md) and the
 [example values overlay](examples/lambda-guest.yaml).
 

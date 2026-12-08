@@ -72,9 +72,8 @@ new workflow-side replay loop. Native protocol 27 changes the existing role
 compatibility contract so an older distributed worker cannot join the new
 execution fleet and ignore dispatch claims. Native schema v60 adds nullable result references
 and dispatch/fingerprint columns through both the explicit migration registry
-and its frozen online expansion. Historical manifests are unchanged. Existing
-product startup remains read-only verification; standalone bootstrap adds
-registered nullable columns under its existing schema lock.
+and its frozen online expansion. Historical manifests are unchanged. Startup
+remains read-only verification.
 
 The role contract covers managed Moyai workers. It is not a Temporal namespace
 ACL and cannot prevent an independently authorized, unmanaged poller from
