@@ -10590,10 +10590,6 @@
           },
           "kind": {
             "enum": [
-              "github",
-              "linear",
-              "notion",
-              "slack",
               "mcp",
               "litellm"
             ],

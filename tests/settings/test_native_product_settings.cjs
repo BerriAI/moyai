@@ -120,14 +120,6 @@ test('LiteLLM edits keep the saved key only at the same URL and retain approval 
   assert.deepEqual(row.policy,original);
 });
 
-test('native service payloads retain blank-token update semantics without MCP-only fields',()=>{
-  for(const kind of ['github','linear','notion','slack']){
-    const policy={require_approval:false,allowed_tools:['read'],product:null};
-    const body=ui.connectionInput({name:'Original account',kind,credential:'',shared:true,read_only:true,enabled:false},policy);
-    assert.deepEqual(body,{name:'Original account',kind,credential:'',shared:true,read_only:true,enabled:false,policy});
-  }
-});
-
 test('MCP check failures never render remote exception text or credentials',()=>{
   const failure=ui.connectionCheckError(new Error('Authorization: Bearer NEVER_RENDER_THIS https://internal.test/?token=secret'));
   assert.match(failure,/Verify the server URL and bearer token/);

@@ -115,7 +115,7 @@ class Login(BaseModel):
 
 class ConnectionInput(BaseModel):
     name: str = Field(min_length=1, max_length=150)
-    kind: Literal["github", "linear", "notion", "slack", "mcp", "litellm"]
+    kind: Literal["mcp", "litellm"]
     credential: SecretStr
     clear_credential: bool = False
     shared: bool = False
@@ -145,16 +145,13 @@ class ConnectionInput(BaseModel):
                 raise ValueError("A LiteLLM gateway requires a key; disable it to disconnect.")
         elif self.policy.gateway is not None or self.policy.gateway_discovery is not None:
             raise ValueError("Gateway configuration requires a LiteLLM connection.")
-        if self.kind in {"mcp", "litellm"}:
-            credential = self.credential.get_secret_value()
-            if len(credential) > 8192 or any(not 33 <= ord(char) <= 126 for char in credential):
-                raise ValueError("Use a bearer token of at most 8192 printable ASCII characters without whitespace.")
-            if self.kind == "mcp" and self.policy.mcp is None:
-                raise ValueError("Provide the remote MCP endpoint configuration.")
-            if self.policy.product is not None:
-                raise ValueError("Remote MCP connections cannot contain product account references.")
-        elif self.policy.mcp is not None or self.clear_credential:
-            raise ValueError("MCP configuration and credential clearing require an MCP connection.")
+        credential = self.credential.get_secret_value()
+        if len(credential) > 8192 or any(not 33 <= ord(char) <= 126 for char in credential):
+            raise ValueError("Use a bearer token of at most 8192 printable ASCII characters without whitespace.")
+        if self.kind == "mcp" and self.policy.mcp is None:
+            raise ValueError("Provide the remote MCP endpoint configuration.")
+        if self.policy.product is not None:
+            raise ValueError("Remote MCP connections cannot contain product account references.")
         if self.clear_credential and self.credential.get_secret_value():
             raise ValueError("Choose either a replacement credential or clearing the saved credential.")
         return self
@@ -1021,8 +1018,6 @@ def create_app(runtime: Runtime, *, run_dispatcher: bool = True) -> FastAPI:
         from .connection_attention import view as attention_view
         from .connection_attention_discovery import prepare_policy
 
-        if body.kind not in {"mcp", "litellm"}:
-            raise HTTPException(409, "Manage the existing product accounts in Connections.")
         if body.shared and user.role != "admin":
             raise HTTPException(403, "Only administrators can publish a shared connection.")
         if body.shared and body.policy.use_proactively:
@@ -1072,8 +1067,6 @@ def create_app(runtime: Runtime, *, run_dispatcher: bool = True) -> FastAPI:
         from .connection_attention import view as attention_view
         from .connection_attention_discovery import prepare_policy
 
-        if body.kind not in {"mcp", "litellm"}:
-            raise HTTPException(409, "Manage the existing product accounts in Connections.")
         async with runtime.database.sessions() as db:
             row = await db.get(Connection, connection_id)
             if row is None or row.owner_id != user.id:

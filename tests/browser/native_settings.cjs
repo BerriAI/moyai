@@ -557,7 +557,7 @@ for(const theme of ['dark','light'])for(const width of [1440,768,320])test(`Lite
   assert.doesNotMatch(await section.innerText(),/grant your personal key access|Discovery failed|NEVER_RENDER_THIS/);
 });
 
-test('Hosted connections retain organization integrations and expose only custom MCP rows and service choices',async t=>{
+test('Hosted connections retain organization integrations and expose only custom MCP rows',async t=>{
   fixture.reset();
   fixture.state.connections=[mcpConnection(),mcpConnection({id:'shared',name:'Workspace gateway',shared:true,owner_id:'another-admin'}),mcpConnection({id:'legacy-slack',kind:'slack',name:'Canonical Slack'})];
   const page=await open(t,'connections');
@@ -574,9 +574,7 @@ test('Hosted connections retain organization integrations and expose only custom
   await section.getByRole('heading',{name:'Workspace gateway'}).waitFor();
   await section.getByRole('button',{name:'Add MCP connection',exact:true}).click();
   const dialog=page.getByRole('dialog',{name:'Add MCP connection',exact:true});
-  await dialog.getByRole('combobox',{name:'Service',exact:true}).click();
-  assert.equal(await page.getByRole('option').count(),1);
-  await page.getByRole('option',{name:'MCP server / gateway',exact:true}).click();
+  assert.equal(await dialog.getByRole('combobox',{name:'Service',exact:true}).count(),0);
   assert.equal(await dialog.getByLabel('Bearer token (optional)',{exact:true}).getAttribute('required'),null);
   assert.equal(await dialog.getByLabel('Server URL',{exact:true}).getAttribute('type'),'url');
   assert.match(await dialog.innerText(),/https:\/\/gateway\.example\.com\/mcp/);
