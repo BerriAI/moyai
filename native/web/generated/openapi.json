@@ -12962,14 +12962,6 @@
           "mcp": {
             "$ref": "#/components/schemas/GatewayCapability-Input"
           },
-          "mcp_catalog": {
-            "items": {
-              "$ref": "#/components/schemas/GatewayTool-Input"
-            },
-            "maxItems": 200,
-            "title": "Mcp Catalog",
-            "type": "array"
-          },
           "skill_catalog": {
             "items": {
               "$ref": "#/components/schemas/GatewaySkill-Input"
@@ -12994,14 +12986,6 @@
           "mcp": {
             "$ref": "#/components/schemas/GatewayCapability-Output"
           },
-          "mcp_catalog": {
-            "items": {
-              "$ref": "#/components/schemas/GatewayTool-Output"
-            },
-            "maxItems": 200,
-            "title": "Mcp Catalog",
-            "type": "array"
-          },
           "skill_catalog": {
             "items": {
               "$ref": "#/components/schemas/GatewaySkill-Output"
@@ -13017,8 +13001,7 @@
         "required": [
           "skills",
           "mcp",
-          "skill_catalog",
-          "mcp_catalog"
+          "skill_catalog"
         ],
         "title": "GatewayDiscovery",
         "type": "object"
@@ -13110,47 +13093,6 @@
           "updated_at"
         ],
         "title": "GatewaySkill",
-        "type": "object"
-      },
-      "GatewayTool-Input": {
-        "properties": {
-          "description": {
-            "default": "",
-            "maxLength": 300,
-            "title": "Description",
-            "type": "string"
-          },
-          "name": {
-            "maxLength": 200,
-            "title": "Name",
-            "type": "string"
-          }
-        },
-        "required": [
-          "name"
-        ],
-        "title": "GatewayTool",
-        "type": "object"
-      },
-      "GatewayTool-Output": {
-        "properties": {
-          "description": {
-            "default": "",
-            "maxLength": 300,
-            "title": "Description",
-            "type": "string"
-          },
-          "name": {
-            "maxLength": 200,
-            "title": "Name",
-            "type": "string"
-          }
-        },
-        "required": [
-          "name",
-          "description"
-        ],
-        "title": "GatewayTool",
         "type": "object"
       },
       "GeneralPreferences-Input": {

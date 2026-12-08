@@ -107,15 +107,20 @@ test('Other settings keep useful guidance without internal migration banners',as
   }
 });
 
-test('A connected gateway lists its MCP tools on its card',async t=>{
-  fixture.reset();const row=gatewayConnection();
-  row.policy.gateway_discovery.mcp_catalog=[{name:'search_issues',description:'Find issues.'},{name:'create_issue',description:''}];
-  fixture.state.connections=[row];
+for(const login of [false,true])test(`MCP connections lists a gateway ${login?'sign-in':'key'} connection beside the servers you added`,async t=>{
+  fixture.reset();const gateway=gatewayConnection(),own=mcpConnection({id:'own-mcp',name:'Own MCP server'});
+  if(login){gateway.policy.gateway_login=true;delete gateway.policy.gateway_discovery;}
+  fixture.state.connections=[gateway,own];
+  fixture.state.connectionCheck={tool_count:2,tools:[{name:'search_issues',description:'Find issues.'},{name:'create_issue',description:null}]};
   const page=await open(t,'connections');
-  const tools=page.getByRole('list',{name:'Gateway MCP tools',exact:true});
-  await page.getByText('MCP tools from this gateway',{exact:true}).click();await tools.waitFor();
+  const section=page.getByRole('region',{name:'MCP connections',exact:true});
+  assert.deepEqual(await section.locator('.ns-record h2').allInnerTexts(),[gateway.name,own.name]);
+  assert.deepEqual(await section.locator('.ns-record .ns-badge').allInnerTexts(),['Gateway','Personal']);
+  assert.equal(await section.getByRole('button',{name:new RegExp(`^(Edit|Disable|Refresh capabilities) ${gateway.name}$`)}).count(),0);
+  assert.equal(await page.getByRole('region',{name:'LiteLLM gateways',exact:true}).getByRole('button',{name:/Check connection/}).count(),0);
+  await section.getByRole('button',{name:`Check connection ${gateway.name}`,exact:true}).click();
+  const tools=page.getByRole('dialog').getByRole('list',{name:'Available MCP tools',exact:true});await tools.waitFor();
   assert.deepEqual(await tools.locator('code').allInnerTexts(),['search_issues','create_issue']);
-  assert.match(await tools.innerText(),/Find issues\./);
 });
 
 test('Skills lists gateway skills beside your own, and your own can be added, edited and deleted',async t=>{

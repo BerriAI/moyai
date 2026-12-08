@@ -7304,10 +7304,6 @@ export type GatewayDefaults = {
 export type GatewayDiscoveryInput = {
     mcp: GatewayCapabilityInput;
     /**
-     * Mcp Catalog
-     */
-    mcp_catalog?: Array<GatewayToolInput>;
-    /**
      * Skill Catalog
      */
     skill_catalog?: Array<GatewaySkillInput>;
@@ -7319,10 +7315,6 @@ export type GatewayDiscoveryInput = {
  */
 export type GatewayDiscoveryOutput = {
     mcp: GatewayCapabilityOutput;
-    /**
-     * Mcp Catalog
-     */
-    mcp_catalog: Array<GatewayToolOutput>;
     /**
      * Skill Catalog
      */
@@ -7372,34 +7364,6 @@ export type GatewaySkillOutput = {
      * Version
      */
     version: string | null;
-};
-
-/**
- * GatewayTool
- */
-export type GatewayToolInput = {
-    /**
-     * Description
-     */
-    description?: string;
-    /**
-     * Name
-     */
-    name: string;
-};
-
-/**
- * GatewayTool
- */
-export type GatewayToolOutput = {
-    /**
-     * Description
-     */
-    description: string;
-    /**
-     * Name
-     */
-    name: string;
 };
 
 /**
