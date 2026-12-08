@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "fingerprint": "145c5df0877eb1539f0726e064aa36ec7e6cd3cf7cfdf06121537d0748468432",
+  "fingerprint": "30baf2c0e52294880364f194ea18c2bf7630f613a4d68d7e8519b82dabbec7a7",
   "fields": [
     {"consumer": "product", "field": "agent_harness", "kind": "public", "names": ["AGENT_HARNESS"]},
     {"consumer": "product", "field": "agent_model", "kind": "public", "names": ["AGENT_MODEL"]},
@@ -33,6 +33,8 @@
     {"consumer": "product", "field": "github_client_secret", "kind": "credential", "names": ["GITHUB_CLIENT_SECRET"]},
     {"consumer": "product", "field": "github_oauth_client_id", "kind": "public", "names": ["GITHUB_OAUTH_CLIENT_ID"]},
     {"consumer": "product", "field": "github_oauth_client_secret", "kind": "credential", "names": ["GITHUB_OAUTH_CLIENT_SECRET"]},
+    {"consumer": "product", "field": "github_user_app_client_id", "kind": "public", "names": ["GITHUB_USER_APP_CLIENT_ID"]},
+    {"consumer": "product", "field": "github_user_app_client_secret", "kind": "credential", "names": ["GITHUB_USER_APP_CLIENT_SECRET"]},
     {"consumer": "product", "field": "gitlab_allow_loopback_http", "kind": "public", "names": ["GITLAB_ALLOW_LOOPBACK_HTTP"]},
     {"consumer": "product", "field": "google_admin_emails", "kind": "public", "names": ["GOOGLE_ADMIN_EMAILS"]},
     {"consumer": "product", "field": "google_allowed_domains", "kind": "public", "names": ["GOOGLE_ALLOWED_DOMAINS"]},

@@ -16681,6 +16681,11 @@
             "title": "Provider",
             "type": "string"
           },
+          "reconnect_required": {
+            "default": false,
+            "title": "Reconnect Required",
+            "type": "boolean"
+          },
           "revision": {
             "default": 0,
             "title": "Revision",
@@ -16703,6 +16708,7 @@
           "name",
           "configured",
           "connected",
+          "reconnect_required",
           "calendar_event_writes",
           "calendar_existing_changes",
           "connection_id",

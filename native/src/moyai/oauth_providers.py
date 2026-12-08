@@ -24,7 +24,11 @@ PROVIDERS: dict[OAuthProvider, str] = {
 async def client_identity(service: ProductConnections, provider: OAuthProvider) -> str:
     def read():
         identity, secret = service.connectors.oauth_client(provider, personal=True)
-        return identity if identity and secret else ""
+        if not identity or not secret:
+            return ""
+        if provider == "github" and service.settings.github_user_app_selected:
+            return f"github-app:{identity}"
+        return identity
     return await source_database(read)
 
 
