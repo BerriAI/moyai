@@ -8,3 +8,14 @@ spec:
   selector:
     matchLabels: {{ include "moyai.applicationSelector" . }}
 {{- end }}
+{{- if and .Values.temporal.bundled (gt (int .Values.temporal.replicas) 1) }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "moyai.name" . }}-temporal
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels: {app: {{ include "moyai.name" . }}-temporal}
+{{- end }}

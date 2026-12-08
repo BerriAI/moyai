@@ -13,6 +13,8 @@ completed or uncertain operations. The sandbox provider stays as configured.
 - Provision an HA PostgreSQL writer endpoint, a resilient Temporal service, and
   durable object storage reachable from each zone. For protected Lambda agents,
   also provide the [guest Temporal and broker routes](lambda-guest.md).
+- Temporal can be a service you operate, or the bundled server replicated by this
+  release. See [bundled Temporal](#bundled-temporal) below.
 - Provide eligible nodes in at least two zones, labelled `kubernetes.io/hostname`
   and `topology.kubernetes.io/zone`. Size each surviving zone for the workload.
   Budget connections and compute for all four roles per replica plus one surge
@@ -66,6 +68,32 @@ completed or uncertain operations. The sandbox provider stays as configured.
    flag every five seconds while serving. Only the initial single-pod installer creates schemas,
    generates keys, verifies the public broker route and resumes the installation.
 
+## Bundled Temporal
+
+One release can run both the application replicas and Temporal. Keep
+`temporal.bundled: true` with [remote PostgreSQL persistence](remote-temporal.md)
+on the HA writer endpoint, and set `temporal.replicas` to 2 or more:
+
+```yaml
+temporal:
+  bundled: true
+  replicas: 2
+  persistence: {}  # as in examples/remote-temporal.yaml
+```
+
+Each Temporal pod runs the frontend, history, matching and worker services. The
+pods find each other through the shared database and exchange membership and
+RPC traffic directly, so a NetworkPolicy for them must allow TCP 6933-6939 and
+7233-7239 between Temporal pods. They are spread across nodes and zones like
+the application, with their own disruption budget and a rolling update that
+keeps every replica serving. The history and visibility data stay in PostgreSQL.
+When a node is lost, the surviving servers take over its history shards and task
+queues, and the Service stops routing to the lost pod once Kubernetes marks its
+node unready.
+
+Each Temporal pod opens its own SQL pools. Budget PostgreSQL connections for
+`temporal.replicas` plus one surge pod during a rollout.
+
 ## Recovery and maintenance
 
 Verify pods occupy separate nodes and zones, both public and broker Services
@@ -73,7 +101,9 @@ have ready endpoints, and exactly one coordinator reports `leader`. In a test
 installation, start a chat, remove its serving node, reconnect, submit another
 request, and inspect the original run and its effect receipts. Check actual
 recovery time against the installation's objective. Qualify database writer,
-Temporal, object storage and load-balancer failover independently.
+Temporal, object storage and load-balancer failover independently. For bundled
+Temporal, also remove a node hosting a Temporal pod, then read the chat's saved
+work and complete a new request while that node is still down.
 
 For an image or schema upgrade, schedule a maintenance window. First switch the
 same release to `application.mode=singlePod` with `application.suspended=true`,

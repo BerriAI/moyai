@@ -177,6 +177,53 @@ def test_persistence_topology_matrix(tmp_path, postgres, bundled, remote, mode):
         assert named(rendered, "ConfigMap", "test-moyai-config")["data"]["MOYAI_TEMPORAL_REQUIRE_IDENTITY"] == "true"
 
 
+HA_APPLICATION = {"mode": "highAvailability", "highAvailability": {"installationSecret": "activated"}}
+
+
+def test_replicated_bundled_temporal_spreads_across_nodes_for_a_highly_available_application(tmp_path):
+    temporal = {"bundled": True, "replicas": 2, "persistence": EXTERNAL_SQL}
+    rendered = objects(render_values(tmp_path, {
+        "postgresql": {"enabled": False}, "temporal": temporal, "application": HA_APPLICATION,
+    }))
+    deployment = named(rendered, "Deployment", "test-moyai-temporal")["spec"]
+    selector = deployment["selector"]
+    assert deployment["replicas"] == 2
+    assert deployment["strategy"] == {"type": "RollingUpdate", "rollingUpdate": {"maxUnavailable": 0, "maxSurge": 1}}
+    constraints = deployment["template"]["spec"]["topologySpreadConstraints"]
+    assert {c["topologyKey"] for c in constraints} == {"topology.kubernetes.io/zone", "kubernetes.io/hostname"}
+    assert all(c["labelSelector"] == selector and c["maxSkew"] == 1 and c["minDomains"] == 2
+               and c["whenUnsatisfiable"] == "DoNotSchedule" for c in constraints)
+    assert named(rendered, "PodDisruptionBudget", "test-moyai-temporal")["spec"] == {
+        "maxUnavailable": 1, "selector": selector,
+    }
+    assert named(rendered, "Service", "test-moyai-temporal")["spec"]["selector"] == selector["matchLabels"]
+    assert named(rendered, "ConfigMap", "test-moyai-config")["data"]["TEMPORAL_ADDRESS"] == "test-moyai-temporal:7233"
+    # Servers race to store their configured cluster address; it must not vary by pod.
+    native = named(rendered, "ConfigMap", "test-moyai-temporal-config")["data"]["postgres.yaml"]
+    assert "env " not in native[native.index("clusterMetadata:"):native.index("dcRedirectionPolicy:")]
+
+    single = objects(render_values(tmp_path, {
+        "postgresql": {"enabled": False}, "temporal": {**temporal, "replicas": 1},
+    }))
+    deployment = named(single, "Deployment", "test-moyai-temporal")["spec"]
+    assert deployment["replicas"] == 1 and deployment["strategy"] == {"type": "Recreate"}
+    assert "topologySpreadConstraints" not in deployment["template"]["spec"]
+    assert not [o for o in single if o["kind"] == "PodDisruptionBudget"]
+
+
+@pytest.mark.parametrize("values,message", [
+    ({"temporal": {"bundled": True, "replicas": 1, "persistence": EXTERNAL_SQL}, "application": HA_APPLICATION},
+     "temporal.replicas of at least 2"),
+    ({"temporal": {"bundled": True, "replicas": 2, "persistence": EXTERNAL_SQL}, "application": HA_APPLICATION,
+      "postgresql": {"enabled": True}}, "external highly available PostgreSQL"),
+    ({"temporal": {"bundled": True, "replicas": 2}, "postgresql": {"enabled": True}},
+     "temporal.replicas above 1 requires temporal.persistence"),
+    ({"temporal": {"bundled": True, "replicas": 0, "persistence": EXTERNAL_SQL}}, "/temporal/replicas"),
+])
+def test_replicated_bundled_temporal_rejects_a_single_point_of_failure(tmp_path, values, message):
+    failure(render_values(tmp_path, {"postgresql": {"enabled": False}, **values}), message)
+
+
 @pytest.mark.parametrize("change", [
     {"host": "https://db"}, {"host": "db:5432"}, {"host": "user@db"}, {"host": "::1"},
     {"host": "999.1.2.3"}, {"port": 0}, {"port": 65536}, {"port": "5432"},

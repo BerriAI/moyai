@@ -120,6 +120,8 @@ postgresql:
     limits: {memory: 2Gi}
 temporal:
   bundled: false
+  # Two or more spread bundled servers across nodes and zones; needs persistence.
+  replicas: 1
   labels: {}
   nodeSelector: {}
   tolerations: []
