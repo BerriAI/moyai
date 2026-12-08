@@ -121,8 +121,7 @@ class BotMemoryStore:
         self._path(path)
         async with self.database.sessions.begin() as db:
             assert self.scope.bot is not None
-            if self.database.product_identity is not None:
-                await self.database.product_identity.admission_gate(db)
+            await self.database.product_identity.admission_gate(db)
             # Deletion takes the same lock before revoking authority. A writer
             # that has already passed admission must finish before cleanup.
             await db.execute(update(Bot).where(Bot.id == self.scope.bot.bot_id).values(revision=Bot.revision))
@@ -137,8 +136,7 @@ class BotMemoryStore:
         self._path(path)
         async with self.database.sessions.begin() as db:
             assert self.scope.bot is not None
-            if self.database.product_identity is not None:
-                await self.database.product_identity.admission_gate(db)
+            await self.database.product_identity.admission_gate(db)
             await db.execute(update(Bot).where(Bot.id == self.scope.bot.bot_id).values(revision=Bot.revision))
             await self.database.authorize_scope(self.scope, db=db)
             return await self.store.delete(

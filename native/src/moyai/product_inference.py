@@ -161,7 +161,7 @@ class ProductInferenceService:
 
         if self.started:
             return
-        if not self.database.settings.postgres_url or self.database.product_identity is None:
+        if not self.database.settings.postgres_url:
             raise InferenceAdmissionError("Product inference requires canonical PostgreSQL admission.")
         if self.settings.moyai_runtime_role != "standalone" and not self.settings.moyai_separate_broker:
             raise InferenceAdmissionError("Distributed native inference requires the separate product broker.")

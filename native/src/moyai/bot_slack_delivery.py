@@ -162,9 +162,7 @@ class BotSlackDelivery:
             except (ClientError, TimeoutError, OSError):
                 continue
             async with self.database.sessions.begin() as db:
-                # Match admission/controls: canonical gate, bot, session, turn.
-                if self.database.product_authority_enabled:
-                    await self.database._identity().admission_gate(db)
+                await self.database._identity().admission_gate(db)
                 await db.execute(update(Bot).where(Bot.id == bot_id).values(revision=Bot.revision))
                 await db.execute(update(Session).where(Session.id == session_id).values(revision=Session.revision + 1))
                 turn = await db.get(Turn, identity, with_for_update=True, populate_existing=True)

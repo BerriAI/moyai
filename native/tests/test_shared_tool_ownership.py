@@ -24,7 +24,7 @@ async def test_review_projects_only_calls_on_the_reviewers_connections(mode, rev
     personal = Grant('22222222-personal', 'mcp', 2, 'sealed', False)
     scope = RunScope('room', 'turn', 'bob', 'model', [common, personal], visibility='shared', billing_payer_id=owner, tool_ownership=mode)
     prepared = PreparedTurn(scope, prompt='Use inventory', conversation=None, workspace=None)
-    turn = Turn(id='turn', session_id='room', actor_id='bob', billing_payer_id=owner, tool_ownership=mode,
+    turn = Turn(id='turn', session_id='room', actor_id='bob', billing_payer_id=owner, billing_payer_version='v1', tool_ownership=mode,
                 preparation=TypeAdapter(PreparedTurn).dump_json(prepared).decode())
     session = Session(id='room', owner_id='alice', surface='restricted_web')
     user = User(id=reviewer)
@@ -36,7 +36,7 @@ async def test_review_projects_only_calls_on_the_reviewers_connections(mode, rev
             return [personal]
         raise HTTPException(403)
 
-    database = SimpleNamespace(product_authority_enabled=False, security=SimpleNamespace(unseal=lambda x: x),
+    database = SimpleNamespace(_identity=lambda: SimpleNamespace(authorize_admission=AsyncMock()), security=SimpleNamespace(unseal=lambda x: x),
         _actor_product_grant=AsyncMock(), allowed_session=AsyncMock(), resolve_grants=resolve,
         same_person=AsyncMock(side_effect=lambda db, user, identity: user.id == identity))
     pending = DeferredToolRequests(approvals=[ToolCallPart('mcp_11111111_write', {}, 'common'),

@@ -144,8 +144,7 @@ def routes(runtime: Runtime, actor) -> APIRouter:
     @router.put("/api/sessions/{session_id}/sharing", operation_id="setChatMember")
     async def edit(session_id: str, body: ChatMemberEdit, user: User = Depends(actor)) -> ChatSharing:
         async with runtime.database.sessions.begin() as db:
-            if runtime.database.product_authority_enabled:
-                await runtime.database._actor_product_grant(db, user)
+            await runtime.database._actor_product_grant(db, user)
             chat = await chat_for(db, session_id, user, "owner")
             await db.execute(update(Session).where(Session.id == chat.id, Session.deleted.is_(False))
                              .values(revision=Session.revision + 1))
@@ -160,7 +159,7 @@ def routes(runtime: Runtime, actor) -> APIRouter:
             if body.role is not None:
                 target = await db.get(User, body.user_id)
                 if (target is None or not target.enabled or target.id.startswith(("shared:", "slack:"))
-                        or (runtime.database.product_authority_enabled and not await
+                        or (not await
                             runtime.database._identity().individual_recipient(db, user_id=body.user_id))):
                     raise HTTPException(422, "Choose an active individual account.")
             role = body.role or "removed"

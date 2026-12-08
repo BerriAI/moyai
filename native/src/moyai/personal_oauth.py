@@ -61,8 +61,6 @@ async def connection_owner(
         return None
     if not actor_id.startswith("slack:"):
         return actor_id
-    if database.product_identity is None:
-        return None
     return await database.product_identity.personal_memory_owner(db, actor_id)
 
 

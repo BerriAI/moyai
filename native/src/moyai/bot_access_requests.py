@@ -125,7 +125,7 @@ class BotAccessRequestsService:
             rows = list(await db.execute(pending.order_by(
                 BotAccessRequest.created_at.desc(), BotAccessRequest.id.desc(),
             ).limit(limit + 1)))
-            identity = self.database._identity() if self.database.product_authority_enabled else None
+            identity = self.database._identity()
             profiles = await identity.account_profiles(db, [user.id for _, _, user in rows[:limit]]) if identity else {}
             items = []
             for row, bot, user in rows[:limit]:

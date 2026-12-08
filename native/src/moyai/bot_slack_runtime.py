@@ -153,8 +153,6 @@ class BotSlackRuntime:
 
     async def refresh(self) -> None:
         await self.recover_sources()
-        if not self.database.product_authority_enabled:
-            return
         for inbox_id in await self.pending(profiles=True):
             if self.stopping.is_set():
                 break

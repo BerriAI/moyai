@@ -198,15 +198,14 @@ class AnswerSettlement:
                 await self.database.responsibilities.authorize(db, turn, scope=scope, publication=True)
             except (PermissionError, HTTPException):
                 product_allowed = False
-            if self.database.product_authority_enabled:
-                try:
-                    await self.database._check_product_turn(db, turn, scope.product_grant)
-                except PermissionError:
-                    product_allowed = False
-                except HTTPException as error:
-                    if error.status_code not in {401, 403}:
-                        raise
-                    product_allowed = False
+            try:
+                await self.database._check_product_turn(db, turn, scope.product_grant)
+            except PermissionError:
+                product_allowed = False
+            except HTTPException as error:
+                if error.status_code not in {401, 403}:
+                    raise
+                product_allowed = False
             if scope.attention:
                 from .dot import validate_decision
                 if workspace or deferred or checkpoint_workspace:

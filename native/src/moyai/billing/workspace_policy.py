@@ -90,24 +90,17 @@ async def bind_payer(database: Database, db: AsyncSession, turn: Turn, session: 
         return  # The turn already persists the sender's authorization.
     if bot is not None:
         grant = bot.authority.payer_product_grant
-    elif database.product_authority_enabled:
-        grant = (await database._identity().current_for_admission(db, payer_id)).grant
     else:
-        grant = None
+        grant = (await database._identity().current_for_admission(db, payer_id)).grant
     turn.billing_payer_version = grant.authority_version if grant else None
 
 
 async def require_tool_owner(database: Database, db: AsyncSession, turn: Turn) -> None:
     if turn.tool_actor_id == turn.actor_id:
         return
-    if database.product_authority_enabled:
-        if not turn.billing_payer_version:
-            raise HTTPException(403, "The tool owner’s original authorization is unavailable.")
-        await database._identity().authorize_admission(db, ProductGrant(turn.tool_actor_id, turn.billing_payer_version))
-    else:
-        owner = await db.get(User, turn.tool_actor_id)
-        if owner is None or not owner.enabled:
-            raise HTTPException(403, "The tool owner's account is unavailable.")
+    if not turn.billing_payer_version:
+        raise HTTPException(403, "The tool owner’s original authorization is unavailable.")
+    await database._identity().authorize_admission(db, ProductGrant(turn.tool_actor_id, turn.billing_payer_version))
 
 
 def payer_grant(turn: Turn, sender: ProductGrant, bot_payer: ProductGrant | None) -> ProductGrant:

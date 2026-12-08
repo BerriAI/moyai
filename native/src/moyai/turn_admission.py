@@ -181,8 +181,7 @@ class TurnAdmission:
                 generated_origin = bool(provenance and provenance.origin_turn_id == existing.id)
                 if existing.request_fingerprint != fingerprint or generated_origin != automation_generated:
                     raise HTTPException(409, "This request identity already belongs to another message.")
-                if self.database.product_authority_enabled:
-                    await self.database._check_product_turn(transaction, existing, product_grant)
+                await self.database._check_product_turn(transaction, existing, product_grant)
                 return existing
             model = bot_input.model if bot_input is not None else body.model or session.model
             if model not in self.database.settings.models:
@@ -275,7 +274,7 @@ class TurnAdmission:
             if body.mode == "asap" and session.active_turn and not automation_generated and bot_input is None:
                 active = await transaction.get(Turn, session.active_turn)
                 same_authority = True
-                if active and self.database.product_authority_enabled:
+                if active:
                     binding = await transaction.get(ProductTurnAuthority, active.id)
                     same_authority = bool(
                         binding and product_grant and binding.actor_id == product_grant.user_id
@@ -359,20 +358,19 @@ class TurnAdmission:
             if actor is None or not actor.enabled:
                 raise PermissionError("The requester no longer has access.")
             product_grant = await self.database._saved_product_grant(db, turn)
-            if self.database.product_authority_enabled:
-                try:
-                    # Source lock precedes native row locks, as in admission.
-                    await self.database._identity().authorize_admission(db, product_grant)
-                except HTTPException as error:
-                    if error.status_code in {401, 403}:
-                        raise PermissionError("The task's admitted product authority was revoked.") from error
-                    raise
-                locked_actor = await db.scalar(update(User).where(
-                    User.id == actor.id, User.enabled.is_(True), User.auth_version == actor.auth_version,
-                ).values(auth_version=User.auth_version).returning(User.id))
-                if locked_actor is None:
-                    raise PermissionError("The requester changed before preparation.")
-                cast(Any, actor).product_grant = product_grant
+            try:
+                # Source lock precedes native row locks, as in admission.
+                await self.database._identity().authorize_admission(db, product_grant)
+            except HTTPException as error:
+                if error.status_code in {401, 403}:
+                    raise PermissionError("The task's admitted product authority was revoked.") from error
+                raise
+            locked_actor = await db.scalar(update(User).where(
+                User.id == actor.id, User.enabled.is_(True), User.auth_version == actor.auth_version,
+            ).values(auth_version=User.auth_version).returning(User.id))
+            if locked_actor is None:
+                raise PermissionError("The requester changed before preparation.")
+            cast(Any, actor).product_grant = product_grant
             session = await self.database.execution_session(db, turn.session_id, actor, turn=turn)
             member = await self.database.swarms.authorize(db, turn)
             delegation = await db.get(DelegatedSession, session.id)
@@ -448,7 +446,7 @@ class TurnAdmission:
             if turn.preparation:
                 prepared = TypeAdapter(PreparedTurn).validate_json(self.database.security.unseal(turn.preparation))
                 await self.database.bot_execution.authorize(db, turn, scope=prepared.scope)
-                if self.database.product_authority_enabled and prepared.scope.product_grant != product_grant:
+                if prepared.scope.product_grant != product_grant:
                     raise PermissionError("The prepared task's original product authority changed.")
                 if [(g.id, g.revision) for g in prepared.scope.grants] != [
                     (g.id, g.revision) for g in grants

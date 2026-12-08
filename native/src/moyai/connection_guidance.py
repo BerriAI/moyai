@@ -89,12 +89,11 @@ class ConnectionGuide:
                 select(SlackThread.id).where(SlackThread.session_id == scope.session_id).exists(),
             ))):
                 return False
-            if self.database.product_identity is not None:
-                if scope.product_grant is None:
-                    return False
-                principal = await self.database.product_identity.authorize_admission(db, scope.product_grant)
-                if not principal.individual or principal.id != scope.actor_id:
-                    return False
+            if scope.product_grant is None:
+                return False
+            principal = await self.database.product_identity.authorize_admission(db, scope.product_grant)
+            if not principal.individual or principal.id != scope.actor_id:
+                return False
             if candidates:
                 # Include unselected rows: selected-turn checks alone cannot
                 # fence a disconnect/disable while the catalog was being read.

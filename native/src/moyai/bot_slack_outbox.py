@@ -55,7 +55,7 @@ class BotSlackOutbox:
         self.policies = BotSlackPolicies(database)
 
     def require_direct_messages(self) -> None:
-        if self.database.product_authority_enabled and not self.database._identity().settings.slack_dm_enabled:
+        if not self.database._identity().settings.slack_dm_enabled:
             raise HTTPException(403, "Organization Slack direct messages are disabled.")
 
     async def installation(self, scope: RunScope) -> tuple[BotSlackApp, str]:
@@ -167,8 +167,7 @@ class BotSlackOutbox:
             scope, body.recipient, operation_id=identity, thread_ts=body.thread_ts,
         )
         async with self.database.sessions.begin() as db:
-            if self.database.product_authority_enabled:
-                await self.database._identity().admission_gate(db)
+            await self.database._identity().admission_gate(db)
             # Same bot lock and SQLite fence as other bot mutations.
             await db.execute(update(Bot).where(Bot.id == scope.bot.bot_id).values(revision=Bot.revision))
             await self.database.authorize_scope(scope, db=db)

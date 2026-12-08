@@ -15,7 +15,7 @@ from .models import Message, MessageSource
 
 async def repair_page(database, *, apply: bool = False, after: int = 0, limit: int = 200) -> dict:
     async with database.sessions.begin() as db:
-        if apply and database.product_authority_enabled:
+        if apply:
             from .product_drain import ProductDrainService
             from .product_drain_models import ProductDrainState
             state = await db.get(ProductDrainState, 1, with_for_update=True)

@@ -329,7 +329,7 @@ class DelegationService:
             # repository authority before allocating the child's own computer.
             from .continuations.product_continuation_models import ProductExecutionContext
             from .continuations.product_continuation_workspace import fingerprint as context_fingerprint
-            project = await db.get(ProductExecutionContext, scope.turn_id) if database.product_authority_enabled else None
+            project = await db.get(ProductExecutionContext, scope.turn_id)
             if project is not None:
                 descriptor = json.loads(database.security.unseal(project.descriptor))
                 if project.actor_id != actor.id or context_fingerprint(descriptor) != project.fingerprint:

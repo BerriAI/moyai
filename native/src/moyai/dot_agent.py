@@ -121,12 +121,7 @@ class DotInstructions(AbstractCapability[RunScope]):
             if dot is None or dot.session_id != scope.session_id:
                 return ""
             await self.database.dots.own_session(db, scope.actor_id, scope.session_id)
-        return COORDINATOR if self.database.product_identity is not None else (
-            "This is the owner's persistent personal Dot conversation. Help them keep context and "
-            "continue work. Background attention scheduling requires the configured product automation "
-            "service, which is unavailable in this standalone installation. Do not promise proactive "
-            "monitoring or scheduled messages. Ordinary conversation and selected connection tools work."
-        )
+        return COORDINATOR
 
     async def before_model_request(self, ctx: RunContext[RunScope], request_context: ModelRequestContext):
         if ctx.run_id != ctx.deps.root_run_id:

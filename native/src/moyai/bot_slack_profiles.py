@@ -61,8 +61,6 @@ class BotSlackProfiles:
         self.database = database
 
     async def refresh(self, inbox_id: str, *, force: bool = False) -> None:
-        if not self.database.product_authority_enabled:
-            return  # Standalone uses explicitly administered native mappings.
         identity = self.database._identity()
         if not identity.settings.slack_identity_linking_enabled:
             raise HTTPException(403, "Slack identity linking is disabled.")
@@ -96,8 +94,6 @@ class BotSlackProfiles:
         Callers own input/output authorization. This only records a provider
         observation through the canonical identity writer; it grants no access.
         """
-        if not self.database.product_authority_enabled:
-            return
         identity = self.database._identity()
         if not identity.settings.slack_identity_linking_enabled:
             raise HTTPException(403, "Slack identity linking is disabled.")
