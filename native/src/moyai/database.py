@@ -17,7 +17,6 @@ from fastapi import HTTPException
 from pydantic import TypeAdapter
 from sqlalchemy import and_, delete, func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
-from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import defer
@@ -239,7 +238,6 @@ class Database:
 
     async def limit_login(self, network: str, username: str) -> None:
         window = int(time.time()) // 60
-        insert = postgres_insert if self.settings.postgres_url else sqlite_insert
         limited = False
         async with self.sessions.begin() as db:
             await db.execute(delete(LoginAttempt).where(LoginAttempt.window < window - 1))
@@ -247,7 +245,7 @@ class Database:
                 (f"login:{network}:{username.casefold()}", 10), ("all-logins", 200),
             ):
                 key = f"{window}:{self.security.object_id(label.encode())}"
-                value = await db.scalar(insert(LoginAttempt).values(
+                value = await db.scalar(postgres_insert(LoginAttempt).values(
                     id=key, window=window, count=1,
                 ).on_conflict_do_update(
                     index_elements=["id"], set_={"count": LoginAttempt.count + 1},

@@ -5,7 +5,6 @@ from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, StrictBool
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .models import WorkspaceFeature
@@ -30,8 +29,7 @@ async def workspace_features(db: AsyncSession) -> WorkspaceFeatures:
 
 
 async def set_feature(db: AsyncSession, edit: WorkspaceFeatureEdit) -> WorkspaceFeatures:
-    insert = pg_insert if db.get_bind().dialect.name == "postgresql" else sqlite_insert
-    await db.execute(insert(WorkspaceFeature).values(name=edit.feature, enabled=edit.enabled).on_conflict_do_update(
+    await db.execute(pg_insert(WorkspaceFeature).values(name=edit.feature, enabled=edit.enabled).on_conflict_do_update(
         index_elements=[WorkspaceFeature.name], set_={"enabled": edit.enabled},
     ))
     return await workspace_features(db)

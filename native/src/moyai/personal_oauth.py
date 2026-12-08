@@ -18,7 +18,6 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
-from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from .attention_policy import PERSONAL_OAUTH_KINDS, ConnectionAttentionView, declared_reads
 from .connection_attention import authorize_mutation
@@ -298,13 +297,12 @@ def routes(runtime: Runtime, actor) -> APIRouter:
         await current(request, user)
         async with database.sessions.begin() as db:
             await authorize_mutation(runtime, db, request, user)
-            insert = postgres_insert if settings.postgres_url else sqlite_insert
-            created = await db.scalar(insert(Connection).values(
+            created = await db.scalar(postgres_insert(Connection).values(
                 id=identity, owner_id=user.id, kind=provider, name=f"Personal {PROVIDERS[provider]}",
                 credential=security.seal(""), shared=False, read_only=False, enabled=False,
                 revision=1, policy=ConnectionPolicy(oauth=True).model_dump_json(),
             ).on_conflict_do_nothing(index_elements=["id"]).returning(Connection.id))
-            await db.execute(insert(OAuthCredential).values(
+            await db.execute(postgres_insert(OAuthCredential).values(
                 connection_id=identity, encrypted="", revision=1,
             ).on_conflict_do_nothing(index_elements=["connection_id"]))
             # Lock the account without revoking working grants while consent is pending.
