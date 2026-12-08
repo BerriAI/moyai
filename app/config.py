@@ -51,7 +51,7 @@ class Settings(KubernetesSandboxConfig):
     moyai_schema_mode: Literal['auto', 'verify'] = 'auto'
     moyai_database_schema: str = Field(default='moyai', pattern=r'^moyai(?:_[a-z][a-z0-9_]{0,49})?$')
     moyai_database_pool_size: int = Field(default=8, ge=1, le=256)
-    moyai_runtime_role: Literal['standalone', 'coordinator', 'worker', 'broker', 'api'] = 'standalone'
+    moyai_runtime_role: Literal['all', 'coordinator', 'worker', 'broker', 'api'] = 'all'
     moyai_separate_broker: bool = False
     moyai_coordinator_handoff: bool = False
     temporal_startup_timeout_seconds: float = Field(default=60, ge=1, le=600)
@@ -69,7 +69,7 @@ class Settings(KubernetesSandboxConfig):
             raise ValueError('Worker deployment name and build ID must be configured together.')
         if self.moyai_worker_adoption_bridge and (
             self.moyai_core != 'pydantic' or not self.moyai_worker_deployment
-            or self.moyai_runtime_role == 'standalone'
+            or self.moyai_runtime_role == 'all'
         ):
             raise ValueError('Worker adoption bridging requires a distributed native role and a worker version.')
         return self
@@ -92,7 +92,7 @@ class Settings(KubernetesSandboxConfig):
                 raise ValueError('MOYAI_DATABASE_URL must be a Postgres connection URL.')
             if self.checkpoint_dir:
                 raise ValueError('SQLite CHECKPOINT_DIR cannot be used with Postgres; use database backups and retain durable file storage.')
-        if self.moyai_runtime_role != 'standalone':
+        if self.moyai_runtime_role != 'all':
             if not self.moyai_database_url or not self.temporal_enabled:
                 raise ValueError('Distributed roles require PostgreSQL and Temporal.')
             if not self.object_storage_bucket or not self.session_secret or not self.encryption_key:
@@ -104,7 +104,7 @@ class Settings(KubernetesSandboxConfig):
             raise ValueError('Coordinator handoff requires verified schema, Temporal and a separate broker.')
         if self.moyai_runtime_role == 'broker' and not self.moyai_separate_broker:
             raise ValueError('The broker role requires MOYAI_SEPARATE_BROKER=true on every cluster process.')
-        if self.moyai_separate_broker and self.moyai_runtime_role == 'standalone':
+        if self.moyai_separate_broker and self.moyai_runtime_role == 'all':
             raise ValueError('A separate broker requires coordinator and worker roles.')
         return self
 

@@ -39,7 +39,7 @@ async def run(args: argparse.Namespace) -> None:
         environment = {key: value for key, value in environment.items() if key.lower() != "data_dir"}
         environment["DATA_DIR"] = str(args.data_dir)
     # This command is the one-process local runtime, so it names its own role instead of asking for it.
-    environment.update(MOYAI_RUNTIME_ROLE="standalone", MOYAI_PRODUCT_LOCAL_REHEARSAL="true")
+    environment.update(MOYAI_RUNTIME_ROLE="all", MOYAI_PRODUCT_LOCAL_REHEARSAL="true")
     configured = load_entrypoint_config(environment, operation="serve")
     if configured.expected_temporal_namespace_id is not None:
         raise ProductDeploymentError("An installed Temporal binding cannot use a replacement development server.")

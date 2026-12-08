@@ -196,7 +196,7 @@ not qualify the installation or approve a production deployment:
 ```sh
 export MOYAI_CORE=pydantic
 export MOYAI_PRODUCT_LOCAL_REHEARSAL=true
-export MOYAI_RUNTIME_ROLE=standalone
+export MOYAI_RUNTIME_ROLE=all
 export MOYAI_SEPARATE_BROKER=false
 export MOYAI_COORDINATOR_HANDOFF=false
 export TEMPORAL_TLS=false

@@ -192,7 +192,7 @@ def create_app(runtime: Runtime, *, run_dispatcher: bool = True) -> FastAPI:
         # The explicit loopback-only combined rehearsal owns its local product
         # store exclusively and must run the same inbox/outbox service too.
         local_slack = runtime.product_slack if (
-            run_dispatcher and runtime.product_config.local_rehearsal and runtime.product_config.role == "standalone"
+            run_dispatcher and runtime.product_config.local_rehearsal and runtime.product_config.role == "all"
         ) else None
         local_bot_slack = runtime.bot_slack if local_slack is not None else None
         try:

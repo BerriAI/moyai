@@ -88,7 +88,7 @@ class Runtime:
         self.product_billing = ProductBillingService.from_runtime(self)
         self.product_automations = ProductAutomationService.from_runtime(self)
         self.product_automation_events = self.product_automations.events if self.product_automations else None
-        if self.product_config.role != "standalone":
+        if self.product_config.role != "all":
             from .product_drain import ProductDrainService
             self.product_drain = ProductDrainService.from_runtime(self)
             self.database.product_drain = self.product_drain
@@ -144,7 +144,7 @@ class Runtime:
                     if await db.get(ProductDrainState, 1) is None:
                         raise ProductDrainError("The maintenance bootstrap receipt is missing.")
             await self.product_inference.start(
-                recovery=bool(self.product_config and self.product_config.role == "standalone"),
+                recovery=bool(self.product_config and self.product_config.role == "all"),
             )
             self.models = models or inference_models(self.settings)
             self._models_owned = not models

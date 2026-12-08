@@ -65,7 +65,7 @@ async def provision_scope(
                 connection.execute(sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(sql.Identifier(schema)))
         await source_io(create_schema)
     migration = {
-        **values, "MOYAI_CORE": "legacy", "MOYAI_RUNTIME_ROLE": "standalone",
+        **values, "MOYAI_CORE": "legacy", "MOYAI_RUNTIME_ROLE": "all",
         "MOYAI_DATABASE_INITIALIZE": str(fresh).lower(), "MOYAI_SCHEMA_MODE": "auto",
         "MOYAI_SEPARATE_BROKER": "false", "MOYAI_COORDINATOR_HANDOFF": "false",
     }

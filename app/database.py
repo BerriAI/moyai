@@ -358,7 +358,7 @@ class PostgresConnection:
 
 
 class PostgresDatabase:
-    def __init__(self, url, schema, *, initialize=False, application_instance=False, pool_size=8, runtime_role='standalone', runtime_settings=None, schema_mode='auto', migration_guard=None):
+    def __init__(self, url, schema, *, initialize=False, application_instance=False, pool_size=8, runtime_role='all', runtime_settings=None, schema_mode='auto', migration_guard=None):
         import psycopg
         from psycopg_pool import ConnectionPool
 
@@ -376,11 +376,11 @@ class PostgresDatabase:
         self.pool = None
         if schema_mode not in {'auto', 'verify', 'migrate'}:
             raise ValueError('Unknown schema mode.')
-        if schema_mode == 'migrate' and (not application_instance or runtime_role != 'standalone'):
+        if schema_mode == 'migrate' and (not application_instance or runtime_role != 'all'):
             raise ValueError('Schema migration requires exclusive application ownership.')
         if migration_guard is not None and (not callable(migration_guard) or schema_mode != 'migrate'
-                or not application_instance or runtime_role != 'standalone'):
-            raise ValueError('Migration guards require exclusive standalone migration ownership.')
+                or not application_instance or runtime_role != 'all'):
+            raise ValueError('Migration guards require exclusive single-process migration ownership.')
         if runtime_role == 'api' and schema_mode != 'verify':
             raise DatabaseError('API replicas require verified schema startup.')
         if self.coordinator_handoff and (schema_mode != 'verify' or not runtime_settings.moyai_separate_broker
@@ -389,9 +389,9 @@ class PostgresDatabase:
         self.schema_updates = schema_mode != 'verify'
         if runtime_settings and getattr(runtime_settings, 'moyai_worker_adoption_bridge', False) and (
                 schema_mode != 'verify' or initialize or not self.coordinator_handoff
-                or not runtime_settings.moyai_separate_broker or runtime_role == 'standalone'):
+                or not runtime_settings.moyai_separate_broker or runtime_role == 'all'):
             raise DatabaseError('An adoption bridge can only join a verified distributed runtime.')
-        if application_instance and runtime_role != 'standalone' and runtime_settings is None:
+        if application_instance and runtime_role != 'all' and runtime_settings is None:
             raise DatabaseError('Distributed application startup requires its runtime configuration before schema setup.')
         try:
             # A session lock prevents a second process from running global
@@ -406,7 +406,7 @@ class PostgresDatabase:
             if (not tables and not initialize) or (tables and 'runs' not in tables and not (schema_mode == 'migrate' and 'schema_state' in tables)):
                 raise DatabaseError('Postgres schema is not an initialized Moyai database. Import a verified copy; empty initialization requires MOYAI_DATABASE_INITIALIZE=true.')
             if application_instance:
-                function = 'pg_try_advisory_lock' if runtime_role == 'standalone' else 'pg_try_advisory_lock_shared'
+                function = 'pg_try_advisory_lock' if runtime_role == 'all' else 'pg_try_advisory_lock_shared'
                 locked = self.owner.execute(
                     f'SELECT {function}({RUNTIME_LOCK_CLASS}, %s::regnamespace::oid::int)', (schema,),
                 ).fetchone()[0]
@@ -421,7 +421,7 @@ class PostgresDatabase:
                 if runtime_role == 'coordinator' and not compatible_coordinator:
                     if not self.acquire_coordinator():
                         raise DatabaseError('Another coordinator owns this Postgres schema.')
-                if runtime_settings is not None and runtime_role != 'standalone':
+                if runtime_settings is not None and runtime_role != 'all':
                     # Reject incompatible builds/keys and duplicate brokers before
                     # even CREATE IF NOT EXISTS or legacy data backfills can run.
                     self.admit_runtime(runtime_settings)
@@ -660,7 +660,7 @@ class PostgresDatabase:
             self.coordinator_owner = False
 
     def configure_runtime(self, settings):
-        if self.runtime_role == 'standalone':
+        if self.runtime_role == 'all':
             return
         policy = self.admit_runtime(settings)
         if self.runtime_role == 'coordinator' and self.coordinator_policy:
