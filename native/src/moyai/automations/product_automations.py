@@ -522,11 +522,7 @@ class ProductAutomationService:
                     result.append("selected_environment_requires_its_current_repository_connection")
         if len(definition.prompt) > 500_000:
             result.append("prompt_exceeds_native_limit")
-        try:
-            model = self.settings.resolve_model(definition.model or None)
-            if model not in self.database.settings.models:
-                result.append("model_not_enabled_in_native_core")
-        except ValueError:
+        if not await self.database.model_allowed(row["owner_id"], self.model(definition)):
             result.append("model_not_enabled")
         return result
 
@@ -544,6 +540,13 @@ class ProductAutomationService:
                     result.append(f"once_requires_future_time:{trigger.id}")
         return result
 
+    def model(self, definition: Definition) -> str:
+        """The saved choice by its full name: one of Moyai's, or a gateway model kept as written."""
+        try:
+            return self.settings.resolve_model(definition.model or None)
+        except ValueError:
+            return definition.model
+
     def normalize_definition(self, definition: Definition, previous: Definition | None = None) -> Definition:
         """Preserve the canonical save contract without the old harness selector."""
         if definition.kind == "attention" and not definition.session_id:
@@ -554,7 +557,7 @@ class ProductAutomationService:
             raise HTTPException(409, "Automation ownership is fixed. Create a separate automation for another bot.")
         try:
             result = definition.model_copy(update={
-                "model": "" if definition.bot_id else self.settings.resolve_model(definition.model or None),
+                "model": "" if definition.bot_id else self.model(definition),
                 "plugins": sorted(set(definition.plugins)),
                 "connection_ids": sorted(set(definition.connection_ids)),
             })
@@ -1532,7 +1535,7 @@ class ProductAutomationService:
             return await self.bots.admit(db, definition, original, request_key)
         session, turn = await self.database.admit_automation(
             db, grant=original, title=f"Automation · {definition.name}",
-            prompt=definition.prompt, model=self.settings.resolve_model(definition.model or None),
+            prompt=definition.prompt, model=self.model(definition),
             request_key=request_key, connections=connections,
             session_id=None if definition.kind == "attention" else definition.session_id,
             visibility=definition.visibility,

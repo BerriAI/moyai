@@ -231,13 +231,12 @@ class ProductInferenceService:
             ))
         ):
             raise InferenceAdmissionError("The inference gateway or credential scope changed before admission.")
-        allowed = {self.settings.resolve_model(name) for name in self.settings.allowed_models()}
         try:
             body = json.loads(request.content)
             selected = body.get("model") if isinstance(body, dict) else None
         except (ValueError, RecursionError, httpx.RequestNotRead):
             raise InferenceAdmissionError("The native inference request is invalid.") from None
-        if not isinstance(selected, str) or selected != capture.values["model"] or selected not in allowed:
+        if not isinstance(selected, str) or selected != capture.values["model"]:
             raise InferenceAdmissionError("The requested inference model is not currently allowed.")
         if capture.activity.scope.surface in {"memory_review", "skill_learning"} and (body.get("tools") or body.get("stream")):
             raise InferenceAdmissionError("Background review accepts only tool-free, non-streaming model requests.")
@@ -364,11 +363,18 @@ class ProductInferenceService:
                 request, actor_id=scope.payer_id, email=payer.email,
                 organization=self.settings.moyai_customer_org_alias,
             )
+            signed_as_person = False
             if self.database.settings.gateway_login:
                 from .gateway_login import authorize_request
-                await authorize_request(
+                signed_as_person = await authorize_request(
                     request, self.database, scope.payer_id, connection_id=scope.gateway_login_connection_id,
                 )
+            # The enabled models may leave on the deployment key. Any other leaves only under the
+            # person's own gateway sign-in, where their LiteLLM permissions decide.
+            if not signed_as_person and capture.values["model"] not in {
+                self.settings.resolve_model(name) for name in self.settings.allowed_models()
+            }:
+                raise InferenceAdmissionError("The requested inference model is not currently allowed.")
             request.headers["x-litellm-call-id"] = request_id
             request.headers["x-litellm-spend-logs-metadata"] = json.dumps({"moyai_request_id": request_id})
             capture.admission = admission

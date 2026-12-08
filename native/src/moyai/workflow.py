@@ -409,7 +409,7 @@ class TurnWorkflow(PydanticAIWorkflow):
         judgment_scope = replace(scope, attention_judgment=True)
         result = await runtime.dot_judgment_agent.run(
             prompt, deps=judgment_scope, run_id=judgment_scope.root_run_id,
-            model=runtime.models[scope.model],
+            model=runtime.models.get(scope.model, scope.model),
             usage_limits=UsageLimits(
                 request_limit=4, tool_calls_limit=4, input_tokens_limit=60_000, output_tokens_limit=8000,
             ),
@@ -565,7 +565,7 @@ class TurnWorkflow(PydanticAIWorkflow):
                     None if resumed else prompt_content(prepared.prompt, prepared.images),
                     conversation=conversation,
                     run_id=prepared.scope.root_run_id,
-                    model=runtime.models[prepared.scope.model],
+                    model=runtime.models.get(prepared.scope.model, prepared.scope.model),
                     deps=prepared.scope,
                     deferred_tool_results=deferred_results,
                     workspace=workspace,

@@ -187,7 +187,7 @@ class Responsibilities:
                     if previous.fingerprint != fingerprint:
                         raise HTTPException(409, "This request identity already belongs to another responsibility.")
                     return self.view(previous)
-                if request.model not in self.database.settings.models:
+                if not await self.database.model_allowed(actor.id, request.model):
                     raise HTTPException(422, "Choose an enabled model.")
                 row = Responsibility(
                     id=new_id(), owner_id=actor.id, auth_version=actor.auth_version,

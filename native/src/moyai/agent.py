@@ -71,6 +71,7 @@ from .contracts import GuidanceChanged, RunScope
 from .database import Database
 from .delegation import InteractiveDelegation
 from .effects import EffectReceipts
+from .gateway_models import GatewayModels
 from .goal_tools import GoalCapability
 from .inference_identity import openai_user_id
 from .inference_usage import InferenceUsageTransport
@@ -387,10 +388,10 @@ def inference_models(settings: Settings) -> dict[str, Model]:
     # Bedrock rejects numeric bounds in strict tool schemas. Keep those bounds in
     # the tool definition and local validation, but use ordinary tool calling.
     # Provider-qualified aliases make this explicit without changing other routes.
-    return {name: OpenAIResponsesModel(name, provider=provider, profile=(
+    return GatewayModels(lambda name: OpenAIResponsesModel(name, provider=provider, profile=(
         OpenAIModelProfile(openai_supports_strict_tool_definition=False)
         if name.startswith("bedrock/") else None
-    )) for name in settings.models}
+    )), settings.models)
 
 
 

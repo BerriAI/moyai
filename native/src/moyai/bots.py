@@ -36,6 +36,7 @@ from .bot_models import (
     BotSharedCoordinator,
     BotSharedMemory,
 )
+from .gateway_login import models as gateway_models
 from .models import User, new_id, now
 from .workspace_features import require_feature
 
@@ -239,7 +240,7 @@ class Bots:
         coordinator_model, child_model = await self.database.bot_execution.models(db, state)
         return BotModels(
             bot_id=bot.id, revision=bot.revision, coordinator_model=coordinator_model,
-            child_model=child_model, available_models=list(self.database.settings.models),
+            child_model=child_model, available_models=await gateway_models(self.database, bot.owner_id),
         )
 
     async def models(self, actor: User, bot_id: str) -> BotModels:
@@ -251,7 +252,7 @@ class Bots:
         async with self.database.sessions.begin() as db:
             bot = await self.require(db, actor, bot_id, "configure", lock=True)
             selected = [body.coordinator_model] + ([body.child_model] if body.child_model is not None else [])
-            if any(model not in self.database.settings.models for model in selected):
+            if not all([await self.database.model_allowed(bot.owner_id, model) for model in selected]):
                 raise HTTPException(422, "Choose an enabled model.")
             await self._advance(db, bot, body.revision)
             state = await db.get(BotRuntimeState, bot.id, populate_existing=True)

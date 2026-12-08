@@ -803,7 +803,7 @@ class ProductAutomationEvents:
                 return await settled("blocked", "Saved instructions and event context exceed the native input limit.")
             session, turn = await service.database.admit_automation(
                 db, grant=grant, title=f"Automation · {definition.name}", prompt=prompt,
-                model=service.settings.resolve_model(definition.model or None),
+                model=service.model(definition),
                 request_key="automation-" + hashlib.sha256(occurrence.encode()).hexdigest(),
                 connections=connections, session_id=definition.session_id,
             )

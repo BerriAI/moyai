@@ -547,11 +547,12 @@ def create_app(runtime: Runtime, *, run_dispatcher: bool = True) -> FastAPI:
         principal = request.state.product_principal
         async with runtime.database.sessions() as db:
             features = await workspace_features(db)
+        models = await gateway_login.models(runtime.database, user.id)
         return Me(
             features=features,
             user=MeUser(id=user.id, name=user.display_name, role=user.role, individual=principal.individual),
-            csrf=principal.csrf_token, models=runtime.settings.models,
-            default_model=runtime.settings.default_model,
+            csrf=principal.csrf_token, models=models,
+            default_model=runtime.settings.default_model if runtime.settings.default_model in models else models[0],
             harnesses=list(get_args(Harness)) if runtime.settings.sandbox_provider == "modal" else [],
             preferences=await preferences_for_user(runtime.database, user),
         )

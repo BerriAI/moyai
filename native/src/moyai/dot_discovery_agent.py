@@ -11,7 +11,6 @@ from typing import TYPE_CHECKING
 from fastapi.encoders import jsonable_encoder
 from pydantic_ai import Agent, Conversation, ConversationTypeAdapter, NativeOutput
 from pydantic_ai.capabilities import AbstractCapability, Instrumentation
-from pydantic_ai.durable_exec.temporal import TemporalDurability
 from pydantic_ai.exceptions import ModelRetry, UsageLimitExceeded
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai_harness import WarnNearLimits
@@ -41,6 +40,7 @@ from .dot_sources import (
     provider_partial,
     source_allowed,
 )
+from .gateway_models import GatewayDurability
 
 if TYPE_CHECKING:
     from .database import Database
@@ -309,7 +309,7 @@ def make_discovery_agents(database: Database, models, *, memory=None, instrument
             capabilities=[
                 *([Instrumentation(settings=instrumentation)] if instrumentation else []),
                 Authority(database), *capabilities, DiscoveryBounds(),
-                TemporalDurability(
+                GatewayDurability(
                     models=models, run_context_type=HarnessActivityContext,
                     activity_config={
                         "start_to_close_timeout": timedelta(seconds=90),

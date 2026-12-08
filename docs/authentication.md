@@ -30,6 +30,14 @@ Moyai member named after their gateway user. Their model calls then run as that
 user and team, so the gateway's own model access, budgets and rate limits apply to
 them. People who sign in another way keep using `LITELLM_API_KEY`.
 
+Their model list follows the gateway too. The picker offers the models LiteLLM lets
+that user and team call. Moyai keeps the list with their sign-in, asks the gateway
+again after five minutes, and keeps offering the last list while the gateway cannot
+answer. Wherever
+work runs as them (chats, Slack, automations, goals, swarms, responsibilities and
+the bots they own) Moyai accepts the model they name and LiteLLM decides each call.
+People who sign in another way keep the models Moyai ships with.
+
 Their role follows the gateway: at every sign-in a gateway proxy admin becomes a
 Moyai administrator and anyone else a member, so a role edited in Moyai lasts until
 that person next signs in. A gateway from before it reported roles leaves the role
