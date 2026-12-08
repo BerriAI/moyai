@@ -61,8 +61,8 @@ class KubernetesSandboxConfig(BaseSettings):
             # disable isolation against an in-cluster or remote API endpoint.
             if url.hostname not in {"localhost", "127.0.0.1", "::1"}:
                 raise ValueError("Local development requires an explicit loopback Kubernetes API server.")
-        elif self.kubernetes_runtime_class != "isolated-sandbox":
-            raise ValueError("EKS requires isolated-sandbox and the direct authenticated sandbox transport.")
+        elif self.kubernetes_runtime_class not in {"isolated-sandbox", "gvisor"}:
+            raise ValueError("Kubernetes sandboxes require the isolated-sandbox or gvisor RuntimeClass.")
 
 
 def kubernetes_environment(values: Mapping[str, str]) -> dict[str, Any]:

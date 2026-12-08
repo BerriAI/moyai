@@ -61,10 +61,15 @@ resources:
 nodeSelector: {}
 tolerations: []
 affinity: {}
-# Optional in-cluster computers. Requires EKS 1.36+ Auto Mode sandbox support.
+# Optional in-cluster computers on EKS Auto Mode or GKE Standard sandbox nodes.
 # The trusted application and the untrusted computers use different namespaces.
 kubernetesSandbox:
   enabled: false
+  runtimeClass: isolated-sandbox # Set to gvisor for GKE Sandbox.
+  # Match overhead.podFixed on the GKE RuntimeClass if the cluster declares it.
+  gvisorPodOverhead:
+    cpuMillis: 0
+    memoryMiB: 0
   # Empty selects <release>-moyai-sandboxes.
   namespace: ""
   createNamespace: true

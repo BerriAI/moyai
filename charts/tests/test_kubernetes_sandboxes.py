@@ -1,8 +1,7 @@
-"""Installation contracts for the opt-in EKS sandbox backend."""
+"""Installation contracts for the opt-in Kubernetes sandbox backend."""
 import subprocess
 
 import pytest
-
 from test_chart import named, render
 
 IMAGE = "ghcr.io/berriai/moyai-workspace@sha256:" + "a" * 64
@@ -64,6 +63,8 @@ def test_network_policy_denies_other_sandboxes_private_networks_and_metadata():
 
 def test_provider_and_isolation_cannot_be_disabled_by_extra_environment_config():
     config = named(sandboxes(
+        "--set", "kubernetesSandbox.runtimeClass=null",
+        "--set", "kubernetesSandbox.gvisorPodOverhead=null",
         "--set-string", "config.SANDBOX_PROVIDER=modal",
         "--set-string", "config.KUBERNETES_SANDBOX_RUNTIME_CLASS=runc",
         "--set-string", "config.KUBERNETES_SANDBOX_LOCAL_DEVELOPMENT=true",
@@ -75,8 +76,31 @@ def test_provider_and_isolation_cannot_be_disabled_by_extra_environment_config()
     assert config["KUBERNETES_CHECKPOINT_PREFIX"] == "moyai/kubernetes"
 
 
+@pytest.mark.parametrize(("overhead", "cpu", "memory"), [
+    ([], "20", "81920Mi"),
+    (["--set", "kubernetesSandbox.gvisorPodOverhead.cpuMillis=125",
+      "--set", "kubernetesSandbox.gvisorPodOverhead.memoryMiB=64"], "21250m", "82560Mi"),
+])
+def test_gvisor_render_selects_one_class_and_budgets_admitted_pods(overhead, cpu, memory):
+    objects = sandboxes(
+        "--kube-version", "1.34.12-gke.100", "--set-string", "kubernetesSandbox.runtimeClass=gvisor",
+        "--set-string", "config.KUBERNETES_SANDBOX_RUNTIME_CLASS=runc", *overhead,
+    )
+    config = named(objects, "ConfigMap", "sandbox-moyai-config")["data"]
+    assert config["KUBERNETES_SANDBOX_RUNTIME_CLASS"] == "gvisor"
+    assert config["KUBERNETES_SANDBOX_LOCAL_DEVELOPMENT"] == "false"
+    role = named(objects, "ClusterRole", "default-sandbox-moyai-sandbox-runtime")
+    assert role["rules"] == [{"apiGroups": ["node.k8s.io"], "resources": ["runtimeclasses"],
+                              "resourceNames": ["gvisor"], "verbs": ["get"]}]
+    hard = named(objects, "ResourceQuota", "sandbox-moyai-computers")["spec"]["hard"]
+    assert hard["limits.cpu"] == hard["requests.cpu"] == cpu
+    assert hard["limits.memory"] == hard["requests.memory"] == memory
+    assert hard["pods"] == "10"
+
+
 @pytest.mark.parametrize("override", [
     ("--kube-version", "1.34.12"),
+    ("--set-string", "kubernetesSandbox.runtimeClass=runc"),
     ("--set-string", "kubernetesSandbox.image=workspace:latest"),
     ("--set-string", "kubernetesSandbox.namespace=default"),
     ("--set", "kubernetesSandbox.cpu=3"),

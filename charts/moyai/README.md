@@ -42,11 +42,13 @@ The application URL must use user/database moyai, the same MOYAI_DB_PASSWORD
 product-dev-moyai-postgres. Each installation ID must be unique for shared
 databases, buckets and queues.
 
-## EKS-native sandbox backend
+## Kubernetes sandbox backend
 
 Enable `kubernetesSandbox.enabled` to run computers as isolated Kubernetes Jobs.
-This requires EKS 1.36+, Auto Mode sandboxes, enforced network policy, and a
-digest-pinned workspace image. Modal remains the default. See the
+On EKS 1.36+ Auto Mode the chart selects `isolated-sandbox`. On a GKE Standard
+cluster with a gVisor sandbox node pool, set `kubernetesSandbox.runtimeClass: gvisor`.
+Both use enforced network policy and a digest-pinned workspace image. See the
+[GKE setup and verification steps](../../docs/kubernetes-sandboxes.md#gke-standard-with-gvisor) and the
 [build, install and recovery guide](../../docs/kubernetes-sandboxes.md) for the
 values overlay, capacity controls, and local/EKS qualification steps.
 

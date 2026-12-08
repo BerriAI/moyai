@@ -54,11 +54,16 @@ class KubernetesControl:
         if not self.settings.artifact_bucket:
             raise ValueError("Kubernetes sandboxes require OBJECT_STORAGE_BUCKET for durable checkpoints.")
         if not self.settings.kubernetes_local_development:
+            runtime_class = self.settings.kubernetes_runtime_class
+            minimum_minor = 36 if runtime_class == "isolated-sandbox" else 29
             version = await self.api.request("GET", "/version")
             minor = re.match(r"\d+", version.get("minor", ""))
-            if version.get("major") != "1" or not minor or int(minor[0]) < 36:
-                raise ValueError("EKS isolated sandboxes require Kubernetes 1.36 or newer.")
-            await self.api.request("GET", "/apis/node.k8s.io/v1/runtimeclasses/isolated-sandbox")
+            if version.get("major") != "1" or not minor or int(minor[0]) < minimum_minor:
+                raise ValueError(f"{runtime_class} sandboxes require Kubernetes 1.{minimum_minor} or newer.")
+            try:
+                await self.api.request("GET", f"/apis/node.k8s.io/v1/runtimeclasses/{runtime_class}")
+            except WorkspaceUnavailableError as error:
+                raise WorkspaceUnavailableError(f"Kubernetes RuntimeClass {runtime_class!r} is missing.") from error
         await self.store.s3("head_bucket", Bucket=self.store.bucket)
 
     def owned(self, job: dict[str, Any], uid: str | None = None) -> None:

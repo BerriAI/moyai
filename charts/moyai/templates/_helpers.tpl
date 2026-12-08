@@ -103,3 +103,12 @@ securityContext:
 {{- define "moyai.sandboxNamespace" -}}
 {{- default (printf "%s-sandboxes" (include "moyai.name" .)) .Values.kubernetesSandbox.namespace -}}
 {{- end -}}
+
+{{- define "moyai.sandboxRuntimeClass" -}}
+{{- /* Older installs can reuse values that predate runtime selection. */ -}}
+{{- $class := default "isolated-sandbox" .Values.kubernetesSandbox.runtimeClass -}}
+{{- if not (has $class (list "isolated-sandbox" "gvisor")) -}}
+{{- fail "kubernetesSandbox.runtimeClass must be isolated-sandbox or gvisor" -}}
+{{- end -}}
+{{- $class -}}
+{{- end -}}
