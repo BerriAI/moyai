@@ -11,7 +11,7 @@ from app import native_contract
 from app.config import Settings as ProductSettings
 from app.database import runtime_fingerprint
 from app.runtime_compatibility import api_fingerprint, background_fingerprint
-from sqlalchemy import event, text
+from sqlalchemy import event, select, text
 from sqlalchemy.engine import Connection, ExecutionContext
 from sqlalchemy.ext.asyncio import AsyncEngine
 from test_product_deployment import environment as environment_fixture
@@ -54,9 +54,9 @@ def test_execution_protocol_changes_all_native_contracts_but_preserves_legacy(
     assert config is not None
     settings = config.legacy_settings()
     legacy = settings.model_copy(update={"moyai_core": "legacy"})
-    assert native_contract.NATIVE_PROTOCOL_REVISION == 30
+    assert native_contract.NATIVE_PROTOCOL_REVISION == 31
     current, unchanged = fingerprints(settings), fingerprints(legacy)
-    monkeypatch.setattr(native_contract, "NATIVE_PROTOCOL_REVISION", 29)
+    monkeypatch.setattr(native_contract, "NATIVE_PROTOCOL_REVISION", 30)
     assert all(new != old for new, old in zip(current, fingerprints(settings), strict=True))
     assert fingerprints(legacy) == unchanged
 
@@ -90,7 +90,10 @@ async def test_execution_receipt_preserves_data_and_drain(
             auth_version=7, preferences='{"preserve":true}',
         ))
         await db.flush()
-        db.add(Session(id="retained-session", owner_id="retained", title="Retained", model="test"))
+        # A historical writer only sends the columns present in that release.
+        await db.execute(Session.__table__.insert().values(
+            id="retained-session", owner_id="retained", title="Retained", model="test",
+        ))
         await db.execute(text(
             "UPDATE moyai_product_drain_state SET generation=8,paused=false"
         ))
@@ -134,9 +137,11 @@ async def test_execution_receipt_preserves_data_and_drain(
     )
     async with product.database.sessions() as db:
         user = await db.get(User, "retained")
-        session = await db.get(Session, "retained-session")
+        session = (await db.execute(
+            select(Session.owner_id, Session.title).where(Session.id == "retained-session")
+        )).one()
         assert user is not None and user.auth_version == 7 and user.preferences == '{"preserve":true}'
-        assert session is not None and session.owner_id == user.id and session.title == "Retained"
+        assert tuple(session) == (user.id, "Retained")
         state = (await db.execute(text(
             "SELECT generation,paused,request_key FROM moyai_product_drain_state"
         ))).one()

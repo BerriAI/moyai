@@ -32,7 +32,7 @@ _PAYLOAD: dict[str, Rule] = {
     **dict.fromkeys(("id", "model", "created_at", "created", "x_litellm_response_cost"), True),
     "usage": _USAGE,
 }
-_ROOT: dict[str, Rule] = {**_PAYLOAD, "type": True, "response": _PAYLOAD, "choices": True}
+_ROOT: dict[str, Rule] = {**_PAYLOAD, "type": True, "response": _PAYLOAD, "message": _PAYLOAD, "choices": True}
 _STRING_SPECIAL = re.compile(r'["\\\x00-\x1f]')
 _TOKEN_END = re.compile(r"[\s,\]}:]")
 _NUMBER = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?\Z")

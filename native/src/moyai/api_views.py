@@ -20,6 +20,7 @@ from .bot_contracts import BotConversation, BotDefinition
 from .bot_creation_proposals import TOOL_NAME as BOT_CREATION_TOOL
 from .bot_creation_proposals import definition as bot_definition
 from .connection_attention_models import ConnectionAttentionView
+from .contracts import Harness
 from .gateway_config import GatewayConfig, GatewayDiscovery
 from .mcp_remote import RemoteMCPConfig
 from .preferences.general_preferences import GeneralPreferences
@@ -42,6 +43,7 @@ class Me(BaseModel):
     csrf: str
     models: list[str]
     default_model: str
+    harnesses: list[Harness]
     preferences: GeneralPreferences
     features: WorkspaceFeatures
 
@@ -113,6 +115,7 @@ class SessionSummary(ApiView):
     visibility: str
     surface: str
     model: str
+    harness: Harness | None = None
     status: str
     active_turn: str | None
     archived: bool
@@ -643,7 +646,7 @@ def session_view(session: Session) -> dict[str, Any]:
         "id": session.id, "title": plain_slack_title(session.title) if session.surface == "slack" else session.title, "owner_id": session.owner_id,
         "visibility": "restricted" if session.surface == "restricted_web" else session.visibility,
         "surface": "web" if session.surface == "restricted_web" else session.surface,
-        "model": session.model, "status": session.status,
+        "model": session.model, "harness": session.harness, "status": session.status,
         "active_turn": session.active_turn, "archived": session.archived, "deleted": session.deleted,
         "workspace": json.loads(session.workspace) if session.workspace else None,
         "save_warning": session.save_warning, "updated_at": session.updated_at,

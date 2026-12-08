@@ -9,8 +9,8 @@ import hashlib
 import re
 
 CORE_IDENTITY = "pydantic-v1"
-# Workers and brokers must agree on the admitted model payer.
-NATIVE_PROTOCOL_REVISION = 30
+# Workers must run a session's coding CLI and brokers must admit its Anthropic Messages requests.
+NATIVE_PROTOCOL_REVISION = 31
 FRAMEWORK_VERSIONS = {
     "pydantic-ai": "2.55.0",
     "pydantic-ai-harness": "0.55.0",

@@ -2,6 +2,9 @@
   "name": "moyai-workspace-tools",
   "private": true,
   "dependencies": {
-    "open-computer-use": "1.1.2"
+    "@anthropic-ai/claude-code": "2.1.339",
+    "@openai/codex": "0.174.0",
+    "open-computer-use": "1.1.2",
+    "opencode-ai": "1.19.6"
   }
 }

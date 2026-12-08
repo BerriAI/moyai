@@ -35,7 +35,7 @@ if TYPE_CHECKING:
     from .product_inference import ProductInferenceService
 
 MAX_ENVELOPE_BYTES = 64 * 1024
-ROUTES = {"responses", "responses/compact", "chat/completions"}
+ROUTES = {"responses", "responses/compact", "chat/completions", "messages"}
 SCOPE = TypeAdapter(RunScope)
 log = logging.getLogger(__name__)
 

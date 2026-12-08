@@ -65,6 +65,7 @@ from moyai.product_schema import (
     RECOVERY_RESULTS_SCHEMA_VERSION,
     RESPONSIBILITY_SCHEMA_VERSION,
     RESPONSIBILITY_WORKFLOW_SCHEMA_VERSION,
+    SESSION_HARNESS_SCHEMA_VERSION,
     SHARED_TOOL_OWNERSHIP_VERSION,
     SKILL_LEARNING_SCHEMA_VERSION,
     SLACK_APPS_SCHEMA_VERSION,
@@ -164,12 +165,12 @@ async def test_private_automation_expansion_preserves_existing_shared_turns_and_
         user = User(username="schedule-owner", display_name="Owner", password="synthetic")
         db.add(user)
         await db.flush()
-        session = Session(owner_id=user.id, model="test")
-        db.add(session)
-        await db.flush()
         # A historical writer only sends the columns present in that release.
+        session_id = await db.scalar(
+            Session.__table__.insert().values(owner_id=user.id, model="test").returning(Session.id),
+        )
         turn_id = await db.scalar(Turn.__table__.insert().values(
-            session_id=session.id, actor_id=user.id, request_key="before-private",
+            session_id=session_id, actor_id=user.id, request_key="before-private",
             request_fingerprint="a" * 64, prompt="Old shared schedule", model="test",
             workflow_id="old-shared-schedule",
         ).returning(Turn.id))
@@ -191,7 +192,7 @@ async def test_private_automation_expansion_preserves_existing_shared_turns_and_
     async with product.database.sessions() as db:
         provenance = await db.get(ProductAutomationTurn, turn_id)
         assert provenance.visibility is None and provenance.origin_turn_id == turn_id
-        context = await product.database.execution_context(db, await db.get(Session, session.id), turn_id=turn_id)
+        context = await product.database.execution_context(db, await db.get(Session, session_id), turn_id=turn_id)
         assert context.visibility == "shared" and context.surface == "automation"
     assert _manifest(_metadata(product.schema, version=PRIVATE_AUTOMATION_SCHEMA_VERSION)) == _manifest(
         application_metadata(product.schema, version=PRIVATE_AUTOMATION_SCHEMA_VERSION),
@@ -257,6 +258,7 @@ async def test_slack_web_expansion_preserves_existing_receipts(product_database)
     (GUEST_NAMESPACE_SCHEMA_VERSION, BILLING_POLICY_SCHEMA_VERSION),
     (BILLING_POLICY_SCHEMA_VERSION, WORKSPACE_FEATURES_SCHEMA_VERSION),
     (WORKSPACE_FEATURES_SCHEMA_VERSION, SHARED_TOOL_OWNERSHIP_VERSION),
+    (SHARED_TOOL_OWNERSHIP_VERSION, SESSION_HARNESS_SCHEMA_VERSION),
 ])
 async def test_latest_expansions_match_runtime_and_preserve_receipts(product_database, before, target):
     product = product_database
@@ -298,23 +300,25 @@ async def test_dot_sync_probe_preserves_legacy_discovery_rows_and_encrypted_plan
         user = User(username="probe-owner", display_name="Owner", password="synthetic")
         db.add(user)
         await db.flush()
-        session = Session(owner_id=user.id, model="test")
+        session_id = await db.scalar(
+            Session.__table__.insert().values(owner_id=user.id, model="test").returning(Session.id),
+        )
         binding = ProductAutomationBinding(
             id=uuid4().hex, owner_id=user.id, authority_version="a" * 64,
             source_revision=1, definition_digest="b" * 64,
         )
-        db.add_all([session, binding])
+        db.add(binding)
         await db.flush()
         for index in range(3):
             turn_id = await db.scalar(Turn.__table__.insert().values(
-                session_id=session.id, actor_id=user.id, request_key=f"legacy-probe-{index}",
+                session_id=session_id, actor_id=user.id, request_key=f"legacy-probe-{index}",
                 request_fingerprint="c" * 64, prompt="synthetic", model="test",
                 workflow_id=f"legacy-probe-{index}",
             ).returning(Turn.id))
             turn_ids.append(turn_id)
             db.add(DotAttentionTurn(
                 turn_id=turn_id, automation_id=binding.id, generation=1,
-                destination_session_id=session.id, grants_key="d" * 64,
+                destination_session_id=session_id, grants_key="d" * 64,
             ))
             await db.flush()
             if index < 2:

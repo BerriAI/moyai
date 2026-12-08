@@ -13,7 +13,7 @@ from pydantic import BaseModel, Field, PrivateAttr, model_validator
 from .bot_authority import BotExecutionAuthority, bot_grants_key, bot_memory_namespace
 from .guest_contracts import GuestBinding
 from .inbound_events import InboundEvent
-from .models import PayerMode
+from .models import Harness, PayerMode
 from .product_identity import ProductGrant
 
 
@@ -227,6 +227,8 @@ class PreparedTurn:
     checkpoint_waiting: bool = False
     # Recorded by preparation, never inferred from worker settings during replay.
     execution: Literal["central", "lambda_guest"] = "central"
+    # The session's coding CLI; None runs the built-in agent.
+    harness: Harness | None = None
 
 
 @dataclass
@@ -258,6 +260,7 @@ class NewSession(BaseModel):
     title: str = Field(default="New conversation", max_length=300)
     visibility: Literal["private", "shared", "restricted"] = "shared"
     model: str | None = None
+    harness: Harness | None = None
 
 
 class NewMessage(BaseModel):

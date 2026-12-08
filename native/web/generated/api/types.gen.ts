@@ -8726,6 +8726,10 @@ export type Me = {
     default_model: string;
     features: WorkspaceFeatures;
     /**
+     * Harnesses
+     */
+    harnesses: Array<'codex' | 'claude_code' | 'opencode'>;
+    /**
      * Models
      */
     models: Array<string>;
@@ -8958,6 +8962,10 @@ export type NewResponsibility = {
  * NewSession
  */
 export type NewSession = {
+    /**
+     * Harness
+     */
+    harness?: 'codex' | 'claude_code' | 'opencode' | null;
     /**
      * Model
      */
@@ -12838,6 +12846,10 @@ export type SessionDetailSession = {
      */
     folder: string;
     /**
+     * Harness
+     */
+    harness: 'codex' | 'claude_code' | 'opencode' | null;
+    /**
      * Id
      */
     id: string;
@@ -13080,6 +13092,10 @@ export type SessionListItem = {
      * Folder
      */
     folder: string;
+    /**
+     * Harness
+     */
+    harness: 'codex' | 'claude_code' | 'opencode' | null;
     /**
      * Id
      */
@@ -13404,6 +13420,10 @@ export type SessionSummary = {
      * Deleted
      */
     deleted: boolean;
+    /**
+     * Harness
+     */
+    harness: 'codex' | 'claude_code' | 'opencode' | null;
     /**
      * Id
      */
@@ -14134,6 +14154,10 @@ export type SwarmSession = {
      * Deleted
      */
     deleted: boolean;
+    /**
+     * Harness
+     */
+    harness: 'codex' | 'claude_code' | 'opencode' | null;
     /**
      * Id
      */

@@ -8,7 +8,7 @@ import logging
 import re
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, Literal, cast, get_args
 from urllib.parse import quote, urlsplit
 from uuid import UUID
 
@@ -64,7 +64,15 @@ from .api_views import (
 )
 from .computer import routes as computer_routes
 from .connection_policy import ConnectionPolicy
-from .contracts import ApprovalReply, EffectResolution, NewMessage, NewSession, QueuedEdit, SessionEdit
+from .contracts import (
+    ApprovalReply,
+    EffectResolution,
+    Harness,
+    NewMessage,
+    NewSession,
+    QueuedEdit,
+    SessionEdit,
+)
 from .debug_trace import debug_trace
 from .deferred_answers import answer_results
 from .failed_action_attempts import failed_action_attempt
@@ -540,6 +548,7 @@ def create_app(runtime: Runtime, *, run_dispatcher: bool = True) -> FastAPI:
             user=MeUser(id=user.id, name=user.display_name, role=user.role, individual=principal.individual),
             csrf=principal.csrf_token, models=runtime.settings.models,
             default_model=runtime.settings.default_model,
+            harnesses=list(get_args(Harness)) if runtime.settings.sandbox_provider == "modal" else [],
             preferences=await preferences_for_user(runtime.database, user),
         )
 
