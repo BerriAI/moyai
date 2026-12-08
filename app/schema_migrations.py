@@ -83,7 +83,7 @@ def migration_scope(settings, *, before_migrate=None):
     store = Store(settings.data_dir, default_model=settings.resolve_model(),
         database_url=settings.moyai_database_url, database_schema=settings.moyai_database_schema,
         database_initialize=settings.moyai_database_initialize, database_pool_size=1,
-        application_instance=True, runtime_role='standalone', schema_mode='migrate',
+        application_instance=True, runtime_role='all', schema_mode='migrate',
         migration_guard=before_migrate)
     try:
         initialize_components(store)

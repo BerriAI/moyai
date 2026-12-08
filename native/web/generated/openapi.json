@@ -8303,7 +8303,7 @@
                 "type": "null"
               }
             ],
-            "description": "Exact sign-in email in a product organization, or sign-in name in standalone mode.",
+            "description": "Exact sign-in email, or the username of a username account.",
             "title": "Username"
           }
         },

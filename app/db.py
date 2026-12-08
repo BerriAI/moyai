@@ -90,14 +90,14 @@ class Store:
                              'created_at', 'updated_at', 'active_message_id',
                              'deletion_requested_at', 'deleted_at', 'pending_result', 'private_owner_id')
 
-    def __init__(self, directory: Path, default_model: str = '', *, auto_link_identities=False, max_pending_runs=1000, object_storage=None, database_url='', database_schema='moyai', database_initialize=False, application_instance=False, database_pool_size=8, runtime_role='standalone', runtime_settings=None, schema_mode='auto', migration_guard=None):
+    def __init__(self, directory: Path, default_model: str = '', *, auto_link_identities=False, max_pending_runs=1000, object_storage=None, database_url='', database_schema='moyai', database_initialize=False, application_instance=False, database_pool_size=8, runtime_role='all', runtime_settings=None, schema_mode='auto', migration_guard=None):
         if schema_mode not in {'auto', 'verify', 'migrate'}:
             raise ValueError('Unknown schema mode.')
         if schema_mode != 'auto' and not database_url:
             raise ValueError('Explicit schema modes require PostgreSQL.')
         if migration_guard is not None and (not database_url or not callable(migration_guard)
-                or schema_mode != 'migrate' or not application_instance or runtime_role != 'standalone'):
-            raise ValueError('Migration guards require exclusive standalone PostgreSQL migration ownership.')
+                or schema_mode != 'migrate' or not application_instance or runtime_role != 'all'):
+            raise ValueError('Migration guards require exclusive single-process PostgreSQL migration ownership.')
         self.schema_updates = schema_mode != 'verify'
         self.auto_link_identities = auto_link_identities
         self.max_pending_runs = max_pending_runs

@@ -87,7 +87,7 @@ def create_application(
 
     runtime = _runtime(config)
     lifecycle = (
-        ProductRoleLifecycle(runtime) if config.role != "standalone" else None
+        ProductRoleLifecycle(runtime) if config.role != "all" else None
     )
     app = create_app(runtime, run_dispatcher=plan.run_dispatcher and lifecycle is None)
     app.state.product_lifecycle = lifecycle

@@ -85,7 +85,7 @@ class ProductResources:
                 object_storage=self.objects, database_url=settings.moyai_database_url,
                 database_schema=settings.moyai_database_schema, schema_mode="verify",
                 database_pool_size=settings.moyai_database_pool_size,
-                application_instance=settings.moyai_runtime_role != "standalone",
+                application_instance=settings.moyai_runtime_role != "all",
                 runtime_role=settings.moyai_runtime_role, runtime_settings=settings,
             )
         await source_io(construct)
@@ -93,7 +93,7 @@ class ProductResources:
 
     async def admit_role(self) -> ProductRoleAuthority | None:
         """Publish/join the canonical contract only after both schemas verify."""
-        if self.settings.moyai_runtime_role == "standalone":
+        if self.settings.moyai_runtime_role == "all":
             return None  # Explicit local preview; never a distributed deployment.
         if self.store is None:
             raise RuntimeError("Product resources have not started.")

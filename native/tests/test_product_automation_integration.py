@@ -30,7 +30,7 @@ async def test_existing_runtime_constructs_one_canonical_automation_service(auto
     environment.update(
         MOYAI_DATABASE_URL=ctx.product.settings.database_url,
         MOYAI_NATIVE_SCHEMA=ctx.product.schema,
-        MOYAI_PRODUCT_LOCAL_REHEARSAL="true", MOYAI_RUNTIME_ROLE="standalone",
+        MOYAI_PRODUCT_LOCAL_REHEARSAL="true", MOYAI_RUNTIME_ROLE="all",
         MOYAI_COORDINATOR_HANDOFF="false", MOYAI_SEPARATE_BROKER="false",
     )
     runtime = Runtime(Settings(_env_file=None), product_config=configured(environment))

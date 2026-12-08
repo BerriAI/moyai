@@ -544,7 +544,7 @@ async def test_split_provision_retains_canonical_scope_through_receipt(install_e
     @contextmanager
     def migrate(settings, **kwargs):
         assert not settings.moyai_database_initialize
-        assert settings.moyai_runtime_role == "standalone"
+        assert settings.moyai_runtime_role == "all"
         assert settings.encryption_key == values["ENCRYPTION_KEY"]
         events.append("locked")
         try:
