@@ -191,7 +191,7 @@ async def save_account(
             elif encoded is not None or (enabled is not None and enabled != row.enabled):
                 row.password, row.enabled = encoded or row.password, row.enabled if enabled is None else enabled
                 row.auth_version += 1
-                # The same stop an edit makes in a single-container installation: no work continues unattended.
+                # A changed password or a disabled account stops the person's work: nothing continues unattended.
                 await db.execute(update(Turn).where(
                     Turn.actor_id == identity,
                     Turn.status.in_(["queued", "starting", "running", "waiting", "steering", "signal_sent", "accepted"]),

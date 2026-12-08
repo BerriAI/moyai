@@ -107,8 +107,8 @@ Activity identities, ordering and historical snapshot formats remain compatible.
 
 ## Backend feature ownership
 
-`moyai.preferences` owns user-facing Settings, its wire and persistence models,
-composer defaults and standalone automation integration. Root `settings.py`
+`moyai.preferences` owns user-facing Settings, its wire and persistence models
+and composer defaults. Root `settings.py`
 continues to own process configuration. `moyai.reporting` owns analytics and
 timing projections; `moyai.billing` owns canonical accounting and ledger
 maintenance. Their package initializers perform no imports or I/O, and callers
@@ -140,9 +140,10 @@ separate explicitly provisioned schema, key, object prefix and Temporal queue.
 Historical records and original objects remain readable. Old workflow histories
 stay on their original queues; they are not rewritten into native executions.
 
-A local trial has its own SQLite accounts and data, plus a local Temporal server.
-That configuration exists for first use and development. It cannot accidentally
-bootstrap replacement users inside an existing product installation.
+Development from source uses the same roles and storage: `moyai dev` runs every
+role in one process against a local PostgreSQL database and S3-compatible store,
+with a Temporal development server. That configuration exists for development
+only; a deployment refuses to start with it.
 
 The frontend is `native/web`, using `frontend/components/ui` and `frontend/theme.css`.
 Its generated build is served from `native/src/moyai/static`. The wheel includes

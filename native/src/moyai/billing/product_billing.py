@@ -5,10 +5,9 @@ identity mappings and configuration epochs. This module never creates users,
 runs or tables, settles receipts, schedules recovery, or calls a provider.
 
 Packaging boundary: LegacyBillingRules.from_product loads the existing pure
-helpers only in explicit product mode (repository root + product dependencies).
+helpers from the product source tree (repository root + product dependencies).
 It does not initialize Store, Spend, Settings, providers, or legacy execution.
-The standalone native wheel can instead inject those functions. Extract them
-into a shared product package before removing the product source tree.
+Extract them into a shared product package before removing the product source tree.
 Keep ``app.spend_recovery.receipt`` validation and InfrastructureCosts.report's
 monthly override/proration with their existing owners. Infrastructure rows below
 are source records, NOT additive report costs. PR adapters consume explicit actor
