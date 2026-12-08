@@ -594,18 +594,41 @@ function SkillLearningControls() {
   </section>
 }
 
-const skillFields = (scopes: Option[] | null): Field[] => [
+const skillFields = (scopes: Option[] | null, files: string[]): Field[] => [
   { name: "name", label: "Name", required: true, maxLength: 64, pattern: "[a-z0-9]+(-[a-z0-9]+)*", hint: "Lowercase letters, numbers and hyphens. You invoke it as /name in a chat." },
   { name: "description", label: "Description", required: true, maxLength: 1024, hint: "When Moyai should use this skill." },
   { name: "instructions", label: "Instructions", type: "textarea", required: true, maxLength: 65536 },
   ...(scopes ? [{ name: "scope", label: "Who can use it", type: "select" as const, options: scopes }] : []),
+  ...files.flatMap(path => [
+    { name: `file:${path}`, label: `Supporting file ${path}`, type: "textarea" as const },
+    { name: `remove:${path}`, label: `Remove ${path}`, type: "checkbox" as const },
+  ]),
+  { name: "new_path", label: "Add a supporting file", hint: "A relative path such as references/checklist.md. Leave blank to add none." },
+  { name: "new_content", label: "New file content", type: "textarea" },
 ]
+/** The files a save sends: every kept file with its edited text, plus the new one. Undefined leaves a skill's files as they are. */
+export function skillFiles(values: FormValues, files: string[]): Record<string, string> | undefined {
+  const added = String(values.new_path ?? "").trim()
+  if (!files.length && !added) return undefined
+  const kept = files.filter(path => values[`remove:${path}`] !== true).map(path => [path, String(values[`file:${path}`] ?? "")])
+  return Object.fromEntries(added ? [...kept, [added, String(values.new_content ?? "")]] : kept)
+}
 
 function ProductSkillsPage({ user }: { user: SettingsUser }) {
   // Personal skills belong to an individual sign-in; organization skills to an administrator.
   const scopes: Option[] = [...(user.individual !== false ? [{ value: "personal", label: "Only me" }] : []), ...(user.role === "admin" ? [{ value: "organization", label: "Everyone in the workspace" }] : [])]
   const manages = (skill: ProductSkillSummary) => scopes.some(option => option.value === skill.scope)
-  const [editor, setEditor] = useState<"new" | ProductSkillDetail | null>(null), [remove, setRemove] = useState<ProductSkillSummary | null>(null)
+  const [editor, setEditor] = useState<"new" | ProductSkillDetail & { contents: Record<string, string> } | null>(null), [remove, setRemove] = useState<ProductSkillSummary | null>(null)
+  const edit = async (skill: ProductSkillSummary) => {
+    const { data: detail } = await getProductSkill({ path: { skill_id: skill.id } })
+    const contents: Record<string, string> = {}
+    for (const file of detail.files) {
+      const response = await fetch(productSkillFileUrl(detail.id, file.path, detail.revision) ?? "", { credentials: "same-origin" })
+      if (!response.ok) throw new Error("A supporting file could not be loaded.")
+      contents[file.path] = await response.text()
+    }
+    setEditor({ ...detail, contents })
+  }
   const gateway = useResource("/skills?gateway", signal => listInvocableSkills({ query: { limit: 100 }, signal }).then(({ data }) => data.skills.filter(skill => skill.reference.startsWith("gateway-"))))
   const [archived, setArchived] = useState(false), [search, setSearch] = useState(""), [scope, setScope] = useState("all")
   const [pages, setPages] = useState(1), [revision, setRevision] = useState(0)
@@ -646,15 +669,16 @@ function ProductSkillsPage({ user }: { user: SettingsUser }) {
         action={scopes.length > 0 && <Button onClick={() => setEditor("new")}><Plus />New skill</Button>} />
       <label className="check-label"><Checkbox checked={archived} onCheckedChange={value => { setArchived(value === true); setPages(1); setSelected(null) }} />Include archived skills</label>
       {rows.length + hub.length ? <ProductSkillRows skills={rows} gateway={hub} onView={setSelected} manages={manages} onDelete={setRemove}
-        onEdit={skill => void getProductSkill({ path: { skill_id: skill.id } }).then(({ data: detail }) => setEditor(detail), resource.refresh)} />
+        onEdit={skill => void edit(skill).catch(resource.refresh)} />
         : <Empty filtered={Boolean(search) || scope !== "all"} noun="skills" onClear={() => { setSearch(""); setScope("all") }} />}
       {data.has_more && <><p className="ns-muted">More saved skills are available. Search filters the loaded records.</p><Button variant="outline" disabled={resource.loading} onClick={() => setPages(value => value + 1)}>Load more skills</Button></>}
       {selected && <ProductSkillDialog skill={selected} onClose={() => setSelected(null)} />}
       {editor && <Editor title={editor === "new" ? "New skill" : `Edit ${editor.name}`} description="Reusable instructions you choose with / in a chat."
-        fields={skillFields(editor === "new" ? scopes : null)}
-        initial={editor === "new" ? { name: "", description: "", instructions: "", scope: scopes[0].value } : { name: editor.name, description: editor.description, instructions: editor.instructions }}
+        fields={skillFields(editor === "new" ? scopes : null, editor === "new" ? [] : Object.keys(editor.contents))}
+        initial={editor === "new" ? { name: "", description: "", instructions: "", scope: scopes[0].value }
+          : { name: editor.name, description: editor.description, instructions: editor.instructions, ...Object.fromEntries(Object.entries(editor.contents).map(([path, text]) => [`file:${path}`, text])) }}
         onClose={() => setEditor(null)} onSave={async values => {
-          const content = { name: String(values.name), description: String(values.description), instructions: String(values.instructions) }
+          const content = { name: String(values.name), description: String(values.description), instructions: String(values.instructions), supporting_files: skillFiles(values, editor === "new" ? [] : Object.keys(editor.contents)) }
           if (editor === "new") await createProductSkill({ body: { ...content, scope: values.scope === "organization" ? "organization" : "personal" } })
           else await updateProductSkill({ body: { ...content, skill_id: editor.id, revision: editor.revision, archived: false } })
           resource.refresh()

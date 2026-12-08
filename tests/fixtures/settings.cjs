@@ -178,11 +178,13 @@ async function settingsFixture() {
       }
       if(url.pathname.startsWith('/api/product/skills')){
         const skills=state.productSkills||(state.productSkills=[]),current=skills.find(row=>url.pathname.endsWith('/'+row.id)||row.id===body?.skill_id);
+        const file=url.pathname.match(/^\/api\/product\/skills\/([^/]+)\/files\/(.+)$/);
+        if(file){res.writeHead(200,{'Content-Type':'text/plain'});return res.end(skills.find(row=>row.id===file[1]).supporting_files[decodeURIComponent(file[2])]);}
         if(req.method==='POST')skills.push({id:'a'.repeat(31)+skills.length,revision:1,archived:false,icon:'auto',created_at:'2026-12-07T00:00:00Z',updated_at:'2026-12-07T00:00:00Z',
           reference:(body.scope==='organization'?'org:':'personal:')+body.name,can_manage:false,source:'canonical',...body});
-        else if(req.method==='PUT')Object.assign(current,body,{revision:current.revision+1,archived:false});
+        else if(req.method==='PUT')Object.assign(current,body,{supporting_files:body.supporting_files??current.supporting_files,revision:current.revision+1,archived:false});
         else if(req.method==='DELETE')Object.assign(current,{revision:current.revision+1,archived:true});
-        else if(current)return json({...current,files:[],capabilities:{read:true},note:''});
+        else if(current)return json({...current,files:Object.entries(current.supporting_files||{}).map(([path,text])=>({path,size:text.length,characters:text.length,sha256:'0'.repeat(64)})),capabilities:{read:true},note:''});
         else return json({source:'canonical',capabilities:{read:true},note:'Internal migration note',has_more:false,next_offset:null,
           skills:skills.filter(row=>url.searchParams.get('archived')==='true'||!row.archived)});
         return json({id:(current||skills.at(-1)).id,revision:(current||skills.at(-1)).revision,archived:(current||skills.at(-1)).archived,source:'canonical'});

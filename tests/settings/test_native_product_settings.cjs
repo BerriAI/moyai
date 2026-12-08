@@ -188,3 +188,11 @@ test('UI note/credential payloads validate against canonical and native-root Pyt
   const result=spawnSync(python,['-c','import json,sys; from app.memory import Note; from moyai.product_secrets import ProductSaveSecret,ProductUpdateSecret; v=json.load(sys.stdin); Note.model_validate(v["note"]); ProductSaveSecret.model_validate(v["create"]); ProductUpdateSecret.model_validate(v["update"]); print("validated")'],{cwd:root,input:JSON.stringify(payload),encoding:'utf8'});
   assert.equal(result.status,0,result.stderr);assert.equal(result.stdout.trim(),'validated');
 });
+
+test('skill saves send every kept file, the edit, and one new file; nothing when there are none',()=>{
+  assert.equal(ui.skillFiles({},[]),undefined);
+  assert.deepEqual(ui.skillFiles({new_path:' notes.md ',new_content:'New'},[]),{'notes.md':'New'});
+  const values={'file:a.md':'Edited','file:b.md':'Dropped','remove:b.md':true,new_path:'',new_content:'ignored'};
+  assert.deepEqual(ui.skillFiles(values,['a.md','b.md']),{'a.md':'Edited'});
+  assert.deepEqual(ui.skillFiles({'file:a.md':'Only','remove:a.md':true},['a.md']),{});
+});
