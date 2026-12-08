@@ -6248,6 +6248,36 @@ export type ContinuationRequest = {
 };
 
 /**
+ * CreateSkill
+ */
+export type CreateSkill = {
+    /**
+     * Description
+     */
+    description: string;
+    /**
+     * Instructions
+     */
+    instructions: string;
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * Scope
+     */
+    scope?: 'personal' | 'organization';
+    /**
+     * Supporting Files
+     *
+     * Relative paths to UTF-8 text. Omit to retain existing files; {} removes them.
+     */
+    supporting_files?: {
+        [key: string]: string;
+    } | null;
+};
+
+/**
  * CredentialAccessInputField
  */
 export type CredentialAccessInputField = {
@@ -11346,6 +11376,28 @@ export type ProductSkillSummary = {
 };
 
 /**
+ * ProductSkillWrite
+ */
+export type ProductSkillWrite = {
+    /**
+     * Archived
+     */
+    archived: boolean;
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Revision
+     */
+    revision: number;
+    /**
+     * Source
+     */
+    source: 'canonical';
+};
+
+/**
  * ProductUpdateSecret
  */
 export type ProductUpdateSecret = {
@@ -15030,6 +15082,46 @@ export type TurnWorkProgress = {
      * Tools Limited
      */
     tools_limited: boolean | null;
+};
+
+/**
+ * UpdateSkill
+ */
+export type UpdateSkill = {
+    /**
+     * Archived
+     */
+    archived?: boolean;
+    /**
+     * Description
+     */
+    description: string;
+    /**
+     * Instructions
+     */
+    instructions: string;
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * Revision
+     *
+     * Current revision returned by skill_read.
+     */
+    revision: number;
+    /**
+     * Skill Id
+     */
+    skill_id: string;
+    /**
+     * Supporting Files
+     *
+     * Relative paths to UTF-8 text. Omit to retain existing files; {} removes them.
+     */
+    supporting_files?: {
+        [key: string]: string;
+    } | null;
 };
 
 /**
@@ -21540,6 +21632,91 @@ export type ListProductSkillsResponses = {
 };
 
 export type ListProductSkillsResponse = ListProductSkillsResponses[keyof ListProductSkillsResponses];
+
+export type CreateProductSkillData = {
+    body: CreateSkill;
+    path?: never;
+    query?: never;
+    url: '/api/product/skills';
+};
+
+export type CreateProductSkillErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type CreateProductSkillError = CreateProductSkillErrors[keyof CreateProductSkillErrors];
+
+export type CreateProductSkillResponses = {
+    /**
+     * Successful Response
+     */
+    201: ProductSkillWrite;
+};
+
+export type CreateProductSkillResponse = CreateProductSkillResponses[keyof CreateProductSkillResponses];
+
+export type UpdateProductSkillData = {
+    body: UpdateSkill;
+    path?: never;
+    query?: never;
+    url: '/api/product/skills';
+};
+
+export type UpdateProductSkillErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type UpdateProductSkillError = UpdateProductSkillErrors[keyof UpdateProductSkillErrors];
+
+export type UpdateProductSkillResponses = {
+    /**
+     * Successful Response
+     */
+    200: ProductSkillWrite;
+};
+
+export type UpdateProductSkillResponse = UpdateProductSkillResponses[keyof UpdateProductSkillResponses];
+
+export type DeleteProductSkillData = {
+    body?: never;
+    path: {
+        /**
+         * Skill Id
+         */
+        skill_id: string;
+    };
+    query: {
+        /**
+         * Revision
+         */
+        revision: number;
+    };
+    url: '/api/product/skills/{skill_id}';
+};
+
+export type DeleteProductSkillErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type DeleteProductSkillError = DeleteProductSkillErrors[keyof DeleteProductSkillErrors];
+
+export type DeleteProductSkillResponses = {
+    /**
+     * Successful Response
+     */
+    200: ProductSkillWrite;
+};
+
+export type DeleteProductSkillResponse = DeleteProductSkillResponses[keyof DeleteProductSkillResponses];
 
 export type GetProductSkillData = {
     body?: never;

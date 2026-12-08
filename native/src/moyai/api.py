@@ -382,6 +382,11 @@ def create_app(runtime: Runtime, *, run_dispatcher: bool = True) -> FastAPI:
         from .dot_calendar_watch import routes as calendar_watch_routes
         from .dot_gmail_watch import routes as gmail_watch_routes
         app.include_router(product_automation_routes(runtime.product_automations), dependencies=[feature_guard("automations")])
+        from .product_skill_tools import ProductSkillTools
+        from .product_skill_tools import routes as product_skill_write_routes
+        app.include_router(product_skill_write_routes(
+            ProductSkillTools(runtime.product_skill_catalog, runtime.product_automations),
+        ))
         app.include_router(calendar_watch_routes(runtime.product_automations))
         app.include_router(gmail_watch_routes(runtime.product_automations))
     from .product_routes import routes as product_routes

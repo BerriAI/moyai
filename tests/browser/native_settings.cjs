@@ -107,6 +107,36 @@ test('Other settings keep useful guidance without internal migration banners',as
   }
 });
 
+test('Skills lists gateway skills beside your own, and your own can be added, edited and deleted',async t=>{
+  fixture.reset();
+  fixture.state.gatewaySkills=[{id:'hub:sql-review',name:'sql-review',description:'Review a query.',scope:'Team gateway',reference:'gateway-hub:sql-review',icon:'sparkles'}];
+  const page=await open(t,'skills');
+  const hub=page.locator('.ns-record',{hasText:'sql-review'});await hub.waitFor();
+  assert.match(await hub.innerText(),/Gateway[\s\S]*From Team gateway · Managed in LiteLLM/);
+  assert.equal(await hub.getByRole('button').count(),0);
+  await page.getByRole('button',{name:'New skill',exact:true}).click();
+  let dialog=page.getByRole('dialog',{name:'New skill',exact:true});
+  await dialog.getByLabel('Name',{exact:true}).fill('release-notes');
+  await dialog.getByLabel('Description',{exact:true}).fill('Write release notes.');
+  await dialog.getByLabel('Instructions',{exact:true}).fill('List the changes.');
+  await dialog.getByRole('button',{name:'Save',exact:true}).click();await dialog.waitFor({state:'hidden'});
+  const own=page.locator('.ns-record',{hasText:'release-notes'});await own.waitFor();
+  const writes=()=>fixture.state.requests.filter(r=>r.path.startsWith('/api/product/skills')&&r.method!=='GET');
+  assert.deepEqual(writes()[0].body,{name:'release-notes',description:'Write release notes.',instructions:'List the changes.',scope:'personal'});
+  await own.getByRole('button',{name:'Edit release-notes',exact:true}).click();
+  dialog=page.getByRole('dialog',{name:'Edit release-notes',exact:true});
+  assert.equal(await dialog.getByLabel('Instructions',{exact:true}).inputValue(),'List the changes.');
+  await dialog.getByLabel('Instructions',{exact:true}).fill('List the changes and the tests.');
+  await dialog.getByRole('button',{name:'Save',exact:true}).click();await dialog.waitFor({state:'hidden'});
+  assert.equal(writes()[1].method,'PUT');assert.equal(writes()[1].body.revision,1);assert.equal(writes()[1].body.instructions,'List the changes and the tests.');
+  await own.getByRole('button',{name:'Delete release-notes',exact:true}).click();
+  await page.getByRole('dialog',{name:'Delete release-notes?',exact:true}).getByRole('button',{name:'Delete',exact:true}).click();
+  await own.waitFor({state:'detached'});
+  assert.equal(writes()[2].method,'DELETE');
+  await page.getByRole('combobox',{name:'Skill scope',exact:true}).click();await page.getByRole('option',{name:'Gateway',exact:true}).click();
+  assert.equal(await page.locator('.ns-records .ns-record').count(),1);
+});
+
 for(const theme of ['dark','light'])for(const width of [1440,768,320])test(`Skill learning controls preserve scope and revision at ${width}px in ${theme}`,async t=>{
   fixture.reset();const page=await open(t,'skills',width,theme);
   const personal=page.getByRole('checkbox',{name:'Learn personal skills',exact:true});
