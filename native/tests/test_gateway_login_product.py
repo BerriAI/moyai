@@ -278,3 +278,67 @@ async def test_failed_warmup_retries_and_pool_discards_gateway_cookies(product):
     async with browser() as client:
         assert (await sign_in(client, gateway)).headers["location"] == "/"
     assert paths == ["/.well-known/litellm-cli-auth", "/.well-known/litellm-cli-auth", "/register", "/token"]
+
+
+async def test_a_gateway_sign_in_lists_its_mcp_tools_in_settings(product, monkeypatch):
+    from moyai.gateway import GatewayClient
+
+    _, gateway, browser = product
+    calls = []
+
+    async def request(self, method, path, **kwargs):
+        calls.append((method, path))
+        return httpx.Response(200, json={"tools": [
+            {"name": "search_issues", "description": "Find issues.", "inputSchema": {}},
+            {"name": "create_issue", "inputSchema": {}},
+        ]})
+
+    monkeypatch.setattr(GatewayClient, "request", request)
+    async with browser() as alice:
+        await sign_in(alice, gateway)
+        connection, = (await alice.get("/api/connections")).json()
+        alice.headers["X-CSRF-Token"] = (await alice.get("/api/me")).json()["csrf"]
+        checked = await alice.post(f"/api/connections/{connection['id']}/check")
+    assert checked.status_code == 200, checked.text
+    assert checked.json() == {"tool_count": 2, "tools": [
+        {"name": "search_issues", "description": "Find issues."}, {"name": "create_issue", "description": None},
+    ]}
+    assert calls == [("GET", "/mcp-rest/tools/list")]
+
+
+async def test_a_gateway_key_connection_lists_its_mcp_tools_in_settings(product, monkeypatch):
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+
+    from moyai.gateway import GatewayClient
+    from moyai.gateway_config import GatewayCapability, GatewayDiscovery
+
+    _, gateway, browser = product
+    listed = []
+
+    async def discover(self):
+        return GatewayDiscovery(skills=GatewayCapability(status="disabled"), mcp=GatewayCapability(status="ready", count=1))
+
+    @asynccontextmanager
+    async def toolset(endpoint, credential, *_args, **_kwargs):
+        listed.append((endpoint.url, credential))
+
+        async def list_tools():
+            return [SimpleNamespace(name="search_issues", description="Find issues. key=sk-personal", annotations=None)]
+        yield SimpleNamespace(list_tools=list_tools)
+
+    monkeypatch.setattr(GatewayClient, "discover", discover)
+    monkeypatch.setattr("moyai.api.remote_mcp_toolset", toolset)
+    async with browser() as alice:
+        await sign_in(alice, gateway)
+        alice.headers["X-CSRF-Token"] = (await alice.get("/api/me")).json()["csrf"]
+        created = await alice.post("/api/connections", json={
+            "name": "Key gateway", "kind": "litellm", "credential": "sk-personal", "read_only": False,
+            "policy": {"gateway": {"url": "https://keys.example.com/v1", "skills": False}},
+        })
+        assert created.status_code == 200, created.text
+        checked = await alice.post(f"/api/connections/{created.json()['id']}/check")
+    assert checked.status_code == 200, checked.text
+    assert listed == [("https://keys.example.com/mcp", "sk-personal")]
+    assert "sk-personal" not in checked.text
+    assert [tool["name"] for tool in checked.json()["tools"]] == ["search_issues"]

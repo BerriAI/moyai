@@ -286,16 +286,14 @@ def create_app(runtime: Runtime, *, run_dispatcher: bool = True) -> FastAPI:
     async def check_connection(
         connection_id: UUID, request: Request, user: User = Depends(actor),
     ) -> ConnectionCheck:
-        identity = str(connection_id)
+        identity, kinds = str(connection_id), frozenset({"mcp", "litellm"})
         async with runtime.database.sessions() as db:
             row = await db.get(Connection, identity)
             if row is None or (row.owner_id != user.id and not row.shared):
                 raise HTTPException(404, "Connection not found.")
-            if row.kind != "mcp":
-                raise HTTPException(422, "Only remote MCP connections support this check.")
-            grant = (await runtime.database.native_grants(
-                db, user.id, [identity], kinds=frozenset({"mcp"}),
-            ))[0]
+            if row.kind not in kinds:
+                raise HTTPException(422, "Only MCP and LiteLLM Gateway connections support this check.")
+            grant = (await runtime.database.native_grants(db, user.id, [identity], kinds=kinds))[0]
 
         async def authorize() -> None:
             await runtime.product_identity.require_request_current(request)
@@ -303,34 +301,40 @@ def create_app(runtime: Runtime, *, run_dispatcher: bool = True) -> FastAPI:
             if current_user.auth_version != user.auth_version or current_user.role != user.role:
                 raise HTTPException(401, "Your account changed. Sign in again before checking the connection.")
             async with runtime.database.sessions() as db:
-                current = await runtime.database.native_grants(
-                    db, user.id, [identity], kinds=frozenset({"mcp"}),
-                )
-                if current != [grant]:
+                if await runtime.database.native_grants(db, user.id, [identity], kinds=kinds) != [grant]:
                     raise HTTPException(409, "The connection changed while checking. Try again.")
 
         try:
             policy = ConnectionPolicy.model_validate(grant.policy)
-            if policy.mcp is None or policy.product is not None:
+            # A gateway is checked at the same MCP endpoint its tools are served from.
+            endpoint = policy.mcp or (policy.gateway.endpoint_config("/mcp") if policy.gateway and policy.gateway.mcp else None)
+            if endpoint is None or policy.product is not None:
                 raise ValueError("Invalid remote MCP configuration.")
-            credential = runtime.security.unseal(grant.credential).decode()
-            async with remote_mcp_toolset(
-                policy.mcp, credential, runtime.settings.mcp_allowed_origins,
-                identity=f"connection_check_{identity}", authorize=authorize,
-            ) as toolset:
-                tools = await toolset.list_tools()
-            preview = [
-                ConnectionToolPreview(
-                    name=str(redact(tool.name, [credential])),
-                    description=str(redact(tool.description, [credential])) if tool.description is not None else None,
-                )
-                for tool in tools if policy.allows(tool.name) and (
-                    not grant.read_only or (
-                        tool.annotations is not None
-                        and tool.annotations.model_dump(by_alias=True).get("readOnlyHint") is True
+            if policy.gateway_login:
+                from .gateway import gateway_client
+                from .gateway_tools import mcp_tool_previews
+                preview = [ConnectionToolPreview(name=name, description=description) for name, description in (
+                    await mcp_tool_previews(gateway_client(runtime.database, grant, authorize, actor_id=user.id))
+                )]
+            else:
+                credential = runtime.security.unseal(grant.credential).decode()
+                async with remote_mcp_toolset(
+                    endpoint, credential, runtime.settings.mcp_allowed_origins,
+                    identity=f"connection_check_{identity}", authorize=authorize,
+                ) as toolset:
+                    tools = await toolset.list_tools()
+                preview = [
+                    ConnectionToolPreview(
+                        name=str(redact(tool.name, [credential])),
+                        description=str(redact(tool.description, [credential])) if tool.description is not None else None,
                     )
-                )
-            ]
+                    for tool in tools if policy.allows(tool.name) and (
+                        not grant.read_only or (
+                            tool.annotations is not None
+                            and tool.annotations.model_dump(by_alias=True).get("readOnlyHint") is True
+                        )
+                    )
+                ]
         except Exception:  # noqa: BLE001 - remote errors may contain credentials or provider payloads
             # SDKs can wrap an authorization failure. Resolve its current,
             # trusted status without exposing any provider exception content.

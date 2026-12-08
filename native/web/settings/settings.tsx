@@ -1106,18 +1106,20 @@ function ConnectionsPage({ user, kind, dotAttention = false }: { user: SettingsU
   const canManage = (row: Connection) => !row.policy.gateway_login && user.individual !== false && row.owner_id === user.id && (!row.shared || user.role === "admin")
   const connectionBody = (row: Connection) => connectionInput({ name: row.name, kind: row.kind, credential: "", url: row.policy.gateway?.url ?? row.policy.mcp?.url ?? "", shared: row.shared, read_only: row.read_only, enabled: row.enabled, gateway_skills: row.policy.gateway?.skills ?? true, gateway_mcp: row.policy.gateway?.mcp ?? true }, row.policy, row)
   return <LoadState resource={resource}>{data => {
-    const rows = data.filter(row => !row.policy.oauth && row.kind === kind && contains(search, row.name, row.kind, row.policy.mcp?.url, row.policy.gateway?.url))
+    // The MCP list also shows each gateway that serves MCP tools, beside the servers added by hand.
+    const rows = data.filter(row => !row.policy.oauth && (row.kind === kind || mcpOnly && row.kind === "litellm" && row.enabled && row.policy.gateway?.mcp) && contains(search, row.name, row.kind, row.policy.mcp?.url, row.policy.gateway?.url))
     return <><p className="ns-muted">Choose default connections in <a className="ns-link" href="#settings/general">General preferences</a>.</p>
       {user.individual === false && <p className="ns-help">Sign in with your individual work account to add or edit connections.</p>}
       <Toolbar search={search} setSearch={setSearch} count={rows.length} resource={resource}
         action={<Button disabled={user.individual === false || gatewayDefaultsLoading} aria-busy={gatewayDefaultsLoading} onClick={() => setEditor("new")}><Plus />{mcpOnly ? "Add MCP connection" : "Connect LiteLLM Gateway"}</Button>} />
       {mutation.error && <p className="ns-error" role="alert">{mutation.error}</p>}
       {rows.length ? <div className="ns-records">{rows.map(row => <article className="ns-record" key={row.id}><Link2 className="ns-record-icon" aria-hidden="true" />
-        <div className="ns-record-copy"><div className="ns-record-title"><h2>{row.name}</h2><span className="ns-badge">{row.shared ? "Shared" : "Personal"}</span></div>
+        <div className="ns-record-copy"><div className="ns-record-title"><h2>{row.name}</h2><span className="ns-badge">{row.kind !== kind ? "Gateway" : row.shared ? "Shared" : "Personal"}</span></div>
           <p>{connectionServices.find(service => service.value === row.kind)?.label ?? row.kind} · {row.enabled ? row.read_only ? "Read only" : row.policy?.require_approval === false ? "Can make changes" : "Changes require approval" : "Disabled"}</p>
           {row.kind === "mcp" && row.policy.mcp && <p className="ns-connection-url"><code>{row.policy.mcp.url}</code></p>}
-          {row.kind === "litellm" && row.policy.gateway && <>
-            <p className="ns-connection-url"><code>{row.policy.gateway.url}</code></p>
+          {row.kind === "litellm" && row.policy.gateway && <p className="ns-connection-url"><code>{row.policy.gateway.url}</code></p>}
+          {row.kind !== kind && <p className="ns-help">MCP tools from your gateway. Manage the gateway under LiteLLM gateways.</p>}
+          {row.kind === kind && row.kind === "litellm" && row.policy.gateway && <>
             {row.policy.gateway_login ? <p>Connected through your Gateway login. Private chats can use the MCP tools, skills and A2A agents available to your selected team.</p> : <dl className="ns-gateway-capabilities">{(["skills", "mcp"] as const).map(capability => {
               const result = row.policy.gateway_discovery?.[capability]
               const status = !row.enabled || !row.policy.gateway?.[capability] ? "disabled" : result?.status
@@ -1128,16 +1130,14 @@ function ConnectionsPage({ user, kind, dotAttention = false }: { user: SettingsU
                 <dd>{status === "disabled" ? "Disabled" : status === "ready" ? `${count(result?.count)} available` : status === "unauthorized" ? "Key needs access" : status === "unavailable" ? "Unavailable" : status === "error" ? "Needs attention" : "Not checked"}
                   {hint && <p className="ns-help">{hint}</p>}</dd></div>
             })}</dl>}
-            {row.enabled && (row.policy.gateway_discovery?.mcp_catalog?.length ?? 0) > 0 && <details><summary>MCP tools from this gateway</summary>
-              <ul className="ns-supporting-files" aria-label="Gateway MCP tools">{row.policy.gateway_discovery?.mcp_catalog?.map(tool => <li key={tool.name}><code>{tool.name}</code>{tool.description && <p>{tool.description}</p>}</li>)}</ul></details>}
             <p className="ns-help">MCP tools load through tool search. Select a skill with / in chat to use it.</p>
           </>}
-          {dotAttention && canManage(row) && <ConnectionAttention connection={row} onUpdated={resource.refresh} />}
+          {dotAttention && row.kind === kind && canManage(row) && <ConnectionAttention connection={row} onUpdated={resource.refresh} />}
           <small>{row.owner_id === user.id ? row.shared && user.role !== "admin" ? "Administrator access is required to edit this shared connection." : "Your connection" : "Managed by another workspace member"}</small></div>
         <div className="ns-row-actions">
-          {row.kind === "mcp" && row.enabled && user.individual !== false && <Button variant="outline" size="sm" onClick={() => setChecking(row)}>Check connection<span className="visually-hidden"> {row.name}</span></Button>}
-          {row.kind === "litellm" && row.enabled && canManage(row) && <Button variant="outline" size="sm" disabled={mutation.busy} onClick={() => void mutation.run(() => updateConnection({ path: { connection_id: row.id }, body: connectionBody(row) }), resource.refresh)}>{mutation.busy ? "Discovering…" : "Refresh capabilities"}<span className="visually-hidden"> {row.name}</span></Button>}
-          {canManage(row) && <><Button variant="outline" size="sm" onClick={() => setEditor(row)}>Edit<span className="visually-hidden"> {row.name}</span></Button>{row.enabled && <Button variant="ghost" size="sm" onClick={() => setDisable(row)}>Disable<span className="visually-hidden"> {row.name}</span></Button>}</>}
+          {mcpOnly && row.enabled && user.individual !== false && <Button variant="outline" size="sm" onClick={() => setChecking(row)}>Check connection<span className="visually-hidden"> {row.name}</span></Button>}
+          {!mcpOnly && row.enabled && canManage(row) && <Button variant="outline" size="sm" disabled={mutation.busy} onClick={() => void mutation.run(() => updateConnection({ path: { connection_id: row.id }, body: connectionBody(row) }), resource.refresh)}>{mutation.busy ? "Discovering…" : "Refresh capabilities"}<span className="visually-hidden"> {row.name}</span></Button>}
+          {row.kind === kind && canManage(row) && <><Button variant="outline" size="sm" onClick={() => setEditor(row)}>Edit<span className="visually-hidden"> {row.name}</span></Button>{row.enabled && <Button variant="ghost" size="sm" onClick={() => setDisable(row)}>Disable<span className="visually-hidden"> {row.name}</span></Button>}</>}
         </div>
       </article>)}</div> : <Empty filtered={Boolean(search)} noun={mcpOnly ? "MCP connections" : "connections"} onClear={() => setSearch("")} />}
       {editor && (editor === "new" || data.some(row => row.id === editor.id && canManage(row))) && <Editor title={editor === "new" ? mcpOnly ? "Add MCP connection" : "Connect LiteLLM Gateway" : "Edit connection"} description="Connect your own accounts. LiteLLM connects personal MCP tools and Skills Hub; model access stays managed by your workspace." initial={editor === "new" ? { name: "", kind, url: defaults.data?.url ?? "", credential: "", clear_credential: false, shared: false, read_only: true, enabled: true, gateway_skills: true, gateway_mcp: true, use_proactively: dotAttention } : { name: editor.name, kind: editor.kind, url: editor.policy.gateway?.url ?? editor.policy.mcp?.url ?? "", credential: "", clear_credential: false, shared: editor.shared, read_only: editor.read_only, enabled: editor.enabled, gateway_skills: editor.policy.gateway?.skills ?? true, gateway_mcp: editor.policy.gateway?.mcp ?? true, use_proactively: editor.policy.use_proactively ?? false }} fields={values => [

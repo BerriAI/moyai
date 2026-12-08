@@ -43,21 +43,12 @@ class GatewaySkill(BaseModel):
     updated_at: str | None = None
 
 
-class GatewayTool(BaseModel):
-    model_config = ConfigDict(json_schema_serialization_defaults_required=True)
-
-    name: str = Field(max_length=200)
-    description: str = Field(default="", max_length=300)
-
-
 class GatewayDiscovery(BaseModel):
     model_config = ConfigDict(json_schema_serialization_defaults_required=True)
 
     skills: GatewayCapability
     mcp: GatewayCapability
     skill_catalog: list[GatewaySkill] = Field(default_factory=list, max_length=1000)
-    # What Settings lists for the gateway; the agent still discovers tools live through tool search.
-    mcp_catalog: list[GatewayTool] = Field(default_factory=list, max_length=200)
 
 
 class GatewaySkillPage(BaseModel):
