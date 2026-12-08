@@ -59,7 +59,6 @@ from .models import (
 )
 from .oauth_models import OAuthCredential
 from .postgres import create_engine
-from .preferences.settings_models import SettingAutomationRun
 from .product_identity import ProductGrant, ProductIdentityAdapter
 from .security import Security
 from .settings import Settings
@@ -632,14 +631,6 @@ class Database:
                 return None
             seen.add(current.id)
             if await db.get(ProductAutomationTurn, current.id) is not None:
-                return None
-            # Native interval admission records its receipt before submit and
-            # links turn_id afterward. Cover that publication window too.
-            scheduled = await db.scalar(select(SettingAutomationRun.id).where(
-                (SettingAutomationRun.turn_id == current.id)
-                | (("automation:" + SettingAutomationRun.id) == current.request_key),
-            ).limit(1))
-            if scheduled is not None:
                 return None
             if await self._saved_product_grant(db, current) != scope.product_grant:
                 return None

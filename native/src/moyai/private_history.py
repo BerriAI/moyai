@@ -25,7 +25,6 @@ from .dot_models import DotSlackConversation
 from .goal_models import GoalTurn
 from .input_identity import input_identity
 from .models import Message, MessageSource, Session, SlackThread, Turn, User
-from .preferences.settings_models import SettingAutomationRun
 from .swarm_models import SwarmMember, SwarmTurn
 
 MAX_CHATS = 30
@@ -81,10 +80,6 @@ class PrivateHistory:
             ~select(SwarmTurn.turn_id).where(SwarmTurn.turn_id == Turn.id).exists(),
             ~select(GoalTurn.turn_id).where(GoalTurn.turn_id == Turn.id).exists(),
             ~select(ProductAutomationTurn.turn_id).where(ProductAutomationTurn.turn_id == Turn.id).exists(),
-            ~select(SettingAutomationRun.id).where(
-                (SettingAutomationRun.turn_id == Turn.id)
-                | (("automation:" + SettingAutomationRun.id) == Turn.request_key),
-            ).exists(),
         )
 
     async def authorize(self, ctx: RunContext[RunScope], db: AsyncSession) -> tuple[User, Session]:

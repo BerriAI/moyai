@@ -18,7 +18,6 @@ from moyai.automations.product_automation_models import ProductAutomationTurn
 from moyai.contracts import ExecutionContext
 from moyai.delegation_models import DelegatedSession
 from moyai.models import Message, MessageSource, Session, Turn, User
-from moyai.preferences.settings_models import SettingAutomation, SettingAutomationRun
 from moyai.private_history import (
     MAX_CHATS,
     MAX_MESSAGES,
@@ -184,23 +183,6 @@ async def test_persisted_automation_caller_refused_even_with_web_scope(history):
         await service.search(ctx, "Cobalt")
 
 
-async def interval_receipt(product, session_id, turn_id, *, linked):
-    async with product.database.sessions.begin() as db:
-        automation = SettingAutomation(
-            owner_id=product.actor.id, owner_auth_version=1, session_id=session_id,
-            name="Interval", prompt="encrypted-unused", model="test", interval_minutes=60,
-        )
-        db.add(automation)
-        await db.flush()
-        identity = uuid4().hex
-        db.add(SettingAutomationRun(
-            id=identity, automation_id=automation.id, turn_id=turn_id if linked else None,
-            request="encrypted-unused",
-        ))
-        if not linked:
-            await db.execute(update(Turn).where(Turn.id == turn_id).values(request_key=f"automation:{identity}"))
-
-
 async def resume(product, ctx):
     database = product.database
     conversation = Conversation(
@@ -219,57 +201,10 @@ async def resume(product, ctx):
     return RunContext(deps=scope, run_id=scope.root_run_id, model=TestModel(), usage=RunUsage())
 
 
-@pytest.mark.parametrize("linked", [False, True])
-@pytest.mark.parametrize("resumed", [False, True])
-async def test_interval_receipt_and_real_approval_resume_cannot_recall(history, linked, resumed):
-    product, service, ctx, _ = history
-    await interval_receipt(product, ctx.deps.session_id, ctx.deps.turn_id, linked=linked)
-    if resumed:
-        ctx = await resume(product, ctx)
-    # Native interval turns retain private/web scope; persisted origin is decisive.
-    assert ctx.deps.surface == "web" and ctx.deps.execution_context is None
-    with pytest.raises(PermissionError):
-        await service.search(ctx, "Cobalt")
-
-
 async def test_real_human_approval_resume_can_recall(history):
     product, service, ctx, (_, mid, _) = history
     ctx = await resume(product, ctx)
     assert [hit["message_id"] for hit in (await service.search(ctx, "Cobalt"))["matches"]] == [mid]
-
-
-@pytest.mark.parametrize("linked", [False, True])
-async def test_interval_source_messages_fail_before_decryption(history, monkeypatch, linked):
-    product, service, ctx, (sid, mid, tid) = history
-    await interval_receipt(product, sid, tid, linked=linked)
-    monkeypatch.setattr(service, "text", lambda _: pytest.fail("Decrypted automation source"))
-    assert (await service.search(ctx, "Cobalt"))["matches"] == []
-    with pytest.raises(ToolFailed):
-        await service.read(ctx, sid, mid)
-
-
-async def test_interval_approval_ancestry_excluded_from_historical_sources(history, monkeypatch):
-    product, service, ctx, _ = history
-    # Produce a real resumptive turn whose own fields look human/private/web.
-    await interval_receipt(product, ctx.deps.session_id, ctx.deps.turn_id, linked=False)
-    resumed = await resume(product, ctx)
-    database = product.database
-    conversation = Conversation(conversation_id=resumed.deps.conversation_id)
-    assert await database.save_result(
-        resumed.deps, conversation=ConversationTypeAdapter.dump_json(conversation).decode(),
-        output="Cobalt automated answer", workspace=None, usage={},
-    )
-    await database.settle(resumed.deps.turn_id)
-    _session, _turn, prepared = await authority.active_turn(product, private=True)
-    caller = RunContext(deps=prepared.scope, run_id=prepared.scope.root_run_id, model=TestModel(), usage=RunUsage())
-    original = service.text
-
-    def no_automated_text(message):
-        assert message.turn_id != resumed.deps.turn_id
-        return original(message)
-
-    monkeypatch.setattr(service, "text", no_automated_text)
-    assert all(hit["chat_id"] != ctx.deps.session_id for hit in (await service.search(caller, "Cobalt"))["matches"])
 
 
 @pytest.mark.parametrize("change", ["deleted", "shared", "foreign", "message_deleted", "message_edited"])

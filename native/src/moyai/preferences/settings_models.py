@@ -1,7 +1,7 @@
-"""Additive Settings records; existing native execution tables are unchanged.
+"""Tables of the retired Settings store. Nothing reads or writes them.
 
-Import this module before Database.start(), which creates new tables under the
-native schema lock. No ALTER TABLE or legacy database access is required.
+They stay defined because every schema version's manifest is computed from the
+models, and an installed schema is verified against those manifests at startup.
 """
 
 from sqlalchemy import Boolean, ForeignKey, Integer, String, Text, UniqueConstraint
