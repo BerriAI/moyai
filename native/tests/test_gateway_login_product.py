@@ -9,6 +9,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import psycopg
+import pytest
 import pytest_asyncio
 from app.schema_migrations import migrate
 from pydantic_ai.models.test import TestModel as LocalTestModel
@@ -188,6 +189,38 @@ async def test_a_gateway_that_states_the_persons_role_decides_it_at_every_sign_i
     assert [(entry["previous_role"], entry["role"], entry["actor"]) for entry in activity] == [
         ("admin", "member", "LiteLLM Gateway"), ("member", "admin", "LiteLLM Gateway"),
     ]
+
+
+async def test_delegated_login_is_bound_to_the_current_team_and_ends_at_logout(product):
+    from moyai.gateway_login import authorize_request
+
+    runtime, gateway, browser = product
+    async with browser() as alice, browser() as another:
+        await sign_in(alice, gateway)
+        connection, = (await alice.get("/api/connections")).json()
+        original = connection["id"]
+        assert connection["policy"]["gateway_login"] and not connection["shared"]
+        assert not (await alice.get("/api/connections", params={"shared": "true"})).json()
+        await sign_in(another, gateway)
+        assert (await another.get("/api/connections")).json()[0]["id"] == original
+        assert (await alice.get("/api/me")).status_code == 200
+        resource = httpx.Request("GET", GATEWAY + "/v1/agents")
+        await authorize_request(resource, runtime.database, ACCOUNT, connection_id=original)
+        opened = resource.headers["Authorization"]
+        assert opened.startswith("DPoP ")
+        with pytest.raises(PermissionError):
+            await authorize_request(httpx.Request("GET", MOYAI + "/v1/agents"), runtime.database, ACCOUNT, connection_id=original)
+        gateway.team_id = "team-b"
+        await sign_in(another, gateway)
+        current, = (await another.get("/api/connections")).json()
+        assert current["id"] != original
+        assert (await alice.get("/api/me")).status_code == 401
+        with pytest.raises(PermissionError):
+            await authorize_request(resource, runtime.database, ACCOUNT, connection_id=original)
+        another.headers["X-CSRF-Token"] = (await another.get("/api/me")).json()["csrf"]
+        assert (await another.post("/api/logout")).status_code == 200
+        with pytest.raises(PermissionError):
+            await authorize_request(resource, runtime.database, ACCOUNT, connection_id=current["id"])
 
 
 async def test_concurrent_starts_share_registration_but_each_has_its_own_flow(product):

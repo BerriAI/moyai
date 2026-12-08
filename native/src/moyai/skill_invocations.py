@@ -11,6 +11,8 @@ import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+import httpx
+import httpx2
 from fastapi import HTTPException
 from sqlalchemy import or_, select
 
@@ -180,18 +182,30 @@ class SkillInvocations:
         return rows
 
     async def listing(self, user: User, *, shared: bool, offset: int, limit: int) -> dict[str, Any]:
+        from .connection_attention import native_grant
         from .connection_policy import ConnectionPolicy
-        from .gateway import gateway_rows
+        from .gateway import gateway_client, gateway_rows
         catalog = self.runtime.product_skill_catalog
         rows: list[dict[str, Any]] = []
         for connection in await gateway_rows(self.runtime.database, user.id, shared=shared):
             policy = ConnectionPolicy.model_validate_json(connection.policy)
-            if policy.gateway and policy.gateway.skills and policy.gateway_discovery:
-                rows.extend({
-                    "id": f"{connection.id}:{skill.name}", "name": skill.name,
-                    "description": skill.description, "scope": connection.name,
-                    "reference": f"gateway-{connection.id}:{skill.name}", "icon": "sparkles",
-                } for skill in policy.gateway_discovery.skill_catalog)
+            if policy.gateway_login:
+                try:
+                    client = gateway_client(self.runtime.database, native_grant(connection), actor_id=user.id)
+                    catalog_skills = await client.skill_catalog()
+                except (httpx.HTTPError, httpx2.HTTPError, ValueError, PermissionError):
+                    catalog_skills = []
+            else:
+                catalog_skills = (
+                    policy.gateway_discovery.skill_catalog if policy.gateway and policy.gateway.skills and policy.gateway_discovery else []
+                )
+            rows.extend({
+                "id": f"{connection.id}:{skill.name}", "name": skill.name,
+                "description": skill.description, "scope": connection.name,
+                "reference": f"gateway-{connection.id}:{skill.name}", "icon": "sparkles",
+            } for skill in catalog_skills)
+        # Gateway metadata is a bounded prefix; page canonical records directly
+        # instead of reading the user's entire library on every picker request.
         grant = getattr(user, "product_grant", None)
         if grant is None:
             raise HTTPException(403, "Refresh your sign-in before selecting a skill.")
@@ -238,9 +252,27 @@ class SkillInvocations:
                         db, actor_id, [connection_id], shared_session=shared, kinds=frozenset({"litellm"}),
                     ))[0]
                 policy = ConnectionPolicy.model_validate(admitted.policy)
-                if not policy.gateway or not policy.gateway.skills or not policy.gateway_discovery:
+                if not policy.gateway or not policy.gateway.skills or not (policy.gateway_discovery or policy.gateway_login):
                     raise HTTPException(403, "This Skills Hub is disabled.")
-                metadata = next((item for item in policy.gateway_discovery.skill_catalog if item.name == skill_name), None)
+                if policy.gateway_login:
+                    from urllib.parse import quote
+
+                    from .gateway_config import GatewaySkill
+
+                    if shared or surface != "web":
+                        raise HTTPException(403, "Use Gateway skills in a private web chat.")
+                    try:
+                        GatewaySkill(name=skill_name)
+                        client = gateway_client(self.runtime.database, admitted, actor_id=actor_id)
+                        data = (await client.request("GET", "/skill-hub/skills/" + quote(skill_name, safe=""))).json()
+                        metadata = GatewaySkill.model_validate({**data, "description": data.get("description") or ""})
+                        if metadata.name != skill_name:
+                            raise ValueError("The Gateway returned a different skill.")
+                    except (httpx.HTTPError, httpx2.HTTPError, ValueError, PermissionError):
+                        raise HTTPException(403, "This Gateway skill is unavailable to your login.") from None
+                else:
+                    assert policy.gateway_discovery is not None
+                    metadata = next((item for item in policy.gateway_discovery.skill_catalog if item.name == skill_name), None)
                 if metadata is None:
                     raise HTTPException(404, "This hub skill is unavailable. Refresh the gateway connection.")
 
@@ -257,7 +289,7 @@ class SkillInvocations:
                 files: dict[str, str] = {}
                 if load_gateway:
                     try:
-                        metadata, files = await gateway_client(self.runtime.database, admitted, authorize).skill(skill_name)
+                        metadata, files = await gateway_client(self.runtime.database, admitted, authorize, actor_id=actor_id).skill(skill_name)
                     except HTTPException:
                         raise
                     except Exception:  # noqa: BLE001 - provider errors may echo credentials

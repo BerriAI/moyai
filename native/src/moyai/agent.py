@@ -416,6 +416,17 @@ def workspace_image() -> modal.Image:
     )
 
 
+def gateway_resource_instructions(ctx: RunContext[RunScope]) -> str:
+    if ctx.deps.gateway_login_connection_id is None:
+        return ""
+    return (
+        "The user's selected LiteLLM Gateway team is connected to this private chat. "
+        "For Gateway requests, call search_tools with the MCP operation name, skills_search, "
+        "or agents_list. Call the matching tool returned by search_tools. For a Gateway A2A agent, "
+        "use agents_list to find its ID, then search for agent_send and send the requested message."
+    )
+
+
 def agent_instructions() -> str:
     return (PACKAGE_ROOT / "instructions.md").read_text()
 
@@ -466,7 +477,7 @@ def make_agent(
         deps_type=RunScope,
         output_type=[str, DeferredToolRequests],
         retries=2,
-        instructions=agent_instructions(),
+        instructions=[agent_instructions(), gateway_resource_instructions],
         metadata=(lambda ctx: {
             "moyai_session_id": ctx.deps.session_id,
             "moyai_turn_id": ctx.deps.turn_id,

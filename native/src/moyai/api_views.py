@@ -582,6 +582,7 @@ class EffectResolveResult(ApiView):
 
 
 class ConnectionPolicyView(ApiView):
+    gateway_login: bool | MISSING = absent()
     allowed_tools: list[str] | None = None
     require_approval: bool = True
     oauth: bool = False

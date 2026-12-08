@@ -713,7 +713,7 @@ function ProductConnectionsPage({ user, onStartPrivateChat }: { user: SettingsUs
     </section>
     <section className="ns-mcp-connections" aria-label="LiteLLM gateways">
       <h2>LiteLLM gateways</h2>
-      <p className="ns-help">Connect your personal key for Skills Hub and MCP tools in private chats. Model access is managed by your workspace.</p>
+      <p className="ns-help">Use your Gateway login in private chats, or connect a personal key for Skills Hub and MCP tools.</p>
       <ConnectionsPage user={user} initialKind="litellm" allowedKinds={["litellm"]} dotAttention={automations} />
     </section>
     <section className="ns-mcp-connections" aria-label="MCP connections">
@@ -1048,7 +1048,7 @@ function ConnectionsPage({ user, initialKind = "github", allowedKinds, dotAttent
   const mcpOnly = services.length === 1 && services[0].value === "mcp"
   const gatewayOnly = services.length === 1 && services[0].value === "litellm"
   const gatewayDefaultsLoading = defaults.loading && services.some(service => service.value === "litellm")
-  const canManage = (row: Connection) => user.individual !== false && row.owner_id === user.id && (!row.shared || user.role === "admin")
+  const canManage = (row: Connection) => !row.policy.gateway_login && user.individual !== false && row.owner_id === user.id && (!row.shared || user.role === "admin")
   const connectionBody = (row: Connection) => connectionInput({ name: row.name, kind: row.kind, credential: "", url: row.policy.gateway?.url ?? row.policy.mcp?.url ?? "", shared: row.shared, read_only: row.read_only, enabled: row.enabled, gateway_skills: row.policy.gateway?.skills ?? true, gateway_mcp: row.policy.gateway?.mcp ?? true }, row.policy, row)
   return <LoadState resource={resource}>{data => {
     const rows = data.filter(row => !row.policy.oauth && (!allowedKinds || services.some(service => service.value === row.kind)) && contains(search, row.name, row.kind, row.policy.mcp?.url, row.policy.gateway?.url) && (filter === "all" || row.kind === filter))
@@ -1063,7 +1063,7 @@ function ConnectionsPage({ user, initialKind = "github", allowedKinds, dotAttent
           {row.kind === "mcp" && row.policy.mcp && <p className="ns-connection-url"><code>{row.policy.mcp.url}</code></p>}
           {row.kind === "litellm" && row.policy.gateway && <>
             <p className="ns-connection-url"><code>{row.policy.gateway.url}</code></p>
-            <dl className="ns-gateway-capabilities">{(["skills", "mcp"] as const).map(capability => {
+            {row.policy.gateway_login ? <p>Connected through your Gateway login. Private chats can use the MCP tools, skills and A2A agents available to your selected team.</p> : <dl className="ns-gateway-capabilities">{(["skills", "mcp"] as const).map(capability => {
               const result = row.policy.gateway_discovery?.[capability]
               const status = !row.enabled || !row.policy.gateway?.[capability] ? "disabled" : result?.status
               const hint = status === "unauthorized" ? "Ask your gateway administrator to grant your personal key access."
@@ -1072,7 +1072,7 @@ function ConnectionsPage({ user, initialKind = "github", allowedKinds, dotAttent
               return <div key={capability}><dt>{capability === "skills" ? "Skills Hub" : "MCP tools"}</dt>
                 <dd>{status === "disabled" ? "Disabled" : status === "ready" ? `${count(result?.count)} available` : status === "unauthorized" ? "Key needs access" : status === "unavailable" ? "Unavailable" : status === "error" ? "Needs attention" : "Not checked"}
                   {hint && <p className="ns-help">{hint}</p>}</dd></div>
-            })}</dl>
+            })}</dl>}
             <p className="ns-help">MCP tools load through tool search. Select a skill with / in chat to use it.</p>
           </>}
           {dotAttention && canManage(row) && <ConnectionAttention connection={row} onUpdated={resource.refresh} />}

@@ -132,6 +132,8 @@ class ConnectionInput(BaseModel):
 
     @model_validator(mode="after")
     def service_configuration(self) -> ConnectionInput:
+        if self.policy.gateway_login:
+            raise ValueError("This connection is managed by LiteLLM Gateway sign-in.")
         if self.policy.oauth:
             raise ValueError("Manage personal OAuth accounts through Connect and Disconnect.")
         if self.kind == "litellm":
@@ -740,7 +742,7 @@ def create_app(runtime: Runtime, *, run_dispatcher: bool = True) -> FastAPI:
                 session = await runtime.database.allowed_session(db, session_id, user, access="contributor")
             body = body.model_copy(update={"prompt": await runtime.skill_invocations.normalize(body.prompt, user, session)})
         return TurnView.model_validate(turn_view(await runtime.admission.submit(
-            user, session_id, body, received_at=request.state.moyai_received_at, dot_accounts=True,
+            user, session_id, body, received_at=request.state.moyai_received_at, dot_accounts=True, web_request=True,
         )))
 
     @app.patch("/api/turns/{turn_id}", operation_id="updateQueuedTurn")
@@ -1073,6 +1075,8 @@ def create_app(runtime: Runtime, *, run_dispatcher: bool = True) -> FastAPI:
                 raise HTTPException(404, "Connection not found.")
             original = native_grant(row)
             previous = ConnectionPolicy.model_validate_json(row.policy)
+            if previous.gateway_login:
+                raise HTTPException(409, "Manage this connection by signing in or out of LiteLLM Gateway.")
             if previous.oauth:
                 raise HTTPException(409, "Manage this account through personal Connect and Disconnect.")
             if row.kind not in {"mcp", "litellm"}:

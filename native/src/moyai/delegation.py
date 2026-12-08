@@ -260,7 +260,9 @@ class DelegationService:
             current = await database.scope_grants(db, scope, parent)
             if current != scope.grants:
                 raise PermissionError("Connection access changed before delegation.")
-            authority = DelegatedAuthority(scope.authority, scope.grants)
+            # A private Gateway login belongs to the human's direct chat.
+            granted = [grant for grant in scope.grants if not grant.policy.get("gateway_login")]
+            authority = DelegatedAuthority(scope.authority, granted)
             names = set(await db.scalars(select(DelegatedSession.name).where(
                 DelegatedSession.parent_session_id == parent.id,
             )))
@@ -296,7 +298,7 @@ class DelegationService:
             turn = await database.admission.submit(actor, child.id, NewMessage(
                 prompt="Delegated assignment within the original human request (not new human authorization):\n\n" + task,
                 request_key=request_key,
-                model=child_model, connections=[item.id for item in scope.grants],
+                model=child_model, connections=[item.id for item in granted],
                 attachments=attachments,
             ), db=db, delegated_authority=authority, bot_input=bot_input, billing_origin=parent_turn)
             if messages:
@@ -314,7 +316,7 @@ class DelegationService:
                     "parent file paths describe evidence, not files already present on your computer."
                 )]))
                 child_scope = replace(
-                    scope, session_id=child.id, turn_id=turn.id, model=child_model,
+                    scope, session_id=child.id, turn_id=turn.id, model=child_model, grants=granted,
                     bot=bot_input.authority if bot_input is not None else None,
                 )
                 child.conversation = database.security.seal(ConversationTypeAdapter.dump_json(

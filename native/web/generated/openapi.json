@@ -10762,6 +10762,11 @@
               }
             ]
           },
+          "gateway_login": {
+            "default": false,
+            "title": "Gateway Login",
+            "type": "boolean"
+          },
           "mcp": {
             "anyOf": [
               {
@@ -10857,6 +10862,10 @@
                 "type": "null"
               }
             ]
+          },
+          "gateway_login": {
+            "title": "Gateway Login",
+            "type": "boolean"
           },
           "mcp": {
             "anyOf": [
