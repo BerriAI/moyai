@@ -5895,7 +5895,7 @@ export type ConnectionInput = {
     /**
      * Kind
      */
-    kind: 'github' | 'linear' | 'notion' | 'slack' | 'mcp' | 'litellm';
+    kind: 'mcp' | 'litellm';
     /**
      * Name
      */
@@ -15461,7 +15461,7 @@ export type ConnectionInputWritable = {
     /**
      * Kind
      */
-    kind: 'github' | 'linear' | 'notion' | 'slack' | 'mcp' | 'litellm';
+    kind: 'mcp' | 'litellm';
     /**
      * Name
      */

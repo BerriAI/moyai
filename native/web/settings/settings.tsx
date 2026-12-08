@@ -70,8 +70,6 @@ type Connection = ConnectionView
 const loadConnections = async (signal: AbortSignal) => (await listConnections({ signal })).data
 const connectionServices = [
   { value: "litellm", label: "LiteLLM Gateway" },
-  { value: "github", label: "GitHub" }, { value: "slack", label: "Slack" },
-  { value: "linear", label: "Linear" }, { value: "notion", label: "Notion" },
   { value: "mcp", label: "MCP server / gateway" },
 ] satisfies { value: ConnectionInputWritable["kind"]; label: string }[]
 export function connectionInput(values: FormValues, policy: ConnectionPolicy, original?: Connection): ConnectionInputWritable {
@@ -749,12 +747,12 @@ function ProductConnectionsPage({ user, onStartPrivateChat }: { user: SettingsUs
     <section className="ns-mcp-connections" aria-label="LiteLLM gateways">
       <h2>LiteLLM gateways</h2>
       <p className="ns-help">Use your Gateway login in private chats, or connect a personal key for Skills Hub and MCP tools.</p>
-      <ConnectionsPage user={user} initialKind="litellm" allowedKinds={["litellm"]} dotAttention={automations} />
+      <ConnectionsPage user={user} kind="litellm" dotAttention={automations} />
     </section>
     <section className="ns-mcp-connections" aria-label="MCP connections">
       <h2>MCP connections</h2>
       <p className="ns-help">Connect a remote MCP server or gateway. Personal connections work in private chats; administrators can share their connections with the workspace.</p>
-      <ConnectionsPage user={user} initialKind="mcp" allowedKinds={["mcp"]} dotAttention={automations} />
+      <ConnectionsPage user={user} kind="mcp" dotAttention={automations} />
     </section>
   </>
 }
@@ -1060,10 +1058,10 @@ function ConnectionCheckDialog({ connection, onClose }: { connection: Connection
   </DialogContent></Dialog>
 }
 
-function ConnectionsPage({ user, initialKind = "github", allowedKinds, dotAttention = false }: { user: SettingsUser; initialKind?: ConnectionInputWritable["kind"]; allowedKinds?: readonly ConnectionInputWritable["kind"][]; dotAttention?: boolean }) {
+function ConnectionsPage({ user, kind, dotAttention = false }: { user: SettingsUser; kind: ConnectionInputWritable["kind"]; dotAttention?: boolean }) {
   const [accessVersion, setAccessVersion] = useState(0)
   const resource = useResource(`/connections:${user.id}:${user.role}:${user.individual}:${accessVersion}`, loadConnections)
-  const [search, setSearch] = useState(""), [filter, setFilter] = useState("all")
+  const [search, setSearch] = useState("")
   const [editor, setEditor] = useState<Connection | "new" | null>(null), [disable, setDisable] = useState<Connection | null>(null)
   const [checking, setChecking] = useState<Connection | null>(null)
   const mutation = useMutation()
@@ -1079,22 +1077,20 @@ function ConnectionsPage({ user, initialKind = "github", allowedKinds, dotAttent
     window.addEventListener("moyai:access-changed", clearAccess)
     return () => window.removeEventListener("moyai:access-changed", clearAccess)
   }, [user.id, user.role, user.individual])
-  const services = connectionServices.filter(service => !allowedKinds || allowedKinds.includes(service.value))
-  const mcpOnly = services.length === 1 && services[0].value === "mcp"
-  const gatewayOnly = services.length === 1 && services[0].value === "litellm"
-  const gatewayDefaultsLoading = defaults.loading && services.some(service => service.value === "litellm")
+  const mcpOnly = kind === "mcp"
+  const gatewayDefaultsLoading = defaults.loading && !mcpOnly
   const canManage = (row: Connection) => !row.policy.gateway_login && user.individual !== false && row.owner_id === user.id && (!row.shared || user.role === "admin")
   const connectionBody = (row: Connection) => connectionInput({ name: row.name, kind: row.kind, credential: "", url: row.policy.gateway?.url ?? row.policy.mcp?.url ?? "", shared: row.shared, read_only: row.read_only, enabled: row.enabled, gateway_skills: row.policy.gateway?.skills ?? true, gateway_mcp: row.policy.gateway?.mcp ?? true }, row.policy, row)
   return <LoadState resource={resource}>{data => {
-    const rows = data.filter(row => !row.policy.oauth && (!allowedKinds || services.some(service => service.value === row.kind)) && contains(search, row.name, row.kind, row.policy.mcp?.url, row.policy.gateway?.url) && (filter === "all" || row.kind === filter))
+    const rows = data.filter(row => !row.policy.oauth && row.kind === kind && contains(search, row.name, row.kind, row.policy.mcp?.url, row.policy.gateway?.url))
     return <><p className="ns-muted">Choose default connections in <a className="ns-link" href="#settings/general">General preferences</a>.</p>
       {user.individual === false && <p className="ns-help">Sign in with your individual work account to add or edit connections.</p>}
-      <Toolbar search={search} setSearch={setSearch} count={rows.length} resource={resource} filter={!mcpOnly && !gatewayOnly && <Choice label="Service" value={filter} onChange={setFilter} options={[{ value: "all", label: "All services" }, ...services]} />}
-        action={<Button disabled={user.individual === false || gatewayDefaultsLoading} aria-busy={gatewayDefaultsLoading} onClick={() => setEditor("new")}><Plus />{gatewayOnly ? "Connect LiteLLM Gateway" : mcpOnly ? "Add MCP connection" : "Add connection"}</Button>} />
+      <Toolbar search={search} setSearch={setSearch} count={rows.length} resource={resource}
+        action={<Button disabled={user.individual === false || gatewayDefaultsLoading} aria-busy={gatewayDefaultsLoading} onClick={() => setEditor("new")}><Plus />{mcpOnly ? "Add MCP connection" : "Connect LiteLLM Gateway"}</Button>} />
       {mutation.error && <p className="ns-error" role="alert">{mutation.error}</p>}
       {rows.length ? <div className="ns-records">{rows.map(row => <article className="ns-record" key={row.id}><Link2 className="ns-record-icon" aria-hidden="true" />
         <div className="ns-record-copy"><div className="ns-record-title"><h2>{row.name}</h2><span className="ns-badge">{row.shared ? "Shared" : "Personal"}</span></div>
-          <p>{services.find(service => service.value === row.kind)?.label ?? row.kind} · {row.enabled ? row.read_only ? "Read only" : row.policy?.require_approval === false ? "Can make changes" : "Changes require approval" : "Disabled"}</p>
+          <p>{connectionServices.find(service => service.value === row.kind)?.label ?? row.kind} · {row.enabled ? row.read_only ? "Read only" : row.policy?.require_approval === false ? "Can make changes" : "Changes require approval" : "Disabled"}</p>
           {row.kind === "mcp" && row.policy.mcp && <p className="ns-connection-url"><code>{row.policy.mcp.url}</code></p>}
           {row.kind === "litellm" && row.policy.gateway && <>
             <p className="ns-connection-url"><code>{row.policy.gateway.url}</code></p>
@@ -1119,9 +1115,9 @@ function ConnectionsPage({ user, initialKind = "github", allowedKinds, dotAttent
           {row.kind === "litellm" && row.enabled && canManage(row) && <Button variant="outline" size="sm" disabled={mutation.busy} onClick={() => void mutation.run(() => updateConnection({ path: { connection_id: row.id }, body: connectionBody(row) }), resource.refresh)}>{mutation.busy ? "Discovering…" : "Refresh capabilities"}<span className="visually-hidden"> {row.name}</span></Button>}
           {canManage(row) && <><Button variant="outline" size="sm" onClick={() => setEditor(row)}>Edit<span className="visually-hidden"> {row.name}</span></Button>{row.enabled && <Button variant="ghost" size="sm" onClick={() => setDisable(row)}>Disable<span className="visually-hidden"> {row.name}</span></Button>}</>}
         </div>
-      </article>)}</div> : <Empty filtered={Boolean(search) || filter !== "all"} noun={mcpOnly ? "MCP connections" : "connections"} onClear={() => { setSearch(""); setFilter("all") }} />}
-      {editor && (editor === "new" || data.some(row => row.id === editor.id && canManage(row))) && <Editor title={editor === "new" ? gatewayOnly ? "Connect LiteLLM Gateway" : mcpOnly ? "Add MCP connection" : "Add connection" : "Edit connection"} description="Connect your own accounts. LiteLLM connects personal MCP tools and Skills Hub; model access stays managed by your workspace." initial={editor === "new" ? { name: "", kind: initialKind, url: defaults.data?.url ?? "", credential: "", clear_credential: false, shared: false, read_only: true, enabled: true, gateway_skills: true, gateway_mcp: true, use_proactively: dotAttention } : { name: editor.name, kind: editor.kind, url: editor.policy.gateway?.url ?? editor.policy.mcp?.url ?? "", credential: "", clear_credential: false, shared: editor.shared, read_only: editor.read_only, enabled: editor.enabled, gateway_skills: editor.policy.gateway?.skills ?? true, gateway_mcp: editor.policy.gateway?.mcp ?? true, use_proactively: editor.policy.use_proactively ?? false }} fields={values => [
-        { name: "name", label: "Account name", required: true, maxLength: 150 }, { name: "kind", label: "Service", type: "select", options: services, disabled: editor !== "new" },
+      </article>)}</div> : <Empty filtered={Boolean(search)} noun={mcpOnly ? "MCP connections" : "connections"} onClear={() => setSearch("")} />}
+      {editor && (editor === "new" || data.some(row => row.id === editor.id && canManage(row))) && <Editor title={editor === "new" ? mcpOnly ? "Add MCP connection" : "Connect LiteLLM Gateway" : "Edit connection"} description="Connect your own accounts. LiteLLM connects personal MCP tools and Skills Hub; model access stays managed by your workspace." initial={editor === "new" ? { name: "", kind, url: defaults.data?.url ?? "", credential: "", clear_credential: false, shared: false, read_only: true, enabled: true, gateway_skills: true, gateway_mcp: true, use_proactively: dotAttention } : { name: editor.name, kind: editor.kind, url: editor.policy.gateway?.url ?? editor.policy.mcp?.url ?? "", credential: "", clear_credential: false, shared: editor.shared, read_only: editor.read_only, enabled: editor.enabled, gateway_skills: editor.policy.gateway?.skills ?? true, gateway_mcp: editor.policy.gateway?.mcp ?? true, use_proactively: editor.policy.use_proactively ?? false }} fields={values => [
+        { name: "name", label: "Account name", required: true, maxLength: 150 },
         ...(values.kind === "mcp" ? [{ name: "url", label: "Server URL", type: "url" as const, required: true, hint: "For example, https://gateway.example.com/mcp. Use a Streamable HTTP endpoint; OAuth and local stdio servers are not supported." }] : []),
         ...(values.kind === "litellm" ? [
           { name: "url", label: "Gateway URL", type: "url" as const, required: true, hint: "For example, https://gateway.example.com or https://gateway.example.com/v1." },
@@ -1129,14 +1125,14 @@ function ConnectionsPage({ user, initialKind = "github", allowedKinds, dotAttent
           { name: "gateway_mcp", label: "Connect MCP Gateway", type: "checkbox" as const, hint: "The agent searches for relevant tools before their definitions are loaded." },
         ] : []),
         {
-          name: "credential", label: values.kind === "litellm" ? editor === "new" ? "Personal LiteLLM key" : "Replacement personal key" : values.kind === "mcp" ? editor === "new" ? "Bearer token (optional)" : "Replacement bearer token" : editor === "new" ? "Access token" : "Replacement token",
+          name: "credential", label: values.kind === "litellm" ? editor === "new" ? "Personal LiteLLM key" : "Replacement personal key" : editor === "new" ? "Bearer token (optional)" : "Replacement bearer token",
           type: "password", required: editor === "new" && values.kind !== "mcp", disabled: values.kind === "mcp" && values.clear_credential === true,
           hint: values.kind === "litellm"
             ? `Use a personal LiteLLM key that belongs to you and is authorized for the Skills Hub and MCP tools you want to use. This connection does not inherit the deployment’s inference key.${editor !== "new" ? " Leave blank to keep the saved key. Enter a replacement key when changing the gateway URL." : ""}`
-            : values.kind === "mcp" ? editor === "new" ? "Leave blank for a server that does not require authentication." : "Leave blank to keep the saved token. To change the URL, enter a replacement or clear the saved token." : editor !== "new" ? "Leave blank to keep the current token." : values.kind === "slack" ? "Use a Slack user token, not a bot token." : values.kind === "notion" ? "Use a Notion OAuth access token, not an integration token." : "Token permissions determine which resources this account can reach.",
+            : editor === "new" ? "Leave blank for a server that does not require authentication." : "Leave blank to keep the saved token. To change the URL, enter a replacement or clear the saved token.",
         },
         ...(values.kind === "mcp" && editor !== "new" ? [{ name: "clear_credential", label: "Clear saved token", type: "checkbox" as const, hint: "Remove the saved bearer token and connect without authentication.", disabled: Boolean(values.credential) }] : []),
-        { name: "read_only", label: "Read only", type: "checkbox", hint: values.kind === "litellm" ? "Read-only MCP tools and skill browsing. Turn off to allow changes and skill uploads, subject to approval." : values.kind === "mcp" ? "Only tools the server marks read-only are available. These annotations describe the server’s behavior; connect only to servers you trust." : undefined }, { name: "enabled", label: "Enable this connection", type: "checkbox" },
+        { name: "read_only", label: "Read only", type: "checkbox", hint: values.kind === "litellm" ? "Read-only MCP tools and skill browsing. Turn off to allow changes and skill uploads, subject to approval." : "Only tools the server marks read-only are available. These annotations describe the server’s behavior; connect only to servers you trust." }, { name: "enabled", label: "Enable this connection", type: "checkbox" },
         ...(dotAttention && values.shared !== true && (values.kind !== "litellm" || values.gateway_mcp !== false) ? [{
           name: "use_proactively", label: "Use proactively", type: "checkbox" as const,
           hint: "Let your Dot check this account automatically using its read-only tools and message you when useful. Chat permissions stay as configured above.",
