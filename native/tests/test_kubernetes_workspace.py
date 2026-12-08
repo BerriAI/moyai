@@ -36,11 +36,12 @@ def job(control, **changes):
     return result
 
 
-def test_job_is_an_isolated_non_restarting_computer_with_no_host_credentials():
-    control = KubernetesControl(settings())
+@pytest.mark.parametrize("runtime_class", ["isolated-sandbox", "gvisor"])
+def test_job_is_an_isolated_non_restarting_computer_with_no_host_credentials(runtime_class):
+    control = KubernetesControl(settings(kubernetes_runtime_class=runtime_class))
     spec = job(control)["spec"]
     pod = spec["template"]["spec"]
-    assert pod["runtimeClassName"] == "isolated-sandbox"
+    assert pod["runtimeClassName"] == runtime_class
     assert pod["automountServiceAccountToken"] is False
     assert pod["restartPolicy"] == "Never" and spec["backoffLimit"] == 0
     assert spec["activeDeadlineSeconds"] == 3600 and spec["ttlSecondsAfterFinished"] > 0
@@ -109,6 +110,24 @@ async def test_cluster_preflight_rejects_eks_134_before_s3_or_job_calls():
         await control.check()
     control.api.request.assert_awaited_once_with("GET", "/version")
     control.store.s3.assert_not_awaited()
+
+
+@pytest.mark.parametrize("missing", [True, False])
+async def test_gvisor_preflight_checks_selected_class_before_storage_or_allocation(missing):
+    control = KubernetesControl(settings(kubernetes_runtime_class="gvisor"))
+    runtime_class = WorkspaceUnavailableError("Kubernetes resource is missing") if missing else {"handler": "runsc"}
+    control.api.request = AsyncMock(side_effect=[{"major": "1", "minor": "34+"}, runtime_class])
+    control.store.s3 = AsyncMock()
+    if missing:
+        with pytest.raises(WorkspaceUnavailableError, match="RuntimeClass 'gvisor' is missing"):
+            await control.check()
+        control.store.s3.assert_not_awaited()
+    else:
+        await control.check()
+        control.store.s3.assert_awaited_once_with("head_bucket", Bucket="private-test")
+    assert [call.args for call in control.api.request.await_args_list] == [
+        ("GET", "/version"), ("GET", "/apis/node.k8s.io/v1/runtimeclasses/gvisor"),
+    ]
 
 
 @pytest.mark.parametrize("reference", [

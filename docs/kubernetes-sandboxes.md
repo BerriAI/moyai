@@ -1,20 +1,19 @@
-# EKS-native sandbox computers
+# Kubernetes sandbox computers
 
-Moyai can allocate one Kubernetes Job per active computer, using EKS's
-`isolated-sandbox` RuntimeClass for Nitro VM isolation. Enable the provider in the
-Helm chart; existing Modal and Lambda computers retain their original providers.
-This does not provision or upgrade an EKS cluster.
+Moyai allocates one Kubernetes Job per active computer. The Helm chart selects
+`isolated-sandbox` for EKS Auto Mode or `gvisor` for GKE Standard. Existing Modal
+and Lambda computers retain their original providers.
 
 ## Prerequisites
 
-- EKS 1.36 or later with Auto Mode and a working `isolated-sandbox` RuntimeClass.
+- For EKS, use 1.36 or later with Auto Mode and a working `isolated-sandbox` RuntimeClass.
   Auto Mode supplies the sandbox runtime on supported versions; there is no
   `computeConfig.sandboxConfig` switch. This provider's qualification targets Auto
   Mode; other EKS compute types require separate qualification.
-- Eligible Auto Mode instance capacity, AWS quotas, subnet IPs and a network route
+- For EKS, provide eligible Auto Mode instance capacity, AWS quotas, subnet IPs and a network route
   from trusted application workers to sandbox Pod IPs on TCP 8443. EKS provisions
   capacity independently of Helm. The chart does not promise unlimited capacity.
-- Enable EKS network policy enforcement **before** running untrusted code. Merely
+- Enable network policy enforcement **before** running untrusted code. Merely
   creating a NetworkPolicy does not activate an enforcing network implementation.
   The default policy allows DNS and public HTTP/HTTPS, denies private/link-local
   destinations, and permits transport ingress only from this Moyai release.
@@ -36,6 +35,37 @@ AWS references (checked November 30, 2026):
 [cluster setup](https://docs.aws.amazon.com/eks/latest/userguide/agents-cluster-setup.html),
 [sandbox limitations](https://docs.aws.amazon.com/eks/latest/userguide/sandboxing-limitations.html),
 [resource overhead](https://docs.aws.amazon.com/eks/latest/userguide/sandboxing-features.html).
+
+## GKE Standard with gVisor
+
+Use a GKE Standard cluster with a [gVisor sandbox node pool](https://cloud.google.com/kubernetes-engine/docs/how-to/sandbox-pods),
+network policy enforcement, and a route from Moyai workers to guest Pod IPs on
+TCP 8443. The cluster needs capacity for the configured workspace CPU, memory,
+architecture, and 20 GiB of ephemeral storage per Pod. The checkpoint bucket and
+workspace image requirements below also apply on GKE.
+
+Add these values to the installation alongside the digest-pinned `kubernetesSandbox.image`:
+
+```yaml
+kubernetesSandbox:
+  enabled: true
+  runtimeClass: gvisor
+```
+
+Run `kubectl get runtimeclass gvisor -o yaml` before installing. If it declares
+`overhead.podFixed`, set `cpuMillis` and `memoryMiB` under
+`kubernetesSandbox.gvisorPodOverhead` to cover that overhead per Pod (round up).
+Omitted overhead counts as zero. This sizes the namespace quota
+for the admitted Pods. Kubernetes accounts for the runtime overhead separately
+from the workspace container's own requests.
+
+Start a session through Moyai, run a browser task, and write a marker file.
+Check the sandbox Pod's `spec.runtimeClassName` is `gvisor` and confirm it runs
+on a gVisor node. After the checkpoint is accepted, delete that session's Job
+and read the marker on the next turn. Verify DNS and worker-to-guest transport,
+as well as denial of metadata and cross-sandbox traffic, on the target cluster.
+GKE also documents [gVisor-specific limitations](https://cloud.google.com/kubernetes-engine/docs/concepts/sandbox-pods)
+for Linux system calls and container security settings.
 
 ## Build and install from this revision
 
@@ -145,8 +175,9 @@ and provider credentials for recovery and older sessions.
 ## Capacity and recovery
 
 `maxActive` caps running/pending Pods through ResourceQuota. Increase it together
-with AWS quotas and node capacity. Each computer requests equal CPU/memory limits,
-20 GiB ephemeral storage, and an additional 256 MiB runtime memory overhead.
+with cloud quotas and node capacity. Each computer requests equal CPU/memory limits
+and 20 GiB ephemeral storage. The EKS quota includes 256 MiB runtime memory
+overhead per Pod. For GKE, see [runtime overhead](#gke-standard-with-gvisor).
 The supported Moyai size presets are 2/4/8/16/32/64 CPU and 2/4/8 GiB per CPU.
 There is no warm pool in this version. Startup waits at most the configured
 startup timeout; capacity exhaustion surfaces as a failed allocation rather than
@@ -190,7 +221,7 @@ Use `kubernetesSandbox.extraEgress` only for specific private service destinatio
 (for example a private S3 endpoint). Preserve metadata and cross-sandbox blocking.
 A private registry may need node-level pull configuration; this version does not
 mount image-pull credentials into computers. Do not install untrusted workloads
-until you have proved the network-policy and isolation controls on EKS.
+until you have proved the network-policy and isolation controls on your cluster.
 
 ## Local integration verification
 

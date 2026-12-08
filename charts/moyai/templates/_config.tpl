@@ -6,7 +6,7 @@
 {{- $_ := set $fixed "SANDBOX_PROVIDER" "kubernetes" -}}
 {{- $_ := set $fixed "KUBERNETES_SANDBOX_NAMESPACE" (include "moyai.sandboxNamespace" .) -}}
 {{- $_ := set $fixed "KUBERNETES_SANDBOX_IMAGE" .Values.kubernetesSandbox.image -}}
-{{- $_ := set $fixed "KUBERNETES_SANDBOX_RUNTIME_CLASS" "isolated-sandbox" -}}
+{{- $_ := set $fixed "KUBERNETES_SANDBOX_RUNTIME_CLASS" (include "moyai.sandboxRuntimeClass" .) -}}
 {{- $_ := set $fixed "KUBERNETES_SANDBOX_LOCAL_DEVELOPMENT" "false" -}}
 {{- $_ := set $fixed "KUBERNETES_SANDBOX_ARCHITECTURE" .Values.kubernetesSandbox.architecture -}}
 {{- $_ := set $fixed "KUBERNETES_SANDBOX_CPU" .Values.kubernetesSandbox.cpu -}}

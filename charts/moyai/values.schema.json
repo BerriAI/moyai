@@ -230,6 +230,18 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "runtimeClass": {
+          "enum": ["isolated-sandbox", "gvisor"]
+        },
+        "gvisorPodOverhead": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["cpuMillis", "memoryMiB"],
+          "properties": {
+            "cpuMillis": {"type": "integer", "minimum": 0},
+            "memoryMiB": {"type": "integer", "minimum": 0}
+          }
+        },
         "enabled": {
           "type": "boolean"
         },

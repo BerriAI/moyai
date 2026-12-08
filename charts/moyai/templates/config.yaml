@@ -7,7 +7,7 @@
 {{- if and (ne .Values.application.mode "externalFleets") .Values.kubernetesSandbox.externalFleet -}}
 {{- fail "kubernetesSandbox.externalFleet is only valid with application.mode=externalFleets" -}}
 {{- end -}}
-{{- if not (semverCompare ">=1.36.0-0" .Capabilities.KubeVersion.Version) -}}
+{{- if and (eq (include "moyai.sandboxRuntimeClass" .) "isolated-sandbox") (not (semverCompare ">=1.36.0-0" .Capabilities.KubeVersion.Version)) -}}
 {{- fail "EKS native sandboxes require Kubernetes 1.36 or newer" -}}
 {{- end -}}
 {{- if not (regexMatch "^[A-Za-z0-9][A-Za-z0-9._/:-]*@sha256:[0-9a-f]{64}$" .Values.kubernetesSandbox.image) -}}
