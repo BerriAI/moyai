@@ -6,7 +6,6 @@ dependency must enforce the native session/CSRF policy, as in api.create_app.
 
 from __future__ import annotations
 
-import asyncio
 import json
 import re
 from pathlib import Path
@@ -17,24 +16,21 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, TypeAdapter, field_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, TypeAdapter
 from pydantic_ai_harness.memory import MemoryConflictError
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import or_, select, update
 from sqlalchemy.exc import IntegrityError
-from temporalio.service import RPCError
 
 from ..billing.workspace_policy import BillingPolicyEdit, BillingPolicyView, change_policy, policy
 from ..contracts import PreparedTurn, RunScope
-from ..models import Connection, Turn, User, now
+from ..models import Turn, User, now
 from ..private_instructions import individual, preferences_for_user
 from ..product_auth import ACCOUNT, ProductUserDirectory, save_account, user_directory
-from ..product_secrets import CredentialInventory
 from ..pull_requests import PullRequestService
 from ..reporting.analytics_service import report as analytics_report
 from ..workspace_features import (
     WorkspaceFeatureEdit,
     WorkspaceFeatures,
-    require_feature,
     set_feature,
     workspace_features,
 )
@@ -44,22 +40,15 @@ from .general_preferences import (
     instruction_revision,
     preference_document,
 )
-from .settings_models import SettingAutomation, SettingAutomationRun, SettingSecret, SettingSkill
-from .settings_runtime import automation_readiness, reconcile_schedule
+from .settings_models import SettingSecret, SettingSkill
 from .settings_views import (
     AnalyticsReport,
     SettingsAccount,
     SettingsAccountList,
-    SettingsAutomation,
-    SettingsAutomationCapabilities,
-    SettingsAutomationList,
-    SettingsAutomationLogs,
     SettingsDeleted,
     SettingsMemoryList,
     SettingsMemoryWrite,
-    SettingsOverview,
     SettingsSecret,
-    SettingsSecretList,
     SettingsSkill,
     SettingsSkillList,
 )
@@ -83,32 +72,6 @@ class SkillInput(Input):
     enabled: bool = True
 
 
-class SecretInput(Input):
-    name: str = Field(pattern=r"^[A-Za-z][A-Za-z0-9_.-]*$", max_length=100)
-    description: str = Field(default="", max_length=1000)
-    value: SecretStr = Field(min_length=1, max_length=65_536)
-    scope: Scope = "personal"
-
-    @field_validator("value")
-    @classmethod
-    def nonblank(cls, value: SecretStr) -> SecretStr:
-        if not value.get_secret_value().strip() or "\x00" in value.get_secret_value():
-            raise ValueError("Enter a nonblank secret without null bytes.")
-        return value
-
-
-class SecretEdit(Input):
-    name: str | None = Field(default=None, pattern=r"^[A-Za-z][A-Za-z0-9_.-]*$", max_length=100)
-    description: str | None = Field(default=None, max_length=1000)
-    value: SecretStr | None = Field(default=None, min_length=1, max_length=65_536)
-    scope: Scope | None = None
-
-    @field_validator("value")
-    @classmethod
-    def nonblank(cls, value: SecretStr | None) -> SecretStr | None:
-        return SecretInput.nonblank(value) if value is not None else None
-
-
 class MemoryInput(Input):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=False)
     content: str = Field(max_length=65_536)
@@ -128,20 +91,6 @@ class UserEdit(Input):
     password: SecretStr | None = Field(default=None, min_length=12, max_length=4096)
     role: Literal["admin", "member"] | None = None
     enabled: bool | None = None
-
-
-class AutomationInput(Input):
-    name: str = Field(min_length=1, max_length=150)
-    prompt: str = Field(min_length=1, max_length=100_000)
-    session_id: str = Field(min_length=1, max_length=36)
-    model: str | None = Field(default=None, max_length=200)
-    connections: list[str] = Field(default_factory=list, max_length=30)
-    interval_minutes: int = Field(ge=5, le=525_600)
-    paused: bool = False
-
-
-class AutomationEdit(Input):
-    paused: bool
 
 
 def admin(user: User) -> None:
@@ -214,18 +163,6 @@ def bundled_skills() -> list[dict[str, Any]]:
             "scope": "bundled", "enabled": True, "editable": False, "updated_at": None,
         })
     return rows
-
-
-
-
-
-def automation_view(runtime: Any, row: SettingAutomation) -> SettingsAutomation:
-    return SettingsAutomation(
-        id=row.id, name=row.name, prompt=runtime.security.unseal(row.prompt).decode(),
-        session_id=row.session_id, model=row.model, connections=json.loads(row.connections),
-        interval_minutes=row.interval_minutes, paused=row.paused, state=row.state,
-        updated_at=row.updated_at, editable=True,
-    )
 
 
 async def memory_namespaces(runtime: Any, user: User) -> list[dict[str, str]]:
@@ -393,38 +330,6 @@ def routes(runtime: Any, actor: Any) -> APIRouter:
             "users": user.role == "admin", "performance": user.role == "admin", "usage": user.role == "admin",
         }
 
-    @router.get("/overview", operation_id="getSettingsOverview")
-    async def overview(user: User = Depends(actor)) -> SettingsOverview:
-        async with runtime.database.sessions() as db:
-            counts = {
-                "skills": len(bundled_skills()) + (await db.scalar(select(func.count()).select_from(
-                    SettingSkill
-                ).where(accessible(SettingSkill, user))) or 0),
-                "secrets": await db.scalar(select(func.count()).select_from(SettingSecret).where(
-                    accessible(SettingSecret, user),
-                )),
-                "automations": await db.scalar(select(func.count()).select_from(SettingAutomation).where(
-                    SettingAutomation.owner_id == user.id, SettingAutomation.state != "deleted",
-                )),
-                "connections": await db.scalar(select(func.count()).select_from(Connection).where(
-                    or_(Connection.owner_id == user.id, Connection.shared.is_(True)),
-                )),
-            }
-            if user.role == "admin":
-                counts["users"] = await db.scalar(select(func.count()).select_from(User))
-        scopes = await memory_namespaces(runtime, user)
-        counts["memory"] = sum([
-            len(await runtime.stores.memory.list_paths(f"{scope['id']}/main/", limit=1001)) for scope in scopes
-        ])
-        available = capabilities(user)
-        available["automations"] = await automation_readiness(runtime)
-        return SettingsOverview.model_validate({
-            "user": {"id": user.id, "name": user.display_name, "role": user.role},
-            "counts": counts, "capabilities": available,
-            "engine": {"agent": "pydantic-ai", "harness": "pydantic-ai-harness",
-                       "durability": "temporal", "sandbox": "modal"},
-        })
-
     @router.get("/skills", operation_id="listSettingsSkills")
     async def skills(user: User = Depends(actor)) -> SettingsSkillList:
         async with runtime.database.sessions() as db:
@@ -478,69 +383,6 @@ def routes(runtime: Any, actor: Any) -> APIRouter:
 
     # Product mode answers these settings routes from the product services, so
     # each path has one handler and one documented contract for both modes.
-    @router.get("/secrets", operation_id="listSettingsSecrets")
-    async def secrets(
-        request: Request, run_id: str = Query("", description="Product mode only."), user: User = Depends(actor),
-    ) -> SettingsSecretList | CredentialInventory:
-        if runtime.product_secrets is not None:
-            return await runtime.product_secrets.settings_inventory(request, run_id)
-        async with runtime.database.sessions() as db:
-            rows = await db.scalars(select(SettingSecret).where(accessible(SettingSecret, user)).order_by(
-                SettingSecret.name,
-            ))
-            return SettingsSecretList.model_validate({
-                "secrets": [secret_view(row, user) for row in rows],
-                "capabilities": capabilities(user)["secrets"],
-                "reason": "",
-            })
-
-    @router.post("/secrets", status_code=201, operation_id="createSettingsSecret")
-    async def create_secret(body: SecretInput, request: Request, user: User = Depends(actor)) -> SettingsSecret:
-        if runtime.product_secrets is not None:
-            await runtime.product_secrets.reject_settings_mutation(request)
-        key = scope_key(body.scope, user)
-        try:
-            async with runtime.database.sessions.begin() as db:
-                await lock_actor(db, user)
-                row = SettingSecret(owner_id=user.id, scope_key=key, name=body.name,
-                                    description=body.description, value=runtime.security.seal(body.value.get_secret_value()))
-                db.add(row)
-                await db.flush()
-                return secret_view(row, user)
-        except IntegrityError:
-            raise HTTPException(409, "A secret with this name already exists in that scope.") from None
-
-    @router.patch("/secrets/{identity}", operation_id="updateSettingsSecret")
-    async def edit_secret(identity: str, body: SecretEdit, request: Request, user: User = Depends(actor)) -> SettingsSecret:
-        if runtime.product_secrets is not None:
-            await runtime.product_secrets.reject_settings_mutation(request)
-        key = scope_key(body.scope, user) if body.scope is not None else None
-        try:
-            async with runtime.database.sessions.begin() as db:
-                await lock_actor(db, user)
-                row = await resource(db, SettingSecret, identity, user)
-                if body.name is not None:
-                    row.name = body.name
-                if body.description is not None:
-                    row.description = body.description
-                if body.value is not None:
-                    row.value = runtime.security.seal(body.value.get_secret_value())
-                if key is not None:
-                    row.scope_key, row.owner_id = key, user.id
-                row.updated_at = now()
-                await db.flush()
-                return secret_view(row, user)
-        except IntegrityError:
-            raise HTTPException(409, "A secret with this name already exists in that scope.") from None
-
-    @router.delete("/secrets/{identity}", operation_id="deleteSettingsSecret")
-    async def delete_secret(identity: str, request: Request, user: User = Depends(actor)) -> SettingsDeleted:
-        if runtime.product_secrets is not None:
-            await runtime.product_secrets.reject_settings_mutation(request)
-        async with runtime.database.sessions.begin() as db:
-            await lock_actor(db, user)
-            await db.delete(await resource(db, SettingSecret, identity, user))
-        return SettingsDeleted(deleted=True)
 
     @router.get("/memory", operation_id="listSettingsMemory")
     async def memory(namespace: str | None = None, user: User = Depends(actor)) -> SettingsMemoryList:
@@ -611,111 +453,6 @@ def routes(runtime: Any, actor: Any) -> APIRouter:
         if not identity.startswith(ACCOUNT):
             raise HTTPException(409, "Manage this account through organization sign-in and product roles.")
         return await save_account(runtime, user, request, identity.removeprefix(ACCOUNT), enabled=False)
-
-    async def own_automation(db: Any, identity: str, user: User) -> SettingAutomation:
-        row = await db.get(SettingAutomation, identity)
-        if row is None or row.owner_id != user.id:
-            raise HTTPException(404, "Automation not found.")
-        return row
-
-    async def sync_automation(identity: str) -> None:
-        try:
-            await asyncio.wait_for(reconcile_schedule(runtime, identity), timeout=10)
-        except HTTPException:
-            raise
-        except (RPCError, TimeoutError, RuntimeError, OSError):
-            raise HTTPException(503, "Temporal did not confirm this change. Saved intent is pending; retry.") from None
-
-    async def automations_enabled(user: User = Depends(actor)) -> None:
-        async with runtime.database.sessions() as db:
-            await require_feature(db, "automations")
-
-    @router.get("/automations", dependencies=[Depends(automations_enabled)], operation_id="listSettingsAutomations")
-    async def automations(user: User = Depends(actor)) -> SettingsAutomationList:
-        available = await automation_readiness(runtime)
-        async with runtime.database.sessions() as db:
-            rows = await db.scalars(select(SettingAutomation).where(
-                SettingAutomation.owner_id == user.id, SettingAutomation.state != "deleted",
-            ).order_by(SettingAutomation.created_at.desc()))
-            return SettingsAutomationList(
-                automations=[automation_view(runtime, row) for row in rows],
-                capabilities=SettingsAutomationCapabilities.model_validate(available), reason=available["reason"],
-            )
-
-    @router.post("/automations", dependencies=[Depends(automations_enabled)], status_code=201, operation_id="createSettingsAutomation")
-    async def create_automation(body: AutomationInput, user: User = Depends(actor)) -> SettingsAutomation:
-        available = await automation_readiness(runtime)
-        if not available["create"]:
-            raise HTTPException(503, available["reason"])
-        await runtime.database.prefetch_session_audiences(user, [body.session_id])
-        async with runtime.database.sessions.begin() as db:
-            await lock_actor(db, user)
-            session = await runtime.database.allowed_session(db, body.session_id, user)
-            if session.owner_id != user.id or session.visibility != "private" or session.surface != "web":
-                raise HTTPException(403, "Choose your own private web conversation for an automation.")
-            context = await runtime.database.execution_context(db, session)
-            await runtime.database.resolve_grants(
-                db, user.id, body.connections, shared_session=context.visibility == "shared", surface=context.surface,
-            )
-            model = body.model or session.model
-            if model not in runtime.settings.models:
-                raise HTTPException(422, "Choose an enabled model.")
-            row = SettingAutomation(
-                owner_id=user.id, owner_auth_version=user.auth_version, session_id=session.id,
-                name=body.name, prompt=runtime.security.seal(body.prompt), model=model,
-                connections=json.dumps(body.connections), interval_minutes=body.interval_minutes, paused=body.paused,
-            )
-            db.add(row)
-            await db.flush()
-            identity = row.id
-        await sync_automation(identity)
-        async with runtime.database.sessions() as db:
-            return automation_view(runtime, await own_automation(db, identity, user))
-
-    @router.patch("/automations/{identity}", dependencies=[Depends(automations_enabled)], operation_id="updateSettingsAutomation")
-    async def edit_automation(identity: str, body: AutomationEdit, user: User = Depends(actor)) -> SettingsAutomation:
-        async with runtime.database.sessions.begin() as db:
-            await lock_actor(db, user)
-            await db.execute(update(SettingAutomation).where(
-                SettingAutomation.id == identity, SettingAutomation.owner_id == user.id,
-            ).values(revision=SettingAutomation.revision))
-            row = await own_automation(db, identity, user)
-            if row.state == "deleted":
-                raise HTTPException(404, "Automation was deleted.")
-            row.paused, row.state, row.updated_at = body.paused, "pending", now()
-            row.revision += 1
-            # Explicit re-enable is a fresh grant following account revocation.
-            row.owner_auth_version = user.auth_version
-        await sync_automation(identity)
-        async with runtime.database.sessions() as db:
-            return automation_view(runtime, await own_automation(db, identity, user))
-
-    @router.delete("/automations/{identity}", dependencies=[Depends(automations_enabled)], operation_id="deleteSettingsAutomation")
-    async def delete_automation(identity: str, user: User = Depends(actor)) -> SettingsDeleted:
-        async with runtime.database.sessions.begin() as db:
-            await lock_actor(db, user)
-            await db.execute(update(SettingAutomation).where(
-                SettingAutomation.id == identity, SettingAutomation.owner_id == user.id,
-            ).values(revision=SettingAutomation.revision))
-            row = await own_automation(db, identity, user)
-            row.paused, row.state, row.updated_at = True, "deleted", now()
-            row.revision += 1
-        await sync_automation(identity)
-        return SettingsDeleted(deleted=True)
-
-    @router.get("/automations/{identity}/logs", dependencies=[Depends(automations_enabled)], operation_id="listSettingsAutomationLogs")
-    async def automation_logs(identity: str, user: User = Depends(actor)) -> SettingsAutomationLogs:
-        async with runtime.database.sessions() as db:
-            await own_automation(db, identity, user)
-            rows = (await db.execute(select(SettingAutomationRun, Turn.status).outerjoin(
-                Turn, Turn.id == SettingAutomationRun.turn_id,
-            ).where(SettingAutomationRun.automation_id == identity).order_by(
-                SettingAutomationRun.created_at.desc(),
-            ).limit(100))).all()
-            return SettingsAutomationLogs.model_validate({"logs": [
-                {"id": row.id, "turn_id": row.turn_id, "status": status or row.status, "created_at": row.created_at}
-                for row, status in rows
-            ]})
 
     # format=csv returns a text/csv download (a Response, which bypasses the model).
     csv_download: dict[int | str, dict[str, Any]] = {200: {"content": {"text/csv": {}}}}
