@@ -140,8 +140,6 @@ class Discovery:
 
     async def deferred_count(self, db: AsyncSession, turn: Turn) -> int:
         """Read immutable enrollment after the caller validates the full pool."""
-        if not self.database.product_authority_enabled:
-            return 0
         from .automations.product_automation_context_models import ProductAutomationExecutionContext
 
         attention = await db.get(DotAttentionTurn, turn.id)

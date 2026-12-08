@@ -140,10 +140,9 @@ class Responsibilities:
             or getattr(actor, "product_grant", None) != grant
         ):
             raise HTTPException(404, "Responsibility not found.")
-        if self.database.product_authority_enabled:
-            principal = await self.database._identity().authorize_admission(db, grant)
-            if not principal.individual or principal.id != row.owner_id:
-                raise PermissionError("Responsibilities require their original individual sign-in.")
+        principal = await self.database._identity().authorize_admission(db, grant)
+        if not principal.individual or principal.id != row.owner_id:
+            raise PermissionError("Responsibilities require their original individual sign-in.")
         if lock:
             found = await db.scalar(update(User).where(
                 User.id == row.owner_id, User.enabled.is_(True), User.auth_version == row.auth_version,
@@ -171,10 +170,9 @@ class Responsibilities:
         try:
             async with self.database._admission_session(None) as db:
                 grant = await self.database._actor_product_grant(db, actor)
-                if self.database.product_authority_enabled:
-                    principal = await self.database._identity().authorize_admission(db, grant)
-                    if not principal.individual:
-                        raise HTTPException(403, "Responsibilities require an individual sign-in.")
+                principal = await self.database._identity().authorize_admission(db, grant)
+                if not principal.individual:
+                    raise HTTPException(403, "Responsibilities require an individual sign-in.")
                 current = await db.scalar(update(User).where(
                     User.id == actor.id, User.enabled.is_(True), User.auth_version == actor.auth_version,
                 ).values(auth_version=User.auth_version).returning(User.id))

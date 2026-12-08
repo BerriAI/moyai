@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from fastapi import HTTPException
-from sqlalchemy import select, text
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .models import User
@@ -34,21 +34,6 @@ class BotSlackIdentity:
         self.database = database
 
     async def resolve(self, db: AsyncSession, team_id: str, user_id: str) -> BotSlackSender:
-        if not self.database.product_authority_enabled:
-            # Standalone mappings have one explicitly configured workspace.
-            # A matching U-id from a different installation is not this person.
-            if not team_id or self.database.settings.slack_team_id != team_id:
-                raise HTTPException(403, "This Slack workspace has no verified Moyai identity mappings.")
-            actor = await db.scalar(select(User).where(
-                User.slack_user_id == user_id, User.enabled.is_(True),
-            ).execution_options(populate_existing=True))
-            if actor is None:
-                raise HTTPException(403, "Link this Slack identity to an individual Moyai sign-in first.")
-            from .private_instructions import individual
-            if not await individual(self.database, db, actor):
-                raise HTTPException(403, "An individual Moyai sign-in is required.")
-            state = [team_id, user_id, actor.id, actor.auth_version]
-            return BotSlackSender(actor.id, self.database.security.object_id(json.dumps(state).encode()))
 
         identity = self.database._identity()
         await identity.admission_gate(db)

@@ -93,7 +93,7 @@ async def ensure(database: Database, scope: RunScope, grant: Grant, token: str) 
     """Renew daily under the existing account check, with a durable dispatch fence."""
     settings = database.settings
     if (
-        not settings.gmail_watch_topic or not database.product_authority_enabled
+        not settings.gmail_watch_topic
         or grant.kind != "gmail" or grant.policy.get("use_proactively") is not True
     ):
         return

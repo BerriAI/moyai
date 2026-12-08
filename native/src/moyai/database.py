@@ -90,6 +90,9 @@ SESSION_METADATA = (defer(Session.conversation, raiseload=True), defer(Session.s
 
 
 class Database:
+    # Set by the runtime before start(); every deployment has the product identity.
+    product_identity: ProductIdentityAdapter
+
     def __init__(self, settings: Settings, security: Security):
         self.settings = settings
         self.security = security
@@ -98,7 +101,6 @@ class Database:
         self.performance_tasks: set[asyncio.Task[None]] = set()
         from .performance import DispatchRecorder
         self.dispatch_timings = DispatchRecorder(self)
-        self.product_identity: ProductIdentityAdapter | None = None
         self.slack_access: Any = None
         self.slack_dot_installation: Callable[[AsyncSession], Awaitable[dict[str, Any]]] | None = None
         self.slack_prefetch: Any = None
@@ -161,7 +163,7 @@ class Database:
     async def start(self) -> None:
         """Verify the provisioned schema. Nothing is created, backfilled or seeded here."""
         from .product_schema import verify_product_schema
-        if self.product_identity is None:
+        if getattr(self, "product_identity", None) is None:
             raise RuntimeError("Configure canonical product identity before starting the native database.")
         await verify_product_schema(self.engine, schema=self.execution_schema or "")
 
@@ -171,18 +173,10 @@ class Database:
         await self.gateway_login_client.close()
         await self.engine.dispose()
 
-    @property
-    def product_authority_enabled(self) -> bool:
-        return True
-
     def _identity(self) -> ProductIdentityAdapter:
-        if self.product_identity is None:
-            raise HTTPException(503, "Canonical product authority is not configured.")
         return self.product_identity
 
     async def _actor_product_grant(self, db: AsyncSession, actor: User) -> ProductGrant | None:
-        if not self.product_authority_enabled:
-            return None
         grant = getattr(actor, "product_grant", None)
         if not isinstance(grant, ProductGrant) or grant.user_id != actor.id:
             raise HTTPException(401, "Fresh product authorization is required for this request.")
@@ -190,8 +184,6 @@ class Database:
         return grant
 
     async def _saved_product_grant(self, db: AsyncSession, turn: Turn) -> ProductGrant | None:
-        if not self.product_authority_enabled:
-            return None
         binding = await db.get(ProductTurnAuthority, turn.id)
         if binding is None or binding.actor_id != turn.actor_id:
             raise PermissionError("This task has no admitted product authority; submit a new authorized request.")
@@ -203,9 +195,8 @@ class Database:
         self, db: AsyncSession, turn: Turn, expected: ProductGrant | None,
     ) -> ProductGrant | None:
         grant = await self._check_product_turn_binding(db, turn, expected)
-        if self.product_authority_enabled:
-            # One native connection/transaction avoids recursive pool checkouts.
-            await self._identity().authorize_admission(db, grant)
+        # One native connection/transaction avoids recursive pool checkouts.
+        await self._identity().authorize_admission(db, grant)
         return grant
 
     async def _check_product_turn_binding(
@@ -216,7 +207,7 @@ class Database:
             grant = await self._saved_product_grant(db, turn)
         except PermissionError as error:
             raise HTTPException(403, str(error)) from error
-        if self.product_authority_enabled and expected != grant:
+        if expected != grant:
             raise HTTPException(403, "The task's original product authority cannot be replaced.")
         return grant
 
@@ -275,7 +266,7 @@ class Database:
     ) -> None:
         """Call before entering a read/admission transaction; final checks remain inside it."""
         prefetch = getattr(self, "slack_prefetch", None)
-        if self.product_authority_enabled and prefetch is not None and session_ids:
+        if prefetch is not None and session_ids:
             await prefetch(actor, session_ids, deleted=deleted)
 
     async def execution_session(
@@ -336,7 +327,7 @@ class Database:
             # archived/deleted web parent must not hide its owner's private child.
             await self.check_source_audience(db, parent, actor, metadata_only=metadata_only)
             return
-        if (session.surface == "slack" and self.product_authority_enabled
+        if (session.surface == "slack"
                 and (self.slack_access is None or not await self.slack_access(db, session, actor))):
             raise HTTPException(404, "Conversation unavailable. Verify your linked Slack account and channel access.")
 
@@ -482,7 +473,7 @@ class Database:
         """Presentation/capability relationship, never a replacement execution grant."""
         if actor.id == author_id:
             return True
-        if not author_id or self.product_identity is None:
+        if not author_id:
             return False
         if not author_id.startswith("slack:") and not actor.id.startswith("slack:"):
             return False
@@ -511,8 +502,6 @@ class Database:
         neither reads a fresh grant nor commits or dispatches the new turn.
         """
         async with self._admission_session(db):
-            if not self.product_authority_enabled:
-                raise HTTPException(503, "Product automation authority is not configured.")
             identity = self._identity()
             if db.get_bind().dialect.name != "postgresql":
                 raise HTTPException(503, "Product automation admission requires PostgreSQL.")
@@ -564,7 +553,7 @@ class Database:
             return await self.product_connections.resolve_grants(
                 actor_id, ids, shared_session=shared_session, surface=surface, db=db, personal_mcp=personal_mcp,
             )
-        if self.product_authority_enabled and ids:
+        if ids:
             raise HTTPException(503, "Canonical product connections are not configured.")
         return await self.native_grants(db, actor_id, ids, shared_session=shared_session, surface=surface, personal_mcp=personal_mcp)
 
@@ -1128,10 +1117,9 @@ class Database:
                 or turn.status not in ("steering", "signal_sent", "accepted")
             ):
                 raise PermissionError("The correction is no longer eligible for this run.")
-            if self.product_authority_enabled:
-                parent_grant = await self._saved_product_grant(db, parent)
-                await self._check_product_turn(db, parent, parent_grant)
-                await self._check_product_turn(db, turn, parent_grant)
+            parent_grant = await self._saved_product_grant(db, parent)
+            await self._check_product_turn(db, parent, parent_grant)
+            await self._check_product_turn(db, turn, parent_grant)
             return SteeringInput(turn.id, self.security.unseal(turn.prompt).decode(), "asap")
 
     async def steering_receipt(self, turn_id: str, enqueue_id: str | None) -> None:
@@ -1266,7 +1254,7 @@ class Database:
             await self._check_product_turn(db, previous, product_grant)
             original = TypeAdapter(PreparedTurn).validate_json(self.security.unseal(previous.preparation))
             current_grants = await self.scope_grants(db, original.scope, session)
-            if self.product_authority_enabled and original.scope.product_grant != product_grant:
+            if original.scope.product_grant != product_grant:
                 raise HTTPException(403, "An approval cannot replace the task's original product authority.")
             if [(g.id, g.revision) for g in current_grants] != [
                 (g.id, g.revision) for g in original.scope.grants
@@ -1327,17 +1315,16 @@ class Database:
             self._bind_product_grant(db, turn, product_grant)
             if bot_input is not None:
                 await self.bot_execution.bind(db, turn, bot_input)
-            if self.product_authority_enabled:
-                from .product_slack_models import SlackWebTurn
-                source = await db.get(SlackWebTurn, previous.id)
-                raw = getattr(actor, "slack_web_grant", None)
-                if raw is None and source is not None:
-                    raw = ProductGrant(source.requester_id, source.authority_version)
-                if raw is not None:
-                    await self._identity().authorize_admission(db, raw)
-                    db.add(SlackWebTurn(
-                        turn_id=turn.id, requester_id=raw.user_id, authority_version=raw.authority_version,
-                    ))
+            from .product_slack_models import SlackWebTurn
+            source = await db.get(SlackWebTurn, previous.id)
+            raw = getattr(actor, "slack_web_grant", None)
+            if raw is None and source is not None:
+                raw = ProductGrant(source.requester_id, source.authority_version)
+            if raw is not None:
+                await self._identity().authorize_admission(db, raw)
+                db.add(SlackWebTurn(
+                    turn_id=turn.id, requester_id=raw.user_id, authority_version=raw.authority_version,
+                ))
             if reply is not None:
                 db.add(Message(
                     session_id=session.id, turn_id=turn.id, author_id=actor.id,

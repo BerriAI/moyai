@@ -127,8 +127,6 @@ async def undispatched_failures(runtime: Any, db: Any, records: list[Any]) -> se
     reservations. Historical/standalone unknowns and dispatched attempts retain
     their existing missing-cost treatment.
     """
-    if not getattr(runtime.database, "product_authority_enabled", False):
-        return set()
     from ..product_inference import ProductInferenceRequest
 
     candidates = {

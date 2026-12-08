@@ -49,7 +49,7 @@ class BotTasks:
 
     @property
     def organization_available(self) -> bool:
-        return self.database.product_authority_enabled
+        return True
 
     async def _access(
         self, db: AsyncSession, actor: User | None, bot_id: str, *, write: bool = False,

@@ -174,7 +174,7 @@ async def validate_checkpoint(
         )
     if not valid_source:
         raise preparation_blocked("workspace_checkpoint_missing")
-    if database.product_authority_enabled and await product_bindings(db, scope, reference) != (
+    if await product_bindings(db, scope, reference) != (
         saved.product_context, saved.restoration_manifest,
     ):
         raise preparation_blocked("workspace_checkpoint_missing")

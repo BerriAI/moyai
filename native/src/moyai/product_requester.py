@@ -15,10 +15,6 @@ if TYPE_CHECKING:
 
 async def original_requester(database: Database, db: AsyncSession, user: User, turn: Turn) -> User:
     """Resolve the original grant after the calling surface verifies its read authority."""
-    if not database.product_authority_enabled:
-        if user.id != turn.actor_id:
-            raise HTTPException(403, "Only the original requester may answer this request.")
-        return user
     identity = database._identity()
     caller = await identity.authorize_admission(db, getattr(user, "product_grant", None))
     own = caller.id == turn.actor_id
@@ -33,11 +29,6 @@ async def original_requester(database: Database, db: AsyncSession, user: User, t
 
 async def bound_requester(database: Database, db: AsyncSession, turn: Turn) -> User:
     """Recover the admitted principal after the caller authorizes the review."""
-    if not database.product_authority_enabled:
-        actor = await db.get(User, turn.actor_id)
-        if actor is None or not actor.enabled:
-            raise HTTPException(403, "The original requester is unavailable.")
-        return actor
     identity = database._identity()
     original = await identity.authorize_admission(db, await database._saved_product_grant(db, turn))
     actor = await db.get(User, turn.actor_id)
@@ -48,7 +39,7 @@ async def bound_requester(database: Database, db: AsyncSession, turn: Turn) -> U
 
 
 async def answer_actor(runtime: Any, user: User, turn: Turn) -> User:
-    if runtime.product is None or not runtime.database.product_authority_enabled:
+    if runtime.product is None:
         if user.id != turn.actor_id:
             raise HTTPException(403, "Only the original requester may answer this request.")
         return user

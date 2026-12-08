@@ -194,7 +194,7 @@ class BotPeerRequests:
             peer_counts = dict((await db.execute(select(BotPeerGrant.target_bot_id, func.count()).where(
                 BotPeerGrant.target_bot_id.in_(source_ids), BotPeerGrant.revoked.is_(False),
             ).group_by(BotPeerGrant.target_bot_id))).all())
-            identity = self.database._identity() if self.database.product_authority_enabled else None
+            identity = self.database._identity()
             profiles = await identity.account_profiles(db, [user.id for _, _, _, user in rows[:limit]]) if identity else {}
             items = []
             for row, source, target, user in rows[:limit]:
@@ -233,12 +233,9 @@ class BotPeerRequests:
             ):
                 raise HTTPException(409, "This request or bot changed. Refresh before deciding.")
             if body.action == "approve":
-                if self.database.product_authority_enabled:
-                    identity = self.database._identity()
-                    principal = await identity.individual_recipient(db, user_id=row.requested_by)
-                    requester = await identity.read_native_user(db, principal) if principal else None
-                else:
-                    requester = await db.get(User, row.requested_by, populate_existing=True)
+                identity = self.database._identity()
+                principal = await identity.individual_recipient(db, user_id=row.requested_by)
+                requester = await identity.read_native_user(db, principal) if principal else None
                 if (
                     requester is None or not requester.enabled
                     or not (await self.bots.permissions(db, source, requester)).can_configure

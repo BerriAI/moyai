@@ -90,7 +90,7 @@ class PrivateHistory:
     async def authorize(self, ctx: RunContext[RunScope], db: AsyncSession) -> tuple[User, Session]:
         scope = ctx.deps
         identity = self.database.product_identity
-        if not direct(scope, ctx.run_id) or identity is None:
+        if not direct(scope, ctx.run_id):
             raise PermissionError("Private history requires an authenticated direct private web chat.")
         input_id = (ctx.metadata or {}).get("moyai_input_id") or input_identity(ctx)
         await self.database.authorize_scope(scope, input_id=input_id, db=db)

@@ -27,8 +27,7 @@ class BotSlackPolicies:
         # Reuse the organization identity and DM controls. Standalone mappings
         # are not evidence of organization membership.
         return (
-            self.database.product_authority_enabled
-            and self.database._identity().settings.slack_dm_enabled
+            self.database._identity().settings.slack_dm_enabled
             and self.database._identity().settings.slack_identity_linking_enabled
         )
 

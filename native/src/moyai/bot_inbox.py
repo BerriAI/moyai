@@ -247,8 +247,7 @@ async def create_notice(
     content = body.model_dump_json()
     fingerprint = hashlib.sha256(content.encode()).hexdigest()
     async with database.sessions.begin() as db:
-        if database.product_identity is not None:
-            await database.product_identity.admission_gate(db)
+        await database.product_identity.admission_gate(db)
         await db.execute(update(Bot).where(Bot.id == scope.bot.bot_id).values(revision=Bot.revision))
         await database.authorize_scope(scope, db=db)
         previous = await db.get(BotInboxNotice, identity)

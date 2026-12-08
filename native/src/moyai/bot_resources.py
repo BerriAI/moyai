@@ -58,16 +58,13 @@ class BotResources:
         giver = await db.get(User, row.giver_id, populate_existing=True)
         if giver is None or not giver.enabled or giver.auth_version != row.giver_auth_version:
             raise PermissionError("The connection giver's access changed.")
-        if self.database.product_authority_enabled:
-            if row.giver_product_version is None:
-                raise PermissionError("The connection has no admitted product authority.")
-            principal = await self.database._identity().authorize_admission(
-                db, ProductGrant(row.giver_id, row.giver_product_version),
-            )
-            if not principal.individual:
-                raise PermissionError("The connection giver is no longer an individual account.")
-        elif row.giver_product_version is not None:
-            raise PermissionError("The connection's original authority is unavailable.")
+        if row.giver_product_version is None:
+            raise PermissionError("The connection has no admitted product authority.")
+        principal = await self.database._identity().authorize_admission(
+            db, ProductGrant(row.giver_id, row.giver_product_version),
+        )
+        if not principal.individual:
+            raise PermissionError("The connection giver is no longer an individual account.")
         # Callers can reuse an activity transaction. Refresh native records
         # before the existing resolver reads its identity map; canonical grants
         # are already queried through the caller's SQL transaction.

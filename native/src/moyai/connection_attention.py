@@ -75,7 +75,7 @@ def set_slack_consent(user: User, identity: str | None) -> None:
 
 async def provider_enabled(database: Database, db: AsyncSession, kind: str) -> bool:
     product = database.product_connections
-    if product is None or database.product_identity is None:
+    if product is None:
         return True
     from .product_connection_store import ConnectionSnapshot
 

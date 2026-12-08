@@ -149,17 +149,13 @@ class BotExecution:
         user = await db.get(User, state.payer_id, populate_existing=True)
         if user is None or not user.enabled or user.auth_version != state.payer_auth_version:
             raise PermissionError("The bot payer's access changed.")
-        if self.database.product_authority_enabled:
-            if state.payer_product_version is None:
-                raise PermissionError("The bot has no admitted billing authority.")
-            grant = ProductGrant(state.payer_id, state.payer_product_version)
-            principal = await self.database._identity().authorize_admission(db, grant)
-            if not principal.individual:
-                raise PermissionError("The bot payer is no longer an eligible individual.")
-            return grant
-        if state.payer_product_version is not None:
-            raise PermissionError("The bot's original billing authority is unavailable.")
-        return None
+        if state.payer_product_version is None:
+            raise PermissionError("The bot has no admitted billing authority.")
+        grant = ProductGrant(state.payer_id, state.payer_product_version)
+        principal = await self.database._identity().authorize_admission(db, grant)
+        if not principal.individual:
+            raise PermissionError("The bot payer is no longer an eligible individual.")
+        return grant
 
     async def require_session(self, db: AsyncSession, actor: User, session_id: str) -> BotSession | None:
         link = await db.get(BotSession, session_id, populate_existing=True)
@@ -626,9 +622,8 @@ class BotExecution:
             or scope.visibility != "private" or scope.surface != "bot"
         ):
             raise PermissionError("The bot's admitted authority cannot be replaced.")
-        if self.database.product_authority_enabled:
-            sender_grant = await self.database._saved_product_grant(db, turn)
-            await self.database._check_product_turn(db, turn, scope.product_grant if scope else sender_grant)
+        sender_grant = await self.database._saved_product_grant(db, turn)
+        await self.database._check_product_turn(db, turn, scope.product_grant if scope else sender_grant)
         query = select(Bot).where(Bot.id == saved.bot_id).execution_options(populate_existing=True)
         bot = await db.scalar(query.with_for_update() if lock else query)
         sender = await db.get(User, turn.actor_id, populate_existing=True)

@@ -171,7 +171,7 @@ class BotUsageService:
             report = BotUsage(
                 bot_id=bot.id, revision=bot.revision, start_at=period.start.isoformat(),
                 resets_at=period.end.isoformat(), limit_usd=limit,
-                limit_supported=self.database.product_identity is not None,
+                limit_supported=True,
                 state=state(limit, total, unsettled), total=total,
                 in_flight_requests=in_flight, unsettled_requests=unsettled,
                 daily=[BotUsageDay(date=day, total=BillingTotals.model_validate(billing_totals(items)))
@@ -188,8 +188,6 @@ class BotUsageService:
     async def edit(self, actor: User, bot_id: str, body: BotBudgetEdit) -> BotUsage:
         async with self.database.sessions.begin() as db:
             bot = await self._require(db, actor, bot_id, lock=True)
-            if self.database.product_identity is None:
-                raise HTTPException(409, "Model spending limits require product inference admission.")
             await self.database.bots._advance(db, bot, body.revision)
             budget = await db.get(BotModelBudget, bot.id)
             if budget is None:

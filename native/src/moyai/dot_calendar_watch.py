@@ -82,7 +82,7 @@ async def ensure(
     channels are rejected locally immediately and expire remotely within a day.
     """
     address = callback_url(database.settings.calendar_watch_public_url or database.settings.public_url)
-    if address is None or not database.product_authority_enabled or grant.policy.get("use_proactively") is not True:
+    if address is None or grant.policy.get("use_proactively") is not True:
         return
     address_key = hashlib.sha256(address.encode()).hexdigest()
     selected = [

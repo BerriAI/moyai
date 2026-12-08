@@ -234,12 +234,9 @@ class Dots:
         selected = json.loads(turn.connections)
         captured = (
             await db.get(ProductAutomationExecutionContext, (binding.id, record.generation))
-            if self.database.product_authority_enabled else None
         )
         if captured is None:
-            if self.database.product_authority_enabled:
-                raise PermissionError("The attention check has no captured account consent.")
-            grants = await self.grants(db, turn.actor_id, selected, lock=publication)
+            raise PermissionError("The attention check has no captured account consent.")
         else:
             pool, workspace = json.loads(captured.connection_ids), json.loads(captured.workspace_context)
             if (

@@ -33,8 +33,6 @@ from .swarm_models import SwarmMember, SwarmTurn
 async def individual(
     database: Database, db: AsyncSession, user: User, *, grant: ProductGrant | None = None,
 ) -> bool:
-    if database.product_identity is None:
-        return user.enabled
     principal = await database.product_identity.authorize_admission(
         db, grant or getattr(user, "product_grant", None),
     )
@@ -48,11 +46,10 @@ async def preferences_for_user(database: Database, user: User) -> GeneralPrefere
             raise HTTPException(401, "This account is no longer authorized.")
         stored, owner_id = row.preferences, row.id
     allowed = True
-    if database.product_identity is not None:
-        # Release the native connection before revalidation (including
-        # one-slot pools). Read-only checks do not take the admission gate.
-        principal = await database.product_identity.require_current(getattr(user, "product_grant", None))
-        allowed = principal.individual and principal.id == user.id
+    # Release the native connection before revalidation (including
+    # one-slot pools). Read-only checks do not take the admission gate.
+    principal = await database.product_identity.require_current(getattr(user, "product_grant", None))
+    allowed = principal.individual and principal.id == user.id
     return GeneralPreferences.model_validate(general_preferences(
         stored, security=database.security if allowed else None,
         owner_id=owner_id if allowed else None,

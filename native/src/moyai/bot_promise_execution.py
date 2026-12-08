@@ -104,7 +104,7 @@ class BotPromiseExecution:
         permissions = await self.database.bots.permissions(db, bot, actor)
         board = await db.get(BotTaskBoard, bot.id, populate_existing=True)
         if not permissions.can_use and not (
-            board and board.visibility == "organization" and self.database.product_authority_enabled
+            board and board.visibility == "organization"
         ):
             raise PermissionError("The original requester can no longer access this board.")
         if source.slack is not None:

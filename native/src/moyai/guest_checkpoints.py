@@ -107,7 +107,6 @@ class GuestCheckpoints:
         workspace = TypeAdapter(WorkspaceRef).validate_json(session.workspace)
         context, restoration = (
             await product_bindings(db, scope, {"id": workspace.id})
-            if self.database.product_authority_enabled else (None, None)
         )
         return GuestFrontier(
             protocol=GUEST_PROTOCOL, execution=binding.execution_id, incarnation=binding.incarnation,
@@ -193,8 +192,7 @@ class GuestCheckpoints:
             guests = self.database.guests
             fresh = guests.fresh_incarnation(original.execution_id, original.root_id,
                                              original.model_operation_id, original.profile)
-            if self.database.product_authority_enabled:
-                await preserve_restoration(db, session.id, source.workspace.id, replacement.id, scope.workspace_key)
+            await preserve_restoration(db, session.id, source.workspace.id, replacement.id, scope.workspace_key)
             guests.save_credential(execution, fresh)
             session.workspace = execution.workspace = TypeAdapter(WorkspaceRef).dump_json(replacement).decode()
             session.revision += 1

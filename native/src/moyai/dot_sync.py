@@ -153,15 +153,14 @@ async def baseline(
         DotDiscoveryTurn.sync_probe.is_not(None),
         Turn.created_at >= cutoff,
     )
-    if database.product_authority_enabled:
-        from .automations.product_automation_models import ProductAutomationOccurrence
-        # Use the existing (automation_id, created_at) history index to bound
-        # candidates before joining private research on a large installation.
-        query = query.where(Turn.id.in_(select(ProductAutomationOccurrence.turn_id).where(
-            ProductAutomationOccurrence.automation_id == attention.automation_id,
-            ProductAutomationOccurrence.generation == attention.generation,
-            ProductAutomationOccurrence.created_at >= cutoff,
-        )))
+    from .automations.product_automation_models import ProductAutomationOccurrence
+    # Use the existing (automation_id, created_at) history index to bound
+    # candidates before joining private research on a large installation.
+    query = query.where(Turn.id.in_(select(ProductAutomationOccurrence.turn_id).where(
+        ProductAutomationOccurrence.automation_id == attention.automation_id,
+        ProductAutomationOccurrence.generation == attention.generation,
+        ProductAutomationOccurrence.created_at >= cutoff,
+    )))
     rows = await db.execute(query.order_by(Turn.created_at.desc(), Turn.id.desc()).limit(1))
     occurrence = rows.scalar_one_or_none()
     if occurrence is None:

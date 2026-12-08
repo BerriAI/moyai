@@ -297,12 +297,10 @@ class Bots:
         rows = list(await db.execute(select(BotMembership, User).join(User, User.id == BotMembership.user_id).where(
             BotMembership.bot_id == bot.id,
         ).order_by(User.display_name, User.id)))
-        identity = self.database._identity() if self.database.product_authority_enabled else None
+        identity = self.database._identity()
         profiles = await identity.account_profiles(db, [owner.id, *(user.id for _, user in rows)]) if identity else {}
 
         def profile(user: User) -> tuple[str, str]:
-            if identity is None:
-                return user.display_name, user.username
             current = profiles.get(user.id)
             return (current.name, current.email) if current else ("Former member", "")
 
@@ -351,21 +349,15 @@ class Bots:
         self, db: AsyncSession, actor: User, bot: Bot, *, username: str | None = None, user_id: str | None = None,
     ) -> User:
         """One canonical recipient check for direct sharing and request approval."""
-        if self.database.product_authority_enabled:
-            identity = self.database._identity()
-            principal = await identity.individual_recipient(db, email=username, user_id=user_id)
-            if principal is None:
-                raise HTTPException(422, "Choose the sign-in email of one existing, active individual Moyai account.")
-            if principal.id in {bot.owner_id, actor.id}:
-                raise HTTPException(422, "You cannot change the creator's access or your own permissions.")
-            target = await identity.read_native_user(db, principal)
-            if target is None:
-                target = await identity.project_native_user(db, principal)
-        else:
-            target = await db.scalar(select(User).where(
-                User.id == user_id if user_id is not None else User.username == username,
-                User.enabled.is_(True),
-            ).execution_options(populate_existing=True))
+        identity = self.database._identity()
+        principal = await identity.individual_recipient(db, email=username, user_id=user_id)
+        if principal is None:
+            raise HTTPException(422, "Choose the sign-in email of one existing, active individual Moyai account.")
+        if principal.id in {bot.owner_id, actor.id}:
+            raise HTTPException(422, "You cannot change the creator's access or your own permissions.")
+        target = await identity.read_native_user(db, principal)
+        if target is None:
+            target = await identity.project_native_user(db, principal)
         if target is None or target.id.startswith(("slack:", "shared:")):
             raise HTTPException(422, "Choose an existing individual Moyai account by its exact sign-in name.")
         if target.id in {bot.owner_id, actor.id}:
