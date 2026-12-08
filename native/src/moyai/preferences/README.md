@@ -4,7 +4,7 @@
 `settings_views.py` owns their wire models and `settings_models.py` owns their
 native records. `general_preferences.py` owns validated composer defaults and
 owner-bound instructions. `settings_runtime.py` keeps the older saved-skill
-step, now empty, so chats open across its retirement replay.
+step only for turns that recorded it before it was retired; new turns skip it.
 
 `settings.py` at the runtime root remains process configuration, distinct from
 user-facing Settings. `api.py` composes this package's router. Bundled skill
