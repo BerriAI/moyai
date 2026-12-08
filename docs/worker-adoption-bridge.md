@@ -17,7 +17,7 @@ install application migrations, or authorize retirement on their own.
 | Deployment/build set; `MOYAI_WORKER_ADOPTION_BRIDGE=true` | Retains the unversioned contract shape, and requires an enabled registry plus a matching durable adoption binding before role work starts. |
 
 The bridge flag cannot disable required admission. It is restricted to
-distributed existing-product roles. Namespace, queues, storage/key contracts,
+distributed roles. Namespace, queues, storage/key contracts,
 role policies, and schemas must still match. No stored fingerprint is rewritten.
 
 The operator creates an immutable `moyai-worker-adoption-v1` binding in the

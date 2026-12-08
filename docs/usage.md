@@ -138,7 +138,7 @@ It slides within the chat column, including when another panel is open, and
 respects reduced motion. Selecting a resource opens a right-panel tab. Its **+**
 menu adds Side chat, Files, Computer, Activity or Plan.
 The initial split is **65% chat / 35% panel**. Drag the divider to save a new
-default for this signed-in user and product mode in this browser, across
+default for this signed-in user in this browser, across
 conversations and reloads. The divider also supports arrow keys, Shift for larger
 steps, and Enter to restore 65:35. Smaller viewports clamp or stack the panes
 without overwriting that preference.
@@ -281,15 +281,14 @@ or the connected product's account services when running in a hosted workspace.
   including replies from the verified owner's explicitly linked Slack DM.
   Ordinary Slack channels and bot DMs are shared execution contexts and can
   invoke organization skills only; a DM alone does not grant personal access.
-  Existing-product installations load the original personal/organization
+  Moyai loads the original personal/organization
   instructions and supporting-file contents at execution, without converting or
   rewriting the library. Archived, disabled, inaccessible or ambiguous skills
   fail explicitly. Up to eight skill selections and 500,000 characters
   of combined skill context are supported per message. Supporting-file contents
   are provided to the agent; files needed for execution must first be written
-  to its workspace. Standalone bundled and saved skills also remain available
-  through Pydantic's deferred capability mechanism.
-  In existing-product installations, ask the agent to create, read, update or
+  to its workspace.
+  Ask the agent to create, read, update or
   delete a saved skill. Its `skill_list`, `skill_read`, `skill_create`,
   `skill_update` and `skill_delete` tools use the same canonical library.
   Personal writes require an individual requester in a private web chat;
@@ -428,8 +427,7 @@ inheriting files from an account that is no longer selected.
 - Personal Slack tools require a user token, not a bot token.
 
 To add a remote MCP connection, open **Settings → Connections → Add MCP
-connection** in a hosted workspace, or **Add connection** and select **MCP
-server / gateway** in standalone Moyai. Enter a name and a Streamable HTTP server
+connection**. Enter a name and a Streamable HTTP server
 URL such as `https://gateway.example.com/mcp`. Leave **Bearer token** blank for
 an unauthenticated server, or enter its bearer token. Interactive OAuth, local
 stdio servers and custom authentication headers are not supported.

@@ -56,7 +56,7 @@ threads leave the polling queue. Active work remains eligible when its connectio
 returns. Transient provider or database failures retain the saved retry state.
 Only generic lifecycle text is sent, never private task focus or tool content.
 
-Existing-product deployments require the additive
+Deployments require the additive
 `2026-10-17-slack-activity-v19` application migration through the normal explicit
 release workflow. It adds only the native status table and preserves every
 earlier migration receipt. It does not change Temporal workflow commands.

@@ -48,8 +48,7 @@ older broker from silently ignoring the policy.
 This is model spending only. Computer, storage and connected-service costs are
 not allocated to bots. The [workspace billing policy](customer-spend.md) determines the payer for new human messages. Included quotas, separate
 enterprise budgets, billing-cycle configuration, projections and additional
-usage requests are not implemented. Standalone mode reports recorded native
-usage but cannot configure a limit without product inference admission.
+usage requests are not implemented.
 
 This is one capability toward Devin parity, not full usage/billing parity.
 In-flight overshoot and financial-authority rules are explicit Moyai semantics;

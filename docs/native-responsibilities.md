@@ -127,7 +127,7 @@ production role session factory checks that policy at each transaction: a
 stale participant cannot admit, claim or prepare responsibility work, including
 cached preparation. Protocol numbering alone does not isolate Temporal queues.
 Use the existing coordinated release boundary: fence/drain old production
-owners before enabling this version. Standalone queues must not mix incompatible
+owners before enabling this version. Queues must not mix incompatible
 workers; stop every old poller before starting this release.
 
 ## API

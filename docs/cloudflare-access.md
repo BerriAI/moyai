@@ -1,6 +1,6 @@
 # Cloudflare Access boundary
 
-Existing-product mode retains Moyai's canonical Cloudflare Access verification
+Moyai retains its canonical Cloudflare Access verification
 and optional employee identity handoff. Preserve the deployed tunnel, routing,
 audiences and provider policies when upgrading the runtime. The application
 release does not provision Cloudflare resources or move the origin.
@@ -25,7 +25,7 @@ Moyai preserves an unambiguous existing account and pins the verified issuer and
 subject. Conflicting identities fail closed. Saved roles remain authoritative;
 CSRF, current authorization and session visibility checks still apply.
 
-Keep webhook exceptions exact. Existing-product Slack retains `/hooks/slack`,
+Keep webhook exceptions exact. Slack retains `/hooks/slack`,
 `/hooks/slack/events`, `/hooks/slack/interactions`, `/hooks/slack/dot/events`
 and `/hooks/slack/dot/interactions`; requests still require
 Slack signature verification. Automation exceptions apply only to configured

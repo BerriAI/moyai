@@ -91,7 +91,7 @@ header or machine token cannot establish an employee session. See
 
 ## Direct Okta sign-in
 
-Existing-product deployments can also authenticate directly with Okta, including
+Deployments can also authenticate directly with Okta, including
 when the UI uses `CLOUDFLARE_ACCESS_UI_MODE=private-network`. This does not change
 Cloudflare routes or policies. Create an **OIDC Web Application** in Okta with the
 Authorization Code grant and client-secret authentication (`client_secret_basic`).
@@ -171,7 +171,7 @@ use synthetic accounts; validate the actual identity provider during deployment.
 
 ## Sign in with Microsoft Entra ID
 
-Helm and split-mode Docker use the canonical product directory. Upgrade these installations with the offline schema migration for revision 24 before enabling Microsoft sign-in. Standalone Docker uses its own local user directory.
+Moyai uses the canonical product directory. Upgrade the installation with the offline schema migration for revision 24 before enabling Microsoft sign-in.
 
 1. In Microsoft Entra **App registrations**, register a **Web** application for **Accounts in this organizational directory only**. Register the exact public Moyai URL followed by `/auth/entra/callback`. For example, a deployment at `https://moyai.example.test/team` uses `https://moyai.example.test/team/auth/entra/callback`.
 2. Copy the directory tenant ID and application client ID. Create a client secret for the Web application. For Helm, put `ENTRA_TENANT_ID` and `ENTRA_CLIENT_ID` in chart `config` and `ENTRA_CLIENT_SECRET` in the existing `runtimeSecret`. For split Docker, supply the same variables through the installer's existing configuration and secret settings. Keep the secret value in the deployment secret store. Rotate it before its Microsoft expiry.

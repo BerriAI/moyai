@@ -41,7 +41,7 @@ if an SDK upgrade changes those extension contracts.
 
 ## Capacity settings
 
-Existing-product configuration passes these settings into the native runtime:
+Configuration passes these settings into the native runtime:
 
 | Setting | Default | Scope |
 | --- | --- | --- |
@@ -98,7 +98,7 @@ resource from blocking the event loop. Temporal checks cover saturated tool
 capacity, control/model progress, and replay with the production interceptor.
 These are supplementary tests, not a substitute for actual application proof.
 
-Before release, run baseline and candidate through the supported existing-product
+Before release, run baseline and candidate through the supported
 local entrypoint with isolated PostgreSQL, S3, and Temporal, and the scoped E2E
 launcher. Exercise the same authenticated reads under writer contention, a burst
 of new conversations, a fresh text-only request, and a computer write/read plus

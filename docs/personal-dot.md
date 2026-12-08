@@ -4,10 +4,9 @@ For broad discovery without per-item reminders, see [General proactive attention
 
 **Your Dot** opens one private, persistent conversation per individual account.
 Use it for ordinary work and ask it to keep track of a responsibility. Scheduled
-attention is available in existing-product mode, using the same canonical
+attention uses the same canonical
 automation definitions, Temporal schedules, admission and model accounting as
-other automations. Standalone installations provide the conversation and explain
-that scheduled attention is unavailable.
+other automations.
 
 ## Attention and conversation
 
@@ -87,7 +86,6 @@ through the sorted pool using persisted admission history. Retries retain the
 same selection; skipped admissions do not advance rotation, while failed admitted
 checks do. Deferred accounts make a successful scan partial, and the limit remains
 12 research tool calls per occurrence. Adding a fifth account does not pause the check.
-Standalone installations report that scheduling is unavailable.
 
 The persisted purpose scope requires native protocol 16 and is not compatible
 with overlapping protocol-15 readers. Follow the maintenance compatibility and
