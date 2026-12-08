@@ -10686,6 +10686,11 @@
               }
             ]
           },
+          "gateway_login": {
+            "default": false,
+            "title": "Gateway Login",
+            "type": "boolean"
+          },
           "mcp": {
             "anyOf": [
               {
@@ -10781,6 +10786,10 @@
                 "type": "null"
               }
             ]
+          },
+          "gateway_login": {
+            "title": "Gateway Login",
+            "type": "boolean"
           },
           "mcp": {
             "anyOf": [
@@ -11175,6 +11184,60 @@
           "request_key"
         ],
         "title": "ContinuationRequest",
+        "type": "object"
+      },
+      "CreateSkill": {
+        "additionalProperties": false,
+        "properties": {
+          "description": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "title": "Description",
+            "type": "string"
+          },
+          "instructions": {
+            "maxLength": 65536,
+            "minLength": 1,
+            "title": "Instructions",
+            "type": "string"
+          },
+          "name": {
+            "maxLength": 64,
+            "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+            "title": "Name",
+            "type": "string"
+          },
+          "scope": {
+            "default": "personal",
+            "enum": [
+              "personal",
+              "organization"
+            ],
+            "title": "Scope",
+            "type": "string"
+          },
+          "supporting_files": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Relative paths to UTF-8 text. Omit to retain existing files; {} removes them.",
+            "title": "Supporting Files"
+          }
+        },
+        "required": [
+          "name",
+          "description",
+          "instructions"
+        ],
+        "title": "CreateSkill",
         "type": "object"
       },
       "CredentialAccessInputField": {
@@ -12903,6 +12966,14 @@
           "mcp": {
             "$ref": "#/components/schemas/GatewayCapability-Input"
           },
+          "mcp_catalog": {
+            "items": {
+              "$ref": "#/components/schemas/GatewayTool-Input"
+            },
+            "maxItems": 200,
+            "title": "Mcp Catalog",
+            "type": "array"
+          },
           "skill_catalog": {
             "items": {
               "$ref": "#/components/schemas/GatewaySkill-Input"
@@ -12927,6 +12998,14 @@
           "mcp": {
             "$ref": "#/components/schemas/GatewayCapability-Output"
           },
+          "mcp_catalog": {
+            "items": {
+              "$ref": "#/components/schemas/GatewayTool-Output"
+            },
+            "maxItems": 200,
+            "title": "Mcp Catalog",
+            "type": "array"
+          },
           "skill_catalog": {
             "items": {
               "$ref": "#/components/schemas/GatewaySkill-Output"
@@ -12942,7 +13021,8 @@
         "required": [
           "skills",
           "mcp",
-          "skill_catalog"
+          "skill_catalog",
+          "mcp_catalog"
         ],
         "title": "GatewayDiscovery",
         "type": "object"
@@ -13034,6 +13114,47 @@
           "updated_at"
         ],
         "title": "GatewaySkill",
+        "type": "object"
+      },
+      "GatewayTool-Input": {
+        "properties": {
+          "description": {
+            "default": "",
+            "maxLength": 300,
+            "title": "Description",
+            "type": "string"
+          },
+          "name": {
+            "maxLength": 200,
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "title": "GatewayTool",
+        "type": "object"
+      },
+      "GatewayTool-Output": {
+        "properties": {
+          "description": {
+            "default": "",
+            "maxLength": 300,
+            "title": "Description",
+            "type": "string"
+          },
+          "name": {
+            "maxLength": 200,
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "description"
+        ],
+        "title": "GatewayTool",
         "type": "object"
       },
       "GeneralPreferences-Input": {
@@ -19730,6 +19851,35 @@
         "title": "ProductSkillSummary",
         "type": "object"
       },
+      "ProductSkillWrite": {
+        "properties": {
+          "archived": {
+            "title": "Archived",
+            "type": "boolean"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          },
+          "source": {
+            "const": "canonical",
+            "title": "Source",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "revision",
+          "archived",
+          "source"
+        ],
+        "title": "ProductSkillWrite",
+        "type": "object"
+      },
       "ProductUpdateSecret": {
         "additionalProperties": false,
         "properties": {
@@ -25972,6 +26122,69 @@
           "subagents_limited"
         ],
         "title": "TurnWorkProgress",
+        "type": "object"
+      },
+      "UpdateSkill": {
+        "additionalProperties": false,
+        "properties": {
+          "archived": {
+            "default": false,
+            "title": "Archived",
+            "type": "boolean"
+          },
+          "description": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "title": "Description",
+            "type": "string"
+          },
+          "instructions": {
+            "maxLength": 65536,
+            "minLength": 1,
+            "title": "Instructions",
+            "type": "string"
+          },
+          "name": {
+            "maxLength": 64,
+            "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+            "title": "Name",
+            "type": "string"
+          },
+          "revision": {
+            "description": "Current revision returned by skill_read.",
+            "minimum": 1.0,
+            "title": "Revision",
+            "type": "integer"
+          },
+          "skill_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "title": "Skill Id",
+            "type": "string"
+          },
+          "supporting_files": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Relative paths to UTF-8 text. Omit to retain existing files; {} removes them.",
+            "title": "Supporting Files"
+          }
+        },
+        "required": [
+          "name",
+          "description",
+          "instructions",
+          "skill_id",
+          "revision"
+        ],
+        "title": "UpdateSkill",
         "type": "object"
       },
       "UploadedFile": {
@@ -35445,9 +35658,129 @@
           }
         },
         "summary": "Listing"
+      },
+      "post": {
+        "operationId": "createProductSkill",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateSkill"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProductSkillWrite"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Create"
+      },
+      "put": {
+        "operationId": "updateProductSkill",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateSkill"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProductSkillWrite"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Update"
       }
     },
     "/api/product/skills/{skill_id}": {
+      "delete": {
+        "operationId": "deleteProductSkill",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "skill_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{32}$",
+              "title": "Skill Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "revision",
+            "required": true,
+            "schema": {
+              "minimum": 1,
+              "title": "Revision",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProductSkillWrite"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Delete"
+      },
       "get": {
         "operationId": "getProductSkill",
         "parameters": [

@@ -114,6 +114,10 @@ class RunScope:
         return self.billing_payer_id or (self.bot.payer_id if self.bot is not None else self.actor_id)
 
     @property
+    def gateway_login_connection_id(self) -> str | None:
+        return next((grant.id for grant in self.grants if grant.policy.get("gateway_login")), None)
+
+    @property
     def grants_key(self) -> str:
         if self.bot is not None:
             return bot_grants_key(self.grants, self.bot.resources, self.bot.peers)

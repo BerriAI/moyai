@@ -32,7 +32,7 @@ import type { GeneralPreferences } from "./general-preferences"
 import {
   checkOrganizationConnection, connectOrganizationConnection, createCredential, createProductMemory, deleteProductMemory,
   disconnectOrganizationConnection, getProductSkill, listCredentials, listOrganizationConnections, listProductMemories,
-  listProductSkills, revokeCredential, startOrganizationConnectionOAuth, updateCredential, updateOrganizationConnectionPolicy,
+  listInvocableSkills, listProductSkills, createProductSkill, updateProductSkill, deleteProductSkill, type InvocableSkill, revokeCredential, startOrganizationConnectionOAuth, updateCredential, updateOrganizationConnectionPolicy,
   getSkillLearning, updateSkillLearning,
   updateProductMemory, updateProductMemoryPreferences,
   type CredentialInventory, type CredentialProvider, type CredentialSecretMetadata, type Note as ProductMemoryWriteBody,
@@ -540,11 +540,19 @@ export function productSkillFileUrl(id: string, path: string, revision: number):
   if (parts.some(part => !part || part === "." || part === "..")) return
   return appPath(`/api/product/skills/${encodeURIComponent(id)}/files/${parts.map(encodeURIComponent).join("/")}?revision=${revision}`)
 }
-export function ProductSkillRows({ skills, onView }: { skills: ProductSkillSummary[]; onView: (skill: ProductSkillSummary) => void }) {
-  return <div className="ns-records">{skills.map(skill => <article className="ns-record" key={skill.id}><FileText className="ns-record-icon" aria-hidden="true" />
+export function ProductSkillRows({ skills, gateway = [], onView, manages, onEdit, onDelete }: {
+  skills: ProductSkillSummary[]; gateway?: InvocableSkill[]; onView: (skill: ProductSkillSummary) => void
+  manages?: (skill: ProductSkillSummary) => boolean; onEdit?: (skill: ProductSkillSummary) => void; onDelete?: (skill: ProductSkillSummary) => void
+}) {
+  return <div className="ns-records">{gateway.map(skill => <article className="ns-record" key={skill.id}><FileText className="ns-record-icon" aria-hidden="true" />
+    <div className="ns-record-copy"><div className="ns-record-title"><h2>{skill.name}</h2><span className="ns-badge">Gateway</span></div>
+      <p>{skill.description}</p><small>From {skill.scope} · Managed in LiteLLM</small></div>
+  </article>)}{skills.map(skill => <article className="ns-record" key={skill.id}><FileText className="ns-record-icon" aria-hidden="true" />
     <div className="ns-record-copy"><div className="ns-record-title"><h2>{skill.name}</h2><span className="ns-badge">{skill.scope === "organization" ? "Organization" : "Personal"}</span>{skill.archived && <span className="ns-badge">Archived</span>}</div>
       <p>{skill.description}</p><small>Saved reference: /{skill.reference} · Updated {dateTime(skill.updated_at)}</small></div>
     <Button size="sm" variant="outline" onClick={() => onView(skill)}>View instructions<span className="visually-hidden"> for {skill.name}</span></Button>
+    {manages?.(skill) && <Button size="sm" variant="outline" onClick={() => onEdit?.(skill)}>{skill.archived ? "Restore" : "Edit"}<span className="visually-hidden"> {skill.name}</span></Button>}
+    {manages?.(skill) && !skill.archived && <Button size="icon-sm" variant="ghost" aria-label={`Delete ${skill.name}`} onClick={() => onDelete?.(skill)}><Trash2 /></Button>}
   </article>)}</div>
 }
 function ProductSkillDialog({ skill, onClose }: { skill: ProductSkillSummary; onClose: () => void }) {
@@ -588,7 +596,19 @@ function SkillLearningControls() {
   </section>
 }
 
-function ProductSkillsPage() {
+const skillFields = (scopes: Option[] | null): Field[] => [
+  { name: "name", label: "Name", required: true, maxLength: 64, pattern: "[a-z0-9]+(-[a-z0-9]+)*", hint: "Lowercase letters, numbers and hyphens. You invoke it as /name in a chat." },
+  { name: "description", label: "Description", required: true, maxLength: 1024, hint: "When Moyai should use this skill." },
+  { name: "instructions", label: "Instructions", type: "textarea", required: true, maxLength: 65536 },
+  ...(scopes ? [{ name: "scope", label: "Who can use it", type: "select" as const, options: scopes }] : []),
+]
+
+function ProductSkillsPage({ user }: { user: SettingsUser }) {
+  // Personal skills belong to an individual sign-in; organization skills to an administrator.
+  const scopes: Option[] = [...(user.individual !== false ? [{ value: "personal", label: "Only me" }] : []), ...(user.role === "admin" ? [{ value: "organization", label: "Everyone in the workspace" }] : [])]
+  const manages = (skill: ProductSkillSummary) => scopes.some(option => option.value === skill.scope)
+  const [editor, setEditor] = useState<"new" | ProductSkillDetail | null>(null), [remove, setRemove] = useState<ProductSkillSummary | null>(null)
+  const gateway = useResource("/skills?gateway", signal => listInvocableSkills({ query: { limit: 100 }, signal }).then(({ data }) => data.skills.filter(skill => skill.reference.startsWith("gateway-"))))
   const [archived, setArchived] = useState(false), [search, setSearch] = useState(""), [scope, setScope] = useState("all")
   const [pages, setPages] = useState(1), [revision, setRevision] = useState(0)
   const [state, setState] = useState<{ archived: boolean; data?: ProductSkillLibrary; loading: boolean; error: string }>({ archived, loading: true, error: "" })
@@ -616,18 +636,33 @@ function ProductSkillsPage() {
   }, [archived, pages, revision])
   const resource: Resource<ProductSkillLibrary> = {
     data: state.archived === archived ? state.data : undefined, loading: state.archived !== archived || state.loading,
-    error: state.archived === archived ? state.error : "", refresh: () => setRevision(value => value + 1),
+    error: state.archived === archived ? state.error : "", refresh: () => { setRevision(value => value + 1); gateway.refresh() },
   }
   return <LoadState resource={resource}>{data => {
     if (data.capabilities?.read !== true) return <div className="ns-empty" role="status"><h2>Skills unavailable</h2><p>{data.note || "Your skills could not be loaded."}</p><Button variant="outline" onClick={resource.refresh}>Retry</Button></div>
     const rows = data.skills.filter(row => contains(search, row.name, row.description, row.reference) && (scope === "all" || row.scope === scope))
-    return <><SkillLearningControls /><p className="ns-help">Type <kbd>/</kbd> in a chat to choose a skill.</p>
-      <Toolbar search={search} setSearch={setSearch} count={rows.length} resource={resource}
-        filter={<Choice label="Skill scope" value={scope} onChange={setScope} options={[{ value: "all", label: "All scopes" }, { value: "personal", label: "Personal" }, { value: "organization", label: "Organization" }]} />} />
+    const hub = (gateway.data ?? []).filter(row => contains(search, row.name, row.description, row.scope) && (scope === "all" || scope === "gateway"))
+    return <><SkillLearningControls /><p className="ns-help">Type <kbd>/</kbd> in a chat to choose a skill. Skills from a connected LiteLLM Gateway are listed here too.</p>
+      <Toolbar search={search} setSearch={setSearch} count={rows.length + hub.length} resource={resource}
+        filter={<Choice label="Skill scope" value={scope} onChange={setScope} options={[{ value: "all", label: "All scopes" }, { value: "personal", label: "Personal" }, { value: "organization", label: "Organization" }, { value: "gateway", label: "Gateway" }]} />}
+        action={scopes.length > 0 && <Button onClick={() => setEditor("new")}><Plus />New skill</Button>} />
       <label className="check-label"><Checkbox checked={archived} onCheckedChange={value => { setArchived(value === true); setPages(1); setSelected(null) }} />Include archived skills</label>
-      {rows.length ? <ProductSkillRows skills={rows} onView={setSelected} /> : <Empty filtered={Boolean(search) || scope !== "all"} noun="skills" onClear={() => { setSearch(""); setScope("all") }} />}
+      {rows.length + hub.length ? <ProductSkillRows skills={rows} gateway={hub} onView={setSelected} manages={manages} onDelete={setRemove}
+        onEdit={skill => void getProductSkill({ path: { skill_id: skill.id } }).then(({ data: detail }) => setEditor(detail), resource.refresh)} />
+        : <Empty filtered={Boolean(search) || scope !== "all"} noun="skills" onClear={() => { setSearch(""); setScope("all") }} />}
       {data.has_more && <><p className="ns-muted">More saved skills are available. Search filters the loaded records.</p><Button variant="outline" disabled={resource.loading} onClick={() => setPages(value => value + 1)}>Load more skills</Button></>}
       {selected && <ProductSkillDialog skill={selected} onClose={() => setSelected(null)} />}
+      {editor && <Editor title={editor === "new" ? "New skill" : `Edit ${editor.name}`} description="Reusable instructions you choose with / in a chat."
+        fields={skillFields(editor === "new" ? scopes : null)}
+        initial={editor === "new" ? { name: "", description: "", instructions: "", scope: scopes[0].value } : { name: editor.name, description: editor.description, instructions: editor.instructions }}
+        onClose={() => setEditor(null)} onSave={async values => {
+          const content = { name: String(values.name), description: String(values.description), instructions: String(values.instructions) }
+          if (editor === "new") await createProductSkill({ body: { ...content, scope: values.scope === "organization" ? "organization" : "personal" } })
+          else await updateProductSkill({ body: { ...content, skill_id: editor.id, revision: editor.revision, archived: false } })
+          resource.refresh()
+        }} />}
+      {remove && <Confirm title={`Delete ${remove.name}?`} description="It is archived and stops appearing in chats. Tick Include archived skills to restore it." label="Delete"
+        onClose={() => setRemove(null)} onConfirm={async () => { await deleteProductSkill({ path: { skill_id: remove.id }, query: { revision: remove.revision } }); resource.refresh() }} />}
     </>
   }}</LoadState>
 }
@@ -713,7 +748,7 @@ function ProductConnectionsPage({ user, onStartPrivateChat }: { user: SettingsUs
     </section>
     <section className="ns-mcp-connections" aria-label="LiteLLM gateways">
       <h2>LiteLLM gateways</h2>
-      <p className="ns-help">Connect your personal key for Skills Hub and MCP tools in private chats. Model access is managed by your workspace.</p>
+      <p className="ns-help">Use your Gateway login in private chats, or connect a personal key for Skills Hub and MCP tools.</p>
       <ConnectionsPage user={user} initialKind="litellm" allowedKinds={["litellm"]} dotAttention={automations} />
     </section>
     <section className="ns-mcp-connections" aria-label="MCP connections">
@@ -1048,7 +1083,7 @@ function ConnectionsPage({ user, initialKind = "github", allowedKinds, dotAttent
   const mcpOnly = services.length === 1 && services[0].value === "mcp"
   const gatewayOnly = services.length === 1 && services[0].value === "litellm"
   const gatewayDefaultsLoading = defaults.loading && services.some(service => service.value === "litellm")
-  const canManage = (row: Connection) => user.individual !== false && row.owner_id === user.id && (!row.shared || user.role === "admin")
+  const canManage = (row: Connection) => !row.policy.gateway_login && user.individual !== false && row.owner_id === user.id && (!row.shared || user.role === "admin")
   const connectionBody = (row: Connection) => connectionInput({ name: row.name, kind: row.kind, credential: "", url: row.policy.gateway?.url ?? row.policy.mcp?.url ?? "", shared: row.shared, read_only: row.read_only, enabled: row.enabled, gateway_skills: row.policy.gateway?.skills ?? true, gateway_mcp: row.policy.gateway?.mcp ?? true }, row.policy, row)
   return <LoadState resource={resource}>{data => {
     const rows = data.filter(row => !row.policy.oauth && (!allowedKinds || services.some(service => service.value === row.kind)) && contains(search, row.name, row.kind, row.policy.mcp?.url, row.policy.gateway?.url) && (filter === "all" || row.kind === filter))
@@ -1063,7 +1098,7 @@ function ConnectionsPage({ user, initialKind = "github", allowedKinds, dotAttent
           {row.kind === "mcp" && row.policy.mcp && <p className="ns-connection-url"><code>{row.policy.mcp.url}</code></p>}
           {row.kind === "litellm" && row.policy.gateway && <>
             <p className="ns-connection-url"><code>{row.policy.gateway.url}</code></p>
-            <dl className="ns-gateway-capabilities">{(["skills", "mcp"] as const).map(capability => {
+            {row.policy.gateway_login ? <p>Connected through your Gateway login. Private chats can use the MCP tools, skills and A2A agents available to your selected team.</p> : <dl className="ns-gateway-capabilities">{(["skills", "mcp"] as const).map(capability => {
               const result = row.policy.gateway_discovery?.[capability]
               const status = !row.enabled || !row.policy.gateway?.[capability] ? "disabled" : result?.status
               const hint = status === "unauthorized" ? "Ask your gateway administrator to grant your personal key access."
@@ -1072,7 +1107,9 @@ function ConnectionsPage({ user, initialKind = "github", allowedKinds, dotAttent
               return <div key={capability}><dt>{capability === "skills" ? "Skills Hub" : "MCP tools"}</dt>
                 <dd>{status === "disabled" ? "Disabled" : status === "ready" ? `${count(result?.count)} available` : status === "unauthorized" ? "Key needs access" : status === "unavailable" ? "Unavailable" : status === "error" ? "Needs attention" : "Not checked"}
                   {hint && <p className="ns-help">{hint}</p>}</dd></div>
-            })}</dl>
+            })}</dl>}
+            {row.enabled && (row.policy.gateway_discovery?.mcp_catalog?.length ?? 0) > 0 && <details><summary>MCP tools from this gateway</summary>
+              <ul className="ns-supporting-files" aria-label="Gateway MCP tools">{row.policy.gateway_discovery?.mcp_catalog?.map(tool => <li key={tool.name}><code>{tool.name}</code>{tool.description && <p>{tool.description}</p>}</li>)}</ul></details>}
             <p className="ns-help">MCP tools load through tool search. Select a skill with / in chat to use it.</p>
           </>}
           {dotAttention && canManage(row) && <ConnectionAttention connection={row} onUpdated={resource.refresh} />}
@@ -1297,7 +1334,7 @@ export function SettingsPage({ user, page, onNavigate, onBack, onStartPrivateCha
               : current === "sign-in" ? <SignInPage />
               : current === "general" ? <GeneralPage key={`${user.id}:${user.individual !== false}:${csrfToken()}`} individual={user.individual !== false} onPreferences={onPreferences} />
               : current === "responsibilities" ? <ResponsibilitiesPage key={`${user.id}:${csrfToken()}`} userId={user.id} />
-              : current === "skills" ? <ProductSkillsPage />
+              : current === "skills" ? <ProductSkillsPage user={user} />
                 : current === "automations" && !features.automations ? <p role="status">Automations and schedules are disabled for this workspace.</p>
                 : current === "automations" ? <ProductAutomationsPage userId={user.id} />
                   : current === "memory" ? <ProductMemoryPage />

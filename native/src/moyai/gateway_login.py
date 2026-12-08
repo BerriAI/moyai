@@ -35,10 +35,13 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import RedirectResponse
 from jwt.algorithms import ECAlgorithm
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from .connection_policy import ConnectionPolicy
+from .gateway_config import GatewayConfig
 from .gateway_login_models import GatewayCredential
 from .gateway_registration import GatewayRegistration, callback_url, register
-from .models import User
+from .models import Connection, User, new_id
 
 if TYPE_CHECKING:
     from .database import Database
@@ -52,7 +55,7 @@ Unreachable = httpx.HTTPError  # The gateway did not answer a renewal; the grant
 
 
 def origin(database: Database) -> str:
-    return database.settings.gateway_url.rstrip("/").removesuffix("/v1")
+    return GatewayConfig(url=database.settings.gateway_url).url
 
 
 class _NoCookies(DefaultCookiePolicy):
@@ -159,8 +162,8 @@ async def _grant(database: Database, saved: dict[str, Any], grant: dict[str, str
     }
 
 
-async def authorize_request(request: Any, database: Database, actor_id: str) -> None:
-    """Send this model request as the person who signed in through the gateway, when they did.
+async def authorize_request(request: Any, database: Database, actor_id: str, *, connection_id: str | None = None) -> None:
+    """Sign a Gateway request for its original user and, for resource grants, its admitted connection.
 
     Anyone else keeps the deployment key. Someone who signed in through the gateway never falls back
     to it: once they sign out, or the gateway refuses to renew their credential, their model requests
@@ -169,13 +172,23 @@ async def authorize_request(request: Any, database: Database, actor_id: str) -> 
     async with database.sessions.begin() as db:
         row = await db.get(GatewayCredential, actor_id, with_for_update=True)
         if row is None:
+            if connection_id is not None:
+                raise PermissionError(SIGN_IN_AGAIN)
             return
         saved = json.loads(database.security.unseal(row.encrypted))
-        if not saved:
+        if not saved or (connection_id is not None and (
+            saved.get("connection_id") != connection_id or not saved.get("bound")
+        )):
             raise PermissionError(SIGN_IN_AGAIN)
+        if connection_id is not None:
+            destination = urlsplit(str(request.url))
+            configured = urlsplit(origin(database))
+            if ((destination.scheme, destination.netloc) != (configured.scheme, configured.netloc)
+                    or not destination.path.startswith(configured.path.rstrip("/") + "/")):
+                raise PermissionError("The signed-in connection must use the configured gateway.")
         if saved["expires_at"] < time.time() + RENEW_BEFORE_SECONDS:
             try:
-                saved = await _grant(database, saved, {
+                renewed = await _grant(database, saved, {
                     "grant_type": "refresh_token", "refresh_token": saved["refresh_token"],
                 })
             except httpx.HTTPStatusError as refused:
@@ -185,6 +198,11 @@ async def authorize_request(request: Any, database: Database, actor_id: str) -> 
                 raise PermissionError(SIGN_IN_AGAIN) from None
             except (ValueError, KeyError, TypeError):
                 raise PermissionError(SIGN_IN_AGAIN) from None
+            if (renewed["user_id"], renewed.get("team_id")) != (saved["user_id"], saved.get("team_id")) or (
+                saved.get("connection_id") and not renewed["bound"]
+            ):
+                raise PermissionError(SIGN_IN_AGAIN)
+            saved = renewed
             row.encrypted, row.revision = database.security.seal(saved), row.revision + 1
     token = saved["access_token"]
     if not saved["bound"]:
@@ -195,6 +213,20 @@ async def authorize_request(request: Any, database: Database, actor_id: str) -> 
     request.headers["DPoP"] = proof(saved["key"], request.method, saved["issuer"] + route, token)
 
 
+async def remove_resource_connection(db: AsyncSession, saved: dict[str, Any], user_id: str) -> None:
+    if connection_id := saved.get("connection_id"):
+        connection = await db.get(Connection, connection_id)
+        if connection is not None and connection.owner_id == user_id:
+            await db.delete(connection)
+
+
+async def active_resource_connection(database: Database, db: AsyncSession, actor_id: str) -> str | None:
+    if not database.settings.gateway_login:
+        return None
+    row = await db.get(GatewayCredential, actor_id)
+    return json.loads(database.security.unseal(row.encrypted)).get("connection_id") if row else None
+
+
 async def sign_out(database: Database, user_id: str) -> None:
     """End every session of someone who signed in through the gateway, and their gateway grant.
 
@@ -202,11 +234,12 @@ async def sign_out(database: Database, user_id: str) -> None:
     is best effort; the credential expires in minutes either way.
     """
     async with database.sessions.begin() as db:
+        user = await db.get(User, user_id, with_for_update=True)
         row = await db.get(GatewayCredential, user_id, with_for_update=True)
         saved = json.loads(database.security.unseal(row.encrypted)) if row is not None else {}
-        user = await db.get(User, user_id)
         if row is None or user is None or not saved:
             return
+        await remove_resource_connection(db, saved, user_id)
         row.encrypted, row.revision = database.security.seal({}), row.revision + 1
         user.auth_version += 1
     try:
@@ -286,7 +319,26 @@ def routes(runtime: Runtime, *, enabled: bool) -> APIRouter:
             with _timing("session_persistence"):
                 async with database.sessions.begin() as db:
                     user = await product.identity.project_native_user(db, principal)
-                    row = await db.get(GatewayCredential, user.id)
+                    await db.refresh(user, with_for_update=True)
+                    row = await db.get(GatewayCredential, user.id, with_for_update=True)
+                    previous = json.loads(database.security.unseal(row.encrypted)) if row else {}
+                    previous_id = previous.get("connection_id")
+                    same_access = saved["bound"] and previous_id and all(
+                        saved.get(field) == previous.get(field) for field in ("issuer", "user_id", "team_id", "user_role")
+                    )
+                    if same_access:
+                        saved["connection_id"] = previous_id
+                    else:
+                        if previous and (previous_id or saved["bound"]):
+                            await remove_resource_connection(db, previous, user.id)
+                            user.auth_version += 1
+                        if saved["bound"]:
+                            saved["connection_id"] = new_id()
+                            policy = ConnectionPolicy(gateway_login=True, gateway=GatewayConfig(url=origin(database)))
+                            db.add(Connection(
+                                id=saved["connection_id"], owner_id=user.id, name="LiteLLM Gateway", kind="litellm",
+                                shared=False, read_only=False, credential=security.seal(""), policy=policy.model_dump_json(),
+                            ))
                     if row is None:
                         db.add(GatewayCredential(user_id=user.id, encrypted=security.seal(saved)))
                     else:

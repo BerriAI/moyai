@@ -366,7 +366,9 @@ class ProductInferenceService:
             )
             if self.database.settings.gateway_login:
                 from .gateway_login import authorize_request
-                await authorize_request(request, self.database, scope.payer_id)
+                await authorize_request(
+                    request, self.database, scope.payer_id, connection_id=scope.gateway_login_connection_id,
+                )
             request.headers["x-litellm-call-id"] = request_id
             request.headers["x-litellm-spend-logs-metadata"] = json.dumps({"moyai_request_id": request_id})
             capture.admission = admission
