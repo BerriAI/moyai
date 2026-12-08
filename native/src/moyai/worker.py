@@ -24,7 +24,7 @@ from .bot_promise_workflow import BotPromiseWorkflow, dispatch_promises, promise
 from .dispatch_wakeups import DispatchWakeups
 from .execution import ExecutionAuthority
 from .models import Turn
-from .preferences.settings_runtime import SETTINGS_ACTIVITIES, SETTINGS_WORKFLOWS, settings_worker_identity
+from .preferences.settings_runtime import SETTINGS_ACTIVITIES, settings_worker_identity
 from .product_drain import ProductDrainError, drain_checkpoint
 from .responsibility_dispatch import ResponsibilityDispatch, dispatch_responsibilities
 from .responsibility_workflow import ResponsibilityWorkflow, responsibility_step
@@ -110,7 +110,7 @@ def make_worker(runtime: Runtime) -> WorkerPools:
         runtime.client,
         identity=identity,
         task_queue=runtime.settings.temporal_queue,
-        workflows=[TurnWorkflow, SwarmWorkflow, ResponsibilityWorkflow, BotPromiseWorkflow, *SETTINGS_WORKFLOWS, *product_workflows],
+        workflows=[TurnWorkflow, SwarmWorkflow, ResponsibilityWorkflow, BotPromiseWorkflow, *product_workflows],
         activities=activities,
         interceptors=interceptors,
         max_concurrent_activities=runtime.settings.temporal_worker_activities,

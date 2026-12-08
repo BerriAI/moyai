@@ -3,8 +3,8 @@
 `settings_api.routes` binds authenticated Settings operations to the runtime.
 `settings_views.py` owns their wire models and `settings_models.py` owns their
 native records. `general_preferences.py` owns validated composer defaults and
-owner-bound instructions. `settings_runtime.py` retains the standalone
-automation and skill activities/workflows.
+owner-bound instructions. `settings_runtime.py` keeps the older saved-skill
+step, now empty, so chats open across its retirement replay.
 
 `settings.py` at the runtime root remains process configuration, distinct from
 user-facing Settings. `api.py` composes this package's router. Bundled skill
