@@ -73,8 +73,8 @@ clusterMetadata:
       enabled: true
       initialFailoverVersion: 1
       rpcName: "frontend"
-      rpcAddress: {{ printf "%s:7233" (env "TEMPORAL_BROADCAST_ADDRESS") | quote }}
-      httpAddress: {{ printf "%s:7243" (env "TEMPORAL_BROADCAST_ADDRESS") | quote }}
+      rpcAddress: "127.0.0.1:7233"
+      httpAddress: "127.0.0.1:7243"
 dcRedirectionPolicy:
   policy: "noop"
 archival:

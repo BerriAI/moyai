@@ -12,7 +12,8 @@ For Lambda session computers, see
 The default `singlePod` deployment keeps one writable installation receipt. For
 replicas on separate nodes and zones, see [high availability](docs/high-availability.md).
 Bundled PostgreSQL/Temporal are persistent development dependencies. Use external
-services when availability requirements exceed this layout. No Terraform, cloud
+services when availability requirements exceed this layout, or replicate bundled
+Temporal on remote PostgreSQL with `temporal.replicas`. No Terraform, cloud
 resources, DNS or Cloudflare policies are created.
 
 ## Prerequisites and secrets

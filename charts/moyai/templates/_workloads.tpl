@@ -53,9 +53,12 @@
   {{- if or (not $secret) (has $secret (list .Values.databaseSecret .Values.runtimeSecret .Values.lambdaGuest.supervisorSecret)) -}}
     {{- fail "highAvailability requires a dedicated application.highAvailability.installationSecret containing the activated installation.json" -}}
   {{- end -}}
-  {{- if or .Values.postgresql.enabled .Values.temporal.bundled -}}
-    {{- fail "highAvailability requires external highly available PostgreSQL and Temporal services" -}}
+  {{- if or .Values.postgresql.enabled (and .Values.temporal.bundled (lt (int .Values.temporal.replicas) 2)) -}}
+    {{- fail "highAvailability requires external highly available PostgreSQL, and external Temporal or temporal.replicas of at least 2" -}}
   {{- end -}}
+{{- end -}}
+{{- if and (gt (int .Values.temporal.replicas) 1) (not .Values.temporal.persistence) -}}
+  {{- fail "temporal.replicas above 1 requires temporal.persistence" -}}
 {{- end -}}
 {{- with .Values.lambdaGuest.supervisorSecret -}}
   {{- if has . (list $.Values.runtimeSecret $.Values.databaseSecret) -}}
@@ -75,7 +78,7 @@
 {{- with .Values.temporal.persistence -}}
   {{- $persistence := . -}}
   {{- if not $.Values.temporal.bundled }}{{ fail "temporal.persistence requires temporal.bundled=true" }}{{ end -}}
-  {{- if ne $.Values.application.mode "singlePod" }}{{ fail "temporal.persistence requires application.mode=singlePod" }}{{ end -}}
+  {{- if eq $.Values.application.mode "externalFleets" }}{{ fail "temporal.persistence requires application.mode=singlePod or highAvailability" }}{{ end -}}
   {{- if eq .database .visibilityDatabase }}{{ fail "temporal.persistence.database and visibilityDatabase must be distinct" }}{{ end -}}
   {{- range $key := list "database" "visibilityDatabase" "user" -}}
     {{- if gt (len (index $persistence $key)) 63 }}{{ fail "temporal.persistence database/user names must be at most 63 UTF-8 bytes" }}{{ end -}}

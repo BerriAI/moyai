@@ -2,7 +2,10 @@
 
 This procedure supports `application.mode: singlePod` and the bundled Temporal
 1.32.1 server with operator-managed PostgreSQL history/visibility schemas. App
-PostgreSQL is selected independently through `databaseSecret`.
+PostgreSQL is selected independently through `databaseSecret`. The same
+persistence lets [high availability](high-availability.md#bundled-temporal) run
+two or more Temporal replicas; install and upgrade through this single-pod
+procedure first.
 Qualification must cover the actual packaged chart/image, TLS and SQL grants,
 both stores, same-backend restart/upgrade, and the real application workflow.
 Render tests alone do not establish production readiness.
@@ -73,7 +76,8 @@ server SQL authentication, verified TLS, least-privilege grants and app E2E.
 5. Budget PostgreSQL connections for **all** Temporal service/store pools and
    application clients sharing the service. This template retains 20 history and
    10 visibility connections per pool; those numbers are not a process-wide
-   limit. Size and measure the backend accordingly.
+   limit, and every Temporal replica has its own pools. Size and measure the
+   backend accordingly.
 
 For **new, empty databases**, the operator can run the following with the pinned
 `temporal.adminImage` tool and schema files. Supply the separate schema-admin

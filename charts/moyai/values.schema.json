@@ -141,6 +141,7 @@
         "bundled": {
           "type": "boolean"
         },
+        "replicas": {"type": "integer", "minimum": 1},
         "tls": {
           "type": "boolean"
         },
