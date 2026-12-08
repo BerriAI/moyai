@@ -4642,7 +4642,7 @@ export type BotTaskAssigneeInput = {
     /**
      * Username
      *
-     * Exact sign-in email in a product organization, or sign-in name in standalone mode.
+     * Exact sign-in email, or the username of a username account.
      */
     username?: string | null;
 };
