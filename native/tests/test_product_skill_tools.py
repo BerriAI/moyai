@@ -134,10 +134,16 @@ async def test_duplicate_delivery_has_one_write_and_conflicting_revision_is_refu
 
 async def test_competing_deliveries_commit_only_once(skills):
     ctx = skills
-    results = await asyncio.gather(*[
-        call(ctx, "skill_create", CreateSkill(**content(), scope="organization"), call_id="same-delivery")
-        for _ in range(2)
-    ])
+    request = CreateSkill(**content(), scope="organization")
+    context = RunContext(
+        deps=ctx.scope, model=TestModel(), usage=RunUsage(), run_id=ctx.scope.turn_id, tool_call_id="same-delivery",
+    )
+    # One receipt, reserved once: the deliveries compete on the write, not on reserving it.
+    await EffectReceipts(ctx.product.database).reserve(
+        ctx.scope, effect_id(context, ToolCallPart("skill_create", {}, tool_call_id="same-delivery")),
+        "skill_create", {"request": request.model_dump(mode="json")},
+    )
+    results = await asyncio.gather(*[ctx.tools.tools["skill_create"].function(context, request) for _ in range(2)])
     assert results[0] == results[1]
     async with ctx.product.source.connect() as db:
         assert await db.scalar(text("SELECT count(*) FROM moyai.skill_audit")) == 1
