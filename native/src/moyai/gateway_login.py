@@ -26,6 +26,7 @@ from urllib.request import Request as CookieRequest
 import httpx
 import jwt
 from app.db import database as source_io
+from app.model_selection import gateway_model
 from app.oidc_sso import SignInRedirect
 from app.public_url import app_path, cookie_name
 from app.scheduling_diagnostics import elapsed_ms, record
@@ -50,6 +51,7 @@ if TYPE_CHECKING:
 COOKIE = "moyai_gateway_login"
 FLOW_SECONDS = 600
 RENEW_BEFORE_SECONDS = 60
+MODELS_SECONDS = 300
 SIGN_IN_AGAIN = "Sign in to LiteLLM Gateway again to keep using models."
 Unreachable = httpx.HTTPError  # The gateway did not answer a renewal; the grant is kept and the call retried.
 
@@ -162,19 +164,20 @@ async def _grant(database: Database, saved: dict[str, Any], grant: dict[str, str
     }
 
 
-async def authorize_request(request: Any, database: Database, actor_id: str, *, connection_id: str | None = None) -> None:
+async def authorize_request(request: Any, database: Database, actor_id: str, *, connection_id: str | None = None) -> bool:
     """Sign a Gateway request for its original user and, for resource grants, its admitted connection.
 
-    Anyone else keeps the deployment key. Someone who signed in through the gateway never falls back
-    to it: once they sign out, or the gateway refuses to renew their credential, their model requests
-    fail. A gateway that is unreachable or answers 5xx fails this attempt only, for the caller to retry.
+    Anyone else keeps the deployment key, and the answer is False. Someone who signed in through the
+    gateway never falls back to it: once they sign out, or the gateway refuses to renew their credential,
+    their model requests fail. A gateway that is unreachable or answers 5xx fails this attempt only, for
+    the caller to retry.
     """
     async with database.sessions.begin() as db:
         row = await db.get(GatewayCredential, actor_id, with_for_update=True)
         if row is None:
             if connection_id is not None:
                 raise PermissionError(SIGN_IN_AGAIN)
-            return
+            return False
         saved = json.loads(database.security.unseal(row.encrypted))
         if not saved or (connection_id is not None and (
             saved.get("connection_id") != connection_id or not saved.get("bound")
@@ -207,10 +210,11 @@ async def authorize_request(request: Any, database: Database, actor_id: str, *, 
     token = saved["access_token"]
     if not saved["bound"]:
         request.headers["Authorization"] = "Bearer " + token
-        return
+        return True
     route = request.url.path[len(urlsplit(origin(database)).path):]
     request.headers["Authorization"] = "DPoP " + token
     request.headers["DPoP"] = proof(saved["key"], request.method, saved["issuer"] + route, token)
+    return True
 
 
 async def remove_resource_connection(db: AsyncSession, saved: dict[str, Any], user_id: str) -> None:
@@ -225,6 +229,46 @@ async def active_resource_connection(database: Database, db: AsyncSession, actor
         return None
     row = await db.get(GatewayCredential, actor_id)
     return json.loads(database.security.unseal(row.encrypted)).get("connection_id") if row else None
+
+
+async def models(database: Database, actor_id: str) -> list[str]:
+    """The models to offer this person: once signed in through the gateway, the ones LiteLLM lets them call.
+
+    The list is kept with their sign-in: reused for five minutes, and for as long after that as the
+    gateway cannot give a newer one. Anyone else, and a sign-in the gateway has never listed models for,
+    is offered the enabled models.
+    """
+    enabled = database.settings.models
+    async with database.sessions() as db:
+        row = await db.get(GatewayCredential, actor_id) if database.settings.gateway_login else None
+    saved = json.loads(database.security.unseal(row.encrypted)) if row else {}
+    connection_id, listed = saved.get("connection_id"), saved.get("models", [])
+    if connection_id is None:
+        return enabled
+    if saved.get("models_at", 0) < time.time() - MODELS_SECONDS:
+        try:
+            client = await database.gateway_login_client.http(database)
+            request = client.build_request("GET", origin(database) + "/v1/models", timeout=5)
+            await authorize_request(request, database, actor_id, connection_id=connection_id)
+            response = await client.send(request)
+            response.raise_for_status()
+            listed = [
+                item["id"] for item in response.json()["data"]
+                # A wildcard route is not a model to pick, and "default" is how the agent names its own model.
+                if "*" not in item["id"] and item["id"] != "default" and len(item["id"]) <= 200
+            ]
+        except (httpx.HTTPError, PermissionError, ValueError, KeyError, TypeError):
+            pass  # The last list the gateway gave is still the best answer.
+        else:
+            async with database.sessions.begin() as db:
+                row = await db.get(GatewayCredential, actor_id, with_for_update=True)
+                saved = json.loads(database.security.unseal(row.encrypted)) if row else {}
+                # Signing out, or in again, since this began leaves nothing here to add the list to.
+                if row is not None and saved.get("connection_id") == connection_id:
+                    saved |= {"models": listed, "models_at": int(time.time())}
+                    row.encrypted, row.revision = database.security.seal(saved), row.revision + 1
+    # A Moyai preference on a gateway model, such as Ultrafast, follows that model.
+    return [*listed, *(name for name in enabled if name not in listed and gateway_model(name) in listed)] or enabled
 
 
 async def sign_out(database: Database, user_id: str) -> None:

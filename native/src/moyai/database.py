@@ -38,7 +38,7 @@ from .contracts import (
 from .delegation_authority import session_context
 from .delegation_models import DelegatedSession, DelegatedTurn
 from .dispatch_wakeups import notify_dispatch
-from .gateway_login import GatewayLoginClient
+from .gateway_login import GatewayLoginClient, active_resource_connection
 from .goal_models import Goal
 from .goals import Goals
 from .goals import dispatchable as goal_dispatchable
@@ -342,11 +342,22 @@ class Database:
                 yield transaction
                 await notify_dispatch(transaction, self.settings)
 
+    async def model_allowed(self, person_id: str, model: str) -> bool:
+        """The one rule every surface asks before work runs as this person.
+
+        An enabled model, or any model for someone signed in through the gateway: their model calls
+        leave under that sign-in, so their LiteLLM permissions decide each one.
+        """
+        if model in self.settings.models:
+            return True
+        async with self.sessions() as db:
+            return len(model) <= 200 and await active_resource_connection(self, db, person_id) is not None
+
     async def create_session(
         self, actor: User, body: NewSession, *, db: AsyncSession | None = None,
     ) -> Session:
         model = body.model or self.settings.default_model
-        if model not in self.settings.models:
+        if not await self.model_allowed(actor.id, model):
             raise HTTPException(422, "Choose an enabled model.")
         if body.harness and self.settings.sandbox_provider != "modal":
             raise HTTPException(422, "Coding CLIs need a Modal computer.")

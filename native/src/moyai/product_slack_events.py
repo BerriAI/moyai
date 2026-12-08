@@ -17,6 +17,7 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 
 from .contracts import ExecutionContext, NewMessage, PreparedTurn
+from .gateway_login import models as gateway_models
 from .inbound_events import InboundEvent
 from .models import Session, SlackThread, Turn, User
 from .product_identity import ProductPrincipal
@@ -364,13 +365,13 @@ class SlackEvents:
                 text = str(error.detail)
             await self.slack.notice(actor, thread, "answer:" + message.key, text)
         else:
-            if command.name == "model" and command.argument in self.slack.runtime.settings.models:
+            if command.name == "model" and await self.slack.runtime.database.model_allowed(actor.id, command.argument):
                 async with self.slack.runtime.database.sessions.begin() as db:
                     await self.slack.runtime.database.allowed_session(db, thread.session_id, actor)
                     await db.execute(update(Session).where(Session.id == thread.session_id).values(model=command.argument))
                 text = f"New messages in this session will use {command.argument}. Running turns keep their model."
             elif command.name == "model":
-                text = "Choose an enabled model: " + ", ".join(self.slack.runtime.settings.models)
+                text = "Choose an enabled model: " + ", ".join(await gateway_models(self.slack.runtime.database, actor.id))
             elif command.name == "harness":
                 text = "This session uses the Pydantic core. Switching to an older engine is unavailable."
             else:

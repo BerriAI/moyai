@@ -4,7 +4,6 @@ from datetime import timedelta
 
 from pydantic_ai import Agent, NativeOutput
 from pydantic_ai.capabilities import Instrumentation
-from pydantic_ai.durable_exec.temporal import TemporalDurability
 from pydantic_ai.models import Model
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from temporalio.common import RetryPolicy
@@ -12,6 +11,7 @@ from temporalio.common import RetryPolicy
 from .agent import Authority, HarnessActivityContext
 from .contracts import RunScope
 from .database import Database
+from .gateway_models import GatewayDurability
 from .live_events import root_event_stream
 from .responsibility_contracts import ResponsibilityDecision
 
@@ -43,7 +43,7 @@ def make_responsibility_agent(
         capabilities=[
             *([Instrumentation(settings=instrumentation)] if instrumentation else []),
             Authority(database),
-            TemporalDurability(
+            GatewayDurability(
                 models=models, run_context_type=HarnessActivityContext,
                 event_stream_handler=root_event_stream,
                 activity_config={

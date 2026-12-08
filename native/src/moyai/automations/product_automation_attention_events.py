@@ -148,7 +148,7 @@ async def admit(
     connections, workspace = await service._execution_context(db, binding, principal, definition)
     session, turn = await service.database.admit_automation(
         db, grant=original, title=f"Automation · {definition.name}", prompt=definition.prompt,
-        model=service.settings.resolve_model(definition.model or None),
+        model=service.model(definition),
         request_key="automation-" + hashlib.sha256(occurrence.encode()).hexdigest(),
         connections=connections, visibility="private",
     )

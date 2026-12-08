@@ -205,7 +205,7 @@ async def test_delegated_login_is_bound_to_the_current_team_and_ends_at_logout(p
         assert (await another.get("/api/connections")).json()[0]["id"] == original
         assert (await alice.get("/api/me")).status_code == 200
         resource = httpx.Request("GET", GATEWAY + "/v1/agents")
-        await authorize_request(resource, runtime.database, ACCOUNT, connection_id=original)
+        assert await authorize_request(resource, runtime.database, ACCOUNT, connection_id=original)
         opened = resource.headers["Authorization"]
         assert opened.startswith("DPoP ")
         with pytest.raises(PermissionError):
@@ -278,6 +278,56 @@ async def test_failed_warmup_retries_and_pool_discards_gateway_cookies(product):
     async with browser() as client:
         assert (await sign_in(client, gateway)).headers["location"] == "/"
     assert paths == ["/.well-known/litellm-cli-auth", "/.well-known/litellm-cli-auth", "/register", "/token"]
+
+
+async def test_a_gateway_sign_in_uses_the_models_litellm_gives_that_person(product, monkeypatch):
+    from moyai import gateway_login
+
+    runtime, gateway, browser = product
+    runtime.settings.model_catalog = "openai/gpt-6-astra-ultrafast"
+    enabled = ["openai/gpt-6-astra", "openai/gpt-6-astra-ultrafast"]
+
+    async def chat(person: httpx.AsyncClient, model: str, visibility: str = "private") -> httpx.Response:
+        return await person.post("/api/sessions", json={"model": model, "visibility": visibility})
+
+    async with browser() as alice, browser() as admin:
+        await administrator(admin)  # Signed in another way: the enabled models, on the deployment key.
+        other = (await admin.get("/api/me")).json()
+        assert other["models"] == enabled and (await chat(admin, "team-model")).status_code == 422
+        assert not await runtime.database.model_allowed(other["user"]["id"], "team-model")
+        unsigned = httpx.Request("POST", GATEWAY + "/v1/responses")
+        assert not await gateway_login.authorize_request(unsigned, runtime.database, other["user"]["id"])
+
+        await sign_in(alice, gateway)
+        me = (await alice.get("/api/me")).json()
+        assert (me["models"], me["default_model"]) == (enabled, "openai/gpt-6-astra")  # The gateway has never answered.
+        gateway.models = ["team-model", "openai/*", "openai/gpt-6-astra", "other-model"]
+        me = (await alice.get("/api/me")).json()
+        assert me["models"] == ["team-model", "openai/gpt-6-astra", "other-model", "openai/gpt-6-astra-ultrafast"]
+        assert me["default_model"] == "openai/gpt-6-astra"
+        gateway.models = ["team-model", "other-model"]
+        assert (await alice.get("/api/me")).json()["models"] == me["models"]  # Kept for five minutes.
+        monkeypatch.setattr(gateway_login, "MODELS_SECONDS", -1)
+        me = (await alice.get("/api/me")).json()
+        assert (me["models"], me["default_model"]) == (["team-model", "other-model"], "team-model")
+        gateway.models = None  # The gateway cannot answer: the last list it gave is still offered.
+        assert (await alice.get("/api/me")).json()["models"] == ["team-model", "other-model"]
+
+        # Every surface asks one rule, and LiteLLM decides each call she makes.
+        assert await runtime.database.model_allowed(ACCOUNT, "team-model")
+        alice.headers["X-CSRF-Token"] = me["csrf"]
+        assert (await chat(alice, "team-model")).status_code == 200
+        shared = await chat(alice, "team-model", "shared")
+        assert shared.status_code == 200, shared.text
+        assert (await chat(alice, "m" * 201)).status_code == 422
+
+        async def send(key: str, **body: str) -> int:
+            return (await alice.post(
+                f"/api/sessions/{shared.json()['id']}/messages", json={"prompt": "Hello", "request_key": key, **body},
+            )).status_code
+
+        assert await send("one") == 202
+        assert await send("two", model="other-model") == 202
 
 
 async def test_a_gateway_sign_in_lists_its_mcp_tools_in_settings(product, monkeypatch):

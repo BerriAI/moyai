@@ -107,7 +107,6 @@ const blockerMessages: Record<string, string> = {
   automated_self_management_grants_not_supported: "Automatic changes to this workflow’s instructions or schedule are not supported yet.",
   delivery_adapter_required: "The saved delivery destination requires a delivery adapter.",
   prompt_exceeds_native_limit: "Instructions exceed the new runtime’s 500,000-character limit.",
-  model_not_enabled_in_native_core: "This model is not enabled in the new runtime.",
   model_not_enabled: "This model is not enabled.",
   legacy_occurrences_must_finish: "Earlier executions must finish before migration.",
   owner_action_required: "Only the owner can edit or migrate this definition.",

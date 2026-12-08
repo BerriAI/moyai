@@ -54,9 +54,16 @@ class Gateway:
         self.refuse_token = False
         self.down = False
         self.user_role: str | None = None
+        self.models: list[str] | None = None
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
+        if path == "/v1/models":
+            token = request.headers["authorization"].removeprefix("DPoP ")
+            assert self.keys[-1] == opened_proof(request, "GET", GATEWAY + "/v1/models", token)
+            if self.models is None:
+                return httpx.Response(503, json={"error": "temporarily_unavailable"})
+            return httpx.Response(200, json={"data": [{"id": name} for name in self.models]})
         if path == "/.well-known/litellm-cli-auth":
             return httpx.Response(200, json={
                 "issuer": GATEWAY, "resource": GATEWAY, "authorization_endpoint": GATEWAY + "/authorize",

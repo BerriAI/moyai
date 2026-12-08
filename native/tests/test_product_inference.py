@@ -109,7 +109,7 @@ async def test_atomic_tool_dispatch_with_canonical_postgres_authority(inference)
 
 async def perform(
     ctx, *, logical="logical-one", attempt=1, cost="0.120000001", handler=None, headers=None,
-    stream=False, prompt="private prompt must not persist",
+    stream=False, prompt="private prompt must not persist", model="test",
 ):
     async def upstream(request):
         ctx.calls.append(dict(request.headers))
@@ -131,7 +131,7 @@ async def perform(
             return await client.post(
                 "https://gateway.invalid/v1/responses",
                 headers=headers or {"authorization": "Bearer synthetic-inference-key"},
-                json={"model": "test", "input": prompt, "stream": stream},
+                json={"model": model, "input": prompt, "stream": stream},
             )
     finally:
         INFERENCE_ACTIVITY.reset(token)
@@ -406,6 +406,27 @@ async def test_product_transport_cannot_bypass_scope_or_route(inference):
             with pytest.raises(InferenceAdmissionError):
                 await client.request(method, "https://gateway.invalid/v1/" + route)
     assert not calls and not await requests(inference)
+
+
+async def test_a_model_outside_the_enabled_ones_leaves_only_under_the_persons_gateway_sign_in(inference, monkeypatch):
+    from dataclasses import replace
+
+    from moyai import gateway_login
+
+    ctx = inference
+    ctx.scope = replace(ctx.scope, model="team-model")
+    with pytest.raises(InferenceAdmissionError, match="not currently allowed"):
+        await perform(ctx, model="team-model")  # It would leave on the deployment key.
+    assert not ctx.calls
+
+    async def signed_in(request, database, actor_id, *, connection_id=None):
+        request.headers["Authorization"] = "DPoP the-persons-credential"
+        return True
+
+    monkeypatch.setattr(gateway_login, "authorize_request", signed_in)
+    monkeypatch.setattr(ctx.product.database.settings, "gateway_login", True)
+    await perform(ctx, logical="logical-two", model="team-model")
+    assert ctx.calls[0]["authorization"] == "DPoP the-persons-credential"
 
 
 async def test_known_preconnect_failure_can_retry_with_distinct_physical_identity(inference):

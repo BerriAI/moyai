@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING
 
 from pydantic_ai import Agent, NativeOutput, RunContext
 from pydantic_ai.capabilities import AbstractCapability, Instrumentation, durable_operation
-from pydantic_ai.durable_exec.temporal import TemporalDurability
 from pydantic_ai.messages import ModelRequest, UserPromptPart
 from pydantic_ai.models import Model, ModelRequestContext
 from pydantic_ai.models.instrumented import InstrumentationSettings
@@ -20,6 +19,7 @@ from .connections import connection_tools
 from .contracts import RunScope
 from .dot_contracts import DotDecision
 from .dot_models import PersonalDot
+from .gateway_models import GatewayDurability
 
 if TYPE_CHECKING:
     from .database import Database
@@ -151,7 +151,7 @@ def make_attention_agent(
             Authority(database),
             connection_tools(database.security, read_only=True),
             ConnectionToolSearch(strategy=connection_search, max_results=6),
-            TemporalDurability(
+            GatewayDurability(
                 models=models, run_context_type=HarnessActivityContext,
                 activity_config={
                     "start_to_close_timeout": timedelta(seconds=90),
