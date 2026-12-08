@@ -11,19 +11,17 @@ import re
 from pathlib import Path
 from typing import Any, Literal
 
-import yaml
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, TypeAdapter
 from pydantic_ai_harness.memory import MemoryConflictError
-from sqlalchemy import or_, select, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import select, update
 
 from ..billing.workspace_policy import BillingPolicyEdit, BillingPolicyView, change_policy, policy
 from ..contracts import PreparedTurn, RunScope
-from ..models import Turn, User, now
+from ..models import Turn, User
 from ..private_instructions import individual, preferences_for_user
 from ..product_auth import ACCOUNT, ProductUserDirectory, save_account, user_directory
 from ..pull_requests import PullRequestService
@@ -40,7 +38,6 @@ from .general_preferences import (
     instruction_revision,
     preference_document,
 )
-from .settings_models import SettingSecret, SettingSkill
 from .settings_views import (
     AnalyticsReport,
     SettingsAccount,
@@ -48,9 +45,6 @@ from .settings_views import (
     SettingsDeleted,
     SettingsMemoryList,
     SettingsMemoryWrite,
-    SettingsSecret,
-    SettingsSkill,
-    SettingsSkillList,
 )
 
 Scope = Literal["personal", "shared"]
@@ -62,14 +56,6 @@ if not SKILLS_ROOT.is_dir():
 
 class Input(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
-
-
-class SkillInput(Input):
-    name: str = Field(pattern=r"^[a-z0-9]+(?:-[a-z0-9]+)*$", max_length=64)
-    description: str = Field(min_length=1, max_length=1024)
-    content: str = Field(min_length=1, max_length=65_536)
-    scope: Scope = "personal"
-    enabled: bool = True
 
 
 class MemoryInput(Input):
@@ -98,33 +84,6 @@ def admin(user: User) -> None:
         raise HTTPException(403, "Administrator access is required.")
 
 
-def scope_key(scope: Scope, user: User) -> str:
-    if scope == "shared":
-        admin(user)
-        return "shared"
-    return user.id
-
-
-def accessible(model: Any, user: User):
-    return or_(model.scope_key == user.id, model.scope_key == "shared")
-
-
-def can_edit(row: Any, user: User) -> bool:
-    return user.role == "admin" if row.scope_key == "shared" else row.owner_id == user.id
-
-
-async def resource(db: Any, model: Any, identity: str, user: User) -> Any:
-    await db.execute(update(model).where(
-        model.id == identity, accessible(model, user),
-    ).values(scope_key=model.scope_key))
-    row = await db.get(model, identity)
-    if row is None or (row.scope_key != "shared" and row.owner_id != user.id):
-        raise HTTPException(404, "Resource not found.")
-    if not can_edit(row, user):
-        raise HTTPException(403, "Only administrators can change shared resources.")
-    return row
-
-
 async def lock_actor(db: Any, user: User) -> None:
     """Hold the current authorization through a mutation's commit."""
     identity = await db.scalar(update(User).where(
@@ -132,37 +91,6 @@ async def lock_actor(db: Any, user: User) -> None:
     ).values(auth_version=User.auth_version).returning(User.id))
     if identity is None:
         raise HTTPException(401, "Your access changed. Sign in again.")
-
-
-def secret_view(row: SettingSecret | SettingSkill, user: User) -> SettingsSecret:
-    return SettingsSecret(
-        id=row.id, name=row.name, description=row.description,
-        scope="shared" if row.scope_key == "shared" else "personal",
-        editable=can_edit(row, user), updated_at=row.updated_at,
-    )
-
-
-def skill_view(runtime: Any, row: SettingSkill, user: User) -> SettingsSkill:
-    return SettingsSkill(
-        **secret_view(row, user).model_dump(), content=runtime.security.unseal(row.content).decode(),
-        enabled=row.enabled,
-    )
-
-
-def bundled_skills() -> list[dict[str, Any]]:
-    rows = []
-    for path in sorted(SKILLS_ROOT.glob("*/SKILL.md")):
-        text = path.read_text()
-        sections = text.split("---", 2)
-        meta = yaml.safe_load(sections[1]) if len(sections) == 3 and not sections[0].strip() else {}
-        meta = meta if isinstance(meta, dict) else {}
-        name = str(meta.get("name") or path.parent.name)
-        rows.append({
-            "id": f"bundled:{name}", "name": name, "description": str(meta.get("description") or ""),
-            "content": sections[2].strip() if len(sections) == 3 else text,
-            "scope": "bundled", "enabled": True, "editable": False, "updated_at": None,
-        })
-    return rows
 
 
 async def memory_namespaces(runtime: Any, user: User) -> list[dict[str, str]]:
@@ -329,57 +257,6 @@ def routes(runtime: Any, actor: Any) -> APIRouter:
             "automations": {**CAPABILITIES, "run": False, "execution_backend": "temporal"},
             "users": user.role == "admin", "performance": user.role == "admin", "usage": user.role == "admin",
         }
-
-    @router.get("/skills", operation_id="listSettingsSkills")
-    async def skills(user: User = Depends(actor)) -> SettingsSkillList:
-        async with runtime.database.sessions() as db:
-            rows = await db.scalars(select(SettingSkill).where(accessible(SettingSkill, user)).order_by(
-                SettingSkill.name,
-            ))
-            return SettingsSkillList.model_validate({
-                "skills": [*bundled_skills(), *(skill_view(runtime, row, user) for row in rows)],
-                "capabilities": capabilities(user)["skills"],
-            })
-
-    @router.post("/skills", status_code=201, operation_id="createSettingsSkill")
-    async def create_skill(body: SkillInput, user: User = Depends(actor)) -> SettingsSkill:
-        key = scope_key(body.scope, user)
-        try:
-            async with runtime.database.sessions.begin() as db:
-                await lock_actor(db, user)
-                row = SettingSkill(
-                    owner_id=user.id, scope_key=key, name=body.name, description=body.description,
-                    content=runtime.security.seal(body.content), enabled=body.enabled,
-                )
-                db.add(row)
-                await db.flush()
-                result = skill_view(runtime, row, user)
-            return result
-        except IntegrityError:
-            raise HTTPException(409, "A skill with this name already exists in that scope.") from None
-
-    @router.patch("/skills/{identity}", operation_id="updateSettingsSkill")
-    async def edit_skill(identity: str, body: SkillInput, user: User = Depends(actor)) -> SettingsSkill:
-        key = scope_key(body.scope, user)
-        try:
-            async with runtime.database.sessions.begin() as db:
-                await lock_actor(db, user)
-                row = await resource(db, SettingSkill, identity, user)
-                row.name, row.description, row.content = body.name, body.description, runtime.security.seal(body.content)
-                row.scope_key, row.enabled, row.updated_at = key, body.enabled, now()
-                # Moving a shared record to personal explicitly transfers its ownership.
-                row.owner_id = user.id
-                await db.flush()
-                return skill_view(runtime, row, user)
-        except IntegrityError:
-            raise HTTPException(409, "A skill with this name already exists in that scope.") from None
-
-    @router.delete("/skills/{identity}", operation_id="deleteSettingsSkill")
-    async def delete_skill(identity: str, user: User = Depends(actor)) -> SettingsDeleted:
-        async with runtime.database.sessions.begin() as db:
-            await lock_actor(db, user)
-            await db.delete(await resource(db, SettingSkill, identity, user))
-        return SettingsDeleted(deleted=True)
 
     # Product mode answers these settings routes from the product services, so
     # each path has one handler and one documented contract for both modes.

@@ -97,7 +97,6 @@ async function handle(req,res,next) {
     if(state.skillError)return json({detail:'Temporary skill outage.'},503);
     return json({skills:(state.skillsBySession?.[url.searchParams.get('session_id')]||state.skills||[]).filter(row=>url.searchParams.get('shared')!=='true'||row.scope!=='personal'),has_more:false,next_offset:null});
   }
-  if(url.pathname==='/api/settings/skills')return json({skills:[],capabilities:{}});
   if(url.pathname.startsWith('/api/turns/')&&req.method==='PATCH') {
     const message=state.messages.find(row=>row.turn_id===url.pathname.split('/')[3]);
     if(message)message.content=data.prompt;

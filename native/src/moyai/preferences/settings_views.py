@@ -24,35 +24,6 @@ class SettingsCrudCapabilities(View):
     delete: bool
 
 
-class SettingsSharedCapabilities(SettingsCrudCapabilities):
-    shared: bool
-
-
-class SettingsSkill(View):
-    id: str
-    name: str
-    description: str
-    content: str
-    scope: Literal["personal", "shared", "bundled"]
-    enabled: bool
-    editable: bool
-    updated_at: str | None
-
-
-class SettingsSkillList(View):
-    skills: list[SettingsSkill]
-    capabilities: SettingsSharedCapabilities
-
-
-class SettingsSecret(View):
-    id: str
-    name: str
-    description: str
-    scope: Literal["personal", "shared"]
-    editable: bool
-    updated_at: str
-
-
 class SettingsMemoryFile(View):
     namespace: str
     path: str

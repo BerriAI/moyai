@@ -2,7 +2,6 @@
 import pytest
 from fastapi import HTTPException
 
-from moyai.preferences.settings_models import SettingSkill
 from moyai.skill_invocations import has_invocations, references, slack_references
 from moyai.skill_mentions import display_text, marker, mentions
 
@@ -82,12 +81,3 @@ def test_multiple_inline_references_preserve_prose_and_have_a_combined_limit():
     assert [row.reference for row in mentions(prompt)] == ["personal:team", "org:team"]
     with pytest.raises(HTTPException):
         has_invocations("Please use " + " ".join([token] * 9))
-
-
-async def save_skill(runtime, actor_id, name="team", scope=None, content="Report the violet verification code."):
-    async with runtime.database.sessions.begin() as db:
-        row = SettingSkill(name=name, owner_id=actor_id, description="Synthetic team skill", scope_key=scope or actor_id,
-                           content=runtime.security.seal(content), enabled=True)
-        db.add(row)
-        await db.flush()
-        return row.id

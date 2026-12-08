@@ -287,8 +287,7 @@ or the connected product's account services when running in a hosted workspace.
   fail explicitly. Up to eight skill selections and 500,000 characters
   of combined skill context are supported per message. Supporting-file contents
   are provided to the agent; files needed for execution must first be written
-  to its workspace. Bundled skills, and skills saved through the older
-  `/api/settings/skills` endpoints, also remain available through Pydantic's
+  to its workspace. Bundled skills also remain available through Pydantic's
   deferred capability mechanism.
   Ask the agent to create, read, update or
   delete a saved skill. Its `skill_list`, `skill_read`, `skill_create`,
