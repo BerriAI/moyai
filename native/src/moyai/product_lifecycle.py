@@ -53,7 +53,7 @@ class _CoordinatorClient:
 class ProductRoleLifecycle:
     def __init__(self, runtime: Runtime):
         if runtime.product_config.role not in {"api", "coordinator", "broker", "worker"}:
-            raise ValueError("Use the standalone preview lifecycle for local combined execution.")
+            raise ValueError("The all-roles local runtime has no role lifecycle.")
         self.runtime = runtime
         self.role = runtime.product_config.role
         self.ready = False

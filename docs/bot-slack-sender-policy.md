@@ -7,7 +7,6 @@ the bot. Existing installations and historical task receipts keep this default.
 **Organization members** allows verified individuals in this Moyai organization
 to interact in Slack without direct bot sharing. This requires product identity,
 organization Slack direct messages, and identity linking to be enabled.
-Standalone mappings do not establish organization membership.
 
 Changing the setting requires Can configure, the current bot revision, and an
 explicit shared-context acknowledgment when selecting organization access.

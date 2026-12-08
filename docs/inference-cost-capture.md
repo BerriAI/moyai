@@ -43,8 +43,8 @@ together with its gateway and key scope.
 
 Failed product turns with no SDK usage and no dispatched attempt in either
 durable ledger do not create fictitious missing-cost requests. They remain
-visible as turns and are counted as `undispatched_failed_turns`. Standalone or
-historical turns without that admission evidence, and any turn with an observed
+visible as turns and are counted as `undispatched_failed_turns`. Historical
+turns without that admission evidence, and any turn with an observed
 or uncertain dispatched attempt, retain their unknown-cost treatment.
 
 This change requires no schema migration. Deploy through the normal release

@@ -225,7 +225,7 @@ def test_reviewed_production_roles_reach_runtime_only_after_dependency_check(env
 
 def test_local_rehearsal_is_explicit_loopback_and_owns_only_native_execution(environment):
     environment.update(
-        MOYAI_PRODUCT_LOCAL_REHEARSAL="true", MOYAI_RUNTIME_ROLE="standalone",
+        MOYAI_PRODUCT_LOCAL_REHEARSAL="true", MOYAI_RUNTIME_ROLE="all",
         MOYAI_COORDINATOR_HANDOFF="false", MOYAI_SEPARATE_BROKER="false",
     )
     config = configured(environment)

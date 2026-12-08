@@ -35,16 +35,16 @@ def build_role_plan(config: ProductConfig) -> RolePlan:
     """Describe reviewed ownership; schema/owner/drain checks still run at startup."""
     role = config.role
     blockers: tuple[str, ...] = ()
-    if role not in {"api", "coordinator", "broker", "worker", "standalone"}:
+    if role not in {"api", "coordinator", "broker", "worker", "all"}:
         blockers = ("The native runtime role is not supported.",)
-    elif role == "standalone" and not config.local_rehearsal:
+    elif role == "all" and not config.local_rehearsal:
         blockers = ("Startup requires an explicit API/coordinator/broker/worker role.",)
     return RolePlan(
         # Each distributed role has an HTTP health listener. ProductRoleMiddleware
         # limits business routes to the role that actually owns them.
         role=role, serve_api=True,
-        run_dispatcher=role in {"coordinator", "standalone"},
-        run_worker=role == "worker" or role == "standalone",
+        run_dispatcher=role in {"coordinator", "all"},
+        run_worker=role == "worker" or role == "all",
         blockers=blockers,
     )
 

@@ -163,7 +163,7 @@ class ProductInferenceService:
             return
         if not self.database.settings.postgres_url or self.database.product_identity is None:
             raise InferenceAdmissionError("Product inference requires canonical PostgreSQL admission.")
-        if self.settings.moyai_runtime_role != "standalone" and not self.settings.moyai_separate_broker:
+        if self.settings.moyai_runtime_role != "all" and not self.settings.moyai_separate_broker:
             raise InferenceAdmissionError("Distributed native inference requires the separate product broker.")
         if self.remote:
             self.started = True
@@ -366,7 +366,9 @@ class ProductInferenceService:
             )
             if self.database.settings.gateway_login:
                 from .gateway_login import authorize_request
-                await authorize_request(request, self.database, scope.payer_id)
+                await authorize_request(
+                    request, self.database, scope.payer_id, connection_id=scope.gateway_login_connection_id,
+                )
             request.headers["x-litellm-call-id"] = request_id
             request.headers["x-litellm-spend-logs-metadata"] = json.dumps({"moyai_request_id": request_id})
             capture.admission = admission

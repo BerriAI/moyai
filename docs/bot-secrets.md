@@ -43,6 +43,5 @@ Personal-secret grants and chat-driven creation/approval remain separate work.
 When a bot needs an unconfigured key, the request is refused without creating a
 personal credential form or asking for the value in chat.
 
-The product broker is required. Standalone settings show that requirement and
-do not offer a save operation. Native protocol 23 fences mixed-role execution.
+The product broker is required. Native protocol 23 fences mixed-role execution.
 Live Slack transport must be verified separately from credential authorization.

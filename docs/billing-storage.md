@@ -53,7 +53,6 @@ available for diagnostic readers.
 
 Use the existing PostgreSQL connection and explicit distinct schemas:
 `MOYAI_DATABASE_URL`, `MOYAI_DATABASE_SCHEMA`, and `MOYAI_NATIVE_SCHEMA`.
-Standalone SQLite is unchanged.
 
 Follow the existing maintenance and backup procedure. Canonical schema v22
 recognizes the completed compatibility view during future migrations. Native
@@ -160,11 +159,10 @@ the same actor namespace as historical charges; explicit configured mappings
 take precedence. Equal raw IDs alone never join accounts. These report mappings
 do not grant private-session access or establish missing charge provenance.
 
-The existing `/api/settings/usage` URL remains a compatibility adapter for
-clients expecting the older dashboard shape. `/api/admin/spend` and personal
-`/api/spend` retain their existing scopes. They do not own separate spend
-calculations. Standalone installations, which have no product history, keep
-their native usage API.
+The older `/api/settings/usage` URL is removed. Clients that used it read the
+same report from `/api/settings/billing?include_activity=true`. `/api/admin/spend`
+and personal `/api/spend` retain their existing scopes. They do not own separate
+spend calculations.
 
 Date and canonical user filters apply to the financial report. `model` selects
 the recorded inference alias; `root_model` and `turn_status` select the saved

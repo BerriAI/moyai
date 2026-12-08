@@ -77,7 +77,7 @@ def test_only_explicit_bridge_keeps_the_unversioned_role_contracts(environment):
 
 @pytest.mark.parametrize("change", [
     {"MOYAI_WORKER_DEPLOYMENT": "", "MOYAI_WORKER_BUILD_ID": ""},
-    {"MOYAI_RUNTIME_ROLE": "standalone"},
+    {"MOYAI_RUNTIME_ROLE": "all"},
 ])
 def test_invalid_bridge_configuration_is_rejected(environment, change):
     with pytest.raises(ValueError):

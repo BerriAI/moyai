@@ -2906,82 +2906,6 @@
         "title": "AutomationDefinition",
         "type": "object"
       },
-      "AutomationEdit": {
-        "additionalProperties": false,
-        "properties": {
-          "paused": {
-            "title": "Paused",
-            "type": "boolean"
-          }
-        },
-        "required": [
-          "paused"
-        ],
-        "title": "AutomationEdit",
-        "type": "object"
-      },
-      "AutomationInput": {
-        "additionalProperties": false,
-        "properties": {
-          "connections": {
-            "items": {
-              "type": "string"
-            },
-            "maxItems": 30,
-            "title": "Connections",
-            "type": "array"
-          },
-          "interval_minutes": {
-            "maximum": 525600.0,
-            "minimum": 5.0,
-            "title": "Interval Minutes",
-            "type": "integer"
-          },
-          "model": {
-            "anyOf": [
-              {
-                "maxLength": 200,
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Model"
-          },
-          "name": {
-            "maxLength": 150,
-            "minLength": 1,
-            "title": "Name",
-            "type": "string"
-          },
-          "paused": {
-            "default": false,
-            "title": "Paused",
-            "type": "boolean"
-          },
-          "prompt": {
-            "maxLength": 100000,
-            "minLength": 1,
-            "title": "Prompt",
-            "type": "string"
-          },
-          "session_id": {
-            "maxLength": 36,
-            "minLength": 1,
-            "title": "Session Id",
-            "type": "string"
-          }
-        },
-        "required": [
-          "name",
-          "prompt",
-          "session_id",
-          "interval_minutes"
-        ],
-        "title": "AutomationInput",
-        "type": "object"
-      },
       "BillingCapabilities": {
         "properties": {
           "bill_mutations": {
@@ -8379,7 +8303,7 @@
                 "type": "null"
               }
             ],
-            "description": "Exact sign-in email in a product organization, or sign-in name in standalone mode.",
+            "description": "Exact sign-in email, or the username of a username account.",
             "title": "Username"
           }
         },
@@ -10666,10 +10590,6 @@
           },
           "kind": {
             "enum": [
-              "github",
-              "linear",
-              "notion",
-              "slack",
               "mcp",
               "litellm"
             ],
@@ -10761,6 +10681,11 @@
                 "type": "null"
               }
             ]
+          },
+          "gateway_login": {
+            "default": false,
+            "title": "Gateway Login",
+            "type": "boolean"
           },
           "mcp": {
             "anyOf": [
@@ -10857,6 +10782,10 @@
                 "type": "null"
               }
             ]
+          },
+          "gateway_login": {
+            "title": "Gateway Login",
+            "type": "boolean"
           },
           "mcp": {
             "anyOf": [
@@ -11251,6 +11180,60 @@
           "request_key"
         ],
         "title": "ContinuationRequest",
+        "type": "object"
+      },
+      "CreateSkill": {
+        "additionalProperties": false,
+        "properties": {
+          "description": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "title": "Description",
+            "type": "string"
+          },
+          "instructions": {
+            "maxLength": 65536,
+            "minLength": 1,
+            "title": "Instructions",
+            "type": "string"
+          },
+          "name": {
+            "maxLength": 64,
+            "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+            "title": "Name",
+            "type": "string"
+          },
+          "scope": {
+            "default": "personal",
+            "enum": [
+              "personal",
+              "organization"
+            ],
+            "title": "Scope",
+            "type": "string"
+          },
+          "supporting_files": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Relative paths to UTF-8 text. Omit to retain existing files; {} removes them.",
+            "title": "Supporting Files"
+          }
+        },
+        "required": [
+          "name",
+          "description",
+          "instructions"
+        ],
+        "title": "CreateSkill",
         "type": "object"
       },
       "CredentialAccessInputField": {
@@ -12979,6 +12962,14 @@
           "mcp": {
             "$ref": "#/components/schemas/GatewayCapability-Input"
           },
+          "mcp_catalog": {
+            "items": {
+              "$ref": "#/components/schemas/GatewayTool-Input"
+            },
+            "maxItems": 200,
+            "title": "Mcp Catalog",
+            "type": "array"
+          },
           "skill_catalog": {
             "items": {
               "$ref": "#/components/schemas/GatewaySkill-Input"
@@ -13003,6 +12994,14 @@
           "mcp": {
             "$ref": "#/components/schemas/GatewayCapability-Output"
           },
+          "mcp_catalog": {
+            "items": {
+              "$ref": "#/components/schemas/GatewayTool-Output"
+            },
+            "maxItems": 200,
+            "title": "Mcp Catalog",
+            "type": "array"
+          },
           "skill_catalog": {
             "items": {
               "$ref": "#/components/schemas/GatewaySkill-Output"
@@ -13018,7 +13017,8 @@
         "required": [
           "skills",
           "mcp",
-          "skill_catalog"
+          "skill_catalog",
+          "mcp_catalog"
         ],
         "title": "GatewayDiscovery",
         "type": "object"
@@ -13110,6 +13110,47 @@
           "updated_at"
         ],
         "title": "GatewaySkill",
+        "type": "object"
+      },
+      "GatewayTool-Input": {
+        "properties": {
+          "description": {
+            "default": "",
+            "maxLength": 300,
+            "title": "Description",
+            "type": "string"
+          },
+          "name": {
+            "maxLength": 200,
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "title": "GatewayTool",
+        "type": "object"
+      },
+      "GatewayTool-Output": {
+        "properties": {
+          "description": {
+            "default": "",
+            "maxLength": 300,
+            "title": "Description",
+            "type": "string"
+          },
+          "name": {
+            "maxLength": 200,
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "description"
+        ],
+        "title": "GatewayTool",
         "type": "object"
       },
       "GeneralPreferences-Input": {
@@ -15423,33 +15464,6 @@
           "end"
         ],
         "title": "MeetingPeriod",
-        "type": "object"
-      },
-      "MemoryInput": {
-        "additionalProperties": false,
-        "properties": {
-          "content": {
-            "maxLength": 65536,
-            "title": "Content",
-            "type": "string"
-          },
-          "version": {
-            "anyOf": [
-              {
-                "maxLength": 200,
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Version"
-          }
-        },
-        "required": [
-          "content"
-        ],
-        "title": "MemoryInput",
         "type": "object"
       },
       "MessageAttachment": {
@@ -19835,6 +19849,35 @@
         "title": "ProductSkillSummary",
         "type": "object"
       },
+      "ProductSkillWrite": {
+        "properties": {
+          "archived": {
+            "title": "Archived",
+            "type": "boolean"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          },
+          "source": {
+            "const": "canonical",
+            "title": "Source",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "revision",
+          "archived",
+          "source"
+        ],
+        "title": "ProductSkillWrite",
+        "type": "object"
+      },
       "ProductUpdateSecret": {
         "additionalProperties": false,
         "properties": {
@@ -22495,108 +22538,6 @@
         "title": "Save",
         "type": "object"
       },
-      "SecretEdit": {
-        "additionalProperties": false,
-        "properties": {
-          "description": {
-            "anyOf": [
-              {
-                "maxLength": 1000,
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Description"
-          },
-          "name": {
-            "anyOf": [
-              {
-                "maxLength": 100,
-                "pattern": "^[A-Za-z][A-Za-z0-9_.-]*$",
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Name"
-          },
-          "scope": {
-            "anyOf": [
-              {
-                "enum": [
-                  "personal",
-                  "shared"
-                ],
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Scope"
-          },
-          "value": {
-            "anyOf": [
-              {
-                "format": "password",
-                "maxLength": 65536,
-                "minLength": 1,
-                "type": "string",
-                "writeOnly": true
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Value"
-          }
-        },
-        "title": "SecretEdit",
-        "type": "object"
-      },
-      "SecretInput": {
-        "additionalProperties": false,
-        "properties": {
-          "description": {
-            "default": "",
-            "maxLength": 1000,
-            "title": "Description",
-            "type": "string"
-          },
-          "name": {
-            "maxLength": 100,
-            "pattern": "^[A-Za-z][A-Za-z0-9_.-]*$",
-            "title": "Name",
-            "type": "string"
-          },
-          "scope": {
-            "default": "personal",
-            "enum": [
-              "personal",
-              "shared"
-            ],
-            "title": "Scope",
-            "type": "string"
-          },
-          "value": {
-            "format": "password",
-            "maxLength": 65536,
-            "minLength": 1,
-            "title": "Value",
-            "type": "string",
-            "writeOnly": true
-          }
-        },
-        "required": [
-          "name",
-          "value"
-        ],
-        "title": "SecretInput",
-        "type": "object"
-      },
       "SelfManagement-Input": {
         "additionalProperties": false,
         "properties": {
@@ -24277,192 +24218,6 @@
         "title": "SettingsAccountList",
         "type": "object"
       },
-      "SettingsAutomation": {
-        "properties": {
-          "connections": {
-            "items": {
-              "type": "string"
-            },
-            "title": "Connections",
-            "type": "array"
-          },
-          "editable": {
-            "title": "Editable",
-            "type": "boolean"
-          },
-          "id": {
-            "title": "Id",
-            "type": "string"
-          },
-          "interval_minutes": {
-            "title": "Interval Minutes",
-            "type": "integer"
-          },
-          "model": {
-            "title": "Model",
-            "type": "string"
-          },
-          "name": {
-            "title": "Name",
-            "type": "string"
-          },
-          "paused": {
-            "title": "Paused",
-            "type": "boolean"
-          },
-          "prompt": {
-            "title": "Prompt",
-            "type": "string"
-          },
-          "session_id": {
-            "title": "Session Id",
-            "type": "string"
-          },
-          "state": {
-            "title": "State",
-            "type": "string"
-          },
-          "updated_at": {
-            "title": "Updated At",
-            "type": "string"
-          }
-        },
-        "required": [
-          "id",
-          "name",
-          "prompt",
-          "session_id",
-          "model",
-          "connections",
-          "interval_minutes",
-          "paused",
-          "state",
-          "updated_at",
-          "editable"
-        ],
-        "title": "SettingsAutomation",
-        "type": "object"
-      },
-      "SettingsAutomationCapabilities": {
-        "properties": {
-          "create": {
-            "title": "Create",
-            "type": "boolean"
-          },
-          "delete": {
-            "title": "Delete",
-            "type": "boolean"
-          },
-          "execution_backend": {
-            "const": "temporal",
-            "title": "Execution Backend",
-            "type": "string"
-          },
-          "reason": {
-            "title": "Reason",
-            "type": "string"
-          },
-          "run": {
-            "title": "Run",
-            "type": "boolean"
-          },
-          "runtime_available": {
-            "title": "Runtime Available",
-            "type": "boolean"
-          },
-          "update": {
-            "title": "Update",
-            "type": "boolean"
-          }
-        },
-        "required": [
-          "create",
-          "update",
-          "delete",
-          "run",
-          "runtime_available",
-          "execution_backend",
-          "reason"
-        ],
-        "title": "SettingsAutomationCapabilities",
-        "type": "object"
-      },
-      "SettingsAutomationList": {
-        "properties": {
-          "automations": {
-            "items": {
-              "$ref": "#/components/schemas/SettingsAutomation"
-            },
-            "title": "Automations",
-            "type": "array"
-          },
-          "capabilities": {
-            "$ref": "#/components/schemas/SettingsAutomationCapabilities"
-          },
-          "reason": {
-            "title": "Reason",
-            "type": "string"
-          }
-        },
-        "required": [
-          "automations",
-          "capabilities",
-          "reason"
-        ],
-        "title": "SettingsAutomationList",
-        "type": "object"
-      },
-      "SettingsAutomationLog": {
-        "properties": {
-          "created_at": {
-            "title": "Created At",
-            "type": "string"
-          },
-          "id": {
-            "title": "Id",
-            "type": "string"
-          },
-          "status": {
-            "title": "Status",
-            "type": "string"
-          },
-          "turn_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Turn Id"
-          }
-        },
-        "required": [
-          "id",
-          "turn_id",
-          "status",
-          "created_at"
-        ],
-        "title": "SettingsAutomationLog",
-        "type": "object"
-      },
-      "SettingsAutomationLogs": {
-        "properties": {
-          "logs": {
-            "items": {
-              "$ref": "#/components/schemas/SettingsAutomationLog"
-            },
-            "title": "Logs",
-            "type": "array"
-          }
-        },
-        "required": [
-          "logs"
-        ],
-        "title": "SettingsAutomationLogs",
-        "type": "object"
-      },
       "SettingsCrudCapabilities": {
         "properties": {
           "create": {
@@ -24484,474 +24239,6 @@
           "delete"
         ],
         "title": "SettingsCrudCapabilities",
-        "type": "object"
-      },
-      "SettingsDeleted": {
-        "properties": {
-          "deleted": {
-            "title": "Deleted",
-            "type": "boolean"
-          }
-        },
-        "required": [
-          "deleted"
-        ],
-        "title": "SettingsDeleted",
-        "type": "object"
-      },
-      "SettingsEngine": {
-        "properties": {
-          "agent": {
-            "title": "Agent",
-            "type": "string"
-          },
-          "durability": {
-            "title": "Durability",
-            "type": "string"
-          },
-          "harness": {
-            "title": "Harness",
-            "type": "string"
-          },
-          "sandbox": {
-            "title": "Sandbox",
-            "type": "string"
-          }
-        },
-        "required": [
-          "agent",
-          "harness",
-          "durability",
-          "sandbox"
-        ],
-        "title": "SettingsEngine",
-        "type": "object"
-      },
-      "SettingsMemoryFile": {
-        "properties": {
-          "content": {
-            "title": "Content",
-            "type": "string"
-          },
-          "namespace": {
-            "title": "Namespace",
-            "type": "string"
-          },
-          "path": {
-            "title": "Path",
-            "type": "string"
-          },
-          "truncated": {
-            "title": "Truncated",
-            "type": "boolean"
-          },
-          "version": {
-            "title": "Version",
-            "type": "string"
-          }
-        },
-        "required": [
-          "namespace",
-          "path",
-          "content",
-          "version",
-          "truncated"
-        ],
-        "title": "SettingsMemoryFile",
-        "type": "object"
-      },
-      "SettingsMemoryList": {
-        "properties": {
-          "capabilities": {
-            "$ref": "#/components/schemas/SettingsCrudCapabilities"
-          },
-          "default_namespace": {
-            "title": "Default Namespace",
-            "type": "string"
-          },
-          "memories": {
-            "items": {
-              "$ref": "#/components/schemas/SettingsMemoryFile"
-            },
-            "title": "Memories",
-            "type": "array"
-          },
-          "namespace": {
-            "title": "Namespace",
-            "type": "string"
-          },
-          "namespaces": {
-            "items": {
-              "$ref": "#/components/schemas/SettingsMemoryNamespace"
-            },
-            "title": "Namespaces",
-            "type": "array"
-          },
-          "truncated": {
-            "title": "Truncated",
-            "type": "boolean"
-          }
-        },
-        "required": [
-          "memories",
-          "namespaces",
-          "default_namespace",
-          "namespace",
-          "truncated",
-          "capabilities"
-        ],
-        "title": "SettingsMemoryList",
-        "type": "object"
-      },
-      "SettingsMemoryNamespace": {
-        "properties": {
-          "id": {
-            "title": "Id",
-            "type": "string"
-          },
-          "label": {
-            "title": "Label",
-            "type": "string"
-          }
-        },
-        "required": [
-          "id",
-          "label"
-        ],
-        "title": "SettingsMemoryNamespace",
-        "type": "object"
-      },
-      "SettingsMemoryWrite": {
-        "properties": {
-          "content": {
-            "title": "Content",
-            "type": "string"
-          },
-          "namespace": {
-            "title": "Namespace",
-            "type": "string"
-          },
-          "path": {
-            "title": "Path",
-            "type": "string"
-          },
-          "version": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Version"
-          }
-        },
-        "required": [
-          "namespace",
-          "path",
-          "content",
-          "version"
-        ],
-        "title": "SettingsMemoryWrite",
-        "type": "object"
-      },
-      "SettingsOverview": {
-        "properties": {
-          "capabilities": {
-            "$ref": "#/components/schemas/SettingsOverviewCapabilities"
-          },
-          "counts": {
-            "additionalProperties": {
-              "type": "integer"
-            },
-            "title": "Counts",
-            "type": "object"
-          },
-          "engine": {
-            "$ref": "#/components/schemas/SettingsEngine"
-          },
-          "user": {
-            "$ref": "#/components/schemas/SettingsOverviewUser"
-          }
-        },
-        "required": [
-          "user",
-          "counts",
-          "capabilities",
-          "engine"
-        ],
-        "title": "SettingsOverview",
-        "type": "object"
-      },
-      "SettingsOverviewCapabilities": {
-        "properties": {
-          "automations": {
-            "$ref": "#/components/schemas/SettingsAutomationCapabilities"
-          },
-          "memory": {
-            "$ref": "#/components/schemas/SettingsCrudCapabilities"
-          },
-          "performance": {
-            "title": "Performance",
-            "type": "boolean"
-          },
-          "secrets": {
-            "$ref": "#/components/schemas/SettingsSecretCapabilities"
-          },
-          "skills": {
-            "$ref": "#/components/schemas/SettingsSharedCapabilities"
-          },
-          "usage": {
-            "title": "Usage",
-            "type": "boolean"
-          },
-          "users": {
-            "title": "Users",
-            "type": "boolean"
-          }
-        },
-        "required": [
-          "skills",
-          "memory",
-          "secrets",
-          "automations",
-          "users",
-          "performance",
-          "usage"
-        ],
-        "title": "SettingsOverviewCapabilities",
-        "type": "object"
-      },
-      "SettingsOverviewUser": {
-        "properties": {
-          "id": {
-            "title": "Id",
-            "type": "string"
-          },
-          "name": {
-            "title": "Name",
-            "type": "string"
-          },
-          "role": {
-            "title": "Role",
-            "type": "string"
-          }
-        },
-        "required": [
-          "id",
-          "name",
-          "role"
-        ],
-        "title": "SettingsOverviewUser",
-        "type": "object"
-      },
-      "SettingsSecret": {
-        "properties": {
-          "description": {
-            "title": "Description",
-            "type": "string"
-          },
-          "editable": {
-            "title": "Editable",
-            "type": "boolean"
-          },
-          "id": {
-            "title": "Id",
-            "type": "string"
-          },
-          "name": {
-            "title": "Name",
-            "type": "string"
-          },
-          "scope": {
-            "enum": [
-              "personal",
-              "shared"
-            ],
-            "title": "Scope",
-            "type": "string"
-          },
-          "updated_at": {
-            "title": "Updated At",
-            "type": "string"
-          }
-        },
-        "required": [
-          "id",
-          "name",
-          "description",
-          "scope",
-          "editable",
-          "updated_at"
-        ],
-        "title": "SettingsSecret",
-        "type": "object"
-      },
-      "SettingsSecretCapabilities": {
-        "properties": {
-          "agent_access": {
-            "title": "Agent Access",
-            "type": "boolean"
-          },
-          "create": {
-            "title": "Create",
-            "type": "boolean"
-          },
-          "delete": {
-            "title": "Delete",
-            "type": "boolean"
-          },
-          "shared": {
-            "title": "Shared",
-            "type": "boolean"
-          },
-          "update": {
-            "title": "Update",
-            "type": "boolean"
-          }
-        },
-        "required": [
-          "create",
-          "update",
-          "delete",
-          "shared",
-          "agent_access"
-        ],
-        "title": "SettingsSecretCapabilities",
-        "type": "object"
-      },
-      "SettingsSecretList": {
-        "properties": {
-          "capabilities": {
-            "$ref": "#/components/schemas/SettingsSecretCapabilities"
-          },
-          "reason": {
-            "title": "Reason",
-            "type": "string"
-          },
-          "secrets": {
-            "items": {
-              "$ref": "#/components/schemas/SettingsSecret"
-            },
-            "title": "Secrets",
-            "type": "array"
-          }
-        },
-        "required": [
-          "secrets",
-          "capabilities",
-          "reason"
-        ],
-        "title": "SettingsSecretList",
-        "type": "object"
-      },
-      "SettingsSharedCapabilities": {
-        "properties": {
-          "create": {
-            "title": "Create",
-            "type": "boolean"
-          },
-          "delete": {
-            "title": "Delete",
-            "type": "boolean"
-          },
-          "shared": {
-            "title": "Shared",
-            "type": "boolean"
-          },
-          "update": {
-            "title": "Update",
-            "type": "boolean"
-          }
-        },
-        "required": [
-          "create",
-          "update",
-          "delete",
-          "shared"
-        ],
-        "title": "SettingsSharedCapabilities",
-        "type": "object"
-      },
-      "SettingsSkill": {
-        "properties": {
-          "content": {
-            "title": "Content",
-            "type": "string"
-          },
-          "description": {
-            "title": "Description",
-            "type": "string"
-          },
-          "editable": {
-            "title": "Editable",
-            "type": "boolean"
-          },
-          "enabled": {
-            "title": "Enabled",
-            "type": "boolean"
-          },
-          "id": {
-            "title": "Id",
-            "type": "string"
-          },
-          "name": {
-            "title": "Name",
-            "type": "string"
-          },
-          "scope": {
-            "enum": [
-              "personal",
-              "shared",
-              "bundled"
-            ],
-            "title": "Scope",
-            "type": "string"
-          },
-          "updated_at": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Updated At"
-          }
-        },
-        "required": [
-          "id",
-          "name",
-          "description",
-          "content",
-          "scope",
-          "enabled",
-          "editable",
-          "updated_at"
-        ],
-        "title": "SettingsSkill",
-        "type": "object"
-      },
-      "SettingsSkillList": {
-        "properties": {
-          "capabilities": {
-            "$ref": "#/components/schemas/SettingsSharedCapabilities"
-          },
-          "skills": {
-            "items": {
-              "$ref": "#/components/schemas/SettingsSkill"
-            },
-            "title": "Skills",
-            "type": "array"
-          }
-        },
-        "required": [
-          "skills",
-          "capabilities"
-        ],
-        "title": "SettingsSkillList",
         "type": "object"
       },
       "SignInRedirect": {
@@ -24982,50 +24269,6 @@
           }
         },
         "title": "SignInStart",
-        "type": "object"
-      },
-      "SkillInput": {
-        "additionalProperties": false,
-        "properties": {
-          "content": {
-            "maxLength": 65536,
-            "minLength": 1,
-            "title": "Content",
-            "type": "string"
-          },
-          "description": {
-            "maxLength": 1024,
-            "minLength": 1,
-            "title": "Description",
-            "type": "string"
-          },
-          "enabled": {
-            "default": true,
-            "title": "Enabled",
-            "type": "boolean"
-          },
-          "name": {
-            "maxLength": 64,
-            "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
-            "title": "Name",
-            "type": "string"
-          },
-          "scope": {
-            "default": "personal",
-            "enum": [
-              "personal",
-              "shared"
-            ],
-            "title": "Scope",
-            "type": "string"
-          }
-        },
-        "required": [
-          "name",
-          "description",
-          "content"
-        ],
-        "title": "SkillInput",
         "type": "object"
       },
       "SlackDeliveryRetry": {
@@ -26651,6 +25894,69 @@
           "subagents_limited"
         ],
         "title": "TurnWorkProgress",
+        "type": "object"
+      },
+      "UpdateSkill": {
+        "additionalProperties": false,
+        "properties": {
+          "archived": {
+            "default": false,
+            "title": "Archived",
+            "type": "boolean"
+          },
+          "description": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "title": "Description",
+            "type": "string"
+          },
+          "instructions": {
+            "maxLength": 65536,
+            "minLength": 1,
+            "title": "Instructions",
+            "type": "string"
+          },
+          "name": {
+            "maxLength": 64,
+            "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+            "title": "Name",
+            "type": "string"
+          },
+          "revision": {
+            "description": "Current revision returned by skill_read.",
+            "minimum": 1.0,
+            "title": "Revision",
+            "type": "integer"
+          },
+          "skill_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "title": "Skill Id",
+            "type": "string"
+          },
+          "supporting_files": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Relative paths to UTF-8 text. Omit to retain existing files; {} removes them.",
+            "title": "Supporting Files"
+          }
+        },
+        "required": [
+          "name",
+          "description",
+          "instructions",
+          "skill_id",
+          "revision"
+        ],
+        "title": "UpdateSkill",
         "type": "object"
       },
       "UploadedFile": {
@@ -36124,9 +35430,129 @@
           }
         },
         "summary": "Listing"
+      },
+      "post": {
+        "operationId": "createProductSkill",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateSkill"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProductSkillWrite"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Create"
+      },
+      "put": {
+        "operationId": "updateProductSkill",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateSkill"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProductSkillWrite"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Update"
       }
     },
     "/api/product/skills/{skill_id}": {
+      "delete": {
+        "operationId": "deleteProductSkill",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "skill_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{32}$",
+              "title": "Skill Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "revision",
+            "required": true,
+            "schema": {
+              "minimum": 1,
+              "title": "Revision",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProductSkillWrite"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Delete"
+      },
       "get": {
         "operationId": "getProductSkill",
         "parameters": [
@@ -38942,200 +38368,6 @@
         ]
       }
     },
-    "/api/settings/automations": {
-      "get": {
-        "operationId": "listSettingsAutomations",
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SettingsAutomationList"
-                }
-              }
-            },
-            "description": "Successful Response"
-          }
-        },
-        "summary": "Automations",
-        "tags": [
-          "settings"
-        ]
-      },
-      "post": {
-        "operationId": "createSettingsAutomation",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/AutomationInput"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "201": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SettingsAutomation"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Create Automation",
-        "tags": [
-          "settings"
-        ]
-      }
-    },
-    "/api/settings/automations/{identity}": {
-      "delete": {
-        "operationId": "deleteSettingsAutomation",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "identity",
-            "required": true,
-            "schema": {
-              "title": "Identity",
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SettingsDeleted"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Delete Automation",
-        "tags": [
-          "settings"
-        ]
-      },
-      "patch": {
-        "operationId": "updateSettingsAutomation",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "identity",
-            "required": true,
-            "schema": {
-              "title": "Identity",
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/AutomationEdit"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SettingsAutomation"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Edit Automation",
-        "tags": [
-          "settings"
-        ]
-      }
-    },
-    "/api/settings/automations/{identity}/logs": {
-      "get": {
-        "operationId": "listSettingsAutomationLogs",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "identity",
-            "required": true,
-            "schema": {
-              "title": "Identity",
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SettingsAutomationLogs"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Automation Logs",
-        "tags": [
-          "settings"
-        ]
-      }
-    },
     "/api/settings/billing": {
       "get": {
         "operationId": "getBillingReport",
@@ -39429,740 +38661,9 @@
         ]
       }
     },
-    "/api/settings/memory": {
-      "delete": {
-        "operationId": "deleteSettingsMemory",
-        "parameters": [
-          {
-            "in": "query",
-            "name": "path",
-            "required": true,
-            "schema": {
-              "title": "Path",
-              "type": "string"
-            }
-          },
-          {
-            "in": "query",
-            "name": "namespace",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Namespace"
-            }
-          },
-          {
-            "in": "query",
-            "name": "version",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Version"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SettingsDeleted"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Delete Memory",
-        "tags": [
-          "settings"
-        ]
-      },
-      "get": {
-        "operationId": "listSettingsMemory",
-        "parameters": [
-          {
-            "in": "query",
-            "name": "namespace",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Namespace"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SettingsMemoryList"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Memory",
-        "tags": [
-          "settings"
-        ]
-      },
-      "put": {
-        "operationId": "writeSettingsMemory",
-        "parameters": [
-          {
-            "in": "query",
-            "name": "path",
-            "required": false,
-            "schema": {
-              "default": "MEMORY.md",
-              "title": "Path",
-              "type": "string"
-            }
-          },
-          {
-            "in": "query",
-            "name": "namespace",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Namespace"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/MemoryInput"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SettingsMemoryWrite"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Write Memory",
-        "tags": [
-          "settings"
-        ]
-      }
-    },
-    "/api/settings/overview": {
-      "get": {
-        "operationId": "getSettingsOverview",
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SettingsOverview"
-                }
-              }
-            },
-            "description": "Successful Response"
-          }
-        },
-        "summary": "Overview",
-        "tags": [
-          "settings"
-        ]
-      }
-    },
     "/api/settings/performance": {
       "get": {
         "operationId": "getSettingsPerformance",
-        "parameters": [
-          {
-            "in": "query",
-            "name": "start",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Start"
-            }
-          },
-          {
-            "in": "query",
-            "name": "end",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "End"
-            }
-          },
-          {
-            "in": "query",
-            "name": "model",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "maxLength": 200,
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Model"
-            }
-          },
-          {
-            "in": "query",
-            "name": "status",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "maxLength": 30,
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Status"
-            }
-          },
-          {
-            "in": "query",
-            "name": "user_id",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "maxLength": 512,
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "User Id"
-            }
-          },
-          {
-            "in": "query",
-            "name": "limit",
-            "required": false,
-            "schema": {
-              "default": 100,
-              "maximum": 1000,
-              "minimum": 1,
-              "title": "Limit",
-              "type": "integer"
-            }
-          },
-          {
-            "in": "query",
-            "name": "offset",
-            "required": false,
-            "schema": {
-              "default": 0,
-              "minimum": 0,
-              "title": "Offset",
-              "type": "integer"
-            }
-          },
-          {
-            "in": "query",
-            "name": "format",
-            "required": false,
-            "schema": {
-              "default": "json",
-              "enum": [
-                "json",
-                "csv"
-              ],
-              "title": "Format",
-              "type": "string"
-            }
-          },
-          {
-            "in": "query",
-            "name": "preset",
-            "required": false,
-            "schema": {
-              "default": "7d",
-              "enum": [
-                "24h",
-                "7d",
-                "30d",
-                "custom"
-              ],
-              "title": "Preset",
-              "type": "string"
-            }
-          },
-          {
-            "in": "query",
-            "name": "export",
-            "required": false,
-            "schema": {
-              "default": "turns",
-              "enum": [
-                "turns",
-                "users",
-                "daily",
-                "models"
-              ],
-              "title": "Export",
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/AnalyticsReport"
-                }
-              },
-              "text/csv": {}
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Report",
-        "tags": [
-          "settings"
-        ]
-      }
-    },
-    "/api/settings/secrets": {
-      "get": {
-        "operationId": "listSettingsSecrets",
-        "parameters": [
-          {
-            "description": "Product mode only.",
-            "in": "query",
-            "name": "run_id",
-            "required": false,
-            "schema": {
-              "default": "",
-              "description": "Product mode only.",
-              "title": "Run Id",
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "anyOf": [
-                    {
-                      "$ref": "#/components/schemas/SettingsSecretList"
-                    },
-                    {
-                      "$ref": "#/components/schemas/CredentialInventory"
-                    }
-                  ],
-                  "title": "Response Listsettingssecrets"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Secrets",
-        "tags": [
-          "settings"
-        ]
-      },
-      "post": {
-        "operationId": "createSettingsSecret",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/SecretInput"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "201": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SettingsSecret"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Create Secret",
-        "tags": [
-          "settings"
-        ]
-      }
-    },
-    "/api/settings/secrets/{identity}": {
-      "delete": {
-        "operationId": "deleteSettingsSecret",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "identity",
-            "required": true,
-            "schema": {
-              "title": "Identity",
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SettingsDeleted"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Delete Secret",
-        "tags": [
-          "settings"
-        ]
-      },
-      "patch": {
-        "operationId": "updateSettingsSecret",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "identity",
-            "required": true,
-            "schema": {
-              "title": "Identity",
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/SecretEdit"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SettingsSecret"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Edit Secret",
-        "tags": [
-          "settings"
-        ]
-      }
-    },
-    "/api/settings/skills": {
-      "get": {
-        "operationId": "listSettingsSkills",
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SettingsSkillList"
-                }
-              }
-            },
-            "description": "Successful Response"
-          }
-        },
-        "summary": "Skills",
-        "tags": [
-          "settings"
-        ]
-      },
-      "post": {
-        "operationId": "createSettingsSkill",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/SkillInput"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "201": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SettingsSkill"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Create Skill",
-        "tags": [
-          "settings"
-        ]
-      }
-    },
-    "/api/settings/skills/{identity}": {
-      "delete": {
-        "operationId": "deleteSettingsSkill",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "identity",
-            "required": true,
-            "schema": {
-              "title": "Identity",
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SettingsDeleted"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Delete Skill",
-        "tags": [
-          "settings"
-        ]
-      },
-      "patch": {
-        "operationId": "updateSettingsSkill",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "identity",
-            "required": true,
-            "schema": {
-              "title": "Identity",
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/SkillInput"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SettingsSkill"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Edit Skill",
-        "tags": [
-          "settings"
-        ]
-      }
-    },
-    "/api/settings/usage": {
-      "get": {
-        "operationId": "getSettingsUsage",
         "parameters": [
           {
             "in": "query",

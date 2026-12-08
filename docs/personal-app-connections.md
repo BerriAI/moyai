@@ -1,6 +1,6 @@
 # Personal app connections
 
-In an existing-product deployment, open **Settings → Connections → Your apps**,
+Open **Settings → Connections → Your apps**,
 choose **Connect**, and approve the provider's consent screen. Select the account
 in a private chat. Users do not register developer apps or paste tokens.
 
@@ -30,10 +30,8 @@ storage, scopes, callback, renewal, account selection, and tools remain in the
 existing service. This feature does not add a Slack MCP app or parallel Slack
 token store.
 
-The fresh standalone mode does not expose these deployment-managed personal
-connections. Existing-product mode uses its individual work-account sign-in;
-shared-password identities cannot authorize personal apps. These modes select
-data and identity integration, not different agent engines.
+Personal apps use the individual work-account sign-in;
+shared-password identities cannot authorize personal apps.
 
 ## One-time operator setup
 
@@ -177,7 +175,7 @@ npm run build
 node --test --test-concurrency=1 tests/browser/native_settings.cjs
 ```
 
-For local before/after proof, use the supported existing-product local
+For local before/after proof, use the supported local
 rehearsal with isolated source/native PostgreSQL schemas, source/native keys,
 an individual test identity, and `uv run moyai dev`. Run the same Connections
 workflow on the baseline and final revisions. Verify real provider consent,

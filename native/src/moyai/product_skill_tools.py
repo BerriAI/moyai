@@ -7,7 +7,7 @@ import json
 from typing import Any, Literal
 from uuid import uuid4
 
-from fastapi import HTTPException
+from fastapi import APIRouter, HTTPException, Path, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import Toolset
@@ -105,17 +105,17 @@ class ProductSkillTools:
         return principal
 
     @staticmethod
-    def visible(row: dict[str, Any], principal: ProductPrincipal, scope: RunScope) -> bool:
+    def visible(row: dict[str, Any], principal: ProductPrincipal, visibility: str) -> bool:
         return row["scope"] == "organization" or (
-            scope.visibility == "private" and row["scope"] == "personal" and row["owner_id"] == principal.id
+            visibility == "private" and row["scope"] == "personal" and row["owner_id"] == principal.id
         )
 
     @staticmethod
-    def manage(skill_scope: str, principal: ProductPrincipal, scope: RunScope) -> None:
+    def manage(skill_scope: str, principal: ProductPrincipal, visibility: str) -> None:
         if skill_scope == "organization":
-            if principal.role != "admin" or scope.visibility != "shared":
+            if principal.role != "admin" or visibility != "shared":
                 raise HTTPException(403, "Organization skills require an administrator in a shared conversation.")
-        elif scope.visibility != "private" or not principal.individual:
+        elif visibility != "private" or not principal.individual:
             raise HTTPException(403, "Personal skills require an individual requester in a private conversation.")
 
     async def read(
@@ -130,7 +130,7 @@ class ProductSkillTools:
             )
         else:
             _, row = await self.catalog._row(principal.grant, skill_id)
-            if not self.visible(row, principal, scope):
+            if not self.visible(row, principal, scope.visibility):
                 raise HTTPException(404, "Skill not found.")
             result = await self.catalog.detail(principal.grant, skill_id)
             # Return the complete editable bundle so an update can preserve files.
@@ -181,79 +181,92 @@ class ProductSkillTools:
                     return saved["result"]
             if receipt.state != "pending" or receipt.resolution is not None:
                 raise HTTPException(409, "This skill action was already settled. Read the current skill.")
-
-            table = self.catalog._table
-            stamp = now()
-            if isinstance(request, CreateSkill) and name == "skill_create":
-                self.manage(request.scope, principal, scope)
-                identity = uuid4().hex
-                await db.execute(text(
-                    f"INSERT INTO {table('skills')} "
-                    "(id,name,description,encrypted,scope,owner_id,namespace,revision,archived,"
-                    "created_at,updated_at,client_id,icon) "
-                    "VALUES (:id,:name,:description,:encrypted,:scope,:owner,:namespace,1,0,:stamp,:stamp,:client,'auto')"
-                ), {
-                    "id": identity, "name": request.name, "description": request.description,
-                    "encrypted": self.identity.legacy_security.encrypt(request.instructions),
-                    "scope": request.scope, "owner": principal.id,
-                    "namespace": "organization" if request.scope == "organization" else principal.id,
-                    "stamp": stamp, "client": receipt_id,
-                })
-                revision, archived = 1, False
-            elif isinstance(request, (UpdateSkill, DeleteSkill)) and name != "skill_create":
-                identity = request.skill_id
-                row = (await db.execute(text(
-                    f"SELECT * FROM {table('skills')} WHERE id=:id FOR UPDATE"
-                ), {"id": identity})).mappings().first()
-                if row is None or not self.visible(dict(row), principal, scope):
-                    raise HTTPException(404, "Skill not found.")
-                self.manage(row["scope"], principal, scope)
-                if row["revision"] != request.revision:
-                    raise HTTPException(409, "The skill changed. Read its current revision before editing.")
-                revision = row["revision"] + 1
-                archived = isinstance(request, DeleteSkill) or request.archived
-                values: dict[str, Any] = {
-                    "id": identity, "revision": revision, "archived": int(archived), "stamp": stamp,
-                }
-                content = ""
-                if isinstance(request, UpdateSkill):
-                    content = ",name=:name,description=:description,encrypted=:encrypted"
-                    values.update(
-                        name=request.name, description=request.description,
-                        encrypted=self.identity.legacy_security.encrypt(request.instructions),
-                    )
-                await db.execute(text(
-                    f"UPDATE {table('skills')} SET revision=:revision,archived=:archived,updated_at=:stamp"
-                    f"{content} WHERE id=:id"
-                ), values)
-            else:
-                raise HTTPException(422, "The skill action and request do not match.")
-
-            if isinstance(request, SkillContent) and request.supporting_files is not None:
-                files = request.supporting_files
-                manifest = [{
-                    "path": path, "size": len(value.encode()), "characters": len(value),
-                    "sha256": hashlib.sha256(value.encode()).hexdigest(),
-                } for path, value in sorted(files.items())]
-                await db.execute(text(
-                    f"INSERT INTO {table('skill_bundles')} (skill_id,revision,encrypted,manifest) "
-                    "VALUES (:id,:revision,:encrypted,:manifest)"
-                ), {
-                    "id": identity, "revision": revision,
-                    "encrypted": self.identity.legacy_security.encrypt(json.dumps(files, ensure_ascii=False)),
-                    "manifest": json.dumps(manifest),
-                })
-            await db.execute(text(
-                f"INSERT INTO {table('skill_audit')} (skill_id,actor_id,action,created_at) "
-                "VALUES (:id,:actor,:action,:stamp)"
-            ), {"id": identity, "actor": principal.id, "action": name, "stamp": stamp})
-            result = {"id": identity, "revision": revision, "archived": archived, "source": "canonical"}
+            result = await self.apply(db, principal, name, request, receipt_id, visibility=scope.visibility)
             # Data and receipt commit together: an activity redelivery cannot write twice.
-            receipt.state, receipt.settled_at = "confirmed", stamp
+            receipt.state, receipt.settled_at = "confirmed", now()
             receipt.resolution = self.database.security.seal({
                 "skill_fingerprint": fingerprint, "result": result,
             })
         return result
+
+    async def apply(
+        self, db: AsyncSession, principal: ProductPrincipal, name: str,
+        request: CreateSkill | UpdateSkill | DeleteSkill, client_id: str, *, visibility: str | None,
+    ) -> dict[str, Any]:
+        """Write one skill change inside the caller's fenced transaction.
+
+        A chat may only touch skills at its own visibility. Settings has no chat (None), so each skill is
+        judged at its own scope: personal for its individual owner, organization for an administrator.
+        """
+        def chat(skill_scope: str) -> str:
+            return visibility or ("shared" if skill_scope == "organization" else "private")
+
+        table = self.catalog._table
+        stamp = now()
+        if isinstance(request, CreateSkill) and name == "skill_create":
+            self.manage(request.scope, principal, chat(request.scope))
+            identity = uuid4().hex
+            await db.execute(text(
+                f"INSERT INTO {table('skills')} "
+                "(id,name,description,encrypted,scope,owner_id,namespace,revision,archived,"
+                "created_at,updated_at,client_id,icon) "
+                "VALUES (:id,:name,:description,:encrypted,:scope,:owner,:namespace,1,0,:stamp,:stamp,:client,'auto')"
+            ), {
+                "id": identity, "name": request.name, "description": request.description,
+                "encrypted": self.identity.legacy_security.encrypt(request.instructions),
+                "scope": request.scope, "owner": principal.id,
+                "namespace": "organization" if request.scope == "organization" else principal.id,
+                "stamp": stamp, "client": client_id,
+            })
+            revision, archived = 1, False
+        elif isinstance(request, (UpdateSkill, DeleteSkill)) and name != "skill_create":
+            identity = request.skill_id
+            row = (await db.execute(text(
+                f"SELECT * FROM {table('skills')} WHERE id=:id FOR UPDATE"
+            ), {"id": identity})).mappings().first()
+            if row is None or not self.visible(dict(row), principal, chat(row["scope"])):
+                raise HTTPException(404, "Skill not found.")
+            self.manage(row["scope"], principal, chat(row["scope"]))
+            if row["revision"] != request.revision:
+                raise HTTPException(409, "The skill changed. Read its current revision before editing.")
+            revision = row["revision"] + 1
+            archived = isinstance(request, DeleteSkill) or request.archived
+            values: dict[str, Any] = {
+                "id": identity, "revision": revision, "archived": int(archived), "stamp": stamp,
+            }
+            content = ""
+            if isinstance(request, UpdateSkill):
+                content = ",name=:name,description=:description,encrypted=:encrypted"
+                values.update(
+                    name=request.name, description=request.description,
+                    encrypted=self.identity.legacy_security.encrypt(request.instructions),
+                )
+            await db.execute(text(
+                f"UPDATE {table('skills')} SET revision=:revision,archived=:archived,updated_at=:stamp"
+                f"{content} WHERE id=:id"
+            ), values)
+        else:
+            raise HTTPException(422, "The skill action and request do not match.")
+
+        if isinstance(request, SkillContent) and request.supporting_files is not None:
+            files = request.supporting_files
+            manifest = [{
+                "path": path, "size": len(value.encode()), "characters": len(value),
+                "sha256": hashlib.sha256(value.encode()).hexdigest(),
+            } for path, value in sorted(files.items())]
+            await db.execute(text(
+                f"INSERT INTO {table('skill_bundles')} (skill_id,revision,encrypted,manifest) "
+                "VALUES (:id,:revision,:encrypted,:manifest)"
+            ), {
+                "id": identity, "revision": revision,
+                "encrypted": self.identity.legacy_security.encrypt(json.dumps(files, ensure_ascii=False)),
+                "manifest": json.dumps(manifest),
+            })
+        await db.execute(text(
+            f"INSERT INTO {table('skill_audit')} (skill_id,actor_id,action,created_at) "
+            "VALUES (:id,:actor,:action,:stamp)"
+        ), {"id": identity, "actor": principal.id, "action": name, "stamp": stamp})
+        return {"id": identity, "revision": revision, "archived": archived, "source": "canonical"}
 
     async def refused(self, scope: RunScope, receipt_id: str, name: str) -> None:
         # Only for acknowledged rollback/validation errors, never transport errors.
@@ -339,3 +352,42 @@ def capability(catalog: ProductSkillCatalog, authority: ProductAutomationService
     return Toolset(
         toolset(ProductSkillTools(catalog, authority)).filtered(lambda ctx, _tool: ctx.deps.bot is None), id=TOOLSET_ID,
     )
+
+
+class ProductSkillWrite(BaseModel):
+    id: str
+    revision: int
+    archived: bool
+    source: Literal["canonical"]
+
+
+def routes(service: ProductSkillTools) -> APIRouter:
+    """Settings writes to the same library, through the same statements, as the agent's skill tools."""
+    router = APIRouter(prefix="/api/product/skills")
+
+    async def write(request: Request, name: str, body: CreateSkill | UpdateSkill | DeleteSkill) -> ProductSkillWrite:
+        grant = (await service.identity.authenticate(request, mutation=True)).grant
+        try:
+            async with service.database.sessions.begin() as db:
+                await service.authority._writer(db)
+                principal = await service.identity.authorize_admission(db, grant)
+                result = await service.apply(db, principal, name, body, uuid4().hex, visibility=None)
+        except IntegrityError:
+            raise HTTPException(409, "A skill with this name already exists.") from None
+        return ProductSkillWrite.model_validate(result)
+
+    @router.post("", status_code=201, operation_id="createProductSkill")
+    async def create(body: CreateSkill, request: Request) -> ProductSkillWrite:
+        return await write(request, "skill_create", body)
+
+    @router.put("", operation_id="updateProductSkill")
+    async def update(body: UpdateSkill, request: Request) -> ProductSkillWrite:
+        return await write(request, "skill_update", body)
+
+    @router.delete("/{skill_id}", operation_id="deleteProductSkill")
+    async def delete(
+        request: Request, skill_id: str = Path(pattern=r"^[0-9a-f]{32}$"), revision: int = Query(ge=1),
+    ) -> ProductSkillWrite:
+        return await write(request, "skill_delete", DeleteSkill(skill_id=skill_id, revision=revision))
+
+    return router

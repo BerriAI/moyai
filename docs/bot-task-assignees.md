@@ -7,9 +7,8 @@ their existing promise behavior.
 
 Use `assignee: {"user_id": "..."}` or
 `assignee: {"username": "person@example.test"}` in task creation or an edit.
-Product mode resolves an exact sign-in email through the existing canonical
-identity adapter. Standalone mode resolves an exact native sign-in name. Both
-reject missing, disabled and nonindividual accounts. A creator can assign
+The username is resolved as an exact sign-in email through the canonical
+identity adapter, which rejects missing, disabled and nonindividual accounts. A creator can assign
 themselves. An assignee need not already have board access; assignment grants
 none. The board response declares whether its locator is an email or username.
 

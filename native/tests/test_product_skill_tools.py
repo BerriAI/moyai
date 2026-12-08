@@ -134,10 +134,16 @@ async def test_duplicate_delivery_has_one_write_and_conflicting_revision_is_refu
 
 async def test_competing_deliveries_commit_only_once(skills):
     ctx = skills
-    results = await asyncio.gather(*[
-        call(ctx, "skill_create", CreateSkill(**content(), scope="organization"), call_id="same-delivery")
-        for _ in range(2)
-    ])
+    request = CreateSkill(**content(), scope="organization")
+    context = RunContext(
+        deps=ctx.scope, model=TestModel(), usage=RunUsage(), run_id=ctx.scope.turn_id, tool_call_id="same-delivery",
+    )
+    # One receipt, reserved once: the deliveries compete on the write, not on reserving it.
+    await EffectReceipts(ctx.product.database).reserve(
+        ctx.scope, effect_id(context, ToolCallPart("skill_create", {}, tool_call_id="same-delivery")),
+        "skill_create", {"request": request.model_dump(mode="json")},
+    )
+    results = await asyncio.gather(*[ctx.tools.tools["skill_create"].function(context, request) for _ in range(2)])
     assert results[0] == results[1]
     async with ctx.product.source.connect() as db:
         assert await db.scalar(text("SELECT count(*) FROM moyai.skill_audit")) == 1
@@ -277,3 +283,44 @@ async def test_each_mutation_is_receipted_and_read_tools_are_read_only(skills):
 def test_invalid_bundles_are_rejected_before_dispatch(files):
     with pytest.raises(ValidationError):
         CreateSkill(**content(supporting_files=files))
+
+
+async def test_settings_writes_use_the_same_library_without_a_chat(skills, monkeypatch):
+    import httpx
+    from fastapi import FastAPI
+
+    from moyai.product_skill_tools import routes
+
+    ctx = skills
+
+    async def signed_in(request, *, mutation=False, admin=False):
+        return SimpleNamespace(grant=ctx.grant)
+
+    monkeypatch.setattr(ctx.skills.identity, "authenticate", signed_in)
+    app = FastAPI()
+    app.include_router(routes(ctx.skills))
+    body = content(supporting_files=None)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        created = await client.post("/api/product/skills", json={**body, "scope": "organization"})
+        assert created.status_code == 201 and created.json()["revision"] == 1
+        identity = created.json()["id"]
+        assert (await ctx.catalog.invocation(ctx.grant, "org:release-summary", shared=True))["id"] == identity
+        assert (await client.post("/api/product/skills", json={**body, "scope": "organization"})).status_code == 409
+        personal = await client.post("/api/product/skills", json={**body, "scope": "personal"})
+        assert personal.status_code == 201
+        edited = await client.put("/api/product/skills", json={
+            **body, "instructions": "Use the new checklist.", "skill_id": identity, "revision": 1,
+        })
+        assert edited.status_code == 200 and edited.json()["revision"] == 2
+        assert (await ctx.catalog.detail(ctx.grant, identity))["instructions"] == "Use the new checklist."
+        assert (await client.delete(f"/api/product/skills/{identity}", params={"revision": 1})).status_code == 409
+        removed = await client.delete(f"/api/product/skills/{identity}", params={"revision": 2})
+        assert removed.status_code == 200 and removed.json()["archived"]
+        await demote(ctx.product)
+        refused = await client.post("/api/product/skills", json={**body, "name": "second", "scope": "organization"})
+        assert refused.status_code in {401, 403}
+    async with ctx.product.database.sessions() as db:
+        actions = (await db.execute(text(
+            "SELECT action FROM moyai.skill_audit WHERE skill_id=:id ORDER BY id"
+        ), {"id": identity})).scalars().all()
+    assert actions == ["skill_create", "skill_update", "skill_delete"]

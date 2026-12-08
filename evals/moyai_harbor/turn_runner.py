@@ -111,7 +111,7 @@ def product_environment(
     gateway_key = os.getenv("LITELLM_API_KEY") or os.environ["LITELLM_GATEWAY_ADMIN_KEY"]
     return {
         "MOYAI_CORE": "pydantic",
-        "MOYAI_RUNTIME_ROLE": "standalone",
+        "MOYAI_RUNTIME_ROLE": "all",
         "MOYAI_PRODUCT_LOCAL_REHEARSAL": "true",
         "MOYAI_DATABASE_URL": database_url,
         "MOYAI_DATABASE_SCHEMA": "moyai",

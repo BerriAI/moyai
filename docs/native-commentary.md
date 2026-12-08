@@ -33,7 +33,7 @@ access to another requester's working transcript.
 ## Slack
 
 The signed bot transport remains separate from personal Slack agent tools.
-Standalone mode reserves one working post; the existing-product adapter reuses
+The Slack adapter reuses
 its accepted-message reply. Once Slack confirms its timestamp, commentary
 updates that reply with `chat.update`, at most once every 30 seconds per turn.
 The final answer replaces that same reply. A fast answer skips any unsent

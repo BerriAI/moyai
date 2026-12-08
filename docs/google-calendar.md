@@ -191,7 +191,7 @@ webhook origin, using the same application base path as `MOYAI_PUBLIC_URL`.
 Mismatched prefixes are rejected at startup because the native router recognizes
 the application's configured prefix. It does not change browser
 sign-in or authorize a public app deployment. The callback must use HTTPS, and its proxy must
-route this hook to the native coordinator (or standalone process). Any edge
+route this hook to the native coordinator. Any edge
 authentication service needs an exact exception for this provider-authenticated
 path; do not exempt all hooks. Loopback development without an HTTPS public
 URL continues polling. A provider-backed deployment must verify Google can reach

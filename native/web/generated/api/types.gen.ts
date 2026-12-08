@@ -1629,50 +1629,6 @@ export type AutomationDefinition = {
 };
 
 /**
- * AutomationEdit
- */
-export type AutomationEdit = {
-    /**
-     * Paused
-     */
-    paused: boolean;
-};
-
-/**
- * AutomationInput
- */
-export type AutomationInput = {
-    /**
-     * Connections
-     */
-    connections?: Array<string>;
-    /**
-     * Interval Minutes
-     */
-    interval_minutes: number;
-    /**
-     * Model
-     */
-    model?: string | null;
-    /**
-     * Name
-     */
-    name: string;
-    /**
-     * Paused
-     */
-    paused?: boolean;
-    /**
-     * Prompt
-     */
-    prompt: string;
-    /**
-     * Session Id
-     */
-    session_id: string;
-};
-
-/**
  * BillingCapabilities
  */
 export type BillingCapabilities = {
@@ -4686,7 +4642,7 @@ export type BotTaskAssigneeInput = {
     /**
      * Username
      *
-     * Exact sign-in email in a product organization, or sign-in name in standalone mode.
+     * Exact sign-in email, or the username of a username account.
      */
     username?: string | null;
 };
@@ -5939,7 +5895,7 @@ export type ConnectionInput = {
     /**
      * Kind
      */
-    kind: 'github' | 'linear' | 'notion' | 'slack' | 'mcp' | 'litellm';
+    kind: 'mcp' | 'litellm';
     /**
      * Name
      */
@@ -5973,6 +5929,10 @@ export type ConnectionPolicy = {
     calendar_event_writes?: boolean;
     gateway?: GatewayConfigInput | null;
     gateway_discovery?: GatewayDiscoveryInput | null;
+    /**
+     * Gateway Login
+     */
+    gateway_login?: boolean;
     mcp?: RemoteMcpConfigInput | null;
     /**
      * Oauth
@@ -6012,6 +5972,10 @@ export type ConnectionPolicyView = {
     attention_tools: Array<string> | null;
     gateway: GatewayConfigOutput | null;
     gateway_discovery: GatewayDiscoveryOutput | null;
+    /**
+     * Gateway Login
+     */
+    gateway_login?: boolean;
     mcp: RemoteMcpConfigOutput | null;
     /**
      * Oauth
@@ -6237,6 +6201,36 @@ export type ContinuationRequest = {
      * Request Key
      */
     request_key: string;
+};
+
+/**
+ * CreateSkill
+ */
+export type CreateSkill = {
+    /**
+     * Description
+     */
+    description: string;
+    /**
+     * Instructions
+     */
+    instructions: string;
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * Scope
+     */
+    scope?: 'personal' | 'organization';
+    /**
+     * Supporting Files
+     *
+     * Relative paths to UTF-8 text. Omit to retain existing files; {} removes them.
+     */
+    supporting_files?: {
+        [key: string]: string;
+    } | null;
 };
 
 /**
@@ -7310,6 +7304,10 @@ export type GatewayDefaults = {
 export type GatewayDiscoveryInput = {
     mcp: GatewayCapabilityInput;
     /**
+     * Mcp Catalog
+     */
+    mcp_catalog?: Array<GatewayToolInput>;
+    /**
      * Skill Catalog
      */
     skill_catalog?: Array<GatewaySkillInput>;
@@ -7321,6 +7319,10 @@ export type GatewayDiscoveryInput = {
  */
 export type GatewayDiscoveryOutput = {
     mcp: GatewayCapabilityOutput;
+    /**
+     * Mcp Catalog
+     */
+    mcp_catalog: Array<GatewayToolOutput>;
     /**
      * Skill Catalog
      */
@@ -7370,6 +7372,34 @@ export type GatewaySkillOutput = {
      * Version
      */
     version: string | null;
+};
+
+/**
+ * GatewayTool
+ */
+export type GatewayToolInput = {
+    /**
+     * Description
+     */
+    description?: string;
+    /**
+     * Name
+     */
+    name: string;
+};
+
+/**
+ * GatewayTool
+ */
+export type GatewayToolOutput = {
+    /**
+     * Description
+     */
+    description: string;
+    /**
+     * Name
+     */
+    name: string;
 };
 
 /**
@@ -8747,20 +8777,6 @@ export type MeetingPeriod = {
      * Time Zone
      */
     time_zone?: string | null;
-};
-
-/**
- * MemoryInput
- */
-export type MemoryInput = {
-    /**
-     * Content
-     */
-    content: string;
-    /**
-     * Version
-     */
-    version?: string | null;
 };
 
 /**
@@ -11346,6 +11362,28 @@ export type ProductSkillSummary = {
 };
 
 /**
+ * ProductSkillWrite
+ */
+export type ProductSkillWrite = {
+    /**
+     * Archived
+     */
+    archived: boolean;
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Revision
+     */
+    revision: number;
+    /**
+     * Source
+     */
+    source: 'canonical';
+};
+
+/**
  * ProductUpdateSecret
  */
 export type ProductUpdateSecret = {
@@ -12682,46 +12720,6 @@ export type Save = {
 };
 
 /**
- * SecretEdit
- */
-export type SecretEdit = {
-    /**
-     * Description
-     */
-    description?: string | null;
-    /**
-     * Name
-     */
-    name?: string | null;
-    /**
-     * Scope
-     */
-    scope?: 'personal' | 'shared' | null;
-    /**
-     * Value
-     */
-    value?: null;
-};
-
-/**
- * SecretInput
- */
-export type SecretInput = {
-    /**
-     * Description
-     */
-    description?: string;
-    /**
-     * Name
-     */
-    name: string;
-    /**
-     * Scope
-     */
-    scope?: 'personal' | 'shared';
-};
-
-/**
  * SelfManagement
  */
 export type SelfManagementInput = {
@@ -13624,137 +13622,6 @@ export type SettingsAccountList = {
 };
 
 /**
- * SettingsAutomation
- */
-export type SettingsAutomation = {
-    /**
-     * Connections
-     */
-    connections: Array<string>;
-    /**
-     * Editable
-     */
-    editable: boolean;
-    /**
-     * Id
-     */
-    id: string;
-    /**
-     * Interval Minutes
-     */
-    interval_minutes: number;
-    /**
-     * Model
-     */
-    model: string;
-    /**
-     * Name
-     */
-    name: string;
-    /**
-     * Paused
-     */
-    paused: boolean;
-    /**
-     * Prompt
-     */
-    prompt: string;
-    /**
-     * Session Id
-     */
-    session_id: string;
-    /**
-     * State
-     */
-    state: string;
-    /**
-     * Updated At
-     */
-    updated_at: string;
-};
-
-/**
- * SettingsAutomationCapabilities
- */
-export type SettingsAutomationCapabilities = {
-    /**
-     * Create
-     */
-    create: boolean;
-    /**
-     * Delete
-     */
-    delete: boolean;
-    /**
-     * Execution Backend
-     */
-    execution_backend: 'temporal';
-    /**
-     * Reason
-     */
-    reason: string;
-    /**
-     * Run
-     */
-    run: boolean;
-    /**
-     * Runtime Available
-     */
-    runtime_available: boolean;
-    /**
-     * Update
-     */
-    update: boolean;
-};
-
-/**
- * SettingsAutomationList
- */
-export type SettingsAutomationList = {
-    /**
-     * Automations
-     */
-    automations: Array<SettingsAutomation>;
-    capabilities: SettingsAutomationCapabilities;
-    /**
-     * Reason
-     */
-    reason: string;
-};
-
-/**
- * SettingsAutomationLog
- */
-export type SettingsAutomationLog = {
-    /**
-     * Created At
-     */
-    created_at: string;
-    /**
-     * Id
-     */
-    id: string;
-    /**
-     * Status
-     */
-    status: string;
-    /**
-     * Turn Id
-     */
-    turn_id: string | null;
-};
-
-/**
- * SettingsAutomationLogs
- */
-export type SettingsAutomationLogs = {
-    /**
-     * Logs
-     */
-    logs: Array<SettingsAutomationLog>;
-};
-
-/**
  * SettingsCrudCapabilities
  */
 export type SettingsCrudCapabilities = {
@@ -13770,324 +13637,6 @@ export type SettingsCrudCapabilities = {
      * Update
      */
     update: boolean;
-};
-
-/**
- * SettingsDeleted
- */
-export type SettingsDeleted = {
-    /**
-     * Deleted
-     */
-    deleted: boolean;
-};
-
-/**
- * SettingsEngine
- */
-export type SettingsEngine = {
-    /**
-     * Agent
-     */
-    agent: string;
-    /**
-     * Durability
-     */
-    durability: string;
-    /**
-     * Harness
-     */
-    harness: string;
-    /**
-     * Sandbox
-     */
-    sandbox: string;
-};
-
-/**
- * SettingsMemoryFile
- */
-export type SettingsMemoryFile = {
-    /**
-     * Content
-     */
-    content: string;
-    /**
-     * Namespace
-     */
-    namespace: string;
-    /**
-     * Path
-     */
-    path: string;
-    /**
-     * Truncated
-     */
-    truncated: boolean;
-    /**
-     * Version
-     */
-    version: string;
-};
-
-/**
- * SettingsMemoryList
- */
-export type SettingsMemoryList = {
-    capabilities: SettingsCrudCapabilities;
-    /**
-     * Default Namespace
-     */
-    default_namespace: string;
-    /**
-     * Memories
-     */
-    memories: Array<SettingsMemoryFile>;
-    /**
-     * Namespace
-     */
-    namespace: string;
-    /**
-     * Namespaces
-     */
-    namespaces: Array<SettingsMemoryNamespace>;
-    /**
-     * Truncated
-     */
-    truncated: boolean;
-};
-
-/**
- * SettingsMemoryNamespace
- */
-export type SettingsMemoryNamespace = {
-    /**
-     * Id
-     */
-    id: string;
-    /**
-     * Label
-     */
-    label: string;
-};
-
-/**
- * SettingsMemoryWrite
- */
-export type SettingsMemoryWrite = {
-    /**
-     * Content
-     */
-    content: string;
-    /**
-     * Namespace
-     */
-    namespace: string;
-    /**
-     * Path
-     */
-    path: string;
-    /**
-     * Version
-     */
-    version: string | null;
-};
-
-/**
- * SettingsOverview
- */
-export type SettingsOverview = {
-    capabilities: SettingsOverviewCapabilities;
-    /**
-     * Counts
-     */
-    counts: {
-        [key: string]: number;
-    };
-    engine: SettingsEngine;
-    user: SettingsOverviewUser;
-};
-
-/**
- * SettingsOverviewCapabilities
- */
-export type SettingsOverviewCapabilities = {
-    automations: SettingsAutomationCapabilities;
-    memory: SettingsCrudCapabilities;
-    /**
-     * Performance
-     */
-    performance: boolean;
-    secrets: SettingsSecretCapabilities;
-    skills: SettingsSharedCapabilities;
-    /**
-     * Usage
-     */
-    usage: boolean;
-    /**
-     * Users
-     */
-    users: boolean;
-};
-
-/**
- * SettingsOverviewUser
- */
-export type SettingsOverviewUser = {
-    /**
-     * Id
-     */
-    id: string;
-    /**
-     * Name
-     */
-    name: string;
-    /**
-     * Role
-     */
-    role: string;
-};
-
-/**
- * SettingsSecret
- */
-export type SettingsSecret = {
-    /**
-     * Description
-     */
-    description: string;
-    /**
-     * Editable
-     */
-    editable: boolean;
-    /**
-     * Id
-     */
-    id: string;
-    /**
-     * Name
-     */
-    name: string;
-    /**
-     * Scope
-     */
-    scope: 'personal' | 'shared';
-    /**
-     * Updated At
-     */
-    updated_at: string;
-};
-
-/**
- * SettingsSecretCapabilities
- */
-export type SettingsSecretCapabilities = {
-    /**
-     * Agent Access
-     */
-    agent_access: boolean;
-    /**
-     * Create
-     */
-    create: boolean;
-    /**
-     * Delete
-     */
-    delete: boolean;
-    /**
-     * Shared
-     */
-    shared: boolean;
-    /**
-     * Update
-     */
-    update: boolean;
-};
-
-/**
- * SettingsSecretList
- */
-export type SettingsSecretList = {
-    capabilities: SettingsSecretCapabilities;
-    /**
-     * Reason
-     */
-    reason: string;
-    /**
-     * Secrets
-     */
-    secrets: Array<SettingsSecret>;
-};
-
-/**
- * SettingsSharedCapabilities
- */
-export type SettingsSharedCapabilities = {
-    /**
-     * Create
-     */
-    create: boolean;
-    /**
-     * Delete
-     */
-    delete: boolean;
-    /**
-     * Shared
-     */
-    shared: boolean;
-    /**
-     * Update
-     */
-    update: boolean;
-};
-
-/**
- * SettingsSkill
- */
-export type SettingsSkill = {
-    /**
-     * Content
-     */
-    content: string;
-    /**
-     * Description
-     */
-    description: string;
-    /**
-     * Editable
-     */
-    editable: boolean;
-    /**
-     * Enabled
-     */
-    enabled: boolean;
-    /**
-     * Id
-     */
-    id: string;
-    /**
-     * Name
-     */
-    name: string;
-    /**
-     * Scope
-     */
-    scope: 'personal' | 'shared' | 'bundled';
-    /**
-     * Updated At
-     */
-    updated_at: string | null;
-};
-
-/**
- * SettingsSkillList
- */
-export type SettingsSkillList = {
-    capabilities: SettingsSharedCapabilities;
-    /**
-     * Skills
-     */
-    skills: Array<SettingsSkill>;
 };
 
 /**
@@ -14112,32 +13661,6 @@ export type SignInStart = {
      * Return To
      */
     return_to?: string;
-};
-
-/**
- * SkillInput
- */
-export type SkillInput = {
-    /**
-     * Content
-     */
-    content: string;
-    /**
-     * Description
-     */
-    description: string;
-    /**
-     * Enabled
-     */
-    enabled?: boolean;
-    /**
-     * Name
-     */
-    name: string;
-    /**
-     * Scope
-     */
-    scope?: 'personal' | 'shared';
 };
 
 /**
@@ -15049,6 +14572,46 @@ export type TurnWorkProgress = {
 };
 
 /**
+ * UpdateSkill
+ */
+export type UpdateSkill = {
+    /**
+     * Archived
+     */
+    archived?: boolean;
+    /**
+     * Description
+     */
+    description: string;
+    /**
+     * Instructions
+     */
+    instructions: string;
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * Revision
+     *
+     * Current revision returned by skill_read.
+     */
+    revision: number;
+    /**
+     * Skill Id
+     */
+    skill_id: string;
+    /**
+     * Supporting Files
+     *
+     * Relative paths to UTF-8 text. Omit to retain existing files; {} removes them.
+     */
+    supporting_files?: {
+        [key: string]: string;
+    } | null;
+};
+
+/**
  * UploadedFile
  */
 export type UploadedFile = {
@@ -15712,7 +15275,7 @@ export type ConnectionInputWritable = {
     /**
      * Kind
      */
-    kind: 'github' | 'linear' | 'notion' | 'slack' | 'mcp' | 'litellm';
+    kind: 'mcp' | 'litellm';
     /**
      * Name
      */
@@ -15977,50 +15540,6 @@ export type ResolveWritable = {
      * Value
      */
     value?: string;
-};
-
-/**
- * SecretEdit
- */
-export type SecretEditWritable = {
-    /**
-     * Description
-     */
-    description?: string | null;
-    /**
-     * Name
-     */
-    name?: string | null;
-    /**
-     * Scope
-     */
-    scope?: 'personal' | 'shared' | null;
-    /**
-     * Value
-     */
-    value?: string | null;
-};
-
-/**
- * SecretInput
- */
-export type SecretInputWritable = {
-    /**
-     * Description
-     */
-    description?: string;
-    /**
-     * Name
-     */
-    name: string;
-    /**
-     * Scope
-     */
-    scope?: 'personal' | 'shared';
-    /**
-     * Value
-     */
-    value: string;
 };
 
 /**
@@ -21557,6 +21076,91 @@ export type ListProductSkillsResponses = {
 
 export type ListProductSkillsResponse = ListProductSkillsResponses[keyof ListProductSkillsResponses];
 
+export type CreateProductSkillData = {
+    body: CreateSkill;
+    path?: never;
+    query?: never;
+    url: '/api/product/skills';
+};
+
+export type CreateProductSkillErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type CreateProductSkillError = CreateProductSkillErrors[keyof CreateProductSkillErrors];
+
+export type CreateProductSkillResponses = {
+    /**
+     * Successful Response
+     */
+    201: ProductSkillWrite;
+};
+
+export type CreateProductSkillResponse = CreateProductSkillResponses[keyof CreateProductSkillResponses];
+
+export type UpdateProductSkillData = {
+    body: UpdateSkill;
+    path?: never;
+    query?: never;
+    url: '/api/product/skills';
+};
+
+export type UpdateProductSkillErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type UpdateProductSkillError = UpdateProductSkillErrors[keyof UpdateProductSkillErrors];
+
+export type UpdateProductSkillResponses = {
+    /**
+     * Successful Response
+     */
+    200: ProductSkillWrite;
+};
+
+export type UpdateProductSkillResponse = UpdateProductSkillResponses[keyof UpdateProductSkillResponses];
+
+export type DeleteProductSkillData = {
+    body?: never;
+    path: {
+        /**
+         * Skill Id
+         */
+        skill_id: string;
+    };
+    query: {
+        /**
+         * Revision
+         */
+        revision: number;
+    };
+    url: '/api/product/skills/{skill_id}';
+};
+
+export type DeleteProductSkillErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type DeleteProductSkillError = DeleteProductSkillErrors[keyof DeleteProductSkillErrors];
+
+export type DeleteProductSkillResponses = {
+    /**
+     * Successful Response
+     */
+    200: ProductSkillWrite;
+};
+
+export type DeleteProductSkillResponse = DeleteProductSkillResponses[keyof DeleteProductSkillResponses];
+
 export type GetProductSkillData = {
     body?: never;
     path: {
@@ -23439,137 +23043,6 @@ export type UpdateWorkspaceFeatureResponses = {
 
 export type UpdateWorkspaceFeatureResponse = UpdateWorkspaceFeatureResponses[keyof UpdateWorkspaceFeatureResponses];
 
-export type ListSettingsAutomationsData = {
-    body?: never;
-    path?: never;
-    query?: never;
-    url: '/api/settings/automations';
-};
-
-export type ListSettingsAutomationsResponses = {
-    /**
-     * Successful Response
-     */
-    200: SettingsAutomationList;
-};
-
-export type ListSettingsAutomationsResponse = ListSettingsAutomationsResponses[keyof ListSettingsAutomationsResponses];
-
-export type CreateSettingsAutomationData = {
-    body: AutomationInput;
-    path?: never;
-    query?: never;
-    url: '/api/settings/automations';
-};
-
-export type CreateSettingsAutomationErrors = {
-    /**
-     * Validation Error
-     */
-    422: HttpValidationError;
-};
-
-export type CreateSettingsAutomationError = CreateSettingsAutomationErrors[keyof CreateSettingsAutomationErrors];
-
-export type CreateSettingsAutomationResponses = {
-    /**
-     * Successful Response
-     */
-    201: SettingsAutomation;
-};
-
-export type CreateSettingsAutomationResponse = CreateSettingsAutomationResponses[keyof CreateSettingsAutomationResponses];
-
-export type DeleteSettingsAutomationData = {
-    body?: never;
-    path: {
-        /**
-         * Identity
-         */
-        identity: string;
-    };
-    query?: never;
-    url: '/api/settings/automations/{identity}';
-};
-
-export type DeleteSettingsAutomationErrors = {
-    /**
-     * Validation Error
-     */
-    422: HttpValidationError;
-};
-
-export type DeleteSettingsAutomationError = DeleteSettingsAutomationErrors[keyof DeleteSettingsAutomationErrors];
-
-export type DeleteSettingsAutomationResponses = {
-    /**
-     * Successful Response
-     */
-    200: SettingsDeleted;
-};
-
-export type DeleteSettingsAutomationResponse = DeleteSettingsAutomationResponses[keyof DeleteSettingsAutomationResponses];
-
-export type UpdateSettingsAutomationData = {
-    body: AutomationEdit;
-    path: {
-        /**
-         * Identity
-         */
-        identity: string;
-    };
-    query?: never;
-    url: '/api/settings/automations/{identity}';
-};
-
-export type UpdateSettingsAutomationErrors = {
-    /**
-     * Validation Error
-     */
-    422: HttpValidationError;
-};
-
-export type UpdateSettingsAutomationError = UpdateSettingsAutomationErrors[keyof UpdateSettingsAutomationErrors];
-
-export type UpdateSettingsAutomationResponses = {
-    /**
-     * Successful Response
-     */
-    200: SettingsAutomation;
-};
-
-export type UpdateSettingsAutomationResponse = UpdateSettingsAutomationResponses[keyof UpdateSettingsAutomationResponses];
-
-export type ListSettingsAutomationLogsData = {
-    body?: never;
-    path: {
-        /**
-         * Identity
-         */
-        identity: string;
-    };
-    query?: never;
-    url: '/api/settings/automations/{identity}/logs';
-};
-
-export type ListSettingsAutomationLogsErrors = {
-    /**
-     * Validation Error
-     */
-    422: HttpValidationError;
-};
-
-export type ListSettingsAutomationLogsError = ListSettingsAutomationLogsErrors[keyof ListSettingsAutomationLogsErrors];
-
-export type ListSettingsAutomationLogsResponses = {
-    /**
-     * Successful Response
-     */
-    200: SettingsAutomationLogs;
-};
-
-export type ListSettingsAutomationLogsResponse = ListSettingsAutomationLogsResponses[keyof ListSettingsAutomationLogsResponses];
-
 export type GetBillingReportData = {
     body?: never;
     path?: never;
@@ -23701,124 +23174,6 @@ export type UpdateSettingsGeneralResponses = {
 
 export type UpdateSettingsGeneralResponse = UpdateSettingsGeneralResponses[keyof UpdateSettingsGeneralResponses];
 
-export type DeleteSettingsMemoryData = {
-    body?: never;
-    path?: never;
-    query: {
-        /**
-         * Path
-         */
-        path: string;
-        /**
-         * Namespace
-         */
-        namespace?: string | null;
-        /**
-         * Version
-         */
-        version?: string | null;
-    };
-    url: '/api/settings/memory';
-};
-
-export type DeleteSettingsMemoryErrors = {
-    /**
-     * Validation Error
-     */
-    422: HttpValidationError;
-};
-
-export type DeleteSettingsMemoryError = DeleteSettingsMemoryErrors[keyof DeleteSettingsMemoryErrors];
-
-export type DeleteSettingsMemoryResponses = {
-    /**
-     * Successful Response
-     */
-    200: SettingsDeleted;
-};
-
-export type DeleteSettingsMemoryResponse = DeleteSettingsMemoryResponses[keyof DeleteSettingsMemoryResponses];
-
-export type ListSettingsMemoryData = {
-    body?: never;
-    path?: never;
-    query?: {
-        /**
-         * Namespace
-         */
-        namespace?: string | null;
-    };
-    url: '/api/settings/memory';
-};
-
-export type ListSettingsMemoryErrors = {
-    /**
-     * Validation Error
-     */
-    422: HttpValidationError;
-};
-
-export type ListSettingsMemoryError = ListSettingsMemoryErrors[keyof ListSettingsMemoryErrors];
-
-export type ListSettingsMemoryResponses = {
-    /**
-     * Successful Response
-     */
-    200: SettingsMemoryList;
-};
-
-export type ListSettingsMemoryResponse = ListSettingsMemoryResponses[keyof ListSettingsMemoryResponses];
-
-export type WriteSettingsMemoryData = {
-    body: MemoryInput;
-    path?: never;
-    query?: {
-        /**
-         * Path
-         */
-        path?: string;
-        /**
-         * Namespace
-         */
-        namespace?: string | null;
-    };
-    url: '/api/settings/memory';
-};
-
-export type WriteSettingsMemoryErrors = {
-    /**
-     * Validation Error
-     */
-    422: HttpValidationError;
-};
-
-export type WriteSettingsMemoryError = WriteSettingsMemoryErrors[keyof WriteSettingsMemoryErrors];
-
-export type WriteSettingsMemoryResponses = {
-    /**
-     * Successful Response
-     */
-    200: SettingsMemoryWrite;
-};
-
-export type WriteSettingsMemoryResponse = WriteSettingsMemoryResponses[keyof WriteSettingsMemoryResponses];
-
-export type GetSettingsOverviewData = {
-    body?: never;
-    path?: never;
-    query?: never;
-    url: '/api/settings/overview';
-};
-
-export type GetSettingsOverviewResponses = {
-    /**
-     * Successful Response
-     */
-    200: SettingsOverview;
-};
-
-export type GetSettingsOverviewResponse = GetSettingsOverviewResponses[keyof GetSettingsOverviewResponses];
-
 export type GetSettingsPerformanceData = {
     body?: never;
     path?: never;
@@ -23884,292 +23239,6 @@ export type GetSettingsPerformanceResponses = {
 };
 
 export type GetSettingsPerformanceResponse = GetSettingsPerformanceResponses[keyof GetSettingsPerformanceResponses];
-
-export type ListSettingsSecretsData = {
-    body?: never;
-    path?: never;
-    query?: {
-        /**
-         * Run Id
-         *
-         * Product mode only.
-         */
-        run_id?: string;
-    };
-    url: '/api/settings/secrets';
-};
-
-export type ListSettingsSecretsErrors = {
-    /**
-     * Validation Error
-     */
-    422: HttpValidationError;
-};
-
-export type ListSettingsSecretsError = ListSettingsSecretsErrors[keyof ListSettingsSecretsErrors];
-
-export type ListSettingsSecretsResponses = {
-    /**
-     * Response Listsettingssecrets
-     *
-     * Successful Response
-     */
-    200: SettingsSecretList | CredentialInventory;
-};
-
-export type ListSettingsSecretsResponse = ListSettingsSecretsResponses[keyof ListSettingsSecretsResponses];
-
-export type CreateSettingsSecretData = {
-    body: SecretInputWritable;
-    path?: never;
-    query?: never;
-    url: '/api/settings/secrets';
-};
-
-export type CreateSettingsSecretErrors = {
-    /**
-     * Validation Error
-     */
-    422: HttpValidationError;
-};
-
-export type CreateSettingsSecretError = CreateSettingsSecretErrors[keyof CreateSettingsSecretErrors];
-
-export type CreateSettingsSecretResponses = {
-    /**
-     * Successful Response
-     */
-    201: SettingsSecret;
-};
-
-export type CreateSettingsSecretResponse = CreateSettingsSecretResponses[keyof CreateSettingsSecretResponses];
-
-export type DeleteSettingsSecretData = {
-    body?: never;
-    path: {
-        /**
-         * Identity
-         */
-        identity: string;
-    };
-    query?: never;
-    url: '/api/settings/secrets/{identity}';
-};
-
-export type DeleteSettingsSecretErrors = {
-    /**
-     * Validation Error
-     */
-    422: HttpValidationError;
-};
-
-export type DeleteSettingsSecretError = DeleteSettingsSecretErrors[keyof DeleteSettingsSecretErrors];
-
-export type DeleteSettingsSecretResponses = {
-    /**
-     * Successful Response
-     */
-    200: SettingsDeleted;
-};
-
-export type DeleteSettingsSecretResponse = DeleteSettingsSecretResponses[keyof DeleteSettingsSecretResponses];
-
-export type UpdateSettingsSecretData = {
-    body: SecretEditWritable;
-    path: {
-        /**
-         * Identity
-         */
-        identity: string;
-    };
-    query?: never;
-    url: '/api/settings/secrets/{identity}';
-};
-
-export type UpdateSettingsSecretErrors = {
-    /**
-     * Validation Error
-     */
-    422: HttpValidationError;
-};
-
-export type UpdateSettingsSecretError = UpdateSettingsSecretErrors[keyof UpdateSettingsSecretErrors];
-
-export type UpdateSettingsSecretResponses = {
-    /**
-     * Successful Response
-     */
-    200: SettingsSecret;
-};
-
-export type UpdateSettingsSecretResponse = UpdateSettingsSecretResponses[keyof UpdateSettingsSecretResponses];
-
-export type ListSettingsSkillsData = {
-    body?: never;
-    path?: never;
-    query?: never;
-    url: '/api/settings/skills';
-};
-
-export type ListSettingsSkillsResponses = {
-    /**
-     * Successful Response
-     */
-    200: SettingsSkillList;
-};
-
-export type ListSettingsSkillsResponse = ListSettingsSkillsResponses[keyof ListSettingsSkillsResponses];
-
-export type CreateSettingsSkillData = {
-    body: SkillInput;
-    path?: never;
-    query?: never;
-    url: '/api/settings/skills';
-};
-
-export type CreateSettingsSkillErrors = {
-    /**
-     * Validation Error
-     */
-    422: HttpValidationError;
-};
-
-export type CreateSettingsSkillError = CreateSettingsSkillErrors[keyof CreateSettingsSkillErrors];
-
-export type CreateSettingsSkillResponses = {
-    /**
-     * Successful Response
-     */
-    201: SettingsSkill;
-};
-
-export type CreateSettingsSkillResponse = CreateSettingsSkillResponses[keyof CreateSettingsSkillResponses];
-
-export type DeleteSettingsSkillData = {
-    body?: never;
-    path: {
-        /**
-         * Identity
-         */
-        identity: string;
-    };
-    query?: never;
-    url: '/api/settings/skills/{identity}';
-};
-
-export type DeleteSettingsSkillErrors = {
-    /**
-     * Validation Error
-     */
-    422: HttpValidationError;
-};
-
-export type DeleteSettingsSkillError = DeleteSettingsSkillErrors[keyof DeleteSettingsSkillErrors];
-
-export type DeleteSettingsSkillResponses = {
-    /**
-     * Successful Response
-     */
-    200: SettingsDeleted;
-};
-
-export type DeleteSettingsSkillResponse = DeleteSettingsSkillResponses[keyof DeleteSettingsSkillResponses];
-
-export type UpdateSettingsSkillData = {
-    body: SkillInput;
-    path: {
-        /**
-         * Identity
-         */
-        identity: string;
-    };
-    query?: never;
-    url: '/api/settings/skills/{identity}';
-};
-
-export type UpdateSettingsSkillErrors = {
-    /**
-     * Validation Error
-     */
-    422: HttpValidationError;
-};
-
-export type UpdateSettingsSkillError = UpdateSettingsSkillErrors[keyof UpdateSettingsSkillErrors];
-
-export type UpdateSettingsSkillResponses = {
-    /**
-     * Successful Response
-     */
-    200: SettingsSkill;
-};
-
-export type UpdateSettingsSkillResponse = UpdateSettingsSkillResponses[keyof UpdateSettingsSkillResponses];
-
-export type GetSettingsUsageData = {
-    body?: never;
-    path?: never;
-    query?: {
-        /**
-         * Start
-         */
-        start?: string | null;
-        /**
-         * End
-         */
-        end?: string | null;
-        /**
-         * Model
-         */
-        model?: string | null;
-        /**
-         * Status
-         */
-        status?: string | null;
-        /**
-         * User Id
-         */
-        user_id?: string | null;
-        /**
-         * Limit
-         */
-        limit?: number;
-        /**
-         * Offset
-         */
-        offset?: number;
-        /**
-         * Format
-         */
-        format?: 'json' | 'csv';
-        /**
-         * Preset
-         */
-        preset?: '24h' | '7d' | '30d' | 'custom';
-        /**
-         * Export
-         */
-        export?: 'turns' | 'users' | 'daily' | 'models';
-    };
-    url: '/api/settings/usage';
-};
-
-export type GetSettingsUsageErrors = {
-    /**
-     * Validation Error
-     */
-    422: HttpValidationError;
-};
-
-export type GetSettingsUsageError = GetSettingsUsageErrors[keyof GetSettingsUsageErrors];
-
-export type GetSettingsUsageResponses = {
-    /**
-     * Successful Response
-     */
-    200: AnalyticsReport;
-};
-
-export type GetSettingsUsageResponse = GetSettingsUsageResponses[keyof GetSettingsUsageResponses];
 
 export type ListSettingsUsersData = {
     body?: never;

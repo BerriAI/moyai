@@ -107,6 +107,65 @@ test('Other settings keep useful guidance without internal migration banners',as
   }
 });
 
+test('A connected gateway lists its MCP tools on its card',async t=>{
+  fixture.reset();const row=gatewayConnection();
+  row.policy.gateway_discovery.mcp_catalog=[{name:'search_issues',description:'Find issues.'},{name:'create_issue',description:''}];
+  fixture.state.connections=[row];
+  const page=await open(t,'connections');
+  const tools=page.getByRole('list',{name:'Gateway MCP tools',exact:true});
+  await page.getByText('MCP tools from this gateway',{exact:true}).click();await tools.waitFor();
+  assert.deepEqual(await tools.locator('code').allInnerTexts(),['search_issues','create_issue']);
+  assert.match(await tools.innerText(),/Find issues\./);
+});
+
+test('Skills lists gateway skills beside your own, and your own can be added, edited and deleted',async t=>{
+  fixture.reset();
+  fixture.state.gatewaySkills=[{id:'hub:sql-review',name:'sql-review',description:'Review a query.',scope:'Team gateway',reference:'gateway-hub:sql-review',icon:'sparkles'}];
+  const page=await open(t,'skills');
+  const hub=page.locator('.ns-record',{hasText:'sql-review'});await hub.waitFor();
+  assert.match(await hub.innerText(),/Gateway[\s\S]*From Team gateway · Managed in LiteLLM/);
+  assert.equal(await hub.getByRole('button').count(),0);
+  await page.getByRole('button',{name:'New skill',exact:true}).click();
+  let dialog=page.getByRole('dialog',{name:'New skill',exact:true});
+  await dialog.getByLabel('Name',{exact:true}).fill('release-notes');
+  await dialog.getByLabel('Description',{exact:true}).fill('Write release notes.');
+  await dialog.getByLabel('Instructions',{exact:true}).fill('List the changes.');
+  await dialog.getByRole('button',{name:'Save',exact:true}).click();await dialog.waitFor({state:'hidden'});
+  const own=page.locator('.ns-record',{hasText:'release-notes'});await own.waitFor();
+  const writes=()=>fixture.state.requests.filter(r=>r.path.startsWith('/api/product/skills')&&r.method!=='GET');
+  assert.deepEqual(writes()[0].body,{name:'release-notes',description:'Write release notes.',instructions:'List the changes.',scope:'personal'});
+  await own.getByRole('button',{name:'Edit release-notes',exact:true}).click();
+  dialog=page.getByRole('dialog',{name:'Edit release-notes',exact:true});
+  assert.equal(await dialog.getByLabel('Instructions',{exact:true}).inputValue(),'List the changes.');
+  await dialog.getByLabel('Instructions',{exact:true}).fill('List the changes and the tests.');
+  await dialog.getByRole('button',{name:'Save',exact:true}).click();await dialog.waitFor({state:'hidden'});
+  assert.equal(writes()[1].method,'PUT');assert.equal(writes()[1].body.revision,1);assert.equal(writes()[1].body.instructions,'List the changes and the tests.');
+  await own.getByRole('button',{name:'Edit release-notes',exact:true}).click();
+  dialog=page.getByRole('dialog',{name:'Edit release-notes',exact:true});
+  await dialog.getByLabel('Add a supporting file',{exact:true}).fill('references/checklist.md');
+  await dialog.getByLabel('New file content',{exact:true}).fill('Run the tests.');
+  await dialog.getByRole('button',{name:'Save',exact:true}).click();await dialog.waitFor({state:'hidden'});
+  assert.deepEqual(writes()[2].body.supporting_files,{'references/checklist.md':'Run the tests.'});
+  await own.getByRole('button',{name:'Edit release-notes',exact:true}).click();
+  dialog=page.getByRole('dialog',{name:'Edit release-notes',exact:true});
+  const file=dialog.getByLabel('Supporting file references/checklist.md',{exact:true});
+  assert.equal(await file.inputValue(),'Run the tests.');
+  await file.fill('Run the tests and the linter.');
+  await dialog.getByRole('button',{name:'Save',exact:true}).click();await dialog.waitFor({state:'hidden'});
+  assert.deepEqual(writes()[3].body.supporting_files,{'references/checklist.md':'Run the tests and the linter.'});
+  await own.getByRole('button',{name:'Edit release-notes',exact:true}).click();
+  dialog=page.getByRole('dialog',{name:'Edit release-notes',exact:true});
+  await dialog.getByLabel('Remove references/checklist.md',{exact:true}).check();
+  await dialog.getByRole('button',{name:'Save',exact:true}).click();await dialog.waitFor({state:'hidden'});
+  assert.deepEqual(writes()[4].body.supporting_files,{});
+  await own.getByRole('button',{name:'Delete release-notes',exact:true}).click();
+  await page.getByRole('dialog',{name:'Delete release-notes?',exact:true}).getByRole('button',{name:'Delete',exact:true}).click();
+  await own.waitFor({state:'detached'});
+  assert.equal(writes()[5].method,'DELETE');
+  await page.getByRole('combobox',{name:'Skill scope',exact:true}).click();await page.getByRole('option',{name:'Gateway',exact:true}).click();
+  assert.equal(await page.locator('.ns-records .ns-record').count(),1);
+});
+
 for(const theme of ['dark','light'])for(const width of [1440,768,320])test(`Skill learning controls preserve scope and revision at ${width}px in ${theme}`,async t=>{
   fixture.reset();const page=await open(t,'skills',width,theme);
   const personal=page.getByRole('checkbox',{name:'Learn personal skills',exact:true});
@@ -516,7 +575,7 @@ for(const theme of ['dark','light'])for(const width of [1440,768,320])test(`Lite
   assert.doesNotMatch(await section.innerText(),/grant your personal key access|Discovery failed|NEVER_RENDER_THIS/);
 });
 
-test('Hosted connections retain organization integrations and expose only custom MCP rows and service choices',async t=>{
+test('Hosted connections retain organization integrations and expose only custom MCP rows',async t=>{
   fixture.reset();
   fixture.state.connections=[mcpConnection(),mcpConnection({id:'shared',name:'Workspace gateway',shared:true,owner_id:'another-admin'}),mcpConnection({id:'legacy-slack',kind:'slack',name:'Canonical Slack'})];
   const page=await open(t,'connections');
@@ -533,9 +592,7 @@ test('Hosted connections retain organization integrations and expose only custom
   await section.getByRole('heading',{name:'Workspace gateway'}).waitFor();
   await section.getByRole('button',{name:'Add MCP connection',exact:true}).click();
   const dialog=page.getByRole('dialog',{name:'Add MCP connection',exact:true});
-  await dialog.getByRole('combobox',{name:'Service',exact:true}).click();
-  assert.equal(await page.getByRole('option').count(),1);
-  await page.getByRole('option',{name:'MCP server / gateway',exact:true}).click();
+  assert.equal(await dialog.getByRole('combobox',{name:'Service',exact:true}).count(),0);
   assert.equal(await dialog.getByLabel('Bearer token (optional)',{exact:true}).getAttribute('required'),null);
   assert.equal(await dialog.getByLabel('Server URL',{exact:true}).getAttribute('type'),'url');
   assert.match(await dialog.innerText(),/https:\/\/gateway\.example\.com\/mcp/);

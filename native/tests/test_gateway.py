@@ -125,3 +125,23 @@ async def test_discovery_bounds_pagination_and_never_releases_partial_catalogs(
     if count:
         assert result.skill_catalog[-1].name == "skill-999"
         assert all(skill.description == "" for skill in result.skill_catalog)
+
+
+async def test_discovery_keeps_the_gateway_mcp_tools_for_settings_without_the_key(monkeypatch):
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+
+    @asynccontextmanager
+    async def toolset(*_args, **_kwargs):
+        async def list_tools():
+            return [
+                SimpleNamespace(name="search_issues", description="Find issues. key=secret-key"),
+                SimpleNamespace(name="create_issue", description=None),
+            ]
+        yield SimpleNamespace(list_tools=list_tools)
+
+    monkeypatch.setattr("moyai.gateway.remote_mcp_toolset", toolset)
+    result = await GatewayClient(GatewayConfig(url="https://example.com", skills=False), "secret-key", []).discover()
+    assert result.mcp.status == "ready" and result.mcp.count == 2
+    assert [tool.name for tool in result.mcp_catalog] == ["search_issues", "create_issue"]
+    assert "secret-key" not in result.model_dump_json()

@@ -77,7 +77,7 @@ def settings_for(tmp_path, **overrides):
     values = {
         "_env_file": None, "data_dir": tmp_path / "unused-legacy-state",
         "public_url": "http://127.0.0.1:8787", "moyai_database_url": "",
-        "moyai_runtime_role": "standalone", "moyai_schema_mode": "auto",
+        "moyai_runtime_role": "all", "moyai_schema_mode": "auto",
         "moyai_separate_broker": False, "moyai_coordinator_handoff": False,
         "temporal_enabled": False, "checkpoint_dir": None,
         "session_secret": "synthetic-product-session-secret-only",

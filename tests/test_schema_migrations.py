@@ -80,12 +80,12 @@ def test_complete_offline_schema_and_no_runtime_constructor_writes(split_setting
                 conn.create_view('accidental_view', 'SELECT 1')
 
 
-@pytest.mark.parametrize('role', ['standalone', 'coordinator', 'worker', 'broker', 'api'])
+@pytest.mark.parametrize('role', ['all', 'coordinator', 'worker', 'broker', 'api'])
 def test_migrator_excludes_every_runtime_owner(split_settings, role):
     settings = ready(split_settings)
     api = open_services(settings)
     app = api
-    if role == 'standalone':
+    if role == 'all':
         api.state.store.close()
         app = open_services(settings.model_copy(update={'moyai_runtime_role': role, 'moyai_separate_broker': False}))
     elif role != 'coordinator':

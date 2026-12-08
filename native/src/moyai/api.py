@@ -123,7 +123,7 @@ class Login(BaseModel):
 
 class ConnectionInput(BaseModel):
     name: str = Field(min_length=1, max_length=150)
-    kind: Literal["github", "linear", "notion", "slack", "mcp", "litellm"]
+    kind: Literal["mcp", "litellm"]
     credential: SecretStr
     clear_credential: bool = False
     shared: bool = False
@@ -140,6 +140,8 @@ class ConnectionInput(BaseModel):
 
     @model_validator(mode="after")
     def service_configuration(self) -> ConnectionInput:
+        if self.policy.gateway_login:
+            raise ValueError("This connection is managed by LiteLLM Gateway sign-in.")
         if self.policy.oauth:
             raise ValueError("Manage personal OAuth accounts through Connect and Disconnect.")
         if self.kind == "litellm":
@@ -151,16 +153,13 @@ class ConnectionInput(BaseModel):
                 raise ValueError("A LiteLLM gateway requires a key; disable it to disconnect.")
         elif self.policy.gateway is not None or self.policy.gateway_discovery is not None:
             raise ValueError("Gateway configuration requires a LiteLLM connection.")
-        if self.kind in {"mcp", "litellm"}:
-            credential = self.credential.get_secret_value()
-            if len(credential) > 8192 or any(not 33 <= ord(char) <= 126 for char in credential):
-                raise ValueError("Use a bearer token of at most 8192 printable ASCII characters without whitespace.")
-            if self.kind == "mcp" and self.policy.mcp is None:
-                raise ValueError("Provide the remote MCP endpoint configuration.")
-            if self.policy.product is not None:
-                raise ValueError("Remote MCP connections cannot contain product account references.")
-        elif self.policy.mcp is not None or self.clear_credential:
-            raise ValueError("MCP configuration and credential clearing require an MCP connection.")
+        credential = self.credential.get_secret_value()
+        if len(credential) > 8192 or any(not 33 <= ord(char) <= 126 for char in credential):
+            raise ValueError("Use a bearer token of at most 8192 printable ASCII characters without whitespace.")
+        if self.kind == "mcp" and self.policy.mcp is None:
+            raise ValueError("Provide the remote MCP endpoint configuration.")
+        if self.policy.product is not None:
+            raise ValueError("Remote MCP connections cannot contain product account references.")
         if self.clear_credential and self.credential.get_secret_value():
             raise ValueError("Choose either a replacement credential or clearing the saved credential.")
         return self
@@ -201,7 +200,7 @@ def create_app(runtime: Runtime, *, run_dispatcher: bool = True) -> FastAPI:
         # The explicit loopback-only combined rehearsal owns its local product
         # store exclusively and must run the same inbox/outbox service too.
         local_slack = runtime.product_slack if (
-            run_dispatcher and runtime.product_config.local_rehearsal and runtime.product_config.role == "standalone"
+            run_dispatcher and runtime.product_config.local_rehearsal and runtime.product_config.role == "all"
         ) else None
         local_bot_slack = runtime.bot_slack if local_slack is not None else None
         try:
@@ -388,6 +387,11 @@ def create_app(runtime: Runtime, *, run_dispatcher: bool = True) -> FastAPI:
         from .dot_calendar_watch import routes as calendar_watch_routes
         from .dot_gmail_watch import routes as gmail_watch_routes
         app.include_router(product_automation_routes(runtime.product_automations), dependencies=[feature_guard("automations")])
+        from .product_skill_tools import ProductSkillTools
+        from .product_skill_tools import routes as product_skill_write_routes
+        app.include_router(product_skill_write_routes(
+            ProductSkillTools(runtime.product_skill_catalog, runtime.product_automations),
+        ))
         app.include_router(calendar_watch_routes(runtime.product_automations))
         app.include_router(gmail_watch_routes(runtime.product_automations))
     from .product_routes import routes as product_routes
@@ -749,7 +753,7 @@ def create_app(runtime: Runtime, *, run_dispatcher: bool = True) -> FastAPI:
                 session = await runtime.database.allowed_session(db, session_id, user, access="contributor")
             body = body.model_copy(update={"prompt": await runtime.skill_invocations.normalize(body.prompt, user, session)})
         return TurnView.model_validate(turn_view(await runtime.admission.submit(
-            user, session_id, body, received_at=request.state.moyai_received_at, dot_accounts=True,
+            user, session_id, body, received_at=request.state.moyai_received_at, dot_accounts=True, web_request=True,
         )))
 
     @app.patch("/api/turns/{turn_id}", operation_id="updateQueuedTurn")
@@ -1023,8 +1027,6 @@ def create_app(runtime: Runtime, *, run_dispatcher: bool = True) -> FastAPI:
         from .connection_attention import view as attention_view
         from .connection_attention_discovery import prepare_policy
 
-        if body.kind not in {"mcp", "litellm"}:
-            raise HTTPException(409, "Manage the existing product accounts in Connections.")
         if body.shared and user.role != "admin":
             raise HTTPException(403, "Only administrators can publish a shared connection.")
         if body.shared and body.policy.use_proactively:
@@ -1074,14 +1076,14 @@ def create_app(runtime: Runtime, *, run_dispatcher: bool = True) -> FastAPI:
         from .connection_attention import view as attention_view
         from .connection_attention_discovery import prepare_policy
 
-        if body.kind not in {"mcp", "litellm"}:
-            raise HTTPException(409, "Manage the existing product accounts in Connections.")
         async with runtime.database.sessions() as db:
             row = await db.get(Connection, connection_id)
             if row is None or row.owner_id != user.id:
                 raise HTTPException(404, "Connection not found.")
             original = native_grant(row)
             previous = ConnectionPolicy.model_validate_json(row.policy)
+            if previous.gateway_login:
+                raise HTTPException(409, "Manage this connection by signing in or out of LiteLLM Gateway.")
             if previous.oauth:
                 raise HTTPException(409, "Manage this account through personal Connect and Disconnect.")
             if row.kind not in {"mcp", "litellm"}:

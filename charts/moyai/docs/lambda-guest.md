@@ -1,4 +1,4 @@
-# Protected Lambda agents in an existing product installation
+# Protected Lambda agents
 
 The split installation runs the API, coordinator, broker and worker in Kubernetes.
 For a Lambda chat the worker starts a protected agent in the session's MicroVM.

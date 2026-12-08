@@ -22,21 +22,21 @@ def test_direct_runtime_requires_explicit_product_role_before_resources(environm
     monkeypatch.setattr(runtime_module, "Database", resource_created)
     monkeypatch.setattr(runtime_module, "ObjectStore", resource_created)
     with pytest.raises(ProductDeploymentError, match="explicit"):
-        Runtime(Settings(), product_config=replace(configured(environment), role="standalone"))
+        Runtime(Settings(), product_config=replace(configured(environment), role="all"))
 
 
-@pytest.mark.parametrize("role", ["api", "coordinator", "broker", "worker", "standalone"])
+@pytest.mark.parametrize("role", ["api", "coordinator", "broker", "worker", "all"])
 async def test_distributed_runtime_and_database_share_one_late_bound_drain_service(environment, role):
     environment.update({
         "MOYAI_PRODUCT_LOCAL_REHEARSAL": "true", "MOYAI_RUNTIME_ROLE": role,
         "TEMPORAL_TLS": "false",
     })
-    if role == "standalone":
+    if role == "all":
         environment.update(MOYAI_SEPARATE_BROKER="false", MOYAI_COORDINATOR_HANDOFF="false")
     runtime = Runtime(Settings(_env_file=None), product_config=configured(environment))
     try:
         assert runtime.product_drain is runtime.database.product_drain
-        if role == "standalone":
+        if role == "all":
             assert runtime.product_drain is None
         else:
             assert runtime.product_drain is not None

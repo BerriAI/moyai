@@ -50,6 +50,7 @@ class Gateway:
         self.keys: list[str] = []
         self.challenge = ""
         self.issued = 0
+        self.team_id = "team-a"
         self.refuse_token = False
         self.down = False
         self.user_role: str | None = None
@@ -82,7 +83,7 @@ class Gateway:
         self.issued += 1
         return httpx.Response(200, json={
             "access_token": f"access-{self.issued}", "refresh_token": f"refresh-{self.issued}",
-            "token_type": self.token_type, "expires_in": self.expires_in, "user_id": "alice", "team_id": "team-a",
+            "token_type": self.token_type, "expires_in": self.expires_in, "user_id": "alice", "team_id": self.team_id,
             **({"user_role": self.user_role} if self.user_role else {}),
         })
 

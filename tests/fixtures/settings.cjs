@@ -162,7 +162,7 @@ async function settingsFixture() {
         return json(state.general);
       }
       if(url.pathname==='/api/pull-requests/statuses')return json({});
-      if(url.pathname==='/api/skills')return json({skills:[],has_more:false});
+      if(url.pathname==='/api/skills')return json({skills:state.gatewaySkills||[],has_more:false});
       if(url.pathname===personalPath){
         if(state.personalError)return json({detail:'Slack status is temporarily unavailable.'},503);
         if(req.method==='DELETE')state.personal={...state.personal,connected:false,health:'absent',label:'',effective_source:'organization',connection_id:null,use_proactively:false,
@@ -176,7 +176,19 @@ async function settingsFixture() {
         state.memory.preferences={...state.memory.preferences,...body,revision:state.memory.preferences.revision+1};
         state.memory.runtime={...state.memory.runtime,recall:body.enabled,auto_save:body.enabled&&body.auto_save};return json(state.memory.preferences);
       }
-      if(url.pathname==='/api/product/skills')return json({source:'canonical',capabilities:{read:true},note:'Internal migration note',skills:[],has_more:false,next_offset:null});
+      if(url.pathname.startsWith('/api/product/skills')){
+        const skills=state.productSkills||(state.productSkills=[]),current=skills.find(row=>url.pathname.endsWith('/'+row.id)||row.id===body?.skill_id);
+        const file=url.pathname.match(/^\/api\/product\/skills\/([^/]+)\/files\/(.+)$/);
+        if(file){res.writeHead(200,{'Content-Type':'text/plain'});return res.end(skills.find(row=>row.id===file[1]).supporting_files[decodeURIComponent(file[2])]);}
+        if(req.method==='POST')skills.push({id:'a'.repeat(31)+skills.length,revision:1,archived:false,icon:'auto',created_at:'2026-12-07T00:00:00Z',updated_at:'2026-12-07T00:00:00Z',
+          reference:(body.scope==='organization'?'org:':'personal:')+body.name,can_manage:false,source:'canonical',...body});
+        else if(req.method==='PUT')Object.assign(current,body,{supporting_files:body.supporting_files??current.supporting_files,revision:current.revision+1,archived:false});
+        else if(req.method==='DELETE')Object.assign(current,{revision:current.revision+1,archived:true});
+        else if(current)return json({...current,files:Object.entries(current.supporting_files||{}).map(([path,text])=>({path,size:text.length,characters:text.length,sha256:'0'.repeat(64)})),capabilities:{read:true},note:''});
+        else return json({source:'canonical',capabilities:{read:true},note:'Internal migration note',has_more:false,next_offset:null,
+          skills:skills.filter(row=>url.searchParams.get('archived')==='true'||!row.archived)});
+        return json({id:(current||skills.at(-1)).id,revision:(current||skills.at(-1)).revision,archived:(current||skills.at(-1)).archived,source:'canonical'});
+      }
       if(url.pathname.startsWith('/api/product/skill-learning')){
         if(state.learningError)return json({detail:'Learning settings changed. Refresh and try again.'},409);
         if(req.method==='PUT'){

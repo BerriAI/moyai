@@ -30,7 +30,7 @@ if TYPE_CHECKING:
 CORE_IDENTITY = "pydantic-v1"
 NATIVE_KEY_FORMAT = "sha256-text-fernet-v1"
 NATIVE_OBJECT_FORMAT = "fernet-hmac-sha256-v1"
-Role = Literal["standalone", "api", "coordinator", "broker", "worker"]
+Role = Literal["all", "api", "coordinator", "broker", "worker"]
 
 
 class ProductConfigurationError(ValueError):
@@ -227,14 +227,14 @@ def load_product_config(
         raise ProductConfigurationError(
             "MOYAI_PRODUCT_MODE is no longer a choice; remove it. The single-container mode it selected is retired."
         )
-    role = env.get("MOYAI_RUNTIME_ROLE", "standalone")
-    if role not in {"standalone", "api", "coordinator", "broker", "worker"}:
+    role = env.get("MOYAI_RUNTIME_ROLE", "all")
+    if role not in {"all", "api", "coordinator", "broker", "worker"}:
         raise ProductConfigurationError("MOYAI_RUNTIME_ROLE is invalid.")
     rehearsal = env.get("MOYAI_PRODUCT_LOCAL_REHEARSAL", "false")
     if rehearsal not in {"true", "false"}:
         raise ProductConfigurationError("MOYAI_PRODUCT_LOCAL_REHEARSAL must be true or false.")
     local_rehearsal = rehearsal == "true"
-    if role == "standalone" and not local_rehearsal:
+    if role == "all" and not local_rehearsal:
         raise ProductConfigurationError("Set MOYAI_RUNTIME_ROLE to api, coordinator, broker or worker.")
     database_url = _required(env, "MOYAI_DATABASE_URL")
     try:
@@ -262,7 +262,7 @@ def load_product_config(
     if env.get("TEMPORAL_ENABLED", "").lower() != "true":
         raise ProductConfigurationError("Existing mode requires TEMPORAL_ENABLED=true.")
     for name in ("MOYAI_SEPARATE_BROKER", "MOYAI_COORDINATOR_HANDOFF"):
-        required = "false" if local_rehearsal and role == "standalone" else "true"
+        required = "false" if local_rehearsal and role == "all" else "true"
         if env.get(name, "").lower() != required:
             raise ProductConfigurationError(f"Existing mode requires {name}={required} for this role.")
     _required(env, "SESSION_SECRET")

@@ -69,7 +69,7 @@ def test_staging_cannot_accept_work_or_slack_events():
     ("MOYAI_BUILD_SHA", "not-a-build"),
     ("RENDER_SERVICE_ID", ""),
     ("RENDER_SERVICE_ID", "s" * 201),
-    ("MOYAI_RUNTIME_ROLE", "standalone"),
+    ("MOYAI_RUNTIME_ROLE", "all"),
 ])
 def test_invalid_activation_identity_keeps_maintenance_available(monkeypatch, tmp_path, caplog, name, value):
     import os
@@ -147,7 +147,7 @@ def test_invalid_custom_origins_never_start(monkeypatch, url):
         configure_environment()
 
 
-@pytest.mark.parametrize('role,seconds', [('api', 240), ('coordinator', 20), ('broker', 240), ('worker', 20), ('standalone', 20)])
+@pytest.mark.parametrize('role,seconds', [('api', 240), ('coordinator', 20), ('broker', 240), ('worker', 20), ('all', 20)])
 def test_render_api_shutdown_budget_leaves_time_for_cleanup(monkeypatch, role, seconds):
     import render_start
     monkeypatch.setenv('MOYAI_PUBLIC_URL', 'https://moyai.example')
