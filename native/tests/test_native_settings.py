@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pytest
 from test_product_connections import bridge as bridge  # noqa: PLC0414 - pytest fixture re-export
 
 from moyai.contracts import NewSession
@@ -69,3 +70,35 @@ class MCPPreviewTools:
             Tool(name="delete_repository", description=None, inputSchema={"type": "object"},
                  annotations=ToolAnnotations(readOnlyHint=True)),
         ]
+
+
+@pytest.mark.parametrize(("recorded", "asked", "scheduled"), [
+    # A new turn records only the retirement marker and schedules nothing.
+    ({"moyai-settings-skills-retired-v1", "moyai-settings-skills-v1"}, ["moyai-settings-skills-retired-v1"], 0),
+    # A turn admitted before the step was retired replays the activity it recorded.
+    ({"moyai-settings-skills-v1"}, ["moyai-settings-skills-retired-v1", "moyai-settings-skills-v1"], 1),
+    # A turn admitted before Settings existed recorded no step at all.
+    (set(), ["moyai-settings-skills-retired-v1", "moyai-settings-skills-v1"], 0),
+])
+async def test_only_turns_that_recorded_the_saved_skill_step_replay_it(monkeypatch, recorded, asked, scheduled):
+    from types import SimpleNamespace
+
+    from moyai.preferences import settings_runtime
+
+    markers, activities = [], []
+
+    def patched(identity):
+        markers.append(identity)
+        return identity in recorded
+
+    async def execute_activity(name, *_args, **_kwargs):
+        activities.append(name)
+        return []
+
+    monkeypatch.setattr(settings_runtime.workflow, "in_workflow", lambda: True)
+    monkeypatch.setattr(settings_runtime.workflow, "patched", patched)
+    monkeypatch.setattr(settings_runtime.workflow, "execute_activity", execute_activity)
+    capability = settings_runtime.SettingsSkills(SimpleNamespace())
+    assert await capability.for_run(SimpleNamespace(deps=None)) is capability
+    assert markers == asked
+    assert activities == ["moyai_settings_skill_catalog"] * scheduled

@@ -1,4 +1,4 @@
-"""The older saved-skill capability, kept only so chats open across its retirement replay.
+"""The older saved-skill capability, kept only so turns that recorded its step replay.
 
 settings_capability(database) sits alongside the bundled Skills(...), and
 SETTINGS_ACTIVITIES is registered in make_worker.
@@ -50,33 +50,31 @@ class SettingsSkills(AbstractCapability[RunScope]):
         self.database = database
 
     async def catalog(self, scope: RunScope) -> list[dict[str, Any]]:
-        # The product skill library is the only skill store. This read stays, empty, so a chat that was
-        # open across the upgrade replays the step it already recorded.
+        # The product skill library is the only skill store. Only a turn that recorded this step before
+        # it was retired still runs it.
         await self.database.authorize_scope(scope)
         return []
 
     async def for_run(self, ctx: RunContext[RunScope]) -> AbstractCapability[RunScope]:
-        # for_run executes before native capability-operation wrapping. Do not
-        # perform database I/O here in a workflow, even through a decorator.
-        if workflow.in_workflow() and not workflow.patched("moyai-settings-skills-v1"):
-            # Histories admitted before Settings existed have no catalog
-            # activity; replay must retain their original capability set.
+        # New turns never schedule the catalog step; that marker is checked first so they record nothing
+        # else. A turn admitted earlier replays what it recorded: no step before Settings existed, the
+        # activity afterwards. Once no such turn is open, the activity and this replay path can go.
+        if not workflow.in_workflow() or workflow.patched("moyai-settings-skills-retired-v1") or (
+            not workflow.patched("moyai-settings-skills-v1")
+        ):
             return self
         rows: list[dict[str, Any]] | None = None
-        if workflow.in_workflow():
-            # Only this bounded, authority-checked read is shielded. AnyIO's
-            # repeated sibling cancellation otherwise spins on Temporal's
-            # pending activity handle instead of letting its result settle.
-            with anyio.CancelScope(shield=True):
-                rows = await workflow.execute_activity(
-                    "moyai_settings_skill_catalog", ctx.deps,
-                    result_type=list[dict[str, Any]],
-                    start_to_close_timeout=timedelta(seconds=30),
-                    schedule_to_close_timeout=timedelta(minutes=2),
-                    retry_policy=RetryPolicy(maximum_attempts=3),
-                )
-        else:
-            rows = await self.catalog(ctx.deps)
+        # Only this bounded, authority-checked read is shielded. AnyIO's
+        # repeated sibling cancellation otherwise spins on Temporal's
+        # pending activity handle instead of letting its result settle.
+        with anyio.CancelScope(shield=True):
+            rows = await workflow.execute_activity(
+                "moyai_settings_skill_catalog", ctx.deps,
+                result_type=list[dict[str, Any]],
+                start_to_close_timeout=timedelta(seconds=30),
+                schedule_to_close_timeout=timedelta(minutes=2),
+                retry_policy=RetryPolicy(maximum_attempts=3),
+            )
         if rows is None:
             raise RuntimeError("Saved skill preparation did not settle.")
         return CombinedCapability([SavedSkill(row) for row in rows]) if rows else self
