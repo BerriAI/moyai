@@ -352,7 +352,6 @@ async def test_development_cli_cannot_replace_an_installed_temporal(environment,
 @pytest.mark.parametrize("directory_key", [None, "DATA_DIR", "data_dir"])
 async def test_cli_data_dir_selects_receipt_before_development_admission(tmp_path, monkeypatch, directory_key):
     from moyai import cli
-    from moyai.product_deployment import ProductDeploymentError
 
     installed = tmp_path / "installed"
     environment = {
@@ -374,7 +373,7 @@ async def test_cli_data_dir_selects_receipt_before_development_admission(tmp_pat
     monkeypatch.setattr(cli, "load_dotenv", Mock())
     constructor = Mock(side_effect=AssertionError("must not construct a receipt-free Runtime"))
     monkeypatch.setattr(cli, "Runtime", constructor)
-    with pytest.raises(ProductDeploymentError, match="replacement development server"):
+    with pytest.raises(InstallationError, match="local-rehearsal"):
         await cli.run(SimpleNamespace(command="dev", data_dir=str(installed)))
     constructor.assert_not_called()
 
