@@ -7,7 +7,6 @@ dependency must enforce the native session/CSRF policy, as in api.create_app.
 from __future__ import annotations
 
 import json
-import re
 from pathlib import Path
 from typing import Any, Literal
 
@@ -15,13 +14,11 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, TypeAdapter
-from pydantic_ai_harness.memory import MemoryConflictError
-from sqlalchemy import select, update
+from pydantic import BaseModel, ConfigDict, Field, SecretStr
+from sqlalchemy import update
 
 from ..billing.workspace_policy import BillingPolicyEdit, BillingPolicyView, change_policy, policy
-from ..contracts import PreparedTurn, RunScope
-from ..models import Turn, User
+from ..models import User
 from ..private_instructions import individual, preferences_for_user
 from ..product_auth import ACCOUNT, ProductUserDirectory, save_account, user_directory
 from ..pull_requests import PullRequestService
@@ -42,9 +39,6 @@ from .settings_views import (
     AnalyticsReport,
     SettingsAccount,
     SettingsAccountList,
-    SettingsDeleted,
-    SettingsMemoryList,
-    SettingsMemoryWrite,
 )
 
 Scope = Literal["personal", "shared"]
@@ -93,44 +87,14 @@ async def lock_actor(db: Any, user: User) -> None:
         raise HTTPException(401, "Your access changed. Sign in again.")
 
 
-async def memory_namespaces(runtime: Any, user: User) -> list[dict[str, str]]:
-    default = RunScope("", "", user.id, runtime.settings.default_model).memory_namespace
-    scopes = {default: "Personal · no connected accounts"}
-    # Prepared native scopes are server-authored. Never accept caller-supplied
-    # prefixes, and never enumerate memory belonging to another actor.
-    async with runtime.database.sessions() as db:
-        preparations = await db.scalars(select(Turn.preparation).where(
-            Turn.actor_id == user.id, Turn.preparation.is_not(None),
-        ).distinct())
-        for serialized in preparations:
-            scope = TypeAdapter(PreparedTurn).validate_json(runtime.security.unseal(serialized)).scope
-            if scope.actor_id == user.id:
-                namespace = scope.memory_namespace
-                label = f"{scope.surface} · {scope.visibility} · {len(scope.grants)} connected accounts"
-                scopes.setdefault(namespace, label)
-    return [{"id": key, "label": label} for key, label in scopes.items()]
-
-
-async def memory_path(runtime: Any, user: User, namespace: str | None, path: str) -> tuple[str, str]:
-    scopes = await memory_namespaces(runtime, user)
-    namespace = namespace or scopes[0]["id"]
-    if namespace not in {scope["id"] for scope in scopes}:
-        raise HTTPException(404, "Memory namespace not found.")
-    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,199}\.md", path) or ".." in path:
-        raise HTTPException(422, "Use a Markdown filename without directory segments.")
-    return namespace, f"{namespace}/main/{path}"
-
-
 async def analytics(
     runtime: Any, user: User, start: str | None, end: str | None, model: str | None,
     status: str | None, user_id: str | None, limit: int, offset: int, format: str,
     *, preset: str = "7d", export: str = "turns", service: PullRequestService | None = None,
-    unified_billing: bool = False,
 ) -> Any:
     return await analytics_report(
         runtime, user, start, end, model, status, user_id, limit, offset, format,
         preset=preset, export=export, service=service,
-        billing=getattr(runtime, "product_billing", None) if unified_billing else None,
     )
 
 
@@ -249,59 +213,8 @@ def routes(runtime: Any, actor: Any) -> APIRouter:
                 owner_id=row.id if allowed else None,
             ))
 
-    def capabilities(user: User) -> dict[str, Any]:
-        return {
-            "skills": {**CAPABILITIES, "shared": user.role == "admin"},
-            "memory": dict(CAPABILITIES),
-            "secrets": {**CAPABILITIES, "shared": user.role == "admin", "agent_access": False},
-            "automations": {**CAPABILITIES, "run": False, "execution_backend": "temporal"},
-            "users": user.role == "admin", "performance": user.role == "admin", "usage": user.role == "admin",
-        }
-
     # Product mode answers these settings routes from the product services, so
     # each path has one handler and one documented contract for both modes.
-
-    @router.get("/memory", operation_id="listSettingsMemory")
-    async def memory(namespace: str | None = None, user: User = Depends(actor)) -> SettingsMemoryList:
-        scopes = await memory_namespaces(runtime, user)
-        namespace, _ = await memory_path(runtime, user, namespace, "MEMORY.md")
-        prefix = f"{namespace}/main/"
-        paths = await runtime.stores.memory.list_paths(prefix, limit=1001)
-        rows = []
-        for path in paths[:1000]:
-            value = await runtime.stores.memory.read(path, max_chars=65_536)
-            if value:
-                rows.append({"namespace": namespace, "path": path[len(prefix):], "content": value.content,
-                             "version": value.version, "truncated": value.truncated})
-        return SettingsMemoryList.model_validate({
-            "memories": rows, "namespaces": scopes, "default_namespace": scopes[0]["id"],
-            "namespace": namespace, "truncated": len(paths) > 1000,
-            "capabilities": capabilities(user)["memory"],
-        })
-
-    @router.put("/memory", operation_id="writeSettingsMemory")
-    async def write_memory(body: MemoryInput, path: str = "MEMORY.md", namespace: str | None = None,
-                           user: User = Depends(actor)) -> SettingsMemoryWrite:
-        namespace, store_path = await memory_path(runtime, user, namespace, path)
-        try:
-            async with runtime.database.sessions.begin() as db:
-                await lock_actor(db, user)
-                result = await runtime.stores.memory.write(store_path, body.content, expected_version=body.version)
-        except MemoryConflictError:
-            raise HTTPException(409, "Memory changed. Reload before saving.") from None
-        return SettingsMemoryWrite(namespace=namespace, path=path, content=body.content, version=result.version)
-
-    @router.delete("/memory", operation_id="deleteSettingsMemory")
-    async def delete_memory(path: str, namespace: str | None = None, version: str | None = None,
-                            user: User = Depends(actor)) -> SettingsDeleted:
-        _, store_path = await memory_path(runtime, user, namespace, path)
-        try:
-            async with runtime.database.sessions.begin() as db:
-                await lock_actor(db, user)
-                await runtime.stores.memory.delete(store_path, expected_version=version)
-        except MemoryConflictError:
-            raise HTTPException(409, "Memory changed. Reload before deleting.") from None
-        return SettingsDeleted(deleted=True)
 
     @router.get("/users", operation_id="listSettingsUsers")
     async def users(user: User = Depends(actor)) -> SettingsAccountList | ProductUserDirectory:
@@ -335,15 +248,10 @@ def routes(runtime: Any, actor: Any) -> APIRouter:
     csv_download: dict[int | str, dict[str, Any]] = {200: {"content": {"text/csv": {}}}}
 
     @router.get(
-        "/usage", operation_id="getSettingsUsage", response_model=AnalyticsReport,
-        responses=csv_download,
-    )
-    @router.get(
         "/performance", operation_id="getSettingsPerformance", response_model=AnalyticsReport,
         responses=csv_download,
     )
     async def report(
-        request: Request,
         start: str | None = None, end: str | None = None,
         model: str | None = Query(default=None, max_length=200),
         status: str | None = Query(default=None, max_length=30),
@@ -356,7 +264,6 @@ def routes(runtime: Any, actor: Any) -> APIRouter:
         return await analytics(
             runtime, user, start, end, model, status, user_id, limit, offset, format,
             preset=preset, export=export, service=analytics_pr_service,
-            unified_billing=request.url.path == "/api/settings/usage",
         )
 
     return router

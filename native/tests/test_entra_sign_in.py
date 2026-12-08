@@ -143,9 +143,6 @@ async def test_product_entra_registration_roles_private_chats_and_logout(product
         spend = await bob.get(prefix + "/api/spend")
         assert spend.status_code == 200 and spend.json()["scope"] == "personal"
         assert (await bob.get(prefix + "/api/admin/spend")).status_code == 403
-        own = await bob.put(prefix + "/api/settings/memory", json={"content": "Bob's project preferences"})
-        assert own.status_code == 200, own.text
-        assert (await alice.get(prefix + "/api/settings/memory", params={"namespace": own.json()["namespace"]})).status_code == 404
         restricted = await alice.post(prefix + "/api/sessions", json={"visibility": "restricted", "title": "Release review"})
         assert restricted.status_code < 300, restricted.text
         shared = prefix + "/api/sessions/" + restricted.json()["id"]
