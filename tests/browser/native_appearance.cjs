@@ -28,7 +28,6 @@ before(async () => {
           if (['/api/session-folders','/api/connections'].includes(url.pathname)) return json([]);
           if (url.pathname === '/api/skills') return json({skills:[],has_more:false});
           if (url.pathname === '/api/pull-requests/statuses') return json({});
-          if (url.pathname === '/api/settings/overview') return json({counts:{},capabilities:{}});
           if (url.pathname === `/api/sessions/${sessionId}`) return json({session,reference:{id:sessionId,source:'native'},turns:[],messages:[],pending:{calls:[],approvals:[]}});
           if (url.pathname.endsWith('/events')) {
             res.writeHead(200,{'Content-Type':'text/event-stream','Cache-Control':'no-store'});
