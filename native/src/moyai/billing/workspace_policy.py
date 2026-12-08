@@ -7,7 +7,6 @@ from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 from sqlalchemy import or_, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..models import PayerMode, Session, Turn, User, WorkspaceBillingPolicy
@@ -47,8 +46,7 @@ async def change_policy(db: AsyncSession, edit: BillingPolicyEdit, admin: User) 
     if edit.include_tool_access:
         values["includes_tool_access"] = True
     if edit.revision == 0:
-        insert = pg_insert if db.get_bind().dialect.name == "postgresql" else sqlite_insert
-        statement = insert(WorkspaceBillingPolicy).values(id=1, **values).on_conflict_do_nothing()
+        statement = pg_insert(WorkspaceBillingPolicy).values(id=1, **values).on_conflict_do_nothing()
     else:
         statement = update(WorkspaceBillingPolicy).where(
             WorkspaceBillingPolicy.id == 1, WorkspaceBillingPolicy.revision == edit.revision,

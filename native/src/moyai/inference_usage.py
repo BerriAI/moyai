@@ -25,7 +25,6 @@ import httpx2 as httpx
 from pydantic_ai.messages import ModelResponse
 from sqlalchemy import BigInteger, String, case, func
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
-from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -479,14 +478,13 @@ class UsageCapture:
 
     async def _write(self) -> None:
         database = self.activity.database
-        insert = postgres_insert if database.settings.postgres_url else sqlite_insert
         values = {
             **self.values,
             # An unpriced observation must not reserve the sole priced receipt
             # if another attempt subsequently observes its final amount.
             "receipt_key": self.values.get("receipt_key") if self.values.get("cost_usd") is not None else None,
         }
-        statement = insert(InferenceUsage).values(**values)
+        statement = postgres_insert(InferenceUsage).values(**values)
         stable = {"id", "request_key", "session_id", "turn_id", "actor_id", "model", "provider", "created_at"}
         updates = {key: getattr(statement.excluded, key) for key in values if key not in stable}
         # Repeated completion/cleanup writes must not erase an actual receipt.

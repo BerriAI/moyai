@@ -14,7 +14,6 @@ from typing import TYPE_CHECKING
 
 from sqlalchemy import String, cast, delete, literal, select, tuple_
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
-from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from temporalio.common import WorkflowIDReusePolicy
 from temporalio.exceptions import WorkflowAlreadyStartedError
@@ -32,12 +31,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def wake_insert(db: AsyncSession):
-    return postgres_insert(ResponsibilityWake) if db.get_bind().dialect.name == "postgresql" else sqlite_insert(ResponsibilityWake)
-
-
 async def request_wake(db: AsyncSession, identity: str, generation: int, reason: str) -> None:
-    await db.execute(wake_insert(db).values(
+    await db.execute(postgres_insert(ResponsibilityWake).values(
         id=f"{identity}:{generation}:{reason}", responsibility_id=identity, generation=generation, created_at=now(),
     ).on_conflict_do_nothing(index_elements=["id"]))
 
@@ -45,7 +40,7 @@ async def request_wake(db: AsyncSession, identity: str, generation: int, reason:
 async def seed_wakes(database: Database) -> None:
     """Adopt existing v28 work once per coordinator start, without changing it."""
     async with database.sessions.begin() as db:
-        await db.execute(wake_insert(db).from_select(
+        await db.execute(postgres_insert(ResponsibilityWake).from_select(
             ["id", "responsibility_id", "generation", "created_at"],
             select(
                 Responsibility.id + literal(":") + cast(Responsibility.generation, String) + literal(":start"),

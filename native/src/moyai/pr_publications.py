@@ -15,7 +15,6 @@ from typing import Any
 from fastapi import HTTPException
 from sqlalchemy import BigInteger, Integer, String, Text, select
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
-from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Mapped, mapped_column
 
 from .contracts import Grant, RunScope
@@ -253,8 +252,7 @@ async def persist_publication(database: Any, scope: RunScope, identity: str, rec
         provider = {key: fields.pop(key) for key in ("provider", "origin", "project_id", "merge_request_id")}
         if receipt.provider == "gitlab":
             target.update(provider)
-        insert = postgres_insert if database.settings.postgres_url else sqlite_insert
-        await db.execute(insert(PRPublication).values(
+        await db.execute(postgres_insert(PRPublication).values(
             id=identity, actor_id=scope.actor_id, session_id=scope.session_id, turn_id=scope.turn_id,
             model=scope.model, url_key=database.security.object_id(publication_identity(receipt).encode()),
             target=database.security.seal(target), **fields,

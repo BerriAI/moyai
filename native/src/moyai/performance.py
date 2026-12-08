@@ -17,7 +17,6 @@ from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
-from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from .models import Event, now
 
@@ -42,9 +41,8 @@ def evidence(session_id: str, turn_id: str, kind: str, stamp: str, **details: An
     }
 
 
-async def write(db: Any, values: list[dict[str, Any]], *, postgres: bool) -> None:
-    insert = postgres_insert if postgres else sqlite_insert
-    statement = insert(Event).values(values)
+async def write(db: Any, values: list[dict[str, Any]]) -> None:
+    statement = postgres_insert(Event).values(values)
     await db.execute(statement.on_conflict_do_update(
         index_elements=[Event.identity],
         set_={"created_at": statement.excluded.created_at, "content": statement.excluded.content},
@@ -69,7 +67,7 @@ async def record(database: Database, values: dict[str, Any]) -> bool:
     try:
         async with asyncio.timeout(1):
             async with database.sessions.begin() as db:
-                await write(db, [values], postgres=bool(database.settings.postgres_url))
+                await write(db, [values])
         return True
     except Exception:  # noqa: BLE001 - telemetry failures cannot change a provider/tool outcome
         # Neither exception strings nor request contents belong in this log.
@@ -116,7 +114,7 @@ class DispatchRecorder:
                 try:
                     async with asyncio.timeout(1):
                         async with self.database.sessions.begin() as db:
-                            await write(db, batch, postgres=bool(self.database.settings.postgres_url))
+                            await write(db, batch)
                     break
                 except IntegrityError:
                     # A deleted turn must not discard observations for other turns.
