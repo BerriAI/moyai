@@ -10,9 +10,8 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..models import Session, Turn, User, WorkspaceBillingPolicy
+from ..models import PayerMode, Session, Turn, User, WorkspaceBillingPolicy
 from ..product_identity import ProductGrant
-from . import PayerMode
 
 if TYPE_CHECKING:
     from ..bot_execution import AdmittedBotInput
