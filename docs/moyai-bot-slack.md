@@ -71,7 +71,7 @@ before checking session access, so a valid command acknowledgement retains fresh
 product authorization without borrowing a browser sign-in.
 
 The dispatcher uses the existing coordinator ownership lifetime
-and the standalone/local-rehearsal lifespan. Its input,
+and the local-rehearsal lifespan. Its input,
 profile and delivery loops retain retry schedules across restarts and drain
 in-flight sends before returning ownership. Profile maintenance follows the
 original admitted source through child work and deferred resumes. A temporary

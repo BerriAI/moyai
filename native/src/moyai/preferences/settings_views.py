@@ -28,52 +28,6 @@ class SettingsSharedCapabilities(SettingsCrudCapabilities):
     shared: bool
 
 
-class SettingsSecretCapabilities(SettingsSharedCapabilities):
-    agent_access: bool
-
-
-class SettingsAutomationCapabilities(View):
-    create: bool
-    update: bool
-    delete: bool
-    run: bool
-    runtime_available: bool
-    execution_backend: Literal["temporal"]
-    reason: str
-
-
-class SettingsOverviewUser(View):
-    id: str
-    name: str
-    role: str
-
-
-class SettingsOverviewCapabilities(View):
-    skills: SettingsSharedCapabilities
-    memory: SettingsCrudCapabilities
-    secrets: SettingsSecretCapabilities
-    automations: SettingsAutomationCapabilities
-    users: bool
-    performance: bool
-    usage: bool
-
-
-class SettingsEngine(View):
-    agent: str
-    harness: str
-    durability: str
-    sandbox: str
-
-
-class SettingsOverview(View):
-    user: SettingsOverviewUser
-    # Keyed by settings destination: skills, secrets, automations, connections,
-    # memory, and users (administrators only).
-    counts: dict[str, int]
-    capabilities: SettingsOverviewCapabilities
-    engine: SettingsEngine
-
-
 class SettingsSkill(View):
     id: str
     name: str
@@ -97,12 +51,6 @@ class SettingsSecret(View):
     scope: Literal["personal", "shared"]
     editable: bool
     updated_at: str
-
-
-class SettingsSecretList(View):
-    secrets: list[SettingsSecret]
-    capabilities: SettingsSecretCapabilities
-    reason: str
 
 
 class SettingsMemoryFile(View):
@@ -146,37 +94,6 @@ class SettingsAccount(View):
 class SettingsAccountList(View):
     users: list[SettingsAccount]
     capabilities: SettingsCrudCapabilities
-
-
-class SettingsAutomation(View):
-    id: str
-    name: str
-    prompt: str
-    session_id: str
-    model: str
-    connections: list[str]
-    interval_minutes: int
-    paused: bool
-    state: str
-    updated_at: str
-    editable: bool
-
-
-class SettingsAutomationList(View):
-    automations: list[SettingsAutomation]
-    capabilities: SettingsAutomationCapabilities
-    reason: str
-
-
-class SettingsAutomationLog(View):
-    id: str
-    turn_id: str | None
-    status: str
-    created_at: str
-
-
-class SettingsAutomationLogs(View):
-    logs: list[SettingsAutomationLog]
 
 
 # Analytics (/api/settings/performance and /api/settings/usage).

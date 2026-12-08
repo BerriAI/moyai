@@ -25,7 +25,7 @@ into the assignment are sent once; inherited occurrences point to that assignmen
 instead of repeating the bytes. Other historical image evidence remains available.
 Each child has its own computer and filesystem; share saved outputs explicitly. Children
 are private to the requester because their assignments may contain private
-working context. Existing-product callers need an individual sign-in capable of
+working context. Callers need an individual sign-in capable of
 creating a private conversation.
 
 People who can read the parent conversation can inspect the original assignment's
@@ -149,10 +149,9 @@ activities recover it from the SDK-injected run context; if neither carries an
 identity, admission treats the request as the original parent input and still
 checks it against newer guidance.
 
-Existing-product deployments require the additive
+Deployments require the additive
 `2026-10-16-interactive-delegation-v18` migration and native protocol revision 5
 through the coordinated maintenance release. Earlier schema receipts are preserved.
-Standalone local databases add the new link table at startup.
 
 ## Regression coverage
 

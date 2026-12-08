@@ -6,7 +6,7 @@ product data; `MOYAI_NATIVE_SCHEMA` identifies native execution records. A faile
 PostgreSQL connection never falls back to SQLite. The root installation includes
 both synchronous and asynchronous drivers.
 
-Configure existing-product roles with `MOYAI_SCHEMA_MODE=verify`,
+Configure every role with `MOYAI_SCHEMA_MODE=verify`,
 `MOYAI_NATIVE_SCHEMA_MODE=verify` and `MOYAI_DATABASE_INITIALIZE=false`.
 Provision through [guarded maintenance](pydantic-deployment.md). Canonical schema
 revision 21 and its historical digest are preserved. Native application receipts

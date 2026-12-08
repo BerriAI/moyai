@@ -28,9 +28,8 @@ aliases and validators. The native settings use the same PostgreSQL database wit
 a separate execution schema and explicit native key. The native data directory is
 `source_settings.data_dir / "pydantic"`; the source data directory remains separate.
 
-| Environment setting | Existing-product requirement |
+| Environment setting | Requirement |
 | --- | --- |
-| `MOYAI_PRODUCT_MODE` | `existing`; `standalone` preserves the fresh native application |
 | `MOYAI_RUNTIME_ROLE` | Explicit `api`, `coordinator`, `broker`, or `worker` |
 | `MOYAI_DATABASE_URL` | Explicit PostgreSQL URL; no `DATABASE_URL` alias or SQLite fallback |
 | `MOYAI_DATABASE_SCHEMA` | Original product schema |
@@ -161,7 +160,7 @@ The source-continuation fence must also verify before a native role publishes or
 joins the canonical runtime policy; a native-only schema fixture does not prove
 that canonical source migration or fence.
 
-Normal existing-product startup verifies both receipts. Native application
+Normal startup verifies both receipts. Native application
 schema verification does not run `create_all`. **The pinned Harness stores still
 execute their stock lazy, idempotent schema DDL on first use.** There is no public
 SDK flag to disable this and no private-method monkeypatch. Runtime credentials
@@ -189,14 +188,13 @@ Earlier images are suitable for recovery only when their schemas, histories and
 ownership protocols remain compatible. See the private operations runbooks for
 managed deployment recovery.
 
-## Local existing-product rehearsal
+## Local rehearsal
 
 Explicit local mode permits isolated integration on loopback resources. It does
 not qualify the installation or approve a production deployment:
 
 ```sh
 export MOYAI_CORE=pydantic
-export MOYAI_PRODUCT_MODE=existing
 export MOYAI_PRODUCT_LOCAL_REHEARSAL=true
 export MOYAI_RUNTIME_ROLE=standalone
 export MOYAI_SEPARATE_BROKER=false
@@ -219,14 +217,12 @@ qualification runs; coordinate before resetting a shared S3 service.
 Local `api` and `worker` roles can also run separately. API does not run dispatcher
 or worker loops. `check` reports configuration and dependency validity only,
 with `readiness=not_checked`. Four-role tests must exercise the real qualified
-coordinator/broker lifecycle; standalone rehearsal cannot establish those claims.
+coordinator/broker lifecycle; single-process rehearsal cannot establish those claims.
 
-The existing `moyai dev` command also accepts this explicit standalone local
+The `moyai dev` command also accepts this explicit local
 rehearsal configuration. It starts a local Temporal server using the effective
 native namespace and `<source DATA_DIR>/pydantic/temporal.db`. Only that dev path
-creates the local Temporal directory, with mode `0700`. In existing mode,
-`moyai user` rejects native account creation, and direct `moyai serve`/`worker`
-direct callers to `product_start` so role flags cannot be bypassed.
+creates the local Temporal directory, with mode `0700`.
 
 ## Local runtime checks
 

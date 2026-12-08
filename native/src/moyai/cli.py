@@ -38,15 +38,12 @@ async def run(args: argparse.Namespace) -> None:
         # raw casing conflicts before replacing the environment's path.
         environment = {key: value for key, value in environment.items() if key.lower() != "data_dir"}
         environment["DATA_DIR"] = str(args.data_dir)
+    # This command is the one-process local runtime, so it names its own role instead of asking for it.
+    environment.update(MOYAI_RUNTIME_ROLE="standalone", MOYAI_PRODUCT_LOCAL_REHEARSAL="true")
     configured = load_entrypoint_config(environment, operation="serve")
     if configured.expected_temporal_namespace_id is not None:
         raise ProductDeploymentError("An installed Temporal binding cannot use a replacement development server.")
     require_startable(configured)
-    if not configured.local_rehearsal or configured.role != "standalone":
-        raise ProductDeploymentError(
-            "moyai dev runs every role in one process on local services: set MOYAI_PRODUCT_LOCAL_REHEARSAL=true "
-            "and MOYAI_RUNTIME_ROLE=standalone. Use python -m moyai.product_start serve for a single role."
-        )
     _check_listener(configured, args.host)
     settings = configured.native_settings()
     if args.data_dir:

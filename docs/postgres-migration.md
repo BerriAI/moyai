@@ -4,7 +4,7 @@
 
 This maintenance tool copies a historical canonical SQLite database into an
 isolated PostgreSQL schema. It does not change the running application, provision
-native execution storage or finish legacy workflows. Current existing-product
+native execution storage or finish legacy workflows. Current
 startup requires the separate preparation in the [deployment contract](pydantic-deployment.md).
 
 ## What the command does

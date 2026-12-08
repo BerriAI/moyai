@@ -21,7 +21,7 @@ The latest Docker installer remains included in both sides of the comparison.
 - The legacy HTML/controller frontend and its React template bridge. Native
   assets and pure analytics/automation helpers now belong to the native frontend.
 - The second Python lock/environment and image startup switch. Local and
-  existing-product configurations use one installation.
+  deployed configurations use one installation.
 - Legacy-only tests, evaluation harnesses, deployment recipes and documentation.
   Their source and evidence remain at the historical revision above.
 
@@ -49,8 +49,6 @@ New ordinary delegates also have [independent interactive sessions](subagent-cha
 Previously recorded SDK delegates retain their read-only inspection panels.
 Hosted [automatic skill learning](skill-learning.md) is available through opt-in
 personal and organization settings with source evidence and protected manual edits.
-Standalone local accounts and existing-product identity remain separate valid
-configurations because merging them would risk replacing an existing user directory.
 
 Tests cover controlled-model Temporal execution and replay, real PostgreSQL,
 packaging, Docker persistence, browser interactions and simulated release control

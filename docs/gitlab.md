@@ -86,10 +86,6 @@ The exact current GitLab grant is required even for an image marked
 
 This provides consumption of already validated images. There is no reusable
 environment build-authoring service in this checkout for either provider.
-Standalone native connection setup also does not configure GitLab: use the
-canonical organization connection above. This restriction does **not** mean
-that the product's single-container `standalone` deployment topology is
-unsupported.
 
 ## Write and review safeguards
 

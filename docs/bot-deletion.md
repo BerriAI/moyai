@@ -43,8 +43,8 @@ mechanism to remove tracked Temporal schedules. Their retained definition is
 redacted and cannot be reactivated through a deleted bot.
 
 The Memory and Work read projections also use explicit authorization transactions.
-Without that transaction, an actual existing-product deployment rejected these
-reads before the canonical identity check, despite the standalone fixture passing.
+Without that transaction, a real deployment rejected these
+reads before the canonical identity check.
 
 ## Verification
 
