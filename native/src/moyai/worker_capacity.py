@@ -47,6 +47,8 @@ BOT_TEMPLATE_CONTROL_ROUTING_VERSION = "moyai-bot-template-control-capacity-v1"
 BOT_TEMPLATE_CONTROL_OPERATIONS = ("__capability__moyai_bot_templates__draft",)
 WORKER_SHUTDOWN_VERSION = "moyai-worker-shared-drain-v1"
 DELEGATION_RETRY_VERSION = "moyai-delegation-receipt-retries-v1"
+WORKER_LOSS_RETRY_VERSION = "moyai-worker-loss-retries-v1"
+WORKSPACE_READS = {"ensure", "exists", "list_dir", "read_bytes", "realpath", "stat"}
 ActivityPool = Literal["model", "tools", "control"]
 
 
@@ -106,6 +108,17 @@ def activity_pool(name: str, args: Sequence[object] = ()) -> ActivityPool:
     return "control"
 
 
+def repeats_after_worker_loss(name: str, args: Sequence[object] = ()) -> bool:
+    """Turn operations another worker may run again: reads, and local writes keyed to one identity."""
+    if not name.startswith("agent__moyai__"):
+        return False
+    if name.endswith("__capability__workspace__call"):
+        return getattr(getattr(args[0] if args else None, "call", None), "method", None) in WORKSPACE_READS
+    return activity_pool(name) == "control" and not name.endswith((
+        "__call_tool", "__moyai_interactive_delegation__start", "__moyai_interactive_delegation__send_message",
+    ))
+
+
 class CapacityOutbound(WorkflowOutboundInterceptor):
     def __init__(self, next: WorkflowOutboundInterceptor):
         super().__init__(next)
@@ -162,6 +175,8 @@ class CapacityOutbound(WorkflowOutboundInterceptor):
             input = replace(input, retry_policy=RetryPolicy(
                 maximum_attempts=3, initial_interval=timedelta(seconds=1),
             ))
+        if repeats_after_worker_loss(input.activity, input.args) and workflow.patched(WORKER_LOSS_RETRY_VERSION):
+            input = replace(input, retry_policy=replace(input.retry_policy or RetryPolicy(), maximum_attempts=3))
         return self.next.start_activity(input)
 
 
