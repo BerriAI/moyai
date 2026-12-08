@@ -20,8 +20,6 @@ from .skill_learning_prompt import SkillReview
 def current_learning() -> SkillLearningService:
     from .runtime import current
     service = current().product_skill_learning
-    if service is None:
-        raise TypeError("Skill learning is not configured.")
     return service
 
 

@@ -159,8 +159,6 @@ class GuestSupervisor:
     async def connect(cls, runtime: Runtime) -> Self:
         """Never borrow the coordinator's Temporal admin or pass it to a VM."""
         settings = runtime.settings
-        if runtime.product_inference is None:
-            raise preparation_blocked("guest_configuration_missing")
         admin = await Client.connect(
             supervisor_admin_address(settings), lazy=True,
             tls=guest_tls(settings.guest_temporal_ca),

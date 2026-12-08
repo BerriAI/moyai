@@ -38,10 +38,9 @@ def routes(runtime: Runtime, actor) -> APIRouter:
     database = runtime.database
 
     async def current(request: Request, user: User) -> None:
-        if runtime.product_identity is not None:
-            principal = await runtime.product_identity.require_request_current(request)
-            if not principal.individual:
-                raise HTTPException(403, "Sign in with your individual work account.")
+        principal = await runtime.product_identity.require_request_current(request)
+        if not principal.individual:
+            raise HTTPException(403, "Sign in with your individual work account.")
         fresh = await database.user(user.id)
         if not fresh.enabled or fresh.auth_version != user.auth_version:
             raise HTTPException(401, "Your account changed. Sign in again.")

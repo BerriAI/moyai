@@ -61,8 +61,6 @@ async def choice(
     consent_revision: int | None = None,
 ) -> PersonalSlackAttentionChoice:
     identity = runtime.product_identity
-    if identity is None:
-        raise HTTPException(409, "Personal Slack requires product sign-in.")
     async with runtime.database.sessions.begin() as db:
         if runtime.product_automations is not None:
             await runtime.product_automations._writer(db)
@@ -120,7 +118,7 @@ async def changed(
         await provider_changed(runtime, "slack", owner=owner)
         return
     identity, service = runtime.product_identity, runtime.product_automations
-    if identity is None or revision is None or use_proactively is None or consent_revision is None:
+    if revision is None or use_proactively is None or consent_revision is None:
         raise HTTPException(409, "The personal Slack consent receipt is incomplete.")
     if use_proactively and service is None:
         raise HTTPException(409, "Background attention is unavailable on this installation.")

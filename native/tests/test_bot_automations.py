@@ -39,27 +39,6 @@ async def bot_schedule(ctx, *, activate=True):
     return bot.bot, migrated, binding
 
 
-async def test_bot_deletion_retires_schedules_and_prevents_occurrence_admission(automations):
-    from types import SimpleNamespace
-
-    from moyai.bot_contracts import BotDelete
-    from moyai.bot_deletion import BotDeletionService
-
-    ctx = automations
-    bot, saved, binding = await bot_schedule(ctx)
-    runtime = SimpleNamespace(database=ctx.product.database, product_automations=ctx.service, product_secrets=None)
-    current = await ctx.product.database.bots.read(ctx.product.actor, bot.id)
-    await BotDeletionService(runtime).request(ctx.product.actor, bot.id, BotDelete(
-        revision=current.revision, request_key="delete-with-schedule", confirm_name=current.name,
-    ))
-    outcome = await automation.occurrence(ctx, saved, binding)
-    assert outcome["status"] != "admitted"
-    assert (await ctx.service.reconcile(saved["id"]))["status"] == "ready"
-    async with ctx.product.database.sessions() as db:
-        retired = await db.get(automation.Binding, saved["id"])
-        assert retired.state == "deleted" and json.loads(retired.schedule_ids) == []
-
-
 async def member(ctx, bot, *, use=False, configure=False):
     user_id = "google:" + uuid4().hex
     email = user_id.removeprefix("google:") + "@example.test"

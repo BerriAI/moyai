@@ -46,11 +46,7 @@ class BotDeletionService:
         bots = self.database.bots
         fingerprint = self.database.security.object_id(body.model_dump_json().encode())
         async with self.database.sessions.begin() as db:
-            # Same canonical writer → actor → bot → session order as admission.
-            if self.runtime.product_secrets is not None:
-                await self.runtime.product_secrets.execution.writer(db)
-            elif self.runtime.product_automations is not None:
-                await self.runtime.product_automations._writer(db)
+            await self.runtime.product_secrets.execution.writer(db)
             await bots._actor(db, actor, lock=True)
             await db.execute(update(User).where(User.id == actor.id).values(auth_version=User.auth_version))
             current_actor = await db.get(User, actor.id, populate_existing=True)
@@ -87,12 +83,11 @@ class BotDeletionService:
                 app.generation += 1
                 app.revision += 1
                 await db.execute(delete(BotSlackAuthorization).where(BotSlackAuthorization.bot_id == bot_id))
-            if self.runtime.product_secrets is not None:
-                table = self.runtime.product_secrets.execution.table("provider_secrets")
-                await db.execute(text(
-                    f"UPDATE {table} SET encrypted='',revoked_at=:stamp,revision=revision+1 "
-                    "WHERE scope='bot' AND owner_id=:owner"
-                ), {"stamp": now(), "owner": "bot:" + bot_id})
+            table = self.runtime.product_secrets.execution.table("provider_secrets")
+            await db.execute(text(
+                f"UPDATE {table} SET encrypted='',revoked_at=:stamp,revision=revision+1 "
+                "WHERE scope='bot' AND owner_id=:owner"
+            ), {"stamp": now(), "owner": "bot:" + bot_id})
             if self.runtime.product_automations is not None:
                 await self.runtime.product_automations.retire_bot(db, bot_id)
             sessions = list(await db.scalars(select(Session).join(

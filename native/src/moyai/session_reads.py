@@ -55,8 +55,7 @@ class SessionReads:
         fresh = await runtime.database.user(user.id)
         if fresh.auth_version != user.auth_version:
             raise HTTPException(401, "Your session expired.")
-        if runtime.product_identity is not None:
-            await runtime.product_identity.require_request_current(request)
+        await runtime.product_identity.require_request_current(request)
         await runtime.database.session(user, session_id, access="viewer", metadata_only=True)
 
     async def detail(
@@ -65,7 +64,7 @@ class SessionReads:
     ) -> SessionDetail:
         runtime = self.runtime
         reference = None
-        if resolve and runtime.product_identity is not None:
+        if resolve:
             from .product_routes import ProductReadService, Reader
             # actor has just verified the product principal. The read adapter
             # still fences source/native ACLs and canonical continuation aliases.
@@ -222,7 +221,7 @@ class SessionReads:
                     ))
                 if deadline is not None:
                     result["question_deadline"] = json.loads(runtime.security.unseal(deadline.content))["deadline"]
-            elif runtime.product_secrets is not None and user.role == "admin" and result["session"].get("chat_role") != "viewer":
+            elif user.role == "admin" and result["session"].get("chat_role") != "viewer":
                 # Organization access assistance does not confer permission to
                 # answer another requester's questions or approve their tools.
                 requests = await runtime.product_secrets.execution.pending(request.state.product_principal, session_id)

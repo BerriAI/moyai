@@ -175,8 +175,6 @@ class ProductWorkspaceCompatibility:
             raise PermissionError("The pinned GitLab project build changed or was disabled.")
 
     async def catalog(self, principal: ProductPrincipal) -> list[dict[str, Any]]:
-        if self.identity is None:
-            raise HTTPException(503, "Canonical environment configuration is unavailable.")
         current = await self.identity.require_current(principal.grant)
         async with self.runtime.database.sessions() as db:
             rows = (await db.execute(text(f"""
@@ -398,8 +396,6 @@ class ProductWorkspaceCompatibility:
     async def capture_workspace_context(
         self, db: AsyncSession, principal: ProductPrincipal, selection: dict[str, Any],
     ) -> dict[str, Any]:
-        if self.identity is None:
-            raise HTTPException(503, "Current product authority is unavailable.")
         await self.identity.authorize_admission(db, principal.grant)
         context = await self._selection(db, selection, require_ready=True)
         if (
@@ -572,8 +568,6 @@ class ProductWorkspaceCompatibility:
         self, native_session_id: str, grant: ProductGrant, *, turn_id: str | None = None,
     ) -> dict[str, Any] | None:
         """Memory receives a current, explicit permanent repository identity."""
-        if self.identity is None:
-            raise PermissionError("Current product authority is unavailable.")
         current = await self.identity.require_current(grant)
         receipt = None
         prepared = None

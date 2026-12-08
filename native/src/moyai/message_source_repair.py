@@ -61,8 +61,7 @@ async def run(apply: bool):
                 break
     finally:
         await runtime.database.close()
-        if runtime.product is not None:
-            await runtime.product.close()
+        await runtime.product.close()
 
 
 if __name__ == "__main__":

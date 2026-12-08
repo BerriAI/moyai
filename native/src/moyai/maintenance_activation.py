@@ -73,7 +73,7 @@ def service_id() -> str:
     if os.environ.get("MOYAI_PRODUCT_LOCAL_REHEARSAL") == "true":
         from .product_config import load_product_config
         config = load_product_config()
-        if config is None or not config.local_rehearsal:
+        if not config.local_rehearsal:
             raise ValueError("Invalid local maintenance rehearsal.")
         return os.environ.get("MOYAI_LOCAL_FLEET_SERVICE_ID", "")
     return os.environ.get("RENDER_SERVICE_ID", "")
@@ -174,7 +174,7 @@ def durable_receipt() -> ActivationReceipt | None:
     from .product_config import load_product_config
 
     config = load_product_config()
-    if config is None or not config.native_schema:
+    if not config.native_schema:
         raise ValueError("Maintenance activation requires the existing product.")
     with psycopg.connect(config.database_url, connect_timeout=5) as connection:
         connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
@@ -212,8 +212,7 @@ def verify_guard(guard: ActivationGuard) -> None:
 
     config = load_product_config()
     if (
-        config is None
-        or config.product_schema != guard.product_schema or config.native_schema != guard.native_schema
+        config.product_schema != guard.product_schema or config.native_schema != guard.native_schema
     ):
         raise ValueError("Maintenance activation scope changed.")
     verify_product_schema(config)

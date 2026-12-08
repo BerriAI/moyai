@@ -211,8 +211,6 @@ class SlackActivityService:
 
     async def sync(self, client: httpx.AsyncClient | None = None) -> None:
         runtime = self.runtime
-        if runtime.product_slack is None and not runtime.settings.slack_bot_token.get_secret_value():
-            return
         async with runtime.database.sessions() as db:
             working = select(Turn.id).where(
                 Turn.session_id == SlackThread.session_id, Turn.status.in_(STATUSES),

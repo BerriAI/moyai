@@ -33,7 +33,7 @@ def qualification(role: str) -> dict:
     from .product_schema import MIGRATIONS, _manifest, application_metadata
 
     config = load_product_config()
-    if config is None or config.role != role or config.native_schema is None:
+    if config.role != role or config.native_schema is None:
         raise InstallationError("The qualification role does not match the configured role.")
     require_startable(config)
     versions = check_runtime_dependencies()

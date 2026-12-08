@@ -322,8 +322,7 @@ async def _prepare_workspace(
             if session.snapshot != expected:
                 raise preparation_blocked("workspace_checkpoint_missing")
             await validate_checkpoint(database, db, session, scope, reference)
-            if runtime.product is not None:
-                await preserve_restoration(db, session.id, reference["id"], replacement["id"], scope.workspace_key)
+            await preserve_restoration(db, session.id, reference["id"], replacement["id"], scope.workspace_key)
         prepared.workspace = replacement
         session.workspace = json.dumps(replacement)
         recovered = await db.scalar(select(Event).where(

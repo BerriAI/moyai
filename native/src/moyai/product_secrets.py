@@ -157,8 +157,6 @@ class SecretRoute(APIRoute):
 class ProductSecrets:
     def __init__(self, runtime: Runtime):
         product = runtime.product
-        if product is None:
-            raise ValueError("Canonical Secrets requires existing-product mode.")
         self.runtime, self.product = runtime, product
         self.store, self.security = product.store_proxy, product.security
         self.credentials = Credentials(
