@@ -15,6 +15,24 @@ def sandboxes(*settings):
     )
 
 
+@pytest.mark.parametrize(("runtime_class", "resolvers"), [
+    ("isolated-sandbox", ["kube-dns"]),
+    ("gvisor", ["kube-dns", "node-local-dns"]),
+])
+def test_dns_egress_is_scoped_to_system_resolvers(runtime_class, resolvers):
+    objects = sandboxes("--set-string", f"kubernetesSandbox.runtimeClass={runtime_class}")
+    policy = named(objects, "NetworkPolicy", "sandbox-moyai-computers")
+    dns = policy["spec"]["egress"][0]
+    assert dns["ports"] == [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]
+    assert dns["to"] == [
+        {
+            "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}},
+            "podSelector": {"matchLabels": {"k8s-app": resolver}},
+        }
+        for resolver in resolvers
+    ]
+
+
 def test_sandboxes_are_scoped_away_from_the_application_and_capped_by_quota():
     objects = sandboxes()
     namespace = "sandbox-moyai-sandboxes"
