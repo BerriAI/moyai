@@ -522,6 +522,8 @@ class TurnWorkflow(PydanticAIWorkflow):
                     completed.usage = asdict(saved.usage)
                 completed.checkpoint_workspace = checkpoint_workspace
                 return await self.settle_result(turn_id, completed, checkpoint_workspace)
+            if prepared.harness:
+                return await self.run_harness(prepared, checkpoint_workspace)
             limits = await workflow.execute_activity(
                 "moyai_history_limits_v1", result_type=HistoryLimits, **CONTROL,
             ) if history_handoff else None
@@ -899,6 +901,18 @@ class TurnWorkflow(PydanticAIWorkflow):
                 refresh_at = workflow.now() + timedelta(minutes=3)
             await workflow.sleep(delay)
             delay = min(10, delay * 2)
+
+    async def run_harness(self, prepared: PreparedTurn, checkpoint_workspace: bool) -> dict:
+        completed = await workflow.execute_activity(
+            "moyai_harness_turn_v1", prepared, result_type=CompletedTurn,
+            start_to_close_timeout=timedelta(hours=24), heartbeat_timeout=timedelta(seconds=30),
+            # A retry would send the same prompt into the CLI's saved conversation again.
+            retry_policy=RetryPolicy(maximum_attempts=1),
+        )
+        self.finished = True
+        await self.events.close()
+        completed.checkpoint_workspace = checkpoint_workspace
+        return await self.settle_result(prepared.scope.turn_id, completed, checkpoint_workspace)
 
     async def settle_result(self, turn_id: str, completed: CompletedTurn, checkpoint_workspace: bool) -> dict:
         reference = completed.workspace

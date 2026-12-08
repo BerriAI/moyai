@@ -157,7 +157,7 @@ class UsageCapture:
         scope = activity.scope
         # Hash only the gateway endpoint, never a key, user-info, or query string.
         base = request.url.path.rstrip("/")
-        for suffix in ("/responses/compact", "/responses", "/chat/completions"):
+        for suffix in ("/responses/compact", "/responses", "/chat/completions", "/messages"):
             if base.endswith(suffix):
                 base = base.removesuffix(suffix).removesuffix("/v1")
                 break
@@ -229,7 +229,7 @@ class UsageCapture:
     def consume(self, value: object, *, final: bool) -> None:
         if not isinstance(value, dict):
             return
-        payload = value.get("response", value)
+        payload = value.get("response", value.get("message", value))
         if not isinstance(payload, dict):
             return
         for source, target in (("id", "response_id"), ("model", "response_model")):
@@ -277,7 +277,11 @@ class UsageCapture:
                 final = final or (
                     kind is None and value.get("choices") == [] and isinstance(value.get("usage"), dict)
                 )
+                # Anthropic Messages reports input at message_start and the running total at message_delta.
+                final = final or kind in {"message_start", "message_delta"}
                 self.consume(value, final=final)
+                if kind == "message_stop":
+                    self.terminal = True
                 if kind in {"response.completed", "response.failed", "response.incomplete"}:
                     self.terminal = True
                     self.values["status"] = {
@@ -554,7 +558,7 @@ class InferenceUsageTransport(httpx.AsyncBaseTransport):
         received_at = now()
         context = INFERENCE_ACTIVITY.get()
         generation = request.method == "POST" and request.url.path.rstrip("/").endswith(
-            ("/responses", "/responses/compact", "/chat/completions")
+            ("/responses", "/responses/compact", "/chat/completions", "/messages")
         )
         required = self.require_admission or context is not None
         if not generation:

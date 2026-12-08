@@ -10,7 +10,7 @@ import { csrfToken } from "./api"
 import { AttachButton, AttachmentPreviews, useAttachments, useFileDrop, FileDropOverlay } from "./messages/attachments"
 import type { GeneralPreferences } from "./settings/general-preferences"
 import type { NewConversation, Session } from "./conversations/conversation-state"
-import { createSession, createSessionMessage, listConnections, type ConnectionView, type NewSession } from "./generated/api"
+import { createSession, createSessionMessage, listConnections, type ConnectionView, type Me, type NewSession } from "./generated/api"
 
 type HomeConnection = Pick<ConnectionView, "id" | "name" | "enabled" | "shared" | "read_only">
 const starters = [
@@ -26,13 +26,21 @@ export function homeSubmission(prompt: string, model: string, privateSession: bo
   return { body, visibility, signature: JSON.stringify([visibility, body]) }
 }
 
-export function Home({ models, defaultModel, initiallyPrivate = false, individual = true, connectionVersion = "", preferences, recentSessions, recentLoading, onSearchSessions, onCreated, onStarted }: {
-  models: string[]; defaultModel: string; initiallyPrivate?: boolean; individual?: boolean; connectionVersion?: string; preferences?: GeneralPreferences
+type Harness = Me["harnesses"][number]
+const HARNESS_NAMES = { codex: "Codex", claude_code: "Claude Code", opencode: "OpenCode" } satisfies Record<Harness, string>
+// Each provider's own CLI where it has one; OpenCode runs every other model.
+const harnessFor = (model: string): Harness => /anthropic|claude/i.test(model) ? "claude_code" : /openai|gpt/i.test(model) ? "codex" : "opencode"
+
+export function Home({ models, defaultModel, harnesses = [], initiallyPrivate = false, individual = true, connectionVersion = "", preferences, recentSessions, recentLoading, onSearchSessions, onCreated, onStarted }: {
+  models: string[]; defaultModel: string; harnesses?: Me["harnesses"]; initiallyPrivate?: boolean; individual?: boolean; connectionVersion?: string; preferences?: GeneralPreferences
   recentSessions: { key: string; title: Session["title"]; href: string }[]; recentLoading: boolean; onSearchSessions: () => void
   onCreated: () => Promise<void>; onStarted: (conversation: NewConversation) => void
 }) {
   const [draft, setDraft] = useState("")
   const [model, setModel] = useState(defaultModel)
+  // The agent follows the model until the person picks one; picking another model follows it again.
+  const [agent, setAgent] = useState<Harness | "moyai" | null>(null)
+  const harness = !harnesses.length || agent === "moyai" ? null : agent ?? harnessFor(model)
   const [privateSession, setPrivateSession] = useState(initiallyPrivate)
   const isPrivate = individual && privateSession
   const [busy, setBusy] = useState(false)
@@ -100,7 +108,7 @@ export function Home({ models, defaultModel, initiallyPrivate = false, individua
       if (admission.current?.signature !== signature) admission.current = { signature, request: crypto.randomUUID() }
       const attempt = admission.current
       if (!attempt.session) {
-        attempt.session = (await createSession({ body: { model, visibility: submission.visibility } })).data
+        attempt.session = (await createSession({ body: { model, harness, visibility: submission.visibility } })).data
       }
       requireCurrent()
       const { data: turn } = await createSessionMessage({ path: { session_id: attempt.session.id }, body: {
@@ -143,7 +151,9 @@ export function Home({ models, defaultModel, initiallyPrivate = false, individua
               </Button>
               {goalMode && <GoalChip disabled={busy} onRemove={() => { setGoalMode(false); setComposerFocus(value => value + 1) }} />}
             </div>
-            <div className="send-actions"><Select value={model} onValueChange={setModel}><SelectTrigger aria-label="Model"><SelectValue /></SelectTrigger><SelectContent>{models.map(value => <SelectItem value={value} key={value}>{value.replace(/^openai\//, "")}</SelectItem>)}</SelectContent></Select>
+            <div className="send-actions">
+              {harnesses.length > 0 && <Select value={harness ?? "moyai"} onValueChange={value => setAgent(harnesses.find(item => item === value) ?? "moyai")}><SelectTrigger aria-label="Agent"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="moyai">Moyai</SelectItem>{harnesses.map(value => <SelectItem value={value} key={value}>{HARNESS_NAMES[value]}</SelectItem>)}</SelectContent></Select>}
+              <Select value={model} onValueChange={value => { setModel(value); setAgent(null) }}><SelectTrigger aria-label="Model"><SelectValue /></SelectTrigger><SelectContent>{models.map(value => <SelectItem value={value} key={value}>{value.replace(/^openai\//, "")}</SelectItem>)}</SelectContent></Select>
               <Button type="submit" size="icon" aria-label="Send message" disabled={busy || pictures.uploading || pictures.hasErrors || !accountsReady || (!draft.trim() && (goalMode || !pictures.files.length))}><Send /></Button>
             </div>
           </div>

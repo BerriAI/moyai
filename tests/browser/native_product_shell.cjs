@@ -41,7 +41,7 @@ async function handle(req,res,next) {
   if(url.pathname==='/api/auth/google/start')return json({url:'https://accounts.google.com/fixture'});
   if(url.pathname==='/api/logout'){state.signedIn=false;return json({signed_out:true});}
   if(!state.signedIn)return json({detail:'Sign in.'},401);
-  if(url.pathname==='/api/me')return json({user:{id:'viewer',name:state.viewerName||'Test viewer',role:'admin',individual:state.individual},csrf:'fixture-csrf',models:state.models||['test-model'],default_model:state.defaultModel||'test-model',preferences:generalPreferences()});
+  if(url.pathname==='/api/me')return json({user:{id:'viewer',name:state.viewerName||'Test viewer',role:'admin',individual:state.individual},csrf:'fixture-csrf',models:state.models||['test-model'],default_model:state.defaultModel||'test-model',harnesses:state.harnesses||[],preferences:generalPreferences()});
   if(url.pathname==='/api/sessions'&&req.method==='POST'){state.createdSession=true;const id='c'.repeat(32);state.sessionOverrides={...state.sessionOverrides,[id]:{...state.sessionOverrides?.[id],model:data.model||'test-model'}};return json(session(id));}
   if(url.pathname==='/api/sessions')return json(state.denied?[]:[session(),...(state.createdSession?[session('c'.repeat(32))]:[])]);
   if(url.pathname==='/api/connections') {
@@ -1225,6 +1225,32 @@ test('home draft survives model and privacy changes before sending',async t=>{
   assert.equal(sent.body.prompt,'Plan a feature that exports the selected report.');
   assert.equal(sent.body.model,'second-model');
   assert.equal(state.requests.find(row=>row.method==='POST'&&row.path==='/api/sessions').body.visibility,'private');
+});
+
+test('a new chat runs on the coding CLI that matches its model unless the person picks an agent',async t=>{
+  reset({status:'idle',models:['openai/gpt-test','anthropic/claude-test','fireworks_ai/glm-test'],defaultModel:'openai/gpt-test',harnesses:['codex','claude_code','opencode']});
+  const page=await pageFor(t,'');
+  const agent=page.getByRole('combobox',{name:'Agent',exact:true}),model=page.getByRole('combobox',{name:'Model',exact:true});
+  const choose=async(picker,name)=>{await picker.click();await page.getByRole('option',{name,exact:true}).click();};
+  assert.equal(await agent.innerText(),'Codex');
+  await choose(model,'anthropic/claude-test');assert.equal(await agent.innerText(),'Claude Code');
+  await choose(model,'fireworks_ai/glm-test');assert.equal(await agent.innerText(),'OpenCode');
+  await choose(agent,'Moyai');assert.equal(await agent.innerText(),'Moyai');
+  await choose(model,'anthropic/claude-test');assert.equal(await agent.innerText(),'Claude Code');
+  await page.getByRole('textbox',{name:'Message Moyai'}).fill('Fix the build.');
+  await page.getByRole('button',{name:'Send message',exact:true}).click();
+  await waitFor(()=>state.requests.some(req=>req.path==='/api/sessions'&&req.method==='POST'));
+  const created=state.requests.find(req=>req.path==='/api/sessions'&&req.method==='POST').body;
+  assert.deepEqual([created.model,created.harness],['anthropic/claude-test','claude_code']);
+});
+
+test('a workspace without coding CLIs shows no agent picker and starts the built-in agent',async t=>{
+  reset({status:'idle',models:['anthropic/claude-test'],defaultModel:'anthropic/claude-test'});const page=await pageFor(t,'');
+  await page.getByRole('textbox',{name:'Message Moyai'}).fill('Fix the build.');
+  assert.equal(await page.getByRole('combobox',{name:'Agent',exact:true}).count(),0);
+  await page.getByRole('button',{name:'Send message',exact:true}).click();
+  await waitFor(()=>state.requests.some(req=>req.path==='/api/sessions'&&req.method==='POST'));
+  assert.equal(state.requests.find(req=>req.path==='/api/sessions'&&req.method==='POST').body.harness,null);
 });
 
 for(const width of [1440,320])test(`selected chat keeps its highlight while actions hide at ${width}px`,async t=>{

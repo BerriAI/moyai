@@ -40,7 +40,7 @@ COPY app ./app
 COPY native/src ./native/src
 COPY --from=native-ui /build/native/src/moyai/static ./native/src/moyai/static
 COPY native/skills ./native/skills
-COPY native/instructions.md native/desktop.py native/browser_guest.py native/browser_driver.py native/ocu_guest.py native/hatch_build.py ./native/
+COPY native/instructions.md native/desktop.py native/browser_guest.py native/browser_driver.py native/ocu_guest.py native/harness_runner.py native/hatch_build.py ./native/
 # Clear build caches in the same layer that creates them.
 RUN uv sync --frozen --no-dev --no-editable \
     && uv cache clean \

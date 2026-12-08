@@ -869,7 +869,7 @@ async def test_broker_relay_has_one_scoped_ledger_and_blocks_paid_replay(inferen
 
 @pytest.mark.parametrize("broker_url", ["", "https://broker.invalid"])
 @pytest.mark.parametrize("protected", [False, True])
-@pytest.mark.parametrize("route", ["responses", "responses/compact", "chat/completions"])
+@pytest.mark.parametrize("route", ["responses", "responses/compact", "chat/completions", "messages"])
 async def test_broker_request_uses_only_configured_access_credentials(inference, protected, route, broker_url):
     from moyai import product_inference_routes as routes
     from moyai.inference_usage import UsageCapture

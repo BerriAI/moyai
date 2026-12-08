@@ -218,7 +218,7 @@ class ProductInferenceService:
             raise InferenceAdmissionError("Model capacity policy changed; restart this broker before admitting work.")
         expected = httpx.URL(self.settings.litellm_api_base.rstrip("/") + "/")
         target = request.url
-        routes = {expected.path + part for part in ("responses", "responses/compact", "chat/completions")}
+        routes = {expected.path + part for part in ("responses", "responses/compact", "chat/completions", "messages")}
         if (
             (target.scheme, target.host, target.port) != (expected.scheme, expected.host, expected.port)
             or target.path not in routes or target.query

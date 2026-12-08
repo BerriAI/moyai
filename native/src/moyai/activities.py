@@ -15,6 +15,7 @@ from .computer_keepalive import keep_computer_alive
 from .contracts import CompletedTurn, PreparedTurn, RunScope, SteeringInput
 from .dot_sync import SyncInput
 from .guest_lifecycle import GUEST_ACTIVITIES, assign_execution
+from .harness_turn import harness_turn
 from .history_handoff import HISTORY_ACTIVITIES
 from .images import hydrate
 from .lifecycle_tracing import scope_attributes, task_state
@@ -197,6 +198,6 @@ ACTIVITIES = [
     prepare_turn, save_answer, save_computer, settle_answer, fail_turn, stopped_turn,
     prepare_steering, steering_receipt, keep_computer_alive, preserve_failed_workspace,
     *HISTORY_ACTIVITIES, *MAINTENANCE_ACTIVITIES, *GUEST_ACTIVITIES,
-    read_agent_mail, read_agent_mail_v2,
+    read_agent_mail, read_agent_mail_v2, harness_turn,
 ]
 

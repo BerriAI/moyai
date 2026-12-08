@@ -358,6 +358,8 @@ class Database:
         model = body.model or self.settings.default_model
         if model not in self.settings.models:
             raise HTTPException(422, "Choose an enabled model.")
+        if body.harness and self.settings.sandbox_provider != "modal":
+            raise HTTPException(422, "Coding CLIs need a Modal computer.")
         async with self._admission_session(db) as transaction:
             grant = await self._actor_product_grant(transaction, actor)
             if grant is not None:
@@ -367,6 +369,7 @@ class Database:
             session = Session(
                 id=new_id(), owner_id=actor.id, title=body.title,
                 visibility="private" if body.visibility == "restricted" else body.visibility, model=model,
+                harness=body.harness,
                 surface=chat_sharing.SURFACE if body.visibility == "restricted" else "web",
             )
             transaction.add(session)

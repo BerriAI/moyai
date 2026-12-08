@@ -1,6 +1,7 @@
 """Wire framing regressions; synthetic streams supplement live broker proof."""
 
 import asyncio
+import json
 
 import httpx2 as httpx
 import pytest
@@ -47,6 +48,41 @@ async def test_terminal_event_is_not_delivered_before_retention(ending, monkeypa
         release.set()
         await consumer
     assert delivered == body
+
+
+async def test_anthropic_messages_stream_reports_tokens_and_ends_at_message_stop(monkeypatch):
+    request = httpx.Request("POST", "https://gateway.invalid/v1/messages", json={"model": "claude", "stream": True})
+    capture = UsageCapture(InferenceActivity(None, RunScope("s", "t", "a", "model"), "run"), "request", request)
+    capture.headers(httpx.Response(200, headers={"content-type": "text/event-stream"}))
+
+    async def persist():
+        pass
+
+    monkeypatch.setattr(capture, "persist", persist)
+    body = b"".join(
+        b"event: " + frame["type"].encode() + b"\ndata: " + json.dumps(frame).encode() + b"\n\n" for frame in [
+            {"type": "message_start", "message": {"id": "msg_1", "model": "claude-provider", "usage": {
+                "input_tokens": 11, "output_tokens": 1,
+                "cache_read_input_tokens": 3, "cache_creation_input_tokens": 2,
+            }}},
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Private."}},
+            {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 7}},
+            {"type": "message_stop"},
+        ]
+    )
+
+    assert b"".join([chunk async for chunk in ObservedStream(WireStream(body), capture)]) == body
+
+    assert capture.terminal and capture.values["status"] == "completed"
+    assert capture.values["provider_scope"] == UsageCapture(
+        capture.activity, "other", httpx.Request("POST", "https://gateway.invalid/v1/responses", json={}),
+    ).values["provider_scope"]
+    assert {key: capture.values.get(key) for key in (
+        "response_id", "response_model", "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens",
+    )} == {
+        "response_id": "msg_1", "response_model": "claude-provider", "input_tokens": 11, "output_tokens": 7,
+        "cache_read_tokens": 3, "cache_write_tokens": 2,
+    }
 
 
 @pytest.mark.parametrize("streaming", [False, True])

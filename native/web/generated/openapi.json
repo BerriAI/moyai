@@ -15325,6 +15325,18 @@
           "features": {
             "$ref": "#/components/schemas/WorkspaceFeatures"
           },
+          "harnesses": {
+            "items": {
+              "enum": [
+                "codex",
+                "claude_code",
+                "opencode"
+              ],
+              "type": "string"
+            },
+            "title": "Harnesses",
+            "type": "array"
+          },
           "models": {
             "items": {
               "type": "string"
@@ -15344,6 +15356,7 @@
           "csrf",
           "models",
           "default_model",
+          "harnesses",
           "preferences",
           "features"
         ],
@@ -15803,6 +15816,22 @@
       },
       "NewSession": {
         "properties": {
+          "harness": {
+            "anyOf": [
+              {
+                "enum": [
+                  "codex",
+                  "claude_code",
+                  "opencode"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Harness"
+          },
           "model": {
             "anyOf": [
               {
@@ -22873,6 +22902,22 @@
             "title": "Folder",
             "type": "string"
           },
+          "harness": {
+            "anyOf": [
+              {
+                "enum": [
+                  "codex",
+                  "claude_code",
+                  "opencode"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Harness"
+          },
           "id": {
             "title": "Id",
             "type": "string"
@@ -22968,6 +23013,7 @@
           "visibility",
           "surface",
           "model",
+          "harness",
           "status",
           "active_turn",
           "archived",
@@ -23292,6 +23338,22 @@
             "title": "Folder",
             "type": "string"
           },
+          "harness": {
+            "anyOf": [
+              {
+                "enum": [
+                  "codex",
+                  "claude_code",
+                  "opencode"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Harness"
+          },
           "id": {
             "title": "Id",
             "type": "string"
@@ -23369,6 +23431,7 @@
           "visibility",
           "surface",
           "model",
+          "harness",
           "status",
           "active_turn",
           "archived",
@@ -23857,6 +23920,22 @@
             "title": "Deleted",
             "type": "boolean"
           },
+          "harness": {
+            "anyOf": [
+              {
+                "enum": [
+                  "codex",
+                  "claude_code",
+                  "opencode"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Harness"
+          },
           "id": {
             "title": "Id",
             "type": "string"
@@ -23922,6 +24001,7 @@
           "visibility",
           "surface",
           "model",
+          "harness",
           "status",
           "active_turn",
           "archived",
@@ -25739,6 +25819,22 @@
             "title": "Deleted",
             "type": "boolean"
           },
+          "harness": {
+            "anyOf": [
+              {
+                "enum": [
+                  "codex",
+                  "claude_code",
+                  "opencode"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Harness"
+          },
           "id": {
             "title": "Id",
             "type": "string"
@@ -25808,6 +25904,7 @@
           "visibility",
           "surface",
           "model",
+          "harness",
           "status",
           "active_turn",
           "archived",

@@ -42,6 +42,7 @@ class WorkspaceFeature(Base):
 
 
 PayerMode = Literal["message_sender", "session_creator"]
+Harness = Literal["codex", "claude_code", "opencode"]
 
 
 class WorkspaceBillingPolicy(Base):
@@ -83,6 +84,8 @@ class Session(Base):
     revision: Mapped[int] = mapped_column(Integer, default=0)
     created_at: Mapped[str] = mapped_column(String(40), default=now)
     updated_at: Mapped[str] = mapped_column(String(40), default=now, index=True)
+    # The coding CLI this session runs on; None is the built-in agent.
+    harness: Mapped[Harness | None] = mapped_column(String(20))
 
 
 class ChatMembership(Base):
