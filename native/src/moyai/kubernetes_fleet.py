@@ -24,6 +24,7 @@ CONTROL_SOCKET = "/tmp/moyai-release/control.sock"
 def qualification(role: str) -> dict:
     """Describe this image's contracts without starting clients or migrating."""
     from app.config import Settings
+    from app.native_contract import HARNESS_READ_FORMATS, HARNESS_WRITE_FORMATS
     from app.runtime_compatibility import api_fingerprint, background_fingerprint
     from app.schema_migrations import SCHEMA_REVISION
 
@@ -45,6 +46,7 @@ def qualification(role: str) -> dict:
         guest["guest_profile"] = qualify_guest_role(native, role)
     return {
         **guest,
+        "harness_formats": {"reads": list(HARNESS_READ_FORMATS), "writes": list(HARNESS_WRITE_FORMATS)},
         "capabilities": capabilities(config),
         "contract": {
             "schema": SCHEMA_REVISION,
