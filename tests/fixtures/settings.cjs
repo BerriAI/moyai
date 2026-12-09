@@ -64,7 +64,7 @@ async function settingsFixture() {
           import "/@fs/${path.resolve('frontend/theme.css')}";
           const root=createRoot(document.getElementById("settings-root"));
           window.renderSettingsUser=user=>root.render(React.createElement(SettingsPage,{
-            user,page:"connections",sidebarCollapsed:false,
+            user,page:"admin",sidebarCollapsed:false,
             onNavigate(){},onBack(){},onStartPrivateChat(){},onToggleSidebar(){},onPreferences(){}
           }));
           window.renderSettingsUser({id:"viewer",name:"Alex Example",role:"admin",individual:true});

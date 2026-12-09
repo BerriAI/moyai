@@ -99,7 +99,7 @@ for(const width of [1440,768,320])test(`Private memory explains its audience and
 });
 test('Other settings keep useful guidance without internal migration banners',async t=>{
   fixture.reset();const page=await open(t,'skills');
-  for(const route of ['skills','connections','secrets','automations','users']){
+  for(const route of ['skills','admin','secrets','automations','users']){
     await page.goto(fixture.base+'/#settings/'+route);
     await page.locator('.ns-toolbar').first().waitFor();
     assert.equal(await page.locator('.ns-notice').count(),0);
@@ -112,7 +112,7 @@ for(const login of [false,true])test(`MCP connections lists a gateway ${login?'s
   if(login){gateway.policy.gateway_login=true;delete gateway.policy.gateway_discovery;}
   fixture.state.connections=[gateway,own];
   fixture.state.connectionCheck={tool_count:2,tools:[{name:'search_issues',description:'Find issues.'},{name:'create_issue',description:null}]};
-  const page=await open(t,'connections');
+  const page=await open(t,'admin');
   const section=page.getByRole('region',{name:'MCP connections',exact:true});
   assert.deepEqual(await section.locator('.ns-record h2').allInnerTexts(),[gateway.name,own.name]);
   assert.deepEqual(await section.locator('.ns-record .ns-badge').allInnerTexts(),['Gateway','Personal']);
@@ -209,10 +209,10 @@ test('Start private chat selects private visibility and normal navigation keeps 
 });
 for(const theme of ['dark','light'])for(const width of [1440,768,320])test(`Settings pages wrap at ${width}px in ${theme}`,async t=>{
   fixture.reset();const page=await open(t,'memory',width,theme);
-  for(const route of ['memory','skills','connections','secrets','automations','users','general','overview','performance','usage']){
+  for(const route of ['memory','skills','connections','admin','secrets','automations','users','general','overview','performance','usage']){
     await page.goto(fixture.base+'/#settings/'+route);
     await page.waitForFunction(()=>!document.querySelector('.ns-content')?.textContent.includes('Loading settings…'));
-    await page.locator(route==='overview'?'.ns-overview-grid':route==='general'?'.ns-records':['performance','usage'].includes(route)?'#analytics-report-panel[aria-busy="false"]':'.ns-toolbar').first().waitFor();
+    await page.locator(route==='overview'?'.ns-overview-grid':route==='connections'?'.ns-personal-connections':route==='general'?'.ns-records':['performance','usage'].includes(route)?'#analytics-report-panel[aria-busy="false"]':'.ns-toolbar').first().waitFor();
     assert.equal(await page.locator('.ns-content').evaluate(el=>el.scrollWidth<=el.clientWidth),true,route);
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true,route);
     if(process.env.MOYAI_UI_CAPTURE_DIR){await fs.mkdir(process.env.MOYAI_UI_CAPTURE_DIR,{recursive:true});await page.screenshot({path:path.join(process.env.MOYAI_UI_CAPTURE_DIR,`${route}-${width}-${theme}.png`)});}
@@ -229,7 +229,7 @@ for(const kind of ['mcp','litellm'])test(`${kind} attention preserves chat permi
   row.policy.use_proactively=false;
   row.attention={eligible:true,reason:null,use_proactively:false,status:'disabled',readable_tools:['lookup']};
   fixture.state.connections=[row];
-  const page=await open(t,'connections');
+  const page=await open(t,'admin');
   const section=kind==='mcp'?mcpSection(page):gatewaySection(page);
   await section.getByRole('switch',{name:'Use proactively',exact:true}).click();
   await section.getByText('Saved. Dot is setting up its next check.',{exact:true}).waitFor();
@@ -457,20 +457,20 @@ test('Organization authorization failure stays on the list and can be retried',a
   await page.getByRole('button',{name:'Connect Linear',exact:true}).click();
   await page.waitForURL('**/?fixture-provider=linear#settings/admin');
 });
-test('Organization connections are on Admin settings, which members cannot open',async t=>{
+test('Workspace connections are on Admin settings, which members cannot open',async t=>{
   fixture.reset();fixture.state.role='member';
   const page=await open(t,'admin');
   await page.getByRole('heading',{name:'Administrator access required',exact:true}).waitFor();
   await page.goto(fixture.base+'/#settings/connections');
-  await page.getByRole('region',{name:'MCP connections',exact:true}).waitFor();
-  assert.equal(await page.getByRole('region',{name:'Organization connections',exact:true}).count(),0);
+  await page.getByRole('region',{name:'Your apps',exact:true}).waitFor();
+  for(const name of ['Organization connections','LiteLLM gateways','MCP connections'])assert.equal(await page.getByRole('region',{name,exact:true}).count(),0);
   assert.equal(fixture.state.requests.filter(r=>r.path==='/api/product/connections').length,0);
 });
 
 test('LiteLLM creation waits for defaults and sends a personal key through the generated API',async t=>{
   fixture.reset();
   let release;fixture.state.gatewayDefaultsGate=new Promise(resolve=>{release=resolve;});t.after(()=>release());
-  const page=await open(t,'connections');
+  const page=await open(t,'admin');
   const add=page.getByRole('button',{name:'Connect LiteLLM Gateway',exact:true});
   await add.waitFor();assert.equal(await add.isEnabled(),false);
   release();await add.click();
@@ -498,7 +498,7 @@ test('LiteLLM creation waits for defaults and sends a personal key through the g
 test('LiteLLM edits preserve the key and policy, require replacement for URL changes and disable without clearing',async t=>{
   fixture.reset();const original=gatewayConnection({read_only:false});
   original.policy.require_approval=false;original.policy.allowed_tools=['lookup'];fixture.state.connections=[original];
-  const policy=structuredClone(original.policy),page=await open(t,'connections'),section=gatewaySection(page);
+  const policy=structuredClone(original.policy),page=await open(t,'admin'),section=gatewaySection(page);
   await section.getByRole('button',{name:'Edit Personal LiteLLM',exact:true}).click();
   let dialog=page.getByRole('dialog');
   assert.match(await dialog.innerText(),/Leave blank.*saved key.*replacement.*URL/i);
@@ -527,7 +527,7 @@ test('LiteLLM edits preserve the key and policy, require replacement for URL cha
 test('LiteLLM capability refresh preserves an unrelated MCP editor draft and focus',async t=>{
   fixture.reset();fixture.state.connections=[gatewayConnection(),mcpConnection({id:'second-connection'})];
   let release;fixture.state.connectionSaveGate=new Promise(resolve=>{release=resolve;});t.after(()=>release());
-  const page=await open(t,'connections'),section=gatewaySection(page);
+  const page=await open(t,'admin'),section=gatewaySection(page);
   const request=page.waitForRequest(r=>r.method()==='PUT'&&r.url().endsWith('/api/connections/'+fixture.state.connections[0].id));
   await section.getByRole('button',{name:'Refresh capabilities Personal LiteLLM',exact:true}).click();await request;
   await mcpSection(page).getByRole('button',{name:'Edit Research gateway',exact:true}).click();
@@ -550,7 +550,7 @@ for(const theme of ['dark','light'])for(const width of [1440,768,320])test(`Lite
   row.policy.gateway_discovery.skills={status:'unauthorized',count:0,message:'Bearer NEVER_RENDER_THIS'};
   row.policy.gateway_discovery.mcp={status:'unavailable',count:0,message:'https://private.example.test/?token=secret'};
   fixture.state.connections=[row];
-  const page=await open(t,'connections',width,theme),section=gatewaySection(page);
+  const page=await open(t,'admin',width,theme),section=gatewaySection(page);
   await section.locator('dd').filter({hasText:'Key needs access'}).waitFor();
   assert.match(await section.innerText(),/grant your personal key access/);
   assert.match(await section.innerText(),/Check the gateway URL/);
@@ -582,7 +582,7 @@ for(const theme of ['dark','light'])for(const width of [1440,768,320])test(`Lite
 test('Hosted connections retain organization integrations and expose only custom MCP rows',async t=>{
   fixture.reset();
   fixture.state.connections=[mcpConnection(),mcpConnection({id:'shared',name:'Workspace gateway',shared:true,owner_id:'another-admin'}),mcpConnection({id:'legacy-slack',kind:'slack',name:'Canonical Slack'})];
-  const page=await open(t,'connections');
+  const page=await open(t,'admin');
   const section=mcpSection(page);
   await section.getByRole('heading',{name:'Research gateway'}).waitFor();
   assert.equal(await section.getByRole('heading',{name:'Canonical Slack'}).count(),0);
@@ -604,7 +604,7 @@ test('Hosted connections retain organization integrations and expose only custom
 });
 
 for(const bearer of ['', 'synthetic-bearer'])test(`Hosted MCP creation supports ${bearer?'bearer':'no'} authentication and preserves default policy`,async t=>{
-  fixture.reset();const page=await open(t,'connections');
+  fixture.reset();const page=await open(t,'admin');
   await mcpSection(page).getByRole('button',{name:'Add MCP connection',exact:true}).click();
   const dialog=page.getByRole('dialog',{name:'Add MCP connection',exact:true});
   await dialog.getByLabel('Account name',{exact:true}).fill('My MCP gateway');
@@ -622,7 +622,7 @@ for(const bearer of ['', 'synthetic-bearer'])test(`Hosted MCP creation supports 
 test('MCP edits preserve policies and blank tokens, and URL changes require rotation or explicit clear',async t=>{
   fixture.reset();const original=mcpConnection({shared:true,read_only:false});
   original.policy.require_approval=false;fixture.state.connections=[original];
-  const page=await open(t,'connections'),section=mcpSection(page);
+  const page=await open(t,'admin'),section=mcpSection(page);
   await section.getByRole('button',{name:'Edit Research gateway',exact:true}).click();
   let dialog=page.getByRole('dialog',{name:'Edit connection',exact:true});
   assert.equal(await dialog.getByLabel('Replacement bearer token',{exact:true}).inputValue(),'');
@@ -657,7 +657,7 @@ test('MCP edits preserve policies and blank tokens, and URL changes require rota
 });
 
 test('MCP save failures keep the draft, and disabling preserves policy and credential',async t=>{
-  fixture.reset();fixture.state.connections=[mcpConnection()];const page=await open(t,'connections'),section=mcpSection(page);
+  fixture.reset();fixture.state.connections=[mcpConnection()];const page=await open(t,'admin'),section=mcpSection(page);
   await section.getByRole('button',{name:'Edit Research gateway',exact:true}).click();
   const editor=page.getByRole('dialog',{name:'Edit connection',exact:true});
   await editor.getByLabel('Account name',{exact:true}).fill('Preserved draft');
@@ -680,7 +680,7 @@ test('MCP save failures keep the draft, and disabling preserves policy and crede
 test('MCP tool preview sanitizes failures, retries, escapes descriptions and distinguishes an empty catalog',async t=>{
   fixture.reset();fixture.state.connections=[mcpConnection()];
   fixture.state.connectionCheckError='Authorization: Bearer NEVER_RENDER_THIS https://private.example.test/?token=secret';
-  const page=await open(t,'connections');
+  const page=await open(t,'admin');
   await mcpSection(page).getByRole('button',{name:'Check connection Research gateway',exact:true}).click();
   const dialog=page.getByRole('dialog',{name:'Check Research gateway',exact:true});
   await dialog.getByRole('alert').filter({hasText:'Verify the server URL and bearer token'}).waitFor();
@@ -703,7 +703,7 @@ test('MCP tool preview sanitizes failures, retries, escapes descriptions and dis
 test('A late MCP check cannot replace a new connection preview or a different settings page',async t=>{
   fixture.reset();fixture.state.connections=[mcpConnection(),mcpConnection({id:'22345678-1234-1234-1234-123456789abc',name:'Second gateway'})];
   let release;fixture.state.connectionCheckGate=new Promise(resolve=>{release=resolve;});t.after(()=>release());
-  const page=await open(t,'connections'),section=mcpSection(page);
+  const page=await open(t,'admin'),section=mcpSection(page);
   await section.getByRole('button',{name:'Check connection Research gateway',exact:true}).click();
   await page.getByRole('dialog').getByText('Checking connection…',{exact:true}).waitFor();
   await page.getByRole('dialog').getByRole('button',{name:'Close',exact:true}).first().click();
@@ -718,7 +718,7 @@ test('A late MCP check cannot replace a new connection preview or a different se
 
 test('Revoked MCP access clears an open preview even when the actor and role stay the same',async t=>{
   fixture.reset();fixture.state.connections=[mcpConnection({shared:true,owner_id:'another-admin'})];
-  const page=await open(t,'connections'),section=mcpSection(page);
+  const page=await open(t,'admin'),section=mcpSection(page);
   await section.getByRole('button',{name:'Check connection Research gateway',exact:true}).click();
   await page.getByRole('dialog').getByText('1 tool available',{exact:true}).waitFor();
   fixture.state.connections=[];
@@ -740,6 +740,8 @@ test('Connection role and individual prop changes clear drafts, previews and con
   let reads=fixture.state.requests.filter(r=>r.path==='/api/connections').length;
   await updateUser({role:'member'});
   await page.getByRole('dialog').waitFor({state:'hidden'});
+  await page.getByRole('heading',{name:'Administrator access required',exact:true}).waitFor();
+  await updateUser({});
   await section.getByRole('button',{name:'Edit Research gateway',exact:true}).waitFor();
   assert.ok(fixture.state.requests.filter(r=>r.path==='/api/connections').length>reads);
   await section.getByRole('button',{name:'Edit Research gateway',exact:true}).click();
@@ -747,7 +749,7 @@ test('Connection role and individual prop changes clear drafts, previews and con
   await page.getByRole('dialog').getByRole('button',{name:'Cancel',exact:true}).click();
   await section.getByRole('button',{name:'Check connection Research gateway',exact:true}).click();
   await page.getByRole('dialog').getByText('1 tool available',{exact:true}).waitFor();
-  await updateUser({role:'member',individual:false});
+  await updateUser({individual:false});
   await page.getByRole('dialog').waitFor({state:'hidden'});
   await section.getByText('Sign in with your individual work account to add or edit connections.',{exact:true}).waitFor();
   await updateUser({});
@@ -763,21 +765,20 @@ test('Connection role and individual prop changes clear drafts, previews and con
 });
 
 test('MCP ownership, admin publication and individual sign-in govern editing controls',async t=>{
-  fixture.reset();fixture.state.role='member';fixture.state.connections=[mcpConnection(),mcpConnection({id:'shared',name:'Admin gateway',shared:true}),mcpConnection({id:'other',name:'Other owner gateway',owner_id:'another-admin',shared:true})];
-  const page=await open(t,'connections'),section=mcpSection(page);
+  fixture.reset();fixture.state.connections=[mcpConnection(),mcpConnection({id:'shared',name:'Admin gateway',shared:true}),mcpConnection({id:'other',name:'Other owner gateway',owner_id:'another-admin',shared:true})];
+  const page=await open(t,'admin'),section=mcpSection(page);
   await section.getByRole('button',{name:'Edit Research gateway',exact:true}).waitFor();
-  assert.equal(await section.getByRole('button',{name:/Edit Admin gateway|Edit Other owner gateway/}).count(),0);
+  assert.equal(await section.getByRole('button',{name:'Edit Other owner gateway',exact:true}).count(),0);
   await section.getByRole('button',{name:'Add MCP connection',exact:true}).click();
   const dialog=page.getByRole('dialog',{name:'Add MCP connection',exact:true});
-  assert.equal(await dialog.getByLabel('Share with workspace members',{exact:true}).count(),0);
+  await dialog.getByLabel('Share with workspace members',{exact:true}).waitFor();
   await dialog.getByRole('button',{name:'Cancel',exact:true}).click();
-  fixture.state.role='admin';await page.reload();
   await section.getByRole('button',{name:'Edit Admin gateway',exact:true}).click();
   await page.getByRole('dialog',{name:'Edit connection',exact:true}).waitFor();
   fixture.state.role='member';await page.evaluate(()=>window.dispatchEvent(new Event('moyai:access-changed')));
   await page.getByRole('dialog').waitFor({state:'hidden'});
-  assert.equal(await section.getByRole('button',{name:'Edit Admin gateway',exact:true}).count(),0);
-  fixture.state.individual=false;await page.reload();
+  await page.getByRole('heading',{name:'Administrator access required',exact:true}).waitFor();
+  fixture.state.role='admin';fixture.state.individual=false;await page.reload();
   await section.getByText('Sign in with your individual work account to add or edit connections.',{exact:true}).waitFor();
   assert.equal(await section.getByRole('button',{name:'Add MCP connection',exact:true}).isEnabled(),false);
   assert.equal(await section.getByRole('button',{name:/Edit |Check connection|Disable /}).count(),0);
@@ -786,7 +787,7 @@ test('MCP ownership, admin publication and individual sign-in govern editing con
 for(const theme of ['dark','light'])for(const width of [1440,768,320])test(`MCP list, editor and tool preview fit ${width}px in ${theme}`,async t=>{
   fixture.reset();fixture.state.connections=[mcpConnection({name:'Research gateway with a long workspace identifier',policy:{...mcpConnection().policy,mcp:{url:'https://gateway.example.com/a-very-long-workspace-specific-endpoint-that-must-wrap-without-overflow/mcp',transport:'streamable_http'}}})];
   fixture.state.connectionCheck={tool_count:1,tools:[{name:'lookup_with_a_very_long_identifier_that_must_wrap_without_overflow',description:'Synthetic tool preview for responsive UI verification.'}]};
-  const page=await open(t,'connections',width,theme),section=mcpSection(page);
+  const page=await open(t,'admin',width,theme),section=mcpSection(page);
   await section.getByRole('heading',{name:'Research gateway with a long workspace identifier',exact:true}).waitFor();
   const check=async(label,locator)=>{
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true,label);

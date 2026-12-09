@@ -6,7 +6,7 @@ A personal virtual key also supports the following setup.
 
 ## Personal virtual key
 
-Connect a LiteLLM gateway in Settings > Connections using your personal virtual key. Moyai prefills the gateway URL from the deployment's inference configuration when available. Model selection and inference continue to use the deployment's configured models and key
+An administrator connects a LiteLLM gateway in Settings > Admin settings using their personal virtual key. Moyai prefills the gateway URL from the deployment's inference configuration when available. Model selection and inference continue to use the deployment's configured models and key
 
 The connection belongs to the signed-in user and is available in private web chats. A gateway connection cannot be shared with the workspace. The key must have access to the requested MCP servers and Skills Hub resources; uploads also require a writable user identity in LiteLLM. Downstream MCP services may require separate account authorization in the gateway
 

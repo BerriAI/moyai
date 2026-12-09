@@ -764,11 +764,13 @@ function OrganizationConnections() {
   </section>
 }
 function ProductConnectionsPage({ user, onStartPrivateChat }: { user: SettingsUser; onStartPrivateChat: () => void }) {
+  return <PersonalConnections userId={user.id} individual={user.individual !== false}>
+    <ProductPersonalSlack key={user.id} embedded onStartPrivateChat={onStartPrivateChat} individual={user.individual !== false} />
+  </PersonalConnections>
+}
+function GatewayConnections({ user }: { user: SettingsUser }) {
   const { automations } = useWorkspaceFeatures()
   return <>
-    <PersonalConnections userId={user.id} individual={user.individual !== false}>
-      <ProductPersonalSlack key={user.id} embedded onStartPrivateChat={onStartPrivateChat} individual={user.individual !== false} />
-    </PersonalConnections>
     <section className="ns-mcp-connections" aria-label="LiteLLM gateways">
       <h2>LiteLLM gateways</h2>
       <p className="ns-help">Use your Gateway login in private chats, or connect a personal key for Skills Hub and MCP tools.</p>
@@ -1362,7 +1364,7 @@ export function SettingsPage({ user, page, onNavigate, onBack, onStartPrivateCha
                     : current === "connections" ? <ProductConnectionsPage user={user} onStartPrivateChat={onStartPrivateChat} />
                       : current === "personal-slack" ? <ProductPersonalSlack key={user.id} onStartPrivateChat={onStartPrivateChat} individual={user.individual !== false} />
                       : current === "secrets" ? <ProductSecretsPage user={user} />
-                        : current === "admin" ? <><WorkspaceFeatureSettings onFeatures={onFeatures} /><WorkspaceAdminPage /><OrganizationConnections /></>
+                        : current === "admin" ? <><WorkspaceFeatureSettings onFeatures={onFeatures} /><WorkspaceAdminPage /><OrganizationConnections /><GatewayConnections user={user} /></>
                         : current === "users" ? <UsersPage user={user} />
                           : current === "performance" || current === "usage" ? <AnalyticsPage kind={current} headingRef={heading} />
                             : <div className="ns-empty"><p>This settings page does not exist.</p><Button variant="outline" onClick={() => navigate("overview")}>Back to overview<ArrowRight /></Button></div>}

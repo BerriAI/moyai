@@ -315,10 +315,11 @@ or the connected product's account services when running in a hosted workspace.
   admissions; work already admitted follows the normal Stop controls. Creation
   requires a registered Settings worker. Schedules are private and belong to
   their requester.
-- **Connections:** manage accounts and remote MCP servers available to your chats.
-  Choose defaults in **General**.
+- **Connections:** connect your own accounts under **Your apps**. Choose defaults
+  in **General**.
 - **Admin settings:** administrators install the workspace's Slack bot, GitHub App
-  and GitLab projects under **Organization connections**.
+  and GitLab projects under **Organization connections**, and manage LiteLLM
+  gateways and remote MCP servers.
 - **Secrets:** encrypted personal/shared storage with metadata-only reads and
   rotation. Values are never returned to the browser or automatically injected
   into tools or computers. Explicit scoped runtime secret grants remain future
@@ -428,8 +429,8 @@ inheriting files from an account that is no longer selected.
 - Notion's hosted tools require an OAuth access token, not an integration token.
 - Personal Slack tools require a user token, not a bot token.
 
-To add a remote MCP connection, open **Settings → Connections → Add MCP
-connection**. Enter a name and a Streamable HTTP server
+To add a remote MCP connection, an administrator opens **Settings → Admin
+settings → Add MCP connection**. Enter a name and a Streamable HTTP server
 URL such as `https://gateway.example.com/mcp`. Leave **Bearer token** blank for
 an unauthenticated server, or enter its bearer token. Interactive OAuth, local
 stdio servers and custom authentication headers are not supported.
