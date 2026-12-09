@@ -12,7 +12,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { ApiError, csrfToken } from "../api"
 import { useWorkspaceFeatures } from "../workspace-features"
 import { updateWorkspaceFeature, type WorkspaceFeatures, getWorkspaceBillingPolicy, updateWorkspaceBillingPolicy, type BillingPolicyEdit } from "../generated/api"
-import { getGatewayDefaults, checkConnection, createConnection, listConnections, updateConnection, type ConnectionInputWritable, type ConnectionPolicy, type ConnectionView } from "../generated/api"
+import { getAuthConfig, getGatewayDefaults, checkConnection, createConnection, listConnections, updateConnection, type ConnectionInputWritable, type ConnectionPolicy, type ConnectionToolPreview, type ConnectionView } from "../generated/api"
 import { AnalyticsPage } from "../analytics/analytics"
 import { ProductAutomationsPage } from "../automations/product-automations"
 import { ResponsibilitiesPage } from "./responsibilities"
@@ -68,6 +68,7 @@ async function loadUsers(signal: AbortSignal): Promise<UserDirectory> {
 }
 type Connection = ConnectionView
 const loadConnections = async (signal: AbortSignal) => (await listConnections({ signal })).data
+const loadAuthConfig = async (signal: AbortSignal) => (await getAuthConfig({ signal })).data
 const connectionServices = [
   { value: "litellm", label: "LiteLLM Gateway" },
   { value: "mcp", label: "MCP server / gateway" },
@@ -764,22 +765,50 @@ function OrganizationConnections() {
   </section>
 }
 function ProductConnectionsPage({ user, onStartPrivateChat }: { user: SettingsUser; onStartPrivateChat: () => void }) {
-  return <PersonalConnections userId={user.id} individual={user.individual !== false}>
+  return <><PersonalConnections userId={user.id} individual={user.individual !== false}>
     <ProductPersonalSlack key={user.id} embedded onStartPrivateChat={onStartPrivateChat} individual={user.individual !== false} />
-  </PersonalConnections>
+  </PersonalConnections>{user.individual !== false && <GatewayServers user={user} />}</>
+}
+function GatewayServers({ user }: { user: SettingsUser }) {
+  const resource = useResource(`/connections:${user.id}`, loadConnections)
+  const gateways = resource.data?.filter(row => row.enabled && row.policy.gateway?.mcp) ?? []
+  if (resource.error) return <div className="ns-error" role="alert">Your MCP servers could not be loaded. <Button variant="outline" onClick={resource.refresh}>Retry</Button></div>
+  if (!gateways.length) return null
+  return <section className="ns-mcp-connections" aria-label="MCP servers">
+    <h2>MCP servers</h2>
+    <p className="ns-help">The MCP servers your LiteLLM Gateway gives you. Private chats can use their tools. Servers are added and removed on the gateway.</p>
+    {gateways.map(row => <GatewayServerRows key={row.id} connection={row} />)}
+  </section>
+}
+function GatewayServerRows({ connection }: { connection: Connection }) {
+  const resource = useConnectionCheck(connection)
+  if (resource.error) return <div className="ns-error" role="alert">The MCP servers from {connection.name} could not be loaded. <Button variant="outline" onClick={resource.refresh}>Retry</Button></div>
+  if (!resource.data) return <p role="status">Loading MCP servers…</p>
+  const servers = new Map<string, ConnectionToolPreview[]>()
+  for (const tool of resource.data.tools) { const server = tool.server || connection.name; servers.set(server, [...servers.get(server) ?? [], tool]) }
+  if (!servers.size) return <p className="ns-help">{connection.name} has no MCP tools for you yet.</p>
+  return <div className="ns-records">{[...servers].map(([server, tools]) => <article className="ns-record" key={server}><Link2 className="ns-record-icon" aria-hidden="true" />
+    <div className="ns-record-copy"><div className="ns-record-title"><h3>{server}</h3></div>
+      <details><summary>{count(tools.length)} {tools.length === 1 ? "tool" : "tools"}<span className="visually-hidden"> from {server}</span></summary><ToolList tools={tools} /></details>
+      {server !== connection.name && <small>From {connection.name}</small>}</div>
+  </article>)}</div>
 }
 function GatewayConnections({ user }: { user: SettingsUser }) {
   const { automations } = useWorkspaceFeatures()
+  // Where people sign in through the gateway it is the workspace's one gateway: nothing of it is set up here,
+  // and Connections lists what it gives each person.
+  const auth = useResource("/auth/config", loadAuthConfig)
+  if (!auth.data) return <LoadState resource={auth}>{() => null}</LoadState>
   return <>
-    <section className="ns-mcp-connections" aria-label="LiteLLM gateways">
+    {!auth.data.gateway_enabled && <section className="ns-mcp-connections" aria-label="LiteLLM gateways">
       <h2>LiteLLM gateways</h2>
       <p className="ns-help">Use your Gateway login in private chats, or connect a personal key for Skills Hub and MCP tools.</p>
       <ConnectionsPage user={user} kind="litellm" dotAttention={automations} />
-    </section>
+    </section>}
     <section className="ns-mcp-connections" aria-label="MCP connections">
       <h2>MCP connections</h2>
       <p className="ns-help">Connect a remote MCP server or gateway. Personal connections work in private chats; administrators can share their connections with the workspace.</p>
-      <ConnectionsPage user={user} kind="mcp" dotAttention={automations} />
+      <ConnectionsPage user={user} kind="mcp" dotAttention={automations} gateways={!auth.data.gateway_enabled} />
     </section>
   </>
 }
@@ -1063,29 +1092,36 @@ export function connectionCheckError(error: unknown): string {
   return "Could not check this MCP connection. Verify the server URL and bearer token, then try again."
 }
 
-function ConnectionCheckDialog({ connection, onClose }: { connection: Connection; onClose: () => void }) {
-  const returnFocus = useRef<HTMLElement | null>(document.activeElement instanceof HTMLElement ? document.activeElement : null)
-  const resource = useResource(`/connections/${connection.id}/check:${connection.revision}`, async signal => {
+function useConnectionCheck(connection: Connection) {
+  return useResource(`/connections/${connection.id}/check:${connection.revision}`, async signal => {
     try { return (await checkConnection({ path: { connection_id: connection.id }, signal })).data }
     catch (error) {
       if (!signal.aborted && error instanceof ApiError && error.status === 403) window.dispatchEvent(new Event("moyai:access-changed"))
       throw new Error(connectionCheckError(error))
     }
   })
+}
+function ToolList({ tools, ...list }: { tools: ConnectionToolPreview[] } & React.ComponentProps<"ul">) {
+  return <ul className="ns-supporting-files" {...list}>{tools.map(tool => <li key={tool.name}><code>{tool.name}</code>{tool.description && <p>{tool.description}</p>}</li>)}</ul>
+}
+
+function ConnectionCheckDialog({ connection, onClose }: { connection: Connection; onClose: () => void }) {
+  const returnFocus = useRef<HTMLElement | null>(document.activeElement instanceof HTMLElement ? document.activeElement : null)
+  const resource = useConnectionCheck(connection)
   return <Dialog open onOpenChange={open => { if (!open) onClose() }}><DialogContent className="native-settings-dialog" onCloseAutoFocus={event => { event.preventDefault(); returnFocus.current?.focus() }}>
     <DialogHeader><DialogTitle>Check {connection.name}</DialogTitle><DialogDescription>Preview the tools available under this connection’s policy. Checking does not run any tools.</DialogDescription></DialogHeader>
     {resource.loading ? <p className="ns-muted" role="status">Checking connection…</p>
       : resource.error ? <p className="ns-error" role="alert">{resource.error}</p>
         : resource.data && <div className="ns-tool-preview">
           <p role="status">{count(resource.data.tool_count)} {resource.data.tool_count === 1 ? "tool" : "tools"} available</p>
-          {resource.data.tools.length ? <ul className="ns-supporting-files" tabIndex={0} aria-label="Available MCP tools">{resource.data.tools.map(tool => <li key={tool.name}><code>{tool.name}</code>{tool.description && <p>{tool.description}</p>}</li>)}</ul>
+          {resource.data.tools.length ? <ToolList tools={resource.data.tools} tabIndex={0} aria-label="Available MCP tools" />
             : <p className="ns-help">No tools are available under this connection’s policy. Review the server’s tools, read-only setting and allowed tools.</p>}
         </div>}
     <div className="ns-dialog-actions"><Button variant="outline" onClick={onClose}>Close</Button><Button disabled={resource.loading} onClick={resource.refresh}>{resource.error ? "Try again" : "Check again"}</Button></div>
   </DialogContent></Dialog>
 }
 
-function ConnectionsPage({ user, kind, dotAttention = false }: { user: SettingsUser; kind: ConnectionInputWritable["kind"]; dotAttention?: boolean }) {
+function ConnectionsPage({ user, kind, dotAttention = false, gateways = true }: { user: SettingsUser; kind: ConnectionInputWritable["kind"]; dotAttention?: boolean; gateways?: boolean }) {
   const [accessVersion, setAccessVersion] = useState(0)
   const resource = useResource(`/connections:${user.id}:${user.role}:${user.individual}:${accessVersion}`, loadConnections)
   const [search, setSearch] = useState("")
@@ -1110,7 +1146,7 @@ function ConnectionsPage({ user, kind, dotAttention = false }: { user: SettingsU
   const connectionBody = (row: Connection) => connectionInput({ name: row.name, kind: row.kind, credential: "", url: row.policy.gateway?.url ?? row.policy.mcp?.url ?? "", shared: row.shared, read_only: row.read_only, enabled: row.enabled, gateway_skills: row.policy.gateway?.skills ?? true, gateway_mcp: row.policy.gateway?.mcp ?? true }, row.policy, row)
   return <LoadState resource={resource}>{data => {
     // The MCP list also shows each gateway that serves MCP tools, beside the servers added by hand.
-    const rows = data.filter(row => !row.policy.oauth && (row.kind === kind || mcpOnly && row.kind === "litellm" && row.enabled && row.policy.gateway?.mcp) && contains(search, row.name, row.kind, row.policy.mcp?.url, row.policy.gateway?.url))
+    const rows = data.filter(row => !row.policy.oauth && (row.kind === kind || mcpOnly && gateways && row.kind === "litellm" && row.enabled && row.policy.gateway?.mcp) && contains(search, row.name, row.kind, row.policy.mcp?.url, row.policy.gateway?.url))
     return <><p className="ns-muted">Choose default connections in <a className="ns-link" href="#settings/general">General preferences</a>.</p>
       {user.individual === false && <p className="ns-help">Sign in with your individual work account to add or edit connections.</p>}
       <Toolbar search={search} setSearch={setSearch} count={rows.length} resource={resource}

@@ -413,8 +413,13 @@ async def test_a_gateway_sign_in_lists_its_mcp_tools_in_settings(product, monkey
     async def request(self, method, path, **kwargs):
         calls.append((method, path))
         return httpx.Response(200, json={"tools": [
-            {"name": "search_issues", "description": "Find issues.", "inputSchema": {}},
-            {"name": "create_issue", "inputSchema": {}},
+            {"name": "search_issues", "description": "Find issues.", "inputSchema": {}, "mcp_info": {
+                "server_name": "linear_mcp", "server_id": "server-1", "alias": "Linear",
+            }},
+            {"name": "create_issue", "inputSchema": {}, "mcp_info": {
+                "server_name": "notion_mcp", "server_id": "server-2", "alias": None,
+            }},
+            {"name": "lookup", "inputSchema": {}},
         ]})
 
     monkeypatch.setattr(GatewayClient, "request", request)
@@ -424,20 +429,22 @@ async def test_a_gateway_sign_in_lists_its_mcp_tools_in_settings(product, monkey
         alice.headers["X-CSRF-Token"] = (await alice.get("/api/me")).json()["csrf"]
         checked = await alice.post(f"/api/connections/{connection['id']}/check")
     assert checked.status_code == 200, checked.text
-    assert checked.json() == {"tool_count": 2, "tools": [
-        {"name": "search_issues", "description": "Find issues."}, {"name": "create_issue", "description": None},
+    assert checked.json() == {"tool_count": 3, "tools": [
+        {"name": "search_issues", "description": "Find issues.", "server": "Linear"},
+        {"name": "create_issue", "description": None, "server": "notion_mcp"},
+        {"name": "lookup", "description": None, "server": None},
     ]}
     assert calls == [("GET", "/mcp-rest/tools/list")]
 
 
-async def test_a_gateway_key_connection_lists_its_mcp_tools_in_settings(product, monkeypatch):
+async def test_a_gateway_is_connected_by_key_only_where_people_do_not_sign_in_through_the_gateway(product, monkeypatch):
     from contextlib import asynccontextmanager
     from types import SimpleNamespace
 
     from moyai.gateway import GatewayClient
     from moyai.gateway_config import GatewayCapability, GatewayDiscovery
 
-    _, gateway, browser = product
+    runtime, gateway, browser = product
     listed = []
 
     async def discover(self):
@@ -453,16 +460,53 @@ async def test_a_gateway_key_connection_lists_its_mcp_tools_in_settings(product,
 
     monkeypatch.setattr(GatewayClient, "discover", discover)
     monkeypatch.setattr("moyai.api.remote_mcp_toolset", toolset)
+    key_gateway = {
+        "name": "Key gateway", "kind": "litellm", "credential": "sk-personal", "read_only": False,
+        "policy": {"gateway": {"url": "https://keys.example.com/v1", "skills": False}},
+    }
+    secret, own = "a first private password", {}
+    async with browser() as admin:
+        await administrator(admin)
+        for name, role in (("bob", "member"), ("carol", "admin")):
+            created = await admin.post("/api/settings/users", json={
+                "username": name, "display_name": name, "password": secret, "role": role,
+            })
+            assert created.status_code == 201, created.text
+
+    # A deployment where nobody signs in through the gateway: each person, a member too, adds their own by key.
+    runtime.settings.gateway_login = False
+    by_key = httpx.ASGITransport(app=create_app(runtime, run_dispatcher=False))
+    for name in ("bob", "carol"):
+        async with httpx.AsyncClient(transport=by_key, base_url=MOYAI, headers={"Origin": MOYAI}) as person:
+            await administrator(person, username=name, password=secret)
+            created = await person.post("/api/connections", json=key_gateway)
+            assert created.status_code == 200, created.text
+            own[name] = f"/api/connections/{created.json()['id']}"
+            checked = await person.post(own[name] + "/check")
+            assert (await person.put(own[name], json={**key_gateway, "name": "Renamed"})).status_code == 200
+    assert checked.status_code == 200, checked.text
+    assert listed == [("https://keys.example.com/mcp", "sk-personal")] * 2
+    assert "sk-personal" not in checked.text
+    assert [(tool["name"], tool["server"]) for tool in checked.json()["tools"]] == [("search_issues", None)]
+
+    # Where people do, that gateway is the workspace's only one: nobody adds or changes another, an administrator
+    # included, and signing in still makes the person's own connection to it.
+    runtime.settings.gateway_login = True
+    refusals = []
+    for name in ("bob", "carol"):
+        async with browser() as person:
+            await administrator(person, username=name, password=secret)
+            refusals += [await person.post("/api/connections", json=key_gateway), await person.put(own[name], json=key_gateway)]
+            assert [row["name"] for row in (await person.get("/api/connections")).json()] == ["Renamed"]
+    gateway.user_role = "proxy_admin"
     async with browser() as alice:
         await sign_in(alice, gateway)
         alice.headers["X-CSRF-Token"] = (await alice.get("/api/me")).json()["csrf"]
-        created = await alice.post("/api/connections", json={
-            "name": "Key gateway", "kind": "litellm", "credential": "sk-personal", "read_only": False,
-            "policy": {"gateway": {"url": "https://keys.example.com/v1", "skills": False}},
-        })
-        assert created.status_code == 200, created.text
-        checked = await alice.post(f"/api/connections/{created.json()['id']}/check")
-    assert checked.status_code == 200, checked.text
-    assert listed == [("https://keys.example.com/mcp", "sk-personal")]
-    assert "sk-personal" not in checked.text
-    assert [tool["name"] for tool in checked.json()["tools"]] == ["search_issues"]
+        refusals.append(await alice.post("/api/connections", json=key_gateway))
+        signed_in, = (await alice.get("/api/connections")).json()
+        refusals.append(await alice.put(f"/api/connections/{signed_in['id']}", json={**key_gateway, "name": "Mine"}))
+    assert signed_in["name"] == "LiteLLM Gateway" and signed_in["policy"]["gateway_login"]
+    one = "This workspace uses the one LiteLLM Gateway people sign in through. No other can be connected or changed."
+    assert [(refused.status_code, refused.json()["detail"]) for refused in refusals] == [(403, one)] * 5 + [
+        (409, "Manage this connection by signing in or out of LiteLLM Gateway."),
+    ]

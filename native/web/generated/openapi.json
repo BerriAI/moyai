@@ -10988,11 +10988,23 @@
           "name": {
             "title": "Name",
             "type": "string"
+          },
+          "server": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Server"
           }
         },
         "required": [
           "name",
-          "description"
+          "description",
+          "server"
         ],
         "title": "ConnectionToolPreview",
         "type": "object"

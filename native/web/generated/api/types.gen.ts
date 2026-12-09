@@ -6081,6 +6081,10 @@ export type ConnectionToolPreview = {
      * Name
      */
     name: string;
+    /**
+     * Server
+     */
+    server: string | null;
 };
 
 /**

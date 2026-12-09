@@ -19,7 +19,7 @@ const gatewayConnection = (patch={}) => mcpConnection({
 });
 function defaults() {
   return {
-    requests: [], individual: true, role:'admin', userId:'viewer', connections:[],
+    requests: [], individual: true, role:'admin', userId:'viewer', connections:[], gatewaySignIn:false,
     personalApps: [['linear','Linear'],['notion','Notion'],['github','GitHub'],['google_calendar','Google Calendar'],['gmail','Gmail']].map(([provider,name])=>({
       provider,name,configured:['linear','notion'].includes(provider),connected:false,connection_id:null,
       revision:0,use_proactively:true,attention_status:'disabled',
@@ -77,6 +77,7 @@ async function settingsFixture() {
       state.requests.push({path:url.pathname,method:req.method,body});
       const json=(value,status=200)=>{res.writeHead(status,{'Content-Type':'application/json','Cache-Control':'no-store'});res.end(JSON.stringify(value));};
       if(url.pathname==='/api/me')return json({user:{id:state.userId,name:'Alex Example',role:state.role,individual:state.individual},csrf:'fixture-csrf',models:['test-model'],default_model:'test-model'});
+      if(url.pathname==='/api/auth/config')return json({password_enabled:true,google_enabled:false,entra_enabled:false,okta_enabled:false,access_enabled:false,gateway_enabled:state.gatewaySignIn});
       if(url.pathname==='/api/bot-access-requests')return json({items:[],next_cursor:null,total:0});
       if(url.pathname==='/api/bot-peer-access-requests')return json({items:[],next_cursor:null,total:0});
       if(url.pathname==='/api/personal-connections'){

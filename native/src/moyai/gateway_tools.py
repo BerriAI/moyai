@@ -38,10 +38,16 @@ class _ToolListing(BaseModel):
     tools: list[_ServerTool]
 
 
-async def mcp_tool_previews(client: GatewayClient) -> list[tuple[str, str | None]]:
-    """What Settings lists for a Gateway sign-in: the MCP tools the agent is offered, by name and description."""
+async def mcp_tool_previews(client: GatewayClient) -> list[tuple[str, str | None, str | None]]:
+    """What Settings lists for a Gateway sign-in: the MCP tools the agent is offered, each with its server.
+
+    LiteLLM names a tool's server in `mcp_info`: the `alias` people see, else its `server_name`.
+    """
     catalog = _ToolListing.model_validate_json((await client.request("GET", "/mcp-rest/tools/list")).content)
-    return [(entry.name, entry.description) for entry in catalog.tools if entry.name not in PROHIBITED_TOOLS]
+    return [
+        (entry.name, entry.description, (info := entry.mcp_info or {}).get("alias") or info.get("server_name"))
+        for entry in catalog.tools if entry.name not in PROHIBITED_TOOLS
+    ]
 
 
 def _mcp_tool(client: GatewayClient, definition: _ServerTool) -> Tool[RunScope]:
