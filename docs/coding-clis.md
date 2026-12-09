@@ -53,9 +53,11 @@ broker ends that request at the gateway with the next piece the model writes.
 
 ### The computer must reach the broker
 
-The address is `MOYAI_BROKER_URL`, which defaults to `MOYAI_PUBLIC_URL`. A Modal
-computer reaches public addresses only, so it must be a public HTTPS address. On the
-way to `/broker/native/v1/`:
+The CLI is given `MOYAI_GUEST_BROKER_URL` where it is set, the address guest computers
+already reach the broker by. Otherwise it is given `MOYAI_BROKER_URL`, which defaults
+to `MOYAI_PUBLIC_URL`. Set `MOYAI_GUEST_BROKER_URL` where the workers' address for the
+broker asks for a sign-in, or is not public. A Modal computer reaches public addresses
+only, so the address must be a public HTTPS one. On the way to `/broker/native/v1/`:
 
 - nothing may ask for a sign-in the computer does not have, such as a Cloudflare Access
   service token;

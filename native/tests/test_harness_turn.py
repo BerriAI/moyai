@@ -610,7 +610,9 @@ class Runner:
 
 
 class Rig:
-    def __init__(self, monkeypatch: pytest.MonkeyPatch, events: list[dict[str, Any]]) -> None:
+    def __init__(
+        self, monkeypatch: pytest.MonkeyPatch, events: list[dict[str, Any]], guest_broker: str = "",
+    ) -> None:
         self.process = Runner(events)
         self.published = list[object]()
         self.step_events, self.snapshots, self.references = list[Any](), list[Any](), list[Any]()
@@ -650,7 +652,9 @@ class Rig:
             return 2
 
         runtime = SimpleNamespace(
-            settings=SimpleNamespace(modal_app="test", computer_lifetime=60, computer_idle_timeout=30),
+            settings=SimpleNamespace(
+                modal_app="test", computer_lifetime=60, computer_idle_timeout=30, guest_broker_url=guest_broker,
+            ),
             product_inference=SimpleNamespace(
                 settings=SimpleNamespace(broker_base_url="https://moyai.test"), requests=requests,
             ),
@@ -851,6 +855,19 @@ async def test_cli_failure_fails_the_turn_instead_of_becoming_its_answer(monkeyp
 
     assert failed.value.type == "MoyaiHarnessFailed" and "no healthy deployments" in failed.value.message
     assert rig.snapshots == []
+
+
+async def test_cli_is_given_the_address_guest_computers_reach_the_broker_by_where_one_is_set(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rig = Rig(monkeypatch, [
+        {"type": "done", "text": "Done.", "stop_reason": "end_turn", "input_tokens": 1, "output_tokens": 1},
+    ], guest_broker="https://computers.moyai.test/")
+
+    await rig.run()
+
+    # The workers' own address for the broker may ask for a sign-in a computer does not have.
+    assert rig.process.lines[0]["gateway"] == "https://computers.moyai.test/broker/native"
 
 
 async def test_computer_whose_runner_still_asks_the_worker_for_model_calls_fails_the_turn(

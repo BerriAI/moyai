@@ -205,8 +205,10 @@ async def harness_turn(prepared: PreparedTurn) -> CompletedTurn:
 
         await send(
             harness=prepared.harness, model=scope.model, prompt=prompt, workdir="/workspace", mcp=list(gateways),
-            # Where the CLI sends its model requests, and its key for this turn. No other credential enters the computer.
-            gateway=broker.settings.broker_base_url + "/broker/native", key=turn_key(
+            # Where the CLI sends its model requests: the broker, at the address guest computers reach it by where
+            # one is set. Its key is for this turn. No other credential enters the computer.
+            gateway=(settings.guest_broker_url.rstrip("/") or broker.settings.broker_base_url) + "/broker/native",
+            key=turn_key(
                 broker, scope,
                 f"{info.workflow_namespace}/{info.workflow_id}/{info.workflow_run_id}/{info.activity_id}/{info.attempt}",
                 f"{info.workflow_namespace}/{info.workflow_id}/{scope.root_run_id}/{info.activity_id}",
