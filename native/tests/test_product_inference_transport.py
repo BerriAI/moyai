@@ -436,3 +436,21 @@ async def test_cli_is_told_no_reason_the_broker_did_not_write(inference, monkeyp
         refused = await cli.post("/responses", json={"model": "test"})
     assert refused.status_code == 403 and refused.json()["error"]["message"] == "This turn can make no model request."
     assert not wire.requests
+
+
+async def test_cli_request_cut_off_by_shutdown_is_refused_in_a_reply_the_cli_does_not_try_again(inference, monkeypatch):
+    ctx = inference
+    async with gateway(ctx) as wire, coding_cli(ctx) as cli:
+        await ctx.service.close()
+        late = await cli.post("/responses", json={"model": "test"})
+        # Shutdown can also cancel a request before it has begun.
+        track = ctx.service.track_response
+        monkeypatch.setattr(ctx.service, "track_response", lambda task: (task.cancel(), track(task))[1])
+        early = await cli.post("/responses", json={"model": "test"})
+        worker = await signed_call(ctx, cli, "cut-off")
+
+    assert [(reply.status_code, reply.json()["error"]["type"]) for reply in (late, early)] == [(403, "permission_error")] * 2
+    assert early.json()["error"]["message"] == "Product inference admission is not running."
+    # A worker's request keeps the reply its own client acts on.
+    assert (worker.status_code, worker.content) == (409, b"")
+    assert not wire.requests and not await fixtures.requests(ctx)

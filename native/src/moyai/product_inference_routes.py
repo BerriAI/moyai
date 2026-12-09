@@ -350,6 +350,8 @@ async def _foreground_response(
         if not headers_ready.done():
             if owner.cancelled() and _shutdown_before_capture(service, activity):
                 receive.close()
+                if cli:
+                    return _refused(activity.admission_error)
                 return Response(status_code=409, headers={"x-moyai-inference-denied": "1"})
             owner.result()
         status, headers = headers_ready.result()
