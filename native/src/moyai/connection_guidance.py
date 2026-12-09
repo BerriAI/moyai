@@ -145,7 +145,7 @@ class ConnectionGuide:
         selected = {grant.id for grant in scope.grants}
         async with self.database.sessions() as db:
             query = select(
-                Connection.id, Connection.name, Connection.kind, Connection.read_only, Connection.revision,
+                Connection.id, Connection.name, Connection.kind, Connection.read_only, Connection.revision, Connection.policy,
             ).where(
                 Connection.enabled.is_(True),
                 or_(Connection.owner_id == scope.actor_id, Connection.shared.is_(True)),
@@ -158,7 +158,7 @@ class ConnectionGuide:
                 query = query.where(native_connections())
             rows += [dict(row) for row in (await db.execute(
                 query.order_by(Connection.id.in_(selected).desc(), Connection.name, Connection.id).limit(LIMIT + 1),
-            )).mappings()]
+            )).mappings() if not self.database.outside_sign_in(row["kind"], row["policy"])]
 
         rows.sort(key=lambda row: (row["id"] not in selected, str(row["name"]).casefold(), row["id"]))
         # Explicit allowlist projection: never serialize IDs, owners, policies,

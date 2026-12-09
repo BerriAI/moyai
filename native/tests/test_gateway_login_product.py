@@ -441,6 +441,7 @@ async def test_the_gateway_people_sign_in_through_is_the_only_gateway_and_the_on
     from contextlib import asynccontextmanager
     from types import SimpleNamespace
 
+    from moyai.connection_guidance import ConnectionGuide
     from moyai.gateway import GatewayClient, gateway_rows
     from moyai.gateway_config import GatewayCapability, GatewayDiscovery
     from moyai.models import Connection
@@ -512,6 +513,19 @@ async def test_the_gateway_people_sign_in_through_is_the_only_gateway_and_the_on
             await alice.put(f"/api/connections/{made['By address']}", json=by_address),
             await alice.put(f"/api/connections/{signed_in['id']}", json={**key_gateway, "name": "Mine"}),
         ]
+        # Its tools are not read for proactive checks either, so the address it was added by is not called.
+        attention = await alice.post(f"/api/connections/{made['By address']}/attention/tools")
+        # What the agent tells the person they have is the same list, not a failure over what was set aside.
+        chat = (await alice.post("/api/sessions", json={"visibility": "private"})).json()["id"]
+        sent = await alice.post(f"/api/sessions/{chat}/messages", json={"prompt": "What can I use?", "request_key": "one"})
+        assert sent.status_code == 202, sent.text
+        drain, runtime.database.product_drain = runtime.database.product_drain, None
+        turn = await runtime.database.claim_next()
+        runtime.database.product_drain = drain
+        scope = (await runtime.database.admission.prepare(turn.id)).scope
+        told = await ConnectionGuide(runtime.database).read(scope, scope.root_run_id)
+    assert (attention.status_code, attention.json()) == (403, {"detail": "A selected connection is no longer available."})
+    assert [(connection.label, connection.provider) for connection in told.connections] == [("LiteLLM Gateway", "litellm")]
     assert signed_in["name"] == "LiteLLM Gateway" and signed_in["policy"]["gateway_login"]
     one = (
         "This workspace uses the one LiteLLM Gateway people sign in through. "
@@ -523,6 +537,10 @@ async def test_the_gateway_people_sign_in_through_is_the_only_gateway_and_the_on
     assert [await usable(ACCOUNT, connection) for connection in (*made.values(), signed_in["id"])] == [False, False, False, True]
     assert [row.id for row in await gateway_rows(runtime.database, ACCOUNT)] == [signed_in["id"]]
 
+    # Under Cloudflare Access nobody signs in through the gateway, so what people connected still counts.
+    runtime.product.settings.cloudflare_access_login = True
+    assert [await usable(ACCOUNT, connection) for connection in made.values()] == [True, True, True]
+    runtime.product.settings.cloudflare_access_login = False
     # Nothing was removed: a deployment that stops signing people in through the gateway has them back.
     runtime.product.settings.moyai_gateway_login = False
     assert [await usable(ACCOUNT, connection) for connection in made.values()] == [True, True, True]

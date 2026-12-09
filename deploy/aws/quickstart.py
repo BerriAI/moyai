@@ -207,7 +207,7 @@ def main() -> None:
         result = session.client("ssm").get_command_invocation(CommandId=command_id, InstanceId=config["instance_id"])
         print(json.dumps({"command_id": command_id, "status": result["Status"], "exit_code": result["ResponseCode"]}))
         if result["Status"] == "Success":
-            print(config["url"] + " — sign in, then install Slack through Connections.")
+            print(config["url"] + " — sign in, then install Slack through Admin settings.")
         elif result["Status"] in {"Failed", "Cancelled", "TimedOut"}:
             raise SystemExit("Installation did not finish. Inspect the SSM invocation and host service logs; secrets are not printed here.")
 

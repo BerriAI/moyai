@@ -130,6 +130,12 @@ async def test_where_people_sign_in_through_the_gateway_your_dot_is_off_and_its_
     assert modes == [False, False, True]
     monkeypatch.undo()
 
+    # Connecting an account does not make a Dot chat on the side.
+    monkeypatch.setattr(Dots, "off", True)
+    assert await database.dots.open(ctx.product.actor) == ""
+    async with database.sessions() as db:
+        assert await db.scalar(select(PersonalDot.owner_id)) is None
+    monkeypatch.undo()
     _, connection, row, binding = await setup(ctx)
     async with database.sessions.begin() as db:
         account = await db.get(Connection, connection.id)

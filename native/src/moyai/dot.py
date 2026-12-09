@@ -136,6 +136,8 @@ class Dots:
             return session.id if session and not session.deleted else None
 
     async def open(self, actor: User) -> str:
+        if self.off:
+            return ""
         async with self.database._admission_session(None) as db:
             grant = await self.database._actor_product_grant(db, actor)
             if not await individual(self.database, db, actor, grant=grant):

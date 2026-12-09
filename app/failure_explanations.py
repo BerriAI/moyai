@@ -198,7 +198,7 @@ def explain(data):
         decision = 'unknown'
         if slack_code in ('authentication', 'missing_scope', 'access_changed'):
             decision = 'not_retryable'
-            next_action = 'Restore the required Slack access through Connections, then retry the attachment.'
+            next_action = 'Restore the required Slack access in Settings, then retry the attachment.'
         attempts = data.get('attempts')
         if type(attempts) is int and 0 <= attempts <= 10000:
             recovery = {'method': 'attachment_read', 'decision': 'deadline' if slack_code == 'read_budget' else 'unknown',

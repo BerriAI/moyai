@@ -1015,7 +1015,8 @@ def create_app(runtime: Runtime, *, run_dispatcher: bool = True) -> FastAPI:
             rows = await db.scalars(query.order_by(Connection.id))
             result = canonical + [
                 ConnectionView.model_validate(connection_view(row)) for row in rows
-                if (not shared or row.shared or (personal_mcp and row.kind == "mcp")) and not runtime.database.outside_sign_in(row)
+                if (not shared or row.shared or (personal_mcp and row.kind == "mcp"))
+                and not runtime.database.outside_sign_in(row.kind, row.policy)
             ]
             from .connection_attention import view as attention_view
             from .contracts import Grant

@@ -569,10 +569,10 @@ class Database:
             raise HTTPException(503, "Canonical product connections are not configured.")
         return await self.native_grants(db, actor_id, ids, shared_session=shared_session, surface=surface, personal_mcp=personal_mcp)
 
-    def outside_sign_in(self, row: Connection) -> bool:
+    def outside_sign_in(self, kind: str, policy: str) -> bool:
         """Where people sign in through the gateway, that sign-in is the only gateway and the only source of MCP servers."""
         return (
-            row.kind in {"mcp", "litellm"} and not json.loads(row.policy).get("gateway_login")
+            kind in {"mcp", "litellm"} and not json.loads(policy).get("gateway_login")
             and self.product_identity.settings.gateway_only()
         )
 
@@ -593,7 +593,7 @@ class Database:
                 row is None or not row.enabled or (not row.shared and row.owner_id != owner)
                 or (kinds is not None and row.kind not in kinds)
                 or (row.kind == "litellm" and (row.shared or row.owner_id != actor_id))
-                or self.outside_sign_in(row)
+                or self.outside_sign_in(row.kind, row.policy)
             ):
                 raise HTTPException(403, "A selected connection is no longer available.")
             if policy.get("gateway_login") and (not self.settings.gateway_login or shared_session or surface != "web"):
