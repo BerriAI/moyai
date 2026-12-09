@@ -1,5 +1,12 @@
 # Your Dot
 
+For now Your Dot is off in a deployment where people sign in through the LiteLLM
+Gateway. The app does not offer it, a due or event-driven check is passed over
+without being reported as a problem, **Run now** on an attention schedule is
+refused, and connecting an account starts no standing check. Schedules and
+accounts are left as they are. The rest of this page describes a deployment
+without Gateway sign-in.
+
 For broad discovery without per-item reminders, see [General proactive attention](dot-discovery.md).
 
 **Your Dot** opens one private, persistent conversation per individual account.

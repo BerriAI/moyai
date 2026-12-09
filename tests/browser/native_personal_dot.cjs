@@ -27,6 +27,15 @@ async function scenario(t,width=1440){
  await page.getByRole('heading',{name:'What should I know about your day?'}).waitFor();
  return {page,state};
 }
+test('Where Dot is off, the app offers no Dot',async t=>{
+ fixture.reset();
+ const page=await browser.newPage({viewport:{width:1440,height:900},reducedMotion:'reduce'});
+ t.after(()=>page.close());
+ await page.route('**/api/dot',route=>route.fulfill({status:404,json:{detail:'Your Dot is off for now.'}}));
+ await Promise.all([page.waitForResponse(response=>response.url().endsWith('/api/dot')),page.goto(fixture.base)]);
+ await page.getByRole('button',{name:/New session/}).waitFor();
+ assert.equal(await page.getByRole('button',{name:/Dot/}).count(),0);
+});
 for(const width of [1440,768,320])test(`Persistent Dot opens and keeps drafts at ${width}px`,async t=>{
  const {page,state}=await scenario(t,width);
  assert.match(page.url(),/#dot-chat$/);assert.equal(state.opened,1);

@@ -15,7 +15,10 @@ from test_product_automations import activate, occurrence
 
 from moyai.automations.product_automation_tools import CreateRequest, UpdateRequest
 from moyai.automations.product_automations import AutomationDefinition, Mutation, definition_payload
+from moyai.connection_attention import configure, native_grant
+from moyai.connection_attention import view as attention_view
 from moyai.contracts import NewMessage
+from moyai.dot import Dots
 from moyai.dot_models import DotAttentionTurn, PersonalDot
 from moyai.models import Connection, Session, Turn
 
@@ -113,6 +116,52 @@ async def test_attention_history_and_run_now_link_to_dot(automations, canonical_
     assert history and all(item["session_id"] == destination for item in history)
     async with ctx.product.database.sessions() as db:
         assert (await db.get(Turn, run["turn_id"])).session_id != destination
+
+
+async def test_where_people_sign_in_through_the_gateway_your_dot_is_off_and_its_checks_do_not_run(
+    automations, canonical_connections, monkeypatch,
+):
+    ctx = automations
+    database, settings, modes = ctx.product.database, ctx.product.database.product_identity.settings, []
+    for gateway, access in ((False, False), (True, True), (True, False)):
+        monkeypatch.setattr(settings, "moyai_gateway_login", gateway)
+        monkeypatch.setattr(settings, "cloudflare_access_login", access)
+        modes.append(database.dots.off)
+    assert modes == [False, False, True]
+    monkeypatch.undo()
+
+    _, connection, row, binding = await setup(ctx)
+    async with database.sessions.begin() as db:
+        account = await db.get(Connection, connection.id)
+        account.policy = json.dumps({"allowed_tools": ["read_item"], "attention_tools": ["read_item"], "use_proactively": True})
+
+    async def shown() -> tuple[bool, str | None]:
+        async with database.sessions() as db:
+            view = await attention_view(
+                ctx.service, database, db, ctx.product.actor.id, native_grant(await db.get(Connection, connection.id)),
+                shared=False, enabled=True,
+            )
+        return view.eligible, view.reason
+
+    assert await shown() == (True, None)
+    monkeypatch.setattr(Dots, "off", True)
+    assert await shown() == (False, "automation_unavailable")
+    # A due check is passed over, not reported as a problem, and asking for one now is refused.
+    assert await occurrence(ctx, row, binding) == {"status": "skipped", "session_id": None, "turn_id": None}
+    with pytest.raises(HTTPException) as refused:
+        await ctx.service.run_now(ctx.grant, row["id"], Mutation(revision=row["revision"], request_key=uuid4().hex))
+    assert (refused.value.status_code, refused.value.detail) == (409, "Your Dot is off for now.")
+    # An account marked for proactive use starts no standing check.
+    async with database.sessions.begin() as db:
+        assert await configure(ctx.service, db, ctx.grant, changed=frozenset({connection.id})) is None
+    async with database.sessions() as db:
+        assert await db.scalar(select(Turn.id).limit(1)) is None
+        assert (await db.get(type(binding), row["id"])).sync_state == binding.sync_state
+
+    monkeypatch.undo()
+    async with database.sessions.begin() as db:
+        assert await configure(ctx.service, db, ctx.grant, changed=frozenset({connection.id}))
+    assert (await occurrence(ctx, row, binding))["status"] == "admitted"
 
 
 @pytest.mark.parametrize("selection", ["subset", "ambiguous", "unselected"])

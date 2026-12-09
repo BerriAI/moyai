@@ -528,3 +528,20 @@ async def test_the_gateway_people_sign_in_through_is_the_only_gateway_and_the_on
     assert [await usable(ACCOUNT, connection) for connection in made.values()] == [True, True, True]
     assert made["Key gateway"] in [row.id for row in await gateway_rows(runtime.database, ACCOUNT)]
 
+
+async def test_your_dot_is_not_offered_where_people_sign_in_through_the_gateway(product):
+    runtime, gateway, browser = product
+    async with browser() as alice:
+        await sign_in(alice, gateway)
+        alice.headers["X-CSRF-Token"] = (await alice.get("/api/me")).json()["csrf"]
+        answers = [
+            await alice.get("/api/dot"), await alice.post("/api/dot"), await alice.get("/api/dot/items"),
+            await alice.get("/api/dot/activity"), await alice.get("/api/dot/notifications"),
+        ]
+    assert [(answer.status_code, answer.json()) for answer in answers] == [(404, {"detail": "Your Dot is off for now."})] * 5
+
+    runtime.product.settings.moyai_gateway_login = False
+    async with browser() as admin:
+        await administrator(admin)
+        reached = await admin.get("/api/dot")  # The shared workspace password is nobody's own sign-in, so Dot itself answers.
+        assert (reached.status_code, reached.json()) == (403, {"detail": "Your Dot requires an individual sign-in."})

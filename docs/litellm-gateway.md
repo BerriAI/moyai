@@ -6,6 +6,8 @@ With **Login via LiteLLM Gateway**, the Gateway asks which team to use when you 
 
 A gateway connected by key or an MCP server connected by address before the deployment turned Gateway sign-in on is set aside while sign-in is on: it is not listed and no chat, automation or bot can use it. Nothing is deleted, and a deployment that turns Gateway sign-in off has them back.
 
+For now **Your Dot** is off in a deployment with Gateway sign-in: the app does not offer it and its checks do not run. See [Your Dot](personal-dot.md).
+
 In a deployment without Gateway sign-in, a personal virtual key supports the following setup.
 
 ## Personal virtual key
