@@ -61,9 +61,9 @@ release tag documented in that release. Install the verified local archive.
 Keep the expected identity anchored in your trusted release policy; do not
 accept any identity presented by a downloaded receipt.
 
-For example, the signed `0.2.1` release installs EKS session computers with:
+For example, the signed `0.3.0` release installs EKS session computers with:
 
-    helm install product-dev ./verified/moyai-0.2.1.tgz \
+    helm install product-dev ./verified/moyai-0.3.0.tgz \
       --namespace moyai-product-dev -f product-dev.yaml \
       -f ./verified/eks-values.yaml
 
@@ -71,9 +71,9 @@ The preset is `moyai/files/eks-values.yaml` inside the signed chart. It enables
 Kubernetes computers and pins the application and workspace images by digest;
 apply it last. A standalone values attachment or checksum alone does not
 establish its authenticity. Keep installation-specific destinations and Secret
-references in `product-dev.yaml`. For Lambda session computers, use the
-[Lambda overlay](docs/lambda-guest.md) with a verified release containing it;
-the `0.2.1` archive predates that overlay.
+references in `product-dev.yaml`. The [Lambda overlay](docs/lambda-guest.md)
+and [high availability](docs/high-availability.md) need `0.3.0` or later;
+the `0.2.1` archive predates both.
 
 A release chart pins the image digest built from the same revision. For a source
 checkout, build/push its Docker image and explicitly set image.digest. An older
