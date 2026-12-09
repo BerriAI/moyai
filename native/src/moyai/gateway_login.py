@@ -157,10 +157,16 @@ async def _grant(database: Database, saved: dict[str, Any], grant: dict[str, str
     for name in ("access_token", "refresh_token", "user_id"):
         if not isinstance(issued.get(name), str) or not issued[name]:
             raise ValueError("The gateway returned an incomplete credential.")
+    # A gateway that states the person's name or email is how they are shown here; an older one leaves their ID.
+    name = next((
+        " ".join(issued[field].split()) for field in ("user_alias", "user_email")
+        if isinstance(issued.get(field), str) and issued[field].strip()
+    ), issued["user_id"])
     return {
         **saved, "access_token": issued["access_token"], "refresh_token": issued["refresh_token"],
         "bound": issued.get("token_type") == "DPoP", "expires_at": int(time.time()) + int(issued["expires_in"]),
         "user_id": issued["user_id"], "team_id": issued.get("team_id"), "user_role": issued.get("user_role"),
+        "name": name,
     }
 
 
@@ -350,7 +356,7 @@ def routes(runtime: Runtime, *, enabled: bool) -> APIRouter:
             return finished("/?signin=failed")
         if len(saved["user_id"]) > 255:
             return finished("/?signin=failed")  # A product account ID is never shortened.
-        identity = {"issuer": saved["issuer"], "sub": saved["user_id"], "name": saved["user_id"][:160]}
+        identity = {"issuer": saved["issuer"], "sub": saved["user_id"], "name": saved["name"][:160]}
         # A gateway that states the person's role decides it at every sign-in; an older one leaves it to Moyai.
         role = saved["user_role"] and ("admin" if saved["user_role"] == "proxy_admin" else "member")
         try:

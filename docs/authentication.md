@@ -26,9 +26,11 @@ not applied that offline migration cannot add them yet.
 
 `MOYAI_GATEWAY_LOGIN=true` adds **Login via LiteLLM Gateway** to the sign-in page. A
 person signs in on the gateway at `LITELLM_API_BASE`, picks a team, and returns as a
-Moyai member named after their gateway user. Their model calls then run as that
-user and team, so the gateway's own model access, budgets and rate limits apply to
-them. People who sign in another way keep using `LITELLM_API_KEY`.
+Moyai member shown under the name the gateway holds for them: their user alias, else
+their email, else their user ID. An older gateway states only the ID. The gateway does
+not verify the alias or the email, so Moyai uses them as a display name only: sharing a
+chat by email does not find these accounts. Their model calls then run as that user and
+team, so the gateway's own model access, budgets and rate limits apply to them. People who sign in another way keep using `LITELLM_API_KEY`.
 
 Their model list follows the gateway too. The picker offers the models LiteLLM lets
 that user and team call. Moyai keeps the list with their sign-in, asks the gateway

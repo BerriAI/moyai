@@ -191,6 +191,22 @@ async def test_a_gateway_that_states_the_persons_role_decides_it_at_every_sign_i
     ]
 
 
+async def test_the_person_is_shown_under_the_name_or_email_the_gateway_states(product):
+    _, gateway, browser = product
+
+    async def shown(**profile: str | None) -> dict:
+        gateway.profile = profile
+        async with browser() as alice:
+            await sign_in(alice, gateway)
+            return (await alice.get("/api/me")).json()["user"]
+
+    assert await shown(user_alias=" Alice\nLiddell ", user_email="alice@example.com") == {
+        "id": ACCOUNT, "name": "Alice Liddell", "role": "member", "individual": True,
+    }
+    assert (await shown(user_alias=" ", user_email="alice@example.com"))["name"] == "alice@example.com"
+    assert (await shown(user_alias=None, user_email=None))["name"] == "alice"
+
+
 async def test_delegated_login_is_bound_to_the_current_team_and_ends_at_logout(product):
     from moyai.gateway_login import authorize_request
 
