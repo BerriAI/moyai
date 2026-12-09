@@ -428,7 +428,10 @@ inheriting files from an account that is no longer selected.
 - Linear and Notion have no built-in account: the gateway's MCP servers provide them.
 - Personal Slack tools require a user token, not a bot token.
 
-To add a remote MCP connection, an administrator opens **Settings → Admin
+In a deployment where people sign in through the LiteLLM Gateway, MCP servers
+come only from that gateway and Settings adds none; see
+[Personal LiteLLM gateways](litellm-gateway.md). Elsewhere, to add a remote MCP
+connection, an administrator opens **Settings → Admin
 settings → Add MCP connection**. Enter a name and a Streamable HTTP server
 URL such as `https://gateway.example.com/mcp`. Leave **Bearer token** blank for
 an unauthenticated server, or enter its bearer token. Interactive OAuth, local

@@ -480,7 +480,7 @@ test('A member sees the MCP servers of their gateway on Connections, read only',
   const page=await open(t,'connections',390);
   const section=page.getByRole('region',{name:'MCP servers',exact:true}),retry=page.getByRole('button',{name:'Retry',exact:true});
   await page.getByRole('alert').filter({hasText:'Your MCP servers could not be loaded.'}).waitFor();
-  await page.getByRole('region',{name:'Your apps',exact:true}).getByRole('heading',{name:'Notion',exact:true}).waitFor();
+  await page.getByRole('region',{name:'Your apps',exact:true}).getByRole('heading',{name:'GitHub',exact:true}).waitFor();
   fixture.state.connectionsError=false;await retry.click();
   assert.match(await section.getByRole('alert').innerText(),/MCP servers from LiteLLM Gateway could not be loaded/);
   fixture.state.connectionCheckError='';await retry.click();
@@ -494,7 +494,7 @@ test('A member sees the MCP servers of their gateway on Connections, read only',
   assert.equal(await page.locator('.ns-content').evaluate(el=>el.scrollWidth<=el.clientWidth),true);
   assert.deepEqual(serverChecks(),Array(2).fill(`/api/connections/${login.id}/check`));
 });
-test('Where people sign in through the gateway, Admin settings sets up no gateway and an administrator reads its MCP servers on Connections',async t=>{
+test('Where people sign in through the gateway, Admin settings sets up no gateway or MCP connection and an administrator reads its MCP servers on Connections',async t=>{
   fixture.reset();
   const login=gatewayConnection({name:'LiteLLM Gateway'});login.policy.gateway_login=true;delete login.policy.gateway_discovery;
   fixture.state.connections=[login,mcpConnection({id:'own-mcp'})];
@@ -504,11 +504,13 @@ test('Where people sign in through the gateway, Admin settings sets up no gatewa
   await page.getByRole('region',{name:'LiteLLM gateways',exact:true}).getByRole('button',{name:'Connect LiteLLM Gateway',exact:true}).waitFor();
   assert.deepEqual(await servers.locator('.ns-record h2').allInnerTexts(),['LiteLLM Gateway','Research gateway']);
 
-  fixture.state.gatewaySignIn=true;await page.reload();
   await servers.getByRole('button',{name:'Add MCP connection',exact:true}).waitFor();
-  assert.deepEqual(await servers.locator('.ns-record h2').allInnerTexts(),['Research gateway']);
-  assert.equal(await page.getByRole('region',{name:'LiteLLM gateways',exact:true}).count(),0);
-  assert.equal(await page.getByText(/Connect LiteLLM Gateway|Manage the gateway under LiteLLM gateways/).count(),0);
+  fixture.state.gatewaySignIn=true;
+  await Promise.all([page.waitForResponse(response=>response.url().endsWith('/api/auth/config')),page.reload()]);
+  await page.getByRole('region',{name:'Organization connections',exact:true}).waitFor();
+  await page.waitForFunction(()=>!document.querySelector('.ns-content [role=status]'));
+  assert.equal(await page.getByRole('region',{name:/LiteLLM gateways|MCP connections/}).count(),0);
+  assert.equal(await page.getByText(/Connect LiteLLM Gateway|Add MCP connection|Research gateway/).count(),0);
 
   await page.goto(fixture.base+'/#settings/connections');
   const given=page.getByRole('region',{name:'MCP servers',exact:true});

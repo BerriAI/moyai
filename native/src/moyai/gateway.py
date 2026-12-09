@@ -162,10 +162,10 @@ async def gateway_rows(database: Database, actor_id: str, *, shared: bool = Fals
     if shared:
         return []
     async with database.sessions() as db:
-        return list(await db.scalars(select(Connection).where(
+        return [row for row in await db.scalars(select(Connection).where(
             Connection.owner_id == actor_id, Connection.shared.is_(False),
             Connection.kind == "litellm", Connection.enabled.is_(True),
-        ).order_by(Connection.id)))
+        ).order_by(Connection.id)) if not database.outside_sign_in(row)]
 
 
 def gateway_client(database: Database, grant: Grant, authorize=None, *, actor_id: str | None = None) -> GatewayClient:

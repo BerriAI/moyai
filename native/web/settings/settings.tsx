@@ -789,20 +789,21 @@ function GatewayServerRows({ connection }: { connection: Connection }) {
 }
 function GatewayConnections({ user }: { user: SettingsUser }) {
   const { automations } = useWorkspaceFeatures()
-  // Where people sign in through the gateway it is the workspace's one gateway: nothing of it is set up here,
-  // and Connections lists what it gives each person.
+  // Where people sign in through the gateway it is the workspace's one gateway and the one source of MCP servers:
+  // nothing is set up here, and Connections lists what it gives each person.
   const auth = useResource("/auth/config", loadAuthConfig)
   if (!auth.data) return <LoadState resource={auth}>{() => null}</LoadState>
+  if (auth.data.gateway_enabled) return null
   return <>
-    {!auth.data.gateway_enabled && <section className="ns-mcp-connections" aria-label="LiteLLM gateways">
+    <section className="ns-mcp-connections" aria-label="LiteLLM gateways">
       <h2>LiteLLM gateways</h2>
       <p className="ns-help">Use your Gateway login in private chats, or connect a personal key for Skills Hub and MCP tools.</p>
       <ConnectionsPage user={user} kind="litellm" dotAttention={automations} />
-    </section>}
+    </section>
     <section className="ns-mcp-connections" aria-label="MCP connections">
       <h2>MCP connections</h2>
       <p className="ns-help">Connect a remote MCP server or gateway. Personal connections work in private chats; administrators can share their connections with the workspace.</p>
-      <ConnectionsPage user={user} kind="mcp" dotAttention={automations} gateways={!auth.data.gateway_enabled} />
+      <ConnectionsPage user={user} kind="mcp" dotAttention={automations} />
     </section>
   </>
 }
@@ -1115,7 +1116,7 @@ function ConnectionCheckDialog({ connection, onClose }: { connection: Connection
   </DialogContent></Dialog>
 }
 
-function ConnectionsPage({ user, kind, dotAttention = false, gateways = true }: { user: SettingsUser; kind: ConnectionInputWritable["kind"]; dotAttention?: boolean; gateways?: boolean }) {
+function ConnectionsPage({ user, kind, dotAttention = false }: { user: SettingsUser; kind: ConnectionInputWritable["kind"]; dotAttention?: boolean }) {
   const [accessVersion, setAccessVersion] = useState(0)
   const resource = useResource(`/connections:${user.id}:${user.role}:${user.individual}:${accessVersion}`, loadConnections)
   const [search, setSearch] = useState("")
@@ -1140,7 +1141,7 @@ function ConnectionsPage({ user, kind, dotAttention = false, gateways = true }: 
   const connectionBody = (row: Connection) => connectionInput({ name: row.name, kind: row.kind, credential: "", url: row.policy.gateway?.url ?? row.policy.mcp?.url ?? "", shared: row.shared, read_only: row.read_only, enabled: row.enabled, gateway_skills: row.policy.gateway?.skills ?? true, gateway_mcp: row.policy.gateway?.mcp ?? true }, row.policy, row)
   return <LoadState resource={resource}>{data => {
     // The MCP list also shows each gateway that serves MCP tools, beside the servers added by hand.
-    const rows = data.filter(row => !row.policy.oauth && (row.kind === kind || mcpOnly && gateways && row.kind === "litellm" && row.enabled && row.policy.gateway?.mcp) && contains(search, row.name, row.kind, row.policy.mcp?.url, row.policy.gateway?.url))
+    const rows = data.filter(row => !row.policy.oauth && (row.kind === kind || mcpOnly && row.kind === "litellm" && row.enabled && row.policy.gateway?.mcp) && contains(search, row.name, row.kind, row.policy.mcp?.url, row.policy.gateway?.url))
     return <><p className="ns-muted">Choose default connections in <a className="ns-link" href="#settings/general">General preferences</a>.</p>
       {user.individual === false && <p className="ns-help">Sign in with your individual work account to add or edit connections.</p>}
       <Toolbar search={search} setSearch={setSearch} count={rows.length} resource={resource}

@@ -437,12 +437,13 @@ async def test_a_gateway_sign_in_lists_its_mcp_tools_in_settings(product, monkey
     assert calls == [("GET", "/mcp-rest/tools/list")]
 
 
-async def test_a_gateway_is_connected_by_key_only_where_people_do_not_sign_in_through_the_gateway(product, monkeypatch):
+async def test_the_gateway_people_sign_in_through_is_the_only_gateway_and_the_only_source_of_mcp_servers(product, monkeypatch):
     from contextlib import asynccontextmanager
     from types import SimpleNamespace
 
-    from moyai.gateway import GatewayClient
+    from moyai.gateway import GatewayClient, gateway_rows
     from moyai.gateway_config import GatewayCapability, GatewayDiscovery
+    from moyai.models import Connection
 
     runtime, gateway, browser = product
     listed = []
@@ -464,49 +465,66 @@ async def test_a_gateway_is_connected_by_key_only_where_people_do_not_sign_in_th
         "name": "Key gateway", "kind": "litellm", "credential": "sk-personal", "read_only": False,
         "policy": {"gateway": {"url": "https://keys.example.com/v1", "skills": False}},
     }
-    secret, own = "a first private password", {}
-    async with browser() as admin:
-        await administrator(admin)
-        for name, role in (("bob", "member"), ("carol", "admin")):
-            created = await admin.post("/api/settings/users", json={
-                "username": name, "display_name": name, "password": secret, "role": role,
-            })
-            assert created.status_code == 201, created.text
+    by_address = {"name": "By address", "kind": "mcp", "credential": "", "policy": {"mcp": {"url": "https://mcp.example.com/mcp"}}}
 
-    # A deployment where nobody signs in through the gateway: each person, a member too, adds their own by key.
-    runtime.settings.gateway_login = False
+    async def usable(owner: str, connection: str) -> bool:
+        async with runtime.database.sessions() as db:
+            try:
+                return [grant.id for grant in await runtime.database.native_grants(db, owner, [connection])] == [connection]
+            except HTTPException as refused:
+                assert (refused.status_code, refused.detail) == (403, "A selected connection is no longer available.")
+                return False
+
+    # A deployment where nobody signs in through the gateway: a person adds a gateway by key and an MCP server by address.
+    runtime.product.settings.moyai_gateway_login = runtime.settings.gateway_login = False
     by_key = httpx.ASGITransport(app=create_app(runtime, run_dispatcher=False))
-    for name in ("bob", "carol"):
-        async with httpx.AsyncClient(transport=by_key, base_url=MOYAI, headers={"Origin": MOYAI}) as person:
-            await administrator(person, username=name, password=secret)
-            created = await person.post("/api/connections", json=key_gateway)
+    async with httpx.AsyncClient(transport=by_key, base_url=MOYAI, headers={"Origin": MOYAI}) as person:
+        await administrator(person)
+        owner, made = (await person.get("/api/me")).json()["user"]["id"], {}
+        for body in (key_gateway, by_address, {**by_address, "name": "Shared", "shared": True}):
+            created = await person.post("/api/connections", json=body)
             assert created.status_code == 200, created.text
-            own[name] = f"/api/connections/{created.json()['id']}"
-            checked = await person.post(own[name] + "/check")
-            assert (await person.put(own[name], json={**key_gateway, "name": "Renamed"})).status_code == 200
+            made[body["name"]] = created.json()["id"]
+        checked = await person.post(f"/api/connections/{made['Key gateway']}/check")
+        assert (await person.put(f"/api/connections/{made['Key gateway']}", json={**key_gateway, "name": "Renamed"})).status_code == 200
+        assert sorted(row["name"] for row in (await person.get("/api/connections")).json()) == ["By address", "Renamed", "Shared"]
     assert checked.status_code == 200, checked.text
-    assert listed == [("https://keys.example.com/mcp", "sk-personal")] * 2
+    assert listed == [("https://keys.example.com/mcp", "sk-personal")]
     assert "sk-personal" not in checked.text
     assert [(tool["name"], tool["server"]) for tool in checked.json()["tools"]] == [("search_issues", None)]
+    assert [await usable(owner, connection) for connection in made.values()] == [True, True, True]
+    assert [row.id for row in await gateway_rows(runtime.database, owner)] == [made["Key gateway"]]
 
-    # Where people do, that gateway is the workspace's only one: nobody adds or changes another, an administrator
-    # included, and signing in still makes the person's own connection to it.
-    runtime.settings.gateway_login = True
-    refusals = []
-    for name in ("bob", "carol"):
-        async with browser() as person:
-            await administrator(person, username=name, password=secret)
-            refusals += [await person.post("/api/connections", json=key_gateway), await person.put(own[name], json=key_gateway)]
-            assert [row["name"] for row in (await person.get("/api/connections")).json()] == ["Renamed"]
+    # Where people do, that sign-in is the only gateway and the only source of MCP servers. What was added before,
+    # their own or shared with them, is set aside, and nobody adds or changes anything, an administrator included.
+    runtime.product.settings.moyai_gateway_login = runtime.settings.gateway_login = True
     gateway.user_role = "proxy_admin"
     async with browser() as alice:
         await sign_in(alice, gateway)
         alice.headers["X-CSRF-Token"] = (await alice.get("/api/me")).json()["csrf"]
-        refusals.append(await alice.post("/api/connections", json=key_gateway))
+        async with runtime.database.sessions.begin() as db:
+            for name in ("Key gateway", "By address"):
+                (await db.get(Connection, made[name])).owner_id = ACCOUNT
         signed_in, = (await alice.get("/api/connections")).json()
-        refusals.append(await alice.put(f"/api/connections/{signed_in['id']}", json={**key_gateway, "name": "Mine"}))
+        refusals = [
+            await alice.post("/api/connections", json=key_gateway), await alice.post("/api/connections", json=by_address),
+            await alice.put(f"/api/connections/{made['Key gateway']}", json=key_gateway),
+            await alice.put(f"/api/connections/{made['By address']}", json=by_address),
+            await alice.put(f"/api/connections/{signed_in['id']}", json={**key_gateway, "name": "Mine"}),
+        ]
     assert signed_in["name"] == "LiteLLM Gateway" and signed_in["policy"]["gateway_login"]
-    one = "This workspace uses the one LiteLLM Gateway people sign in through. No other can be connected or changed."
-    assert [(refused.status_code, refused.json()["detail"]) for refused in refusals] == [(403, one)] * 5 + [
+    one = (
+        "This workspace uses the one LiteLLM Gateway people sign in through. "
+        "Its MCP servers are added on the gateway; nothing is connected or changed here."
+    )
+    assert [(refused.status_code, refused.json()["detail"]) for refused in refusals] == [(403, one)] * 4 + [
         (409, "Manage this connection by signing in or out of LiteLLM Gateway."),
     ]
+    assert [await usable(ACCOUNT, connection) for connection in (*made.values(), signed_in["id"])] == [False, False, False, True]
+    assert [row.id for row in await gateway_rows(runtime.database, ACCOUNT)] == [signed_in["id"]]
+
+    # Nothing was removed: a deployment that stops signing people in through the gateway has them back.
+    runtime.product.settings.moyai_gateway_login = False
+    assert [await usable(ACCOUNT, connection) for connection in made.values()] == [True, True, True]
+    assert made["Key gateway"] in [row.id for row in await gateway_rows(runtime.database, ACCOUNT)]
+

@@ -185,7 +185,7 @@ def create_app(runtime: Runtime, *, run_dispatcher: bool = True) -> FastAPI:
     session_cookie = cookie_name(COOKIE, runtime.settings.public_url)
     session_reads = SessionReads(runtime)
     gateway_sign_in = runtime.settings.gateway_login and not runtime.product.settings.cloudflare_access_login
-    one_gateway = "This workspace uses the one LiteLLM Gateway people sign in through. No other can be connected or changed."
+    one_gateway = "This workspace uses the one LiteLLM Gateway people sign in through. Its MCP servers are added on the gateway; nothing is connected or changed here."
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -1014,7 +1014,8 @@ def create_app(runtime: Runtime, *, run_dispatcher: bool = True) -> FastAPI:
             query = query.where(native_connections())
             rows = await db.scalars(query.order_by(Connection.id))
             result = canonical + [
-                ConnectionView.model_validate(connection_view(row)) for row in rows if not shared or row.shared or (personal_mcp and row.kind == "mcp")
+                ConnectionView.model_validate(connection_view(row)) for row in rows
+                if (not shared or row.shared or (personal_mcp and row.kind == "mcp")) and not runtime.database.outside_sign_in(row)
             ]
             from .connection_attention import view as attention_view
             from .contracts import Grant
@@ -1039,7 +1040,7 @@ def create_app(runtime: Runtime, *, run_dispatcher: bool = True) -> FastAPI:
 
         if body.shared and user.role != "admin":
             raise HTTPException(403, "Only administrators can publish a shared connection.")
-        if body.kind == "litellm" and gateway_sign_in:
+        if gateway_sign_in:
             raise HTTPException(403, one_gateway)
         if body.shared and body.policy.use_proactively:
             raise HTTPException(422, "Proactive checks require a private personal account.")
@@ -1104,7 +1105,7 @@ def create_app(runtime: Runtime, *, run_dispatcher: bool = True) -> FastAPI:
                 raise HTTPException(422, "Create a new connection to change its service.")
             if (row.shared or body.shared) and user.role != "admin":
                 raise HTTPException(403, "Only administrators can change a shared connection.")
-            if row.kind == "litellm" and gateway_sign_in:
+            if gateway_sign_in:
                 raise HTTPException(403, one_gateway)
         if "use_proactively" not in body.policy.model_fields_set:
             body.policy.use_proactively = previous.use_proactively

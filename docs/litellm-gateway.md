@@ -2,7 +2,9 @@
 
 With **Login via LiteLLM Gateway**, the Gateway asks which team to use when you belong to several. Moyai connects that team automatically in private web chats, with the MCP tools, skills, and A2A agents the Gateway already grants you and that team. Search for an MCP tool by name, choose a skill in the `/` picker, or ask Moyai to list or message an A2A agent. Moyai asks for approval before calling a delegated MCP tool, sending an agent a message, or uploading a new skill. The Gateway decides whether an upload is published or submitted for review. The Gateway checks resource access when you use it, including changes made after sign-in. Signing out ends the connection. Sign in again to select another team.
 
-**Settings > Connections** lists the MCP servers your gateway connection gives you, with each server's tools. The list is read only, for administrators too. That Gateway is the workspace's only one: nobody connects another or changes it in Settings.
+**Settings > Connections** lists the MCP servers your gateway connection gives you, with each server's tools. The list is read only, for administrators too. That Gateway is the workspace's only one and the only source of MCP servers: nobody connects another gateway or an MCP server by address, and nothing is changed in Settings. Add or remove an MCP server on the Gateway.
+
+A gateway connected by key or an MCP server connected by address before the deployment turned Gateway sign-in on is set aside while sign-in is on: it is not listed and no chat, automation or bot can use it. Nothing is deleted, and a deployment that turns Gateway sign-in off has them back.
 
 In a deployment without Gateway sign-in, a personal virtual key supports the following setup.
 
