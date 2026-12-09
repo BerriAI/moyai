@@ -74,17 +74,42 @@ async def test_cli_turn_takes_messages_sent_mid_turn_and_the_rest_run_as_the_nex
     assert (late.status, late.parent_turn) == ("queued", None)
 
 
-async def test_message_a_failed_cli_turn_never_took_goes_back_to_the_worker_to_run_next(admitted_product):
+@pytest.mark.parametrize("harness", ["codex", None])
+async def test_failed_turn_ends_the_message_it_took_and_hands_on_the_one_it_did_not(admitted_product, harness):
+    database, actor = admitted_product.database, admitted_product.actor
+    session = await database.create_session(actor, NewSession(harness=harness))
+    turn = await database.admission.submit(actor, session.id, NewMessage(prompt="Fix it.", request_key=str(uuid4())))
+    assert (await database.claim_next()).id == turn.id
+    await database.admission.prepare(turn.id)
+    taken, late = [await database.admission.submit(
+        actor, session.id, NewMessage(prompt=prompt, request_key=str(uuid4()), mode="asap"),
+    ) for prompt in ("Use tabs.", "And spaces.")]
+    await database.steering_receipt(taken.id, turn.id)
+
+    await database.fail(turn.id, "The turn ended without an answer.")
+
+    (child, parent), = await database.pending_steering()
+    assert (child.id, child.status, parent.id, parent.status) == (late.id, "steering", turn.id, "failed")
+    async with database.sessions() as db:
+        taken = await db.get(Turn, taken.id)
+    # Left as taken, it would keep the chat busy for a goal or a delegated task until Stop.
+    assert taken.status == "included" and taken.finished_at
+
+
+async def test_turn_whose_answer_is_refused_ends_the_message_it_took(admitted_product):
     database, actor = admitted_product.database, admitted_product.actor
     session = await database.create_session(actor, NewSession(harness="codex"))
     turn = await database.admission.submit(actor, session.id, NewMessage(prompt="Fix it.", request_key=str(uuid4())))
     assert (await database.claim_next()).id == turn.id
     await database.admission.prepare(turn.id)
-    late = await database.admission.submit(
+    taken = await database.admission.submit(
         actor, session.id, NewMessage(prompt="Use tabs.", request_key=str(uuid4()), mode="asap"),
     )
+    await database.steering_receipt(taken.id, turn.id)
 
-    await database.fail(turn.id, "The coding CLI ended without an answer.")
+    # What the workflow does when the answer may no longer be published; nobody pressed Stop.
+    await database.stopped(turn.id)
 
-    (child, parent), = await database.pending_steering()
-    assert (child.id, child.status, parent.id, parent.status) == (late.id, "steering", turn.id, "failed")
+    async with database.sessions() as db:
+        turn, taken = await db.get(Turn, turn.id), await db.get(Turn, taken.id)
+    assert (turn.status, taken.status, bool(taken.finished_at)) == ("stopped", "stopped", True)

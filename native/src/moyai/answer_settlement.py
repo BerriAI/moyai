@@ -462,6 +462,10 @@ class AnswerSettlement:
             turn.status = "failed"
             turn.error = message
             turn.finished_at = now()
+            # A message the turn had taken ends with it. One it had not taken stays for the worker to run next.
+            await db.execute(update(Turn).where(
+                Turn.parent_turn == turn.id, Turn.status == "accepted",
+            ).values(status="included", finished_at=turn.finished_at))
             details = safe_failure_metadata(diagnostics)
             identity = f"failure-diagnostics:{turn.id}"
             if details and not await db.scalar(select(Event.id).where(Event.identity == identity)):
@@ -509,6 +513,10 @@ class AnswerSettlement:
                     await self.database.dots.saved_checkpoint(db, prepared.scope)
             turn.status = "stopped"
             turn.finished_at = now()
+            # Stop ends the messages a turn had taken itself. A turn whose answer was refused ends here without a Stop.
+            await db.execute(update(Turn).where(
+                Turn.parent_turn == turn.id, Turn.status == "accepted",
+            ).values(status="stopped", finished_at=turn.finished_at))
             session.active_turn = None
             session.status = "stopped"
             session.updated_at = turn.finished_at or now()

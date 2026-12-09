@@ -64,6 +64,8 @@ it reaches the model is that CLI's logic, the same as in its terminal.
    answer, the CLI answers it next and the turn lasts until it has.
 4. A message the CLI did not take, because its turn had ended, stays saved and runs as
    the next turn.
+5. If the turn fails, a message it had taken ends with it and does not run again. One it
+   had not taken runs as the next turn.
 
 A message does not interrupt a command the CLI is running; the CLI reads it when the
 command returns. Stop does interrupt.
