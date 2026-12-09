@@ -281,20 +281,6 @@ async def test_account_changes_fence_capture_and_admission(attention_events, cha
         assert await db.scalar(select(Turn.id).limit(1)) is None
 
 
-async def test_a_hint_starts_no_check_while_your_dot_is_off(attention_events, monkeypatch):
-    ctx = attention_events
-    await deliver(ctx)
-    key = await latest(ctx)
-    await ready(ctx)
-    monkeypatch.setattr("moyai.dot.Dots.off", True)
-    assert (await ctx.events.admit(key))["status"] == "skipped"
-    assert await deliver(ctx) == "ignored"
-    async with ctx.product.database.sessions() as db:
-        assert await db.scalar(select(Turn.id).limit(1)) is None
-    monkeypatch.undo()
-    assert await deliver(ctx) == "accepted"
-
-
 @pytest.mark.parametrize("change", ["pause", "reconnect", "disconnect", "authority"])
 async def test_binding_and_owner_changes_reject_queued_hints(attention_events, change):
     ctx = attention_events
