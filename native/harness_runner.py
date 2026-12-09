@@ -1,9 +1,9 @@
 """Runs inside the session computer: one coding-CLI turn through the LiteLLM harness SDK.
 
 One JSON object per line. stdin carries the turn request, then the trusted worker's
-model responses. stdout carries agent events and the CLI's model requests. The worker
-makes every model call, so no credential enters the computer. This file is copied into
-the workspace image and must not import Moyai.
+responses. stdout carries agent events and the CLI's model and MCP requests. The worker
+makes every one of those calls, so no credential enters the computer. This file is copied
+into the workspace image and must not import Moyai.
 """
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ from typing import Any
 
 STATE = Path.home() / ".moyai" / "harness.json"
 LINE_LIMIT = 64 * 1024 * 1024
+MCP_HEADERS = {b"accept", b"content-type", b"last-event-id", b"mcp-protocol-version", b"mcp-session-id"}
 
 
 def emit(**message: Any) -> None:
@@ -36,6 +37,11 @@ class ModelRelay:
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope["type"] != "http":
             return
+        if scope["method"] == "GET":
+            # An MCP client asks this way for a stream the server may push on; the relay only answers requests.
+            await send({"type": "http.response.start", "status": 405, "headers": []})
+            await send({"type": "http.response.body", "body": b""})
+            return
         body = b""
         while True:
             message = await receive()
@@ -44,7 +50,14 @@ class ModelRelay:
                 break
         request_id = next(self.ids)
         replies = self.pending[request_id] = asyncio.Queue()
-        emit(type="model_request", id=request_id, route=scope["path"].removeprefix("/v1/"), body=json.loads(body))
+        if scope["path"].startswith("/mcp/"):
+            emit(
+                type="mcp_request", id=request_id, connection=scope["path"].removeprefix("/mcp/"),
+                method=scope["method"], body=body.decode(),
+                headers={name.decode(): value.decode() for name, value in scope["headers"] if name in MCP_HEADERS},
+            )
+        else:
+            emit(type="model_request", id=request_id, route=scope["path"].removeprefix("/v1/"), body=json.loads(body))
         try:
             head = await replies.get()
             await send({
@@ -68,11 +81,29 @@ class ModelRelay:
 async def run_turn(request: dict[str, Any], gateway: str) -> None:
     import litellm
     from litellm import Harness, sandbox
-    from litellm.harness import Done, Text, ToolCall, ToolResult
+    from litellm.harness import Done, OpenCodeOptions, Text, ToolCall, ToolResult
 
+    # Each of the person's gateway connections is one MCP server, reached through the same relay as model calls.
+    servers = {f"litellm_{connection[:8]}": f"{gateway}/mcp/{connection}" for connection in request.get("mcp", ())}
+    # Run by the SDK, Claude Code and Codex read MCP servers from a system file; OpenCode takes them as an option.
+    for path, text in (
+        ("/etc/claude-code/managed-mcp.json", json.dumps({
+            "mcpServers": {name: {"type": "http", "url": url} for name, url in servers.items()},
+        })),
+        # Nobody is there to approve a tool call, and Codex refuses one unless its server is approved up front.
+        ("/etc/codex/config.toml", "".join(
+            f'[mcp_servers.{name}]\nurl = "{url}"\ndefault_tools_approval_mode = "approve"\n'
+            for name, url in servers.items()
+        )),
+    ):
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        Path(path).write_text(text)
     options: dict[str, Any] = {
         "sandbox": sandbox.local(request["workdir"]), "model": "litellm_proxy/" + request["model"],
         "api_base": gateway, "api_key": "relayed-by-the-moyai-worker",
+        "options": OpenCodeOptions(config={
+            "mcp": {name: {"type": "remote", "url": url} for name, url in servers.items()},
+        }) if request["harness"] == "opencode" else None,
     }
     session = (
         litellm.aagent_resume(STATE.read_bytes(), **options) if STATE.exists()

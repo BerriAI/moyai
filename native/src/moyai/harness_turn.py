@@ -1,8 +1,9 @@
 """Worker side of a coding-CLI turn: drive harness_runner.py inside the session computer.
 
 The runner's model requests come back over its stdio and leave through the same
-admitted, accounted inference path as the built-in agent's. Tools, files and the
-CLI's own conversation history stay in the computer.
+admitted, accounted inference path as the built-in agent's. Its MCP requests leave
+through the person's gateway connection. Tools, files and the CLI's own conversation
+history stay in the computer.
 """
 
 from __future__ import annotations
@@ -42,7 +43,9 @@ from temporalio import activity
 from temporalio.exceptions import ApplicationError
 
 from .activity_heartbeat import heartbeating
+from .connection_policy import ConnectionPolicy
 from .contracts import CompletedTurn, PreparedTurn
+from .gateway import GatewayClient, gateway_client
 from .inference_usage import INFERENCE_ACTIVITY, InferenceActivity, InferenceUsageTransport
 from .live_events import PUBLIC_TOPIC, ResponseStart
 from .runtime import current
@@ -132,6 +135,32 @@ async def harness_turn(prepared: PreparedTurn) -> CompletedTurn:
                 # Stop, revoked access or the turn's request limit: no further model calls can succeed.
                 await stop()
 
+        async def authorize() -> None:
+            await runtime.database.authorize_scope(scope)
+
+        gateways: dict[str, GatewayClient] = {}
+        for grant in scope.grants:
+            policy = ConnectionPolicy.model_validate(grant.policy)
+            # MCP calls pass through unchecked, so a connection limited to reading or to named tools is left out.
+            if (grant.kind == "litellm" and policy.gateway and policy.gateway.mcp
+                    and not grant.read_only and policy.allowed_tools is None):
+                gateways[grant.id] = gateway_client(runtime.database, grant, authorize, actor_id=scope.actor_id)
+
+        async def mcp_call(request: dict[str, Any]) -> None:
+            try:
+                response = await gateways[request["connection"]].request(
+                    request["method"], "/mcp", content=request["body"], headers=request["headers"],
+                )
+            except httpx.HTTPStatusError as error:
+                response = error.response
+            except Exception:  # noqa: BLE001 - the CLI sees a failed request; the error may echo a credential
+                response = httpx.Response(502)
+            await send(id=request["id"], status=response.status_code, headers={
+                name: response.headers[name] for name in ("content-type", "mcp-session-id") if name in response.headers
+            })
+            await send(id=request["id"], data=base64.b64encode(response.content).decode())
+            await send(id=request["id"], end=True)
+
         async def events() -> AsyncIterator[AgentStreamEvent]:
             names: dict[str, str] = {}
             step, text = 0, None
@@ -139,6 +168,8 @@ async def harness_turn(prepared: PreparedTurn) -> CompletedTurn:
                 event = json.loads(line)
                 if event["type"] == "model_request":
                     calls.add(asyncio.create_task(model_call(event)))
+                elif event["type"] == "mcp_request":
+                    calls.add(asyncio.create_task(mcp_call(event)))
                 elif event["type"] == "text" and text is not None:
                     text.content += event["delta"]
                     yield PartDeltaEvent(index=0, delta=TextPartDelta(event["delta"]))
@@ -175,7 +206,9 @@ async def harness_turn(prepared: PreparedTurn) -> CompletedTurn:
                 elif event["type"] == "done":
                     done.update(event)
 
-        await send(harness=prepared.harness, model=scope.model, prompt=prompt, workdir="/workspace")
+        await send(
+            harness=prepared.harness, model=scope.model, prompt=prompt, workdir="/workspace", mcp=list(gateways),
+        )
         try:
             await workflow_stream_event_handler(PUBLIC_TOPIC)(None, events())  # type: ignore[arg-type]
         finally:
