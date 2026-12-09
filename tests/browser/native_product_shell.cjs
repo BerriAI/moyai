@@ -1224,21 +1224,20 @@ test('home draft survives model and privacy changes before sending',async t=>{
   assert.equal(state.requests.find(row=>row.method==='POST'&&row.path==='/api/sessions').body.visibility,'private');
 });
 
-test('a new chat runs on the coding CLI that matches its model unless the person picks an agent',async t=>{
+for(const [pick,harness] of [['Moyai',null],['Claude Code','claude_code']])test(`a new chat runs on the built-in agent unless the person picks a coding CLI (${pick})`,async t=>{
   reset({status:'idle',models:['openai/gpt-test','anthropic/claude-test','fireworks_ai/glm-test'],defaultModel:'openai/gpt-test',harnesses:['codex','claude_code','opencode']});
   const page=await pageFor(t,'');
   const agent=page.getByRole('combobox',{name:'Agent',exact:true}),model=page.getByRole('combobox',{name:'Model',exact:true});
   const choose=async(picker,name)=>{await picker.click();await page.getByRole('option',{name,exact:true}).click();};
-  assert.equal(await agent.innerText(),'Codex');
-  await choose(model,'anthropic/claude-test');assert.equal(await agent.innerText(),'Claude Code');
-  await choose(model,'fireworks_ai/glm-test');assert.equal(await agent.innerText(),'OpenCode');
-  await choose(agent,'Moyai');assert.equal(await agent.innerText(),'Moyai');
-  await choose(model,'anthropic/claude-test');assert.equal(await agent.innerText(),'Claude Code');
+  assert.equal(await agent.innerText(),'Moyai');
+  await choose(model,'anthropic/claude-test');assert.equal(await agent.innerText(),'Moyai');
+  if(harness)await choose(agent,pick);
+  await choose(model,'fireworks_ai/glm-test');assert.equal(await agent.innerText(),pick);
   await page.getByRole('textbox',{name:'Message Moyai'}).fill('Fix the build.');
   await page.getByRole('button',{name:'Send message',exact:true}).click();
   await waitFor(()=>state.requests.some(req=>req.path==='/api/sessions'&&req.method==='POST'));
   const created=state.requests.find(req=>req.path==='/api/sessions'&&req.method==='POST').body;
-  assert.deepEqual([created.model,created.harness],['anthropic/claude-test','claude_code']);
+  assert.deepEqual([created.model,created.harness],['fireworks_ai/glm-test',harness]);
 });
 
 test('a workspace without coding CLIs shows no agent picker and starts the built-in agent',async t=>{

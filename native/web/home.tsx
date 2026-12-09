@@ -28,8 +28,6 @@ export function homeSubmission(prompt: string, model: string, privateSession: bo
 
 type Harness = Me["harnesses"][number]
 const HARNESS_NAMES = { codex: "Codex", claude_code: "Claude Code", opencode: "OpenCode" } satisfies Record<Harness, string>
-// Each provider's own CLI where it has one; OpenCode runs every other model.
-const harnessFor = (model: string): Harness => /anthropic|claude/i.test(model) ? "claude_code" : /openai|gpt/i.test(model) ? "codex" : "opencode"
 
 export function Home({ models, defaultModel, harnesses = [], initiallyPrivate = false, individual = true, connectionVersion = "", preferences, recentSessions, recentLoading, onSearchSessions, onCreated, onStarted }: {
   models: string[]; defaultModel: string; harnesses?: Me["harnesses"]; initiallyPrivate?: boolean; individual?: boolean; connectionVersion?: string; preferences?: GeneralPreferences
@@ -38,9 +36,7 @@ export function Home({ models, defaultModel, harnesses = [], initiallyPrivate = 
 }) {
   const [draft, setDraft] = useState("")
   const [model, setModel] = useState(defaultModel)
-  // The agent follows the model until the person picks one; picking another model follows it again.
-  const [agent, setAgent] = useState<Harness | "moyai" | null>(null)
-  const harness = !harnesses.length || agent === "moyai" ? null : agent ?? harnessFor(model)
+  const [harness, setHarness] = useState<Harness | null>(null)
   const [privateSession, setPrivateSession] = useState(initiallyPrivate)
   const isPrivate = individual && privateSession
   const [busy, setBusy] = useState(false)
@@ -152,8 +148,8 @@ export function Home({ models, defaultModel, harnesses = [], initiallyPrivate = 
               {goalMode && <GoalChip disabled={busy} onRemove={() => { setGoalMode(false); setComposerFocus(value => value + 1) }} />}
             </div>
             <div className="send-actions">
-              {harnesses.length > 0 && <Select value={harness ?? "moyai"} onValueChange={value => setAgent(harnesses.find(item => item === value) ?? "moyai")}><SelectTrigger aria-label="Agent"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="moyai">Moyai</SelectItem>{harnesses.map(value => <SelectItem value={value} key={value}>{HARNESS_NAMES[value]}</SelectItem>)}</SelectContent></Select>}
-              <Select value={model} onValueChange={value => { setModel(value); setAgent(null) }}><SelectTrigger aria-label="Model"><SelectValue /></SelectTrigger><SelectContent>{models.map(value => <SelectItem value={value} key={value}>{value.replace(/^openai\//, "")}</SelectItem>)}</SelectContent></Select>
+              {harnesses.length > 0 && <Select value={harness ?? "moyai"} onValueChange={value => setHarness(harnesses.find(item => item === value) ?? null)}><SelectTrigger aria-label="Agent"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="moyai">Moyai</SelectItem>{harnesses.map(value => <SelectItem value={value} key={value}>{HARNESS_NAMES[value]}</SelectItem>)}</SelectContent></Select>}
+              <Select value={model} onValueChange={setModel}><SelectTrigger aria-label="Model"><SelectValue /></SelectTrigger><SelectContent>{models.map(value => <SelectItem value={value} key={value}>{value.replace(/^openai\//, "")}</SelectItem>)}</SelectContent></Select>
               <Button type="submit" size="icon" aria-label="Send message" disabled={busy || pictures.uploading || pictures.hasErrors || !accountsReady || (!draft.trim() && (goalMode || !pictures.files.length))}><Send /></Button>
             </div>
           </div>
