@@ -379,6 +379,8 @@ async def test_cloudflare_requires_real_signed_assertion_and_existing_pinned_acc
     forged = jwt.encode(claims, wrong_key, algorithm="RS256", headers={"kid": "local-key"})
     with pytest.raises(HTTPException):
         await adapter.authenticate(request(cookie, headers={"cf-access-jwt-assertion": forged}))
+    adapter.settings.moyai_gateway_login = True  # Access still signs everyone in when both are set.
+    assert (await adapter.require_current(principal.grant)).role == "admin"
     async with product.writer.begin() as db:
         await db.execute(text("DELETE FROM access_identities"))
     with pytest.raises(HTTPException):

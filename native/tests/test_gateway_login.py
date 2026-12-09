@@ -48,11 +48,13 @@ class Gateway:
         self.registered: list[list[str]] = []
         self.revoked: list[dict[str, str]] = []
         self.keys: list[str] = []
+        self.bound: dict[str, str] = {}
         self.challenge = ""
         self.issued = 0
         self.team_id = "team-a"
         self.refuse_token = False
         self.down = False
+        self.user_id = "alice"
         self.user_role: str | None = None
         self.profile: dict[str, str | None] = {}
         self.models: list[str] | None = None
@@ -61,7 +63,7 @@ class Gateway:
         path = request.url.path
         if path == "/v1/models":
             token = request.headers["authorization"].removeprefix("DPoP ")
-            assert self.keys[-1] == opened_proof(request, "GET", GATEWAY + "/v1/models", token)
+            assert self.bound[token] == opened_proof(request, "GET", GATEWAY + "/v1/models", token)
             if self.models is None:
                 return httpx.Response(503, json={"error": "temporarily_unavailable"})
             return httpx.Response(200, json={"data": [{"id": name} for name in self.models]})
@@ -89,9 +91,10 @@ class Gateway:
         else:
             assert form == {**form, "grant_type": "refresh_token", "refresh_token": f"refresh-{self.issued}"}
         self.issued += 1
+        self.bound[f"access-{self.issued}"] = self.keys[-1]
         return httpx.Response(200, json={
             "access_token": f"access-{self.issued}", "refresh_token": f"refresh-{self.issued}",
-            "token_type": self.token_type, "expires_in": self.expires_in, "user_id": "alice", "team_id": self.team_id,
+            "token_type": self.token_type, "expires_in": self.expires_in, "user_id": self.user_id, "team_id": self.team_id,
             **({"user_role": self.user_role} if self.user_role else {}), **self.profile,
         })
 

@@ -115,6 +115,8 @@ class Security:
             if role not in {"admin", "member"} or not isinstance(info.get("sid"), str):
                 return None
             method = info.get("method", "password")
+            if self.settings.moyai_gateway_login and method != "litellm":
+                return None  # The gateway is the only way to sign in; a session from before it was is over.
             if method == "google":
                 identity = info.get("identity", {})
                 email, domain = identity.get("email", ""), identity.get("domain", "")

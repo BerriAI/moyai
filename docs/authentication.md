@@ -16,7 +16,7 @@ or disabling someone ends all of their sessions and stops their running work.
 Passwords are hashed. These accounts are individual accounts, like those from an
 identity provider. `PASSWORD_LOGIN_ENABLED=false` turns off both the workspace
 password and these accounts; they are also unavailable while Cloudflare Access
-sign-in is on.
+sign-in or LiteLLM Gateway sign-in is on.
 
 Accounts without a verified email (these, LiteLLM Gateway and Microsoft sign-ins)
 keep their roles in a table added by schema revision 24. An installation that has
@@ -24,13 +24,16 @@ not applied that offline migration cannot add them yet.
 
 ## Login via LiteLLM Gateway
 
-`MOYAI_GATEWAY_LOGIN=true` adds **Login via LiteLLM Gateway** to the sign-in page. A
+`MOYAI_GATEWAY_LOGIN=true` makes **Login via LiteLLM Gateway** the only way to sign
+in. Google, Okta and Microsoft sign-in, the workspace password and username accounts
+are not offered while it is on, and sessions they started end. A
 person signs in on the gateway at `LITELLM_API_BASE`, picks a team, and returns as a
 Moyai member shown under the name the gateway holds for them: their user alias, else
 their email, else their user ID. An older gateway states only the ID. The gateway does
 not verify the alias or the email, so Moyai uses them as a display name only: sharing a
 chat by email does not find these accounts. Their model calls then run as that user and
-team, so the gateway's own model access, budgets and rate limits apply to them. People who sign in another way keep using `LITELLM_API_KEY`.
+team, so the gateway's own model access, budgets and rate limits apply to them. Work
+that runs for anyone else, such as a Slack sender, keeps using `LITELLM_API_KEY`.
 
 Their model list follows the gateway too. The picker offers the models LiteLLM lets
 that user and team call. Moyai keeps the list with their sign-in, asks the gateway
@@ -38,12 +41,24 @@ again after five minutes, and keeps offering the last list while the gateway can
 answer. Wherever
 work runs as them (chats, Slack, automations, goals, swarms, responsibilities and
 the bots they own) Moyai accepts the model they name and LiteLLM decides each call.
-People who sign in another way keep the models Moyai ships with.
+Anyone else keeps the models Moyai ships with.
 
 Their role follows the gateway: at every sign-in a gateway proxy admin becomes a
 Moyai administrator and anyone else a member, so a role edited in Moyai lasts until
 that person next signs in. A gateway from before it reported roles leaves the role
-to Moyai, where an administrator sets it.
+to Moyai, where an administrator sets it. With no other way to sign in, the first
+administrator has to be a gateway proxy admin, so use a gateway that reports roles.
+While the gateway cannot be reached, nobody can sign in.
+
+Turning this on for an installation that signed people in another way is a fresh start:
+each person gets a new account for their gateway user. The accounts the earlier sign-in
+made are kept but are no longer accounts here. Nobody can sign in to them, the work
+scheduled under them stops, and they are not listed under **Settings > Users** or
+offered when sharing a chat. Microsoft Teams stops, because a Teams sender is recognised
+by their Microsoft sign-in account. A Slack sender is still recognised, but what they
+did from Slack through their earlier account (personal memory, their bots, GitHub
+sign-in) stops. Turning it off again brings the accounts back; an automation that came
+due in between stays paused until its owner turns it on again.
 
 In Helm and Docker installations the person is an individual account, listed
 under **Settings > Users**.
@@ -188,6 +203,6 @@ Moyai uses the canonical product directory. Upgrade the installation with the of
 3. In **Enterprise applications**, open this app and enable **Assignment required?** under **Properties** if access should be limited to assigned employees. Assign the test employees under **Users and groups**. Moyai requests the OIDC identity scopes `openid profile email`. Microsoft Graph application permissions are unnecessary.
 4. Open Moyai in a separate browser and choose **Sign in with Microsoft**. The account starts as a member. For a new Entra-only installation, keep a workspace administrator password enabled for setup. Sign in with that password (or use an existing provider administrator), then open **Settings → Users** and promote the Microsoft account. Verify access to Settings with a fresh Microsoft login before disabling the bootstrap password.
 
-Moyai binds the tenant and Microsoft directory object ID to the account. Changing a name or email preserves the account, role, and private chats. Microsoft accounts can sign in without an email claim. Select a Microsoft teammate by display name and confirm their tenant-qualified account ID. A Microsoft profile email cannot establish a Slack identity match or grant access to a personal credential. If the address matches an existing Google or Okta identity, sign in using that method and explicitly link Microsoft in **Settings → Sign-in**. The original recent session must remain open while completing the second sign-in. Direct provider buttons are available when Cloudflare Access login is turned off.
+Moyai binds the tenant and Microsoft directory object ID to the account. Changing a name or email preserves the account, role, and private chats. Microsoft accounts can sign in without an email claim. Select a Microsoft teammate by display name and confirm their tenant-qualified account ID. A Microsoft profile email cannot establish a Slack identity match or grant access to a personal credential. If the address matches an existing Google or Okta identity, sign in using that method and explicitly link Microsoft in **Settings → Sign-in**. The original recent session must remain open while completing the second sign-in. Direct provider buttons are available when Cloudflare Access login and LiteLLM Gateway sign-in are turned off.
 
 Sign out to end this browser's Moyai session. Local account disable takes effect on protected requests. Removing an enterprise app assignment takes effect at Microsoft on a fresh login. An existing Moyai cookie can last up to 12 hours. Test both fresh sign-in and the existing browser session when offboarding.

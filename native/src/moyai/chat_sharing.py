@@ -127,10 +127,11 @@ def routes(runtime: Runtime, actor) -> APIRouter:
             else:
                 directory = table("users", column("id"), column("name"), schema=identity.schema)
                 match |= User.id.in_(select(directory.c.id).where(directory.c.name.icontains(query, autoescape=True)))
+            only = [User.id.startswith("litellm:")] if identity.settings.gateway_only() else []
             rows = (await db.execute(select(User, ChatMembership.revision).outerjoin(
                 ChatMembership, and_(ChatMembership.session_id == session_id, ChatMembership.user_id == User.id),
             ).where(User.enabled.is_(True), User.id != user.id, ~User.id.startswith("slack:"),
-                    ~User.id.startswith("shared:"), match).order_by(User.display_name, User.id).limit(25))).all()
+                    ~User.id.startswith("shared:"), match, *only).order_by(User.display_name, User.id).limit(25))).all()
             profiles = await identity.account_profiles(db, [row.id for row, _ in rows]) if identity else {}
             result = []
             for candidate, revision in rows:

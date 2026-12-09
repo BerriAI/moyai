@@ -12,6 +12,7 @@ import psycopg
 import pytest
 import pytest_asyncio
 from app.schema_migrations import migrate
+from fastapi import HTTPException
 from pydantic_ai.models.test import TestModel as LocalTestModel
 from test_gateway_login import CALLBACK, GATEWAY, MOYAI, Gateway, saved_credential, sign_in
 from test_product_deployment import configured
@@ -66,8 +67,7 @@ async def test_signing_in_creates_one_product_member_whom_an_administrator_can_p
         await sign_in(again, gateway)
         assert (await again.get("/api/me")).json()["user"]["id"] == ACCOUNT
 
-        accepted = await admin.post("/api/login", json={"password": PASSWORD})
-        admin.headers["X-CSRF-Token"] = accepted.json()["csrf"]
+        await gateway_administrator(admin, gateway)
         listed = [user for user in (await admin.get("/api/settings/users")).json()["users"] if user["id"] == ACCOUNT]
         assert [(user["role"], user["revision"]) for user in listed] == [("member", 0)]
         promoted = await admin.put("/api/settings/users/role", json={"user_id": ACCOUNT, "role": "admin", "revision": 0})
@@ -107,14 +107,67 @@ async def test_an_account_stops_working_when_the_deployment_turns_gateway_sign_i
         assert (await alice.get("/api/me")).status_code == 401
 
 
+async def gateway_administrator(client: httpx.AsyncClient, gateway: Gateway) -> None:
+    """Sign in a second gateway user, whom the gateway calls a proxy admin."""
+    gateway.user_id, gateway.user_role = "root", "proxy_admin"
+    try:
+        await sign_in(client, gateway)
+    finally:
+        gateway.user_id, gateway.user_role = "alice", None
+    client.headers["X-CSRF-Token"] = (await client.get("/api/me")).json()["csrf"]
+
+
 async def administrator(client: httpx.AsyncClient, **login) -> None:
     accepted = await client.post("/api/login", json={"password": PASSWORD, **login})
     assert accepted.status_code == 200, accepted.text
     client.headers["X-CSRF-Token"] = accepted.json()["csrf"]
 
 
+async def test_the_gateway_is_the_only_way_to_sign_in_while_its_sign_in_is_on(product):
+    runtime, gateway, browser = product
+    settings = runtime.product.settings
+    settings.okta_issuer, settings.okta_client_id, settings.okta_client_secret = "https://okta.example.com", "id", "secret"
+    settings.okta_allowed_domains, settings.okta_admin_emails = "okta.example.com", "dana@okta.example.com"
+
+    async def offered(client: httpx.AsyncClient) -> dict[str, bool]:
+        config = (await client.get("/api/auth/config")).json()
+        return {name: config[name + "_enabled"] for name in ("password", "google", "okta", "entra")}
+
+    async with browser() as earlier, browser() as visitor:
+        settings.moyai_gateway_login = False
+        await administrator(earlier)
+        assert await offered(visitor) == {"password": True, "google": False, "okta": True, "entra": False}
+        bob = {"username": "bob", "display_name": "Bob Builder", "password": "a first private password", "role": "admin"}
+        assert (await earlier.post("/api/settings/users", json=bob)).status_code == 201
+        accounts = ("account:bob", "shared:password:admin")
+        assert [(await runtime.product.identity.current(account)).role for account in accounts] == ["admin", "admin"]
+        earlier_people = {person["id"] for person in (await earlier.get("/api/settings/users")).json()["users"]}
+        assert earlier_people >= {"account:bob", "dana@okta.example.com"}
+
+        settings.moyai_gateway_login = True
+        assert (await visitor.get("/api/auth/config")).json()["gateway_enabled"]
+        assert await offered(visitor) == {"password": False, "google": False, "okta": False, "entra": False}
+        assert (await earlier.get("/api/me")).status_code == 401  # A session from before the gateway signed people in.
+        for account in accounts:  # Work saved under an account from before runs as nobody.
+            with pytest.raises(HTTPException) as cut_off:
+                await runtime.product.identity.current(account)
+            assert cut_off.value.status_code == 401
+        assert (await visitor.post("/api/login", json={"password": PASSWORD})).status_code == 403
+        assert (await visitor.post("/api/login", json={"username": "bob", "password": PASSWORD})).status_code == 403
+        assert (await visitor.post("/api/auth/okta/start", json={})).status_code == 409
+        await gateway_administrator(visitor, gateway)
+        people = (await visitor.get("/api/settings/users")).json()["users"]
+        assert [(person["id"], person["role"]) for person in people] == [(ACCOUNT.replace("alice", "root"), "admin")]
+        demoted = await visitor.put("/api/settings/users/role", json={"user_id": people[0]["id"], "role": "member", "revision": people[0]["revision"]})
+        assert demoted.status_code == 409 and "at least one administrator" in demoted.text  # Bob and Dana no longer count.
+        assert (await visitor.post("/api/settings/users", json={**bob, "username": "carol"})).status_code == 409
+        chat = (await visitor.post("/api/sessions", json={"visibility": "restricted"})).json()["id"]
+        assert (await visitor.get(f"/api/sessions/{chat}/sharing/people", params={"q": "Bob"})).json() == []
+
+
 async def test_an_administrator_gives_a_person_a_username_and_password_of_their_own(product):
-    _, _, browser = product
+    runtime, _, browser = product
+    runtime.product.settings.moyai_gateway_login = False
     secret, replacement = "a first private password", "a second private password"
     async with browser() as admin, browser() as bob, browser() as elsewhere:
         await administrator(admin)
@@ -162,8 +215,9 @@ async def test_an_administrator_gives_a_person_a_username_and_password_of_their_
 async def test_only_username_accounts_are_edited_and_only_while_password_sign_in_is_on(product):
     runtime, gateway, browser = product
     async with browser() as admin, browser() as alice:
-        await administrator(admin)
         await sign_in(alice, gateway)
+        runtime.product.settings.moyai_gateway_login = False
+        await administrator(admin)
         edit = await admin.patch("/api/settings/users/" + ACCOUNT, json={"password": "a first private password"})
         assert edit.status_code == 409
         runtime.product.settings.password_login_enabled = False
@@ -183,11 +237,13 @@ async def test_a_gateway_that_states_the_persons_role_decides_it_at_every_sign_i
     assert await role("proxy_admin") == "admin"
     assert await role(None) == "admin"
     assert await role("internal_user") == "member"
-    async with browser() as admin:
-        await administrator(admin)
-        activity = (await admin.get("/api/settings/users")).json()["activity"]
+    gateway.user_role = "proxy_admin"
+    async with browser() as alice:
+        await sign_in(alice, gateway)
+        activity = (await alice.get("/api/settings/users")).json()["activity"]
     assert [(entry["previous_role"], entry["role"], entry["actor"]) for entry in activity] == [
-        ("admin", "member", "LiteLLM Gateway"), ("member", "admin", "LiteLLM Gateway"),
+        ("member", "admin", "LiteLLM Gateway"), ("admin", "member", "LiteLLM Gateway"),
+        ("member", "admin", "LiteLLM Gateway"),
     ]
 
 
@@ -307,13 +363,15 @@ async def test_a_gateway_sign_in_uses_the_models_litellm_gives_that_person(produ
         return await person.post("/api/sessions", json={"model": model, "visibility": visibility})
 
     async with browser() as alice, browser() as admin:
-        await administrator(admin)  # Signed in another way: the enabled models, on the deployment key.
+        runtime.product.settings.moyai_gateway_login = False
+        await administrator(admin)  # Someone with no gateway sign-in: the enabled models, on the deployment key.
         other = (await admin.get("/api/me")).json()
         assert other["models"] == enabled and (await chat(admin, "team-model")).status_code == 422
         assert not await runtime.database.model_allowed(other["user"]["id"], "team-model")
         unsigned = httpx.Request("POST", GATEWAY + "/v1/responses")
         assert not await gateway_login.authorize_request(unsigned, runtime.database, other["user"]["id"])
 
+        runtime.product.settings.moyai_gateway_login = True
         await sign_in(alice, gateway)
         me = (await alice.get("/api/me")).json()
         assert (me["models"], me["default_model"]) == (enabled, "openai/gpt-6-astra")  # The gateway has never answered.
