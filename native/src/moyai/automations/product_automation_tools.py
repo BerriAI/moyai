@@ -173,7 +173,7 @@ def toolset(service: ProductAutomationService) -> AbstractToolset[RunScope]:
                 result = await mutate_checked(ctx, action, request, grant, receipt, attempt)
                 await service.check_tool_caller(ctx.deps, ctx.run_id, grant)
             return result
-        except (HTTPException, PermissionError, ToolFailed) as error:
+        except (HTTPException, PermissionError, ToolFailed, ValidationError) as error:
             # SQL/transport/commit errors deliberately do not enter this branch:
             # their outcome may be unknown and must retain the pending barrier.
             outcome = await service.refused_tool_call(ctx.deps, receipt, name, attempt)
@@ -210,6 +210,11 @@ def toolset(service: ProductAutomationService) -> AbstractToolset[RunScope]:
                     if request.destination == "new_chat" or request.definition.kind == "attention" else [],
                 } if ctx.deps.authority.visibility == "private" else {}),
             })})
+        elif action == "update" and ctx.deps.bot is None and not (request.definition.cli or request.definition.session_id):
+            # An edit that leaves the coding CLI out keeps the saved one. The Automations page is where it is removed.
+            # One that names a chat never keeps a CLI, so it is left as sent and a retry of it reads the same.
+            saved = await service.preview(grant, request.automation_id, visibility=ctx.deps.authority.visibility)
+            request.definition.cli = saved["definition"].get("cli")
         body = (
             Save(revision=request.revision, request_key=request.request_key, definition=request.definition)
             if isinstance(request, DefinitionRequest) else

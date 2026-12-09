@@ -198,7 +198,9 @@ async def test_claude_code_turn_runs_through_the_agent_sdk_on_the_saved_conversa
         }, user_message_uuids=[cli.seen["sent"][0]["uuid"]]),
     ]
 
-    done = await runner.run_turn({**TURN, "harness": "claude_code"}, "http://relay", cli.steering)
+    done = await runner.run_turn(
+        {**TURN, "harness": "claude_code", "mcp": ["connection-1", "moyai"]}, "http://relay", cli.steering,
+    )
 
     options = cli.seen["options"]
     assert (options["resume"], options["model"], options["cwd"]) == ("conversation-1", "provider/model", "/workspace")
@@ -206,7 +208,11 @@ async def test_claude_code_turn_runs_through_the_agent_sdk_on_the_saved_conversa
     assert options["system_prompt"] == {"type": "preset", "preset": "claude_code"}
     assert options["permission_mode"] == "bypassPermissions"
     assert (options["env"]["ANTHROPIC_BASE_URL"], options["env"]["ANTHROPIC_AUTH_TOKEN"]) == (BROKER, "this-turns-key")
-    assert options["mcp_servers"] == {"litellm_connecti": {"type": "http", "url": MCP_SERVER}}
+    # Each gateway connection is a server named for it; Moyai's own tools are the server "moyai".
+    assert options["mcp_servers"] == {
+        "litellm_connecti": {"type": "http", "url": MCP_SERVER},
+        "moyai": {"type": "http", "url": "http://relay/mcp/moyai"},
+    }
     assert cli.seen["sent"][0]["message"] == {"role": "user", "content": "List."} and cli.seen["closed"]
     assert cli.emitted == [
         {"type": "text", "delta": "Looking."},
@@ -665,7 +671,7 @@ class Rig:
                 save_workspace_reference=lambda *values: record(self.references, *values),
                 steering_inputs=waiting, steering_receipt=lambda *receipt: record(self.receipts, receipt),
             ),
-            objects=SimpleNamespace(get=stored),
+            objects=SimpleNamespace(get=stored), product_automations=None,
         )
 
         async def prepare_guidance(_: object, parent: str, child: str) -> SteeringInput:
@@ -688,9 +694,11 @@ class Rig:
         self.command, self.options = command, options
         return self.process
 
-    async def run(self, uploads: list[InputImage] | None = None, grants: list[Grant] | None = None) -> Any:
+    async def run(
+        self, uploads: list[InputImage] | None = None, grants: list[Grant] | None = None, **scope: Any,
+    ) -> Any:
         prepared = PreparedTurn(
-            RunScope("session", "turn", "actor", "openai/test-model", grants=grants or []), "List the files.",
+            RunScope("session", "turn", "actor", "openai/test-model", grants=grants or [], **scope), "List the files.",
             harness="codex", images=uploads or [],
         )
         return await ActivityEnvironment().run(harness_turn.harness_turn, prepared)
@@ -841,6 +849,44 @@ async def test_cli_turn_sends_mcp_requests_through_the_persons_gateway_connectio
     assert [line for line in rig.process.lines if line.get("id") == 3] == [
         {"id": 3, "status": 502, "headers": {}}, {"id": 3, "data": ""}, {"id": 3, "end": True},
     ]
+
+
+async def test_cli_turn_answers_requests_for_moyais_own_tools_itself(monkeypatch: pytest.MonkeyPatch) -> None:
+    served = list[tuple[Any, ...]]()
+
+    class Tools:
+        def __init__(self, *made: object) -> None:
+            self.made = made
+
+        async def request(self, method: str, path: str, **sent: Any) -> httpx.Response:
+            served.append((*self.made, method, path, sent))
+            return httpx.Response(200, content=b"{}", headers={"content-type": "application/json"})
+
+    monkeypatch.setattr(harness_turn, "MoyaiTools", Tools)
+    ask = {
+        "type": "mcp_request", "id": 2, "connection": "moyai", "method": "POST",
+        "body": '{"jsonrpc":"2.0","id":7,"method":"tools/list"}', "headers": {},
+    }
+    done = {"type": "done", "text": "Listed.", "stop_reason": "end_turn", "input_tokens": 1, "output_tokens": 1}
+
+    rig = Rig(monkeypatch, [ask, done])
+    runtime = harness_turn.current()
+    runtime.product_automations, runtime.models = "the automation service", {"openai/test-model": "the model"}
+    await rig.run()
+
+    # The automation tools are offered as one more server, and the worker answers for it as this turn.
+    assert rig.process.lines[0]["mcp"] == ["moyai"] and rig.mcp_requests == []
+    (service, model, scope, cli, *request), = served
+    assert (service, model, scope.turn_id, cli) == ("the automation service", "the model", "turn", "codex")
+    assert request == ["POST", "/mcp", {"content": ask["body"], "headers": {}}]
+    assert {"id": 2, "data": base64.b64encode(b"{}").decode()} in rig.process.lines
+
+    # A workspace with automations switched off does not offer them, and neither does a bot's chat.
+    for without in ({"automations_enabled": False}, {"bot": SimpleNamespace(conversation_scope="bot", bot_id="bot")}):
+        rig = Rig(monkeypatch, [done])
+        harness_turn.current().product_automations = "the automation service"
+        await rig.run(**without)
+        assert rig.process.lines[0]["mcp"] == []
 
 
 async def test_cli_failure_fails_the_turn_instead_of_becoming_its_answer(monkeypatch: pytest.MonkeyPatch) -> None:

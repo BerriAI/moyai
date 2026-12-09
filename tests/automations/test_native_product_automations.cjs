@@ -63,6 +63,15 @@ test('saved event and execution settings remain intact while the expanded editor
   assert.doesNotMatch(html,/<button[^>]*>Run now|Enable schedule|cannot be converted|awaiting migration support/);
 });
 
+test('a new-chat schedule can choose a coding CLI and an existing-chat schedule cannot',()=>{
+  const editor=changes=>render(ui.DefinitionEditor,{existing:definition(changes),models:['enabled-model'],defaultModel:'enabled-model',agents:['codex','claude_code'],busy:false,onCancel(){},async onSave(){}});
+  assert.match(editor({}),/aria-label="Automation agent"/);
+  assert.match(editor({cli:'codex'}),/Each run starts a new chat on Codex/);
+  assert.doesNotMatch(editor({cli:'codex',session_id:'d2aeb2f5-4295-49c3-98a4-66f996546743'}),/Automation agent/);
+  assert.doesNotMatch(render(ui.DefinitionEditor,{existing:definition(),models:['enabled-model'],defaultModel:'enabled-model',busy:false,onCancel(){},async onSave(){}}),/Automation agent/);
+  assert.match(render(ui.UnsupportedSettings,{definition:definition({cli:'claude_code'})}),/<dt>Agent<\/dt><dd>Claude Code<\/dd>/);
+});
+
 test('schedule window instants survive editing and use explicitly labelled UTC summaries',()=>{
   const schedule=timing({start_at:'2026-11-01T01:30:00-07:00',end_at:'2026-11-01T01:30:00-08:00'});
   assert.equal(data.onceUtcInput(schedule.start_at),'2026-11-01T08:30:00');

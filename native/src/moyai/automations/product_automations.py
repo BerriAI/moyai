@@ -560,9 +560,13 @@ class ProductAutomationService:
                 "model": "" if definition.bot_id else self.model(definition),
                 "plugins": sorted(set(definition.plugins)),
                 "connection_ids": sorted(set(definition.connection_ids)),
+                # An existing chat keeps its own agent.
+                "cli": None if definition.session_id else definition.cli,
             })
         except ValueError:
             raise HTTPException(422, "Choose an enabled product model.") from None
+        if result.cli and self.database.settings.sandbox_provider != "modal":
+            raise HTTPException(422, "Coding CLIs need a Modal computer.")
         old = {trigger.id: trigger for trigger in previous.triggers} if previous else {}
         for trigger in result.triggers:
             timing = trigger.schedule
@@ -1538,7 +1542,7 @@ class ProductAutomationService:
             prompt=definition.prompt, model=self.model(definition),
             request_key=request_key, connections=connections,
             session_id=None if definition.kind == "attention" else definition.session_id,
-            visibility=definition.visibility,
+            visibility=definition.visibility, harness=definition.cli,
         )
         if definition.kind == "attention":
             assert definition.session_id is not None

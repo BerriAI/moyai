@@ -2726,6 +2726,23 @@
             "description": "Message this bot\u2019s current web coordinator. Bot access controls apply; its current accounts, instructions and models supply execution authority. Fixed after creation.",
             "title": "Bot Id"
           },
+          "cli": {
+            "anyOf": [
+              {
+                "enum": [
+                  "codex",
+                  "claude_code",
+                  "opencode"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Coding CLI that runs each new-chat run in place of the built-in agent. Existing-chat runs use that chat\u2019s own agent. Left out of a chat tool call, an edit keeps the saved choice and a new automation gets the chat\u2019s own CLI, if it has one.",
+            "title": "Cli"
+          },
           "connection_ids": {
             "description": "Exact authorized connection IDs for new-chat runs. Existing-chat runs retain that chat\u2019s selected accounts.",
             "items": {
@@ -17142,6 +17159,23 @@
             ],
             "description": "Message this bot\u2019s current web coordinator. Bot access controls apply; its current accounts, instructions and models supply execution authority. Fixed after creation.",
             "title": "Bot Id"
+          },
+          "cli": {
+            "anyOf": [
+              {
+                "enum": [
+                  "codex",
+                  "claude_code",
+                  "opencode"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Coding CLI that runs each new-chat run in place of the built-in agent. Existing-chat runs use that chat\u2019s own agent. Left out of a chat tool call, an edit keeps the saved choice and a new automation gets the chat\u2019s own CLI, if it has one.",
+            "title": "Cli"
           },
           "connection_ids": {
             "description": "Exact authorized connection IDs for new-chat runs. Existing-chat runs retain that chat\u2019s selected accounts.",
