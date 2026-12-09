@@ -155,6 +155,8 @@ class Database:
         self.bot_slack = BotSlackInstallations(self)
         from .bot_slack_inputs import BotSlackInputs
         self.bot_slack_inputs = BotSlackInputs(self)
+        from .bot_teams import BotTeams
+        self.bot_teams = BotTeams(self)
         self.admission = TurnAdmission(self)
         from .guest_execution import GuestExecutions
         self.guests = GuestExecutions(self)

@@ -365,6 +365,8 @@ def create_app(runtime: Runtime, *, run_dispatcher: bool = True) -> FastAPI:
     app.include_router(bot_peer_response_routes(runtime, actor), dependencies=[bots_enabled])
     from .bot_slack_routes import routes as bot_slack_routes
     app.include_router(bot_slack_routes(runtime, actor), dependencies=[bots_enabled])
+    from .bot_teams import routes as bot_teams_routes
+    app.include_router(bot_teams_routes(runtime, actor), dependencies=[bots_enabled])
     app.include_router(workspace_routes(runtime, actor))
     app.include_router(file_preview_routes(runtime, actor))
     app.include_router(pull_request_routes(runtime, actor))

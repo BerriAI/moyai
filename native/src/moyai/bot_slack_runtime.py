@@ -52,6 +52,7 @@ class BotSlackRuntime:
             asyncio.create_task(self.watch(self.inputs, 2), name="bot-slack-inputs"),
             asyncio.create_task(self.watch(self.refresh, 10), name="bot-slack-profiles"),
             asyncio.create_task(self.watch(self.outputs, 2), name="bot-slack-delivery"),
+            asyncio.create_task(self.watch(self.database.bot_teams.pump, 2), name="bot-teams"),
         ]
 
     def stop_admitting(self) -> None:
@@ -75,7 +76,7 @@ class BotSlackRuntime:
             except asyncio.CancelledError:
                 raise
             except Exception as error:  # noqa: BLE001 - durable retry, without logging private input or credentials
-                logger.warning("Bot Slack work remains saved (%s).", type(error).__name__)
+                logger.warning("Bot Slack or Teams work remains saved (%s).", type(error).__name__)
             await pause(seconds, self.stopping)
 
     async def schedule(self, inbox_id: str, delay: float) -> None:

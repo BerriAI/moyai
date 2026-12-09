@@ -1064,6 +1064,28 @@ def _session_harness(metadata: MetaData, schema: str) -> None:
     metadata.tables[f"{schema}.moyai_sessions"].append_column(Column("harness", String(20), nullable=True))
 
 
+def _bot_teams_tables(metadata: MetaData, schema: str) -> None:
+    Table(
+        "moyai_bot_teams_apps", metadata,
+        Column("bot_id", String(36), ForeignKey(f"{schema}.moyai_bots.id"), primary_key=True),
+        Column("app_id", String(36), nullable=False, unique=True),
+        Column("credentials", Text, nullable=False),
+        Column("updated_at", String(40), nullable=False), schema=schema,
+    )
+    Table(
+        "moyai_bot_teams_messages", metadata,
+        Column("id", String(64), primary_key=True),
+        Column("bot_id", String(36), ForeignKey(f"{schema}.moyai_bots.id"), nullable=False, index=True),
+        Column("payload", Text, nullable=False),
+        Column("status", String(20), nullable=False, index=True),
+        Column("turn_id", String(36), ForeignKey(f"{schema}.moyai_turns.id"), nullable=True, index=True),
+        Column("reply", Text, nullable=True),
+        Column("sent_parts", Integer, nullable=False),
+        Column("next_attempt", String(40), nullable=False),
+        Column("created_at", String(40), nullable=False), schema=schema,
+    )
+
+
 EXPANSIONS = (
     Expansion(FROM_VERSION, TO_VERSION, ADDED, (), _goal_tables),
     Expansion(TO_VERSION, AUTOMATION_CHAT_VERSION, frozenset({"moyai_product_automation_turns"}), (),
@@ -1171,6 +1193,9 @@ EXPANSIONS = (
               _shared_tool_ownership),
     Expansion("2026-12-07-shared-tool-ownership-v66", "2026-12-08-session-harness-v67", frozenset(),
               (("moyai_sessions", "harness"),), _session_harness),
+    Expansion("2026-12-08-session-harness-v67", "2026-12-08-bot-teams-v68", frozenset({
+        "moyai_bot_teams_apps", "moyai_bot_teams_messages",
+    }), (), _bot_teams_tables),
 )
 
 
