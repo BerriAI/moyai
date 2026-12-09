@@ -3,10 +3,12 @@
 Claude Code runs through the Claude Agent SDK, Codex through the Codex SDK and OpenCode through its
 own server, so the tools, settings and conversation history are the CLI's own.
 
+The CLI sends its model requests to Moyai's model broker itself, with the key the turn
+request carries. That key is good for this turn only; the broker adds the gateway's.
+
 One JSON object per line. stdin carries the turn request, then the trusted worker's
 responses and any message the person sends while the turn runs. stdout carries agent
-events and the CLI's model and MCP requests. The worker
-makes every one of those calls, so no credential enters the computer. This file is copied
+events and the CLI's MCP requests, which the worker makes. This file is copied
 into the workspace image and must not import Moyai.
 """
 
@@ -31,8 +33,8 @@ STATE = Path.home() / ".moyai" / "cli-session"
 # Seconds a turn waits for the previous turn's CLI to exit. After Stop that can take until the worker's next
 # heartbeat. A CLI left behind by a worker that was lost must not hold the chat up for longer.
 EXIT_WAIT = 30
-# The worker adds the real credential; a CLI only needs something to send.
-WORKER_KEY = "relayed-by-the-moyai-worker"
+# The environment variable Codex reads its key from.
+CODEX_KEY = "MOYAI_TURN_KEY"
 # Codex items that are the conversation itself, not work to show as a tool row.
 CODEX_CONVERSATION = {"userMessage", "reasoning", "plan", "hookPrompt", "contextCompaction"}
 # What a Codex work item was asked to do; its other fields are progress and bookkeeping.
@@ -46,13 +48,12 @@ def emit(**message: Any) -> None:
     sys.stdout.flush()
 
 
-class ModelRelay:
-    """A loopback gateway whose upstream is the worker at the other end of stdio."""
+class McpRelay:
+    """A loopback MCP server for each gateway connection, whose upstream is the worker at the other end of stdio."""
 
     def __init__(self) -> None:
         self.pending: dict[int, asyncio.Queue[dict[str, Any]]] = {}
         self.ids = itertools.count(1)
-        self.model_requests = 0
         self.steering: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
@@ -71,15 +72,11 @@ class ModelRelay:
                 break
         request_id = next(self.ids)
         replies = self.pending[request_id] = asyncio.Queue()
-        if scope["path"].startswith("/mcp/"):
-            emit(
-                type="mcp_request", id=request_id, connection=scope["path"].removeprefix("/mcp/"),
-                method=scope["method"], body=body.decode(),
-                headers={name.decode(): value.decode() for name, value in scope["headers"] if name in MCP_HEADERS},
-            )
-        else:
-            self.model_requests += 1
-            emit(type="model_request", id=request_id, route=scope["path"].removeprefix("/v1/"), body=json.loads(body))
+        emit(
+            type="mcp_request", id=request_id, connection=scope["path"].removeprefix("/mcp/"),
+            method=scope["method"], body=body.decode(),
+            headers={name.decode(): value.decode() for name, value in scope["headers"] if name in MCP_HEADERS},
+        )
         try:
             head = await replies.get()
             await send({
@@ -139,7 +136,7 @@ def plain(content: Any) -> str:
 
 
 async def claude_code(
-    request: dict[str, Any], gateway: str, servers: dict[str, str], session: str | None,
+    request: dict[str, Any], servers: dict[str, str], session: str | None,
     steering: asyncio.Queue[dict[str, Any]],
 ) -> dict[str, Any]:
     from claude_agent_sdk import (
@@ -160,7 +157,7 @@ async def claude_code(
         system_prompt={"type": "preset", "preset": "claude_code"}, include_partial_messages=True,
         mcp_servers={name: {"type": "http", "url": url} for name, url in servers.items()},
         env={
-            "ANTHROPIC_BASE_URL": gateway, "ANTHROPIC_AUTH_TOKEN": WORKER_KEY,
+            "ANTHROPIC_BASE_URL": request["gateway"], "ANTHROPIC_AUTH_TOKEN": request["key"],
             "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
         },
     )
@@ -220,7 +217,7 @@ async def claude_code(
 
 
 async def codex(
-    request: dict[str, Any], gateway: str, servers: dict[str, str], session: str | None,
+    request: dict[str, Any], servers: dict[str, str], session: str | None,
     steering: asyncio.Queue[dict[str, Any]],
 ) -> dict[str, Any]:
     from openai_codex import ApprovalMode, AsyncCodex, Sandbox
@@ -230,7 +227,9 @@ async def codex(
         # The computer is the sandbox, and nobody is there to approve a command or an MCP tool call.
         "sandbox": Sandbox.full_access, "approval_mode": ApprovalMode.deny_all,
         "config": {
-            "model_providers": {"moyai": {"name": "Moyai", "base_url": gateway + "/v1", "wire_api": "responses"}},
+            "model_providers": {"moyai": {
+                "name": "Moyai", "base_url": request["gateway"] + "/v1", "wire_api": "responses", "env_key": CODEX_KEY,
+            }},
             "mcp_servers": {
                 name: {"url": url, "default_tools_approval_mode": "approve"} for name, url in servers.items()
             },
@@ -238,6 +237,7 @@ async def codex(
     }
     text, failed, tokens = "", False, {"input_tokens": 0, "output_tokens": 0}
     answers: dict[str, str] = {}
+    os.environ[CODEX_KEY] = request["key"]
     async with AsyncCodex() as client:
         thread = await (client.thread_resume(session, **settings) if session else client.thread_start(**settings))
         remember(thread.id)
@@ -282,7 +282,7 @@ async def codex(
 
 
 async def opencode(
-    request: dict[str, Any], gateway: str, servers: dict[str, str], session: str | None,
+    request: dict[str, Any], servers: dict[str, str], session: str | None,
     steering: asyncio.Queue[dict[str, Any]],
 ) -> dict[str, Any]:
     import httpx
@@ -290,7 +290,7 @@ async def opencode(
     config = {
         "model": "moyai/" + request["model"], "autoupdate": False,
         "provider": {"moyai": {
-            "npm": "@ai-sdk/openai-compatible", "options": {"baseURL": gateway + "/v1", "apiKey": WORKER_KEY},
+            "npm": "@ai-sdk/openai-compatible", "options": {"baseURL": request["gateway"] + "/v1", "apiKey": request["key"]},
             # OpenCode swaps every image for a note that the model cannot read it unless the model is declared to.
             "models": {request["model"]: {
                 "attachment": True, "modalities": {"input": ["text", "image"], "output": ["text"]},
@@ -394,10 +394,10 @@ async def opencode(
 DRIVERS = {"claude_code": claude_code, "codex": codex, "opencode": opencode}
 
 
-async def run_turn(request: dict[str, Any], gateway: str, steering: asyncio.Queue[dict[str, Any]]) -> dict[str, Any]:
+async def run_turn(request: dict[str, Any], relay: str, steering: asyncio.Queue[dict[str, Any]]) -> dict[str, Any]:
     """Run the turn on the CLI's own conversation and return how it ended."""
-    # Each of the person's gateway connections is one MCP server, reached through the same relay as model calls.
-    servers = {f"litellm_{connection[:8]}": f"{gateway}/mcp/{connection}" for connection in request.get("mcp", ())}
+    # Each of the person's gateway connections is one MCP server, reached through the relay.
+    servers = {f"litellm_{connection[:8]}": f"{relay}/mcp/{connection}" for connection in request.get("mcp", ())}
     # One CLI at a time on a computer: until a stopped turn's CLI has exited it holds the conversation, and
     # Codex refuses a second one.
     STATE.parent.mkdir(parents=True, exist_ok=True)
@@ -409,7 +409,7 @@ async def run_turn(request: dict[str, Any], gateway: str, steering: asyncio.Queu
                 break
             await asyncio.sleep(0.5)
         session = STATE.read_text() if STATE.exists() else None
-        return await DRIVERS[request["harness"]](request, gateway, servers, session, steering)
+        return await DRIVERS[request["harness"]](request, servers, session, steering)
     finally:
         os.close(lock)
 
@@ -420,7 +420,7 @@ async def main() -> None:
     reader = asyncio.StreamReader(limit=LINE_LIMIT)
     await asyncio.get_running_loop().connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin)
     request = json.loads(await reader.readline())
-    relay = ModelRelay()
+    relay = McpRelay()
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
     # A request the finished CLI left open would otherwise keep the server, and the turn, from ending.
@@ -432,11 +432,7 @@ async def main() -> None:
         await asyncio.wait({turn, worker}, return_when=asyncio.FIRST_COMPLETED)
         if turn.done():
             done = turn.result()
-            # The end of a turn reads the same as from the earlier runner, which older computers still have.
-            emit(
-                type="done", requests=relay.model_requests,
-                stop_reason="runtime_error" if done.pop("failed") else "end_turn", **done,
-            )
+            emit(type="done", stop_reason="runtime_error" if done.pop("failed") else "end_turn", **done)
         else:
             # Stop: each driver interrupts its CLI the way that CLI supports, then ends.
             turn.cancel()

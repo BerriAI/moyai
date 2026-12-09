@@ -397,6 +397,13 @@ class ProductInferenceService:
             await drain(asyncio.create_task(cleanup()))
             raise
 
+    async def requests(self, turn_id: str) -> int:
+        """How many model requests a turn has made."""
+        async with self.database.sessions() as db:
+            return await db.scalar(select(func.count()).select_from(ProductInferenceRequest).where(
+                ProductInferenceRequest.turn_id == turn_id, ProductInferenceRequest.status != "not_dispatched",
+            )) or 0
+
     async def not_dispatched(self, request_id: str) -> None:
         try:
             # This clears a known-unsent replay barrier, not optional analytics.

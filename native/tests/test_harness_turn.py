@@ -1,4 +1,4 @@
-"""A coding-CLI turn: the runner's model requests leave through the worker, and its events become the saved turn."""
+"""A coding-CLI turn: the CLI calls the model broker with its turn's key, and its events become the saved turn."""
 
 from __future__ import annotations
 
@@ -16,7 +16,6 @@ from typing import Any, Self
 
 import httpx2 as httpx
 import pytest
-from pydantic import SecretStr
 from pydantic_ai import ConversationTypeAdapter
 from pydantic_ai.messages import (
     FunctionToolCallEvent,
@@ -40,20 +39,23 @@ assert spec is not None and spec.loader is not None
 runner = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(runner)
 
-REPLY = b"data: one\n\n"
-MODEL_REQUEST = {"type": "model_request", "id": 1, "route": "responses", "body": {"model": "cli-name", "input": "hi"}}
+CALL = b'{"jsonrpc":"2.0","id":7,"method":"tools/list"}'
+REPLY = b'{"jsonrpc":"2.0","id":7,"result":{"tools":[]}}'
+MCP_REQUEST = {
+    "type": "mcp_request", "id": 1, "connection": "connection-1", "method": "POST", "body": CALL.decode(),
+    "headers": {"mcp-session-id": "s-1", "accept": "text/event-stream"},
+}
 
 
-async def test_runner_sends_a_model_request_to_the_worker_and_streams_the_reply_back(
+async def test_runner_relays_an_mcp_request_to_the_worker_and_refuses_an_open_stream(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     emitted: list[dict[str, Any]] = []
     monkeypatch.setattr(runner, "emit", lambda **message: emitted.append(message))
-    relay, reader, sent = runner.ModelRelay(), asyncio.StreamReader(), []
+    relay, reader, sent = runner.McpRelay(), asyncio.StreamReader(), []
     delivering = asyncio.create_task(relay.deliver(reader))
     request = [
-        {"type": "http.request", "body": b'{"model":"cli-name",', "more_body": True},
-        {"type": "http.request", "body": b'"input":"hi"}'},
+        {"type": "http.request", "body": CALL[:20], "more_body": True}, {"type": "http.request", "body": CALL[20:]},
     ]
 
     async def receive() -> dict[str, Any]:
@@ -62,14 +64,18 @@ async def test_runner_sends_a_model_request_to_the_worker_and_streams_the_reply_
     async def send(message: dict[str, Any]) -> None:
         sent.append(message)
 
-    call = asyncio.create_task(relay({"type": "http", "method": "POST", "path": "/v1/responses"}, receive, send))
+    call = asyncio.create_task(relay({
+        "type": "http", "method": "POST", "path": "/mcp/connection-1",
+        "headers": [(b"mcp-session-id", b"s-1"), (b"accept", b"text/event-stream"), (b"authorization", b"Bearer x")],
+    }, receive, send))
     while not emitted:
         await asyncio.sleep(0)
-    assert emitted == [MODEL_REQUEST]
+    # Only the headers MCP needs travel; the worker adds the credential.
+    assert emitted == [MCP_REQUEST]
 
     for reply in (
         {"id": 9, "data": "bm8gc3VjaCByZXF1ZXN0"},
-        {"id": 1, "status": 200, "headers": {"content-type": "text/event-stream"}},
+        {"id": 1, "status": 200, "headers": {"content-type": "application/json"}},
         {"id": 1, "data": base64.b64encode(REPLY).decode()},
         {"id": 1, "end": True},
     ):
@@ -79,56 +85,26 @@ async def test_runner_sends_a_model_request_to_the_worker_and_streams_the_reply_
     await delivering
 
     assert sent == [
-        {"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"text/event-stream")]},
+        {"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"application/json")]},
         {"type": "http.response.body", "body": REPLY, "more_body": True},
         {"type": "http.response.body", "body": b""},
     ]
     assert relay.pending == {}
-
-
-async def test_runner_relays_an_mcp_request_to_the_worker_and_refuses_an_open_stream(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    emitted: list[dict[str, Any]] = []
-    monkeypatch.setattr(runner, "emit", lambda **message: emitted.append(message))
-    relay, sent = runner.ModelRelay(), []
-    call = b'{"jsonrpc":"2.0","id":7,"method":"tools/list"}'
-
-    async def receive() -> dict[str, Any]:
-        return {"type": "http.request", "body": call}
-
-    async def send(message: dict[str, Any]) -> None:
-        sent.append(message)
-
-    posted = asyncio.create_task(relay({
-        "type": "http", "method": "POST", "path": "/mcp/connection-1",
-        "headers": [(b"mcp-session-id", b"s-1"), (b"accept", b"text/event-stream"), (b"authorization", b"Bearer x")],
-    }, receive, send))
-    while not emitted:
-        await asyncio.sleep(0)
-    # Only the headers MCP needs travel; the worker adds the credential.
-    assert emitted == [{
-        "type": "mcp_request", "id": 1, "connection": "connection-1", "method": "POST", "body": call.decode(),
-        "headers": {"mcp-session-id": "s-1", "accept": "text/event-stream"},
-    }]
-    relay.pending[1].put_nowait({"id": 1, "status": 202, "headers": {}})
-    relay.pending[1].put_nowait({"id": 1, "end": True})
-    await posted
 
     del sent[:]
     await relay({"type": "http", "method": "GET", "path": "/mcp/connection-1", "headers": []}, receive, send)
     assert [message.get("status") for message in sent] == [405, None] and len(emitted) == 1
 
 
-async def test_runner_exits_when_the_cli_leaves_a_model_request_open(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_runner_exits_when_the_cli_leaves_an_mcp_request_open(monkeypatch: pytest.MonkeyPatch) -> None:
     emitted: list[dict[str, Any]] = []
     read, write = os.pipe()
     os.write(write, b'{"harness": "codex", "model": "m", "prompt": "p", "workdir": "/workspace"}\n')
 
-    async def cli_turn(request: dict[str, Any], gateway: str, _: object) -> dict[str, Any]:
-        host, port = gateway.removeprefix("http://").split(":")
+    async def cli_turn(request: dict[str, Any], relay: str, _: object) -> dict[str, Any]:
+        host, port = relay.removeprefix("http://").split(":")
         _, connection = await asyncio.open_connection(host, int(port))
-        connection.write(b"POST /v1/responses HTTP/1.1\r\nHost: relay\r\nContent-Length: 2\r\n\r\n{}")
+        connection.write(b"POST /mcp/c HTTP/1.1\r\nHost: relay\r\nContent-Length: 2\r\n\r\n{}")
         while not emitted:
             await asyncio.sleep(0.01)
         connection.close()
@@ -141,14 +117,17 @@ async def test_runner_exits_when_the_cli_leaves_a_model_request_open(monkeypatch
         # The worker never answers this request, and the finished CLI no longer waits for it.
         await asyncio.wait_for(runner.main(), timeout=10)
 
-    # The turn's end carries how many model requests the CLI made, whichever CLI it was.
     assert emitted == [
-        {"type": "model_request", "id": 1, "route": "responses", "body": {}},
-        {"type": "done", "requests": 1, "text": "Done.", "stop_reason": "end_turn", "input_tokens": 3, "output_tokens": 2},
+        {"type": "mcp_request", "id": 1, "connection": "c", "method": "POST", "body": "{}", "headers": {}},
+        {"type": "done", "text": "Done.", "stop_reason": "end_turn", "input_tokens": 3, "output_tokens": 2},
     ]
 
 
-TURN = {"harness": "", "model": "provider/model", "prompt": "List.", "workdir": "/workspace", "mcp": ["connection-1"]}
+BROKER = "https://moyai.test/broker/native"
+TURN = {
+    "harness": "", "model": "provider/model", "prompt": "List.", "workdir": "/workspace", "mcp": ["connection-1"],
+    "gateway": BROKER, "key": "this-turns-key",
+}
 MCP_SERVER = "http://relay/mcp/connection-1"
 
 
@@ -158,6 +137,7 @@ def cli(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> SimpleNamespace:
     emitted: list[dict[str, Any]] = []
     monkeypatch.setattr(runner, "emit", lambda **message: emitted.append(message))
     monkeypatch.setattr(runner, "STATE", tmp_path / "cli-session")
+    monkeypatch.setenv(runner.CODEX_KEY, "")
     runner.STATE.write_text("conversation-1")
     return SimpleNamespace(emitted=emitted, seen=dict[str, Any](), steering=asyncio.Queue[dict[str, Any]]())
 
@@ -222,10 +202,10 @@ async def test_claude_code_turn_runs_through_the_agent_sdk_on_the_saved_conversa
 
     options = cli.seen["options"]
     assert (options["resume"], options["model"], options["cwd"]) == ("conversation-1", "provider/model", "/workspace")
-    # Claude Code's own system prompt, no approval prompts, and every model call through the relay.
+    # Claude Code's own system prompt, no approval prompts, and every model call to the broker with the turn's key.
     assert options["system_prompt"] == {"type": "preset", "preset": "claude_code"}
     assert options["permission_mode"] == "bypassPermissions"
-    assert options["env"]["ANTHROPIC_BASE_URL"] == "http://relay"
+    assert (options["env"]["ANTHROPIC_BASE_URL"], options["env"]["ANTHROPIC_AUTH_TOKEN"]) == (BROKER, "this-turns-key")
     assert options["mcp_servers"] == {"litellm_connecti": {"type": "http", "url": MCP_SERVER}}
     assert cli.seen["sent"][0]["message"] == {"role": "user", "content": "List."} and cli.seen["closed"]
     assert cli.emitted == [
@@ -262,7 +242,7 @@ async def test_claude_code_turn_lasts_until_a_message_sent_while_it_wrote_its_an
 
 
 async def test_message_the_cli_does_not_take_is_reported_as_not_accepted(cli: SimpleNamespace) -> None:
-    relay, reader, taken = runner.ModelRelay(), asyncio.StreamReader(), []
+    relay, reader, taken = runner.McpRelay(), asyncio.StreamReader(), []
     reader.feed_data(b'{"id": "turn-2", "steer": "Use tabs."}\n{"id": "turn-3", "steer": "Too late."}\n')
     reader.feed_eof()
     await relay.deliver(reader)
@@ -373,9 +353,13 @@ async def test_codex_turn_runs_through_the_codex_sdk_on_the_saved_thread(
     # The computer is the sandbox: nothing waits for an approval nobody can give.
     assert (settings["sandbox"], settings["approval_mode"]) == ("full_access", "deny_all")
     assert settings["config"] == {
-        "model_providers": {"moyai": {"name": "Moyai", "base_url": "http://relay/v1", "wire_api": "responses"}},
+        "model_providers": {"moyai": {
+            "name": "Moyai", "base_url": BROKER + "/v1", "wire_api": "responses", "env_key": "MOYAI_TURN_KEY",
+        }},
         "mcp_servers": {"litellm_connecti": {"url": MCP_SERVER, "default_tools_approval_mode": "approve"}},
     }
+    # Codex reads its key from the variable its provider names.
+    assert os.environ["MOYAI_TURN_KEY"] == "this-turns-key"
     assert cli.emitted == [
         {"type": "text", "delta": "Looking."},
         {"type": "tool_call", "id": "call-1", "name": "commandExecution", "input": {"command": "ls", "cwd": "/workspace"}},
@@ -548,7 +532,7 @@ async def test_opencode_turn_runs_through_its_server_on_the_saved_session(
     assert (options["cwd"], options["stdin"]) == ("/workspace", asyncio.subprocess.DEVNULL)
     config = json.loads(options["env"]["OPENCODE_CONFIG_CONTENT"])
     assert config["model"] == "moyai/provider/model"
-    assert config["provider"]["moyai"]["options"]["baseURL"] == "http://relay/v1"
+    assert config["provider"]["moyai"]["options"] == {"baseURL": BROKER + "/v1", "apiKey": "this-turns-key"}
     assert config["mcp"] == {"litellm_connecti": {"type": "remote", "url": MCP_SERVER}}
     assert config["permission"] == {"*": "allow", "question": "deny"}
     # The message names its model: the saved chat may have last used another one.
@@ -592,11 +576,12 @@ async def test_opencode_turn_lasts_until_a_message_sent_while_it_wrote_its_answe
 
 
 class Runner:
-    """The process in the computer: asks for one model call, then reports what the CLI did."""
+    """The process in the computer: reports what the CLI did."""
 
     def __init__(self, events: list[dict[str, Any]]) -> None:
         self.events, self.lines, self.buffer = events, list[dict[str, Any]](), b""
-        self.closed = False
+        # How many messages sent mid-turn the worker hands over before the CLI reports on any.
+        self.closed, self.handed = False, 0
         self.stdin = SimpleNamespace(write=self.write, write_eof=self.write_eof, drain=SimpleNamespace(aio=self.drain))
         self.stderr = SimpleNamespace(read=SimpleNamespace(aio=self.read_error))
         self.stdout = self.output()
@@ -615,38 +600,22 @@ class Runner:
         return "the CLI was stopped"
 
     async def output(self) -> AsyncIterator[str]:
-        for event in (MODEL_REQUEST, *self.events):
+        for event in self.events:
             yield json.dumps(event)
             # A request waits for the worker's whole reply, or for the worker to close the input.
             while event["type"].endswith("_request") and not self.closed and not any(
                 line.get("id") == event["id"] and line.get("end") for line in self.lines
-            ):
+            ) or event["type"] == "text" and sum("steer" in line for line in self.lines) < self.handed:
                 await asyncio.sleep(0)
 
 
 class Rig:
-    def __init__(self, monkeypatch: pytest.MonkeyPatch, events: list[dict[str, Any]], *, refuse: bool = False) -> None:
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, events: list[dict[str, Any]]) -> None:
         self.process = Runner(events)
-        self.requests, self.published = list[httpx.Request](), list[object]()
+        self.published = list[object]()
         self.step_events, self.snapshots, self.references = list[Any](), list[Any](), list[Any]()
         self.files, self.mcp_requests = dict[str, bytes](), list[tuple[Any, ...]]()
         self.steering, self.receipts = dict[str, SteeringInput](), list[tuple[str, str]]()
-        self.reply, self.broken = [REPLY], False
-
-        async def stream() -> AsyncIterator[bytes]:
-            for piece in self.reply:
-                yield piece
-                await asyncio.sleep(0)
-            if self.broken:
-                raise httpx.ReadError("the gateway closed the answer without ending it")
-
-        def gateway(request: httpx.Request) -> httpx.Response:
-            self.requests.append(request)
-            if refuse:
-                harness_turn.INFERENCE_ACTIVITY.get().admission_error = PermissionError("refused")
-                return httpx.Response(403, headers={"x-moyai-inference-denied": "1"})
-            return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=stream())
-
         async def publish(_: object, stream: AsyncIterator[object]) -> None:
             self.published += [event async for event in stream]
 
@@ -676,10 +645,14 @@ class Rig:
                 filesystem=SimpleNamespace(write_bytes=SimpleNamespace(aio=write)),
             )
 
+        async def requests(turn: str) -> int:
+            assert turn == "turn"
+            return 2
+
         runtime = SimpleNamespace(
-            settings=SimpleNamespace(
-                model_timeout_seconds=30, gateway_key=SecretStr("worker-key"), gateway_url="https://gateway.test/v1/",
-                modal_app="test", computer_lifetime=60, computer_idle_timeout=30,
+            settings=SimpleNamespace(modal_app="test", computer_lifetime=60, computer_idle_timeout=30),
+            product_inference=SimpleNamespace(
+                settings=SimpleNamespace(broker_base_url="https://moyai.test"), requests=requests,
             ),
             stores=SimpleNamespace(steps=SimpleNamespace(
                 append_event=lambda event: record(self.step_events, event),
@@ -701,7 +674,9 @@ class Rig:
         monkeypatch.setattr(harness_turn, "gateway_client", lambda _database, grant, _authorize, actor_id: (
             SimpleNamespace(request=lambda *sent, **named: mcp(f"{grant.id} as {actor_id}", *sent, **named))
         ))
-        monkeypatch.setattr(harness_turn, "InferenceUsageTransport", lambda **_: httpx.MockTransport(gateway))
+        monkeypatch.setattr(harness_turn, "turn_key", lambda _broker, scope, activity, logical: (
+            f"key for {scope.turn_id} of {scope.session_id}: {activity} {logical}"
+        ))
         monkeypatch.setattr(harness_turn, "ModalSandboxBackend", lambda **_: SimpleNamespace(get_sandbox=get_sandbox))
         monkeypatch.setattr(harness_turn, "workflow_stream_event_handler", lambda _: publish)
         monkeypatch.setattr(moyai.agent, "workspace_image", lambda: None)
@@ -718,36 +693,7 @@ class Rig:
         return await ActivityEnvironment().run(harness_turn.harness_turn, prepared)
 
 
-async def test_model_answer_is_read_while_a_write_to_the_computer_is_on_its_way(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    rig = Rig(monkeypatch, [
-        {"type": "done", "text": "Done.", "stop_reason": "end_turn", "input_tokens": 1, "output_tokens": 1, "requests": 1},
-    ])
-    # Some gateways close an answer without ending it, after its last piece: the CLI still gets all of it.
-    rig.reply, rig.broken = [b"data: %d\n\n" % number for number in range(50)], True
-    writes, drain = 0, rig.process.drain
-
-    async def slow() -> None:
-        # A write to the computer takes longer than the model takes to write its next words.
-        nonlocal writes
-        writes += 1
-        await asyncio.sleep(0.01)
-        await drain()
-
-    rig.process.stdin.drain.aio = slow
-
-    await rig.run()
-
-    assert [line["data"] for line in rig.process.lines if "data" in line] == [
-        base64.b64encode(piece).decode() for piece in rig.reply
-    ]
-    assert rig.process.lines[-1] == {"id": 1, "end": True}
-    # One write for each piece hands the CLI a long answer a few words a second.
-    assert writes < 10
-
-
-async def test_cli_turn_makes_its_model_call_as_the_worker_and_saves_what_the_cli_did(
+async def test_cli_turn_gives_the_cli_the_broker_and_its_key_and_saves_what_the_cli_did(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     rig = Rig(monkeypatch, [
@@ -756,26 +702,19 @@ async def test_cli_turn_makes_its_model_call_as_the_worker_and_saves_what_the_cl
         {"type": "tool_call", "id": "call-1", "name": "bash", "input": {"command": "ls"}},
         {"type": "tool_result", "id": "call-1", "output": "a.txt", "failed": False},
         {"type": "text", "delta": "One file."},
-        {"type": "done", "text": "One file.", "stop_reason": "end_turn", "input_tokens": 12, "output_tokens": 5,
-         "requests": 2},
+        {"type": "done", "text": "One file.", "stop_reason": "end_turn", "input_tokens": 12, "output_tokens": 5},
     ])
 
     completed = await rig.run()
 
     assert rig.command == harness_turn.RUNNER and rig.options["env"] == {"IS_SANDBOX": "1"}
-    assert rig.process.lines == [
-        {"harness": "codex", "model": "openai/test-model", "prompt": "List the files.", "workdir": "/workspace",
-         "mcp": []},
-        {"id": 1, "status": 200, "headers": {"content-type": "text/event-stream"}},
-        {"id": 1, "data": base64.b64encode(REPLY).decode()},
-        {"id": 1, "end": True},
-    ]
+    # The CLI is told where the broker is and given a key made for this turn and this activity, and nothing else.
+    assert rig.process.lines == [{
+        "harness": "codex", "model": "openai/test-model", "prompt": "List the files.", "workdir": "/workspace",
+        "mcp": [], "gateway": "https://moyai.test/broker/native",
+        "key": "key for turn of session: default/test/test-run/test/1 default/test/turn/test",
+    }]
     assert rig.process.closed
-    request, = rig.requests
-    # The worker's credential and the session's model, whatever name the CLI sent.
-    assert str(request.url) == "https://gateway.test/v1/responses"
-    assert request.headers["authorization"] == "Bearer worker-key"
-    assert json.loads(request.content) == {"model": "openai/test-model", "input": "hi"}
 
     assert [type(event) for event in rig.published] == [
         ResponseStart, PartStartEvent, PartDeltaEvent, FunctionToolCallEvent, FunctionToolResultEvent,
@@ -804,7 +743,6 @@ async def test_cli_turn_puts_the_uploads_on_the_computer_and_names_them_in_the_p
 ) -> None:
     rig = Rig(monkeypatch, [{
         "type": "done", "text": "Seen.", "stop_reason": "end_turn", "input_tokens": 1, "output_tokens": 1,
-        "requests": 1,
     }])
 
     completed = await rig.run([
@@ -836,8 +774,7 @@ async def test_message_sent_mid_turn_is_handed_to_the_cli_and_saved_once_the_cli
         # The computer cannot acknowledge a message the worker never handed it.
         {"type": "steered", "id": "another-chat", "accepted": True},
         {"type": "text", "delta": "Tabs it is."},
-        {"type": "done", "text": "Tabs it is.", "stop_reason": "end_turn", "input_tokens": 12, "output_tokens": 5,
-         "requests": 2},
+        {"type": "done", "text": "Tabs it is.", "stop_reason": "end_turn", "input_tokens": 12, "output_tokens": 5},
     ])
     rig.steering = {
         "turn-2": SteeringInput("turn-2", "Use tabs.", images=[
@@ -845,6 +782,7 @@ async def test_message_sent_mid_turn_is_handed_to_the_cli_and_saved_once_the_cli
         ]),
         "turn-3": SteeringInput("turn-3", "And spaces."),
     }
+    rig.process.handed = 2
 
     completed = await rig.run()
 
@@ -875,7 +813,6 @@ async def test_cli_turn_sends_mcp_requests_through_the_persons_gateway_connectio
 
     rig = Rig(monkeypatch, [request(2, "open"), request(3, "reads-only"), {
         "type": "done", "text": "Listed.", "stop_reason": "end_turn", "input_tokens": 1, "output_tokens": 1,
-        "requests": 1,
     }])
     gateway = {"gateway": {"url": "https://gateway.test"}}
 
@@ -906,7 +843,7 @@ async def test_cli_turn_sends_mcp_requests_through_the_persons_gateway_connectio
 async def test_cli_failure_fails_the_turn_instead_of_becoming_its_answer(monkeypatch: pytest.MonkeyPatch) -> None:
     rig = Rig(monkeypatch, [{
         "type": "done", "text": "API Error: 400 no healthy deployments for this model", "stop_reason": "runtime_error",
-        "input_tokens": 0, "output_tokens": 0, "requests": 1,
+        "input_tokens": 0, "output_tokens": 0,
     }])
 
     with pytest.raises(ApplicationError) as failed:
@@ -916,13 +853,15 @@ async def test_cli_failure_fails_the_turn_instead_of_becoming_its_answer(monkeyp
     assert rig.snapshots == []
 
 
-async def test_refused_model_call_stops_the_cli_and_fails_the_turn(monkeypatch: pytest.MonkeyPatch) -> None:
-    rig = Rig(monkeypatch, [], refuse=True)
+async def test_computer_whose_runner_still_asks_the_worker_for_model_calls_fails_the_turn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rig = Rig(monkeypatch, [{"type": "model_request", "id": 1, "route": "responses", "body": {"input": "hi"}}])
 
-    with pytest.raises(ApplicationError) as refused:
+    with pytest.raises(ApplicationError) as failed:
         await rig.run()
 
-    assert refused.value.type == "MoyaiInferenceAdmissionDenied" and refused.value.non_retryable
-    # The CLI is told nothing about the refused request; its input is closed instead.
+    assert failed.value.type == "MoyaiHarnessFailed" and "earlier version" in failed.value.message
+    # The worker makes no model call for a computer; the CLI is stopped instead of left waiting for one.
     assert rig.process.lines[1:] == [] and rig.process.closed
     assert rig.snapshots == []
