@@ -237,6 +237,7 @@ async def codex(
         },
     }
     text, failed, tokens = "", False, {"input_tokens": 0, "output_tokens": 0}
+    answers: dict[str, str] = {}
     async with AsyncCodex() as client:
         thread = await (client.thread_resume(session, **settings) if session else client.thread_start(**settings))
         remember(thread.id)
@@ -252,6 +253,10 @@ async def codex(
                         kind, item_id = item.pop("type"), item.pop("id")
                         if kind == "agentMessage":
                             text = item["text"]
+                            # A message Codex takes just as it finishes an answer gets a second answer in the
+                            # same turn. Both are the turn's answer. One it began and dropped stays empty.
+                            if item.get("phase") == "final_answer":
+                                answers[item_id] = text
                         elif kind in CODEX_CONVERSATION:
                             continue
                         elif event.method == "item/started":
@@ -268,11 +273,12 @@ async def codex(
                         for name in tokens:
                             tokens[name] += getattr(payload.token_usage.last, name)
                     elif event.method == "turn/completed" and payload.turn.error:
-                        text, failed = payload.turn.error.message, True
+                        answers, text, failed = {}, payload.turn.error.message, True
         except asyncio.CancelledError:
             await turn.interrupt()
             raise
-    return {"failed": failed, "text": text, **tokens}
+    # When the model does not mark which messages are answers, the last message is the answer, as in Codex's own SDK.
+    return {"failed": failed, "text": "\n\n".join(filter(None, answers.values())) or text, **tokens}
 
 
 async def opencode(

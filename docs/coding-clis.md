@@ -61,7 +61,8 @@ it reaches the model is that CLI's logic, the same as in its terminal.
 2. The runner passes it to the CLI and reports whether the CLI took it.
 3. A message the CLI took is marked accepted and saved in the turn's conversation at that
    point, and the turn's answer covers it. If it arrives while the CLI writes its final
-   answer, the CLI answers it next and the turn lasts until it has.
+   answer, the CLI answers it next and the turn lasts until it has. The saved answer
+   holds every answer the CLI wrote in the turn.
 4. A message the CLI did not take, because its turn had ended, stays saved and runs as
    the next turn.
 5. If the turn fails, a message it had taken ends with it and does not run again. One it

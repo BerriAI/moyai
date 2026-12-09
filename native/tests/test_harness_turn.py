@@ -299,33 +299,15 @@ async def test_stop_interrupts_claude_code_and_keeps_the_conversation_for_the_ne
     assert cli.seen["interrupted"] and cli.seen["closed"]
 
 
-async def test_codex_turn_runs_through_the_codex_sdk_on_the_saved_thread(
-    monkeypatch: pytest.MonkeyPatch, cli: SimpleNamespace,
-) -> None:
-    def event(method: str, **payload: Any) -> SimpleNamespace:
-        return SimpleNamespace(method=method, payload=SimpleNamespace(**payload))
+def event(method: str, **payload: Any) -> SimpleNamespace:
+    return SimpleNamespace(method=method, payload=SimpleNamespace(**payload))
 
-    def item(**fields: Any) -> SimpleNamespace:
-        return SimpleNamespace(root=SimpleNamespace(model_dump=lambda **_: dict(fields)))
 
-    def used(input_tokens: int, output_tokens: int) -> SimpleNamespace:
-        return SimpleNamespace(last=SimpleNamespace(input_tokens=input_tokens, output_tokens=output_tokens))
+def item(**fields: Any) -> SimpleNamespace:
+    return SimpleNamespace(root=SimpleNamespace(model_dump=lambda **_: dict(fields)))
 
-    command = {"type": "commandExecution", "id": "call-1", "command": "ls", "cwd": "/workspace", "process_id": "7"}
-    tool = {"type": "mcpToolCall", "id": "call-2", "server": "litellm_connecti", "tool": "search", "arguments": {}}
-    events = [
-        event("item/started", item=item(type="reasoning", id="r-1", summary=[])),
-        event("item/agentMessage/delta", delta="Looking."),
-        event("item/started", item=item(**command, status="inProgress")),
-        event("item/completed", item=item(**command, status="completed", aggregated_output="a.txt\n")),
-        event("thread/tokenUsage/updated", token_usage=used(7, 2)),
-        event("item/started", item=item(**tool, status="inProgress")),
-        event("item/completed", item=item(**tool, status="failed", error={"message": "refused"})),
-        event("item/completed", item=item(type="agentMessage", id="m-1", text="One file.")),
-        event("thread/tokenUsage/updated", token_usage=used(5, 3)),
-        event("turn/completed", turn=SimpleNamespace(error=None)),
-    ]
 
+def codex_sdk(monkeypatch: pytest.MonkeyPatch, cli: SimpleNamespace, events: list[SimpleNamespace]) -> None:
     class Turn:
         async def steer(self, text: str) -> None:
             cli.seen["steered"] = text
@@ -358,6 +340,27 @@ async def test_codex_turn_runs_through_the_codex_sdk_on_the_saved_thread(
         Sandbox=SimpleNamespace(full_access="full_access"),
     ))
 
+
+async def test_codex_turn_runs_through_the_codex_sdk_on_the_saved_thread(
+    monkeypatch: pytest.MonkeyPatch, cli: SimpleNamespace,
+) -> None:
+    def used(input_tokens: int, output_tokens: int) -> SimpleNamespace:
+        return SimpleNamespace(last=SimpleNamespace(input_tokens=input_tokens, output_tokens=output_tokens))
+
+    command = {"type": "commandExecution", "id": "call-1", "command": "ls", "cwd": "/workspace", "process_id": "7"}
+    tool = {"type": "mcpToolCall", "id": "call-2", "server": "litellm_connecti", "tool": "search", "arguments": {}}
+    codex_sdk(monkeypatch, cli, [
+        event("item/started", item=item(type="reasoning", id="r-1", summary=[])),
+        event("item/agentMessage/delta", delta="Looking."),
+        event("item/started", item=item(**command, status="inProgress")),
+        event("item/completed", item=item(**command, status="completed", aggregated_output="a.txt\n")),
+        event("thread/tokenUsage/updated", token_usage=used(7, 2)),
+        event("item/started", item=item(**tool, status="inProgress")),
+        event("item/completed", item=item(**tool, status="failed", error={"message": "refused"})),
+        event("item/completed", item=item(type="agentMessage", id="m-1", text="One file.")),
+        event("thread/tokenUsage/updated", token_usage=used(5, 3)),
+        event("turn/completed", turn=SimpleNamespace(error=None)),
+    ])
     cli.steering.put_nowait({"id": "turn-2", "steer": "Use tabs."})
 
     done = await runner.run_turn({**TURN, "harness": "codex"}, "http://relay", cli.steering)
@@ -382,6 +385,42 @@ async def test_codex_turn_runs_through_the_codex_sdk_on_the_saved_thread(
     ]
     assert done == {"failed": False, "text": "One file.", "input_tokens": 12, "output_tokens": 5}
     assert runner.STATE.read_text() == "thread-2"
+
+
+async def test_codex_turn_keeps_the_answer_it_finished_before_it_took_and_answered_another_message(
+    monkeypatch: pytest.MonkeyPatch, cli: SimpleNamespace,
+) -> None:
+    def wrote(method: str, message: str, text: str, phase: str = "final_answer") -> SimpleNamespace:
+        return event(method, item=item(type="agentMessage", id=message, text=text, phase=phase))
+
+    codex_sdk(monkeypatch, cli, [
+        wrote("item/completed", "m-1", "Looking.", "commentary"),
+        wrote("item/completed", "m-2", "Red."),
+        event("item/started", item=item(type="userMessage", id="u-2", content=[])),
+        # Steered while it writes, Codex drops the message it had begun and writes another.
+        wrote("item/started", "m-3", ""),
+        wrote("item/started", "m-4", ""),
+        wrote("item/completed", "m-4", "Paris."),
+        wrote("item/completed", "m-5", ""),
+        event("turn/completed", turn=SimpleNamespace(error=None)),
+    ])
+
+    done = await runner.run_turn({**TURN, "harness": "codex"}, "http://relay", cli.steering)
+
+    assert done["text"] == "Red.\n\nParis."
+
+
+async def test_codex_turn_that_fails_after_an_answer_reports_the_failure(
+    monkeypatch: pytest.MonkeyPatch, cli: SimpleNamespace,
+) -> None:
+    codex_sdk(monkeypatch, cli, [
+        event("item/completed", item=item(type="agentMessage", id="m-1", text="Red.", phase="final_answer")),
+        event("turn/completed", turn=SimpleNamespace(error=SimpleNamespace(message="The model refused."))),
+    ])
+
+    done = await runner.run_turn({**TURN, "harness": "codex"}, "http://relay", cli.steering)
+
+    assert (done["failed"], done["text"]) == (True, "The model refused.")
 
 
 async def previous_cli(monkeypatch: pytest.MonkeyPatch, cli: SimpleNamespace, exits: bool) -> list[str]:
