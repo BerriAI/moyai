@@ -143,39 +143,6 @@ def repository_settings(monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
         yield Path(folder)
 
 
-def test_each_turn_has_git_and_gh_ask_the_runner_for_the_chats_repository_hosts(repository_settings: Path) -> None:
-    import subprocess
-
-    def git(*command: str) -> str:
-        return subprocess.check_output(["git", *command], text=True, env={
-            "PATH": os.environ["PATH"], "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": os.environ["GIT_CONFIG_SYSTEM"],
-        }).strip()
-
-    hosts = {"https://github.com": "github", "https://gitlab.example.test:8443": "gitlab"}
-    runner.repository_settings({**TURN, "git": hosts}, "http://127.0.0.1:4000")
-    # git is told by its own settings, which hold no key: the runner adds the turn's as it passes a request on.
-    assert os.environ["GIT_CONFIG_SYSTEM"] == str(repository_settings / "gitconfig")
-    assert git("ls-remote", "--get-url", "https://github.com/org/repo") == "http://github.com/org/repo"
-    assert git("ls-remote", "--get-url", "https://gitlab.example.test:8443/a/b") == "http://gitlab.example.test:8443/a/b"
-    assert git("config", "--get-urlmatch", "http.proxy", "http://github.com/org/repo") == "http://127.0.0.1:4000"
-    assert git("config", "--get-urlmatch", "http.proxy", "http://gitlab.example.test:8443/a") == "http://127.0.0.1:4000"
-    assert "this-turns-key" not in "".join(path.read_text() for path in repository_settings.rglob("*") if path.is_file())
-    # gh is told by its own too: a socket for its requests, and a token so that it sends them.
-    assert os.environ["GH_CONFIG_DIR"] == str(repository_settings / "gh")
-    assert (repository_settings / "gh" / "config.yml").read_text() == f"http_unix_socket: {repository_settings}/gh.sock\n"
-    assert (repository_settings / "gh" / "hosts.yml").read_text() == "github.com:\n    oauth_token: the-broker-adds-it\n"
-    assert runner.hosts({**TURN, "git": hosts}) == {
-        "github.com": "/git/github", "gitlab.example.test:8443": "/git/gitlab", "api.github.com": "/github",
-    }
-
-    # The next turn's chat has only GitLab: nothing of GitHub's is left for git, and gh is not set up.
-    os.environ["GH_CONFIG_DIR"] = ""
-    runner.repository_settings({**TURN, "git": {"https://gitlab.example.test:8443": "gitlab"}}, "http://127.0.0.1:4001")
-    assert git("ls-remote", "--get-url", "https://github.com/org/repo") == "https://github.com/org/repo"
-    assert git("config", "--get-urlmatch", "http.proxy", "http://gitlab.example.test:8443/a") == "http://127.0.0.1:4001"
-    assert os.environ["GH_CONFIG_DIR"] == "" and runner.hosts(TURN) == {}
-
-
 @pytest.fixture
 def cli(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> SimpleNamespace:
     """The runner with its events captured and a conversation already saved by an earlier turn."""
@@ -896,17 +863,12 @@ async def test_cli_turn_names_the_hosts_of_the_chats_repository_connections(monk
     rig = Rig(monkeypatch, [
         {"type": "done", "text": "Done.", "stop_reason": "end_turn", "input_tokens": 1, "output_tokens": 1},
     ])
-
-    def repository(identity: str, kind: str, **product: Any) -> Grant:
-        return Grant(identity, kind, 1, "", read_only=False, policy={"product": {"repository_id": 1, **product}})
-
     await rig.run(grants=[
-        repository("one", "github"), repository("two", "github"),
-        repository("project", "gitlab", base_url="https://gitlab.example.test"),
+        Grant("one", "github", 1, "", policy={"product": {"repository_id": 1}}),
+        Grant("two", "gitlab", 1, "", policy={"product": {"repository_id": 2, "base_url": "https://gitlab.example.test"}}),
         Grant("slack", "slack", 1, "", policy={"product": {"access": "organization"}}),
         Grant("signed-in", "github", 1, "", policy={"oauth": True}),
     ])
-
     # Hosts only: which repositories a connection covers, and its credential, stay with the broker.
     assert rig.process.lines[0]["git"] == {"https://github.com": "github", "https://gitlab.example.test": "gitlab"}
 

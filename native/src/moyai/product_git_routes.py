@@ -14,11 +14,14 @@ import re
 from collections.abc import AsyncIterator
 from dataclasses import replace
 from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
 
 import httpx
 from app.connector_errors import ConnectorError
 from app.db import database as source_database
+from app.github_coding import SCOPES
 from app.gitlab_transport import GitLabTransport
+from app.repository_identity import canonical_repository_url
 from fastapi import APIRouter, HTTPException, Request
 from starlette.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
 
@@ -34,7 +37,8 @@ if TYPE_CHECKING:
 GITHUB = "https://github.com"
 PROVIDERS = {"github": "GitHub", "gitlab": "GitLab"}
 OVER = "This chat's turn is over, or its connections changed."
-PATH = re.compile(r"((?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+?)(?:\.git)?/(info/refs|git-upload-pack|git-receive-pack)")
+# All git asks a host over HTTP: what it has, a fetch and a push.
+CALLS = ("info/refs", "git-upload-pack", "git-receive-pack")
 LENGTH = re.compile(rb"[0-9a-f]{4}")
 UPDATE = re.compile(rb"[0-9a-f]+ [0-9a-f]+ ([^\0\n]+)(\0[^\n]*)?\n?")
 # All a push may ask of the host beyond its branches: a GitLab merge request, which nothing here merges.
@@ -119,26 +123,22 @@ async def refusal(packets: Packets, session: str) -> Response | None:
 
 
 async def access(
-    connections: ProductConnections, scope: RunScope, provider: str, repository: str, *, writing: bool,
-) -> tuple[str, str, dict[str, str]]:
-    """The repository's host and its name there, and the credential of the one connection selected for the chat
-    that allows this."""
-    origin = GITHUB if provider == "github" else next((
-        str(grant.policy["product"]["base_url"]) for grant in scope.grants
-        if grant.kind == "gitlab" and grant.policy.get("product")
-    ), "")
+    connections: ProductConnections, scope: RunScope, provider: str, origin: str, repository: str, *, writing: bool,
+) -> tuple[str, dict[str, str]]:
+    """The repository's name on its host, and the credential of the one connection selected for the chat that
+    allows this."""
     connector = getattr(connections.connectors, provider)
     try:
         target = await source_database(connector.target, repository)
     except ConnectorError:
-        return origin, repository, {}
+        return repository, {}
     selected = [
         grant for grant in scope.grants
         if grant.kind == provider and (grant.policy.get("product") or {}).get("repository_id") == target
         and permits(grant, "publish_branch" if writing else "checkout", writing=writing)
     ]
     if len(selected) != 1:
-        return origin, repository, {}
+        return repository, {}
     token = (await connections.credentials(scope, selected[0], write=writing))["access_token"]
     if provider == "github":
         # The token is for that repository alone; its current name also serves one it was renamed from.
@@ -149,7 +149,7 @@ async def access(
             lambda bound: bound.gitlab.request("GET", f"/projects/{target}", token=token, base_url=origin),
         )
         (name, _), user = metadata(info, origin=origin, target=target, requested_url=f"{origin}/{repository}"), "oauth2"
-    return origin, name, {"Authorization": "Basic " + base64.b64encode(f"{user}:{token}".encode()).decode()}
+    return name, {"Authorization": "Basic " + base64.b64encode(f"{user}:{token}".encode()).decode()}
 
 
 async def pull_request_token(connections: ProductConnections, scope: RunScope, *, writing: bool) -> str:
@@ -169,7 +169,7 @@ async def pull_request_token(connections: ProductConnections, scope: RunScope, *
         "POST", f"/app/installations/{int(bound.github.saved_credentials()['installation_id'])}/access_tokens",
         token=bound.github.app_jwt(), json={
             "repository_ids": [grant.policy["product"]["repository_id"] for grant in grants],
-            "permissions": {"contents": "read", "pull_requests": "write" if writing else "read"},
+            "permissions": SCOPES["contents_read"] | SCOPES["pull_requests_write" if writing else "pull_requests_read"],
         },
     ))
     await connections.check(scope, grants[0])
@@ -187,17 +187,24 @@ def product_git_routes(runtime: Runtime) -> APIRouter:
 
     @router.api_route("/broker/native/git/{provider}/{path:path}", methods=["GET", "POST"], include_in_schema=False)
     async def git(request: Request, provider: str, path: str) -> Response:
-        match, turn = PATH.fullmatch(path), _turn(service, request.headers.get("authorization", ""))
-        if provider not in PROVIDERS or match is None or turn is None:
-            return Response(status_code=403)
-        repository, call = match.groups()
-        if any(not part.strip(".") for part in repository.split("/")) or (request.method == "GET") != (call == "info/refs"):
+        call = next((call for call in CALLS if path.endswith("/" + call)), "")
+        turn = _turn(service, request.headers.get("authorization", ""))
+        try:
+            if provider not in PROVIDERS or turn is None or not call or (request.method == "GET") != (call == "info/refs"):
+                raise ValueError("Not a request git makes of a host.")
+            origin = GITHUB if provider == "github" else next((
+                str(grant.policy["product"]["base_url"]) for grant in turn[0].grants
+                if grant.kind == "gitlab" and grant.policy.get("product")
+            ), "")
+            # The repository address as the built-in agent reads one: a host's own path and nothing that steers it.
+            repository = urlsplit(canonical_repository_url(f"{origin}/{path.removesuffix('/' + call)}")).path[1:]
+        except ValueError:
             return Response(status_code=403)
         asked = {name: value for name, value in request.query_params.items() if name == "service"}
         writing = "git-receive-pack" in (call, asked.get("service"))
         try:
             scope = await live(turn[0])
-            origin, repository, credential = await access(connections, scope, provider, repository, writing=writing)
+            repository, credential = await access(connections, scope, provider, origin, repository, writing=writing)
         except (PermissionError, HTTPException):
             return PlainTextResponse(OVER + "\n", 403)
         except (ConnectorError, ValueError, TypeError):

@@ -400,10 +400,9 @@ DRIVERS = {"claude_code": claude_code, "codex": codex, "opencode": opencode}
 
 def hosts(request: dict[str, Any]) -> dict[str, str]:
     """Where in the broker each host of the chat's repository connections is, and GitHub's API beside GitHub."""
-    paths = {origin.partition("://")[2]: "/git/" + provider for origin, provider in request.get("git", {}).items()}
-    if "github.com" in paths:
-        paths["api.github.com"] = "/github"
-    return paths
+    connected = request.get("git", {})
+    paths = {origin.partition("://")[2]: "/git/" + provider for origin, provider in connected.items()}
+    return paths | ({"api.github.com": "/github"} if "github" in connected.values() else {})
 
 
 class Repositories:
@@ -464,7 +463,7 @@ def repository_settings(request: dict[str, Any], runner: str) -> None:
         for origin in request.get("git", {}) for host in [origin.partition("://")[2]]
     ))
     os.environ["GIT_CONFIG_SYSTEM"] = str(settings)
-    if "api.github.com" in hosts(request):
+    if "github" in request.get("git", {}).values():
         folder = STATE.with_name("gh")
         folder.mkdir(exist_ok=True)
         (folder / "config.yml").write_text(f"http_unix_socket: {STATE.with_name('gh.sock')}\n")
