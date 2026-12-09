@@ -51,9 +51,10 @@ turn exactly once.
 
 ## Connections and permissions
 
-Personal GitHub, Linear, Notion, Gmail and Calendar OAuth accounts can opt into
-automatic attention. Native MCP and LiteLLM MCP accounts can opt in while saving
-the connection: the server discovers declared read-only tools before the write
+Personal GitHub, Gmail and Calendar OAuth accounts can opt into automatic
+attention; Linear and Notion come from the gateway's MCP servers. Native MCP
+and LiteLLM MCP accounts can opt in while saving the connection: the server
+discovers declared read-only tools before the write
 transaction and saves the selected names as `attention_tools`. Initial consent
 can select the current read catalog; later edits preserve or narrow that selection
 without adding newly advertised tools. Discovery failure or an empty read catalog
@@ -140,7 +141,7 @@ captured grants on disposable PostgreSQL. Inference tests cover the new agent's
 authorization and retry accounting. Browser checks exercise the real React app
 against synthetic APIs, including 1440, 768 and 320 pixel layouts.
 `test_attention_batches.py` covers bounded rotation, retries and deferred-account
-revocation. `test_dot_provider_records.py` checks native Slack/Notion response
+revocation. `test_dot_provider_records.py` checks native Slack response
 shapes and verifies that quoted content stays with its own identity and revision.
 
 For connection enrollment, run the same workflow through the baseline and final

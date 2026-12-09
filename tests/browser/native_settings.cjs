@@ -253,15 +253,15 @@ for(const theme of ['dark','light'])for(const width of [1440,768,320])test(`Pers
   fixture.reset();fixture.state.role='member';
   const page=await open(t,'connections',width,theme);
   const apps=page.getByRole('region',{name:'Your apps',exact:true});
-  const connect=apps.getByRole('button',{name:'Connect personal Linear',exact:true});
+  const connect=apps.getByRole('button',{name:'Connect personal GitHub',exact:true});
   await connect.waitFor();assert.equal(await connect.isEnabled(),true);
   assert.equal(await apps.getByRole('button',{name:'Reconnect personal Slack',exact:true}).isEnabled(),true);
   assert.equal(await apps.locator('input:not([type="checkbox"])').count(),0);
   await connect.focus();assert.equal(await connect.evaluate(el=>el===document.activeElement),true);
   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
   await page.route('https://provider.example.test/**',route=>route.fulfill({contentType:'text/html',body:'<h1>Fixture provider consent</h1>'}));
-  await connect.click();await page.waitForURL('https://provider.example.test/authorize?provider=linear');
-  assert.equal(fixture.state.requests.filter(r=>r.path==='/api/personal-connections/linear/oauth').length,1);
+  await connect.click();await page.waitForURL('https://provider.example.test/authorize?provider=github');
+  assert.equal(fixture.state.requests.filter(r=>r.path==='/api/personal-connections/github/oauth').length,1);
 });
 test('Your apps reuses the existing Personal Slack authorization',async t=>{
   fixture.reset();
@@ -314,7 +314,7 @@ test('Revoked personal Slack access discards a late attention response',async t=
   assert.equal(await slack.getByRole('switch',{name:'Use proactively',exact:true}).count(),0);
   assert.equal(await slack.getByText('Saved. Dot is setting up its next check.',{exact:true}).count(),0);
 });
-for(const provider of ['github','linear','notion','google_calendar','gmail'])test(`${provider} connects with explicit proactive preference and no credential form`,async t=>{
+for(const provider of ['github','google_calendar','gmail'])test(`${provider} connects with explicit proactive preference and no credential form`,async t=>{
   fixture.reset();const row=fixture.state.personalApps.find(item=>item.provider===provider);
   row.configured=true;
   const page=await open(t,'connections');
@@ -382,29 +382,29 @@ test('Personal app errors retry and disconnect requires confirmation',async t=>{
   await apps.getByRole('alert').waitFor();fixture.state.personalAppsError=false;
   await apps.getByRole('button',{name:'Retry',exact:true}).click();
   fixture.state.personalAppMutationError=true;
-  await apps.getByRole('button',{name:'Connect personal Linear',exact:true}).click();
-  await apps.getByRole('status').filter({hasText:'Could not connect Linear'}).waitFor();
+  await apps.getByRole('button',{name:'Connect personal GitHub',exact:true}).click();
+  await apps.getByRole('status').filter({hasText:'Could not connect GitHub'}).waitFor();
   fixture.state.personalAppMutationError=false;
-  Object.assign(fixture.state.personalApps[0],{connected:true,connection_id:'personal-linear'});
+  Object.assign(fixture.state.personalApps[0],{connected:true,connection_id:'personal-github'});
   await page.reload();
-  await apps.getByRole('button',{name:'Disconnect personal Linear',exact:true}).click();
-  const dialog=page.getByRole('dialog',{name:'Disconnect Linear?',exact:true});
+  await apps.getByRole('button',{name:'Disconnect personal GitHub',exact:true}).click();
+  const dialog=page.getByRole('dialog',{name:'Disconnect GitHub?',exact:true});
   await dialog.getByRole('button',{name:'Cancel',exact:true}).click();
   assert.equal(fixture.state.requests.filter(r=>r.method==='DELETE').length,0);
-  await apps.getByRole('button',{name:'Disconnect personal Linear',exact:true}).click();
+  await apps.getByRole('button',{name:'Disconnect personal GitHub',exact:true}).click();
   await dialog.getByRole('button',{name:'Disconnect account',exact:true}).click();
-  await apps.getByRole('button',{name:'Connect personal Linear',exact:true}).waitFor();
-  assert.equal(fixture.state.requests.filter(r=>r.path==='/api/personal-connections/linear'&&r.method==='DELETE').length,1);
+  await apps.getByRole('button',{name:'Connect personal GitHub',exact:true}).waitFor();
+  assert.equal(fixture.state.requests.filter(r=>r.path==='/api/personal-connections/github'&&r.method==='DELETE').length,1);
 });
 test('Personal authorization responses cannot redirect a different signed-in user',async t=>{
   fixture.reset();
   let release;fixture.state.personalAppMutationGate=new Promise(resolve=>{release=resolve;});t.after(()=>release());
   const page=await open(t,'connections');
-  await page.getByRole('button',{name:'Connect personal Linear',exact:true}).click();
-  await page.getByRole('button',{name:'Connect personal Linear',exact:true}).filter({hasText:'Connecting'}).waitFor();
+  await page.getByRole('button',{name:'Connect personal GitHub',exact:true}).click();
+  await page.getByRole('button',{name:'Connect personal GitHub',exact:true}).filter({hasText:'Connecting'}).waitFor();
   await page.evaluate(()=>window.dispatchEvent(new Event('moyai:access-changed')));
   release();
-  await page.getByRole('button',{name:'Connect personal Linear',exact:true}).filter({hasText:/^Connect/}).waitFor();
+  await page.getByRole('button',{name:'Connect personal GitHub',exact:true}).filter({hasText:/^Connect/}).waitFor();
   assert.ok(page.url().startsWith(fixture.base));
 });
 test('Shared identities cannot initiate personal app authorization',async t=>{
@@ -416,7 +416,7 @@ test('Shared identities cannot initiate personal app authorization',async t=>{
   assert.equal(fixture.state.requests.filter(r=>r.path==='/api/personal-connections').length,0);
   await page.waitForLoadState('networkidle');assert.equal(await page.getByRole('region',{name:'MCP servers',exact:true}).count(),0);
 });
-for(const [id,name] of [['linear','Linear'],['slack','Slack'],['github','GitHub']])test(`${name} Connect opens authorization directly without token entry`,async t=>{
+for(const [id,name] of [['slack','Slack'],['github','GitHub']])test(`${name} Connect opens authorization directly without token entry`,async t=>{
   fixture.reset();fixture.state.organizationConnections=[organizationAccount(id)];
   const page=await open(t,'admin');
   await page.getByRole('button',{name:`Connect ${name}`,exact:true}).click();
@@ -449,14 +449,14 @@ test('New GitHub connection starts manifest registration with just the organizat
   assert.deepEqual(fixture.state.requests.find(r=>r.path==='/api/connections/github/oauth').body,{organization:'example-org'});
 });
 test('Organization authorization failure stays on the list and can be retried',async t=>{
-  fixture.reset();fixture.state.organizationConnections=[organizationAccount('linear')];
+  fixture.reset();fixture.state.organizationConnections=[organizationAccount('slack')];
   fixture.state.organizationOAuthError='The app configuration changed. Refresh and try again.';
   const page=await open(t,'admin');
-  await page.getByRole('button',{name:'Connect Linear',exact:true}).click();
+  await page.getByRole('button',{name:'Connect Slack',exact:true}).click();
   await page.getByRole('alert').filter({hasText:'The app configuration changed'}).waitFor();
   fixture.state.organizationOAuthError=null;
-  await page.getByRole('button',{name:'Connect Linear',exact:true}).click();
-  await page.waitForURL('**/?fixture-provider=linear#settings/admin');
+  await page.getByRole('button',{name:'Connect Slack',exact:true}).click();
+  await page.waitForURL('**/?fixture-provider=slack#settings/admin');
 });
 test('Workspace connections are on Admin settings, which members cannot open',async t=>{
   fixture.reset();fixture.state.role='member';

@@ -50,8 +50,8 @@ if TYPE_CHECKING:
     from .product_resources import ProductResources
     from .runtime import Runtime
 
-Provider = Literal["github", "gitlab", "linear", "notion", "slack"]
-PROVIDERS = ("github", "gitlab", "linear", "notion", "slack")
+Provider = Literal["github", "gitlab", "slack"]
+PROVIDERS = ("github", "gitlab", "slack")
 
 
 def _gitlab_origin(value: str) -> str:
@@ -234,7 +234,7 @@ class ProductConnections:
                     native_connections() if surface == "web" or (surface == "slack" and self.personal_github)
                     else (
                         Connection.kind.in_(["mcp", "litellm"])
-                        | (native_connections() & Connection.kind.in_(["github", "linear", "notion", "gmail", "google_calendar"]))
+                        | (native_connections() & Connection.kind.in_(["github", "gmail", "google_calendar"]))
                         if surface == "automation" else Connection.kind.in_(["mcp", "litellm"])
                     ),
                 )))
@@ -656,7 +656,7 @@ class ProductConnections:
     def _canonical_tools(self, scope: RunScope, grant: Grant) -> AbstractToolset[RunScope]:
         """Use canonical REST operations for API keys as well as OAuth tokens.
 
-        Hosted Notion/Slack MCP OAuth is not interchangeable with an existing
+        Hosted Slack MCP OAuth is not interchangeable with an existing
         integration token. Native FunctionToolset owns schema validation/execution;
         the canonical provider helpers own their fixed-origin REST protocol.
         """

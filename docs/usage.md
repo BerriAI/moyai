@@ -425,8 +425,7 @@ account context; changing that context requires a new conversation, rather than
 inheriting files from an account that is no longer selected.
 
 - GitHub uses a token with the intended repository permissions.
-- Linear uses an API key or OAuth access token.
-- Notion's hosted tools require an OAuth access token, not an integration token.
+- Linear and Notion have no built-in account: the gateway's MCP servers provide them.
 - Personal Slack tools require a user token, not a bot token.
 
 To add a remote MCP connection, an administrator opens **Settings → Admin

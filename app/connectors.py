@@ -14,17 +14,10 @@ from . import (
     gmail_tools,
     google_calendar_changes,
     google_calendar_tools,
-    notion_tools,
     slack_tools,
 )
 from .connector_errors import ConnectorError
-from .connector_schemas import (
-    Args,
-    CursorPage,
-    LinearIssueId,
-    LinearOptions,
-    LinearUpdateIssue,
-)
+from .connector_schemas import Args, CursorPage
 from .db import Store, database, now
 from .github import TOOLS as GITHUB_TOOLS
 from .github import GitHub
@@ -37,10 +30,6 @@ from .slack_origin import metadata as slack_metadata
 
 class Search(Args):
     query: str = Field(min_length=1)
-
-
-class CursorSearch(CursorPage, Search):
-    pass
 
 
 class SlackSearch(Search):
@@ -61,25 +50,6 @@ def slack_search_query(query: str) -> str:
     )
 
 
-class LinearIssue(Args):
-    issue_id: LinearIssueId
-
-
-class LinearIssueRead(LinearIssue, CursorPage):
-    label_cursor: str = Field(default='', description="Independent label cursor; follow labels_next_arguments.")
-
-
-class LinearComment(LinearIssue):
-    body: str = Field(min_length=1)
-
-
-class LinearCreateIssue(Args):
-    team_id: str = Field(pattern=r"^[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$")
-    title: str = Field(min_length=1, max_length=250)
-    description: str = Field(min_length=1)
-    parent_id: LinearIssueId | None = Field(default=None, description="Optional parent issue identifier (e.g. LIT-9222) or UUID for a new sub-issue.")
-
-
 class SlackChannel(CursorPage):
     channel: str = Field(pattern=r"^[CDG][A-Z0-9]{7,30}$")
     as_bot: bool = Field(default=False, description="Use true to verify a DM sent by slack_send. Reads the bot's conversation instead of the shared search account's conversation.")
@@ -94,55 +64,29 @@ class SlackSend(Args):
     text: str = Field(min_length=1, description="Message body only. The server adds the requesting person's name as 'Name: message'. Long bodies continue in replies at Slack's per-message limit; receipts identify each part.")
 
 
-class NotionPage(Args):
-    page_id: str = Field(pattern=r"^(?:[a-fA-F0-9]{32}|[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12})$")
-
-
-class NotionRead(NotionPage, CursorPage):
-    pass
-
-
-class NotionAppend(NotionPage):
-    text: str = Field(min_length=1)
-
-
 TOOLS = {
     **gmail_tools.TOOLS,
     **google_calendar_tools.TOOLS,
     **google_calendar_changes.TOOLS,
     **GITHUB_TOOLS,
-    **notion_tools.TOOLS,
     **slack_tools.TOOLS,
-    "linear_my_issues": ("linear", False, CursorPage, "Read open Linear tickets assigned to the authenticated requester, using their verified work email. Follow next_arguments for every page. Never uses the shared connection owner as the assignee."),
-    "linear_teams": ("linear", False, CursorPage, "List accessible Linear teams and their IDs. Follow next_arguments for every page. Use before creating an issue; ask if the right team is ambiguous."),
-    "linear_search": ("linear", False, CursorSearch, "Search Linear issue titles by text. Follow next_arguments to exhaust results."),
-    "linear_issue": ("linear", False, LinearIssueRead, "Read a Linear issue's editable fields, relationship IDs and comments to reconcile updates. Follow next_arguments for comments and labels_next_arguments for labels; the two collections have independent cursors."),
-    "linear_comment": ("linear", True, LinearComment, "Add a comment to a Linear issue directly. No administrator approval step is required."),
-    "linear_create_issue": ("linear", True, LinearCreateIssue, "Create a Linear ticket with title and Markdown description directly when the user requests it. Optionally set parent_id to create a sub-issue. To reparent an existing ticket, use linear_update_issue instead; do not create a replacement or substitute cross-links. Include relevant source links. No administrator approval step is required; do not retry an uncertain creation automatically. The connected Linear credential needs Create issues permission."),
-    "linear_options": ("linear", False, LinearOptions, "Discover valid team states (status IDs), members (assignees), labels, projects or cycles. Use linear_teams or linear_issue for team_id, select resource, and follow next_arguments. Names may be ambiguous; update using returned IDs."),
-    "linear_update_issue": ("linear", True, LinearUpdateIssue, "Update supplied fields on an existing issue: title, description, state/status ID, assignee, priority, labels, project, cycle, due date or parent. Omitted fields stay unchanged. Null clears nullable fields; [] clears labels and 0 clears priority. Use linear_options for valid IDs. Parent-only calls remain supported. No administrator approval step is required. Verify with linear_issue before retrying an uncertain update."),
     "slack_search": ("slack", False, SlackSearch, "Search Slack messages visible to the connected account. Use in:channel-name or in:<#CHANNEL_ID>; bare in:CHANNEL_ID is normalized. Follow next_arguments through all available pages; Slack's own search coverage applies."),
     "slack_channel": ("slack", False, SlackChannel, "Read accessible channel history with cursor pagination. Replies require slack_thread. Use as_bot=true for the installed bot's own DM history. Follow next_arguments; coverage describes this collection, not a complete workspace mirror."),
     "slack_thread": ("slack", False, SlackThread, "Read a Slack thread with full cursor pagination. Follow next_arguments. To verify a bot DM sent with slack_send, use as_bot=true and the returned channel and ts as thread_ts."),
     "slack_me": ("slack", False, Args, "Resolve the authenticated requester's verified Slack user ID, workspace, work email and name. Use when asked who the current user is or for their Slack recipient ID, including the owner of an automation run. No email or user ID argument is needed. Never infer the requester from the shared connection owner or a triggering message."),
     "slack_send": ("slack", True, SlackSend, "Send a Slack message as the Moyai app, prefixed with the current requester's name. For 'DM me' use channel='me'; the server resolves the requester's verified account and opens the bot's DM. Save channel='me' in automations that notify their owner. For an explicitly named other recipient, pass their Slack user ID. Requires the installed bot; never falls back to a user token. No administrator approval step is required."),
-    "notion_search": ("notion", False, CursorSearch, "Search Notion page titles visible to the integration (not full-text content). Follow next_arguments through all pages."),
-    "notion_page": ("notion", False, NotionRead, "Read children of a Notion page or block. Follow next_arguments through all pages. For every has_children block, call again with its ID as page_id; descendant reads are explicit and have independent cursors."),
-    "notion_append": ("notion", True, NotionAppend, "Append a paragraph to a Notion page directly. No administrator approval step is required."),
 }
 
 # Explicit broker-request replay contract, separate from connection write policy.
 # Metadata/identity caches may refresh; no action or context selection is replayed.
 # github_checkout here only resolves metadata, before the sandbox changes files.
 RETRY_SAFE_READS = frozenset({
-    *gmail_tools.READS, *google_calendar_tools.READS,
-    *notion_tools.READS, *slack_tools.READS, 'linear_options',
+    *gmail_tools.READS, *google_calendar_tools.READS, *slack_tools.READS,
     *GITHUB_CODING_READS,
     'github_rulesets', 'github_ruleset', 'github_repositories', 'github_repository',
     'github_checkout', 'github_pull_request', 'github_pull_request_comments',
     'github_ci_checks', 'github_workflow_runs', 'github_workflow_jobs', 'github_job_logs',
-    'linear_my_issues', 'linear_teams', 'linear_search', 'linear_issue',
-    'slack_search', 'slack_thread', 'slack_channel', 'slack_me', 'notion_search', 'notion_page',
+    'slack_search', 'slack_thread', 'slack_channel', 'slack_me',
 })
 
 
@@ -163,15 +107,10 @@ def paged(data, arguments, *, scope, has_more, cursor=None, page=None):
                          'consistency': 'live provider pages; concurrent changes may affect enumeration'}}
 
 
-def linear_page(data, args, collection, scope):
-    info = (collection or {}).get('pageInfo', {})
-    return paged(data, args, scope=scope, has_more=info.get('hasNextPage'), cursor=info.get('endCursor'))
-
-
 class Connectors:
     def __init__(self, store: Store, security, settings):
         self.store, self.security, self.settings = store, security, settings
-        self.locks = {provider: asyncio.Lock() for provider in ("linear", "slack", "slack_dot", "notion", "github", "gitlab")}
+        self.locks = {provider: asyncio.Lock() for provider in ("slack", "slack_dot", "github", "gitlab")}
         self.github = GitHub(store, security, settings, self)
         self.gitlab = GitLab(store, security, settings, self)
         self.slack_identities = None
@@ -211,16 +150,14 @@ class Connectors:
     def list(self):
         connected = {row["provider"]: row for row in self.store.rows("SELECT * FROM connections")}
         result = []
-        for provider in ("linear", "slack", "notion", "github", "gitlab"):
+        for provider in ("slack", "github", "gitlab"):
             row = connected.get(provider, {})
             credentials = json.loads(self.security.decrypt(row["encrypted"])) if row else {}
-            identity = ("Shared user OAuth" if provider == "slack" else "OAuth connection") if credentials.get("kind") == "oauth" else ("Personal API key" if provider == "linear" else "Integration token")
+            identity = 'Organization GitLab token · selected projects'
             if provider == 'slack':
                 identity = 'Moyai bot sends · shared user reads' if credentials.get('bot', {}).get('access_token') else 'Shared user reads · bot required to send'
             if provider == 'github':
                 identity = 'Organization GitHub App'
-            if provider == 'gitlab':
-                identity = 'Organization GitLab token · selected projects'
             result.append({"id": provider, "connected": bool(row), "scope": "organization",
                            "oauth_configured": self.configured_oauth(provider),
                            "label": row.get("label", ""), "updated_at": row.get("updated_at"),
@@ -263,7 +200,7 @@ class Connectors:
         """Admission needs provider state, not decrypted UI metadata."""
         return {row['provider'] for row in self.store.rows(
             """SELECT c.provider FROM connections c LEFT JOIN connection_policies p ON p.provider=c.provider
-                WHERE c.provider IN ('linear','slack','notion','github','gitlab') AND coalesce(p.enabled,1)=1""",
+                WHERE c.provider IN ('slack','github','gitlab') AND coalesce(p.enabled,1)=1""",
             connection=connection)}
 
     def audit(self, provider, action):
@@ -375,65 +312,10 @@ class Connectors:
             return await self.github.verify(credentials)
         if provider == 'gitlab':
             return await self.gitlab.verify(credentials)
-        token = credentials["access_token"]
-        headers = self.headers(provider, credentials)
-        if provider == "linear":
-            result = await self.request("POST", "https://api.linear.app/graphql", headers=headers, json={"query": "{ viewer { id name organization { name } } }"})
-            return result["data"]["viewer"]["organization"]["name"]
-        if provider == "slack":
-            result = await self.request("POST", "https://slack.com/api/auth.test", headers={"Authorization": f"Bearer {token}"})
-            return result.get("team", "Slack workspace")
-        result = await self.request("GET", "https://api.notion.com/v1/users/me", headers=headers)
-        return result.get("bot", {}).get("workspace_name") or result.get("name") or "Notion workspace"
-
-    @staticmethod
-    def headers(provider, credentials):
-        token = credentials["access_token"]
-        # Linear personal API keys use the raw token; OAuth uses Bearer.
-        authorization = token if provider == "linear" and credentials.get("kind") == "personal" else f"Bearer {token}"
-        headers = {"Authorization": authorization}
-        if provider == "notion":
-            headers["Notion-Version"] = "2025-09-03"
-        return headers
-
-    async def my_linear_issues(self, run, arguments=None):
-        args = CursorPage.model_validate(arguments or {}).model_dump()
-        user_id = run.get('active_user_id') or run.get('owner_id')
-        rows = self.store.rows("""SELECT COALESCE(linked.email,u.email) AS email,
-            COALESCE(linked.kind,u.kind) AS kind FROM users u
-            LEFT JOIN users linked ON linked.id=u.linked_user_id WHERE u.id=?""", (user_id,))
-        if not rows or rows[0]['kind'] not in {'google', 'cloudflare', 'okta'} or not rows[0]['email']:
-            raise ConnectorError('My Linear tickets requires a verified work email from Google, Okta, Cloudflare Access, or a linked Slack identity.', dispatched=False)
-        if rows[0]['email'].rpartition('@')[2] not in self.settings.identity_domains():
-            raise ConnectorError('Your work email is no longer allowed in this workspace.', dispatched=False)
-        if not self.allowed('linear_my_issues'):
-            raise ConnectorError('The Linear connection is disabled.', dispatched=False)
-        headers = self.headers('linear', await self.credentials('linear'))
-        query = """query($email:String!,$first:Int!,$after:String){issues(first:$first,after:$after,filter:{assignee:{email:{eq:$email}},
-            state:{type:{nin:["completed","canceled"]}}}){
-            nodes{id identifier title description url priority updatedAt state{name type} team{key name}}
-            pageInfo{hasNextPage endCursor}}}"""
-        result = await self.request('POST', 'https://api.linear.app/graphql', headers=headers,
-                                    json={'query': query, 'variables': {'email': rows[0]['email'], 'first': args['page_size'], 'after': args['cursor'] or None}})
-        data = result['data']
-        return linear_page(data, args, data.get('issues'), 'requester open issues')
-
-    async def linear_issue_uuid(self, issue_id, run=None):
-        # Resolve identifiers and UUIDs alike before using relationship inputs.
-        try:
-            data = await self.call("linear_issue", {"issue_id": issue_id}, run=run)
-        except ConnectorError as exc:
-            raise ConnectorError('Could not resolve the Linear issue. No mutation was sent.',
-                                 code=exc.code, dispatched=False, retryable=exc.retryable,
-                                 status_code=exc.status_code, retry_after=exc.retry_after) from exc
-        issue = data.get("issue") or {}
-        if not isinstance(issue, dict) or not issue.get("id"):
-            raise ConnectorError("Linear issue not found or not accessible.", dispatched=False)
-        return issue["id"]
+        result = await self.request("POST", "https://slack.com/api/auth.test", headers={"Authorization": f"Bearer {credentials['access_token']}"})
+        return result.get("team", "Slack workspace")
 
     async def call(self, name, arguments, *, run=None):
-        if name == 'linear_my_issues':
-            raise ConnectorError('My Linear tickets requires an authenticated session owner.', dispatched=False)
         if name in google_calendar_changes.TOOLS:
             raise ConnectorError("Meeting changes require the approved personal Calendar workflow.", dispatched=False)
         provider, _, schema, _ = TOOLS[name]
@@ -454,109 +336,10 @@ class Connectors:
             if args['channel'].startswith('D') and 'im:history' not in self.slack_installation().get('scopes', []):
                 raise ConnectorError('Reconnect Slack with the Moyai bot im:history permission to read its DMs.', dispatched=False)
         else:
-            headers = self.headers(provider, selection.credentials if selection else await self.credentials(provider))
+            credentials = selection.credentials if selection else await self.credentials(provider)
+            headers = {'Authorization': f"Bearer {credentials['access_token']}"}
         if not self.allowed(name, run=run if selection else None):
             raise ConnectorError("This operation is disabled by your organization's connection policy.", dispatched=False)
-        if name in notion_tools.TOOLS:
-            return await notion_tools.call(self, name, args, headers, run)
-        if provider == "linear":
-            revision = self.connection_revision(provider)
-            issue_fields = """id identifier title description url priority dueDate updatedAt
-                team{id key name} state{id name type} assignee{id name email}
-                project{id name} cycle{id number name} parent{id identifier title url}
-                labels(first:100){nodes{id name} pageInfo{hasNextPage endCursor}}"""
-            if name == "linear_teams":
-                query = "query($first:Int!,$after:String){teams(first:$first,after:$after){nodes{id name key} pageInfo{hasNextPage endCursor}}}"
-                variables = {'first': args['page_size'], 'after': args['cursor'] or None}
-            elif name == "linear_options":
-                fields = {'states': 'id name type', 'members': 'id name email active',
-                          'labels': 'id name', 'projects': 'id name url',
-                          'cycles': 'id number name startsAt endsAt'}[args['resource']]
-                # Resource/fields are selected from finite server-owned maps.
-                query = ("query($team:String!,$first:Int!,$after:String){team(id:$team){id "
-                         + args['resource'] + "(first:$first,after:$after){nodes{" + fields
-                         + "} pageInfo{hasNextPage endCursor}}}}")
-                variables = {'team': args['team_id'], 'first': args['page_size'], 'after': args['cursor'] or None}
-            elif name == "linear_create_issue":
-                query = "mutation($input:IssueCreateInput!){issueCreate(input:$input){success issue{id identifier title description url parent{id identifier title url}}}}"
-                variables = {"input": {"teamId": args["team_id"], "title": args["title"], "description": args["description"]}}
-                if args["parent_id"] is not None:
-                    variables["input"]["parentId"] = await self.linear_issue_uuid(args["parent_id"], run)
-            elif name == "linear_update_issue":
-                issue_id = await self.linear_issue_uuid(args["issue_id"], run)
-                patch = {}
-                mapping = {'title': 'title', 'description': 'description', 'state_id': 'stateId',
-                           'assignee_id': 'assigneeId', 'priority': 'priority', 'label_ids': 'labelIds',
-                           'project_id': 'projectId', 'cycle_id': 'cycleId', 'due_date': 'dueDate'}
-                for key, field in mapping.items():
-                    if key in args:
-                        patch[field] = args[key]
-                if 'parent_id' in args:
-                    parent_id = await self.linear_issue_uuid(args["parent_id"], run) if args["parent_id"] is not None else None
-                    if issue_id == parent_id:
-                        raise ConnectorError("A Linear issue cannot be its own parent.", dispatched=False)
-                    patch['parentId'] = parent_id
-                query = "mutation($id:String!,$input:IssueUpdateInput!){issueUpdate(id:$id,input:$input){success issue{" + issue_fields + "}}}"
-                variables = {"id": issue_id, "input": patch}
-            elif name == "linear_search":
-                query = "query($q:String!,$first:Int!,$after:String){issues(filter:{title:{containsIgnoreCase:$q}},first:$first,after:$after){nodes{id identifier title url state{name}} pageInfo{hasNextPage endCursor}}}"
-                variables = {"q": args["query"], 'first': args['page_size'], 'after': args['cursor'] or None}
-            elif name == "linear_issue":
-                read_fields = issue_fields.replace('labels(first:100)', 'labels(first:$first,after:$labelAfter)')
-                query = "query($id:String!,$first:Int!,$after:String,$labelAfter:String){issue(id:$id){" + read_fields + " comments(first:$first,after:$after){nodes{id body url createdAt user{id name}} pageInfo{hasNextPage endCursor}}}}"
-                variables = {"id": args["issue_id"], 'first': args['page_size'], 'after': args['cursor'] or None,
-                             'labelAfter': args['label_cursor'] or None}
-            else:
-                # commentCreate expects the issue UUID; issue(id:) resolves LIT-123 too.
-                issue_id = await self.linear_issue_uuid(args["issue_id"], run)
-                query = "mutation($input:CommentCreateInput!){commentCreate(input:$input){success comment{id body url}}}"
-                variables = {"input": {"issueId": issue_id, "body": args["body"]}}
-            # Relationship resolution can await multiple reads. Recheck the write
-            # policy in case the connection changed while those were in flight.
-            self.guard(name, run, revision)
-            result = await self.request("POST", "https://api.linear.app/graphql", headers=headers, json={"query": query, "variables": variables})
-            data = result["data"]
-            if name == "linear_comment" and not data.get("commentCreate", {}).get("success"):
-                raise ConnectorError("Linear did not confirm the comment was created.", dispatched=True)
-            if name == "linear_create_issue" and not data.get("issueCreate", {}).get("success"):
-                raise ConnectorError("Linear did not confirm the issue was created. Verify it before retrying; the credential needs Create issues permission.", dispatched=True)
-            if name == "linear_update_issue":
-                update = data.get("issueUpdate") or {}
-                updated_issue = update.get("issue") or {}
-                confirmed = update.get('success') and updated_issue.get('id') == issue_id
-                for field, value in patch.items():
-                    if field == 'labelIds':
-                        labels = updated_issue.get('labels') or {}
-                        confirmed = (confirmed and 'labels' in updated_issue
-                                     and not labels.get('pageInfo', {}).get('hasNextPage', True)
-                                     and {item['id'] for item in labels.get('nodes', [])} == set(value))
-                    elif field.endswith('Id'):
-                        relation = field[:-2]
-                        confirmed = confirmed and relation in updated_issue and (updated_issue.get(relation) or {}).get('id') == value
-                    elif field == 'description':
-                        confirmed = confirmed and field in updated_issue and (updated_issue[field] or '') == (value or '')
-                    else:
-                        confirmed = confirmed and field in updated_issue and updated_issue[field] == value
-                if not confirmed:
-                    raise ConnectorError("Linear did not confirm the requested update. Read the issue to verify supplied fields before retrying.", dispatched=True)
-            if name == 'linear_options':
-                self.guard(name, run, revision)
-                team = data.get('team') or {}
-                if not team.get('id'):
-                    raise ConnectorError('Linear team not found or inaccessible.', dispatched=False)
-                return linear_page(data, args, team.get(args['resource']), f"team {args['resource']}")
-            if name in {'linear_teams', 'linear_search', 'linear_issue'}:
-                self.guard(name, run, revision)
-                collection = (data.get('issue') or {}).get('comments') if name == 'linear_issue' else data.get('teams' if name == 'linear_teams' else 'issues')
-                result = linear_page(data, args, collection, 'issue comments' if name == 'linear_issue' else name)
-                if name == 'linear_issue':
-                    labels = linear_page({}, {**args, 'cursor': args['label_cursor']},
-                                         (data.get('issue') or {}).get('labels'), 'issue labels')
-                    continuation = labels['next_arguments']
-                    result.update(labels_next_arguments={**args, 'label_cursor': continuation['cursor']} if continuation else None,
-                                  labels_coverage=labels['coverage'])
-                return result
-            return data
         if provider == "slack":
             endpoint, method, payload = {
                 "slack_search": ("search.messages", "GET", {"query": slack_search_query(args.get("query", "")), "count": args.get('page_size'), 'page': args.get('page'), "highlight": False}),
@@ -584,49 +367,6 @@ class Connectors:
                              page=args['page'] + 1)
             return paged(data, args, scope='thread' if name == 'slack_thread' else 'channel roots',
                          has_more=data.get('has_more'), cursor=data.get('response_metadata', {}).get('next_cursor'))
-        if name == "notion_search":
-            payload = {'query': args['query'], 'page_size': args['page_size'], 'filter': {'value': 'page', 'property': 'object'}}
-            if args['cursor']:
-                payload['start_cursor'] = args['cursor']
-            data = await self.request("POST", "https://api.notion.com/v1/search", headers=headers, json=payload)
-            return paged(data, args, scope='page titles', has_more=data.get('has_more'), cursor=data.get('next_cursor'))
-        url = f"https://api.notion.com/v1/blocks/{args['page_id']}/children"
-        if name == "notion_page":
-            params = {'page_size': args['page_size']}
-            if args['cursor']:
-                params['start_cursor'] = args['cursor']
-            data = await self.request("GET", url, headers=headers, params=params)
-            return {**paged(data, args, scope='direct block children', has_more=data.get('has_more'), cursor=data.get('next_cursor')),
-                    'child_collections': [{'page_id': block['id']} for block in data.get('results', []) if block.get('has_children')]}
-        # Notion's API limits each rich-text value to 2,000 characters, arrays
-        # to 100 blocks, and payloads to 500 KB. These are transport boundaries;
-        # the full requested text remains represented across acknowledged parts.
-        results, rich_text, completed = [], [], 0
-        async def append_batch(batch):
-            self.check_execution(run)
-            if not self.allowed(name):
-                raise ConnectorError('The organization connection changed.', code='access_changed', dispatched=False)
-            return await self.request('PATCH', url, headers=headers, json={'children': batch})
-        batches = []
-        for offset in range(0, len(args['text']), 2000):
-            chunk = {'type': 'text', 'text': {'content': args['text'][offset:offset+2000]}}
-            block = {'object': 'block', 'type': 'paragraph', 'paragraph': {'rich_text': [*rich_text, chunk]}}
-            if rich_text and (len(rich_text) == 100 or len(json.dumps({'children': [block]}, ensure_ascii=False).encode()) > 500000):
-                batches.append(rich_text)
-                rich_text = []
-            rich_text.append(chunk)
-        if rich_text:
-            batches.append(rich_text)
-        for rich_text in batches:
-            children = [{'object': 'block', 'type': 'paragraph', 'paragraph': {'rich_text': rich_text}}]
-            try:
-                result = await append_batch(children)
-            except ConnectorError as exc:
-                return {**exc.receipt(write=True), 'acknowledged_results': results, 'completed_characters': completed,
-                        'instruction': 'Earlier parts are acknowledged. Verify the failed part at the destination before continuing; do not append the entire original text again.'}
-            results.extend(result.get('results', []))
-            completed += sum(len(item['text']['content']) for item in rich_text)
-        return {**result, 'results': results, 'completed_characters': completed, 'complete': True}
 
     def slack_sender_name(self, run):
         # Only the broker supplies run context. Never accept a sender from tool
@@ -711,10 +451,7 @@ class Connectors:
     def authorization_url(self, provider, state, *, code_challenge=None, personal=False):
         client_id, _ = self.oauth_client(provider, personal=personal)
         params = {"client_id": client_id, "redirect_uri": self.redirect_uri(provider), "state": state, "response_type": "code"}
-        if provider == "linear":
-            params.update(scope="read,write", actor="user")
-            base = "https://linear.app/oauth/authorize"
-        elif provider == "github":
+        if provider == "github":
             base = "https://github.com/login/oauth/authorize"
             if personal and not self.settings.github_user_app_selected:
                 params["scope"] = "repo read:org"
@@ -730,10 +467,7 @@ class Connectors:
         elif provider == "slack_dot":
             params["scope"] = "chat:write,im:write,im:history,users:read,users:read.email,files:read,files:write"
             base = "https://slack.com/oauth/v2/authorize"
-        else:
-            params["owner"] = "user"
-            base = "https://api.notion.com/v1/oauth/authorize"
-        if code_challenge and provider in {"linear", "github"}:
+        if code_challenge and provider == "github":
             params.update(code_challenge=code_challenge, code_challenge_method="S256")
         return base + "?" + urlencode(params)
 
@@ -754,17 +488,14 @@ class Connectors:
             payload["refresh_token"] = refresh_token
         else:
             payload.update(code=code, redirect_uri=self.redirect_uri(provider))
-            if code_verifier and provider in {"linear", "github"}:
+            if code_verifier and provider == "github":
                 payload["code_verifier"] = code_verifier
-        if provider == "notion":
-            result = await self.request("POST", "https://api.notion.com/v1/oauth/token", auth=(client_id, client_secret), json=payload)
-        elif provider == "github":
-            payload.update(client_id=client_id, client_secret=client_secret)
+        payload.update(client_id=client_id, client_secret=client_secret)
+        if provider == "github":
             result = await self.request("POST", "https://github.com/login/oauth/access_token",
                                         headers={"Accept": "application/json"}, data=payload)
         else:
-            payload.update(client_id=client_id, client_secret=client_secret)
-            result = await self.request("POST", "https://api.linear.app/oauth/token" if provider == "linear" else "https://slack.com/api/oauth.v2.access", data=payload)
+            result = await self.request("POST", "https://slack.com/api/oauth.v2.access", data=payload)
         if provider == "slack_dot" and not refresh_token:
             if (not result.get("access_token") or result.get("token_type") != "bot"
                     or not result.get("app_id") or not result.get("bot_user_id") or not (result.get("team") or {}).get("id")):

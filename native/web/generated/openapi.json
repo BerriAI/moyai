@@ -5335,8 +5335,6 @@
             "anyOf": [
               {
                 "enum": [
-                  "linear",
-                  "notion",
                   "github",
                   "google_calendar",
                   "gmail"
@@ -16187,8 +16185,6 @@
             "enum": [
               "github",
               "gitlab",
-              "linear",
-              "notion",
               "slack"
             ],
             "title": "Id",
@@ -16794,8 +16790,6 @@
           },
           "provider": {
             "enum": [
-              "linear",
-              "notion",
               "github",
               "google_calendar",
               "gmail"
@@ -32592,8 +32586,6 @@
               "enum": [
                 "github",
                 "gitlab",
-                "linear",
-                "notion",
                 "slack"
               ],
               "title": "Provider",
@@ -32636,8 +32628,6 @@
               "enum": [
                 "github",
                 "gitlab",
-                "linear",
-                "notion",
                 "slack"
               ],
               "title": "Provider",
@@ -32692,8 +32682,6 @@
               "enum": [
                 "github",
                 "gitlab",
-                "linear",
-                "notion",
                 "slack"
               ],
               "title": "Provider",
@@ -32738,8 +32726,6 @@
               "enum": [
                 "github",
                 "gitlab",
-                "linear",
-                "notion",
                 "slack"
               ],
               "title": "Provider",
@@ -32784,8 +32770,6 @@
               "enum": [
                 "github",
                 "gitlab",
-                "linear",
-                "notion",
                 "slack"
               ],
               "title": "Provider",
@@ -33821,8 +33805,6 @@
             "required": true,
             "schema": {
               "enum": [
-                "linear",
-                "notion",
                 "github",
                 "google_calendar",
                 "gmail"
@@ -33867,8 +33849,6 @@
             "required": true,
             "schema": {
               "enum": [
-                "linear",
-                "notion",
                 "github",
                 "google_calendar",
                 "gmail"
@@ -33923,8 +33903,6 @@
             "required": true,
             "schema": {
               "enum": [
-                "linear",
-                "notion",
                 "github",
                 "google_calendar",
                 "gmail"
@@ -40792,8 +40770,6 @@
               "enum": [
                 "github",
                 "gitlab",
-                "linear",
-                "notion",
                 "slack"
               ],
               "title": "Provider",

@@ -690,18 +690,12 @@ function ProductSkillsPage({ user }: { user: SettingsUser }) {
   }}</LoadState>
 }
 
-const productProviders: Record<string, string> = { github: "GitHub", gitlab: "GitLab", slack: "Slack", linear: "Linear", notion: "Notion" }
-const providerSetupLinks: Record<string, string> = {
-  linear: "https://linear.app/settings/api/applications/new",
-  slack: "https://api.slack.com/apps",
-  notion: "https://www.notion.so/profile/integrations",
-}
+const productProviders: Record<string, string> = { github: "GitHub", gitlab: "GitLab", slack: "Slack" }
+const providerSetupLinks: Record<string, string> = { slack: "https://api.slack.com/apps" }
 const providerDescriptions: Record<string, string> = {
-  linear: "Find issues and keep your team's work up to date.",
   slack: "Connect your workspace's Slack app and shared search access.",
   github: "Work on the repositories you choose on GitHub.",
   gitlab: "Work on selected projects in your GitLab instance.",
-  notion: "Search and update pages shared with Moyai.",
 }
 export function productRedirect(value: string, origin: string): string {
   if (typeof value !== "string" || !value) throw new Error("The connection service did not return a destination.")

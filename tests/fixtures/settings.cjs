@@ -20,8 +20,8 @@ const gatewayConnection = (patch={}) => mcpConnection({
 function defaults() {
   return {
     requests: [], individual: true, role:'admin', userId:'viewer', connections:[], gatewaySignIn:false,
-    personalApps: [['linear','Linear'],['notion','Notion'],['github','GitHub'],['google_calendar','Google Calendar'],['gmail','Gmail']].map(([provider,name])=>({
-      provider,name,configured:['linear','notion'].includes(provider),connected:false,connection_id:null,
+    personalApps: [['github','GitHub'],['google_calendar','Google Calendar'],['gmail','Gmail']].map(([provider,name])=>({
+      provider,name,configured:provider==='github',connected:false,connection_id:null,
       revision:0,use_proactively:true,attention_status:'disabled',
     })),
     general: {delivery_mode:'when_idle',connection_ids:null,personal_instructions:'',personal_instructions_revision:0},
@@ -200,7 +200,7 @@ async function settingsFixture() {
         return json(state.learning);
       }
       if(url.pathname==='/api/product/connections')return json(state.organizationConnections);
-      if(/^\/api\/connections\/(slack|linear|github)\/oauth$/.test(url.pathname)){
+      if(/^\/api\/connections\/(slack|github)\/oauth$/.test(url.pathname)){
         if(state.organizationOAuthError)return json({detail:state.organizationOAuthError},409);
         return json({url:`/?fixture-provider=${url.pathname.split('/')[3]}#settings/admin`});
       }
