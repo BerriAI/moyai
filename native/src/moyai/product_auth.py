@@ -100,7 +100,7 @@ def accounts_enabled(runtime: Runtime) -> bool:
     """Whether people may be given a username and password of their own."""
     product = runtime.product
     assert product is not None
-    return product.settings.password_login_enabled and not product.settings.cloudflare_access_login
+    return product.settings.password_login_enabled and not product.settings.only_sign_in()
 
 
 async def user_directory(runtime: Runtime) -> ProductUserDirectory:
@@ -218,7 +218,7 @@ async def password_login(runtime: Runtime, password: str, request: Request, resp
     assert product is not None
     settings, security = product.settings, product.security
     security.check_origin(request)
-    if settings.cloudflare_access_login or not settings.password_login_enabled:
+    if settings.only_sign_in() or not settings.password_login_enabled:
         raise HTTPException(403, "Use your organization sign-in.")
     await runtime.database.limit_login(security.client_key(request), "product-password")
     if settings.workspace_password and hmac.compare_digest(password, settings.workspace_password):

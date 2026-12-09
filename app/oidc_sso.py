@@ -57,7 +57,7 @@ class OIDCSignIn:
         return getattr(self.settings, self.provider + "_client_secret")
 
     def enabled(self):
-        return not self.settings.cloudflare_access_login and getattr(self.settings, self.provider + "_enabled")()
+        return not self.settings.only_sign_in() and getattr(self.settings, self.provider + "_enabled")()
 
     @property
     def callback(self):

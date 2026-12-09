@@ -194,6 +194,14 @@ class Settings(KubernetesSandboxConfig):
                 'WORKSPACE_ACCESS_CLIENT_ID': self.cloudflare_access_client_id,
                 'WORKSPACE_ACCESS_CLIENT_SECRET': self.cloudflare_access_client_secret}
 
+    def only_sign_in(self) -> bool:
+        """Cloudflare Access or LiteLLM Gateway signs everyone in, so no other way to sign in is offered."""
+        return self.cloudflare_access_login or self.moyai_gateway_login
+
+    def gateway_only(self) -> bool:
+        """LiteLLM Gateway signs everyone in, so an account another sign-in made is no longer one here."""
+        return self.moyai_gateway_login and not self.cloudflare_access_login
+
     def person_login_enabled(self) -> bool:
         return (self.google_enabled() or self.okta_enabled() or self.entra_enabled() or self.moyai_gateway_login
                 or self.cloudflare_access_login)

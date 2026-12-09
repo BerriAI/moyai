@@ -31,7 +31,7 @@ class UserRoles:
             initialize_schema(store)
 
     def eligible(self, email):
-        return bool(email and email.rpartition('@')[2] in self.settings.identity_domains())
+        return bool(email and not self.settings.gateway_only() and email.rpartition('@')[2] in self.settings.identity_domains())
 
     def role_in(self, conn, email):
         return self.role_and_revision_in(conn, email)[0]
@@ -75,7 +75,7 @@ class UserRoles:
             # A schema from before account_roles (revision 24) has none of these people; do not read that table for it.
             if enabled and conn.execute("SELECT 1 FROM users WHERE kind=? LIMIT 1", (kind,)).fetchone():
                 rows += conn.execute(people + roles + "u.kind=?", (kind,)).fetchall()
-        return rows
+        return [row for row in rows if not self.settings.gateway_only() or row["user_id"].startswith("litellm:")]
 
     @staticmethod
     def assign_in(conn, user_id, previous, role, revision, actor):

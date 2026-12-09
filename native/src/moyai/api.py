@@ -534,13 +534,13 @@ def create_app(runtime: Runtime, *, run_dispatcher: bool = True) -> FastAPI:
     @app.get("/api/auth/config", operation_id="getAuthConfig")
     async def auth_config() -> AuthConfig:
         from .product_auth import accounts_enabled
-        product, access = runtime.product.settings, runtime.product.settings.cloudflare_access_login
+        product, only = runtime.product.settings, runtime.product.settings.only_sign_in()
         return AuthConfig(
             password_enabled=accounts_enabled(runtime),
-            google_enabled=product.google_enabled() and not access,
-            entra_enabled=product.entra_enabled() and not access,
-            okta_enabled=product.okta_enabled() and not access,
-            access_enabled=access,
+            google_enabled=product.google_enabled() and not only,
+            entra_enabled=product.entra_enabled() and not only,
+            okta_enabled=product.okta_enabled() and not only,
+            access_enabled=product.cloudflare_access_login,
             gateway_enabled=gateway_sign_in,
         )
 

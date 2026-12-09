@@ -256,6 +256,8 @@ class ProductIdentityAdapter:
             if self.slack_authority is None:
                 raise HTTPException(401, "Signed Slack authority is not configured.")
             return await self.slack_authority.current(db, dict(row), (enabled, controls[1]))
+        if self.settings.gateway_only() and kind != "litellm":
+            raise HTTPException(401, "This product sign-in method is no longer enabled.")
         revision = 0
         binding = None
         if kind in {"entra", "litellm", "account"}:

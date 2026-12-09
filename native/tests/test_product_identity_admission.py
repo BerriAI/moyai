@@ -137,10 +137,13 @@ async def test_explicit_individual_capture_preserves_raw_slack_origin_and_create
         assert await db.scalar(text("SELECT count(*) FROM moyai.users")) == 2
 
 
-@pytest.mark.parametrize("change", ["stale", "unverified", "conflict", "ambiguous", "owner_disabled", "raw_epoch"])
+@pytest.mark.parametrize("change", ["stale", "unverified", "conflict", "ambiguous", "owner_disabled", "raw_epoch", "gateway_only"])
 async def test_individual_capture_rejects_stale_or_changed_relationship_and_original_raw_authority(slack_admission, change):
     product = slack_admission
-    if change in {"owner_disabled", "raw_epoch"}:
+    if change == "gateway_only":  # The sender is still a Slack sender; the account it was linked to is cut off.
+        product.adapter.settings.moyai_gateway_login = True
+        assert (await product.adapter.current(product.raw_principal.id)).grant == product.raw_principal.grant
+    elif change in {"owner_disabled", "raw_epoch"}:
         async with product.database.sessions.begin() as db:
             if change == "owner_disabled":
                 await db.execute(update(User).where(User.id == product.user_id).values(enabled=False))
