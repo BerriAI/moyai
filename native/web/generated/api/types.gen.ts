@@ -4980,18 +4980,6 @@ export type BotTeamsHookResponse = {
 };
 
 /**
- * BotTeamsPackage
- */
-export type BotTeamsPackage = {
-    /**
-     * Archive
-     *
-     * The Teams app package, a base64-encoded zip file.
-     */
-    archive: string;
-};
-
-/**
  * BotTeamsView
  */
 export type BotTeamsView = {
@@ -18574,36 +18562,6 @@ export type DisconnectBotTeamsResponses = {
 };
 
 export type DisconnectBotTeamsResponse = DisconnectBotTeamsResponses[keyof DisconnectBotTeamsResponses];
-
-export type GetBotTeamsPackageData = {
-    body?: never;
-    path: {
-        /**
-         * Bot Id
-         */
-        bot_id: string;
-    };
-    query?: never;
-    url: '/api/bots/{bot_id}/teams/package';
-};
-
-export type GetBotTeamsPackageErrors = {
-    /**
-     * Validation Error
-     */
-    422: HttpValidationError;
-};
-
-export type GetBotTeamsPackageError = GetBotTeamsPackageErrors[keyof GetBotTeamsPackageErrors];
-
-export type GetBotTeamsPackageResponses = {
-    /**
-     * Successful Response
-     */
-    200: BotTeamsPackage;
-};
-
-export type GetBotTeamsPackageResponse = GetBotTeamsPackageResponses[keyof GetBotTeamsPackageResponses];
 
 export type DraftBotTemplateData = {
     body: BotTemplateStart;

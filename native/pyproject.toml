@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "Moyai built on Pydantic AI Harness, Modal, Temporal, and LiteLLM."
 requires-python = ">=3.12"
 dependencies = [
-    "agentchat[teams] @ git+https://github.com/BerriAI/agentchat.git@9821d54cb7085d2479debb4bc8abc48f68538c86",
+    "agentchat[teams] @ git+https://github.com/BerriAI/agentchat.git@77ae25e24894d7bcdd3d0e9bf707ec83b31a0e9d",
     "pydantic-ai[temporal]==2.55.0",
     "fastmcp-slim[client]>=4.1,<5",
     "openai==3.29.0",

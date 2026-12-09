@@ -2,22 +2,10 @@ import { useState } from "react"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
-import {
-  configureBotTeams, disconnectBotTeams, getBotTeams, getBotTeamsPackage, type BotSummary,
-} from "../generated/api"
+import { appPath } from "../api"
+import { configureBotTeams, disconnectBotTeams, getBotTeams, type BotSummary } from "../generated/api"
 import { ReadNotice, ReadState, useBotRead, useBotWrite } from "./bot-state"
 import "./bot-slack.css"
-
-async function downloadPackage(botId: string) {
-  const { archive } = (await getBotTeamsPackage({ path: { bot_id: botId } })).data
-  const bytes = Uint8Array.from(atob(archive), character => character.charCodeAt(0))
-  const url = URL.createObjectURL(new Blob([bytes], { type: "application/zip" }))
-  const link = document.createElement("a")
-  link.href = url
-  link.download = "teams-app.zip"
-  link.click()
-  window.setTimeout(() => URL.revokeObjectURL(url), 0)
-}
 
 export function BotTeamsPage({ bot, onChanged, onAccessLost }: {
   bot: BotSummary; onChanged: () => void; onAccessLost: () => void
@@ -42,7 +30,7 @@ export function BotTeamsPage({ bot, onChanged, onAccessLost }: {
       <label>Messaging endpoint<Input readOnly value={teams.messaging_url || ""} onFocus={e => e.target.select()} /></label>
     </div>}
     {teams.app_id && <div className="bot-slack-events"><div><h2>Connected</h2><p>Application {teams.app_id}</p></div>
-      <Button variant="outline" disabled={write.busy} onClick={() => void write.run(() => downloadPackage(bot.id), () => {})}>Download Teams app</Button>
+      <Button variant="outline" asChild><a href={appPath(`/api/bots/${bot.id}/teams/package`)} download>Download Teams app</a></Button>
       {teams.can_configure && <Dialog open={confirming} onOpenChange={setConfirming}>
         <DialogTrigger asChild><Button variant="outline">Disconnect</Button></DialogTrigger>
         <DialogContent className="native-settings-dialog">

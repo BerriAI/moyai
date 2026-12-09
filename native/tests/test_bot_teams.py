@@ -1,11 +1,11 @@
 """A bot's Teams app, through the real adapter, admission and PostgreSQL."""
 
-import base64
 import io
 import json
 import os
+import struct
 import zipfile
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -13,7 +13,8 @@ import pytest
 import pytest_asyncio
 from agentchat.channels.teams import Teams
 from aiohttp import ClientResponseError
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
+from httpx import ASGITransport, AsyncClient
 from microsoft_agents.activity import ResourceResponse
 from microsoft_agents.hosting.aiohttp import CloudAdapter
 from microsoft_agents.hosting.core import ClaimsIdentity, JwtTokenValidator, OutboundHostValidator
@@ -23,7 +24,15 @@ from test_product_credential_execution import admitted_product, credentials
 
 from moyai.bot_contracts import BotControl, BotCreate, BotDelete
 from moyai.bot_deletion import BotDeletionService
-from moyai.bot_teams import PART_BYTES, BotTeamsApp, BotTeamsConfigure, BotTeamsMessage, parts
+from moyai.bot_teams import (
+    PART_BYTES,
+    BotTeamsApp,
+    BotTeamsConfigure,
+    BotTeamsDisconnect,
+    BotTeamsMessage,
+    parts,
+    routes,
+)
 from moyai.models import Turn
 
 __all__ = ["admitted_product", "credentials"]
@@ -32,13 +41,14 @@ pytestmark = pytest.mark.skipif(not os.getenv("MOYAI_TEST_POSTGRES"), reason="Di
 APP = "11111111-1111-1111-1111-111111111111"
 TENANT = "22222222-2222-2222-2222-222222222222"
 ALICE = "33333333-3333-3333-3333-333333333333"
+SERVICE_URL = "https://smba.trafficmanager.net/amer/"
 
 
 def activity(content="Summarize the release", *, identity="first", kind="personal", sender=ALICE, mentioned=True):
     mention = {"type": "mention", "text": "<at>Bot</at>", "mentioned": {"id": f"28:{APP}"}}
     return json.dumps({
         "id": identity, "type": "message", "channelId": "msteams", "text": content, "entities": [mention] * mentioned,
-        "serviceUrl": "https://smba.trafficmanager.net/amer/",
+        "serviceUrl": SERVICE_URL,
         "from": {"id": "29:alice", "name": "Alice", "aadObjectId": sender},
         "recipient": {"id": f"28:{APP}", "name": "Bot"},
         "conversation": {"id": "conversation", "conversationType": kind, "tenantId": TENANT},
@@ -64,7 +74,9 @@ async def teams(admitted_product, monkeypatch):
     async with database.sessions.begin() as db:  # Enabling a sign-in method renews the owner's authority.
         principal = await product.adapter.current_for_admission(db, product.user_id)
         product.actor = await product.adapter.project_native_user(db, principal)
-    monkeypatch.setattr(JwtTokenValidator, "validate_token", AsyncMock(return_value=ClaimsIdentity({"aud": APP}, "JWT")))
+    monkeypatch.setattr(JwtTokenValidator, "validate_token", AsyncMock(return_value=ClaimsIdentity({
+        "aud": APP, "iss": "https://api.botframework.com", "serviceurl": SERVICE_URL,
+    }, "JWT")))
     sent, replies, failures = [], [], []
 
     async def send(*args):
@@ -106,6 +118,16 @@ async def receive(teams, body, authorization="Bearer token"):
 async def rows(teams, model=BotTeamsMessage):
     async with teams.database.sessions() as db:
         return list(await db.scalars(select(model).order_by(model.bot_id)))
+
+
+async def pause(teams):
+    bot = await teams.database.bots.read(teams.product.actor, teams.bot_id)
+    await teams.database.bots.control(teams.product.actor, teams.bot_id, BotControl(revision=bot.revision, action="pause"))
+
+
+def refused(status, **headers):
+    """Microsoft's answer to a reply, as the connector client raises it."""
+    return ClientResponseError(SimpleNamespace(real_url=SERVICE_URL), (), status=status, headers=headers)
 
 
 async def run(teams, **result):
@@ -211,12 +233,11 @@ async def test_a_throttled_reply_is_sent_later_and_an_unconfirmed_one_is_never_r
     await receive(teams, activity())
     await teams.service.pump()
     await run(teams, output="é" * 13_000)  # 26,000 bytes: two Teams messages.
-    teams.failures.append(ClientResponseError(
-        SimpleNamespace(real_url="https://smba.trafficmanager.net"), (), status=429, headers={"Retry-After": "0"},
-    ))
+    teams.failures.append(refused(429, **{"Retry-After": "120"}))
     await teams.service.pump()
     await teams.service.pump()
     assert teams.sent == [] and [row.status for row in await rows(teams)] == ["ready"]
+    assert (await rows(teams))[0].next_attempt > (datetime.now(UTC) + timedelta(seconds=100)).isoformat()
     async with teams.database.sessions.begin() as db:  # The wait Microsoft asked for has passed.
         await db.execute(update(BotTeamsMessage).values(next_attempt=""))
     teams.failures[:] = [None, TimeoutError()]
@@ -244,23 +265,76 @@ async def test_an_answer_the_bot_or_microsoft_no_longer_allows_is_not_sent(teams
     await teams.service.pump()
     await run(teams, output="Shipped on Tuesday.")
     if refusal == "paused":
-        bot = await teams.database.bots.read(teams.product.actor, teams.bot_id)
-        await teams.database.bots.control(teams.product.actor, teams.bot_id, BotControl(revision=bot.revision, action="pause"))
+        await pause(teams)
     else:
-        teams.failures.append(ClientResponseError(
-            SimpleNamespace(real_url="https://smba.trafficmanager.net"), (), status=403, headers={},
-        ))
+        teams.failures.append(refused(403))
     await teams.service.pump()
     await teams.service.pump()
     assert teams.sent == [] and [row.status for row in await rows(teams)] == ["failed"]
 
 
+async def test_access_is_checked_again_before_a_throttled_reply_is_sent(teams):
+    await receive(teams, activity())
+    await teams.service.pump()
+    await run(teams, output="Shipped on Tuesday.")
+    teams.failures.append(refused(429))
+    await teams.service.pump()
+    assert [row.status for row in await rows(teams)] == ["ready"]
+    await pause(teams)
+    async with teams.database.sessions.begin() as db:  # The wait Microsoft asked for has passed.
+        await db.execute(update(BotTeamsMessage).values(next_attempt=""))
+    await teams.service.pump()
+    assert teams.sent == [] and [row.status for row in await rows(teams)] == ["failed"]
+
+
+async def test_disconnecting_teams_ends_work_that_has_not_started(teams):
+    assert await receive(teams, activity())
+    [queued] = await rows(teams)
+    bot = await teams.database.bots.read(teams.product.actor, teams.bot_id)
+    await teams.service.configure(teams.product.actor, teams.bot_id, BotTeamsDisconnect(revision=bot.revision))
+    await teams.service.admit(queued)  # A pass that had read the message before the disconnect.
+    await teams.service.pump()
+    assert await teams.database.claim_next() is None
+    assert teams.sent == [] and [row.status for row in await rows(teams)] == ["failed"]
+
+
+async def test_a_message_authenticated_before_the_application_was_replaced_is_not_saved(teams, monkeypatch):
+    channel = teams.service.adapter(None)
+
+    async def accept(*request):
+        message = await channel.accept(*request)
+        bot = await teams.database.bots.read(teams.product.actor, teams.bot_id)
+        await teams.service.configure(teams.product.actor, teams.bot_id, BotTeamsConfigure(
+            revision=bot.revision, app_id=APP, client_secret="replaced",
+        ))
+        return message
+
+    monkeypatch.setattr(teams.service, "adapter", lambda app: SimpleNamespace(accept=accept))
+    with pytest.raises(HTTPException) as replaced:
+        await receive(teams, activity())
+    assert replaced.value.status_code == 404 and await rows(teams) == []
+
+
+async def test_the_routes_bound_the_request_and_serve_the_package_as_a_download(teams):
+    app = FastAPI()
+    app.include_router(routes(SimpleNamespace(database=teams.database), lambda: teams.product.actor))
+    async with AsyncClient(transport=ASGITransport(app), base_url="https://moyai.example.test") as client:
+        oversized = await client.post(f"/hooks/bots/{teams.bot_id}/teams", content=b" " * 262_145)
+        package = await client.get(f"/api/bots/{teams.bot_id}/teams/package")
+    assert oversized.status_code == 413
+    assert package.headers["content-disposition"] == 'attachment; filename="teams-app.zip"'
+    assert package.headers["content-type"] == "application/zip" and zipfile.is_zipfile(io.BytesIO(package.content))
+
+
 async def test_the_app_package_installs_the_bot_and_deleting_the_bot_erases_teams(teams, credentials):
     package = await teams.service.package(teams.product.actor, teams.bot_id)
-    with zipfile.ZipFile(io.BytesIO(base64.b64decode(package.archive))) as archive:
+    with zipfile.ZipFile(io.BytesIO(package)) as archive:
         manifest = json.loads(archive.read("manifest.json"))
         assert sorted(archive.namelist()) == ["color.png", "manifest.json", "outline.png"]
+        icons = [struct.unpack(">II", archive.read(name)[16:24]) for name in ("color.png", "outline.png")]
+    assert icons == [(192, 192), (32, 32)]  # The pixel sizes Teams requires.
     assert manifest["manifestVersion"] == "1.31" and manifest["name"] == {"short": "Release helper", "full": "Release helper"}
+    assert manifest["supportsChannelFeatures"] == "tier1"  # Teams refuses to install the package without it.
     assert manifest["id"] == APP and manifest["bots"] == [{
         "botId": APP, "scopes": ["personal", "team", "groupChat"], "supportsFiles": False, "isNotificationOnly": False,
     }]

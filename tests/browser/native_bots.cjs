@@ -229,7 +229,6 @@ async function open(t, route = "bots/bot-one/general", width = 1440, theme = "da
       return json({ ...state.models, bot_id: state.bot.id, revision: state.bot.revision });
     }
     if (url.pathname.includes("/teams")) {
-      if (url.pathname.endsWith("/package")) return json({ archive: Buffer.from("synthetic").toString("base64") });
       if (method !== "GET") {
         const edit = request.request().postDataJSON();
         state.writes.push(edit);
@@ -1003,7 +1002,7 @@ test("Slack creator and configure permissions fence open secrets and channel dia
   assert.equal(state.writes.length, 0);
 });
 
-for (const [width, theme] of [[1440, "dark"], [320, "light"]]) test(`Teams connects, downloads its app and disconnects at ${width}px ${theme}`, async t => {
+for (const [width, theme] of [[1440, "dark"], [320, "light"]]) test(`Teams connects, offers its app download and disconnects at ${width}px ${theme}`, async t => {
   const { page, state } = await open(t, "bots/bot-one/teams", width, theme);
   const app = "11111111-1111-1111-1111-111111111111";
   assert.equal(await page.getByLabel("Messaging endpoint").inputValue(), "https://moyai.example.test/hooks/bots/bot-one/teams");
@@ -1013,9 +1012,9 @@ for (const [width, theme] of [[1440, "dark"], [320, "light"]]) test(`Teams conne
   await page.getByText(`Application ${app}`).waitFor();
   assert.deepEqual(state.writes, [{ revision: 1, app_id: app, client_secret: "synthetic" }]);
   assert.equal(await page.getByLabel("Client secret").inputValue(), "");
-  const download = page.waitForEvent("download");
-  await page.getByRole("button", { name: "Download Teams app", exact: true }).click();
-  assert.equal((await download).suggestedFilename(), "teams-app.zip");
+  // A plain browser download: the server names the file and sends the zip.
+  const download = page.getByRole("link", { name: "Download Teams app", exact: true });
+  assert.deepEqual([await download.getAttribute("href"), await download.getAttribute("download")], ["/api/bots/bot-one/teams/package", ""]);
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
   if (process.env.MOYAI_UI_CAPTURE_DIR) {
     await fs.mkdir(process.env.MOYAI_UI_CAPTURE_DIR, { recursive: true });

@@ -8946,21 +8946,6 @@
         "title": "BotTeamsHookResponse",
         "type": "object"
       },
-      "BotTeamsPackage": {
-        "additionalProperties": false,
-        "properties": {
-          "archive": {
-            "description": "The Teams app package, a base64-encoded zip file.",
-            "title": "Archive",
-            "type": "string"
-          }
-        },
-        "required": [
-          "archive"
-        ],
-        "title": "BotTeamsPackage",
-        "type": "object"
-      },
       "BotTeamsView": {
         "additionalProperties": false,
         "properties": {
@@ -31541,45 +31526,6 @@
           }
         },
         "summary": "Disconnect"
-      }
-    },
-    "/api/bots/{bot_id}/teams/package": {
-      "get": {
-        "operationId": "getBotTeamsPackage",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "bot_id",
-            "required": true,
-            "schema": {
-              "title": "Bot Id",
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/BotTeamsPackage"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Package"
       }
     },
     "/api/bots/{bot_id}/template-drafts": {

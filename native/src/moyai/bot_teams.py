@@ -10,20 +10,21 @@ budget are checked there, as for web.
 
 from __future__ import annotations
 
-import base64
 import io
 import json
 import logging
 import zipfile
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from importlib.resources import files
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
-from aiohttp import ClientConnectorError, ClientResponseError
+from agentchat.models import Message
+from app.coordinator_handoff import MAX_EVENT_BYTES, bounded_body
 from app.public_url import app_path, origin
-from fastapi import APIRouter, Depends, HTTPException, Request
-from PIL import Image, ImageDraw
-from pydantic import ConfigDict, Field, SecretStr
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from pydantic import ConfigDict, Field, SecretStr, TypeAdapter
 from pydantic_ai_harness.ask_user import AskUserRequest
 from sqlalchemy import ForeignKey, Integer, String, Text, delete, select, text, update
 from sqlalchemy.exc import IntegrityError
@@ -38,16 +39,14 @@ from .questions import can_reply_with_text, pending_questions
 
 if TYPE_CHECKING:
     from agentchat.channels.teams import Teams
-    from agentchat.models import Message
 
     from .database import Database
 
 logger = logging.getLogger(__name__)
-MAX_ACTIVITY_BYTES = 262_144
 PART_BYTES = 24_000  # AgentChat's limit for one Teams text reply.
 KEPT = timedelta(days=30)  # Long enough to recognize a redelivery and to answer a waiting task.
 UNSHARED = "You don't have access to this bot. Ask its creator to share it with you in Moyai."
-RETRIED = {412, 429, 502, 504}  # The statuses Microsoft documents as safe to send again.
+SAVED = TypeAdapter(Message)
 
 
 class BotTeamsApp(Base):
@@ -98,10 +97,6 @@ class BotTeamsView(BotOutput):
     messaging_url: str | None
 
 
-class BotTeamsPackage(BotOutput):
-    archive: str = Field(description="The Teams app package, a base64-encoded zip file.")
-
-
 class BotTeamsHookResponse(BotOutput):
     accepted: bool = False
 
@@ -116,16 +111,6 @@ def parts(content: str) -> list[str]:
         result.append(rest[:cut].decode())
         rest = rest[cut:]
     return [*result, rest.decode()] if rest.strip() or not result else result
-
-
-def icon(size: int, *, outline: bool) -> bytes:
-    image = Image.new("RGBA", (size, size), (0, 0, 0, 0) if outline else (50, 77, 154, 255))
-    ImageDraw.Draw(image).ellipse(
-        (size // 4, size // 4, size - size // 4, size - size // 4), outline=(255, 255, 255, 255), width=max(2, size // 12),
-    )
-    data = io.BytesIO()
-    image.save(data, "PNG")
-    return data.getvalue()
 
 
 class BotTeams:
@@ -180,6 +165,10 @@ class BotTeams:
                     raise HTTPException(403, "Only the bot's creator can connect its Teams application.")
                 await self.database.bots._advance(db, bot, body.revision)
                 await db.execute(delete(BotTeamsApp).where(BotTeamsApp.bot_id == bot.id))
+                # Work that came in through the previous connection is not carried over to the next one.
+                await db.execute(update(BotTeamsMessage).where(
+                    BotTeamsMessage.bot_id == bot.id, BotTeamsMessage.status.in_(["received", "admitted", "ready"]),
+                ).values(status="failed"))
                 app = None
                 if isinstance(body, BotTeamsConfigure):
                     app = BotTeamsApp(bot_id=bot.id, app_id=body.app_id, credentials=self.database.security.seal({
@@ -195,8 +184,8 @@ class BotTeams:
         except IntegrityError:
             raise HTTPException(409, "This Teams application already belongs to another bot.") from None
 
-    async def package(self, actor: User, bot_id: str) -> BotTeamsPackage:
-        """The app package a Teams administrator or user uploads to install the bot."""
+    async def package(self, actor: User, bot_id: str) -> bytes:
+        """The app package, a zip file, that a Teams administrator or user uploads to install the bot."""
         async with self.database.sessions.begin() as db:
             bot = await self.database.bots.require(db, actor, bot_id, "configure")
             app = await db.get(BotTeamsApp, bot.id)
@@ -211,6 +200,7 @@ class BotTeams:
             "name": {"short": bot.name[:30], "full": bot.name},
             "description": {"short": about[:80], "full": about},
             "icons": {"color": "color.png", "outline": "outline.png"}, "accentColor": "#324D9A",
+            "supportsChannelFeatures": "tier1",  # Teams refuses to install the package without it.
             "bots": [{
                 "botId": app.app_id, "scopes": ["personal", "team", "groupChat"],
                 "supportsFiles": False, "isNotificationOnly": False,
@@ -220,9 +210,9 @@ class BotTeams:
         data = io.BytesIO()
         with zipfile.ZipFile(data, "w", zipfile.ZIP_DEFLATED) as archive:
             archive.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
-            archive.writestr("color.png", icon(192, outline=False))
-            archive.writestr("outline.png", icon(32, outline=True))
-        return BotTeamsPackage(archive=base64.b64encode(data.getvalue()).decode())
+            for name in ("color.png", "outline.png"):
+                archive.writestr(name, files("moyai").joinpath("teams-" + name).read_bytes())
+        return data.getvalue()
 
     async def receive(self, bot_id: str, authorization: str | None, raw: bytes) -> BotTeamsHookResponse:
         async with self.database.sessions() as db:
@@ -240,24 +230,18 @@ class BotTeams:
         identity = self.database.security.object_id(json.dumps([bot_id, message.id]).encode())
         async with self.database.sessions.begin() as db:
             # The app row orders this against a redelivery of the same activity
-            # and against disconnecting or deleting the bot.
-            if await db.get(BotTeamsApp, bot_id, with_for_update=True) is None:
+            # and against replacing, disconnecting or deleting the bot's application.
+            current = await db.get(BotTeamsApp, bot_id, with_for_update=True)
+            if current is None or current.credentials != app.credentials:
                 raise HTTPException(404, "Teams application not found.")
             if await db.get(BotTeamsMessage, identity) is None:
-                db.add(BotTeamsMessage(id=identity, bot_id=bot_id, payload=self.database.security.seal({
-                    "id": message.id, "conversation_id": message.conversation_id, "text": message.text,
-                    "sender": [message.sender.id, message.sender.display_name], "metadata": dict(message.metadata),
-                })))
+                db.add(BotTeamsMessage(id=identity, bot_id=bot_id, payload=self.database.security.seal(
+                    SAVED.dump_json(replace(message, metadata=dict(message.metadata))),
+                )))
         return BotTeamsHookResponse(accepted=True)
 
     def message(self, row: BotTeamsMessage) -> Message:
-        from agentchat.models import Message, Sender
-
-        saved = json.loads(self.database.security.unseal(row.payload))
-        return Message(
-            id=saved["id"], conversation_id=saved["conversation_id"], channel="teams",
-            sender=Sender(*saved["sender"]), text=saved["text"], role="user", metadata=saved["metadata"],
-        )
+        return SAVED.validate_json(self.database.security.unseal(row.payload))
 
     async def sender(self, db: AsyncSession, message: Message) -> User:
         """The Moyai individual who signs in with the Microsoft account that sent this message."""
@@ -298,7 +282,11 @@ class BotTeams:
                 turn = await self.database.bot_execution.submit(actor, row.bot_id, NewMessage(
                     prompt=message.text, request_key="teams:" + row.id, reply_to=waiting,
                 ), transaction=db)
-                await db.execute(update(BotTeamsMessage).where(*unanswered).values(status="admitted", turn_id=turn.id))
+                if await db.scalar(update(BotTeamsMessage).where(*unanswered).values(
+                    status="admitted", turn_id=turn.id,
+                ).returning(BotTeamsMessage.id)) is None:
+                    # Teams was disconnected meanwhile, so the turn is undone with it.
+                    raise HTTPException(409, "This bot's Teams application changed.")
             return
         except HTTPException as error:
             if error.status_code >= 500 or error.status_code == 429:
@@ -339,24 +327,27 @@ class BotTeams:
                 BotTeamsMessage.status == "admitted", Turn.status.in_(["completed", "failed", "stopped", "waiting"]),
             ).limit(50).with_for_update(of=BotTeamsMessage, skip_locked=True))).all()
             for row, turn in rows:
-                try:
-                    # The check every bot delivery makes: the bot's access and lifecycle are unchanged.
-                    await self.database.bot_execution.authorize(db, turn)
-                    content = self.answer(turn, row.bot_id)
-                except (PermissionError, HTTPException) as error:
-                    if isinstance(error, HTTPException) and error.status_code >= 500:
-                        continue
-                    content = None
+                content = self.answer(turn, row.bot_id)
                 row.status = "ready" if content else "failed"
                 row.reply = self.database.security.seal(content) if content else None
 
     async def deliver(self, row_id: str) -> bool:
         """Send the next part of one reply and report whether more parts remain."""
+        from agentchat.channels.teams import TeamsError
+
         async with self.database.sessions.begin() as db:
             row = await db.get(BotTeamsMessage, row_id, with_for_update=True)
             if row is None or row.status != "ready" or not row.reply:
                 return False
             app = await db.get(BotTeamsApp, row.bot_id)
+            try:
+                # The check every bot delivery makes before each send: the bot's access and lifecycle are unchanged.
+                if row.turn_id:
+                    await self.database.bot_execution.authorize(db, await db.get_one(Turn, row.turn_id))
+            except (PermissionError, HTTPException) as error:
+                if isinstance(error, HTTPException) and error.status_code >= 500:
+                    return False
+                app = None
             # Committed before the request, so a crash or a lost response can never send a part twice.
             row.status = "sending" if app is not None else "failed"
             if app is None:
@@ -367,12 +358,9 @@ class BotTeams:
         try:
             await self.adapter(app).reply(self.message(row), content[sent])
             sent, status = sent + 1, "sent" if sent + 1 == len(content) else "ready"
-        except ClientResponseError as error:
-            if error.status in RETRIED:
-                after = (error.headers or {}).get("Retry-After", "")
-                status, wait = "ready", max(1.0, float(after)) if after.isdigit() else 30.0
-        except ClientConnectorError:
-            status, wait = "ready", 30.0  # The request never reached Microsoft.
+        except TeamsError as error:  # Microsoft refused it; AgentChat says whether and when to send it again.
+            if error.retry_after is not None:
+                status, wait = "ready", error.retry_after
         except ValueError:
             pass  # The Teams application changed, or the saved reply route is no longer valid.
         async with self.database.sessions.begin() as db:
@@ -422,12 +410,8 @@ def routes(runtime, actor) -> APIRouter:
 
     @router.post("/hooks/bots/{bot_id}/teams", operation_id="receiveBotTeamsActivity")
     async def receive(bot_id: str, request: Request) -> BotTeamsHookResponse:
-        body = bytearray()
-        async for chunk in request.stream():
-            body.extend(chunk)
-            if len(body) > MAX_ACTIVITY_BYTES:
-                raise HTTPException(413, "Teams activity is too large.")
-        return await teams.receive(bot_id, request.headers.get("authorization"), bytes(body))
+        body = await bounded_body(request, MAX_EVENT_BYTES)
+        return await teams.receive(bot_id, request.headers.get("authorization"), body)
 
     @router.get("/api/bots/{bot_id}/teams", operation_id="getBotTeams")
     async def view(bot_id: str, user: User = Depends(actor)) -> BotTeamsView:
@@ -441,8 +425,10 @@ def routes(runtime, actor) -> APIRouter:
     async def disconnect(bot_id: str, body: BotTeamsDisconnect, user: User = Depends(actor)) -> BotTeamsView:
         return await teams.configure(user, bot_id, body)
 
-    @router.get("/api/bots/{bot_id}/teams/package", operation_id="getBotTeamsPackage")
-    async def package(bot_id: str, user: User = Depends(actor)) -> BotTeamsPackage:
-        return await teams.package(user, bot_id)
+    @router.get("/api/bots/{bot_id}/teams/package", include_in_schema=False)
+    async def package(bot_id: str, user: User = Depends(actor)) -> Response:
+        return Response(await teams.package(user, bot_id), media_type="application/zip", headers={
+            "Content-Disposition": 'attachment; filename="teams-app.zip"',
+        })
 
     return router

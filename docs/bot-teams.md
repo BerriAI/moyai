@@ -33,7 +33,9 @@ then opens **Microsoft Teams** in the bot's settings and:
 ## Who the bot answers
 
 Microsoft signs every request. AgentChat's Teams adapter checks that signature,
-the tenant and the app before Moyai saves anything.
+the tenant and the app, and that Microsoft's Bot Connector sent the request,
+before Moyai saves anything. A token another application in the tenant obtained
+for the bot is refused.
 
 Moyai then matches the sender's Microsoft directory ID to the Moyai account
 that signs in with that Microsoft account, or that has linked it in Settings.
@@ -60,6 +62,14 @@ calling Microsoft. It sends again only when Microsoft answers 412, 429, 502 or
 504, or when the request never reached Microsoft. A reply whose outcome is
 unknown is not repeated. Long answers are split into several messages at line
 breaks.
+
+Before each send, Moyai checks again that the bot is still active and that its
+access and the person's have not changed. If they have, the reply is not sent.
+
+Disconnecting Teams, or saving the application's credentials again, ends the
+Teams work in progress: a message that has not started does not start, and an
+answer that has not been sent is not sent. Work that already started still
+finishes and stays in the bot's web chat.
 
 Saved Teams messages are removed after 30 days, and at once when the bot is
 deleted. Disconnecting erases the stored client secret. It does not remove the
