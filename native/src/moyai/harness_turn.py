@@ -102,14 +102,24 @@ async def harness_turn(prepared: PreparedTurn) -> CompletedTurn:
             *RUNNER, bufsize=1, timeout=settings.computer_lifetime, env={"IS_SANDBOX": "1"},
         )
         writing = asyncio.Lock()
+        waiting = bytearray()
         calls: set[asyncio.Task[None]] = set()
 
-        async def send(**message: Any) -> None:
-            data = (json.dumps(message) + "\n").encode()
+        def post(**message: Any) -> None:
+            waiting.extend((json.dumps(message) + "\n").encode())
+
+        async def flush() -> None:
+            # A write to the computer takes a moment, so it carries every line that is waiting by then.
             async with writing:
+                data = bytes(waiting)
+                waiting.clear()
                 for start in range(0, len(data), STDIN_CHUNK):
                     process.stdin.write(data[start:start + STDIN_CHUNK])
                     await process.stdin.drain.aio()
+
+        async def send(**message: Any) -> None:
+            post(**message)
+            await flush()
 
         async def stop() -> None:
             # End of input is the runner's signal to stop the CLI.
@@ -129,8 +139,14 @@ async def harness_turn(prepared: PreparedTurn) -> CompletedTurn:
                             "content-type": response.headers.get("content-type", "application/json"),
                         })
                         started = True
+                        # The answer is read while a write is on its way: reading one piece per write hands
+                        # the CLI a few words a second however fast the model writes. The line that ends the
+                        # reply is written after whatever is still waiting, also when the answer breaks off.
+                        writes: asyncio.Task[None] | None = None
                         async for chunk in response.aiter_raw():
-                            await send(id=request["id"], data=base64.b64encode(chunk).decode())
+                            post(id=request["id"], data=base64.b64encode(chunk).decode())
+                            if writes is None or writes.done():
+                                calls.add(writes := asyncio.create_task(flush()))
             except Exception:  # noqa: BLE001 - the CLI sees a failed request and decides whether to retry
                 if usage.admission_error is None and not started:
                     await send(id=request["id"], status=502, headers={})

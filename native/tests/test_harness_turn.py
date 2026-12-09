@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import fcntl
 import importlib.util
 import json
 import os
@@ -256,7 +257,8 @@ async def test_claude_code_turn_lasts_until_a_message_sent_while_it_wrote_its_an
 
     assert [sent["message"]["content"] for sent in cli.seen["sent"]] == ["List.", "Use tabs."]
     assert cli.emitted == [{"type": "steered", "id": "turn-2", "accepted": True}]
-    assert done == {"failed": False, "text": "Tabs it is.", "input_tokens": 8, "output_tokens": 4}
+    # Both answers are the turn's answer: the saved chat keeps only what the turn reports at its end.
+    assert done == {"failed": False, "text": "One file.\n\nTabs it is.", "input_tokens": 8, "output_tokens": 4}
 
 
 async def test_message_the_cli_does_not_take_is_reported_as_not_accepted(cli: SimpleNamespace) -> None:
@@ -382,6 +384,44 @@ async def test_codex_turn_runs_through_the_codex_sdk_on_the_saved_thread(
     assert runner.STATE.read_text() == "thread-2"
 
 
+async def previous_cli(monkeypatch: pytest.MonkeyPatch, cli: SimpleNamespace, exits: bool) -> list[str]:
+    """Start a turn while the turn before it still has its CLI running, and report what ran, in order."""
+    order: list[str] = []
+
+    async def driver(*_: object) -> dict[str, Any]:
+        order.append("this turn's CLI started")
+        return {"failed": False, "text": "Done."}
+
+    monkeypatch.setitem(runner.DRIVERS, "codex", driver)
+    previous = os.open(runner.STATE.with_name("cli-turn.lock"), os.O_CREAT | os.O_WRONLY)
+    fcntl.flock(previous, fcntl.LOCK_EX)
+    turn = asyncio.create_task(runner.run_turn({**TURN, "harness": "codex"}, "http://relay", cli.steering))
+    await asyncio.sleep(0.2)
+    if not exits:
+        await turn
+    order.append("the previous turn's CLI exited")
+    os.close(previous)
+    await turn
+    return order
+
+
+async def test_turn_starts_its_cli_once_the_previous_turns_cli_has_exited(
+    monkeypatch: pytest.MonkeyPatch, cli: SimpleNamespace,
+) -> None:
+    # After Stop the CLI takes a while to exit and holds the conversation until then; Codex refuses a second one.
+    assert await previous_cli(monkeypatch, cli, exits=True) == [
+        "the previous turn's CLI exited", "this turn's CLI started",
+    ]
+
+
+async def test_turn_does_not_wait_for_a_cli_that_was_left_behind(
+    monkeypatch: pytest.MonkeyPatch, cli: SimpleNamespace,
+) -> None:
+    monkeypatch.setattr(runner, "EXIT_WAIT", 1)
+
+    assert (await previous_cli(monkeypatch, cli, exits=False))[0] == "this turn's CLI started"
+
+
 IDLE = {"type": "session.idle", "properties": {"sessionID": "conversation-1"}}
 
 
@@ -472,7 +512,10 @@ async def test_opencode_turn_runs_through_its_server_on_the_saved_session(
     assert config["provider"]["moyai"]["options"]["baseURL"] == "http://relay/v1"
     assert config["mcp"] == {"litellm_connecti": {"type": "remote", "url": MCP_SERVER}}
     assert config["permission"] == {"*": "allow", "question": "deny"}
-    assert posted == [("/session/conversation-1/prompt_async", {"parts": [{"type": "text", "text": "List."}]})]
+    # The message names its model: the saved chat may have last used another one.
+    assert posted == [("/session/conversation-1/prompt_async", {
+        "model": {"providerID": "moyai", "modelID": "provider/model"}, "parts": [{"type": "text", "text": "List."}],
+    })]
     assert cli.emitted == [
         {"type": "text", "delta": "Looking."},
         {"type": "tool_call", "id": "call-1", "name": "bash", "input": {"command": "ls"}},
@@ -492,8 +535,12 @@ async def test_opencode_turn_lasts_until_a_message_sent_while_it_wrote_its_answe
         IDLE,
         said("msg-3", "user"),
         IDLE,
-        said("msg-4", "assistant", tokens={"input": 4, "output": 2}),
-        part("text", "prt-2", message="msg-4", text="Tabs it is."),
+        # What it writes beside a tool call is progress, not part of the answer.
+        said("msg-4", "assistant", tokens={}),
+        part("text", "prt-2", message="msg-4", text="Reformatting."),
+        part("tool", "prt-3", message="msg-4", callID="call-1", tool="bash", state={"status": "pending", "input": {}}),
+        said("msg-5", "assistant", tokens={"input": 4, "output": 2}),
+        part("text", "prt-4", message="msg-5", text="Tabs it is."),
         IDLE,
     ])
     cli.steering.put_nowait({"id": "turn-2", "steer": "Use tabs."})
@@ -502,7 +549,7 @@ async def test_opencode_turn_lasts_until_a_message_sent_while_it_wrote_its_answe
 
     assert [sent["parts"][0]["text"] for _, sent in posted] == ["List.", "Use tabs."]
     assert cli.emitted == [{"type": "steered", "id": "turn-2", "accepted": True}]
-    assert done == {"failed": False, "text": "Tabs it is.", "input_tokens": 8, "output_tokens": 4}
+    assert done == {"failed": False, "text": "One file.\n\nTabs it is.", "input_tokens": 8, "output_tokens": 4}
 
 
 class Runner:
@@ -545,9 +592,14 @@ class Rig:
         self.step_events, self.snapshots, self.references = list[Any](), list[Any](), list[Any]()
         self.files, self.mcp_requests = dict[str, bytes](), list[tuple[Any, ...]]()
         self.steering, self.receipts = dict[str, SteeringInput](), list[tuple[str, str]]()
+        self.reply, self.broken = [REPLY], False
 
         async def stream() -> AsyncIterator[bytes]:
-            yield REPLY
+            for piece in self.reply:
+                yield piece
+                await asyncio.sleep(0)
+            if self.broken:
+                raise httpx.ReadError("the gateway closed the answer without ending it")
 
         def gateway(request: httpx.Request) -> httpx.Response:
             self.requests.append(request)
@@ -625,6 +677,35 @@ class Rig:
             harness="codex", images=uploads or [],
         )
         return await ActivityEnvironment().run(harness_turn.harness_turn, prepared)
+
+
+async def test_model_answer_is_read_while_a_write_to_the_computer_is_on_its_way(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rig = Rig(monkeypatch, [
+        {"type": "done", "text": "Done.", "stop_reason": "end_turn", "input_tokens": 1, "output_tokens": 1, "requests": 1},
+    ])
+    # Some gateways close an answer without ending it, after its last piece: the CLI still gets all of it.
+    rig.reply, rig.broken = [b"data: %d\n\n" % number for number in range(50)], True
+    writes, drain = 0, rig.process.drain
+
+    async def slow() -> None:
+        # A write to the computer takes longer than the model takes to write its next words.
+        nonlocal writes
+        writes += 1
+        await asyncio.sleep(0.01)
+        await drain()
+
+    rig.process.stdin.drain.aio = slow
+
+    await rig.run()
+
+    assert [line["data"] for line in rig.process.lines if "data" in line] == [
+        base64.b64encode(piece).decode() for piece in rig.reply
+    ]
+    assert rig.process.lines[-1] == {"id": 1, "end": True}
+    # One write for each piece hands the CLI a long answer a few words a second.
+    assert writes < 10
 
 
 async def test_cli_turn_makes_its_model_call_as_the_worker_and_saves_what_the_cli_did(

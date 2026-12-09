@@ -51,9 +51,10 @@ saved message stays what the person wrote.
 
 ## Messages sent while a turn runs
 
-A message sent while a turn runs goes to the CLI's own steering: the Claude Agent SDK's
-streaming input, Codex's `turn/steer`, and a prompt to OpenCode's busy session. When it
-reaches the model is that CLI's logic, the same as in its terminal.
+A message sent while a turn runs waits for the next turn, as in every chat, unless the
+person sends it with Send now. Then it goes to the CLI's own steering: the Claude Agent
+SDK's streaming input, Codex's `turn/steer`, and a prompt to OpenCode's busy session. When
+it reaches the model is that CLI's logic, the same as in its terminal.
 
 1. While the turn runs, the worker checks every two seconds for messages sent since it
    started, writes their attachments to the computer and sends each one to the runner.
@@ -95,8 +96,11 @@ when the model looks it up.
 Text, tool calls and tool results appear live and in the saved work timeline. Text
 arrives as the model writes it. Stop ends the turn at once; the worker then closes
 the runner's input, and the runner interrupts the CLI with that CLI's own interrupt,
-which also ends a shell command it was running. The next message continues the same
-conversation, which records that the turn was interrupted.
+which also ends a shell command it was running. The worker learns of Stop at its next
+activity heartbeat, so the CLI can go on for up to about 25 seconds after the chat shows
+the turn as stopped. The next message continues the same conversation, which records that
+the turn was interrupted. A runner waits up to 30 seconds for the previous turn's CLI to
+exit before it starts its own, so a message sent right after Stop starts that much later.
 
 ## Cost
 
@@ -123,5 +127,6 @@ during a chat's first turn and stalls that turn for about a minute.
 - OpenCode is told that every model reads images, because it otherwise replaces each
   image with a note. A text-only model given an image answers with its provider's error.
 - A turn is not retried. If the worker restarts mid-turn, the turn fails.
+- A command Claude Code runs in the background ends with the turn.
 - A chat whose computer was made before the CLIs moved to their own SDKs keeps the earlier
   runner. It keeps working, and a message sent mid-turn waits for the next turn there.

@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import fcntl
 import itertools
 import json
 import os
@@ -27,6 +28,9 @@ from typing import Any
 
 # The id of the CLI's own conversation, which a follow-up message continues.
 STATE = Path.home() / ".moyai" / "cli-session"
+# Seconds a turn waits for the previous turn's CLI to exit. After Stop that can take until the worker's next
+# heartbeat. A CLI left behind by a worker that was lost must not hold the chat up for longer.
+EXIT_WAIT = 30
 # The worker adds the real credential; a CLI only needs something to send.
 WORKER_KEY = "relayed-by-the-moyai-worker"
 # Codex items that are the conversation itself, not work to show as a tool row.
@@ -161,11 +165,13 @@ async def claude_code(
         },
     )
     waiting: set[str] = set()
+    answers: list[str] = []
     tokens = {"input_tokens": 0, "output_tokens": 0}
     async with ClaudeSDKClient(options) as client:
         async def send(text: str) -> None:
             # Claude Code answers a message it takes while writing its answer in a turn of its own. Each
-            # message carries an id and each result names the messages it covers, so none is left unanswered.
+            # message carries an id and each result names the messages it covers, so none is left unanswered,
+            # and the turn's answer is every one of those answers.
             waiting.add(identity := str(uuid.uuid4()))
 
             async def message() -> AsyncIterator[dict[str, Any]]:
@@ -202,11 +208,11 @@ async def claude_code(
                         ))
                         tokens["output_tokens"] += usage.get("output_tokens") or 0
                         waiting.difference_update(message.user_message_uuids or [message.user_message_uuid])
-                        if message.is_error or not waiting:
-                            return {
-                                "failed": message.is_error, **tokens,
-                                "text": message.result or "; ".join(message.errors or ()),
-                            }
+                        if message.is_error:
+                            return {"failed": True, **tokens, "text": message.result or "; ".join(message.errors or ())}
+                        answers.append(message.result or "")
+                        if not waiting:
+                            return {"failed": False, **tokens, "text": "\n\n".join(filter(None, answers))}
         except asyncio.CancelledError:
             await client.interrupt()
             raise
@@ -301,17 +307,21 @@ async def opencode(
                 raise RuntimeError("OpenCode's server ended before it was ready")
         address = line.split()[-1]
         replies: dict[str, dict[str, Any]] = {}
-        texts: dict[str, str] = {}
+        # What OpenCode wrote, and its replies that called a tool: their text is progress, the rest is the answer.
+        texts: dict[str, dict[str, Any]] = {}
+        working: set[str] = set()
         calls: set[str] = set()
         # The person's messages: how many were sent, and the ones OpenCode has taken.
         sent, taken = 0, set[str]()
-        text, failed = "", False
+        error = ""
         async with httpx.AsyncClient(base_url=address, timeout=None) as client, client.stream("GET", "/event") as events:
             session = session or remember((await client.post("/session", json={})).raise_for_status().json()["id"])
 
             async def prompt(text: str) -> None:
                 nonlocal sent
                 (await client.post(f"/session/{session}/prompt_async", json={
+                    # Without it a chat goes on with the model of its last message, not the one picked for this one.
+                    "model": {"providerID": "moyai", "modelID": request["model"]},
                     "parts": [{"type": "text", "text": text}],
                 })).raise_for_status()
                 sent += 1
@@ -330,11 +340,12 @@ async def opencode(
                         elif event["type"] == "message.updated":
                             taken.add(detail["info"]["id"])
                         elif event["type"] == "message.part.updated" and part["messageID"] in replies and part["type"] == "text":
-                            text = texts[part["id"]] = part["text"]
+                            texts[part["id"]] = part
                         elif event["type"] == "message.part.delta" and detail["partID"] in texts and detail["field"] == "text":
                             emit(type="text", delta=detail["delta"])
                         elif event["type"] == "message.part.updated" and part["type"] == "tool":
                             state = part["state"]
+                            working.add(part["messageID"])
                             if state["status"] != "pending" and part["callID"] not in calls:
                                 calls.add(part["callID"])
                                 emit(type="tool_call", id=part["callID"], name=part["tool"], input=state["input"])
@@ -344,20 +355,25 @@ async def opencode(
                                     output=state.get("output") or state.get("error") or "",
                                 )
                         elif event["type"] == "session.error":
-                            error = detail.get("error") or {}
-                            text, failed = error.get("data", {}).get("message") or error.get("name", "OpenCode failed"), True
+                            failure = detail.get("error") or {}
+                            error = failure.get("data", {}).get("message") or failure.get("name") or "OpenCode failed"
                         # OpenCode's own rule for a finished turn: its newest message is a reply. A message it
                         # takes as it goes idle starts it again, so the turn ends once every message is answered.
                         elif event["type"] == "session.idle" and (
-                            failed or len(taken) >= sent and max(replies, default="") > max(taken, default="")
+                            error or len(taken) >= sent and max(replies, default="") > max(taken, default="")
                         ):
                             break
             except asyncio.CancelledError:
                 await client.post(f"/session/{session}/abort")
                 raise
         tokens = [reply.get("tokens", {}) for reply in replies.values()]
+        written = [part for part in texts.values() if part["text"]]
         return {
-            "failed": failed, "text": text,
+            "failed": bool(error),
+            # A turn that ends on a tool call has only its progress to show.
+            "text": error or "\n\n".join(
+                part["text"] for part in [part for part in written if part["messageID"] not in working] or written[-1:]
+            ),
             "input_tokens": sum(
                 used.get("input", 0) + used.get("cache", {}).get("read", 0) + used.get("cache", {}).get("write", 0)
                 for used in tokens
@@ -376,8 +392,20 @@ async def run_turn(request: dict[str, Any], gateway: str, steering: asyncio.Queu
     """Run the turn on the CLI's own conversation and return how it ended."""
     # Each of the person's gateway connections is one MCP server, reached through the same relay as model calls.
     servers = {f"litellm_{connection[:8]}": f"{gateway}/mcp/{connection}" for connection in request.get("mcp", ())}
-    session = STATE.read_text() if STATE.exists() else None
-    return await DRIVERS[request["harness"]](request, gateway, servers, session, steering)
+    # One CLI at a time on a computer: until a stopped turn's CLI has exited it holds the conversation, and
+    # Codex refuses a second one.
+    STATE.parent.mkdir(parents=True, exist_ok=True)
+    lock = os.open(STATE.with_name("cli-turn.lock"), os.O_CREAT | os.O_WRONLY)
+    try:
+        for _ in range(EXIT_WAIT * 2):
+            with contextlib.suppress(BlockingIOError):
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            await asyncio.sleep(0.5)
+        session = STATE.read_text() if STATE.exists() else None
+        return await DRIVERS[request["harness"]](request, gateway, servers, session, steering)
+    finally:
+        os.close(lock)
 
 
 async def main() -> None:
