@@ -108,7 +108,13 @@ Every future step requires code review and compatibility/lock tests:
    callback. Never edit a prior callback to reflect a new model. The callback
    must declare exactly its additions; old columns, constraints and indexes
    must remain semantically identical.
-4. Prove old-app compatibility, sequential and multi-step upgrades, atomic
+4. To retire a table nothing reads or writes, list it under its version in
+   `RETIRED_TABLES` and in the expansion's `retired` set, and keep its model:
+   earlier manifests are computed from it. A maintenance upgrade drops the table
+   when it is empty. This engine only writes the receipt and leaves the table in
+   place, because the release still running requires it at startup. After the
+   drop, an earlier release no longer starts against that database.
+5. Prove old-app compatibility, sequential and multi-step upgrades, atomic
    rollback, no-op integrity, reader/writer contention, and transport on the
    actual older interpreter on supported PostgreSQL versions. Test that all
    historical receipts and approved batch identities remain stable.

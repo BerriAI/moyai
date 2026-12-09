@@ -1,7 +1,8 @@
-"""Tables of the retired Settings store. Nothing reads or writes them.
+"""Tables of the retired Settings store. Schema v69 drops them.
 
-They stay defined because every schema version's manifest is computed from the
-models, and an installed schema is verified against those manifests at startup.
+They stay defined because every earlier schema version's manifest is computed
+from the models, and an installed schema is verified against those manifests
+at startup.
 """
 
 from sqlalchemy import Boolean, ForeignKey, Integer, String, Text, UniqueConstraint

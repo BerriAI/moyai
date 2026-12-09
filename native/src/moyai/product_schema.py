@@ -112,7 +112,8 @@ WORKSPACE_FEATURES_SCHEMA_VERSION = "2026-12-07-workspace-features-v65"
 SHARED_TOOL_OWNERSHIP_VERSION = "2026-12-07-shared-tool-ownership-v66"
 SESSION_HARNESS_SCHEMA_VERSION = "2026-12-08-session-harness-v67"
 BOT_TEAMS_SCHEMA_VERSION = "2026-12-08-bot-teams-v68"
-PRODUCT_SCHEMA_VERSION = BOT_TEAMS_SCHEMA_VERSION
+RETIRED_SETTINGS_SCHEMA_VERSION = "2026-12-08-retired-settings-v69"
+PRODUCT_SCHEMA_VERSION = RETIRED_SETTINGS_SCHEMA_VERSION
 RECEIPTS = "moyai_app_schema_versions"
 GRANT_TABLE = "moyai_product_turn_authority"
 GRANT_TRIGGER = "moyai_product_grant_immutable"
@@ -257,7 +258,19 @@ MIGRATIONS = (
     (SHARED_TOOL_OWNERSHIP_VERSION, frozenset()),
     (SESSION_HARNESS_SCHEMA_VERSION, frozenset()),
     (BOT_TEAMS_SCHEMA_VERSION, frozenset({"moyai_bot_teams_apps", "moyai_bot_teams_messages"})),
+    (RETIRED_SETTINGS_SCHEMA_VERSION, frozenset()),
 )
+
+# Tables a version removes, children first. Earlier versions still list them, so
+# no historical manifest changes. Only this explicit migration drops them. The
+# online engine records the version and leaves them, because the release still
+# running requires them at startup.
+RETIRED_TABLES: dict[str, tuple[str, ...]] = {
+    RETIRED_SETTINGS_SCHEMA_VERSION: (
+        "moyai_setting_automation_runs", "moyai_setting_automations",
+        "moyai_setting_secrets", "moyai_setting_skills",
+    ),
+}
 
 # Existing tables can gain reviewed plain nullable columns without changing
 # their historical manifests. Register each (table, column) at its first
@@ -383,7 +396,10 @@ def application_metadata(schema: str, *, version: str = PRODUCT_SCHEMA_VERSION) 
         "gateway_login_models",
     ):
         import_module(f"{__package__}.{module}")
-    included = frozenset().union(*(item[1] for item in MIGRATIONS[:versions.index(version) + 1]))
+    current = versions[:versions.index(version) + 1]
+    included = frozenset().union(*(item[1] for item in MIGRATIONS[:len(current)])).difference(
+        *(tables for retired, tables in RETIRED_TABLES.items() if retired in current)
+    )
     reviewed = frozenset().union(*(item[1] for item in MIGRATIONS))
     metadata = MetaData()
     for table in Base.metadata.sorted_tables:
@@ -587,7 +603,7 @@ async def migrate_product_schema(
         await connection.execute(text("SELECT pg_advisory_xact_lock(hashtext(:migration))"), {
             "migration": f"moyai-native-migration:{schema}",
         })
-        await _migrate_authority(connection, schema, authority)
+        await _migrate_authority(connection, schema, authority, structure=version == AUTHORITY_SCHEMA_VERSION)
         for revision, tables in MIGRATIONS[1:]:
             if version == AUTHORITY_SCHEMA_VERSION:
                 break
@@ -608,6 +624,10 @@ async def migrate_product_schema(
                     await connection.exec_driver_sql(
                         f"ALTER TABLE {dialect.identifier_preparer.format_table(table)} ADD COLUMN {declaration}"
                     )
+                for name in RETIRED_TABLES.get(revision, ()):
+                    # Nothing reads or writes a retired table. One that still holds rows is kept.
+                    if not await connection.scalar(text(f'SELECT EXISTS (SELECT 1 FROM "{schema}"."{name}")')):
+                        await connection.exec_driver_sql(f'DROP TABLE "{schema}"."{name}"')
                 if revision == AUTOMATION_CONTEXT_SCHEMA_VERSION:
                     await connection.execute(text(
                         f'CREATE TRIGGER "{AUTOMATION_CONTEXT_TRIGGER}" BEFORE UPDATE '
@@ -645,14 +665,18 @@ async def migrate_product_schema(
     return version
 
 
-async def _migrate_authority(connection: AsyncConnection, schema: str, metadata: MetaData) -> None:
-    """The original v1 migration, with its original model inventory and receipt."""
+async def _migrate_authority(connection: AsyncConnection, schema: str, metadata: MetaData, *, structure: bool) -> None:
+    """The original v1 migration, with its original model inventory and receipt.
+
+    A later version can retire a v1 table, so an installed v1 is checked by its
+    receipt; the caller verifies the structure of the version it migrates to.
+    """
     if await _has_table(connection, schema, RECEIPTS):
         existing = (await connection.execute(text(
             f'SELECT version FROM "{schema}"."{RECEIPTS}" WHERE version=:version'
         ), {"version": AUTHORITY_SCHEMA_VERSION})).scalar_one_or_none()
         if existing:
-            await _verify(connection, schema, metadata, version=AUTHORITY_SCHEMA_VERSION)
+            await _verify(connection, schema, metadata, version=AUTHORITY_SCHEMA_VERSION, structure=structure)
             return
     await connection.execute(text(f'CREATE SCHEMA IF NOT EXISTS "{schema}"'))
     # Creates missing tables only. Width changes below are explicit ALTERs.

@@ -66,6 +66,7 @@ from moyai.product_schema import (
     RECOVERY_RESULTS_SCHEMA_VERSION,
     RESPONSIBILITY_SCHEMA_VERSION,
     RESPONSIBILITY_WORKFLOW_SCHEMA_VERSION,
+    RETIRED_SETTINGS_SCHEMA_VERSION,
     SESSION_HARNESS_SCHEMA_VERSION,
     SHARED_TOOL_OWNERSHIP_VERSION,
     SKILL_LEARNING_SCHEMA_VERSION,
@@ -261,6 +262,7 @@ async def test_slack_web_expansion_preserves_existing_receipts(product_database)
     (WORKSPACE_FEATURES_SCHEMA_VERSION, SHARED_TOOL_OWNERSHIP_VERSION),
     (SHARED_TOOL_OWNERSHIP_VERSION, SESSION_HARNESS_SCHEMA_VERSION),
     (SESSION_HARNESS_SCHEMA_VERSION, BOT_TEAMS_SCHEMA_VERSION),
+    (BOT_TEAMS_SCHEMA_VERSION, RETIRED_SETTINGS_SCHEMA_VERSION),
 ])
 async def test_latest_expansions_match_runtime_and_preserve_receipts(product_database, before, target):
     product = product_database

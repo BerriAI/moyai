@@ -5,9 +5,7 @@ from __future__ import annotations
 import pytest
 from test_product_connections import bridge as bridge  # noqa: PLC0414 - pytest fixture re-export
 
-from moyai.contracts import NewSession
 from moyai.models import User, new_id
-from moyai.preferences.settings_models import SettingAutomation
 from moyai.security import password_hash
 
 
@@ -16,18 +14,6 @@ async def member(runtime, *, role="member"):
         row = User(
             id=new_id(), username=f"fixture-{new_id()}", display_name="Synthetic member",
             password=password_hash("synthetic-test-password"), role=role,
-        )
-        db.add(row)
-    return row
-
-
-async def automation(runtime, user, *, paused=False):
-    session = await runtime.database.create_session(user, NewSession(visibility="private"))
-    async with runtime.database.sessions.begin() as db:
-        row = SettingAutomation(
-            id=new_id(), owner_id=user.id, owner_auth_version=user.auth_version,
-            session_id=session.id, name="Synthetic schedule", prompt=runtime.security.seal("Check test data"),
-            model="test", connections="[]", interval_minutes=15, paused=paused, state="ready",
         )
         db.add(row)
     return row

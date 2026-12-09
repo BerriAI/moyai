@@ -68,6 +68,7 @@ from moyai.product_schema import (
     RECOVERY_RESULTS_SCHEMA_VERSION,
     RESPONSIBILITY_SCHEMA_VERSION,
     RESPONSIBILITY_WORKFLOW_SCHEMA_VERSION,
+    RETIRED_SETTINGS_SCHEMA_VERSION,
     SESSION_HARNESS_SCHEMA_VERSION,
     SHARED_TOOL_OWNERSHIP_VERSION,
     SKILL_LEARNING_SCHEMA_VERSION,
@@ -243,6 +244,7 @@ async def test_additive_versions_preserve_every_earlier_receipt(product_database
         SHARED_TOOL_OWNERSHIP_VERSION,
         SESSION_HARNESS_SCHEMA_VERSION,
         BOT_TEAMS_SCHEMA_VERSION,
+        RETIRED_SETTINGS_SCHEMA_VERSION,
     ):
         await migrate_product_schema(product.source, schema=product.schema, source_schema="moyai", version=version)
         current = await receipts(product)
@@ -268,6 +270,31 @@ async def test_additive_versions_preserve_every_earlier_receipt(product_database
             f'SELECT generation,paused FROM "{product.schema}".moyai_product_drain_state'
         ))).one()
         assert tuple(state) == (8, False)
+
+
+async def test_retired_settings_tables_are_dropped_unless_they_hold_rows(product_database):
+    product = product_database
+    await migrate_product_schema(
+        product.source, schema=product.schema, source_schema="moyai", version=BOT_TEAMS_SCHEMA_VERSION,
+    )
+    async with product.source.begin() as db:
+        await db.execute(text(
+            f'INSERT INTO "{product.schema}".moyai_users '
+            "(id,username,display_name,password,role,enabled,auth_version,preferences) "
+            "VALUES ('owner','owner','Owner','x','member',true,1,'{}')"
+        ))
+        await db.execute(text(
+            f'INSERT INTO "{product.schema}".moyai_setting_skills '
+            "(id,owner_id,scope_key,name,description,content,enabled,updated_at) "
+            "VALUES ('skill','owner','user:owner','saved','Saved','sealed',true,'2026-12-08')"
+        ))
+    for _ in range(2):  # The second run finds the receipt and changes nothing.
+        await migrate_product_schema(product.source, schema=product.schema, source_schema="moyai")
+        async with product.source.connect() as db:
+            assert set(await db.scalars(text(
+                "SELECT tablename FROM pg_tables WHERE schemaname=:schema AND tablename LIKE 'moyai_setting_%'"
+            ), {"schema": product.schema})) == {"moyai_setting_skills"}
+    await verify_product_schema(product.source, schema=product.schema)
 
 
 async def test_drain_verifier_rejects_missing_singleton_constraint_without_repair(admitted_product):
