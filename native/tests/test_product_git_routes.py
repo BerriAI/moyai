@@ -291,6 +291,9 @@ async def test_cli_clones_and_pushes_with_the_chats_connection_and_the_computer_
     refused = await computer.git("clone", "-q", "https://github.com/org/secret")
     assert refused.returncode and "No GitHub connection selected for this chat allows reading org/secret." in refused.stderr
     assert {credential for _, credential in host.seen} == {""}
+    # Two connections for one repository do not say which one the chat means, as for the built-in agent.
+    twice = RunScope("session", "turn", "google:owner", "test", 2 * await rig.connections.resolve_grants("google:owner", ["github"]))
+    assert await product_git_routes.access(rig.connections, twice, "github", "", "org/repo", writing=False) == ("org/repo", {})
 
 
 def update(ref: str, able: str = "") -> bytes:

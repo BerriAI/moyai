@@ -362,6 +362,8 @@ async def test_codex_turn_runs_through_the_codex_sdk_on_the_saved_thread(
     done = await runner.run_turn({**TURN, "harness": "codex"}, "http://relay", cli.steering)
 
     settings = cli.seen["settings"]
+    # This chat has no GitHub connection, so gh is given no settings.
+    assert not os.environ["GH_CONFIG_DIR"]
     # A message sent while the turn runs goes to Codex's own steering.
     assert cli.seen["steered"] == "Use tabs." and cli.emitted.pop(0) == {"type": "steered", "id": "turn-2", "accepted": True}
     assert (cli.seen["resumed"], cli.seen["prompt"], cli.seen["closed"]) == ("conversation-1", "List.", True)
