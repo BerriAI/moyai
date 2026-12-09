@@ -358,7 +358,9 @@ class ProductIdentityAdapter:
                 "okta_client_id": self.settings.okta_client_id,
                 "okta_domains": sorted(self.settings.okta_domains()),
             })
-        if method == "oidc" and self.settings.entra_enabled():
+        # With gateway sign-in alone nobody signs in with Microsoft: these settings name the tenant of Teams bots,
+        # and setting them must not end the sign-ins and bots that exist.
+        if method == "oidc" and self.settings.entra_enabled() and not self.settings.gateway_only():
             authority["policy"].update(entra_issuer=self.settings.entra_issuer, entra_client_id=self.settings.entra_client_id.lower())
             microsoft = (await db.execute(text(
                 f"SELECT issuer,object_id FROM {self._table('entra_identities')} WHERE user_id=:id ORDER BY issuer"
@@ -442,8 +444,8 @@ class ProductIdentityAdapter:
         }
 
     async def gateway_account(self, db: AsyncSession, actor_id: str) -> str | None:
-        """The gateway account a Slack sender signed in as from the bot's link, while the gateway is the only sign-in."""
-        if not self.settings.gateway_only() or not actor_id.startswith("slack:"):
+        """The gateway account a Slack or Teams sender signed in as from the bot's link, while the gateway is the only sign-in."""
+        if not self.settings.gateway_only() or not actor_id.startswith(("slack:", "teams:")):
             return None
         return await db.scalar(text(
             f"SELECT linked_user_id FROM {self._table('users')} WHERE id=:id AND link_method='gateway'",

@@ -464,7 +464,7 @@ def routes(runtime: Runtime, *, enabled: bool) -> APIRouter:
             return finished("/?signin=failed")
         response = finished("/")
         if chat := flow.get("chat"):
-            linked = await source_io(product.store_proxy.link_sender_to_gateway, chat["id"], chat["audit"], account)
+            linked = await source_io(product.store_proxy.link_sender_to_gateway, chat["id"], chat["audit"], account, chat["name"])
             response = finished(_page(
                 f"The {chat['name']} is now you in Moyai. Send Moyai your message again. "
                 "To undo this, sign out of Moyai." if linked else LINK_ENDED,

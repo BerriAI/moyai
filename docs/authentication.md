@@ -53,6 +53,13 @@ someone else sent you; signing out of Moyai undoes it. While this sign-in is on,
 profile's email no longer decides who a sender is and no longer refuses anyone. A bot
 installed in Slack as its own app does not recognise senders while this sign-in is on.
 
+A bot's Microsoft Teams app uses the same link. In a personal chat the bot replies with
+it; in a group chat or channel, where everyone reads the reply, it asks the sender to
+message it in a personal chat first. After they sign in, a message from that Teams
+account is a message from their gateway account in every chat with any bot here, and
+who pays follows the workspace billing setting as for a message to the bot on the web.
+Signing in to Moyai with Microsoft plays no part. See [bot-teams.md](bot-teams.md).
+
 Their model list follows the gateway too. The picker offers the models LiteLLM lets
 that user and team call. Moyai keeps the list with their sign-in, asks the gateway
 again after five minutes, and keeps offering the last list while the gateway cannot

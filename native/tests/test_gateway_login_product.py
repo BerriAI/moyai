@@ -18,6 +18,7 @@ from app.schema_migrations import migrate
 from fastapi import HTTPException
 from pydantic_ai.models.test import TestModel as LocalTestModel
 from sqlalchemy import select
+from test_bot_teams import APP, TENANT, activity, recorded_channel
 from test_gateway_login import CALLBACK, GATEWAY, MOYAI, Gateway, saved_credential, sign_in
 from test_product_deployment import configured
 from test_product_deployment import environment as deployment_environment
@@ -652,3 +653,111 @@ async def test_a_slack_sender_signs_in_once_from_the_bots_link_and_then_spends_a
         for stale in (link + "x", *(MOYAI + "/auth/litellm/chat?link=" + value for value in (old.decode(), cookie))):
             for opened in (await bob.get(stale), await bob.post(stale)):
                 assert opened.status_code == 200 and ended in opened.text and "set-cookie" not in opened.headers
+
+
+async def test_a_teams_sender_signs_in_once_from_the_bots_link_and_is_then_that_account(product, monkeypatch):
+    runtime, gateway, browser = product
+    database, teams, settings = runtime.database, runtime.database.bot_teams, runtime.product.settings
+    channel, sent, *_ = recorded_channel(monkeypatch)
+    monkeypatch.setattr(teams, "adapter", lambda app: channel)
+    alices, bobs = "ABCDEF33-3333-3333-3333-333333333333", "44444444-4444-4444-4444-444444444444"
+    shown = f"Teams account Alice {'a' * 74}"  # A Teams name is shown as one line of at most eighty characters.
+    asked = 0
+
+    async def teams_message(sender: str | None, kind: str = "personal", **how) -> str:
+        """One Teams message through the bot's intake. The answer is what the bot replied instead of starting work."""
+        nonlocal asked
+        asked += 1
+        before = len(sent)
+        assert (await teams.receive(bot["id"], "Bearer token", activity(identity=str(asked), sender=sender, kind=kind, **how))).accepted
+        await teams.pump()
+        return "".join(sent[before:])
+
+    def link_in(reply: str) -> str:
+        return reply.partition("](")[2].partition(")")[0]
+
+    async def turns() -> list[Turn]:
+        async with database.sessions() as db:
+            return list(await db.scalars(select(Turn).order_by(Turn.created_at)))
+
+    async with browser() as alice, browser() as bob, browser() as admin:
+        assert (await sign_in(alice, gateway)).status_code == 303
+        alice.headers["X-CSRF-Token"] = (await alice.get("/api/me")).json()["csrf"]
+        bot = (await alice.post("/api/bots", json={"request_key": "teams", "name": "Release helper"})).json()["bot"]
+        # Naming the Microsoft tenant for Teams bots leaves the people who are signed in signed in.
+        settings.entra_tenant_id, settings.entra_client_id, settings.entra_client_secret = TENANT, "client", "synthetic"
+        connected = await alice.put(f"/api/bots/{bot['id']}/teams", json={
+            "revision": bot["revision"], "app_id": APP, "client_secret": "synthetic",
+        })
+        assert connected.status_code == 200, connected.text
+
+        # Someone who has not signed in from Teams is not answered, the bot's creator included. In a personal chat
+        # the bot says where to sign in; where others would read its reply, it asks for a personal chat.
+        reply = await teams_message(alices, name="Alice\n" + "a" * 90)
+        link = link_in(reply)
+        assert link.startswith(MOYAI + "/auth/litellm/chat?link=") and await turns() == []
+        for shared in ("groupChat", "channel"):
+            public = await teams_message(alices, shared)
+            assert "personal chat" in public and "auth/litellm" not in public
+        assert "can't tell which Microsoft account" in await teams_message(None)  # No directory ID: nobody to sign in as.
+        assert f"make the {shown} you in Moyai" in (await alice.get(link)).text
+        assert f"{shown} is now you in Moyai" in await sign_in_from(alice, gateway, link, "alice")
+
+        # From then on a message from that Teams account is a message from that gateway account, in any chat and
+        # however its directory ID is capitalized.
+        assert await teams_message(alices.lower()) == "" and await teams_message(alices, "groupChat") == ""
+        assert [(turn.actor_id, turn.billing_payer_id) for turn in await turns()] == [(ACCOUNT, None)] * 2
+        store, linked = runtime.product.store_proxy, "SELECT kind,name,linked_user_id FROM users WHERE id=?"
+        assert await asyncio.to_thread(store.rows, linked, (f"teams:{TENANT}:{alices}".lower(),)) == [
+            {"kind": "teams", "name": shown, "linked_user_id": ACCOUNT},
+        ]
+
+        # A used link does not work again. Someone else signs in from their own link and is then themselves to the
+        # bot, which is not shared with them yet and says so.
+        assert "already used" in await sign_in_from(bob, gateway, link, "bob")
+        assert "is now you in Moyai" in await sign_in_from(bob, gateway, link_in(await teams_message(bobs)), "bob")
+        assert "don't have access to this bot" in await teams_message(bobs)
+        bob.headers["X-CSRF-Token"] = (await bob.get("/api/me")).json()["csrf"]
+        assert (await bob.put(f"/api/bots/{bot['id']}/access-request", json={"revision": 0, "action": "request"})).status_code == 200
+        alice.headers["X-CSRF-Token"] = (await alice.get("/api/me")).json()["csrf"]
+        (request,) = (await alice.get(f"/api/bots/{bot['id']}/access-requests")).json()["items"]
+        approved = await alice.put(f"/api/bots/{bot['id']}/access-requests/{request['id']}", json={
+            "revision": request["revision"], "bot_revision": request["bot_revision"], "action": "approve", "acknowledge_history": True,
+        })
+        assert approved.status_code == 200, approved.text
+
+        async def payer_of_bobs_next_message() -> str | None:
+            assert await teams_message(bobs) == ""
+            turn = (await turns())[-1]
+            assert turn.actor_id == BOBS_ACCOUNT
+            return turn.billing_payer_id
+
+        # Who pays for their messages is the administrator's setting, as for a message to the bot on the web: the
+        # bot's creator until it is set, then the sender or the creator.
+        assert await payer_of_bobs_next_message() is None
+        await gateway_administrator(admin, gateway)
+        for revision, (mode, payer) in enumerate((("message_sender", BOBS_ACCOUNT), ("session_creator", ACCOUNT))):
+            chosen = await admin.put("/api/settings/admin/billing", json={"mode": mode, "revision": revision})
+            assert chosen.status_code == 200, chosen.text
+            assert await payer_of_bobs_next_message() == payer
+
+        # When the gateway ends someone's sign-in they are shown a new link, as they are after signing out.
+        async with database.sessions.begin() as db:
+            credential = await db.get(GatewayCredential, BOBS_ACCOUNT)
+            credential.encrypted = runtime.security.seal({**json.loads(runtime.security.unseal(credential.encrypted)), "expires_at": 0})
+        gateway.refuse_token = True
+        again = link_in(await teams_message(bobs, name=""))
+        gateway.refuse_token = False
+        assert "Teams account 29:alice is now you" in await sign_in_from(bob, gateway, again, "bob")  # No name: their ID.
+        assert await teams_message(bobs) == ""
+        bob.headers["X-CSRF-Token"] = (await bob.get("/api/me")).json()["csrf"]
+        assert (await bob.post("/api/logout")).status_code == 200
+        assert link_in(await teams_message(bobs)).startswith(MOYAI + "/auth/litellm/chat?link=")
+        audit = "SELECT reason FROM identity_audit WHERE source_id=? ORDER BY id"
+        assert [row["reason"] for row in await asyncio.to_thread(store.rows, audit, (f"teams:{TENANT}:{bobs}",))] == [
+            "gateway_sign_in", "gateway_sign_in", "gateway_sign_out",
+        ]
+
+        # With gateway sign-in off, a Teams sender is whoever signs in to Moyai with that Microsoft account, as before.
+        settings.moyai_gateway_login = False
+        assert "couldn't match your Microsoft account" in await teams_message(alices)
