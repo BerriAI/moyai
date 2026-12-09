@@ -453,7 +453,10 @@ async def _verify(
     if not structure:
         return
     dialect = postgresql.dialect()
+    retired = frozenset().union(*RETIRED_TABLES.values())
     for table in metadata.sorted_tables:
+        if table.name in retired:
+            continue  # An earlier version lists it, but a later one may already have dropped it.
         if not await _has_table(connection, schema, table.name):
             raise ProductSchemaError(f"Required native table is missing: {table.name}.")
         if table.name == "moyai_inference_usage":
@@ -603,7 +606,7 @@ async def migrate_product_schema(
         await connection.execute(text("SELECT pg_advisory_xact_lock(hashtext(:migration))"), {
             "migration": f"moyai-native-migration:{schema}",
         })
-        await _migrate_authority(connection, schema, authority, structure=version == AUTHORITY_SCHEMA_VERSION)
+        await _migrate_authority(connection, schema, authority)
         for revision, tables in MIGRATIONS[1:]:
             if version == AUTHORITY_SCHEMA_VERSION:
                 break
@@ -665,18 +668,14 @@ async def migrate_product_schema(
     return version
 
 
-async def _migrate_authority(connection: AsyncConnection, schema: str, metadata: MetaData, *, structure: bool) -> None:
-    """The original v1 migration, with its original model inventory and receipt.
-
-    A later version can retire a v1 table, so an installed v1 is checked by its
-    receipt; the caller verifies the structure of the version it migrates to.
-    """
+async def _migrate_authority(connection: AsyncConnection, schema: str, metadata: MetaData) -> None:
+    """The original v1 migration, with its original model inventory and receipt."""
     if await _has_table(connection, schema, RECEIPTS):
         existing = (await connection.execute(text(
             f'SELECT version FROM "{schema}"."{RECEIPTS}" WHERE version=:version'
         ), {"version": AUTHORITY_SCHEMA_VERSION})).scalar_one_or_none()
         if existing:
-            await _verify(connection, schema, metadata, version=AUTHORITY_SCHEMA_VERSION, structure=structure)
+            await _verify(connection, schema, metadata, version=AUTHORITY_SCHEMA_VERSION)
             return
     await connection.execute(text(f'CREATE SCHEMA IF NOT EXISTS "{schema}"'))
     # Creates missing tables only. Width changes below are explicit ALTERs.
