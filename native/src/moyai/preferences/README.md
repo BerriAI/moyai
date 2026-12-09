@@ -1,8 +1,8 @@
 # Preferences and Settings
 
 `settings_api.routes` binds authenticated Settings operations to the runtime.
-`settings_views.py` owns their wire models and `settings_models.py` owns their
-native records. `general_preferences.py` owns validated composer defaults and
+`settings_views.py` owns their wire models. `settings_models.py` keeps the retired
+store's table definitions for earlier schema manifests. `general_preferences.py` owns validated composer defaults and
 owner-bound instructions. `settings_runtime.py` keeps the older saved-skill
 step only for turns that recorded it before it was retired; new turns skip it.
 

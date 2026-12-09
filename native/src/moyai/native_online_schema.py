@@ -165,6 +165,9 @@ class Expansion(NamedTuple):
     tables: frozenset[str]
     columns: tuple[tuple[str, str], ...]
     define: Callable[[MetaData, str], None]
+    # Tables the target version no longer lists. This engine writes only the
+    # receipt and leaves them in place, so the running older release still starts.
+    retired: frozenset[str] = frozenset()
 
 
 def _automation_chat_tables(metadata: MetaData, schema: str) -> None:
@@ -1086,6 +1089,12 @@ def _bot_teams_tables(metadata: MetaData, schema: str) -> None:
     )
 
 
+def _retired_settings(metadata: MetaData, schema: str) -> None:
+    for name in ("moyai_setting_automation_runs", "moyai_setting_automations",
+                 "moyai_setting_secrets", "moyai_setting_skills"):
+        metadata.remove(metadata.tables[f"{schema}.{name}"])
+
+
 EXPANSIONS = (
     Expansion(FROM_VERSION, TO_VERSION, ADDED, (), _goal_tables),
     Expansion(TO_VERSION, AUTOMATION_CHAT_VERSION, frozenset({"moyai_product_automation_turns"}), (),
@@ -1196,6 +1205,9 @@ EXPANSIONS = (
     Expansion("2026-12-08-session-harness-v67", "2026-12-08-bot-teams-v68", frozenset({
         "moyai_bot_teams_apps", "moyai_bot_teams_messages",
     }), (), _bot_teams_tables),
+    Expansion("2026-12-08-bot-teams-v68", "2026-12-08-retired-settings-v69", frozenset(), (), _retired_settings,
+              frozenset({"moyai_setting_automation_runs", "moyai_setting_automations",
+                         "moyai_setting_secrets", "moyai_setting_skills"})),
 )
 
 
@@ -1287,10 +1299,13 @@ def _define(metadata: MetaData, schema: str, step: Expansion) -> None:
     """Reject edits disguised as additions, including expensive column defaults."""
     old = {table.name: _table_shape(table) for table in metadata.tables.values()}
     original_columns = {table.name: tuple(table.columns.keys()) for table in metadata.tables.values()}
-    require(bool(step.tables or step.columns) and len(set(step.columns)) == len(step.columns), "step_invalid")
-    require(not set(old).intersection(step.tables), "step_invalid")
+    require(bool(step.tables or step.columns or step.retired)
+            and len(set(step.columns)) == len(step.columns), "step_invalid")
+    require(not set(old).intersection(step.tables) and step.retired <= set(old), "step_invalid")
     require(not step.tables.intersection({LEDGER, "moyai_app_schema_versions"}), "step_invalid")
     step.define(metadata, schema)
+    for name in step.retired:
+        del old[name]
     require({table.name for table in metadata.tables.values()} == set(old) | step.tables, "step_not_additive")
     require(all(table.schema == schema for table in metadata.tables.values()), "scope_invalid")
     for name, column_name in step.columns:
