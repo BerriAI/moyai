@@ -519,7 +519,7 @@ class ObservedStream(httpx.AsyncByteStream):
                 if self.result is not None:
                     self.result.feed(chunk)
                 # The SDK may stop reading as soon as it sees a terminal SSE
-                # event. Retain that event until the trusted result is durable.
+                # event. Hold that event back until the result is saved or its save has failed.
                 if self.result is not None and (not self.capture.streaming or self.capture.terminal):
                     terminal_chunks.append(chunk)
                 else:
@@ -530,7 +530,13 @@ class ObservedStream(httpx.AsyncByteStream):
             # The usage parser may salvage an unterminated event at EOF for
             # accounting. Recovery requires a terminal event framed on the wire.
             if self.result is not None and complete:
-                await self.result.save()
+                try:
+                    await self.result.save()
+                except Exception:  # noqa: BLE001 - a paid answer is delivered; half of one is asked for again
+                    log.warning(
+                        "Model result was not saved; it cannot be recovered after a worker loss (request %s).",
+                        self.capture.values["request_key"],
+                    )
             for chunk in terminal_chunks:
                 yield chunk
         finally:

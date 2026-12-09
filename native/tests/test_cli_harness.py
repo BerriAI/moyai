@@ -11,6 +11,7 @@ from fastapi import HTTPException
 
 from moyai.api_views import session_view
 from moyai.contracts import NewMessage, NewSession
+from moyai.models import Turn
 
 pytestmark = pytest.mark.skipif(not os.getenv("MOYAI_TEST_POSTGRES"), reason="Disposable local PostgreSQL required.")
 product_database = fixtures.product_database
@@ -42,3 +43,73 @@ async def test_coding_clis_need_a_modal_computer(admitted_product):
 
     assert refused.value.status_code == 422
     assert (await database.create_session(actor, NewSession())).harness is None
+
+
+async def test_cli_turn_takes_messages_sent_mid_turn_and_the_rest_run_as_the_next_turn(admitted_product):
+    database, actor = admitted_product.database, admitted_product.actor
+    session = await database.create_session(actor, NewSession(harness="codex"))
+
+    async def message(prompt: str, **sent: str) -> Turn:
+        return await database.admission.submit(
+            actor, session.id, NewMessage(prompt=prompt, request_key=str(uuid4()), **sent),
+        )
+
+    turn = await message("Fix the build.")
+    assert (await database.claim_next()).id == turn.id
+    prepared = await database.admission.prepare(turn.id)
+    taken, late = await message("Use tabs.", mode="asap"), await message("And spaces.", mode="asap")
+    assert await database.steering_inputs(turn.id) == [taken.id, late.id]
+    # The turn hands these to the CLI itself, so the worker's scan does not signal its workflow.
+    assert await database.pending_steering() == []
+    assert (await database.prepare_steering(turn.id, taken.id)).prompt == "Use tabs."
+
+    # The CLI took the first message; its turn ended before the second.
+    await database.steering_receipt(taken.id, turn.id)
+    assert await database.steering_inputs(turn.id) == [late.id]
+    assert await database.save_result(prepared.scope, conversation="{}", output="Done.", workspace=None, usage={})
+
+    async with database.sessions() as db:
+        taken, late = await db.get(Turn, taken.id), await db.get(Turn, late.id)
+    assert (taken.status, taken.parent_turn) == ("included", turn.id)
+    assert (late.status, late.parent_turn) == ("queued", None)
+
+
+@pytest.mark.parametrize("harness", ["codex", None])
+async def test_failed_turn_ends_the_message_it_took_and_hands_on_the_one_it_did_not(admitted_product, harness):
+    database, actor = admitted_product.database, admitted_product.actor
+    session = await database.create_session(actor, NewSession(harness=harness))
+    turn = await database.admission.submit(actor, session.id, NewMessage(prompt="Fix it.", request_key=str(uuid4())))
+    assert (await database.claim_next()).id == turn.id
+    await database.admission.prepare(turn.id)
+    taken, late = [await database.admission.submit(
+        actor, session.id, NewMessage(prompt=prompt, request_key=str(uuid4()), mode="asap"),
+    ) for prompt in ("Use tabs.", "And spaces.")]
+    await database.steering_receipt(taken.id, turn.id)
+
+    await database.fail(turn.id, "The turn ended without an answer.")
+
+    (child, parent), = await database.pending_steering()
+    assert (child.id, child.status, parent.id, parent.status) == (late.id, "steering", turn.id, "failed")
+    async with database.sessions() as db:
+        taken = await db.get(Turn, taken.id)
+    # Left as taken, it would keep the chat busy for a goal or a delegated task until Stop.
+    assert taken.status == "included" and taken.finished_at
+
+
+async def test_turn_whose_answer_is_refused_ends_the_message_it_took(admitted_product):
+    database, actor = admitted_product.database, admitted_product.actor
+    session = await database.create_session(actor, NewSession(harness="codex"))
+    turn = await database.admission.submit(actor, session.id, NewMessage(prompt="Fix it.", request_key=str(uuid4())))
+    assert (await database.claim_next()).id == turn.id
+    await database.admission.prepare(turn.id)
+    taken = await database.admission.submit(
+        actor, session.id, NewMessage(prompt="Use tabs.", request_key=str(uuid4()), mode="asap"),
+    )
+    await database.steering_receipt(taken.id, turn.id)
+
+    # What the workflow does when the answer may no longer be published; nobody pressed Stop.
+    await database.stopped(turn.id)
+
+    async with database.sessions() as db:
+        turn, taken = await db.get(Turn, turn.id), await db.get(Turn, taken.id)
+    assert (turn.status, taken.status, bool(taken.finished_at)) == ("stopped", "stopped", True)

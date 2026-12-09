@@ -19,6 +19,7 @@ from temporalio.worker import (
 )
 
 from .activities import ACTIVITIES
+from .activity_heartbeat import BEAT
 from .agent_messages import MailDispatch, dispatch_mail
 from .bot_promise_workflow import BotPromiseWorkflow, dispatch_promises, promise_step
 from .dispatch_wakeups import DispatchWakeups
@@ -117,6 +118,7 @@ def make_worker(runtime: Runtime) -> WorkerPools:
         max_cached_workflows=runtime.settings.temporal_workflow_cache_size,
         graceful_shutdown_timeout=shutdown_timeout,
         deployment_config=deployment,
+        max_heartbeat_throttle_interval=BEAT,
     )
     pools = tuple(Worker(
         runtime.client, identity=identity,
@@ -126,6 +128,7 @@ def make_worker(runtime: Runtime) -> WorkerPools:
         max_cached_workflows=runtime.settings.temporal_workflow_cache_size,
         graceful_shutdown_timeout=shutdown_timeout,
         deployment_config=deployment,
+        max_heartbeat_throttle_interval=BEAT,
     ) for pool in activity_pools)
     # All pollers belong to the same canonical process owner. Register once,
     # before any poller can execute; retirement still follows owner disappearance.

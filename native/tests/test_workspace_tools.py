@@ -71,22 +71,21 @@ def test_coding_clis_come_from_the_lockfile_and_ship_their_runner() -> None:
 
     assert CodingClis().install(cast(modal.Image, image)) is image
 
-    clis, sdk, opencode_plugin = image.calls[0][1]
-    # Versions live in the lockfile; only the two CLIs that need it run an install script.
-    assert clis.startswith("npm rebuild --prefix /opt/moyai/tools @anthropic-ai/claude-code opencode-ai && ")
-    assert all(f"/opt/moyai/tools/node_modules/.bin/{name} " in clis for name in ("codex", "claude", "opencode"))
-    assert "litellm==1.112.3" in sdk and "/opt/moyai/harness/bin/python" in sdk
-    assert "/.cache/litellm-harness/opencode/config/opencode" in opencode_plugin
+    opencode, sdks, opencode_plugin = image.calls[0][1]
+    # OpenCode's version lives in the lockfile; Claude Code and Codex come with their pinned SDK.
+    assert opencode.startswith("npm rebuild --prefix /opt/moyai/tools opencode-ai && ")
+    assert "/opt/moyai/tools/node_modules/.bin/opencode /usr/local/bin/" in opencode
+    assert "claude-agent-sdk==0.2.190 openai-codex==0.174.0" in sdks and "/opt/moyai/harness/bin/python" in sdks
+    assert "litellm" not in sdks
+    assert '"$HOME/.config/opencode"' in opencode_plugin
     assert "dependencies['opencode-ai']" in opencode_plugin
     assert image.calls[1] == (
         "add_local_file", (str(native / "harness_runner.py"), "/opt/moyai/harness_runner.py", "True"),
     )
     lock = json.loads((native / "src" / "moyai" / "tools" / "package-lock.json").read_text())["packages"]
-    for name, version in {
-        "@openai/codex": "0.174.0", "@anthropic-ai/claude-code": "2.1.339", "opencode-ai": "1.19.6",
-    }.items():
-        assert lock["node_modules/" + name]["version"] == version
-        assert lock["node_modules/" + name]["integrity"].startswith("sha512-")
+    assert lock["node_modules/opencode-ai"]["version"] == "1.19.6"
+    assert lock["node_modules/opencode-ai"]["integrity"].startswith("sha512-")
+    assert not any("claude-code" in name or "@openai/codex" in name for name in lock)
     assert [type(tool) for tool in WORKSPACE_TOOLS] == [OpenComputerUse, CodingClis]
 
 

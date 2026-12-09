@@ -6,23 +6,24 @@ from .base import WorkspaceTool
 
 
 class CodingClis(WorkspaceTool):
-    """Codex, Claude Code and OpenCode, with the LiteLLM SDK and runner that drive them for a session.
+    """Claude Code, Codex and OpenCode, with the runner that drives each through its own interface.
 
-    The CLIs are locked in package.json and installed by OpenComputerUse's `npm ci`.
+    The Claude Agent SDK and the Codex SDK each bring the CLI build they were released with, so
+    raising a pin raises both together. OpenCode is locked in package.json and installed by
+    OpenComputerUse's `npm ci`.
     """
 
     def install(self, image: modal.Image) -> modal.Image:
         from ..agent import PACKAGE_ROOT
 
-        bins = "/opt/moyai/tools/node_modules/.bin"
         return image.run_commands(
-            # Claude Code and OpenCode place their native binary in an install script.
-            "npm rebuild --prefix /opt/moyai/tools @anthropic-ai/claude-code opencode-ai && "
-            f"ln -sf {bins}/codex {bins}/claude {bins}/opencode /usr/local/bin/",
+            # OpenCode places its native binary in an install script.
+            "npm rebuild --prefix /opt/moyai/tools opencode-ai && "
+            "ln -sf /opt/moyai/tools/node_modules/.bin/opencode /usr/local/bin/",
             "uv venv /opt/moyai/harness && uv pip install --python /opt/moyai/harness/bin/python "
-            "litellm==1.112.3 starlette uvicorn",
-            # OpenCode otherwise installs this during a chat's first turn, stalling it for about a minute.
-            # The folder is where the LiteLLM SDK keeps OpenCode's config between turns.
-            'npm install --ignore-scripts --prefix "$HOME/.cache/litellm-harness/opencode/config/opencode" '
+            "claude-agent-sdk==0.2.190 openai-codex==0.174.0 httpx uvicorn",
+            # OpenCode otherwise installs this into its config folder during a chat's first turn,
+            # stalling it for about a minute.
+            'npm install --ignore-scripts --prefix "$HOME/.config/opencode" '
             "@opencode-ai/plugin@$(node -p \"require('/opt/moyai/tools/package.json').dependencies['opencode-ai']\")",
         ).add_local_file(PACKAGE_ROOT / "harness_runner.py", "/opt/moyai/harness_runner.py", copy=True)

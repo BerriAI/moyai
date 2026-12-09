@@ -603,11 +603,7 @@ class GuestExecutions:
         )]
         guidance = []
         if prepare_guidance is not None and depth == 0:
-            async with self.database.sessions() as db:
-                pending = list(await db.scalars(select(Turn.id).where(
-                    Turn.parent_turn == scope.turn_id, Turn.status.in_(("steering", "signal_sent")),
-                ).order_by(self.database.guidance_order().asc().nulls_first(), Turn.created_at, Turn.id)))
-            for turn_id in pending:
+            for turn_id in await self.database.steering_inputs(scope.turn_id):
                 value = await prepare_guidance(scope.turn_id, turn_id)
                 if value.turn_id != turn_id:
                     raise GuestOperationConflict()

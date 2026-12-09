@@ -37,16 +37,20 @@ from the content-free inference-usage ledger. A retry must match the original
 logical activity/ordinal, turn, session, payer, authority revision, gateway/key
 scope and exact request fingerprint. It returns the saved response without a
 provider call, additional usage row or budget charge. Existing paid records with
-no retained result remain replay barriers.
+no retained result remain replay barriers. A complete response that could not be
+retained is still delivered: withholding it does not undo the charge, and a
+caller that is handed half an answer asks for it again. Its record has no
+retained result, so it is a replay barrier like any other.
 
 The broker owns an admitted foreground request independently of the consuming
 HTTP connection. Disconnect closes the bounded forwarding queue; the broker
 finishes receiving and retaining only that already-admitted response. It starts
 no follow-up work. Existing shutdown and capacity-loss cancellation remain in
 force. Responses are bounded to 32 MiB and the configured model timeout. The
-terminal SSE chunk is withheld until the complete response is retained. Partial
-streams and interrupted provider operations are never stored as recoverable
-results. Finite JSON responses are also withheld until retention succeeds.
+terminal SSE chunk is withheld until the complete response is retained or its
+retention has failed. Partial streams and interrupted provider operations are
+never stored as recoverable results. Finite JSON responses are withheld the same
+way.
 SSE framing accepts LF, CR and CRLF across transport chunks; an unterminated
 event recovered by the accounting parser alone cannot authorize result replay.
 

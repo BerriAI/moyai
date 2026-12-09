@@ -20,8 +20,11 @@ from the person's LiteLLM gateway connection (see [MCP servers](#mcp-servers)).
 
 1. The worker activity `moyai_harness_turn_v1` (`native/src/moyai/harness_turn.py`)
    starts `/opt/moyai/harness_runner.py` in the computer and sends it the prompt.
-2. The runner (`native/harness_runner.py`) drives the CLI through the LiteLLM
-   harness SDK and points the CLI's model endpoint at itself.
+2. The runner (`native/harness_runner.py`) drives the CLI through the interface its
+   maker supports for products and points the CLI's model endpoint at itself:
+   Claude Code through the Claude Agent SDK, Codex through the Codex SDK for Python
+   (which starts `codex app-server`), and OpenCode through its own server
+   (`opencode serve`).
 3. Each model request the CLI makes is written to the runner's standard output.
    The worker sends it to the gateway through the same admitted, accounted path as
    the built-in agent's requests and streams the response back over standard input.
@@ -31,19 +34,42 @@ whatever model name the CLI sent. Codex calls the Responses route, Claude Code t
 Anthropic Messages route and OpenCode Chat Completions; the gateway translates
 between providers.
 
-The CLI keeps its conversation under `~/.cache/litellm-harness` in the computer and
-the runner keeps its resume state in `~/.moyai/harness.json`, so a follow-up message
-continues the same CLI conversation, including after the computer is restored from
-a snapshot.
+Each CLI keeps its conversation where it normally does in the computer (`~/.claude`,
+`~/.codex`, `~/.local/share/opencode`) and reads the settings it normally reads,
+including a repository's own `CLAUDE.md`, `AGENTS.md` or `opencode.json`. The runner
+keeps only the id of that conversation, in `~/.moyai/cli-session`, so a follow-up
+message continues the same CLI conversation, including after the computer is
+restored from a snapshot.
 
 ## Attachments
 
-A coding CLI takes an attachment as a file on its own disk: Codex with `--image <file>`,
-OpenCode with `--file <file>`, Claude Code with a path named in the prompt. So before the
-turn starts the worker writes each file or image uploaded with the message to
+A coding CLI takes an attachment as a file on its own disk. So before the turn starts
+the worker writes each file or image uploaded with the message to
 `/workspace/attachments/<upload id>/<file name>` in the computer and adds those paths to
 the prompt it sends the CLI. The CLI opens them with its own file and image reading. The
 saved message stays what the person wrote.
+
+## Messages sent while a turn runs
+
+A message sent while a turn runs waits for the next turn, as in every chat, unless the
+person sends it with Send now. Then it goes to the CLI's own steering: the Claude Agent
+SDK's streaming input, Codex's `turn/steer`, and a prompt to OpenCode's busy session. When
+it reaches the model is that CLI's logic, the same as in its terminal.
+
+1. While the turn runs, the worker checks every two seconds for messages sent since it
+   started, writes their attachments to the computer and sends each one to the runner.
+2. The runner passes it to the CLI and reports whether the CLI took it.
+3. A message the CLI took is marked accepted and saved in the turn's conversation at that
+   point, and the turn's answer covers it. If it arrives while the CLI writes its final
+   answer, the CLI answers it next and the turn lasts until it has. The saved answer
+   holds every answer the CLI wrote in the turn.
+4. A message the CLI did not take, because its turn had ended, stays saved and runs as
+   the next turn.
+5. If the turn fails, a message it had taken ends with it and does not run again. One it
+   had not taken runs as the next turn.
+
+A message does not interrupt a command the CLI is running; the CLI reads it when the
+command returns. Stop does interrupt.
 
 ## MCP servers
 
@@ -55,9 +81,10 @@ sends it to the gateway's `/mcp` endpoint as that person, through the same gatew
 client the built-in agent uses. The credential stays on the worker. The gateway
 decides which MCP servers and tools the person gets.
 
-The runner tells each CLI about the server where that CLI reads it: Claude Code from
-`/etc/claude-code/managed-mcp.json`, Codex from `/etc/codex/config.toml`, OpenCode
-from an option the LiteLLM SDK passes to it.
+The runner tells each CLI about the server through that CLI's own option: the Claude
+Agent SDK's `mcp_servers`, Codex's `mcp_servers` configuration and OpenCode's `mcp`
+configuration. Claude Code keeps MCP tools behind its own tool search and loads one
+when the model looks it up.
 
 - MCP tool calls run without Moyai's approval step, like the CLI's own shell.
 - A connection set to read-only, or limited to named tools, is not offered to a CLI,
@@ -70,8 +97,14 @@ from an option the LiteLLM SDK passes to it.
 ## What the chat shows
 
 Text, tool calls and tool results appear live and in the saved work timeline. Text
-arrives one block at a time, as each CLI reports it. Stop ends the turn at once; the
-worker then closes the runner's input, which stops the CLI within about 20 seconds.
+arrives as the model writes it. Stop ends the turn at once; the worker then closes
+the runner's input, and the runner interrupts the CLI with that CLI's own interrupt,
+which also ends a shell command it was running. The worker learns of Stop with its next
+activity heartbeat, which it sends every 2 seconds, so the CLI and its command end 2 to 3
+seconds after the chat shows the turn as stopped. The next message continues the same
+conversation, which records that the turn was interrupted. A runner waits for the previous
+turn's CLI to exit before it starts its own, for up to 30 seconds if that CLI was left
+behind by a worker that was lost.
 
 ## Cost
 
@@ -82,17 +115,22 @@ after they finish. See [inference cost capture](inference-cost-capture.md).
 
 ## Image
 
-`native/src/moyai/tools/coding_clis.py` adds the three CLIs to the workspace image
-from the locked `tools/package.json`, plus a small Python environment with the
-LiteLLM SDK for the runner. OpenCode's plugin package is installed at build time
-because OpenCode otherwise installs it during a chat's first turn and stalls that
-turn for about a minute.
+`native/src/moyai/tools/coding_clis.py` adds a small Python environment for the
+runner with the Claude Agent SDK and the Codex SDK at pinned versions. Each SDK
+brings the Claude Code or Codex build it was released with, so raising a pin raises
+the SDK and its CLI together. OpenCode comes from the locked `tools/package.json`.
+Its plugin package is installed at build time because OpenCode otherwise installs it
+during a chat's first turn and stalls that turn for about a minute.
 
 ## Limits
 
 - Private repository checkout and the connections Moyai holds itself are not
   available to the CLI yet.
-- A message sent while a turn runs waits for the next turn; it does not steer the CLI.
+- A CLI cannot ask the person a question or for an approval. Its ask-the-user tool is
+  off and its tool calls run without one.
+- OpenCode is told that every model reads images, because it otherwise replaces each
+  image with a note. A text-only model given an image answers with its provider's error.
 - A turn is not retried. If the worker restarts mid-turn, the turn fails.
-- With OpenCode, a shell command already running when Stop is pressed keeps running
-  in the computer until it ends. Codex and Claude Code end theirs.
+- A command Claude Code runs in the background ends with the turn.
+- A chat whose computer was made before the CLIs moved to their own SDKs keeps the earlier
+  runner. It keeps working, and a message sent mid-turn waits for the next turn there.
