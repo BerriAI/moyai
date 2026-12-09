@@ -316,8 +316,9 @@ or the connected product's account services when running in a hosted workspace.
   requires a registered Settings worker. Schedules are private and belong to
   their requester.
 - **Connections:** manage accounts and remote MCP servers available to your chats.
-  Hosted workspaces show organization accounts alongside personal and shared MCP
-  connections. Choose defaults in **General**.
+  Choose defaults in **General**.
+- **Admin settings:** administrators install the workspace's Slack bot, GitHub App
+  and GitLab projects under **Organization connections**.
 - **Secrets:** encrypted personal/shared storage with metadata-only reads and
   rotation. Values are never returned to the browser or automatically injected
   into tools or computers. Explicit scoped runtime secret grants remain future

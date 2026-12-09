@@ -417,15 +417,15 @@ test('Shared identities cannot initiate personal app authorization',async t=>{
 });
 for(const [id,name] of [['linear','Linear'],['slack','Slack'],['github','GitHub']])test(`${name} Connect opens authorization directly without token entry`,async t=>{
   fixture.reset();fixture.state.organizationConnections=[organizationAccount(id)];
-  const page=await open(t,'connections');
+  const page=await open(t,'admin');
   await page.getByRole('button',{name:`Connect ${name}`,exact:true}).click();
-  await page.waitForURL(`**/?fixture-provider=${id}#settings/connections`);
+  await page.waitForURL(`**/?fixture-provider=${id}#settings/admin`);
   assert.equal(fixture.state.requests.filter(r=>r.path===`/api/connections/${id}/oauth`&&r.method==='POST').length,1);
   assert.equal(await page.getByRole('dialog').count(),0);
 });
 test('Missing Slack app configuration explains setup and keeps manual tokens optional',async t=>{
   fixture.reset();fixture.state.organizationConnections=[organizationAccount('slack',{oauth_configured:false})];
-  const page=await open(t,'connections',320);
+  const page=await open(t,'admin',320);
   await page.getByRole('button',{name:'Connect Slack',exact:true}).click();
   const dialog=page.getByRole('dialog',{name:'Slack · Connect account'});
   await dialog.getByRole('heading',{name:'Set up Slack for this workspace'}).waitFor();
@@ -438,34 +438,33 @@ test('Missing Slack app configuration explains setup and keeps manual tokens opt
 });
 test('New GitHub connection starts manifest registration with just the organization',async t=>{
   fixture.reset();fixture.state.organizationConnections=[organizationAccount('github',{app_registered:false})];
-  const page=await open(t,'connections');
+  const page=await open(t,'admin');
   await page.getByRole('button',{name:'Connect GitHub',exact:true}).click();
   const dialog=page.getByRole('dialog',{name:'GitHub · Connect account'});
   assert.equal(await dialog.getByLabel('PEM private key',{exact:true}).isVisible(),false);
   await dialog.getByRole('textbox',{name:'GitHub organization',exact:true}).fill('example-org');
   await dialog.getByRole('button',{name:'Continue with GitHub',exact:true}).click();
-  await page.waitForURL('**/?fixture-provider=github#settings/connections');
+  await page.waitForURL('**/?fixture-provider=github#settings/admin');
   assert.deepEqual(fixture.state.requests.find(r=>r.path==='/api/connections/github/oauth').body,{organization:'example-org'});
 });
 test('Organization authorization failure stays on the list and can be retried',async t=>{
   fixture.reset();fixture.state.organizationConnections=[organizationAccount('linear')];
   fixture.state.organizationOAuthError='The app configuration changed. Refresh and try again.';
-  const page=await open(t,'connections');
+  const page=await open(t,'admin');
   await page.getByRole('button',{name:'Connect Linear',exact:true}).click();
   await page.getByRole('alert').filter({hasText:'The app configuration changed'}).waitFor();
   fixture.state.organizationOAuthError=null;
   await page.getByRole('button',{name:'Connect Linear',exact:true}).click();
-  await page.waitForURL('**/?fixture-provider=linear#settings/connections');
+  await page.waitForURL('**/?fixture-provider=linear#settings/admin');
 });
-test('Members can inspect organization access without initiating authorization',async t=>{
-  fixture.reset();fixture.state.role='member';fixture.state.organizationConnections=[organizationAccount('slack')];
-  const page=await open(t,'connections');
-  assert.equal(await page.getByRole('button',{name:'Connect Slack',exact:true}).count(),0);
-  await page.getByRole('button',{name:'View access for Slack',exact:true}).click();
-  const dialog=page.getByRole('dialog',{name:'Slack · Organization access'});
-  await dialog.waitFor();
-  assert.equal(await dialog.getByRole('button',{name:'Connect Slack',exact:true}).count(),0);
-  assert.equal(fixture.state.requests.filter(r=>r.path.endsWith('/oauth')).length,0);
+test('Organization connections are on Admin settings, which members cannot open',async t=>{
+  fixture.reset();fixture.state.role='member';
+  const page=await open(t,'admin');
+  await page.getByRole('heading',{name:'Administrator access required',exact:true}).waitFor();
+  await page.goto(fixture.base+'/#settings/connections');
+  await page.getByRole('region',{name:'MCP connections',exact:true}).waitFor();
+  assert.equal(await page.getByRole('region',{name:'Organization connections',exact:true}).count(),0);
+  assert.equal(fixture.state.requests.filter(r=>r.path==='/api/product/connections').length,0);
 });
 
 test('LiteLLM creation waits for defaults and sends a personal key through the generated API',async t=>{
@@ -584,7 +583,6 @@ test('Hosted connections retain organization integrations and expose only custom
   fixture.reset();
   fixture.state.connections=[mcpConnection(),mcpConnection({id:'shared',name:'Workspace gateway',shared:true,owner_id:'another-admin'}),mcpConnection({id:'legacy-slack',kind:'slack',name:'Canonical Slack'})];
   const page=await open(t,'connections');
-  await page.getByRole('region',{name:'Organization connections',exact:true}).getByRole('heading',{name:'Slack',exact:true}).waitFor();
   const section=mcpSection(page);
   await section.getByRole('heading',{name:'Research gateway'}).waitFor();
   assert.equal(await section.getByRole('heading',{name:'Canonical Slack'}).count(),0);

@@ -291,7 +291,7 @@ class Connectors:
         async with self.locks[provider]:
             rows = await database(self.store.rows, "SELECT * FROM connections WHERE provider=?", (provider,))
             if not rows:
-                raise ConnectorError(f"Connect {provider.title()} in Connections first.", dispatched=False)
+                raise ConnectorError(f"Connect {provider.title()} in Admin settings first.", dispatched=False)
             credentials = json.loads(self.security.decrypt(rows[0]["encrypted"]))
             if credentials.get("expires_at", 0) and credentials["expires_at"] < time.time() + 90:
                 if provider == "slack":

@@ -201,8 +201,9 @@ async function settingsFixture() {
       if(url.pathname==='/api/product/connections')return json(state.organizationConnections);
       if(/^\/api\/connections\/(slack|linear|github)\/oauth$/.test(url.pathname)){
         if(state.organizationOAuthError)return json({detail:state.organizationOAuthError},409);
-        return json({url:`/?fixture-provider=${url.pathname.split('/')[3]}#settings/connections`});
+        return json({url:`/?fixture-provider=${url.pathname.split('/')[3]}#settings/admin`});
       }
+      if(url.pathname==='/api/settings/admin/billing')return json({mode:'message_sender',includes_tool_access:true,revision:1});
       if(url.pathname==='/api/credentials')return json({secrets:[],providers:[{id:'generic',name:'Other service'}],capabilities:{create:true,update:true,delete:true,native_execution:true,scopes:['personal','organization'],lifetimes:['persistent','session']},note:'Internal migration note'});
       if(url.pathname==='/api/product/automations')return json({source:'canonical_product',automations:[],next_offset:null,capabilities:{create:false},event_choices:{}});
       if(url.pathname==='/api/settings/users')return json({source:'product',users:[],capabilities:{roles:true},note:'Internal migration note'});
