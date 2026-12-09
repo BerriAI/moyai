@@ -47,9 +47,10 @@ HTTP connection. Disconnect closes the bounded forwarding queue; the broker
 finishes receiving and retaining only that already-admitted response. It starts
 no follow-up work. Existing shutdown and capacity-loss cancellation remain in
 force. Responses are bounded to 32 MiB and the configured model timeout. The
-terminal SSE chunk is withheld until the complete response is retained. Partial
-streams and interrupted provider operations are never stored as recoverable
-results. Finite JSON responses are also withheld until retention succeeds.
+terminal SSE chunk is withheld until the complete response is retained or its
+retention has failed. Partial streams and interrupted provider operations are
+never stored as recoverable results. Finite JSON responses are withheld the same
+way.
 SSE framing accepts LF, CR and CRLF across transport chunks; an unterminated
 event recovered by the accounting parser alone cannot authorize result replay.
 

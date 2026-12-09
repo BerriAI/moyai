@@ -519,7 +519,7 @@ class ObservedStream(httpx.AsyncByteStream):
                 if self.result is not None:
                     self.result.feed(chunk)
                 # The SDK may stop reading as soon as it sees a terminal SSE
-                # event. Retain that event until the trusted result is durable.
+                # event. Hold that event back until the result is saved or its save has failed.
                 if self.result is not None and (not self.capture.streaming or self.capture.terminal):
                     terminal_chunks.append(chunk)
                 else:
