@@ -54,6 +54,7 @@ class Gateway:
         self.refuse_token = False
         self.down = False
         self.user_role: str | None = None
+        self.profile: dict[str, str | None] = {}
         self.models: list[str] | None = None
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
@@ -91,7 +92,7 @@ class Gateway:
         return httpx.Response(200, json={
             "access_token": f"access-{self.issued}", "refresh_token": f"refresh-{self.issued}",
             "token_type": self.token_type, "expires_in": self.expires_in, "user_id": "alice", "team_id": self.team_id,
-            **({"user_role": self.user_role} if self.user_role else {}),
+            **({"user_role": self.user_role} if self.user_role else {}), **self.profile,
         })
 
 
