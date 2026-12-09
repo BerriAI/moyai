@@ -24,6 +24,7 @@ with workflow.unsafe.imports_passed_through():
     from moyai.agent import MODEL_RETRY
     from moyai.contracts import RunScope
     from moyai.execution import ExecutionAuthority
+    from moyai.inference_usage import INFERENCE_ACTIVITY
     from moyai.worker_capacity import WORKER_LOSS_RETRY_VERSION, ActivityCapacity, repeats_after_worker_loss
 
 RENDER = "agent__moyai__capability__moyai_session_context__render_local"
@@ -47,13 +48,14 @@ class Operations:
         ) for name in names]
 
 
-def operation(name: str, calls: Counter[str], *, fails: bool | int = False):
+def operation(name: str, calls: Counter[str], *, fails: bool | int = False, answered: bool = False):
     @activity.defn(name=name)
     async def run(scope: RunScope) -> int:
         calls[name] += 1
         if fails is True:
             raise RuntimeError("The operation failed.")
         if fails:
+            INFERENCE_ACTIVITY.get().answered = answered
             raise ApplicationError("refused", {"saved": 1}, type="ModelHTTPError") from ModelHTTPError(fails, "test")
         if activity.info().attempt == 1:
             await asyncio.sleep(60)
@@ -61,14 +63,16 @@ def operation(name: str, calls: Counter[str], *, fails: bool | int = False):
     return run
 
 
-async def run(names: list[str], calls: Counter[str], *, fails: bool | int = False):
+async def run(names: list[str], calls: Counter[str], *, fails: bool | int = False, answered: bool = False):
     interceptors = [ExecutionAuthority(SimpleNamespace(authorize_scope=AsyncMock())), ActivityCapacity()]
     async with await WorkflowEnvironment.start_local() as env:
         async with Worker(
             env.client, task_queue="turns", workflows=[Operations], interceptors=interceptors,
         ), Worker(
             env.client, task_queue="operations", interceptors=interceptors,
-            activities=[operation(name, calls, fails=fails) for name in (RENDER, GET_TOOLS, SHELL, MODEL)],
+            activities=[
+                operation(name, calls, fails=fails, answered=answered) for name in (RENDER, GET_TOOLS, SHELL, MODEL)
+            ],
         ):
             handle = await env.client.start_workflow(
                 Operations.run, names, id="turn", task_queue="turns", execution_timeout=timedelta(seconds=40),
@@ -137,10 +141,12 @@ async def test_tool_calls_and_ordinary_failures_keep_one_attempt(name, fails):
         assert isinstance(failure.cause, TimeoutError) and failure.cause.type == TimeoutType.HEARTBEAT
 
 
-@pytest.mark.parametrize(("status", "attempts"), [(400, 3), (502, MODEL_RETRY.maximum_attempts)])
-async def test_only_an_unreachable_broker_route_uses_the_longer_model_schedule(status, attempts):
+@pytest.mark.parametrize(("status", "answered", "attempts"), [
+    (400, False, 3), (502, True, 3), (502, False, MODEL_RETRY.maximum_attempts),
+])
+async def test_only_an_unreachable_broker_route_uses_the_longer_model_schedule(status, answered, attempts):
     calls: Counter[str] = Counter()
-    failure, _ = await run([MODEL], calls, fails=status)
+    failure, _ = await run([MODEL], calls, fails=status, answered=answered)
     assert calls == {MODEL: attempts}
     assert isinstance(failure, ActivityError) and isinstance(failure.cause, ApplicationError)
     assert (failure.cause.type, failure.cause.details[0]) == ("ModelHTTPError", {"saved": 1})

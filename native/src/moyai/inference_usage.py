@@ -129,6 +129,7 @@ class InferenceActivity:
     latest: UsageCapture | None = None
     logical_identity: str | None = None
     admission_error: Exception | None = None
+    answered: bool = False
     foreground: bool = False
     broker_received_at: str | None = None
 
@@ -593,6 +594,7 @@ class InferenceUsageTransport(httpx.AsyncBaseTransport):
                     raise
                 context.latest = None
                 response = await self.transport.handle_async_request(proxied)
+                context.answered = "x-moyai-inference-broker" in response.headers
                 if response.headers.get("x-moyai-inference-denied") == "1":
                     from .product_inference import InferenceAdmissionError
                     context.admission_error = InferenceAdmissionError("Product broker admission refused.")
@@ -651,6 +653,7 @@ class InferenceUsageTransport(httpx.AsyncBaseTransport):
                     from .product_inference import drain
                     await drain(asyncio.create_task(capture.admission.close()))
             raise
+        context.answered = True
         capture.headers(response)
         assert isinstance(response.stream, httpx.AsyncByteStream)
         response.stream = ObservedStream(response.stream, capture)

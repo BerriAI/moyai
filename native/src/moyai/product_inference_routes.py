@@ -341,7 +341,10 @@ def product_inference_routes(service: ProductInferenceService) -> APIRouter:
             foreground=foreground, broker_received_at=received_at,
         )
         if scope.surface in {"memory_review", "skill_learning"}:
-            return await _maintenance_response(service, activity, route, bytes(content))
-        return await _foreground_response(service, activity, route, bytes(content), request)
+            response = await _maintenance_response(service, activity, route, bytes(content))
+        else:
+            response = await _foreground_response(service, activity, route, bytes(content), request)
+        response.headers["x-moyai-inference-broker"] = "1"
+        return response
 
     return router

@@ -867,7 +867,7 @@ async def test_broker_relay_has_one_scoped_ledger_and_blocks_paid_replay(inferen
                             json={"model": "test", "input": "private input"},
                         )
                         assert response.status_code == expected
-                assert activity.latest is None
+                assert activity.latest is None and activity.answered
                 assert bool(activity.admission_error) == (attempt == 2)
             finally:
                 INFERENCE_ACTIVITY.reset(token)

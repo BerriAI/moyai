@@ -129,7 +129,9 @@ class AuthorizedActivity(ActivityInboundInterceptor):
                         type="MoyaiInferenceAdmissionDenied", non_retryable=True,
                     ) from error
                 cause = error.__cause__
-                unreachable = isinstance(cause, ModelAPIError) and getattr(cause, "status_code", 502) in (502, 503, 504)
+                unreachable = not usage.answered and isinstance(cause, ModelAPIError) and getattr(
+                    cause, "status_code", 502,
+                ) in (502, 503, 504)
                 if info.attempt >= 3 and isinstance(error, ApplicationError) and not unreachable:
                     raise ApplicationError(error.message, *error.details, type=error.type, non_retryable=True) from error
                 raise
