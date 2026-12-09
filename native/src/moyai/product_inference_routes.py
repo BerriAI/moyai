@@ -4,23 +4,29 @@ Existing deployment routing sends /broker/* to the broker role. Workers use
 the broker URL, which defaults to the browser URL for existing installations. The signed envelope is
 bound to one materialized SDK request, original scope, and Temporal activity.
 It is not a user login, run token, or permission to replay a paid request.
+
+A coding CLI in a session computer calls the same route itself, with its turn's
+sealed key as its API key.
 """
 
 from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
 import anyio
 import httpx2
 from anyio.streams.memory import MemoryObjectReceiveStream
+from cryptography.fernet import InvalidToken
 from fastapi import APIRouter, HTTPException, Request
 from itsdangerous import BadSignature, URLSafeTimedSerializer
 from pydantic import TypeAdapter, ValidationError
-from starlette.responses import Response, StreamingResponse
+from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.types import Receive, Scope, Send
 
 from .contracts import RunScope
@@ -103,6 +109,46 @@ def broker_request(
         content=content,
         headers=headers,
         extensions=request.extensions,
+    )
+
+
+def turn_key(service: ProductInferenceService, scope: RunScope, activity: str, logical: str) -> str:
+    """What a coding CLI in the session computer sends as its API key: its turn's authority, sealed.
+
+    The computer can neither read nor change it. Every request made with it passes the same live checks as the
+    built-in agent's, so it stops working when the turn does.
+    """
+    scope = replace(scope, grants=[replace(grant, credential="") for grant in scope.grants])
+    return service.database.security.turn_keys.encrypt(json.dumps(
+        {"turn": SCOPE.dump_python(scope), "activity": activity, "logical": logical},
+    ).encode()).decode()
+
+
+def _turn(service: ProductInferenceService, authorization: str) -> tuple[RunScope, str, str, int, bool] | None:
+    """What a coding CLI's key says, or None for anything that is not one a worker sealed for a running computer."""
+    try:
+        value = json.loads(service.database.security.turn_keys.decrypt(
+            authorization.removeprefix("Bearer ").encode(), ttl=service.database.settings.computer_lifetime,
+        ))
+        # A CLI repeats nothing: each request is a new one, so the turn's limit is the only count.
+        request = uuid4().hex
+        return (
+            SCOPE.validate_python(value["turn"]), f"{value['activity']}/{request}", f"{value['logical']}/{request}",
+            1, True,
+        )
+    except (InvalidToken, ValidationError, ValueError, TypeError, KeyError):
+        return None
+
+
+def _refused(reason: object) -> Response:
+    """What a coding CLI is told. It gives up on a 403 and reports its message; a 409 it tries again for minutes."""
+    # Only a refusal written here. Any other error may quote a query, a credential or a path.
+    known = isinstance(reason, InferenceAdmissionError | PermissionError) and not getattr(reason, "errno", None)
+    return JSONResponse(
+        {"type": "error", "error": {
+            "type": "permission_error", "message": str(reason) if known else "This turn can make no model request.",
+        }},
+        status_code=403, headers={"x-moyai-inference-denied": "1"},
     )
 
 
@@ -227,9 +273,12 @@ async def _maintenance_response(
 
 async def _foreground_response(
     service: ProductInferenceService, activity: InferenceActivity, route: str, content: bytes,
-    request: Request,
+    request: Request, *, cli: bool = False,
 ) -> Response:
-    """The broker owns admitted work through retention, even if its caller dies."""
+    """The broker owns admitted work through retention, even if its caller dies.
+
+    A coding CLI asks for no answer twice, so its request ends when the CLI stops reading.
+    """
     send, receive = anyio.create_memory_object_stream[bytes](16)
     headers_ready: asyncio.Future[tuple[int, dict[str, str]]] = asyncio.get_running_loop().create_future()
 
@@ -237,7 +286,7 @@ async def _foreground_response(
         token = INFERENCE_ACTIVITY.set(activity)
         client = upstream = None
         try:
-            async with send, asyncio.timeout(service.database.settings.model_timeout_seconds):
+            async with send, asyncio.timeout(service.database.settings.model_timeout_seconds) as deadline:
                 client = service.upstream_client()
                 upstream = await client.send(client.build_request(
                     "POST", service.settings.litellm_api_base.rstrip("/") + "/" + route,
@@ -251,6 +300,10 @@ async def _foreground_response(
                     name: upstream.headers[name] for name in RESPONSE_HEADERS if name in upstream.headers
                 }))
                 connected = True
+                if cli:
+                    # A coding CLI's answer may take longer than the limit. The client's own timeout still ends
+                    # one whose model goes silent.
+                    deadline.reschedule(None)
                 async for chunk in upstream.aiter_raw():
                     if connected:
                         try:
@@ -258,6 +311,8 @@ async def _foreground_response(
                         except (anyio.BrokenResourceError, anyio.ClosedResourceError):
                             # Finish only this already-admitted request; never
                             # dispatch follow-up work on behalf of a dead guest.
+                            if cli:
+                                break
                             connected = False
         except BaseException as error:
             unsent_cancel = isinstance(error, asyncio.CancelledError) and _shutdown_before_capture(service, activity)
@@ -295,6 +350,8 @@ async def _foreground_response(
         if not headers_ready.done():
             if owner.cancelled() and _shutdown_before_capture(service, activity):
                 receive.close()
+                if cli:
+                    return _refused(activity.admission_error)
                 return Response(status_code=409, headers={"x-moyai-inference-denied": "1"})
             owner.result()
         status, headers = headers_ready.result()
@@ -302,6 +359,9 @@ async def _foreground_response(
         receive.close()
         raise
 
+    if cli and "x-moyai-inference-denied" in headers:
+        receive.close()
+        return _refused(activity.admission_error)
     return BrokerResponse(receive, owner, status_code=status, headers=headers)
 
 
@@ -316,17 +376,25 @@ def product_inference_routes(service: ProductInferenceService) -> APIRouter:
         if service.remote:
             raise HTTPException(503, "This process does not own native broker dispatch.")
         authorization = request.headers.get("authorization", "")
+        turn = _turn(service, authorization)
         try:
-            _verify(service, authorization, route, None)
+            if turn is None:
+                _verify(service, authorization, route, None)
         except InferenceAdmissionError:
             return Response(status_code=403, headers={"x-moyai-inference-denied": "1"})
         content = bytearray()
         async for chunk in request.stream():
             content.extend(chunk)
         try:
-            scope, identity, logical, ordinal, foreground = _verify(
+            scope, identity, logical, ordinal, foreground = turn or _verify(
                 service, authorization, route, bytes(content),
             )
+            if turn is not None:
+                try:
+                    # A CLI has its own names for models and its own side requests; the turn has one model.
+                    content = json.dumps({**json.loads(content), "model": scope.model}).encode()
+                except (ValueError, TypeError, RecursionError):
+                    raise InferenceAdmissionError("The native inference request is invalid.") from None
             if scope.surface in {"memory_review", "skill_learning"}:
                 reviewer = service.skill_learning if scope.surface == "skill_learning" else service.memory_review
                 if reviewer is None:
@@ -334,8 +402,8 @@ def product_inference_routes(service: ProductInferenceService) -> APIRouter:
                 await reviewer.authorize_scope(scope)
             else:
                 scope = await _authorize_broker_scope(service, scope)
-        except (InferenceAdmissionError, PermissionError, HTTPException):
-            return Response(status_code=403, headers={"x-moyai-inference-denied": "1"})
+        except (InferenceAdmissionError, PermissionError, HTTPException) as error:
+            return _refused(error) if turn else Response(status_code=403, headers={"x-moyai-inference-denied": "1"})
         activity = InferenceActivity(
             service.database, scope, identity, requests=ordinal - 1, logical_identity=logical,
             foreground=foreground, broker_received_at=received_at,
@@ -343,7 +411,9 @@ def product_inference_routes(service: ProductInferenceService) -> APIRouter:
         if scope.surface in {"memory_review", "skill_learning"}:
             response = await _maintenance_response(service, activity, route, bytes(content))
         else:
-            response = await _foreground_response(service, activity, route, bytes(content), request)
+            response = await _foreground_response(
+                service, activity, route, bytes(content), request, cli=turn is not None,
+            )
         response.headers["x-moyai-inference-broker"] = "1"
         return response
 

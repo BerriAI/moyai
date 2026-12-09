@@ -1,9 +1,9 @@
 """Worker side of a coding-CLI turn: drive harness_runner.py inside the session computer.
 
-The runner's model requests come back over its stdio and leave through the same
-admitted, accounted inference path as the built-in agent's. Its MCP requests leave
-through the person's gateway connection. Tools, files and the CLI's own conversation
-history stay in the computer.
+The CLI makes its own model requests, to the model broker and with a key for this turn
+only, so they pass the same admission and accounting as the built-in agent's. Its MCP
+requests come back over the runner's stdio and leave through the person's gateway
+connection. Tools, files and the CLI's own conversation history stay in the computer.
 """
 
 from __future__ import annotations
@@ -46,8 +46,8 @@ from .activity_heartbeat import heartbeating
 from .connection_policy import ConnectionPolicy
 from .contracts import CompletedTurn, InputImage, PreparedTurn, SteeringInput
 from .gateway import GatewayClient, gateway_client
-from .inference_usage import INFERENCE_ACTIVITY, InferenceActivity, InferenceUsageTransport
 from .live_events import PUBLIC_TOPIC, ResponseStart
+from .product_inference_routes import turn_key
 from .runtime import current
 from .steering import guidance_request, prepare_guidance
 
@@ -58,25 +58,21 @@ STDIN_CHUNK = 1024 * 1024  # Modal buffers at most 2 MiB between drains.
 @activity.defn(name="moyai_harness_turn_v1")
 async def harness_turn(prepared: PreparedTurn) -> CompletedTurn:
     from .agent import workspace_image
+    from .guest_worker import valid_broker_url
 
     runtime, scope, info = current(), prepared.scope, activity.info()
-    settings, steps = runtime.settings, runtime.stores.steps
-    usage = InferenceActivity(
-        runtime.database, scope,
-        f"{info.workflow_namespace}/{info.workflow_id}/{info.workflow_run_id}/{info.activity_id}/{info.attempt}",
-        logical_identity=f"{info.workflow_namespace}/{info.workflow_id}/{scope.root_run_id}/{info.activity_id}",
-        foreground=True,
-    )
-    INFERENCE_ACTIVITY.set(usage)
+    settings, steps, broker = runtime.settings, runtime.stores.steps, runtime.product_inference
+    if not valid_broker_url(settings.guest_broker_url):
+        # The CLI calls the broker itself, from the computer. The workers' own address for the broker may ask
+        # for a sign-in a computer does not have, so it is never the one given.
+        raise ApplicationError(
+            "Set MOYAI_GUEST_BROKER_URL to the HTTPS address a session computer reaches the model broker by. "
+            "A coding CLI turn needs it.",
+            type="MoyaiHarnessFailed", non_retryable=True,
+        )
     messages: list[ModelMessage] = [ModelRequest([UserPromptPart(prepared.prompt)], run_id=scope.turn_id)]
     done: dict[str, Any] = {}
-    async with heartbeating("Running the coding CLI."), httpx.AsyncClient(
-        transport=InferenceUsageTransport(require_admission=True), timeout=settings.model_timeout_seconds,
-        headers={
-            "Authorization": "Bearer " + (settings.gateway_key.get_secret_value() or "not-configured"),
-            "Accept-Encoding": "identity",
-        },
-    ) as gateway:
+    async with heartbeating("Running the coding CLI."):
         sandbox = await ModalSandboxBackend(
             ref=TypeAdapter(WorkspaceRef | None).validate_python(prepared.workspace),
             image=workspace_image(), app_name=settings.modal_app, working_dir="/workspace",
@@ -102,59 +98,20 @@ async def harness_turn(prepared: PreparedTurn) -> CompletedTurn:
             *RUNNER, bufsize=1, timeout=settings.computer_lifetime, env={"IS_SANDBOX": "1"},
         )
         writing = asyncio.Lock()
-        waiting = bytearray()
         calls: set[asyncio.Task[None]] = set()
 
-        def post(**message: Any) -> None:
-            waiting.extend((json.dumps(message) + "\n").encode())
-
-        async def flush() -> None:
-            # A write to the computer takes a moment, so it carries every line that is waiting by then.
+        async def send(**message: Any) -> None:
+            data = (json.dumps(message) + "\n").encode()
             async with writing:
-                data = bytes(waiting)
-                waiting.clear()
                 for start in range(0, len(data), STDIN_CHUNK):
                     process.stdin.write(data[start:start + STDIN_CHUNK])
                     await process.stdin.drain.aio()
-
-        async def send(**message: Any) -> None:
-            post(**message)
-            await flush()
 
         async def stop() -> None:
             # End of input is the runner's signal to stop the CLI.
             async with writing:
                 process.stdin.write_eof()
                 await process.stdin.drain.aio()
-
-        async def model_call(request: dict[str, Any]) -> None:
-            started = False
-            try:
-                async with gateway.stream(
-                    "POST", f"{settings.gateway_url.rstrip('/')}/{request['route']}",
-                    json={**request["body"], "model": scope.model},
-                ) as response:
-                    if usage.admission_error is None:
-                        await send(id=request["id"], status=response.status_code, headers={
-                            "content-type": response.headers.get("content-type", "application/json"),
-                        })
-                        started = True
-                        # The answer is read while a write is on its way: reading one piece per write hands
-                        # the CLI a few words a second however fast the model writes. The line that ends the
-                        # reply is written after whatever is still waiting, also when the answer breaks off.
-                        writes: asyncio.Task[None] | None = None
-                        async for chunk in response.aiter_raw():
-                            post(id=request["id"], data=base64.b64encode(chunk).decode())
-                            if writes is None or writes.done():
-                                calls.add(writes := asyncio.create_task(flush()))
-            except Exception:  # noqa: BLE001 - the CLI sees a failed request and decides whether to retry
-                if usage.admission_error is None and not started:
-                    await send(id=request["id"], status=502, headers={})
-            if usage.admission_error is None:
-                await send(id=request["id"], end=True)
-            else:
-                # Stop, revoked access or the turn's request limit: no further model calls can succeed.
-                await stop()
 
         # The messages sent while the turn runs that the CLI was given, as the saved conversation keeps them.
         offered: dict[str, ModelRequest] = {}
@@ -170,8 +127,7 @@ async def harness_turn(prepared: PreparedTurn) -> CompletedTurn:
                         offered[child] = replace(
                             guidance_request(SteeringInput(child, value.prompt), scope.turn_id), run_id=scope.turn_id,
                         )
-                        # Every line carries an id: the earlier runner, which computers made before this
-                        # still have, skips an id it does not know, and the message then runs as the next turn.
+                        # Every line carries an id, which the runner gives back with what the CLI did with it.
                         await send(id=child, steer=text)
                 await asyncio.sleep(2)
 
@@ -207,7 +163,11 @@ async def harness_turn(prepared: PreparedTurn) -> CompletedTurn:
             async for line in process.stdout:
                 event = json.loads(line)
                 if event["type"] == "model_request":
-                    calls.add(asyncio.create_task(model_call(event)))
+                    # Asked only by the runner of a computer made before the CLIs called the broker themselves.
+                    raise ApplicationError(
+                        "This chat's computer was set up by an earlier version. Start a new chat to use the coding CLI.",
+                        type="MoyaiHarnessFailed", non_retryable=True,
+                    )
                 elif event["type"] == "mcp_request":
                     calls.add(asyncio.create_task(mcp_call(event)))
                 elif event["type"] == "text" and text is not None:
@@ -254,6 +214,14 @@ async def harness_turn(prepared: PreparedTurn) -> CompletedTurn:
 
         await send(
             harness=prepared.harness, model=scope.model, prompt=prompt, workdir="/workspace", mcp=list(gateways),
+            # Where the CLI sends its model requests: the broker, at the address computers reach it by. Its key is
+            # for this turn. No other credential enters the computer.
+            gateway=settings.guest_broker_url.rstrip("/") + "/broker/native",
+            key=turn_key(
+                broker, scope,
+                f"{info.workflow_namespace}/{info.workflow_id}/{info.workflow_run_id}/{info.activity_id}/{info.attempt}",
+                f"{info.workflow_namespace}/{info.workflow_id}/{scope.root_run_id}/{info.activity_id}",
+            ),
         )
         calls.add(asyncio.create_task(offer()))
         try:
@@ -261,13 +229,8 @@ async def harness_turn(prepared: PreparedTurn) -> CompletedTurn:
         finally:
             for call in calls:
                 call.cancel()
-            # Settle every request's accounting. After a finished turn the runner has already exited.
+            # After a finished turn the runner has already exited.
             await asyncio.shield(asyncio.gather(stop(), *calls, return_exceptions=True))
-        if usage.admission_error is not None:
-            raise ApplicationError(
-                "Product inference admission refused; no new model request was dispatched.",
-                type="MoyaiInferenceAdmissionDenied", non_retryable=True,
-            )
         # The runner reports a failed turn as a finished one whose text is the error.
         if not done or done["stop_reason"] == "runtime_error":
             raise ApplicationError(
@@ -283,7 +246,8 @@ async def harness_turn(prepared: PreparedTurn) -> CompletedTurn:
     )
     conversation.messages.extend(messages)
     conversation.usage.incr(RunUsage(
-        input_tokens=done["input_tokens"], output_tokens=done["output_tokens"], requests=done["requests"],
+        input_tokens=done["input_tokens"], output_tokens=done["output_tokens"],
+        requests=await broker.requests(scope.turn_id),
     ))
     return CompletedTurn(
         scope=scope, conversation=ConversationTypeAdapter.dump_json(conversation).decode(),

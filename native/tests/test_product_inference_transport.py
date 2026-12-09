@@ -5,17 +5,23 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import time
 from contextlib import asynccontextmanager
+from dataclasses import replace
 
 import httpx2 as httpx
 import pytest
 import test_product_inference as fixtures
+from cryptography.fernet import InvalidToken
 from fastapi import FastAPI
+from sqlalchemy import update
 from test_inference_usage import payload
 
+from moyai.contracts import Grant
 from moyai.inference_usage import INFERENCE_ACTIVITY, InferenceActivity, UsageCapture
+from moyai.models import Session
 from moyai.product_inference import InferenceAdmissionError
-from moyai.product_inference_routes import broker_request, product_inference_routes
+from moyai.product_inference_routes import broker_request, product_inference_routes, turn_key
 
 pytestmark = pytest.mark.skipif(not os.getenv("MOYAI_TEST_POSTGRES"), reason="Disposable local PostgreSQL required.")
 admitted_product = fixtures.admitted_product
@@ -262,3 +268,189 @@ async def test_broker_finishes_admitted_response_after_consumer_disconnect(infer
         recovered = await signed_call(ctx, caller, "lost-consumer")
         assert recovered.status_code == 200 and recovered.json()["status"] == "completed"
         assert len(wire.requests) == 1 and ctx.service.slots.active == 0
+
+
+@asynccontextmanager
+async def coding_cli(ctx):
+    """A coding CLI in the session computer: it has the broker's address and its turn's key, and nothing else."""
+    app = FastAPI()
+    app.include_router(product_inference_routes(ctx.service))
+    key = turn_key(ctx.service, ctx.scope, "cli-turn/1", "cli-turn")
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="https://moyai.test/broker/native/v1",
+        headers={"authorization": "Bearer " + key}, timeout=5,
+    ) as cli:
+        cli.key = key
+        yield cli
+
+
+async def test_cli_request_with_its_turns_key_is_admitted_accounted_and_sent_on_with_the_gateways_key(inference):
+    ctx = inference
+    security = ctx.product.database.security
+    async with gateway(ctx) as wire, coding_cli(ctx) as cli:
+        # The key is encrypted with a key of its own, and carries the turn without any connector's credential.
+        with pytest.raises(InvalidToken):
+            security.unseal(cli.key)
+        connected = replace(ctx.scope, grants=[Grant("github", "github", 1, security.seal("connector-token"))])
+        held = json.loads(security.turn_keys.decrypt(turn_key(ctx.service, connected, "cli-turn/1", "cli-turn").encode()))
+        assert held["turn"]["turn_id"] == ctx.scope.turn_id
+        assert [grant["credential"] for grant in held["turn"]["grants"]] == [""]
+        for _ in range(2):
+            response = await cli.post("/responses", json={"model": "the-clis-own-name", "input": "List."})
+            assert response.status_code == 200 and response.json()["status"] == "completed"
+        # The gateway's key and the turn's model, whatever the CLI named. A CLI's request is never a repeat of
+        # an earlier one, so the same words twice are two requests.
+        assert [(headers["authorization"], body) for _, headers, body in wire.requests] == [
+            ("bearer synthetic-inference-key", {"model": "test", "input": "List."}),
+        ] * 2
+        rows = await fixtures.requests(ctx)
+        assert [(row.turn_id, row.status, row.model) for row in rows] == [(ctx.scope.turn_id, "completed", "test")] * 2
+        assert await ctx.service.requests(ctx.scope.turn_id) == 2
+        assert ctx.service.slots.active == 0
+
+
+async def test_turns_key_admits_nothing_once_it_is_changed_or_old_or_the_turn_is_over_or_at_its_limit(inference):
+    ctx = inference
+    security = ctx.product.database.security
+    ctx.service.settings.max_agent_iterations = 1
+    async with gateway(ctx) as wire, coding_cli(ctx) as cli:
+        words = security.turn_keys.decrypt(cli.key.encode())
+        old = security.turn_keys.encrypt_at_time(
+            words, int(time.time()) - ctx.product.database.settings.computer_lifetime - 5,
+        ).decode()
+        # The key's own words encrypted the way a person's saved text is, a key whose turn's computer can no
+        # longer be running, and a changed one.
+        for key in (security.seal(words), old, cli.key[:-8] + "AAAAAAAA", ""):
+            refused = await cli.post("/responses", json={"model": "test"}, headers={"authorization": "Bearer " + key})
+            assert refused.status_code == 403 and refused.headers["x-moyai-inference-denied"] == "1"
+        assert (await cli.post("/responses", content=b"[1]")).status_code == 403
+        assert not wire.requests and not await fixtures.requests(ctx)
+
+        answered = [await cli.post("/responses", json={"model": "test", "input": str(index)}) for index in range(4)]
+        # The turn's own limit, counted where the built-in agent's requests are. A CLI is told why in a reply it
+        # does not try again: it retries a 409 for minutes.
+        assert [response.status_code for response in answered] == [200, 200, 200, 403]
+        assert answered[3].headers["x-moyai-inference-denied"] == "1" and len(wire.requests) == 3
+        assert answered[3].json() == {"type": "error", "error": {
+            "type": "permission_error", "message": "This turn reached its product model request limit.",
+        }}
+
+        ctx.service.settings.max_agent_iterations = 0
+        async with ctx.product.database.sessions.begin() as db:
+            await db.execute(update(Session).where(Session.id == ctx.session.id).values(status="stopped"))
+        stopped = await cli.post("/responses", json={"model": "test"})
+        assert stopped.status_code == 403 and "stopped" in stopped.json()["error"]["message"]
+        assert len(wire.requests) == 3 and ctx.service.slots.active == 0
+
+
+@asynccontextmanager
+async def streaming_model(ctx, answer):
+    """A model at the gateway's address that writes its answer the way `answer` does."""
+    async def model(reader, writer):
+        head = await reader.readuntil(b"\r\n\r\n")
+        await reader.readexactly(int(head.lower().split(b"content-length: ")[1].split(b"\r\n")[0]))
+        writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")
+
+        async def write(data: bytes) -> None:
+            writer.write(b"%x\r\n%s\r\n" % (len(data), data))
+            await writer.drain()
+
+        try:
+            await answer(write, reader)
+        except ConnectionError:
+            pass
+        writer.close()
+
+    server = await asyncio.start_server(model, "127.0.0.1", 0)
+    ctx.service.settings.litellm_api_base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/v1"
+    try:
+        yield
+    finally:
+        server.close()
+        await server.wait_closed()
+
+
+async def test_cli_request_ends_at_the_gateway_once_the_cli_stops_reading(inference):
+    ctx = inference
+    asked, more, hung_up = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def answer(write, reader):
+        await write(b"data: one\n\n")
+        asked.set()
+        await more.wait()
+        try:
+            await write(b"data: two\n\n")
+            # The model has more to write, and is paid for it; the broker hangs up instead of reading on.
+            await reader.read()
+        finally:
+            hung_up.set()
+
+    async with streaming_model(ctx, answer), coding_cli(ctx) as cli:
+        reading = asyncio.create_task(cli.post("/responses", json={"model": "test", "stream": True}))
+        await asyncio.wait_for(asked.wait(), 5)
+        # Stop ends the CLI in the middle of an answer.
+        reading.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await reading
+        more.set()
+        await asyncio.wait_for(hung_up.wait(), 5)
+        async with asyncio.timeout(5):
+            while ctx.service.responses:
+                await asyncio.sleep(0.01)
+    row, = await fixtures.requests(ctx)
+    assert row.status == "unknown" and not row.result_object
+    assert ctx.service.slots.active == 0
+
+
+async def test_cli_answer_may_take_longer_than_the_model_limit_but_the_models_silence_may_not(inference):
+    ctx = inference
+    ctx.product.database.settings.model_timeout_seconds = 1
+
+    async def long(write, reader):
+        for index in range(8):
+            await write(b"data: %d\n\n" % index)
+            await asyncio.sleep(0.25)
+        await write(b"")
+
+    async def silent(write, reader):
+        await write(b"data: 0\n\n")
+        await reader.read()
+
+    async with streaming_model(ctx, long), coding_cli(ctx) as cli:
+        answer = await cli.post("/responses", json={"model": "test", "stream": True})
+        assert answer.text == "".join(f"data: {index}\n\n" for index in range(8))
+    async with streaming_model(ctx, silent), coding_cli(ctx) as cli:
+        with pytest.raises(RuntimeError, match="interrupted"):
+            await cli.post("/responses", json={"model": "test", "stream": True})
+    assert ctx.service.slots.active == 0
+
+
+async def test_cli_is_told_no_reason_the_broker_did_not_write(inference, monkeypatch):
+    ctx = inference
+
+    async def unreadable(scope):
+        raise PermissionError(13, "Permission denied", "/run/secrets/database")
+
+    monkeypatch.setattr(ctx.service.database, "authorize_scope", unreadable)
+    async with gateway(ctx) as wire, coding_cli(ctx) as cli:
+        refused = await cli.post("/responses", json={"model": "test"})
+    assert refused.status_code == 403 and refused.json()["error"]["message"] == "This turn can make no model request."
+    assert not wire.requests
+
+
+async def test_cli_request_cut_off_by_shutdown_is_refused_in_a_reply_the_cli_does_not_try_again(inference, monkeypatch):
+    ctx = inference
+    async with gateway(ctx) as wire, coding_cli(ctx) as cli:
+        await ctx.service.close()
+        late = await cli.post("/responses", json={"model": "test"})
+        # Shutdown can also cancel a request before it has begun.
+        track = ctx.service.track_response
+        monkeypatch.setattr(ctx.service, "track_response", lambda task: (task.cancel(), track(task))[1])
+        early = await cli.post("/responses", json={"model": "test"})
+        worker = await signed_call(ctx, cli, "cut-off")
+
+    assert [(reply.status_code, reply.json()["error"]["type"]) for reply in (late, early)] == [(403, "permission_error")] * 2
+    assert early.json()["error"]["message"] == "Product inference admission is not running."
+    # A worker's request keeps the reply its own client acts on.
+    assert (worker.status_code, worker.content) == (409, b"")
+    assert not wire.requests and not await fixtures.requests(ctx)

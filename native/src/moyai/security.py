@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
@@ -42,6 +43,8 @@ class Security:
             serializer_kwargs={"ensure_ascii": False, "separators": (",", ":")},
         )
         self.object_key = hmac.digest(key, b"moyai-object-identity-v1", "sha256")
+        # What a session computer holds for one turn. Its own key, because seal() also encrypts words a person chose.
+        self.turn_keys = Fernet(base64.urlsafe_b64encode(hmac.digest(key, b"moyai-cli-turn-key-v1", "sha256")))
 
     def object_id(self, data: bytes) -> str:
         """Stable private references without exposing plaintext content hashes."""

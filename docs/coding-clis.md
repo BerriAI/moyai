@@ -21,18 +21,57 @@ from the person's LiteLLM gateway connection (see [MCP servers](#mcp-servers)).
 1. The worker activity `moyai_harness_turn_v1` (`native/src/moyai/harness_turn.py`)
    starts `/opt/moyai/harness_runner.py` in the computer and sends it the prompt.
 2. The runner (`native/harness_runner.py`) drives the CLI through the interface its
-   maker supports for products and points the CLI's model endpoint at itself:
-   Claude Code through the Claude Agent SDK, Codex through the Codex SDK for Python
-   (which starts `codex app-server`), and OpenCode through its own server
-   (`opencode serve`).
-3. Each model request the CLI makes is written to the runner's standard output.
-   The worker sends it to the gateway through the same admitted, accounted path as
-   the built-in agent's requests and streams the response back over standard input.
+   maker supports for products: Claude Code through the Claude Agent SDK, Codex
+   through the Codex SDK for Python (which starts `codex app-server`), and OpenCode
+   through its own server (`opencode serve`).
+3. The CLI makes its own model requests, to Moyai's model broker
+   (`POST /broker/native/v1/...`). The worker gives the runner the broker's address
+   and a key for this turn, and the runner sets them as the CLI's base URL and API
+   key: `ANTHROPIC_BASE_URL` and `ANTHROPIC_AUTH_TOKEN` for Claude Code, a model
+   provider with `base_url` and `env_key` for Codex, and a provider with `baseURL`
+   and `apiKey` for OpenCode. The broker puts each request through the same
+   admission and accounting as the built-in agent's and sends it on with the
+   gateway's key.
 
-No gateway credential enters the computer. The session's model always replaces
-whatever model name the CLI sent. Codex calls the Responses route, Claude Code the
-Anthropic Messages route and OpenCode Chat Completions; the gateway translates
-between providers.
+The gateway's key never enters the computer. The turn's key is the turn's authority,
+encrypted, so the computer can neither read nor change it. The broker checks on every
+request that the turn is still running, so the key stops working when the turn ends
+or is stopped. While the turn runs, anything in the computer can use the key to make
+model requests, and could send it elsewhere. Such requests are billed like the CLI's
+own and count against the turn's request limit where one is set
+(`MAX_AGENT_ITERATIONS`; there is none by default).
+
+The broker replaces the model name in each request with the session's and sends the
+rest of the request on as the CLI wrote it. Codex calls the Responses route, Claude
+Code the Anthropic Messages route and OpenCode Chat Completions; the gateway
+translates between providers. A request the broker refuses is answered with a 403,
+which ends the CLI's turn; where the turn reached its request limit or lost its
+access, the answer says so. An answer may take as long as the model keeps writing:
+the broker ends a request only when the model has been silent for
+`MOYAI_MODEL_TIMEOUT`. When the CLI is stopped while an answer is being streamed, the
+broker ends that request at the gateway with the next piece the model writes.
+
+### The computer must reach the broker
+
+The CLI is given `MOYAI_GUEST_BROKER_URL`, the address guest computers already reach
+the broker by. It must be set, to an HTTPS address, for a chat to run on a coding CLI:
+without it a CLI turn fails at once, before a computer is made, and the worker's log
+says which setting is missing. The workers' own address for the broker
+(`MOYAI_BROKER_URL`) is never given to a CLI, because it may ask for a sign-in a
+computer does not have. A Modal computer reaches public addresses only, so the address
+must be a public one. On the way to `/broker/native/v1/`:
+
+- nothing may ask for a sign-in the computer does not have, such as a Cloudflare Access
+  service token;
+- a request body as large as a model request must pass, and the answer must not be
+  buffered;
+- a connection must be allowed to stay silent for as long as a model takes to start
+  answering.
+
+Where the computer cannot reach the address, the person is not told why. In a test
+with an address that refused connections, a Claude Code turn and an OpenCode turn each
+failed after about three minutes, with the ordinary failed-turn message and the reason
+in the worker's log. Codex tried again once a minute until the turn was stopped.
 
 Each CLI keeps its conversation where it normally does in the computer (`~/.claude`,
 `~/.codex`, `~/.local/share/opencode`) and reads the settings it normally reads,
@@ -75,11 +114,11 @@ command returns. Stop does interrupt.
 
 Each CLI uses its own MCP support. A LiteLLM gateway connection selected for the chat
 appears to the CLI as one MCP server named `litellm_<first 8 characters of the
-connection id>`, at an address on the runner inside the computer. The runner passes
-each MCP request to the worker the same way it passes model requests, and the worker
-sends it to the gateway's `/mcp` endpoint as that person, through the same gateway
-client the built-in agent uses. The credential stays on the worker. The gateway
-decides which MCP servers and tools the person gets.
+connection id>`, at an address on the runner inside the computer. The runner writes
+each MCP request to its standard output, and the worker sends it to the gateway's
+`/mcp` endpoint as that person, through the same gateway client the built-in agent
+uses, and writes the reply to the runner's standard input. The credential stays on
+the worker. The gateway decides which MCP servers and tools the person gets.
 
 The runner tells each CLI about the server through that CLI's own option: the Claude
 Agent SDK's `mcp_servers`, Codex's `mcp_servers` configuration and OpenCode's `mcp`
@@ -132,5 +171,7 @@ during a chat's first turn and stalls that turn for about a minute.
   image with a note. A text-only model given an image answers with its provider's error.
 - A turn is not retried. If the worker restarts mid-turn, the turn fails.
 - A command Claude Code runs in the background ends with the turn.
-- A chat whose computer was made before the CLIs moved to their own SDKs keeps the earlier
-  runner. It keeps working, and a message sent mid-turn waits for the next turn there.
+- A chat whose computer was made before the CLIs called the broker themselves keeps the
+  earlier runner, which asks the worker for its model calls. Its turns fail with the
+  ordinary failed-turn message, and the worker's log says to start a new chat. A new
+  chat works.

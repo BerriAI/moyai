@@ -298,6 +298,10 @@ still verifies the broker JWT audience and signed, single-request inference
 permission. Access credentials do not grant access to UI paths or authorize model
 requests on their own. Do not add browser Allow or Bypass policies to the broker.
 
+A coding CLI chat calls the broker from its session computer, which has no service
+token. Set `MOYAI_GUEST_BROKER_URL` to the address computers reach the broker by; a
+CLI chat does not run without it. See `docs/coding-clis.md`.
+
 Changing only the broker transport preserves the persisted installation identity
 and keys. It still requires the normal deployment restart/activation check. Use
 an image built from the same revision as this chart; older images ignore the new
