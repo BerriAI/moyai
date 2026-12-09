@@ -99,6 +99,9 @@ READ_TOOLS = ["read_file", "list_files", "grep", "read_memory", "search_memory",
               "search_conversation_history", "private_history_search", "private_history_read",
               "bot_memory_list", "bot_memory_read", "bot_memory_search",
               "bot_slack_lookup", "bot_slack_message_status"]
+MODEL_RETRY = RetryPolicy(
+    maximum_attempts=9, initial_interval=timedelta(seconds=1), maximum_interval=timedelta(seconds=15),
+)
 PLAN_TOOLS = {
     "write_plan", "read_plan", "add_task", "update_task_status", "update_task_statuses",
     "remove_task", "add_subtask", "set_dependency", "get_available_tasks",
@@ -467,7 +470,7 @@ def make_agent(
             "start_to_close_timeout": timedelta(seconds=settings.model_timeout_seconds),
             "schedule_to_close_timeout": timedelta(seconds=settings.model_timeout_seconds * 3),
             "heartbeat_timeout": timedelta(seconds=30),
-            "retry_policy": RetryPolicy(maximum_attempts=3, initial_interval=timedelta(seconds=1)),
+            "retry_policy": MODEL_RETRY,
         },
         event_stream_handler=root_event_stream,
     )

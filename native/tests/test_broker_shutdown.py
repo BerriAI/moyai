@@ -187,7 +187,7 @@ async def test_unrelated_runtime_failure_stays_unknown_and_cannot_replay(broker)
 
     await inference_fixtures.install_broker_upstream(ctx, failed)
     response = await relay(ctx)
-    assert response.status_code == 502
+    assert response.status_code == 502 and response.headers["x-moyai-inference-broker"] == "1"
     assert "x-moyai-inference-denied" not in response.headers
     row, = await inference_fixtures.requests(ctx)
     assert row.status == "unknown" and ctx.service.slots.active == 0

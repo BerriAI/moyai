@@ -5,8 +5,9 @@ from __future__ import annotations
 from typing import Any, get_type_hints
 
 from fastapi import HTTPException
+from pydantic_ai.exceptions import ModelAPIError
 from temporalio import activity
-from temporalio.exceptions import ApplicationError
+from temporalio.exceptions import ApplicationError, FailureError
 from temporalio.worker import ActivityInboundInterceptor, ExecuteActivityInput, Interceptor
 
 from .contracts import GuidanceChanged, RunScope
@@ -16,6 +17,7 @@ from .effects import EFFECT_RESULTS_VERSION, logical_effect_id
 from .inference_usage import INFERENCE_ACTIVITY, InferenceActivity
 from .performance import computer_timing
 from .storage import ObjectStore
+from .worker_capacity import repeats_after_worker_loss
 
 
 class AuthorizedActivity(ActivityInboundInterceptor):
@@ -25,6 +27,16 @@ class AuthorizedActivity(ActivityInboundInterceptor):
         self.objects = objects
 
     async def execute_activity(self, input: ExecuteActivityInput) -> Any:
+        try:
+            return await self.authorized(input)
+        except Exception as error:
+            if isinstance(error, FailureError) or not repeats_after_worker_loss(
+                activity.info().activity_type, input.args,
+            ):
+                raise
+            raise ApplicationError(str(error), type=type(error).__name__, non_retryable=True) from error
+
+    async def authorized(self, input: ExecuteActivityInput) -> Any:
         info = activity.info()
         name = info.activity_type
         # These are SDK-persisted activity names, fixed by our pinned agent/capability IDs.
@@ -116,6 +128,12 @@ class AuthorizedActivity(ActivityInboundInterceptor):
                         "Product inference admission refused; no new model request was dispatched.",
                         type="MoyaiInferenceAdmissionDenied", non_retryable=True,
                     ) from error
+                cause = error.__cause__
+                unreachable = not usage.answered and isinstance(cause, ModelAPIError) and getattr(
+                    cause, "status_code", 502,
+                ) in (502, 503, 504)
+                if info.attempt >= 3 and isinstance(error, ApplicationError) and not unreachable:
+                    raise ApplicationError(error.message, *error.details, type=error.type, non_retryable=True) from error
                 raise
             finally:
                 INFERENCE_ACTIVITY.reset(token)
