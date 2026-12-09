@@ -96,11 +96,12 @@ when the model looks it up.
 Text, tool calls and tool results appear live and in the saved work timeline. Text
 arrives as the model writes it. Stop ends the turn at once; the worker then closes
 the runner's input, and the runner interrupts the CLI with that CLI's own interrupt,
-which also ends a shell command it was running. The worker learns of Stop at its next
-activity heartbeat, so the CLI can go on for up to about 25 seconds after the chat shows
-the turn as stopped. The next message continues the same conversation, which records that
-the turn was interrupted. A runner waits up to 30 seconds for the previous turn's CLI to
-exit before it starts its own, so a message sent right after Stop starts that much later.
+which also ends a shell command it was running. The worker learns of Stop with its next
+activity heartbeat, which it sends every 2 seconds, so the CLI and its command end 2 to 3
+seconds after the chat shows the turn as stopped. The next message continues the same
+conversation, which records that the turn was interrupted. A runner waits for the previous
+turn's CLI to exit before it starts its own, for up to 30 seconds if that CLI was left
+behind by a worker that was lost.
 
 ## Cost
 

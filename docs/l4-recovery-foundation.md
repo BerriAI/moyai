@@ -37,7 +37,10 @@ from the content-free inference-usage ledger. A retry must match the original
 logical activity/ordinal, turn, session, payer, authority revision, gateway/key
 scope and exact request fingerprint. It returns the saved response without a
 provider call, additional usage row or budget charge. Existing paid records with
-no retained result remain replay barriers.
+no retained result remain replay barriers. A complete response that could not be
+retained is still delivered: withholding it does not undo the charge, and a
+caller that is handed half an answer asks for it again. Its record has no
+retained result, so it is a replay barrier like any other.
 
 The broker owns an admitted foreground request independently of the consuming
 HTTP connection. Disconnect closes the bounded forwarding queue; the broker

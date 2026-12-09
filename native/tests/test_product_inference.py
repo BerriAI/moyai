@@ -248,13 +248,14 @@ async def test_complete_stream_is_retained_before_terminal_delivery(inference, m
     assert len(inference.calls) == len(await requests(inference)) == 1
 
 
-async def test_result_storage_failure_preserves_paid_replay_barrier(inference, monkeypatch):
+async def test_result_storage_failure_delivers_the_answer_and_preserves_paid_replay_barrier(inference, monkeypatch):
     async def unavailable(_):
         raise OSError("isolated storage outage")
 
     monkeypatch.setattr(inference.service.objects, "put", unavailable)
-    with pytest.raises(OSError):
-        await perform(inference)
+    assert (await perform(inference)).json() == payload(cost="0.120000001")
+    row, = await requests(inference)
+    assert row.result_object is None
     with pytest.raises(InferenceAdmissionError):
         await perform(inference, attempt=2)
     assert len(inference.calls) == 1

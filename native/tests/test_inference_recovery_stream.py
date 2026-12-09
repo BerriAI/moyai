@@ -85,8 +85,12 @@ async def test_anthropic_messages_stream_reports_tokens_and_ends_at_message_stop
     }
 
 
-@pytest.mark.parametrize("streaming", [False, True])
-async def test_failure_or_unterminated_event_is_never_acknowledged_as_retained(streaming, monkeypatch):
+@pytest.mark.parametrize(("streaming", "body", "saves"), [
+    (False, b'{"status":"completed"}', 1), (True, b"data: [DONE]\n\n", 1), (True, b"data: [DONE]", 0),
+])
+async def test_complete_answer_is_delivered_without_its_saved_copy_and_unterminated_one_is_never_saved(
+    streaming, body, saves, monkeypatch, caplog,
+):
     request = httpx.Request("POST", "https://gateway.invalid/v1/responses", json={"stream": streaming})
     capture = UsageCapture(InferenceActivity(None, RunScope("s", "t", "a", "model"), "run"), "request", request)
     capture.headers(httpx.Response(200, headers={
@@ -97,7 +101,6 @@ async def test_failure_or_unterminated_event_is_never_acknowledged_as_retained(s
         pass
 
     monkeypatch.setattr(capture, "persist", persist)
-    body = b"data: [DONE]" if streaming else b'{"status":"completed"}'
     stream = ObservedStream(WireStream(body, size=1), capture)
     saved = 0
 
@@ -111,16 +114,8 @@ async def test_failure_or_unterminated_event_is_never_acknowledged_as_retained(s
             raise OSError("Storage unavailable")
 
     stream.result = Retention()
-    delivered = bytearray()
 
-    async def consume():
-        async for chunk in stream:
-            delivered.extend(chunk)
-
-    if streaming:
-        await consume()
-        assert saved == 0
-    else:
-        with pytest.raises(OSError):
-            await consume()
-        assert saved == 1 and not delivered
+    # A caller handed half an answer asks for it again, and a coding CLI's repeat is a new paid request.
+    assert b"".join([chunk async for chunk in stream]) == body
+    assert saved == saves
+    assert ("Model result was not saved" in caplog.text) == bool(saves)
