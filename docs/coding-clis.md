@@ -53,11 +53,13 @@ broker ends that request at the gateway with the next piece the model writes.
 
 ### The computer must reach the broker
 
-The CLI is given `MOYAI_GUEST_BROKER_URL` where it is set, the address guest computers
-already reach the broker by. Otherwise it is given `MOYAI_BROKER_URL`, which defaults
-to `MOYAI_PUBLIC_URL`. Set `MOYAI_GUEST_BROKER_URL` where the workers' address for the
-broker asks for a sign-in, or is not public. A Modal computer reaches public addresses
-only, so the address must be a public HTTPS one. On the way to `/broker/native/v1/`:
+The CLI is given `MOYAI_GUEST_BROKER_URL`, the address guest computers already reach
+the broker by. It must be set, to an HTTPS address, for a chat to run on a coding CLI:
+without it a CLI turn fails at once, before a computer is made, and the worker's log
+says which setting is missing. The workers' own address for the broker
+(`MOYAI_BROKER_URL`) is never given to a CLI, because it may ask for a sign-in a
+computer does not have. A Modal computer reaches public addresses only, so the address
+must be a public one. On the way to `/broker/native/v1/`:
 
 - nothing may ask for a sign-in the computer does not have, such as a Cloudflare Access
   service token;

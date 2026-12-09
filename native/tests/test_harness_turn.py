@@ -611,7 +611,8 @@ class Runner:
 
 class Rig:
     def __init__(
-        self, monkeypatch: pytest.MonkeyPatch, events: list[dict[str, Any]], guest_broker: str = "",
+        self, monkeypatch: pytest.MonkeyPatch, events: list[dict[str, Any]],
+        guest_broker: str = "https://moyai.test/",
     ) -> None:
         self.process = Runner(events)
         self.published = list[object]()
@@ -655,9 +656,7 @@ class Rig:
             settings=SimpleNamespace(
                 modal_app="test", computer_lifetime=60, computer_idle_timeout=30, guest_broker_url=guest_broker,
             ),
-            product_inference=SimpleNamespace(
-                settings=SimpleNamespace(broker_base_url="https://moyai.test"), requests=requests,
-            ),
+            product_inference=SimpleNamespace(requests=requests),
             stores=SimpleNamespace(steps=SimpleNamespace(
                 append_event=lambda event: record(self.step_events, event),
                 save_snapshot=lambda snapshot: record(self.snapshots, snapshot),
@@ -857,17 +856,18 @@ async def test_cli_failure_fails_the_turn_instead_of_becoming_its_answer(monkeyp
     assert rig.snapshots == []
 
 
-async def test_cli_is_given_the_address_guest_computers_reach_the_broker_by_where_one_is_set(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("address", ["", "http://moyai.test"])
+async def test_cli_turn_fails_at_once_where_computers_have_no_https_address_for_the_broker(
+    monkeypatch: pytest.MonkeyPatch, address: str,
 ) -> None:
-    rig = Rig(monkeypatch, [
-        {"type": "done", "text": "Done.", "stop_reason": "end_turn", "input_tokens": 1, "output_tokens": 1},
-    ], guest_broker="https://computers.moyai.test/")
+    rig = Rig(monkeypatch, [], guest_broker=address)
 
-    await rig.run()
+    with pytest.raises(ApplicationError) as failed:
+        await rig.run()
 
-    # The workers' own address for the broker may ask for a sign-in a computer does not have.
-    assert rig.process.lines[0]["gateway"] == "https://computers.moyai.test/broker/native"
+    assert failed.value.type == "MoyaiHarnessFailed" and "MOYAI_GUEST_BROKER_URL" in failed.value.message
+    # No computer is made for a turn that cannot run, and its key is sent nowhere.
+    assert rig.references == [] and rig.process.lines == []
 
 
 async def test_computer_whose_runner_still_asks_the_worker_for_model_calls_fails_the_turn(

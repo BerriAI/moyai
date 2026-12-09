@@ -58,9 +58,18 @@ STDIN_CHUNK = 1024 * 1024  # Modal buffers at most 2 MiB between drains.
 @activity.defn(name="moyai_harness_turn_v1")
 async def harness_turn(prepared: PreparedTurn) -> CompletedTurn:
     from .agent import workspace_image
+    from .guest_worker import valid_broker_url
 
     runtime, scope, info = current(), prepared.scope, activity.info()
     settings, steps, broker = runtime.settings, runtime.stores.steps, runtime.product_inference
+    if not valid_broker_url(settings.guest_broker_url):
+        # The CLI calls the broker itself, from the computer. The workers' own address for the broker may ask
+        # for a sign-in a computer does not have, so it is never the one given.
+        raise ApplicationError(
+            "Set MOYAI_GUEST_BROKER_URL to the HTTPS address a session computer reaches the model broker by. "
+            "A coding CLI turn needs it.",
+            type="MoyaiHarnessFailed", non_retryable=True,
+        )
     messages: list[ModelMessage] = [ModelRequest([UserPromptPart(prepared.prompt)], run_id=scope.turn_id)]
     done: dict[str, Any] = {}
     async with heartbeating("Running the coding CLI."):
@@ -205,9 +214,9 @@ async def harness_turn(prepared: PreparedTurn) -> CompletedTurn:
 
         await send(
             harness=prepared.harness, model=scope.model, prompt=prompt, workdir="/workspace", mcp=list(gateways),
-            # Where the CLI sends its model requests: the broker, at the address guest computers reach it by where
-            # one is set. Its key is for this turn. No other credential enters the computer.
-            gateway=(settings.guest_broker_url.rstrip("/") or broker.settings.broker_base_url) + "/broker/native",
+            # Where the CLI sends its model requests: the broker, at the address computers reach it by. Its key is
+            # for this turn. No other credential enters the computer.
+            gateway=settings.guest_broker_url.rstrip("/") + "/broker/native",
             key=turn_key(
                 broker, scope,
                 f"{info.workflow_namespace}/{info.workflow_id}/{info.workflow_run_id}/{info.activity_id}/{info.attempt}",
