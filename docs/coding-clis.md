@@ -1,10 +1,9 @@
 # Chats that run on Codex, Claude Code or OpenCode
 
 A chat can run on a coding CLI instead of Moyai's built-in agent. On the new-chat
-page the agent follows the model: an Anthropic model runs on Claude Code, an OpenAI
-model on Codex and any other model on OpenCode. The Agent select next to the model
-shows that choice and lets the person pick another, including the built-in agent;
-picking a different model follows the model again.
+page the Agent select next to the model starts on the built-in agent and lets the
+person pick Codex, Claude Code or OpenCode. The pick stays when they change the
+model.
 
 The choice is saved on the session (`moyai_sessions.harness`) and does not change
 afterwards, so a later message sent with another model stays on the same CLI.
