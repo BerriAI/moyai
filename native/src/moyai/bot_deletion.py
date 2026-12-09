@@ -30,6 +30,7 @@ from .bot_models import (
 )
 from .bot_resource_models import BotConnectionGrant
 from .bot_slack_models import BotSlackApp, BotSlackAuthorization
+from .bot_teams import BotTeamsApp, BotTeamsMessage
 from .models import ComputerLease, ComputerOperation, Delivery, Message, Session, Turn, User, now
 
 if TYPE_CHECKING:
@@ -74,6 +75,8 @@ class BotDeletionService:
             await db.execute(update(BotConnectionGrant).where(
                 BotConnectionGrant.bot_id == bot_id,
             ).values(revoked=True, revision=BotConnectionGrant.revision + 1, updated_at=now()))
+            for teams in (BotTeamsMessage, BotTeamsApp):
+                await db.execute(delete(teams).where(teams.bot_id == bot_id))
             app = await db.scalar(select(BotSlackApp).where(
                 BotSlackApp.bot_id == bot_id,
             ).with_for_update())

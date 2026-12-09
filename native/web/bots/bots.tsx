@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from "react"
-import { Archive, ArrowLeft, ChevronRight, Code2, Compass, Cpu, Gauge, FileText, History, Inbox, CalendarClock, ListTodo, LockKeyhole, MessageSquare, Plus, Search, Settings2, Sparkles, Users, X } from "lucide-react"
+import { Archive, ArrowLeft, ChevronRight, Code2, Compass, Cpu, Gauge, FileText, History, Inbox, CalendarClock, ListTodo, LockKeyhole, MessageSquare, MessagesSquare, Plus, Search, Settings2, Sparkles, Users, X } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
@@ -18,6 +18,7 @@ import { BotConnectionForm } from "./bot-connection-form"
 import { BotPeersPanel } from "./bot-peers"
 import { BotPeerRequestsPanel, BotPeerReviewList } from "./bot-peer-requests"
 import { BotSlackCallbackNotice, BotSlackPage } from "./bot-slack"
+import { BotTeamsPage } from "./bot-teams"
 import { BotModelsPage } from "./bot-models"
 import { BotUsagePage } from "./bot-usage"
 import { BotSecretsPage } from "./bot-secrets"
@@ -143,7 +144,7 @@ function BotPage({ botId, page, route, userId, renderConversation }: { botId: st
   const read = useBotRead(botId, async signal => (await getBot({ path: { bot_id: botId }, signal })).data)
   const heading = useRef<HTMLHeadingElement>(null)
   const sharingPage = page === "sharing" || page === "access"
-  const title = page === "inbox" ? "Needs you" : page === "secrets" ? "Secrets" : page === "usage" ? "Usage & limits" : page === "automations" ? "Automations" : page === "work" ? "Work" : page === "history" ? "Chat history" : page === "memory" ? "Memory" : page === "models" ? "Agent models" : page === "slack" ? "Slack" : sharingPage ? "Sharing" : "General"
+  const title = page === "inbox" ? "Needs you" : page === "secrets" ? "Secrets" : page === "usage" ? "Usage & limits" : page === "automations" ? "Automations" : page === "work" ? "Work" : page === "history" ? "Chat history" : page === "memory" ? "Memory" : page === "models" ? "Agent models" : page === "slack" ? "Slack" : page === "teams" ? "Microsoft Teams" : sharingPage ? "Sharing" : "General"
   useEffect(() => {
     if (page !== "chat") { document.title = `${title} · ${read.data?.name || "Bot"} · Moyai`; heading.current?.focus() }
   }, [botId, page, Boolean(read.data)])
@@ -169,7 +170,7 @@ function BotPage({ botId, page, route, userId, renderConversation }: { botId: st
           {bot.permissions.can_use && <a href={`#bots/${botId}/work`} aria-current={page === "work" ? "page" : undefined}><ListTodo size={17} />Work</a>}
           {bot.permissions.can_use && <a href={`#bots/${botId}/tasks`}><ListTodo size={17} />Tasks</a>}
           {bot.permissions.can_use && <a href={`#bots/${botId}/inbox`} aria-current={page === "inbox" ? "page" : undefined}><Inbox size={17} />Needs you</a>}
-          <a href={`#bots/${botId}/general`} aria-current={!sharingPage && !["slack", "models", "memory", "history", "work", "automations", "usage", "secrets", "inbox"].includes(page) ? "page" : undefined}><Settings2 size={17} />General</a>
+          <a href={`#bots/${botId}/general`} aria-current={!sharingPage && !["slack", "teams", "models", "memory", "history", "work", "automations", "usage", "secrets", "inbox"].includes(page) ? "page" : undefined}><Settings2 size={17} />General</a>
           {features.automations && bot.permissions.can_configure && <a href={`#bots/${botId}/automations`} aria-current={page === "automations" ? "page" : undefined}><CalendarClock size={17} />Automations</a>}
           {bot.can_manage_usage && <a href={`#bots/${botId}/usage`} aria-current={page === "usage" ? "page" : undefined}><Gauge size={17} />Usage &amp; limits</a>}
           {bot.permissions.can_configure && <a href={`#bots/${botId}/secrets`} aria-current={page === "secrets" ? "page" : undefined}><LockKeyhole size={17} />Secrets</a>}
@@ -177,7 +178,8 @@ function BotPage({ botId, page, route, userId, renderConversation }: { botId: st
           {bot.permissions.can_use && <a href={`#bots/${botId}/memory`} aria-current={page === "memory" ? "page" : undefined}><FileText size={17} />Memory</a>}
           {bot.permissions.can_use && <a href={`#bots/${botId}/history`} aria-current={page === "history" ? "page" : undefined}><History size={17} />Chat history</a>}
           <div className="ns-nav-group"><h2>Access</h2><a href={`#bots/${botId}/${bot.permissions.can_share ? "sharing" : "access"}`} aria-current={sharingPage ? "page" : undefined}><Users size={17} />Sharing</a>
-            {bot.permissions.can_configure && <a href={`#bots/${botId}/slack`} aria-current={page === "slack" ? "page" : undefined}><img src={slackLogo} alt="" width={17} height={17} />Slack</a>}</div>
+            {bot.permissions.can_configure && <a href={`#bots/${botId}/slack`} aria-current={page === "slack" ? "page" : undefined}><img src={slackLogo} alt="" width={17} height={17} />Slack</a>}
+            {bot.permissions.can_configure && <a href={`#bots/${botId}/teams`} aria-current={page === "teams" ? "page" : undefined}><MessagesSquare size={17} />Microsoft Teams</a>}</div>
         </nav></>}
     </aside>
     <div className="ns-main"><div className="ns-content">
@@ -220,6 +222,10 @@ function BotPage({ botId, page, route, userId, renderConversation }: { botId: st
         ? bot.permissions.can_configure
           ? <BotSlackPage key={`${botId}:slack`} bot={bot} onChanged={read.refresh} onAccessLost={read.clear} />
           : <p role="alert">You do not have permission to configure this bot’s Slack app.</p>
+        : page === "teams"
+        ? bot.permissions.can_configure
+          ? <BotTeamsPage key={`${botId}:teams`} bot={bot} onChanged={read.refresh} onAccessLost={read.clear} />
+          : <p role="alert">You do not have permission to configure this bot’s Teams app.</p>
         : sharingPage
         ? <><nav className="bot-sharing-tabs" aria-label="Sharing settings">
             {bot.permissions.can_share && <a href={`#bots/${botId}/sharing`} aria-current={page === "sharing" ? "page" : undefined}>Who can use</a>}

@@ -117,11 +117,11 @@ class BotExecution:
 
     async def submit(
         self, actor: User, bot_id: str, body: NewMessage, *, received_at: str | None = None,
-        session_id: str | None = None,
+        session_id: str | None = None, transaction: AsyncSession | None = None,
     ) -> Turn:
         """Publish the input receipt, native turn and authority in one transaction."""
         body.validate_event(actor.id)
-        async with self.database._admission_session(None) as db:
+        async with self.database._admission_session(transaction) as db:
             admitted = await self.admit(db, actor, bot_id, body, session_id=session_id, received_at=received_at)
             if isinstance(admitted, Turn):
                 return admitted

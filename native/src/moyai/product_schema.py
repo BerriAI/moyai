@@ -111,7 +111,8 @@ BILLING_POLICY_SCHEMA_VERSION = "2026-12-07-workspace-billing-v64"
 WORKSPACE_FEATURES_SCHEMA_VERSION = "2026-12-07-workspace-features-v65"
 SHARED_TOOL_OWNERSHIP_VERSION = "2026-12-07-shared-tool-ownership-v66"
 SESSION_HARNESS_SCHEMA_VERSION = "2026-12-08-session-harness-v67"
-PRODUCT_SCHEMA_VERSION = SESSION_HARNESS_SCHEMA_VERSION
+BOT_TEAMS_SCHEMA_VERSION = "2026-12-08-bot-teams-v68"
+PRODUCT_SCHEMA_VERSION = BOT_TEAMS_SCHEMA_VERSION
 RECEIPTS = "moyai_app_schema_versions"
 GRANT_TABLE = "moyai_product_turn_authority"
 GRANT_TRIGGER = "moyai_product_grant_immutable"
@@ -255,6 +256,7 @@ MIGRATIONS = (
     (WORKSPACE_FEATURES_SCHEMA_VERSION, frozenset({"moyai_workspace_features"})),
     (SHARED_TOOL_OWNERSHIP_VERSION, frozenset()),
     (SESSION_HARNESS_SCHEMA_VERSION, frozenset()),
+    (BOT_TEAMS_SCHEMA_VERSION, frozenset({"moyai_bot_teams_apps", "moyai_bot_teams_messages"})),
 )
 
 # Existing tables can gain reviewed plain nullable columns without changing
@@ -376,6 +378,7 @@ def application_metadata(schema: str, *, version: str = PRODUCT_SCHEMA_VERSION) 
         "bot_template_models",
         "bot_execution_models",
         "bot_slack_models",
+        "bot_teams",
         "guest_models",
         "gateway_login_models",
     ):

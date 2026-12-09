@@ -19,10 +19,16 @@ members = [
 [[package]]
 name = "agentchat"
 version = "0.1.0a1"
-source = { git = "https://github.com/BerriAI/agentchat.git?rev=1af6a76b8bbb630da3b1c903c97cef1aeaa3a801#1af6a76b8bbb630da3b1c903c97cef1aeaa3a801" }
+source = { git = "https://github.com/BerriAI/agentchat.git?rev=77ae25e24894d7bcdd3d0e9bf707ec83b31a0e9d#77ae25e24894d7bcdd3d0e9bf707ec83b31a0e9d" }
 dependencies = [
     { name = "aiohttp" },
     { name = "slack-sdk" },
+]
+
+[package.optional-dependencies]
+teams = [
+    { name = "microsoft-agents-authentication-msal" },
+    { name = "microsoft-agents-hosting-aiohttp" },
 ]
 
 [[package]]
@@ -359,6 +365,19 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/c9/dc/087c08741a98d234c9b98beef8a28d3c309f814d14b6156422c5815bf6d6/authlib-1.9.1.tar.gz", hash = "sha256:5c7d9848f47cac340f060f76ae0bc09b59f5c8e89cc1bb032d4370a0c55b5974", size = 182700, upload-time = "2026-10-14T14:17:52.307Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/39/44/a46089266de32a0d809023b6bf31b80a1f26a46954446a7ce695a565cbea/authlib-1.9.1-py2.py3-none-any.whl", hash = "sha256:8b9be8b1e5174dcbf5520e984f1a22dc2edae5b6e40a61d4cedbf86b97e9e69b", size = 266042, upload-time = "2026-10-14T14:17:50.695Z" },
+]
+
+[[package]]
+name = "azure-core"
+version = "1.41.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "requests" },
+    { name = "typing-extensions" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/a6/f3/b416179e408990df5db0d516283022dde0f5d0111d98c1a848e41853e81c/azure_core-1.41.0.tar.gz", hash = "sha256:f46ff5dfcd230f25cf1c19e8a34b8dc08a337b2503e268bb600a16c00db8ad5a", size = 381042, upload-time = "2026-05-07T23:30:54.302Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/5b/db/325c6d7312d2200251c52323878281045aaffcb5586612296484e4280eaa/azure_core-1.41.0-py3-none-any.whl", hash = "sha256:522b4011e8180b1a3dcd2024396a4e7fe9ac37fb8597db47163d230b5efe892d", size = 220920, upload-time = "2026-05-07T23:30:56.357Z" },
 ]
 
 [[package]]
@@ -1495,6 +1514,15 @@ wheels = [
 ]
 
 [[package]]
+name = "isodate"
+version = "0.7.2"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/54/4d/e940025e2ce31a8ce1202635910747e5a87cc3a6a6bb2d00973375014749/isodate-0.7.2.tar.gz", hash = "sha256:4cd1aa0f43ca76f4a6c6c0292a85f40b35ec2e43e315b59f06e6d32171a953e6", size = 29705, upload-time = "2024-10-08T23:04:11.5Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/15/aa/0aca39a37d3c7eb941ba736ede56d689e7be91cab5d9ca846bde3999eba6/isodate-0.7.2-py3-none-any.whl", hash = "sha256:28009937d8031054830160fce6d409ed342816b543597cece116d966c6d99e15", size = 22320, upload-time = "2024-10-08T23:04:09.501Z" },
+]
+
+[[package]]
 name = "itsdangerous"
 version = "2.2.0"
 source = { registry = "https://pypi.org/simple" }
@@ -1919,6 +1947,66 @@ wheels = [
 ]
 
 [[package]]
+name = "microsoft-agents-activity"
+version = "1.10.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "pydantic" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/b8/5b/bde25521c18c72346a3db85d899edd9fda31d2afd66fbc2f3ee6af33f289/microsoft_agents_activity-1.10.0.tar.gz", hash = "sha256:53b29a1f7d0c709d13439add70bedfe7d183e7d12a3626fcabb8f75257734dbd", size = 99674, upload-time = "2026-11-30T18:03:08.301Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/72/64/c8c65dbb1960de0a3fac39e88fa6d1b1d92b420511272bc4f20cdafcb251/microsoft_agents_activity-1.10.0-py3-none-any.whl", hash = "sha256:b011b068e641e9db5bbdd07f485ece6144b34d277c7a29e8c1aca2016bf172f2", size = 183339, upload-time = "2026-11-30T18:03:25.38Z" },
+]
+
+[[package]]
+name = "microsoft-agents-authentication-msal"
+version = "1.10.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "azure-core" },
+    { name = "microsoft-agents-hosting-core" },
+    { name = "msal" },
+    { name = "requests" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/69/5e/e065049de2cf5d5ab1e70d89a1bbe6dd47d5a4c18e80f79c0941a362a309/microsoft_agents_authentication_msal-1.10.0.tar.gz", hash = "sha256:d8197ca5c2ae8079ce8a0290eb8567159ed0ffafacf34979f09cb613c029b616", size = 17456, upload-time = "2026-11-30T18:03:11.162Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/85/5c/c5368630996ce53e003698f8c7c200807aea0d5be66e8ab5ee1b5b012b49/microsoft_agents_authentication_msal-1.10.0-py3-none-any.whl", hash = "sha256:1de06e8f7d08b4e51bd790317e2309eda4431c8bab935068a975683d1f6da24a", size = 17047, upload-time = "2026-11-30T18:03:27.855Z" },
+]
+
+[[package]]
+name = "microsoft-agents-hosting-aiohttp"
+version = "1.10.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "aiohttp" },
+    { name = "microsoft-agents-hosting-core" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/68/c3/10363c1bd04ea97c59ae76f19226d056626e263627c7c3281d2209d04471/microsoft_agents_hosting_aiohttp-1.10.0.tar.gz", hash = "sha256:530c0a37422286ce483bec41082e21a3e9d3f46d05b5ea4c4d30aafcc05ab88f", size = 12152, upload-time = "2026-11-30T18:03:13.805Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/d3/b3/7279522b9393ec00da21a06e483b11a5539de2326b9659e8f62baa94931d/microsoft_agents_hosting_aiohttp-1.10.0-py3-none-any.whl", hash = "sha256:b097067b2cc56f6565030246e5bb22ecddcc75340df3606cd243de768caebc1f", size = 11418, upload-time = "2026-11-30T18:03:30.091Z" },
+]
+
+[[package]]
+name = "microsoft-agents-hosting-core"
+version = "1.10.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "aiohttp" },
+    { name = "azure-core" },
+    { name = "isodate" },
+    { name = "microsoft-agents-activity" },
+    { name = "opentelemetry-api" },
+    { name = "opentelemetry-sdk" },
+    { name = "pyjwt" },
+    { name = "python-dotenv" },
+    { name = "yarl" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/af/09/afdc156b5f57b2dd0711b996f892199c73ce8b9e69f7929b78f8f5c3413b/microsoft_agents_hosting_core-1.10.0.tar.gz", hash = "sha256:f5b521187a1e9a680dbdd4324ddfe77699c59adaa84262dbc78eedc39afc4183", size = 174219, upload-time = "2026-11-30T18:03:15.068Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/c2/f7/b680f1233aec669fa52ace9ab1382d9b726b5951eb6e562fbfab094cd3bb/microsoft_agents_hosting_core-1.10.0-py3-none-any.whl", hash = "sha256:9b666003844a5403e3f8cc88b8009b87a48d2fe8c679a3bc823a8e18d015e7e0", size = 256484, upload-time = "2026-11-30T18:03:31.22Z" },
+]
+
+[[package]]
 name = "modal"
 version = "1.5.5"
 source = { registry = "https://pypi.org/simple" }
@@ -1956,7 +2044,7 @@ name = "moyai-pydantic"
 version = "0.1.0"
 source = { editable = "native" }
 dependencies = [
-    { name = "agentchat" },
+    { name = "agentchat", extra = ["teams"] },
     { name = "aiohttp" },
     { name = "aiosqlite" },
     { name = "asyncpg" },
@@ -2014,7 +2102,7 @@ guest = [
 
 [package.metadata]
 requires-dist = [
-    { name = "agentchat", git = "https://github.com/BerriAI/agentchat.git?rev=1af6a76b8bbb630da3b1c903c97cef1aeaa3a801" },
+    { name = "agentchat", extras = ["teams"], git = "https://github.com/BerriAI/agentchat.git?rev=77ae25e24894d7bcdd3d0e9bf707ec83b31a0e9d" },
     { name = "aiohttp", specifier = ">=3.14,<4" },
     { name = "aiosqlite", specifier = ">=0.20,<1" },
     { name = "asyncpg", specifier = ">=0.30,<1" },
@@ -2105,6 +2193,20 @@ dev = [
     { name = "pytest", specifier = ">=8,<10" },
     { name = "pytest-asyncio", specifier = ">=1,<2" },
     { name = "ruff", specifier = ">=0.14" },
+]
+
+[[package]]
+name = "msal"
+version = "1.39.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "cryptography" },
+    { name = "pyjwt", extra = ["crypto"] },
+    { name = "requests" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/bb/85/747d28986a44b715cc51cf57aa021c8fd94e9614064261ceec77320e8b0b/msal-1.39.0.tar.gz", hash = "sha256:6ab7de335e6d7f5717e2c7e1dbf86e4dda2f6acf3c56773b78dc53ebc6395b5f", size = 205360, upload-time = "2026-09-17T16:07:45.1Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/a4/32/178457385925ce301c7b3232bd85665d4df57da39568b62dcfc74031873f/msal-1.39.0-py3-none-any.whl", hash = "sha256:2d2577886906cd7293850dffa2da29119966c213bfc6ec0cecf8bf7621e1ca77", size = 131629, upload-time = "2026-09-17T16:07:46.722Z" },
 ]
 
 [[package]]

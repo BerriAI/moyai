@@ -228,6 +228,17 @@ async function open(t, route = "bots/bot-one/general", width = 1440, theme = "da
       }
       return json({ ...state.models, bot_id: state.bot.id, revision: state.bot.revision });
     }
+    if (url.pathname.includes("/teams")) {
+      if (method !== "GET") {
+        const edit = request.request().postDataJSON();
+        state.writes.push(edit);
+        state.teamsApp = url.pathname.endsWith("/disconnect") ? null : edit.app_id;
+        state.bot.revision += 1;
+      }
+      return json({ bot_id: state.bot.id, revision: state.bot.revision, can_configure: state.bot.owner_id === "viewer",
+        setup_available: true, app_id: state.teamsApp ?? null, tenant_id: "22222222-2222-2222-2222-222222222222",
+        messaging_url: "https://moyai.example.test/hooks/bots/bot-one/teams" });
+    }
     if (url.pathname.includes("/slack")) {
       const view = () => ({ ...state.slack, bot_id: state.bot.id, revision: state.bot.revision,
         can_authorize: state.bot.owner_id === "viewer", can_configure: state.bot.permissions.can_configure });
@@ -296,7 +307,7 @@ async function open(t, route = "bots/bot-one/general", width = 1440, theme = "da
   await page.goto(fixture.base + "/#" + route);
   const templateTitles = { "qa-engineer": "QA Engineer", "migration-engineer": "Migration Engineer", "data-analyst": "Data Analyst" };
   const title = route.startsWith("bots/templates") ? (route === "bots/templates" ? "Bot templates" : templateTitles[route.split("/")[2]] || "Template not found")
-    : route.split("?")[0] === "bots/work" ? "Bot work" : route === "bots" ? "Bots" : route.endsWith("/secrets") ? "Secrets" : route.endsWith("/usage") ? "Usage & limits" : route.endsWith("/automations") ? "Automations" : route.endsWith("/work") ? "Work" : route.endsWith("/history") ? "Chat history" : route.endsWith("/memory") ? "Memory" : route.endsWith("/models") ? "Agent models" : route.endsWith("/slack") ? "Slack" : /\/(?:access|sharing)$/.test(route) ? "Sharing" : "General";
+    : route.split("?")[0] === "bots/work" ? "Bot work" : route === "bots" ? "Bots" : route.endsWith("/secrets") ? "Secrets" : route.endsWith("/usage") ? "Usage & limits" : route.endsWith("/automations") ? "Automations" : route.endsWith("/work") ? "Work" : route.endsWith("/history") ? "Chat history" : route.endsWith("/memory") ? "Memory" : route.endsWith("/models") ? "Agent models" : route.endsWith("/slack") ? "Slack" : route.endsWith("/teams") ? "Microsoft Teams" : /\/(?:access|sharing)$/.test(route) ? "Sharing" : "General";
   await page.getByRole("heading", { name: title, exact: true }).waitFor();
   return { page, state };
 }
@@ -989,6 +1000,30 @@ test("Slack creator and configure permissions fence open secrets and channel dia
   await channels.waitFor({ state: "hidden" });
   await page.getByRole("alert").filter({ hasText: "do not have permission" }).waitFor();
   assert.equal(state.writes.length, 0);
+});
+
+for (const [width, theme] of [[1440, "dark"], [320, "light"]]) test(`Teams connects, offers its app download and disconnects at ${width}px ${theme}`, async t => {
+  const { page, state } = await open(t, "bots/bot-one/teams", width, theme);
+  const app = "11111111-1111-1111-1111-111111111111";
+  assert.equal(await page.getByLabel("Messaging endpoint").inputValue(), "https://moyai.example.test/hooks/bots/bot-one/teams");
+  await page.getByLabel("Application (client) ID").fill(app.toUpperCase());
+  await page.getByLabel("Client secret").fill("synthetic");
+  await page.getByRole("button", { name: "Connect Teams", exact: true }).click();
+  await page.getByText(`Application ${app}`).waitFor();
+  assert.deepEqual(state.writes, [{ revision: 1, app_id: app, client_secret: "synthetic" }]);
+  assert.equal(await page.getByLabel("Client secret").inputValue(), "");
+  // A plain browser download: the server names the file and sends the zip.
+  const download = page.getByRole("link", { name: "Download Teams app", exact: true });
+  assert.deepEqual([await download.getAttribute("href"), await download.getAttribute("download")], ["/api/bots/bot-one/teams/package", ""]);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  if (process.env.MOYAI_UI_CAPTURE_DIR) {
+    await fs.mkdir(process.env.MOYAI_UI_CAPTURE_DIR, { recursive: true });
+    await page.screenshot({ path: path.join(process.env.MOYAI_UI_CAPTURE_DIR, `bot-teams-${width}-${theme}.png`), fullPage: true });
+  }
+  await page.getByRole("button", { name: "Disconnect", exact: true }).click();
+  await page.getByRole("dialog", { name: "Disconnect Teams" }).getByRole("button", { name: "Disconnect", exact: true }).click();
+  await page.getByRole("button", { name: "Connect Teams", exact: true }).waitFor();
+  assert.deepEqual(state.writes[1], { revision: 2 });
 });
 
 test("Slack disconnect explains local removal and requires the explicit action", async t => {

@@ -29,7 +29,7 @@ async def bounded_body(request, limit):
     async for chunk in request.stream():
         body.extend(chunk)
         if len(body) > limit:
-            raise HTTPException(413, 'Slack payload is too large.')
+            raise HTTPException(413, 'Payload is too large.')
     return bytes(body)
 
 

@@ -4946,6 +4946,74 @@ export type BotTaskView = {
 };
 
 /**
+ * BotTeamsConfigure
+ */
+export type BotTeamsConfigure = {
+    /**
+     * App Id
+     */
+    app_id: string;
+    /**
+     * Revision
+     */
+    revision: number;
+};
+
+/**
+ * BotTeamsDisconnect
+ */
+export type BotTeamsDisconnect = {
+    /**
+     * Revision
+     */
+    revision: number;
+};
+
+/**
+ * BotTeamsHookResponse
+ */
+export type BotTeamsHookResponse = {
+    /**
+     * Accepted
+     */
+    accepted: boolean;
+};
+
+/**
+ * BotTeamsView
+ */
+export type BotTeamsView = {
+    /**
+     * App Id
+     */
+    app_id: string | null;
+    /**
+     * Bot Id
+     */
+    bot_id: string;
+    /**
+     * Can Configure
+     */
+    can_configure: boolean;
+    /**
+     * Messaging Url
+     */
+    messaging_url: string | null;
+    /**
+     * Revision
+     */
+    revision: number;
+    /**
+     * Setup Available
+     */
+    setup_available: boolean;
+    /**
+     * Tenant Id
+     */
+    tenant_id: string | null;
+};
+
+/**
  * BotTemplateChanged
  */
 export type BotTemplateChanged = {
@@ -15221,6 +15289,24 @@ export type BotSlackConfigureWritable = {
 };
 
 /**
+ * BotTeamsConfigure
+ */
+export type BotTeamsConfigureWritable = {
+    /**
+     * App Id
+     */
+    app_id: string;
+    /**
+     * Client Secret
+     */
+    client_secret: string;
+    /**
+     * Revision
+     */
+    revision: number;
+};
+
+/**
  * ConnectionInput
  */
 export type ConnectionInputWritable = {
@@ -18386,6 +18472,96 @@ export type ReleaseBotTaskResponses = {
 };
 
 export type ReleaseBotTaskResponse = ReleaseBotTaskResponses[keyof ReleaseBotTaskResponses];
+
+export type GetBotTeamsData = {
+    body?: never;
+    path: {
+        /**
+         * Bot Id
+         */
+        bot_id: string;
+    };
+    query?: never;
+    url: '/api/bots/{bot_id}/teams';
+};
+
+export type GetBotTeamsErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type GetBotTeamsError = GetBotTeamsErrors[keyof GetBotTeamsErrors];
+
+export type GetBotTeamsResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotTeamsView;
+};
+
+export type GetBotTeamsResponse = GetBotTeamsResponses[keyof GetBotTeamsResponses];
+
+export type ConfigureBotTeamsData = {
+    body: BotTeamsConfigureWritable;
+    path: {
+        /**
+         * Bot Id
+         */
+        bot_id: string;
+    };
+    query?: never;
+    url: '/api/bots/{bot_id}/teams';
+};
+
+export type ConfigureBotTeamsErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ConfigureBotTeamsError = ConfigureBotTeamsErrors[keyof ConfigureBotTeamsErrors];
+
+export type ConfigureBotTeamsResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotTeamsView;
+};
+
+export type ConfigureBotTeamsResponse = ConfigureBotTeamsResponses[keyof ConfigureBotTeamsResponses];
+
+export type DisconnectBotTeamsData = {
+    body: BotTeamsDisconnect;
+    path: {
+        /**
+         * Bot Id
+         */
+        bot_id: string;
+    };
+    query?: never;
+    url: '/api/bots/{bot_id}/teams/disconnect';
+};
+
+export type DisconnectBotTeamsErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type DisconnectBotTeamsError = DisconnectBotTeamsErrors[keyof DisconnectBotTeamsErrors];
+
+export type DisconnectBotTeamsResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotTeamsView;
+};
+
+export type DisconnectBotTeamsResponse = DisconnectBotTeamsResponses[keyof DisconnectBotTeamsResponses];
 
 export type DraftBotTemplateData = {
     body: BotTemplateStart;
@@ -24052,6 +24228,36 @@ export type ReceiveBotSlackEventResponses = {
 };
 
 export type ReceiveBotSlackEventResponse = ReceiveBotSlackEventResponses[keyof ReceiveBotSlackEventResponses];
+
+export type ReceiveBotTeamsActivityData = {
+    body?: never;
+    path: {
+        /**
+         * Bot Id
+         */
+        bot_id: string;
+    };
+    query?: never;
+    url: '/hooks/bots/{bot_id}/teams';
+};
+
+export type ReceiveBotTeamsActivityErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ReceiveBotTeamsActivityError = ReceiveBotTeamsActivityErrors[keyof ReceiveBotTeamsActivityErrors];
+
+export type ReceiveBotTeamsActivityResponses = {
+    /**
+     * Successful Response
+     */
+    200: BotTeamsHookResponse;
+};
+
+export type ReceiveBotTeamsActivityResponse = ReceiveBotTeamsActivityResponses[keyof ReceiveBotTeamsActivityResponses];
 
 export type ReceiveDotGmailHintData = {
     /**
