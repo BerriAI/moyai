@@ -121,9 +121,15 @@ class ProductSlackAuthority:
         bot = credentials.get("bot") or {}
         if not bot.get("access_token") or (bot.get("team") or {}).get("id") != team:
             raise HTTPException(403, "The Slack workspace changed.")
-        if any(row.get(key) for key in ("profile_conflict", "disabled", "disabled_at", "deleted_at", "revoked_at")):
+        # While the gateway is the only sign-in, its link says who a sender is, not their Slack profile's email.
+        profile = ("linked_user_id",) if settings.gateway_only() else (
+            "email", "linked_user_id", "profile_eligible", "profile_conflict", "link_status",
+        )
+        if any(row.get(key) for key in ("disabled", "disabled_at", "deleted_at", "revoked_at")) or (
+            "profile_conflict" in profile and row.get("profile_conflict")
+        ):
             raise HTTPException(403, "The Slack account requires review.")
-        if row.get("link_status") in {"ineligible", "email_changed", "review"}:
+        if "link_status" in profile and row.get("link_status") in {"ineligible", "email_changed", "review"}:
             raise HTTPException(403, "The Slack identity is no longer eligible.")
         email = row.get("email", "") or ""
         # A verified Slack sender is a member, not an administrator merely
@@ -137,9 +143,7 @@ class ProductSlackAuthority:
             "dm": settings.slack_dm_enabled,
             "read_only": bool(policy and policy["read_only"]),
             "signature_version": hashlib.sha256(settings.slack_signing_secret.encode()).hexdigest(),
-            "profile": {key: row.get(key) for key in (
-                "email", "linked_user_id", "profile_eligible", "profile_conflict", "link_status",
-            )},
+            "profile": {key: row.get(key) for key in profile},
         }
         revision = hmac.new(
             identity.legacy_security.secret.encode(), json.dumps(state, sort_keys=True).encode(), hashlib.sha256,

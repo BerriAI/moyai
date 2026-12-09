@@ -353,6 +353,7 @@ class Database:
         if model in self.settings.models:
             return True
         async with self.sessions() as db:
+            person_id = await self._identity().gateway_account(db, person_id) or person_id
             return len(model) <= 200 and await active_resource_connection(self, db, person_id) is not None
 
     async def create_session(

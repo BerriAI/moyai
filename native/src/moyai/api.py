@@ -523,7 +523,7 @@ def create_app(runtime: Runtime, *, run_dispatcher: bool = True) -> FastAPI:
     @app.post("/api/logout", operation_id="logout")
     async def logout(request: Request, response: Response, user: User = Depends(actor)) -> LogoutResult:
         if gateway_sign_in:
-            await gateway_login.sign_out(runtime.database, user.id)
+            await gateway_login.sign_out(runtime, user.id)
             # Signing out ended this person's product authority on purpose; do not answer 401 for it.
             request.state.product_identity_grant = None
         response.delete_cookie(runtime.product.security.session_cookie, path=base_path(runtime.settings.public_url) or "/")
