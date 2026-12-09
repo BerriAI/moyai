@@ -11,6 +11,10 @@ import re
 CORE_IDENTITY = "pydantic-v1"
 # Workers must run a session's coding CLI and brokers must admit its Anthropic Messages requests.
 NATIVE_PROTOCOL_REVISION = 31
+# Additional persisted harness formats above the core protocol. Ship the
+# reader in one release before enabling writers in a subsequent release.
+HARNESS_READ_FORMATS: tuple[str, ...] = ()
+HARNESS_WRITE_FORMATS: tuple[str, ...] = ()
 FRAMEWORK_VERSIONS = {
     "pydantic-ai": "2.55.0",
     "pydantic-ai-harness": "0.55.0",

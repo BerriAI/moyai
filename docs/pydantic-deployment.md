@@ -188,6 +188,18 @@ Earlier images are suitable for recovery only when their schemas, histories and
 ownership protocols remain compatible. See the private operations runbooks for
 managed deployment recovery.
 
+## Staging harness changes across a rolling release
+
+Within one native protocol revision, ship worker and broker support for a new
+persisted harness format before admitting work that uses it. Declare the format
+in `HARNESS_READ_FORMATS` in `app/native_contract.py` when both roles can execute
+it and recover existing sessions. Exercise an ordinary turn and a replay on the
+reader release. After that release serves the entire fleet, enable the writer in
+a subsequent release and add the format to `HARNESS_WRITE_FORMATS`. Its rollback
+image must still be able to execute work the writer has already accepted.
+Kubernetes image qualification reports both declarations for the release
+controller. The core protocol revision continues to cover incompatible behavior.
+
 ## Local rehearsal
 
 Explicit local mode permits isolated integration on loopback resources. It does
