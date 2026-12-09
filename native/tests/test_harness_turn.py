@@ -243,8 +243,12 @@ async def test_claude_code_turn_runs_through_the_agent_sdk_on_the_saved_conversa
         }, user_message_uuids=[cli.seen["sent"][0]["uuid"]]),
     ]
 
-    done = await runner.run_turn({**TURN, "harness": "claude_code"}, "http://relay", cli.steering)
+    done = await runner.run_turn(
+        {**TURN, "harness": "claude_code", "git": {"https://github.com": "github"}}, "http://relay", cli.steering,
+    )
 
+    # The turn's git and gh settings are in place before the CLI runs a command.
+    assert "proxy = http://relay" in Path(os.environ["GIT_CONFIG_SYSTEM"]).read_text() and os.environ["GH_CONFIG_DIR"]
     options = cli.seen["options"]
     assert (options["resume"], options["model"], options["cwd"]) == ("conversation-1", "provider/model", "/workspace")
     # Claude Code's own system prompt, no approval prompts, and every model call to the broker with the turn's key.

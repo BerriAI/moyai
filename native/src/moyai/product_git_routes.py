@@ -42,8 +42,13 @@ OPTION = re.compile(rb"merge_request\.(create|draft|target=[^\n]+|title=[^\n]+)\
 OPTIONS = b"this chat's pushes take only the merge_request.create, .draft, .target and .title options"
 SENT_ON = ("accept", "content-encoding", "content-length", "content-type", "git-protocol", "user-agent")
 API_SENT_ON = ("accept", "content-type", "graphql-features", "user-agent", "x-github-api-version")
-# Refused as it is for the built-in agent: a review from the App can count towards a merge.
-REVIEW = re.compile(r"PullRequestReview|/pulls/[^/]+/reviews", re.IGNORECASE)
+# GitHub must read the same path that is checked here, so one it could read another way is refused.
+API_PATH = re.compile(r"[A-Za-z0-9_.~:@,+=/-]+")
+# Refused as they are for the built-in agent: a review from the App can count towards a merge, and a chat merges nothing.
+REVIEW_OR_MERGE = re.compile(
+    r"PullRequestReview|ReviewThread|mergePullRequest|PullRequestAutoMerge|enqueuePullRequest|updatePullRequestBranch"
+    r"|mergeBranch|/pulls/[^/]+/(reviews|merge|update-branch)|/merges$", re.IGNORECASE,
+)
 MAX_UPDATES = 1024 * 1024
 # git waits this long for a host that is packing a large repository.
 TIMEOUT = httpx.Timeout(300, connect=10)
@@ -197,8 +202,6 @@ def product_git_routes(runtime: Runtime) -> APIRouter:
             return PlainTextResponse(OVER + "\n", 403)
         except (ConnectorError, ValueError, TypeError):
             return PlainTextResponse("The connection for that repository could not be used.\n", 502)
-        if not origin:
-            return Response(status_code=404)
         body = request.stream()
         packets = Packets(body)
         headers = {name: request.headers[name] for name in SENT_ON if name in request.headers}
@@ -258,8 +261,7 @@ def product_git_routes(runtime: Runtime) -> APIRouter:
     async def github(request: Request, path: str) -> Response:
         """GitHub's API for gh, with a token that can open and change pull requests and nothing else."""
         turn, body, asked = _turn(service, request.headers.get("authorization", "")), await request.body(), "/" + path
-        # GitHub must read the same path and the same GraphQL document that are checked here.
-        if turn is None or "%" in path or any(not part.strip(".") for part in path.split("/")):
+        if turn is None or not API_PATH.fullmatch(path) or any(not part.strip(".") for part in path.split("/")):
             return Response(status_code=403)
         graphql = path.lower() == "graphql"
         if graphql:
@@ -268,25 +270,27 @@ def product_git_routes(runtime: Runtime) -> APIRouter:
                 asked, body = document["query"], json.dumps(document).encode()
                 if not isinstance(asked, str):
                     raise TypeError("Not a GraphQL document.")
-            except (ValueError, KeyError, TypeError):
+            except (ValueError, KeyError, TypeError, RecursionError):
                 return Response(status_code=400)
         writing = "mutation" in asked if graphql else request.method != "GET"
-        if writing and REVIEW.search(asked):
-            return JSONResponse({"message": "A chat does not review pull requests."}, 403)
+        if writing and REVIEW_OR_MERGE.search(asked):
+            return JSONResponse({"message": "A chat does not review or merge pull requests."}, 403)
         try:
             token = await pull_request_token(connections, await live(turn[0]), writing=writing)
         except (PermissionError, HTTPException):
             return JSONResponse({"message": OVER}, 403)
-        except ConnectorError as error:
-            return JSONResponse({"message": str(error)}, 502)
+        except (ConnectorError, LookupError, ValueError, TypeError):
+            return JSONResponse({"message": "The GitHub connection could not be used."}, 502)
         if not token:
             return JSONResponse({"message": "No GitHub connection selected for this chat allows that."}, 403)
         headers = {name: request.headers[name] for name in API_SENT_ON if name in request.headers}
         try:
             async with httpx.AsyncClient(timeout=TIMEOUT) as client:
+                # GraphQL goes on as the document that was checked: JSON, with nothing beside it in the address.
                 answer = await client.request(
-                    request.method, f"{connections.connectors.github.api_url}/{path}", params=request.url.query,
-                    content=body, headers={**headers, "Authorization": "Bearer " + token, "Accept-Encoding": "identity"},
+                    request.method, f"{connections.connectors.github.api_url}/{path}",
+                    params=None if graphql else request.url.query, content=body,
+                    headers={**headers, **({"content-type": "application/json"} if graphql else {}), "Authorization": "Bearer " + token},
                 )
         except httpx.HTTPError:
             return JSONResponse({"message": "GitHub did not answer."}, 502)

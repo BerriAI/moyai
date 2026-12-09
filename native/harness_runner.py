@@ -427,6 +427,8 @@ class Repositories:
             more = True
             while more:
                 message = await receive()
+                if message["type"] == "http.disconnect":
+                    raise ConnectionError("The request was cut off.")
                 more = message.get("more_body", False)
                 yield message.get("body", b"")
 
@@ -475,7 +477,6 @@ async def run_turn(request: dict[str, Any], relay: str, steering: asyncio.Queue[
     """Run the turn on the CLI's own conversation and return how it ended."""
     # Each of the person's gateway connections is one MCP server, reached through the relay.
     servers = {f"litellm_{connection[:8]}": f"{relay}/mcp/{connection}" for connection in request.get("mcp", ())}
-    STATE.parent.mkdir(parents=True, exist_ok=True)
     repository_settings(request, relay)
     # One CLI at a time on a computer: until a stopped turn's CLI has exited it holds the conversation, and
     # Codex refuses a second one.

@@ -63,6 +63,8 @@ class Host:
         self.asked, self.minted, self.encodings = list[tuple[str, str, Any]](), list[Any](), set[str]()
         # The last body its API was sent, as it arrived, and something to do while a token is being made.
         self.raw, self.minting = b"", lambda: None
+        # The headers of every request, in order.
+        self.sent = list[dict[str, str]]()
         # GitLab's own word on which project has the id the connection selected.
         self.project = "group/subgroup/project-7"
 
@@ -121,6 +123,7 @@ class Host:
             if not message.get("more_body"):
                 break
         headers = {name.decode(): value.decode() for name, value in scope["headers"]}
+        self.sent.append(headers)
         query = scope["query_string"].decode()
         call = scope["method"] + " " + scope["path"] + ("?" + query if query else "")
         answer = self.api(call, headers.get("authorization", ""), body)
@@ -241,7 +244,7 @@ async def rig(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[
     service = SimpleNamespace(database=SimpleNamespace(
         security=product_git_routes_security(), settings=SimpleNamespace(computer_lifetime=60), authorize_scope=authorize,
     ))
-    app, named = FastAPI(), set[str]()
+    app, named, uncompressed = FastAPI(), set[str](), set[str]()
     app.include_router(product_git_routes.product_git_routes(
         SimpleNamespace(product_inference=service, product_connections=connections),
     ))
@@ -249,6 +252,7 @@ async def rig(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[
     @app.middleware("http")
     async def name(request: Any, call_next: Any) -> Any:
         named.add(request.headers["host"])
+        uncompressed.add(request.headers.get("accept-encoding", ""))
         answer = await call_next(request)
         answer.headers["x-broker"] = "1"
         return answer
@@ -282,7 +286,7 @@ async def rig(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[
                 yield SimpleNamespace(
                     host=host, gitlab=address, computer=Computer(tmp_path / "computer"), turn=turn, request=request,
                     start_turn=start_turn, connections=connections, store=store, grants=grants, state=state,
-                    runner=forwarder, named=named,
+                    runner=forwarder, named=named, uncompressed=uncompressed,
                     broker=lambda: httpx.AsyncClient(
                         base_url=request["gateway"], headers={"authorization": "Bearer " + request["key"]},
                     ),
@@ -322,8 +326,13 @@ async def test_cli_clones_and_pushes_a_selected_github_repository_and_holds_no_c
     assert not computer.holds("code-read-pulls-1", "x-access-token:read-code-read-pulls-1", rig.request["key"])
     written = b"".join(path.read_bytes() for path in rig.state.rglob("*") if path.is_file())
     assert rig.request["key"].encode() not in written and b"pulls-1" not in written
-    # The runner asks the broker under the broker's own name, as whatever stands in front of the broker expects.
+    # The runner asks the broker under the broker's own name, as whatever stands in front of the broker expects,
+    # and for answers it can pass on as they are.
     assert rig.named == {rig.request["gateway"].removeprefix("http://").removesuffix("/broker/native")}
+    assert rig.uncompressed == {"identity"}
+    # git's own protocol version reaches the host; the turn's key never does.
+    assert "version=2" in {sent.get("git-protocol") for sent in host.sent}
+    assert not any(rig.request["key"] in value for sent in host.sent for value in sent.values())
 
 
 async def test_large_push_from_a_shallow_clone_reaches_the_host_whole(rig: SimpleNamespace) -> None:
@@ -484,15 +493,22 @@ async def test_read_only_connection_clones_and_does_not_push(rig: SimpleNamespac
     )
 
 
-async def test_gitlab_project_is_cloned_and_pushed_with_the_gitlab_connections_token(rig: SimpleNamespace) -> None:
-    computer, host = rig.computer, rig.host
+async def test_gitlab_project_is_cloned_and_pushed_with_the_gitlab_connections_token(
+    rig: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    computer, host, guarded, transport = rig.computer, rig.host, list[Any](), product_git_routes.GitLabTransport
+    # GitLab's address is the connection's own, so its requests go through the transport that vets where they land.
+    monkeypatch.setattr(product_git_routes, "GitLabTransport", lambda **options: guarded.append(options) or transport(**options))
+    assert not (await computer.git("ls-remote", "https://github.com/org/repo")).returncode and not guarded
     cloned = await computer.git("clone", "-q", rig.gitlab + "/group/subgroup/project-7.git", "project")
     assert not cloned.returncode, cloned.stderr
     assert (computer.home / "project" / "README.md").read_text() == "group/subgroup/project-7\n"
     await computer.commit("project", "A fix")
     assert not (await computer.git("push", "-q", "origin", "HEAD:refs/heads/moyai/session/a-fix", cwd="project")).returncode
-    assert {base64.b64decode(credential.removeprefix("Basic ")) for _, _, credential in host.seen} == {b"oauth2:gitlab-token"}
-    assert all(path.startswith("/group/subgroup/project-7.git/") for _, path, _ in host.seen)
+    gitlab = [(path, credential) for _, path, credential in host.seen if not path.startswith("/org/repo.git/")]
+    assert {base64.b64decode(credential.removeprefix("Basic ")) for _, credential in gitlab} == {b"oauth2:gitlab-token"}
+    assert all(path.startswith("/group/subgroup/project-7.git/") for path, _ in gitlab)
+    assert guarded and all(options == {"allow_loopback_http": True} for options in guarded)
 
 
 async def test_gitlab_token_is_not_sent_to_a_path_gitlab_says_is_no_longer_the_selected_project(
@@ -519,6 +535,7 @@ async def test_key_of_a_turn_that_is_over_or_changed_reaches_no_host(rig: Simple
     assert (await computer.git("clone", "-q", "https://github.com/org/public")).returncode
     async with rig.broker() as cli:
         assert (await cli.get("/github/repos/org/repo/pulls")).status_code == 403
+        assert (await cli.get("/git/github/org/public.git/info/refs?service=git-upload-pack")).status_code == 403
     assert not host.seen and not host.asked and not host.minted
 
 
@@ -590,7 +607,7 @@ async def test_gh_in_a_checkout_knows_its_repository_and_opens_a_pull_request_wi
     assert not computer.holds("pulls-1", rig.request["key"])
 
     reviewed = await computer.run("gh", "api", "repos/org/repo/pulls/7/reviews", "-f", "event=APPROVE", cwd="repo")
-    assert reviewed.returncode and "A chat does not review pull requests." in reviewed.stdout + reviewed.stderr
+    assert reviewed.returncode and "A chat does not review or merge pull requests." in reviewed.stdout + reviewed.stderr
 
 
 async def test_github_api_gets_a_token_for_the_chats_repositories_that_cannot_push_or_merge(rig: SimpleNamespace) -> None:
@@ -606,6 +623,8 @@ async def test_github_api_gets_a_token_for_the_chats_repositories_that_cannot_pu
         paged = await gh.get("/repos/org/repo/pulls?page=1")
     assert opened.headers["link"] == paged.headers["link"] == '<https://api.github.com/next>; rel="next"'
     assert "x-oauth-scopes" not in opened.headers and not {"x-oauth-scopes", "x-broker"} & set(paged.headers)
+    # Of what the CLI sent, only what GitHub's API reads goes on, and the turn's key is not part of it.
+    assert not any("x-other" in sent or rig.request["key"] in "".join(sent.values()) for sent in host.sent)
     del host.asked[-1], host.minted[-1]
     assert [(call, credential) for call, credential, _ in host.asked] == [
         ("POST /repos/org/repo/pulls?a=1&a=2", "Bearer read-code-write-pulls-1"),
@@ -620,8 +639,18 @@ async def test_github_api_gets_a_token_for_the_chats_repositories_that_cannot_pu
     # GitHub is sent the document that was checked, not another reading of the same bytes.
     twice = b'{"query": "mutation { addPullRequestReview { clientMutationId } }", "query": "query { viewer { login } }"}'
     async with rig.broker() as cli:
-        assert (await cli.post("/github/graphql", content=twice)).status_code == 200
+        form = {"content-type": "application/x-www-form-urlencoded"}
+        assert (await cli.post("/github/graphql?query=mutation%7BaddPullRequestReview%7D", content=twice, headers=form)).status_code == 200
         assert json.loads(host.raw) == {"query": "query { viewer { login } }"} and b"Review" not in host.raw
+        assert (host.asked[-1][0], host.sent[-1]["content-type"]) == ("POST /graphql", "application/json")
+        nested = b'{"query": ' + b"[" * 100_000 + b"]" * 100_000 + b"}"
+        assert (await cli.post("/github/graphql", content=nested)).status_code == 400
+        # A chat's own GitHub sign-in is not the workspace's App: it opens nothing here.
+        personal = Grant("personal", "github", 1, "", False, {"oauth": True})
+        rig.turn.live["personal"] = personal
+        rig.start_turn(grants=[personal])
+        own = await cli.get("/github/repos/org/repo/pulls", headers={"authorization": "Bearer " + rig.request["key"]})
+        assert (own.status_code, own.json()) == (403, {"message": "No GitHub connection selected for this chat allows that."})
         # A check of what needs the person's attention reads and changes nothing.
         rig.start_turn(attention=True)
         cli.headers["authorization"] = "Bearer " + rig.request["key"]
@@ -635,6 +664,34 @@ async def test_github_api_gets_a_token_for_the_chats_repositories_that_cannot_pu
     assert [call for call, _, _ in host.asked[4:]] == ["GET /repos/org/repo/pulls"]
 
 
+async def test_request_cut_off_on_its_way_from_the_cli_is_not_passed_on_as_a_whole_one(rig: SimpleNamespace) -> None:
+    arriving = iter([{"type": "http.request", "body": b'{"title": ', "more_body": True}, {"type": "http.disconnect"}])
+
+    async def receive() -> dict[str, Any]:
+        return next(arriving)
+
+    async def send(_message: dict[str, Any]) -> None:
+        raise AssertionError("A cut-off request has no answer.")
+
+    with pytest.raises(ConnectionError, match="cut off"):
+        await runner.Repositories(rig.request, runner.McpRelay())({
+            "type": "http", "method": "PATCH", "raw_path": b"/repos/org/repo/pulls/7", "query_string": b"",
+            "headers": [(b"host", b"api.github.com"), (b"content-type", b"application/json")],
+        }, receive, send)
+    assert not rig.host.minted and not rig.host.asked
+
+
+async def test_github_connection_that_cannot_be_used_is_said_so(rig: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def gone(_call: Any) -> Any:
+        raise TypeError("The installation is no longer saved.")
+
+    monkeypatch.setattr(rig.connections.execution, "call", gone)
+    async with rig.broker() as cli:
+        unusable = await cli.get("/github/repos/org/repo/pulls")
+    assert (unusable.status_code, unusable.json()) == (502, {"message": "The GitHub connection could not be used."})
+    assert not rig.host.asked
+
+
 @pytest.mark.parametrize(("method", "path", "document"), [
     ("POST", "repos/org/repo/pulls/7/reviews", None), ("PUT", "repos/org/repo/pulls/7/reviews/1/events", None),
     ("POST", "repos/org/repo/PULLS/7/Reviews", None), ("POST", "repos/org/repo/pulls/7/review%2573", None),
@@ -642,8 +699,22 @@ async def test_github_api_gets_a_token_for_the_chats_repositories_that_cannot_pu
     ("POST", "graphql", "mutation { addPullRequestReview(input: {event: APPROVE}) { clientMutationId } }"),
     ("POST", "GRAPHQL", "mutation { submitPullRequestReview(input: {}) { clientMutationId } }"),
     ("POST", "graphql", ["mutation { addPullRequestReview { clientMutationId } }"]),
+    ("POST", "graphql", "mutation { resolveReviewThread(input: {}) { clientMutationId } }"),
+    # However the address spells GraphQL, it is the document that is checked.
+    ("POST", "graphql%3F", "mutation { addPullRequestReview { clientMutationId } }"),
+    ("POST", "graphql%23", "mutation { addPullRequestReview { clientMutationId } }"),
+    ("POST", "graphql%09", "mutation { addPullRequestReview { clientMutationId } }"),
+    ("POST", "graphql%20", "mutation { addPullRequestReview { clientMutationId } }"),
+    # Nothing a chat does merges: GitHub's token would refuse these, and so does the broker.
+    ("PUT", "repos/org/repo/pulls/7/merge", None), ("PUT", "repos/org/repo/pulls/7/update-branch", None),
+    ("POST", "repos/org/repo/merges", None),
+    ("POST", "graphql", "mutation { mergePullRequest(input: {}) { clientMutationId } }"),
+    ("POST", "graphql", "mutation { enablePullRequestAutoMerge(input: {}) { clientMutationId } }"),
+    ("POST", "graphql", "mutation { enqueuePullRequest(input: {}) { clientMutationId } }"),
+    ("POST", "graphql", "mutation { updatePullRequestBranch(input: {}) { clientMutationId } }"),
+    ("POST", "graphql", "mutation { mergeBranch(input: {}) { clientMutationId } }"),
 ])
-async def test_github_api_is_not_asked_to_review_a_pull_request(
+async def test_github_api_is_not_asked_to_review_or_merge_a_pull_request(
     rig: SimpleNamespace, method: str, path: str, document: Any,
 ) -> None:
     async with rig.broker() as cli:

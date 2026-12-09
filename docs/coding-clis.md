@@ -197,6 +197,12 @@ What git may do:
   go through the runner and the broker, public repositories included, and
   `git remote -v` shows `http://<host>/...`. A program that does not read git's proxy
   setting (some libgit2-based tools) asks the host itself and gets no credential.
+- Only an address that starts with exactly `https://<host>/` is sent this way. An ssh
+  address (`git@github.com:...`), one with a user name in it or one that spells the
+  host in capitals goes to the host itself with no credential.
+- git reaches those hosts only while a turn is running, because the runner is what
+  passes its requests on. A git credential helper the person set up in the computer is
+  not asked for those hosts.
 
 What gh may do:
 
@@ -204,13 +210,18 @@ What gh may do:
   pull requests in the chat's GitHub repositories. It can open, change, comment on and
   close a pull request and ask for reviewers. The pull request is opened by the GitHub
   App, as the built-in agent's are.
-- It cannot push or merge: the token only reads code, so GitHub refuses
-  `gh pr merge`. GitHub also refuses what the token has no permission for, such as
-  `gh pr checks`, issues, releases and workflow runs.
-- The broker refuses a review (approve or request changes), as the built-in agent's
-  tools do: a review from the App can count towards a merge.
+- That permission is GitHub's, and it is wider than opening a pull request: it also
+  lets the CLI edit or delete review comments that other people wrote on a pull
+  request in those repositories.
+- It cannot push or merge. The broker refuses a merge, a branch update, auto-merge and
+  the merge queue, and the token only reads code, so GitHub would refuse them too.
+  GitHub also refuses what the token has no permission for, such as `gh pr checks`,
+  issues, releases and workflow runs.
+- The broker refuses a review (approve, request changes, resolve a thread), as the
+  built-in agent's tools do: a review from the App can count towards a merge.
 - Changing a pull request needs a connection that is not read-only. A read-only one
   reads them.
+- Each request gets a token of its own from GitHub, made when the request arrives.
 
 A push and a pull request run without Moyai's approval step, like the CLI's own shell.
 Unlike the built-in agent, the CLI can change or close a pull request it did not open,
@@ -261,3 +272,6 @@ computer image's system packages, next to `git`.
   ordinary failed-turn message, and the worker's log says to start a new chat. A new
   chat works. A computer made before `gh` was added to the image has neither `gh` nor a
   runner that reaches the chat's repositories; a new chat has both.
+- `gh` works for the chat's GitHub repositories only. Inside the CLI it does not see a
+  `gh` sign-in the person made in the computer, and what needs another host, such as
+  `gh auth login`, fails.
