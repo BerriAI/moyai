@@ -287,9 +287,9 @@ class AnswerSettlement:
                 prepared.checkpoint_waiting = deferred
                 turn.preparation = self.database.security.seal(TypeAdapter(PreparedTurn).dump_json(prepared))
                 session.snapshot = pending_checkpoint(scope, workspace, conversation, fingerprint)
-            if scope.guest is not None:
-                # The same session fence guards guest model input and answer settlement.
-                # A signal without an accepted model input is safe to queue as a follow-up.
+            if scope.guest is not None or session.harness:
+                # The same session fence guards guest model input, a CLI turn's receipt and answer
+                # settlement. A signal without an accepted model input is safe to queue as a follow-up.
                 await db.execute(update(Turn).where(
                     Turn.parent_turn == turn.id, Turn.status.in_(("steering", "signal_sent")),
                 ).values(status="queued", parent_turn=None, accepted_at=None))

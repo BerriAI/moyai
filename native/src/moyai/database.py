@@ -1075,6 +1075,9 @@ class Database:
             ), ~select(GuestExecution.id).where(
                 GuestExecution.turn_id == Turn.parent_turn, GuestExecution.retired_at.is_(None),
                 GuestExecution.expires_at > now(),
+            ).exists(), ~select(Session.id).where(
+                # A running coding-CLI turn hands its saved input to the CLI itself.
+                Session.id == Turn.session_id, Session.active_turn == Turn.parent_turn, Session.harness.is_not(None),
             ).exists()).order_by(
                 self.guidance_order().asc().nulls_first(), Turn.created_at, Turn.id,
             ).limit(100))
@@ -1084,6 +1087,13 @@ class Database:
                 if parent:
                     result.append((child, parent))
             return result
+
+    async def steering_inputs(self, parent_id: str) -> list[str]:
+        """The corrections a running turn has not taken yet, in the order to take them."""
+        async with self.sessions() as db:
+            return list(await db.scalars(select(Turn.id).where(
+                Turn.parent_turn == parent_id, Turn.status.in_(("steering", "signal_sent")),
+            ).order_by(self.guidance_order().asc().nulls_first(), Turn.created_at, Turn.id)))
 
     async def pending_stops(self) -> list[Turn]:
         async with self.sessions() as db:
