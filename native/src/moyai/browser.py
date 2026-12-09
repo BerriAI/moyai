@@ -146,9 +146,7 @@ async def agent_request(
     try:
         await database.authorize_scope(scope)
         reference = workspace.ref
-        if reference is None or reference.provider not in (
-            {"modal", "lambda", "kubernetes"} if surface == "desktop" else {"modal", "lambda"}
-        ):
+        if reference is None or reference.provider not in {"modal", "lambda", "kubernetes"}:
             raise BrowserNotDispatched("The shared browser requires a supported live conversation computer.")
         await database.save_workspace_reference(scope, TypeAdapter(WorkspaceRef).dump_python(reference, mode="json"))
         async with database.sessions() as db:

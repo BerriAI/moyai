@@ -115,6 +115,12 @@ spec:
             matchLabels: {kubernetes.io/metadata.name: kube-system}
           podSelector:
             matchLabels: {k8s-app: kube-dns}
+        {{- if eq $runtimeClass "gvisor" }}
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: kube-system}
+          podSelector:
+            matchLabels: {k8s-app: node-local-dns}
+        {{- end }}
       ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]
     - to:
         - ipBlock:
