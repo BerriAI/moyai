@@ -8,10 +8,13 @@ from uuid import uuid4
 import pytest
 import test_product_authority as fixtures
 from fastapi import HTTPException
+from pydantic_ai import Conversation, ConversationTypeAdapter, DeferredToolRequests
+from pydantic_ai.messages import ToolCallPart
 
 from moyai.api_views import session_view
 from moyai.contracts import NewMessage, NewSession
-from moyai.models import Turn
+from moyai.harness_turn import answered
+from moyai.models import Session, Turn
 
 pytestmark = pytest.mark.skipif(not os.getenv("MOYAI_TEST_POSTGRES"), reason="Disposable local PostgreSQL required.")
 product_database = fixtures.product_database
@@ -113,3 +116,36 @@ async def test_turn_whose_answer_is_refused_ends_the_message_it_took(admitted_pr
     async with database.sessions() as db:
         turn, taken = await db.get(Turn, turn.id), await db.get(Turn, taken.id)
     assert (turn.status, taken.status, bool(taken.finished_at)) == ("stopped", "stopped", True)
+
+
+async def test_cli_question_holds_the_chat_until_the_person_answers_and_their_answer_is_the_next_turn(admitted_product):
+    database, actor = admitted_product.database, admitted_product.actor
+    session = await database.create_session(actor, NewSession(harness="claude_code"))
+    turn = await database.admission.submit(actor, session.id, NewMessage(prompt="Paint it.", request_key=str(uuid4())))
+    assert (await database.claim_next()).id == turn.id
+    scope = (await database.admission.prepare(turn.id)).scope
+    # What a CLI turn saves when the CLI ends it to ask the person.
+    asked = Conversation(conversation_id=scope.conversation_id, deferred_tool_requests=DeferredToolRequests(calls=[
+        ToolCallPart("ask_user_question", {"questions": [{
+            "header": "Color", "question": "Which color?", "options": [{"label": "Red"}, {"label": "Blue"}],
+        }]}, "toolu_1"),
+    ]))
+    assert await database.save_result(
+        scope, conversation=ConversationTypeAdapter.dump_json(asked).decode(), output="", workspace=None, usage={},
+        deferred=True,
+    )
+    async with database.sessions() as db:
+        assert (await db.get(Session, session.id)).status == "waiting"
+
+    reply = await database.admission.submit(
+        actor, session.id, NewMessage(prompt="Teal", request_key=str(uuid4()), reply_to=turn.id),
+    )
+
+    assert (await database.claim_next()).id == reply.id
+    prepared = await database.admission.prepare(reply.id)
+    # The turn that carries the answer runs the same CLI, with no prompt of its own.
+    assert (prepared.harness, prepared.prompt) == ("claude_code", "")
+    pending = ConversationTypeAdapter.validate_json(prepared.conversation).deferred_tool_requests
+    assert answered(pending, prepared.deferred_results) == {"Which color?": "Teal"}
+    async with database.sessions() as db:
+        assert (await db.get(Turn, turn.id)).status == "resumed"

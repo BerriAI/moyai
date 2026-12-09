@@ -110,6 +110,56 @@ it reaches the model is that CLI's logic, the same as in its terminal.
 A message does not interrupt a command the CLI is running; the CLI reads it when the
 command returns. Stop does interrupt.
 
+## Questions a CLI asks the person
+
+Claude Code and OpenCode each have a tool for asking the person a multiple-choice
+question. When the CLI calls it, the turn ends and the chat waits with the form the
+built-in agent's questions use. The person picks choices or writes their own answer, and
+that answer starts the next turn, which gives it to the CLI. Nothing runs in the computer
+while the chat waits, so the person can take as long as they need.
+
+- **Claude Code** asks with `AskUserQuestion`. The runner uses what the Claude Agent SDK
+  documents for a person who may take long: a `PreToolUse` hook defers the call, Claude
+  Code ends its turn and keeps the call in its saved conversation, and the next turn
+  starts Claude Code with no prompt and answers that same call. The model gets the answer
+  as the tool's result.
+- **OpenCode** asks with `question`. OpenCode holds a question only in its server's memory,
+  and the server ends with the turn. So the runner dismisses the question, which ends
+  OpenCode's turn, and the next turn sends the answers as the person's message, in the
+  words OpenCode's tool answers with. The model sees the dismissed call, then the answers.
+  Only `build`, the agent the person talks to, is offered the tool. A subagent is not,
+  as in OpenCode's own defaults: its question would reach nobody and hold its task.
+- **Codex** offers its question tool only in plan mode, and its SDK gives the program
+  running it no way to answer. Codex asks in its answer and the person replies with an
+  ordinary message.
+
+What else to know:
+
+- The form takes one to ten questions with two to six choices each. A header has up to 25
+  characters, a choice label 50, a question 500 and a choice's description 200, and no
+  header or label repeats. A question that does not fit is written into the turn's answer
+  as text, and the person replies with an ordinary message.
+- The question is the form's to show. It does not appear as a tool row in the work timeline.
+- Text a CLI writes before its question shows while the turn runs and is not kept in the
+  chat, the same as with the built-in agent's questions. A waiting turn saves no answer.
+- If the person stops the waiting turn and sends a new message, the CLI answers that
+  message. Claude Code drops the question it kept and tells the model the call has no result.
+- A message the person sends while the CLI writes the reply that asks is taken by the CLI.
+  Claude Code then drops the question and answers the message. OpenCode leaves the message
+  unanswered: the chat waits on the question, and the model reads the message with the answer.
+- Claude Code keeps one deferred call. A second `AskUserQuestion` call in the same reply
+  is refused with a note to ask everything in one call.
+- A computer restored from before the question has no call waiting in Claude Code. The
+  runner gives Claude Code 30 seconds to take the call up, then sends the answer as a
+  message.
+- Claude Code offers `AskUserQuestion` only to a program it can ask for permission, and
+  with that it also offers plan mode. Nobody is connected to approve a plan, so
+  `EnterPlanMode` and `ExitPlanMode` are left out.
+- The runner is part of the computer's image, so a chat whose computer was made before
+  this change keeps asking in text. A question and its answer both need a worker with this
+  change. During a rolling release, a question that reaches an earlier worker ends the turn
+  with an empty answer, and an answer that reaches one runs the CLI with an empty prompt.
+
 ## MCP servers
 
 Each CLI uses its own MCP support. A LiteLLM gateway connection selected for the chat
@@ -165,8 +215,8 @@ during a chat's first turn and stalls that turn for about a minute.
 
 - Private repository checkout and the connections Moyai holds itself are not
   available to the CLI yet.
-- A CLI cannot ask the person a question or for an approval. Its ask-the-user tool is
-  off and its tool calls run without one.
+- A CLI's tool calls run without an approval step, and Claude Code's plan mode is off.
+  Codex asks its questions as text.
 - OpenCode is told that every model reads images, because it otherwise replaces each
   image with a note. A text-only model given an image answers with its provider's error.
 - A turn is not retried. If the worker restarts mid-turn, the turn fails.
