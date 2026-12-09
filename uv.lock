@@ -19,7 +19,7 @@ members = [
 [[package]]
 name = "agentchat"
 version = "0.1.0a1"
-source = { git = "https://github.com/BerriAI/agentchat.git?rev=fd7c93c592fd9de1e3e7f6b97a2a1b259d775d74#fd7c93c592fd9de1e3e7f6b97a2a1b259d775d74" }
+source = { git = "https://github.com/BerriAI/agentchat.git?rev=9821d54cb7085d2479debb4bc8abc48f68538c86#9821d54cb7085d2479debb4bc8abc48f68538c86" }
 dependencies = [
     { name = "aiohttp" },
     { name = "slack-sdk" },
@@ -2102,7 +2102,7 @@ guest = [
 
 [package.metadata]
 requires-dist = [
-    { name = "agentchat", extras = ["teams"], git = "https://github.com/BerriAI/agentchat.git?rev=fd7c93c592fd9de1e3e7f6b97a2a1b259d775d74" },
+    { name = "agentchat", extras = ["teams"], git = "https://github.com/BerriAI/agentchat.git?rev=9821d54cb7085d2479debb4bc8abc48f68538c86" },
     { name = "aiohttp", specifier = ">=3.14,<4" },
     { name = "aiosqlite", specifier = ">=0.20,<1" },
     { name = "asyncpg", specifier = ">=0.30,<1" },
