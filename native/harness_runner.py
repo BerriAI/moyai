@@ -33,6 +33,8 @@ STATE = Path.home() / ".moyai" / "cli-session"
 # Seconds a turn waits for the previous turn's CLI to exit. After Stop that can take until the worker's next
 # heartbeat. A CLI left behind by a worker that was lost must not hold the chat up for longer.
 EXIT_WAIT = 30
+# Seconds Claude Code is given to take up the question it kept. With none kept it would wait for a prompt for good.
+ANSWER_WAIT = 30
 # The environment variable Codex reads its key from.
 CODEX_KEY = "MOYAI_TURN_KEY"
 # Codex items that are the conversation itself, not work to show as a tool row.
@@ -130,6 +132,29 @@ async def steered(steering: asyncio.Queue[dict[str, Any]], send: Callable[[str],
         forwarding.cancel()
 
 
+def asked(questions: list[dict[str, Any]], several: str) -> list[dict[str, Any]]:
+    """A CLI's questions for the person, in the one shape the worker takes. `several` is that CLI's name for
+    a question that takes more than one choice."""
+    return [{
+        "header": question.get("header"), "question": question.get("question"),
+        "multi_select": bool(question.get(several)),
+        "options": [
+            {"label": option.get("label"), "description": option.get("description")}
+            for option in question.get("options", ())
+        ],
+    } for question in questions]
+
+
+def told(reply: dict[str, str]) -> str:
+    """The person's answers as their next message, in the words of OpenCode's own question tool."""
+    if not reply:
+        return "The user declined to answer."
+    return (
+        "User has answered your questions: " + ", ".join(f'"{name}"="{answer}"' for name, answer in reply.items())
+        + ". You can now continue with the user's answers in mind."
+    )
+
+
 def plain(content: Any) -> str:
     """A tool result as text: Claude Code reports either a string or a list of content blocks."""
     return content if isinstance(content, str) else "\n".join(block.get("text", "") for block in content or ())
@@ -143,6 +168,8 @@ async def claude_code(
         AssistantMessage,
         ClaudeAgentOptions,
         ClaudeSDKClient,
+        HookMatcher,
+        PermissionResultDeny,
         ResultMessage,
         StreamEvent,
         SystemMessage,
@@ -151,11 +178,49 @@ async def claude_code(
         UserMessage,
     )
 
+    # The person's reply to the question the last turn ended on, by question. Empty when they gave none.
+    reply: dict[str, str] | None = request.get("answers")
+    # The question calls this turn has seen, which are not shown as tool rows.
+    questions: set[str] = set()
+    deferred, kept = False, asyncio.Event()
+
+    async def ask(call: dict[str, Any], identity: str | None, _: Any) -> dict[str, Any]:
+        """Claude Code's own way to wait for a person who may take long: the turn ends at the question and the
+        next turn answers that same call."""
+        nonlocal reply, deferred
+        kept.set()
+        questions.add(identity or "")
+        decision: dict[str, Any] = {"hookEventName": "PreToolUse", "permissionDecision": "defer"}
+        if reply:
+            decision.update(permissionDecision="allow", updatedInput={**call["tool_input"], "answers": reply})
+        elif reply is not None:
+            decision.update(permissionDecision="deny", permissionDecisionReason="The user declined to answer.")
+        elif deferred:
+            # Claude Code keeps only the last of several calls it defers at once, so the others are told why.
+            decision.update(
+                permissionDecision="deny", permissionDecisionReason="Ask all your questions in one AskUserQuestion call.",
+            )
+        reply, deferred = None, decision["permissionDecision"] == "defer" or deferred
+        return {"hookSpecificOutput": decision}
+
+    async def refuse(tool: str, *_: Any) -> PermissionResultDeny:
+        """Claude Code asks its host about a call it will not run unasked even here, and about a question it
+        did not defer."""
+        nonlocal deferred
+        if tool != "AskUserQuestion":
+            return PermissionResultDeny(message="Nobody is here to approve this call.")
+        deferred = False
+        return PermissionResultDeny(message="Ask the question on its own, with no other tool call beside it.")
+
     options = ClaudeAgentOptions(
         cwd=request["workdir"], model=request["model"], resume=session, permission_mode="bypassPermissions",
         # Without the preset the SDK starts Claude Code with an empty system prompt.
         system_prompt={"type": "preset", "preset": "claude_code"}, include_partial_messages=True,
         mcp_servers={name: {"type": "http", "url": url} for name, url in servers.items()},
+        # Claude Code offers AskUserQuestion only to a host that can be asked for permission. Having one also
+        # offers plan mode, whose approval nobody is there to give.
+        can_use_tool=refuse, disallowed_tools=["EnterPlanMode", "ExitPlanMode"],
+        hooks={"PreToolUse": [HookMatcher(matcher="AskUserQuestion", hooks=[ask])]},
         env={
             "ANTHROPIC_BASE_URL": request["gateway"], "ANTHROPIC_AUTH_TOKEN": request["key"],
             "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
@@ -179,7 +244,16 @@ async def claude_code(
 
             await client.query(message())
 
-        await send(request["prompt"])
+        if "answers" not in request:
+            await send(request["prompt"])
+        else:
+            # Claude Code takes up the question it kept as it starts, and a prompt beside it would be a second
+            # turn. It kept none on a computer restored from before the question, so there the answer is the prompt.
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(kept.wait(), ANSWER_WAIT)
+            if not kept.is_set():
+                reply = None
+                await send(told(request["answers"]))
         try:
             async with steered(steering, send):
                 async for message in client.receive_messages():
@@ -191,9 +265,9 @@ async def claude_code(
                             emit(type="text", delta=delta["text"])
                     elif isinstance(message, (AssistantMessage, UserMessage)) and isinstance(message.content, list):
                         for block in message.content:
-                            if isinstance(block, ToolUseBlock):
+                            if isinstance(block, ToolUseBlock) and block.name != "AskUserQuestion":
                                 emit(type="tool_call", id=block.id, name=block.name, input=block.input)
-                            elif isinstance(block, ToolResultBlock):
+                            elif isinstance(block, ToolResultBlock) and block.tool_use_id not in questions:
                                 emit(
                                     type="tool_result", id=block.tool_use_id, output=plain(block.content),
                                     failed=bool(block.is_error),
@@ -208,8 +282,13 @@ async def claude_code(
                         if message.is_error:
                             return {"failed": True, **tokens, "text": message.result or "; ".join(message.errors or ())}
                         answers.append(message.result or "")
+                        # A question left from an earlier turn is deferred again here and dropped by Claude
+                        # Code when it takes the new message, so only the last result says how the turn ended.
+                        deferred, question = False, message.deferred_tool_use
                         if not waiting:
-                            return {"failed": False, **tokens, "text": "\n\n".join(filter(None, answers))}
+                            return {"failed": False, **tokens, "text": "\n\n".join(filter(None, answers)), **({
+                                "question": {"id": question.id, "questions": asked(question.input["questions"], "multiSelect")},
+                            } if question else {})}
         except asyncio.CancelledError:
             await client.interrupt()
             raise
@@ -297,8 +376,10 @@ async def opencode(
             }},
         }},
         "mcp": {name: {"type": "remote", "url": url} for name, url in servers.items()},
-        # Nobody is there to approve a tool call or to answer a question.
+        # Nobody is there to approve a tool call. Only `build`, the agent the person talks to, may ask them a
+        # question: one from a subagent would reach nobody and hold its task for good.
         "permission": {"*": "allow", "question": "deny"},
+        "agent": {"build": {"permission": {"question": "allow"}}},
     }
     server = await asyncio.create_subprocess_exec(
         "opencode", "serve", cwd=request["workdir"], stdout=asyncio.subprocess.PIPE,
@@ -320,6 +401,8 @@ async def opencode(
         # The person's messages: how many were sent, and the ones OpenCode has taken.
         sent, taken = 0, set[str]()
         error = ""
+        # The question the newest reply asked the person, if it asked one.
+        question: dict[str, Any] = {}
         async with httpx.AsyncClient(base_url=address, timeout=None) as client, client.stream("GET", "/event") as events:
             session = session or remember((await client.post("/session", json={})).raise_for_status().json()["id"])
 
@@ -332,7 +415,8 @@ async def opencode(
                 })).raise_for_status()
                 sent += 1
 
-            await prompt(request["prompt"])
+            # OpenCode dismissed its question to end that turn, so the answer is the person's next message.
+            await prompt(told(request["answers"]) if "answers" in request else request["prompt"])
             try:
                 async with steered(steering, prompt):
                     async for line in events.aiter_lines():
@@ -349,7 +433,14 @@ async def opencode(
                             texts[part["id"]] = part
                         elif event["type"] == "message.part.delta" and detail["partID"] in texts and detail["field"] == "text":
                             emit(type="text", delta=detail["delta"])
-                        elif event["type"] == "message.part.updated" and part["type"] == "tool":
+                        elif event["type"] == "question.asked":
+                            # OpenCode holds a question only while its server runs, and the person may take
+                            # longer. Dismissed, it ends OpenCode's turn there.
+                            if question.get("message") != detail["tool"]["messageID"]:
+                                question = {"id": detail["id"], "message": detail["tool"]["messageID"], "questions": []}
+                            question["questions"] += asked(detail["questions"], "multiple")
+                            (await client.post(f"/question/{detail['id']}/reject")).raise_for_status()
+                        elif event["type"] == "message.part.updated" and part["type"] == "tool" and part["tool"] != "question":
                             state = part["state"]
                             working.add(part["messageID"])
                             if state["status"] != "pending" and part["callID"] not in calls:
@@ -365,9 +456,12 @@ async def opencode(
                             error = failure.get("data", {}).get("message") or failure.get("name") or "OpenCode failed"
                         # OpenCode's own rule for a finished turn: its newest message is a reply. A message it
                         # takes as it goes idle starts it again, so the turn ends once every message is answered.
-                        elif event["type"] == "session.idle" and (
-                            error or len(taken) >= sent and max(replies, default="") > max(taken, default="")
-                        ):
+                        # A dismissed question ends it too: OpenCode leaves a message it took while writing
+                        # that reply unanswered, and the model reads it with the person's answer.
+                        elif event["type"] == "session.idle" and (error or len(taken) >= sent and (
+                            max(replies, default="") > max(taken, default="")
+                            or question.get("message") == max(replies, default="")
+                        )):
                             break
             except asyncio.CancelledError:
                 await client.post(f"/session/{session}/abort")
@@ -375,6 +469,8 @@ async def opencode(
         tokens = [reply.get("tokens", {}) for reply in replies.values()]
         written = [part for part in texts.values() if part["text"]]
         return {
+            **({"question": {"id": question["id"], "questions": question["questions"]}}
+               if question.get("message") == max(replies, default="") else {}),
             "failed": bool(error),
             # A turn that ends on a tool call has only its progress to show.
             "text": error or "\n\n".join(

@@ -6,6 +6,7 @@ import asyncio
 import base64
 import fcntl
 import importlib.util
+import inspect
 import json
 import os
 import sys
@@ -16,7 +17,7 @@ from typing import Any, Self
 
 import httpx2 as httpx
 import pytest
-from pydantic_ai import ConversationTypeAdapter
+from pydantic_ai import Conversation, ConversationTypeAdapter, DeferredToolRequests
 from pydantic_ai.messages import (
     FunctionToolCallEvent,
     FunctionToolResultEvent,
@@ -148,15 +149,19 @@ def claude_sdk(monkeypatch: pytest.MonkeyPatch, seen: dict[str, Any], messages: 
     A result is given as a function, so it can name the messages sent by then.
     """
     kinds = {name: type(name, (SimpleNamespace,), {}) for name in (
-        "AssistantMessage", "ResultMessage", "StreamEvent", "SystemMessage", "ToolResultBlock", "ToolUseBlock",
-        "UserMessage",
+        "AssistantMessage", "HookMatcher", "PermissionResultDeny", "ResultMessage", "StreamEvent", "SystemMessage",
+        "ToolResultBlock", "ToolUseBlock", "UserMessage",
     )}
+    kinds["ResultMessage"].deferred_tool_use = kinds["ResultMessage"].user_message_uuid = None
 
     class ClaudeSDKClient:
         def __init__(self, options: dict[str, Any]) -> None:
             seen["options"] = options
 
         async def __aenter__(self) -> Self:
+            # Claude Code takes up a question it kept once it has started, before it reports anything.
+            if "starting" in seen:
+                seen["started"] = asyncio.ensure_future(seen.pop("starting")())
             return self
 
         async def __aexit__(self, *_: object) -> None:
@@ -171,7 +176,8 @@ def claude_sdk(monkeypatch: pytest.MonkeyPatch, seen: dict[str, Any], messages: 
         async def receive_messages(self) -> AsyncIterator[Any]:
             for message in messages:
                 await asyncio.sleep(0)
-                yield message() if callable(message) else message
+                message = message() if callable(message) else message
+                yield await message if inspect.isawaitable(message) else message
             await asyncio.Event().wait()
 
     sdk = SimpleNamespace(ClaudeAgentOptions=lambda **options: options, ClaudeSDKClient=ClaudeSDKClient, **kinds)
@@ -239,6 +245,167 @@ async def test_claude_code_turn_lasts_until_a_message_sent_while_it_wrote_its_an
     assert cli.emitted == [{"type": "steered", "id": "turn-2", "accepted": True}]
     # Both answers are the turn's answer: the saved chat keeps only what the turn reports at its end.
     assert done == {"failed": False, "text": "One file.\n\nTabs it is.", "input_tokens": 8, "output_tokens": 4}
+
+
+COLOR = {
+    "question": "Which color?", "header": "Color", "multiSelect": False,
+    "options": [{"label": "Red", "description": "Warm"}, {"label": "Blue", "description": "Cool"}],
+}
+# The same question as the worker takes it from any CLI.
+ASKED = [{
+    "header": "Color", "question": "Which color?", "multi_select": False,
+    "options": [{"label": "Red", "description": "Warm"}, {"label": "Blue", "description": "Cool"}],
+}]
+
+
+def claude_question(cli: SimpleNamespace, sdk: SimpleNamespace, decisions: list[dict[str, Any]], *calls: str) -> Any:
+    """Claude Code asking its host about each AskUserQuestion call, then ending the turn the way the host said."""
+    async def step() -> Any:
+        ask, = cli.seen["options"]["hooks"]["PreToolUse"][0].hooks
+        decisions.extend([
+            (await ask({"tool_input": {"questions": [COLOR]}}, call, None))["hookSpecificOutput"] for call in calls
+        ])
+        waits = decisions[-len(calls)]["permissionDecision"] == "defer"
+        return sdk.ResultMessage(
+            is_error=False, result="" if waits else "Blue it is.", errors=None, usage={},
+            user_message_uuids=[sent["uuid"] for sent in cli.seen.get("sent", ())][-1:],
+            deferred_tool_use=SimpleNamespace(id=calls[0], input={"questions": [COLOR]}) if waits else None,
+        )
+    return step
+
+
+async def test_claude_code_question_ends_the_turn_and_the_next_turn_answers_that_same_call(
+    monkeypatch: pytest.MonkeyPatch, cli: SimpleNamespace,
+) -> None:
+    messages: list[Any] = []
+    decisions: list[dict[str, Any]] = []
+    sdk = claude_sdk(monkeypatch, cli.seen, messages)
+    messages += [
+        sdk.AssistantMessage(content=[sdk.ToolUseBlock(id="toolu_1", name="AskUserQuestion", input={})]),
+        claude_question(cli, sdk, decisions, "toolu_1", "toolu_2", "toolu_3"),
+    ]
+
+    done = await runner.run_turn({**TURN, "harness": "claude_code"}, "http://relay", cli.steering)
+
+    options = cli.seen["options"]
+    # Claude Code offers its question tool only to a host it can ask, and plan mode comes with that.
+    assert options["hooks"]["PreToolUse"][0].matcher == "AskUserQuestion"
+    assert (await options["can_use_tool"]("Bash", {}, None)).message == "Nobody is here to approve this call."
+    assert options["disallowed_tools"] == ["EnterPlanMode", "ExitPlanMode"]
+    # Claude Code keeps one deferred call, so the others in the same reply are told to join the first.
+    assert decisions == [{"hookEventName": "PreToolUse", "permissionDecision": "defer"}, *[{
+        "hookEventName": "PreToolUse", "permissionDecision": "deny",
+        "permissionDecisionReason": "Ask all your questions in one AskUserQuestion call.",
+    }] * 2]
+    # The question is the form's to show, not a tool row.
+    assert cli.emitted == []
+    assert done == {
+        "failed": False, "text": "", "input_tokens": 0, "output_tokens": 0,
+        "question": {"id": "toolu_1", "questions": ASKED},
+    }
+
+    messages[:] = [
+        sdk.UserMessage(content=[sdk.ToolResultBlock(tool_use_id="toolu_1", content="Answered.", is_error=None)]),
+        claude_question(cli, sdk, decisions, "toolu_4"),
+    ]
+    cli.seen.pop("sent")
+    cli.seen["starting"] = claude_question(cli, sdk, decisions, "toolu_1")
+    answers = {"Which color?": "Blue"}
+    done = await runner.run_turn(
+        {**TURN, "harness": "claude_code", "prompt": "", "answers": answers}, "http://relay", cli.steering,
+    )
+
+    # The answer goes to the call Claude Code kept. A prompt beside it would start a second turn.
+    assert decisions[3] == {
+        "hookEventName": "PreToolUse", "permissionDecision": "allow",
+        "updatedInput": {"questions": [COLOR], "answers": answers},
+    }
+    assert "sent" not in cli.seen and cli.emitted == []
+    # The answer is for that one call: a question Claude Code asks next waits for the person again.
+    assert decisions[4]["permissionDecision"] == "defer" and done["question"]["id"] == "toolu_4"
+
+
+async def test_claude_code_question_it_did_not_defer_can_be_asked_again_on_its_own(
+    monkeypatch: pytest.MonkeyPatch, cli: SimpleNamespace,
+) -> None:
+    messages: list[Any] = []
+    decisions: list[dict[str, Any]] = []
+    sdk = claude_sdk(monkeypatch, cli.seen, messages)
+
+    async def beside_another_call() -> Any:
+        # The SDK documents that Claude Code does not defer a call made beside others and asks its host instead.
+        await claude_question(cli, sdk, decisions, "toolu_1")()
+        refused = await cli.seen["options"]["can_use_tool"]("AskUserQuestion", {}, None)
+        assert refused.message == "Ask the question on its own, with no other tool call beside it."
+        return await claude_question(cli, sdk, decisions, "toolu_2")()
+
+    messages += [beside_another_call]
+
+    done = await runner.run_turn({**TURN, "harness": "claude_code"}, "http://relay", cli.steering)
+
+    assert [decision["permissionDecision"] for decision in decisions] == ["defer", "defer"]
+    assert done["question"]["id"] == "toolu_2"
+
+
+async def test_claude_code_is_told_when_the_person_declined_to_answer(
+    monkeypatch: pytest.MonkeyPatch, cli: SimpleNamespace,
+) -> None:
+    messages: list[Any] = []
+    decisions: list[dict[str, Any]] = []
+    sdk = claude_sdk(monkeypatch, cli.seen, messages)
+    messages += [sdk.ResultMessage(is_error=False, result="Then gray.", errors=None, usage={}, user_message_uuids=None)]
+    cli.seen["starting"] = claude_question(cli, sdk, decisions, "toolu_1")
+
+    await runner.run_turn({**TURN, "harness": "claude_code", "prompt": "", "answers": {}}, "http://relay", cli.steering)
+
+    assert "sent" not in cli.seen and decisions == [{
+        "hookEventName": "PreToolUse", "permissionDecision": "deny",
+        "permissionDecisionReason": "The user declined to answer.",
+    }]
+
+
+async def test_answer_reaches_claude_code_as_a_message_where_it_kept_no_question(
+    monkeypatch: pytest.MonkeyPatch, cli: SimpleNamespace,
+) -> None:
+    messages: list[Any] = []
+    decisions: list[dict[str, Any]] = []
+    sdk = claude_sdk(monkeypatch, cli.seen, messages)
+    # A computer restored from before the question: Claude Code asks its host about nothing and waits for a prompt.
+    monkeypatch.setattr(runner, "ANSWER_WAIT", 0)
+    messages += [claude_question(cli, sdk, decisions, "toolu_2")]
+
+    done = await runner.run_turn(
+        {**TURN, "harness": "claude_code", "prompt": "", "answers": {"Which color?": "Blue"}}, "http://relay", cli.steering,
+    )
+
+    assert cli.seen["sent"][0]["message"]["content"] == (
+        'User has answered your questions: "Which color?"="Blue". You can now continue with the user\'s answers in mind.'
+    )
+    # The answer was for the lost question, not for one Claude Code asks now.
+    assert decisions[0]["permissionDecision"] == "defer" and done["question"]["id"] == "toolu_2"
+
+
+async def test_claude_code_question_nobody_answered_does_not_end_the_turn_of_the_next_message(
+    monkeypatch: pytest.MonkeyPatch, cli: SimpleNamespace,
+) -> None:
+    messages: list[Any] = []
+    decisions: list[dict[str, Any]] = []
+    sdk = claude_sdk(monkeypatch, cli.seen, messages)
+
+    async def left_over() -> Any:
+        # Claude Code asks about the old call as it starts, reports it deferred again, and then drops it.
+        result = await claude_question(cli, sdk, decisions, "toolu_old")()
+        result.user_message_uuids = None
+        return result
+
+    messages += [left_over, claude_question(cli, sdk, decisions, "toolu_new")]
+    monkeypatch.setitem(COLOR, "multiSelect", True)
+
+    done = await runner.run_turn({**TURN, "harness": "claude_code"}, "http://relay", cli.steering)
+
+    # The new question is the first of its own reply, so it is deferred and ends the turn.
+    assert [decision["permissionDecision"] for decision in decisions] == ["defer", "defer"]
+    assert done["question"] == {"id": "toolu_new", "questions": [{**ASKED[0], "multi_select": True}]}
 
 
 async def test_message_the_cli_does_not_take_is_reported_as_not_accepted(cli: SimpleNamespace) -> None:
@@ -473,11 +640,13 @@ def opencode_server(
         for sent in events:
             await asyncio.sleep(0)
             yield f"data: {json.dumps(sent)}\n\n".encode()
+        # The real server keeps the stream open, so a turn the runner has not ended by now never ends.
+        yield b"data: the turn did not end\n\n"
 
     def server(request: runner_httpx.Request) -> runner_httpx.Response:
         if request.method == "GET":
             return runner_httpx.Response(200, content=stream())
-        posted.append((request.url.path, json.loads(request.content)))
+        posted.append((request.url.path, json.loads(request.content or b"null")))
         return runner_httpx.Response(204)
 
     client = runner_httpx.AsyncClient
@@ -534,7 +703,9 @@ async def test_opencode_turn_runs_through_its_server_on_the_saved_session(
     assert config["model"] == "moyai/provider/model"
     assert config["provider"]["moyai"]["options"] == {"baseURL": BROKER + "/v1", "apiKey": "this-turns-key"}
     assert config["mcp"] == {"litellm_connecti": {"type": "remote", "url": MCP_SERVER}}
+    # Only the agent the person talks to may ask them a question. A subagent's would reach nobody.
     assert config["permission"] == {"*": "allow", "question": "deny"}
+    assert config["agent"] == {"build": {"permission": {"question": "allow"}}}
     # The message names its model: the saved chat may have last used another one.
     assert posted == [("/session/conversation-1/prompt_async", {
         "model": {"providerID": "moyai", "modelID": "provider/model"}, "parts": [{"type": "text", "text": "List."}],
@@ -573,6 +744,97 @@ async def test_opencode_turn_lasts_until_a_message_sent_while_it_wrote_its_answe
     assert [sent["parts"][0]["text"] for _, sent in posted] == ["List.", "Use tabs."]
     assert cli.emitted == [{"type": "steered", "id": "turn-2", "accepted": True}]
     assert done == {"failed": False, "text": "One file.\n\nTabs it is.", "input_tokens": 8, "output_tokens": 4}
+
+
+def opencode_question(request: str, message: str, **question: Any) -> dict[str, Any]:
+    return {"type": "question.asked", "properties": {
+        "id": request, "sessionID": "conversation-1", "tool": {"messageID": message, "callID": "call-9"},
+        "questions": [{**COLOR, "multiSelect": None, "multiple": False, **question}],
+    }}
+
+
+async def test_opencode_question_is_dismissed_to_end_the_turn_with_it(
+    monkeypatch: pytest.MonkeyPatch, cli: SimpleNamespace,
+) -> None:
+    def tool(status: str, **state: Any) -> dict[str, Any]:
+        return part("tool", "prt-3", callID="call-9", tool="question", state={"status": status, "input": {}, **state})
+
+    posted = opencode_server(monkeypatch, cli, [
+        said("msg-1", "user"),
+        said("msg-2", "assistant", tokens={}),
+        tool("running"),
+        opencode_question("que-1", "msg-2"),
+        # A second call in the same reply joins the first: the person gets one form.
+        opencode_question("que-2", "msg-2", header="Size", question="Which size?", multiple=True),
+        tool("error", error="The user dismissed this question"),
+        IDLE,
+    ])
+
+    done = await runner.run_turn({**TURN, "harness": "opencode"}, "http://relay", cli.steering)
+
+    # OpenCode holds a question in its server's memory, and the server ends with the turn.
+    assert [path for path, _ in posted[1:]] == ["/question/que-1/reject", "/question/que-2/reject"]
+    assert cli.emitted == []
+    assert done["question"] == {"id": "que-1", "questions": [
+        *ASKED, {**ASKED[0], "header": "Size", "question": "Which size?", "multi_select": True},
+    ]}
+
+
+
+@pytest.mark.parametrize(("answers", "message"), [
+    # The words OpenCode's own question tool answers with.
+    ({"Which color?": "Blue", "Which size?": "Small, Large"}, (
+        'User has answered your questions: "Which color?"="Blue", "Which size?"="Small, Large". '
+        "You can now continue with the user's answers in mind."
+    )),
+    ({}, "The user declined to answer."),
+])
+async def test_opencode_takes_the_answer_to_its_question_as_the_next_message(
+    monkeypatch: pytest.MonkeyPatch, cli: SimpleNamespace, answers: dict[str, str], message: str,
+) -> None:
+    posted = opencode_server(monkeypatch, cli, [said("msg-3", "user"), said("msg-4", "assistant", tokens={}), IDLE])
+
+    await runner.run_turn({**TURN, "harness": "opencode", "prompt": "", "answers": answers}, "http://relay", cli.steering)
+
+    assert [sent["parts"][0]["text"] for _, sent in posted] == [message]
+
+
+async def test_opencode_question_it_moved_on_from_does_not_end_the_turn_waiting(
+    monkeypatch: pytest.MonkeyPatch, cli: SimpleNamespace,
+) -> None:
+    opencode_server(monkeypatch, cli, [
+        said("msg-1", "user"),
+        said("msg-2", "assistant", tokens={}),
+        opencode_question("que-1", "msg-2"),
+        # The person's next message was already on its way, so OpenCode answers that instead.
+        said("msg-3", "user"),
+        said("msg-4", "assistant", tokens={}),
+        part("text", "prt-1", message="msg-4", text="Tabs it is."),
+        IDLE,
+    ])
+    cli.steering.put_nowait({"id": "turn-2", "steer": "Use tabs."})
+
+    done = await runner.run_turn({**TURN, "harness": "opencode"}, "http://relay", cli.steering)
+
+    assert done == {"failed": False, "text": "Tabs it is.", "input_tokens": 0, "output_tokens": 0}
+
+
+async def test_opencode_question_ends_the_turn_with_a_message_it_took_while_asking_left_for_the_answer(
+    monkeypatch: pytest.MonkeyPatch, cli: SimpleNamespace,
+) -> None:
+    opencode_server(monkeypatch, cli, [
+        said("msg-1", "user"),
+        said("msg-2", "assistant", tokens={}),
+        # OpenCode took the person's next message while it wrote the reply that asks, and leaves it unanswered.
+        said("msg-3", "user"),
+        opencode_question("que-1", "msg-2"),
+        IDLE,
+    ])
+    cli.steering.put_nowait({"id": "turn-2", "steer": "Use tabs."})
+
+    done = await runner.run_turn({**TURN, "harness": "opencode"}, "http://relay", cli.steering)
+
+    assert done["question"] == {"id": "que-1", "questions": ASKED}
 
 
 class Runner:
@@ -688,11 +950,13 @@ class Rig:
         self.command, self.options = command, options
         return self.process
 
-    async def run(self, uploads: list[InputImage] | None = None, grants: list[Grant] | None = None) -> Any:
-        prepared = PreparedTurn(
-            RunScope("session", "turn", "actor", "openai/test-model", grants=grants or []), "List the files.",
-            harness="codex", images=uploads or [],
-        )
+    async def run(
+        self, uploads: list[InputImage] | None = None, grants: list[Grant] | None = None, **turn: Any,
+    ) -> Any:
+        prepared = PreparedTurn(**{
+            "scope": RunScope("session", "turn", "actor", "openai/test-model", grants=grants or []),
+            "prompt": "List the files.", "harness": "codex", "images": uploads or [], **turn,
+        })
         return await ActivityEnvironment().run(harness_turn.harness_turn, prepared)
 
 
@@ -841,6 +1105,73 @@ async def test_cli_turn_sends_mcp_requests_through_the_persons_gateway_connectio
     assert [line for line in rig.process.lines if line.get("id") == 3] == [
         {"id": 3, "status": 502, "headers": {}}, {"id": 3, "data": ""}, {"id": 3, "end": True},
     ]
+
+
+def ended(text: str = "", **more: Any) -> dict[str, Any]:
+    return {"type": "done", "text": text, "stop_reason": "end_turn", "input_tokens": 1, "output_tokens": 1, **more}
+
+
+async def test_cli_question_leaves_the_chat_waiting_with_the_form_and_the_answer_goes_to_the_cli_next_turn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # As the CLI wrote them: the form trims a question, the CLI is answered under its own wording.
+    written = [{**ASKED[0], "question": "Which color? "}, {
+        **ASKED[0], "header": "Size", "question": "Which sizes?", "multi_select": True,
+    }]
+    rig = Rig(monkeypatch, [
+        {"type": "text", "delta": "One thing first."}, ended(question={"id": "toolu_1", "questions": written}),
+    ])
+
+    completed = await rig.run()
+
+    call, = ConversationTypeAdapter.validate_json(completed.conversation).deferred_tool_requests.calls
+    assert completed.deferred
+    assert (call.tool_name, call.tool_call_id, call.args) == ("ask_user_question", "toolu_1", {"questions": written})
+
+    def reply(chosen: Any) -> dict[str, Any]:
+        return {"calls": {"toolu_1": chosen}, "approvals": {}, "metadata": {}}
+
+    rig = Rig(monkeypatch, [ended("Blue it is.")])
+    answered = await rig.run(
+        prompt="", conversation=completed.conversation,
+        deferred_results=reply({"Color": ["Blue"], "Size": ["Small", "Large"]}),
+    )
+
+    assert rig.process.lines[0]["answers"] == {"Which color? ": "Blue", "Which sizes?": "Small, Large"}
+    # Answered, the question is no longer the chat's to show.
+    assert not answered.deferred and answered.output == "Blue it is."
+    assert ConversationTypeAdapter.validate_json(answered.conversation).deferred_tool_requests is None
+
+    rig = Rig(monkeypatch, [ended("Then I will pick.")])
+    await rig.run(prompt="", conversation=completed.conversation, deferred_results=reply("The user declined to answer."))
+
+    assert rig.process.lines[0]["answers"] == {}
+
+
+async def test_cli_question_the_form_cannot_show_is_asked_in_the_answer(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The form takes two to six choices.
+    lone = [{**ASKED[0], "options": ASKED[0]["options"][:1]}, {**ASKED[0], "header": "Size", "question": "Any size?"}]
+    rig = Rig(monkeypatch, [ended("Before I paint:", question={"id": "toolu_1", "questions": lone})])
+
+    completed = await rig.run()
+
+    assert not completed.deferred
+    assert ConversationTypeAdapter.validate_json(completed.conversation).deferred_tool_requests is None
+    assert completed.output == "Before I paint:\n\nWhich color?\n- Red: Warm\n\nAny size?\n- Red: Warm\n- Blue: Cool"
+
+
+async def test_cli_turn_after_a_question_nobody_answered_does_not_keep_the_question(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    left = ConversationTypeAdapter.dump_json(Conversation(deferred_tool_requests=DeferredToolRequests(calls=[
+        ToolCallPart("ask_user_question", {"questions": ASKED}, "toolu_1"),
+    ]))).decode()
+    rig = Rig(monkeypatch, [ended("Done.")])
+
+    completed = await rig.run(conversation=left)
+
+    assert "answers" not in rig.process.lines[0] and not completed.deferred
+    assert ConversationTypeAdapter.validate_json(completed.conversation).deferred_tool_requests is None
 
 
 async def test_cli_failure_fails_the_turn_instead_of_becoming_its_answer(monkeypatch: pytest.MonkeyPatch) -> None:

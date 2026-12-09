@@ -18,7 +18,7 @@ from typing import Any
 
 import httpx2 as httpx
 from pydantic import TypeAdapter
-from pydantic_ai import Conversation, ConversationTypeAdapter
+from pydantic_ai import Conversation, ConversationTypeAdapter, DeferredToolRequests
 from pydantic_ai.durable_exec.temporal import workflow_stream_event_handler
 from pydantic_ai.messages import (
     AgentStreamEvent,
@@ -37,6 +37,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import WorkspaceRef
+from pydantic_ai_harness.ask_user import AskUserRequest
 from pydantic_ai_harness.modal_sandbox import ModalSandboxBackend
 from pydantic_ai_harness.step_persistence import ContinuableSnapshot, StepEvent
 from temporalio import activity
@@ -53,6 +54,21 @@ from .steering import guidance_request, prepare_guidance
 
 RUNNER = ("/opt/moyai/harness/bin/python", "/opt/moyai/harness_runner.py")
 STDIN_CHUNK = 1024 * 1024  # Modal buffers at most 2 MiB between drains.
+
+
+def answered(pending: DeferredToolRequests | None, results: dict[str, Any]) -> dict[str, str]:
+    """The person's reply to the question a CLI turn ended on, by the question as the CLI wrote it.
+
+    Empty when they declined, which is what the CLI is then told.
+    """
+    reply: dict[str, str] = {}
+    for call in pending.calls if pending else ():
+        chosen = results["calls"].get(call.tool_call_id)
+        if isinstance(chosen, dict):
+            written = call.args_as_dict()["questions"]
+            for text, question in zip(written, AskUserRequest.from_tool_call(call).questions):
+                reply[text["question"]] = ", ".join(chosen[question.header])
+    return reply
 
 
 @activity.defn(name="moyai_harness_turn_v1")
@@ -72,6 +88,12 @@ async def harness_turn(prepared: PreparedTurn) -> CompletedTurn:
         )
     messages: list[ModelMessage] = [ModelRequest([UserPromptPart(prepared.prompt)], run_id=scope.turn_id)]
     done: dict[str, Any] = {}
+    conversation = (
+        ConversationTypeAdapter.validate_json(prepared.conversation) if prepared.conversation
+        else Conversation(conversation_id=scope.conversation_id)
+    )
+    # The question the last turn ended on. A turn that carries the person's reply hands it to the CLI.
+    pending, conversation.deferred_tool_requests = conversation.deferred_tool_requests, None
     async with heartbeating("Running the coding CLI."):
         sandbox = await ModalSandboxBackend(
             ref=TypeAdapter(WorkspaceRef | None).validate_python(prepared.workspace),
@@ -222,6 +244,7 @@ async def harness_turn(prepared: PreparedTurn) -> CompletedTurn:
                 f"{info.workflow_namespace}/{info.workflow_id}/{info.workflow_run_id}/{info.activity_id}/{info.attempt}",
                 f"{info.workflow_namespace}/{info.workflow_id}/{scope.root_run_id}/{info.activity_id}",
             ),
+            **({} if prepared.deferred_results is None else {"answers": answered(pending, prepared.deferred_results)}),
         )
         calls.add(asyncio.create_task(offer()))
         try:
@@ -237,13 +260,25 @@ async def harness_turn(prepared: PreparedTurn) -> CompletedTurn:
                 done.get("text") or "The coding CLI ended without an answer: " + (await process.stderr.read.aio())[-1000:],
                 type="MoyaiHarnessFailed", non_retryable=True,
             )
+    if question := done.get("question"):
+        # The CLI ended its turn to ask the person. The chat waits with the same form as the built-in agent's
+        # questions, and the answer starts the next turn.
+        call = ToolCallPart("ask_user_question", {"questions": question["questions"]}, question["id"])
+        try:
+            AskUserRequest.from_tool_call(call)
+        except ValueError:
+            # A question the form cannot show is asked in the answer, and the person's next message replies.
+            done["text"] = "\n\n".join(filter(None, [done["text"], *(
+                "\n".join([str(asked.get("question")), *(
+                    "- " + ": ".join(filter(None, [option.get("label"), option.get("description")]))
+                    for option in asked.get("options", ())
+                )]) for asked in question["questions"]
+            )]))
+        else:
+            conversation.deferred_tool_requests = DeferredToolRequests(calls=[call])
     if not isinstance(messages[-1].parts[-1], TextPart):
         messages.append(ModelResponse([TextPart(done["text"])], run_id=scope.turn_id))
     await steps.save_snapshot(ContinuableSnapshot(run_id=scope.turn_id, step_index=0, messages=messages))
-    conversation = (
-        ConversationTypeAdapter.validate_json(prepared.conversation) if prepared.conversation
-        else Conversation(conversation_id=scope.conversation_id)
-    )
     conversation.messages.extend(messages)
     conversation.usage.incr(RunUsage(
         input_tokens=done["input_tokens"], output_tokens=done["output_tokens"],
@@ -252,4 +287,5 @@ async def harness_turn(prepared: PreparedTurn) -> CompletedTurn:
     return CompletedTurn(
         scope=scope, conversation=ConversationTypeAdapter.dump_json(conversation).decode(),
         output=done["text"], workspace=reference, usage=asdict(conversation.usage),
+        deferred=conversation.deferred_tool_requests is not None,
     )
