@@ -12,7 +12,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { ApiError, csrfToken } from "../api"
 import { useWorkspaceFeatures } from "../workspace-features"
 import { updateWorkspaceFeature, type WorkspaceFeatures, getWorkspaceBillingPolicy, updateWorkspaceBillingPolicy, type BillingPolicyEdit } from "../generated/api"
-import { getGatewayDefaults, checkConnection, createConnection, listConnections, updateConnection, type ConnectionInputWritable, type ConnectionPolicy, type ConnectionView } from "../generated/api"
+import { getAuthConfig, getGatewayDefaults, checkConnection, createConnection, listConnections, updateConnection, type ConnectionInputWritable, type ConnectionPolicy, type ConnectionToolPreview, type ConnectionView } from "../generated/api"
 import { AnalyticsPage } from "../analytics/analytics"
 import { ProductAutomationsPage } from "../automations/product-automations"
 import { ResponsibilitiesPage } from "./responsibilities"
@@ -68,6 +68,7 @@ async function loadUsers(signal: AbortSignal): Promise<UserDirectory> {
 }
 type Connection = ConnectionView
 const loadConnections = async (signal: AbortSignal) => (await listConnections({ signal })).data
+const loadAuthConfig = async (signal: AbortSignal) => (await getAuthConfig({ signal })).data
 const connectionServices = [
   { value: "litellm", label: "LiteLLM Gateway" },
   { value: "mcp", label: "MCP server / gateway" },
@@ -689,18 +690,12 @@ function ProductSkillsPage({ user }: { user: SettingsUser }) {
   }}</LoadState>
 }
 
-const productProviders: Record<string, string> = { github: "GitHub", gitlab: "GitLab", slack: "Slack", linear: "Linear", notion: "Notion" }
-const providerSetupLinks: Record<string, string> = {
-  linear: "https://linear.app/settings/api/applications/new",
-  slack: "https://api.slack.com/apps",
-  notion: "https://www.notion.so/profile/integrations",
-}
+const productProviders: Record<string, string> = { github: "GitHub", gitlab: "GitLab", slack: "Slack" }
+const providerSetupLinks: Record<string, string> = { slack: "https://api.slack.com/apps" }
 const providerDescriptions: Record<string, string> = {
-  linear: "Find issues and keep your team's work up to date.",
   slack: "Connect your workspace's Slack app and shared search access.",
   github: "Work on the repositories you choose on GitHub.",
   gitlab: "Work on selected projects in your GitLab instance.",
-  notion: "Search and update pages shared with Moyai.",
 }
 export function productRedirect(value: string, origin: string): string {
   if (typeof value !== "string" || !value) throw new Error("The connection service did not return a destination.")
@@ -708,8 +703,8 @@ export function productRedirect(value: string, origin: string): string {
   if (url.username || url.password || /[\\\u0000-\u0020\u007f]/.test(value) || (url.protocol !== "https:" && url.origin !== origin)) throw new Error("The connection service returned an invalid destination.")
   return url.href
 }
-export function ProductConnectionRows({ connections, admin, onManage, onConnect, busy = false }: {
-  connections: OrganizationConnection[]; admin: boolean; busy?: boolean
+export function ProductConnectionRows({ connections, onManage, onConnect, busy = false }: {
+  connections: OrganizationConnection[]; busy?: boolean
   onManage: (connection: OrganizationConnection) => void; onConnect?: (connection: OrganizationConnection) => void
 }) {
   return <div className="ns-records">{connections.map(connection => <article className="ns-record" key={connection.id}><Link2 className="ns-record-icon" aria-hidden="true" />
@@ -717,15 +712,14 @@ export function ProductConnectionRows({ connections, admin, onManage, onConnect,
       <p>{connection.label || providerDescriptions[connection.id] || "No account connected"}</p>
       {connection.connected ? <><small>{connection.identity || "No provider identity"} · {connection.read_only ? "Read-only policy" : "Read and write policy"}</small>
         <small>{connection.check_status === "healthy" ? `Last checked ${dateTime(connection.checked_at)}` : connection.check_status === "needs_attention" ? "Connection needs attention" : "Not checked"}</small></>
-        : <small>{!admin ? "Ask a workspace administrator to connect this service." : connection.id === "gitlab" ? "Select the projects Moyai can use." : connection.oauth_configured ? "Review and approve access on the provider's website." : "One-time app setup required."}</small>}
+        : <small>{connection.id === "gitlab" ? "Select the projects Moyai can use." : connection.oauth_configured ? "Review and approve access on the provider's website." : "One-time app setup required."}</small>}
     </div><div className="ns-row-actions">
-      {admin && !connection.connected && onConnect && <Button size="sm" variant="outline" disabled={busy} onClick={() => onConnect(connection)}>Connect {productProviders[connection.id] || connection.id}<ArrowRight aria-hidden="true" /></Button>}
-      <Button size="sm" variant={admin && !connection.connected ? "ghost" : "outline"} disabled={busy} onClick={() => onManage(connection)}>{admin ? "Manage" : "View access"}<span className="visually-hidden"> for {productProviders[connection.id] || connection.id}</span></Button>
+      {!connection.connected && onConnect && <Button size="sm" variant="outline" disabled={busy} onClick={() => onConnect(connection)}>Connect {productProviders[connection.id] || connection.id}<ArrowRight aria-hidden="true" /></Button>}
+      <Button size="sm" variant={connection.connected ? "outline" : "ghost"} disabled={busy} onClick={() => onManage(connection)}>Manage<span className="visually-hidden"> for {productProviders[connection.id] || connection.id}</span></Button>
     </div>
   </article>)}</div>
 }
-function ProductConnectionsPage({ user, onStartPrivateChat }: { user: SettingsUser; onStartPrivateChat: () => void }) {
-  const { automations } = useWorkspaceFeatures()
+function OrganizationConnections() {
   const resource = useResource("/product/connections", signal => listOrganizationConnections({ signal }).then(({ data }) => data))
   const mutation = useMutation()
   const [search, setSearch] = useState(""), [filter, setFilter] = useState("all")
@@ -733,7 +727,6 @@ function ProductConnectionsPage({ user, onStartPrivateChat }: { user: SettingsUs
   const opener = useRef<HTMLElement | null>(null)
   const open = (connection: OrganizationConnection) => { opener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null; setSelected({ connection, mode: "manage" }) }
   const connect = (connection: OrganizationConnection) => {
-    if (user.role !== "admin") return
     opener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
     if (!connection.oauth_configured || connection.id === "gitlab" || (connection.id === "github" && !connection.app_registered)) {
       setSelected({ connection, mode: "connect" })
@@ -748,11 +741,7 @@ function ProductConnectionsPage({ user, onStartPrivateChat }: { user: SettingsUs
     }, () => { if (destination) window.location.assign(destination); else resource.refresh() })
   }
   const authorizationResult = new URLSearchParams(location.search).get("connection")
-  return <>
-    <PersonalConnections userId={user.id} individual={user.individual !== false}>
-      <ProductPersonalSlack key={user.id} embedded onStartPrivateChat={onStartPrivateChat} individual={user.individual !== false} />
-    </PersonalConnections>
-    <section aria-label="Organization connections">
+  return <section className="ns-mcp-connections" aria-label="Organization connections">
     <h2>Organization connections</h2>
     {mutation.error && <p className="ns-error" role="alert">{mutation.error}</p>}
     {authorizationResult === "cancelled" && <p className="ns-notice" role="status">Connection cancelled. You can try Connect again whenever you're ready.</p>}
@@ -761,13 +750,51 @@ function ProductConnectionsPage({ user, onStartPrivateChat }: { user: SettingsUs
       const rows = data.filter(row => contains(search, row.id, row.label, row.identity) && (filter === "all" || row.id === filter))
       return <><p className="ns-help">Connect a service, approve Moyai's access, and return here. These shared accounts are available to your workspace and are not included in your personal Dot’s automatic checks.</p>
         <Toolbar search={search} setSearch={setSearch} count={rows.length} resource={resource} filter={<Choice label="Connected service" value={filter} onChange={setFilter} options={[{ value: "all", label: "All services" }, ...Object.entries(productProviders).map(([value, label]) => ({ value, label }))]} />} />
-        {rows.length ? <ProductConnectionRows connections={rows} admin={user.role === "admin"} busy={mutation.busy} onManage={open} onConnect={connect} /> : <Empty filtered={Boolean(search) || filter !== "all"} noun="organization connections" onClear={() => { setSearch(""); setFilter("all") }} />}
-        {selected && <ProductConnectionDialog connection={selected.connection} mode={selected.mode} admin={user.role === "admin"} opener={opener}
+        {rows.length ? <ProductConnectionRows connections={rows} busy={mutation.busy} onManage={open} onConnect={connect} /> : <Empty filtered={Boolean(search) || filter !== "all"} noun="organization connections" onClear={() => { setSearch(""); setFilter("all") }} />}
+        {selected && <ProductConnectionDialog connection={selected.connection} mode={selected.mode} opener={opener}
           onMode={mode => setSelected(current => current ? { ...current, mode } : null)} onClose={() => setSelected(null)}
           onUpdated={() => { resource.refresh(); setSelected(null) }} />}
       </>
     }}</LoadState>
-    </section>
+  </section>
+}
+function ProductConnectionsPage({ user, onStartPrivateChat }: { user: SettingsUser; onStartPrivateChat: () => void }) {
+  return <><PersonalConnections userId={user.id} individual={user.individual !== false}>
+    <ProductPersonalSlack key={user.id} embedded onStartPrivateChat={onStartPrivateChat} individual={user.individual !== false} />
+  </PersonalConnections>{user.individual !== false && <GatewayServers user={user} />}</>
+}
+function GatewayServers({ user }: { user: SettingsUser }) {
+  const resource = useResource(`/connections:${user.id}`, loadConnections)
+  const gateways = resource.data?.filter(row => row.enabled && row.policy.gateway?.mcp) ?? []
+  if (resource.error) return <div className="ns-error" role="alert">Your MCP servers could not be loaded. <Button variant="outline" onClick={resource.refresh}>Retry</Button></div>
+  if (!gateways.length) return null
+  return <section className="ns-mcp-connections" aria-label="MCP servers">
+    <h2>MCP servers</h2>
+    <p className="ns-help">The MCP servers your LiteLLM Gateway gives you. Private chats can use their tools. Servers are added and removed on the gateway.</p>
+    {gateways.map(row => <GatewayServerRows key={row.id} connection={row} />)}
+  </section>
+}
+function GatewayServerRows({ connection }: { connection: Connection }) {
+  const resource = useConnectionCheck(connection)
+  if (resource.error) return <div className="ns-error" role="alert">The MCP servers from {connection.name} could not be loaded. <Button variant="outline" onClick={resource.refresh}>Retry</Button></div>
+  if (!resource.data) return <p role="status">Loading MCP servers…</p>
+  const servers = new Map<string, ConnectionToolPreview[]>()
+  for (const tool of resource.data.tools) { const server = tool.server || connection.name; servers.set(server, [...servers.get(server) ?? [], tool]) }
+  if (!servers.size) return <p className="ns-help">{connection.name} has no MCP tools for you yet.</p>
+  return <div className="ns-records">{[...servers].map(([server, tools]) => <article className="ns-record" key={server}><Link2 className="ns-record-icon" aria-hidden="true" />
+    <div className="ns-record-copy"><div className="ns-record-title"><h3>{server}</h3></div>
+      <details><summary>{count(tools.length)} {tools.length === 1 ? "tool" : "tools"}<span className="visually-hidden"> from {server}</span></summary><ToolList tools={tools} /></details>
+      {server !== connection.name && <small>From {connection.name}</small>}</div>
+  </article>)}</div>
+}
+function GatewayConnections({ user }: { user: SettingsUser }) {
+  const { automations } = useWorkspaceFeatures()
+  // Where people sign in through the gateway it is the workspace's one gateway and the one source of MCP servers:
+  // nothing is set up here, and Connections lists what it gives each person.
+  const auth = useResource("/auth/config", loadAuthConfig)
+  if (!auth.data) return <LoadState resource={auth}>{() => null}</LoadState>
+  if (auth.data.gateway_enabled) return null
+  return <>
     <section className="ns-mcp-connections" aria-label="LiteLLM gateways">
       <h2>LiteLLM gateways</h2>
       <p className="ns-help">Use your Gateway login in private chats, or connect a personal key for Skills Hub and MCP tools.</p>
@@ -780,8 +807,8 @@ function ProductConnectionsPage({ user, onStartPrivateChat }: { user: SettingsUs
     </section>
   </>
 }
-function ProductConnectionDialog({ connection, mode, admin, opener, onMode, onClose, onUpdated }: {
-  connection: OrganizationConnection; mode: "manage" | "connect" | "repositories"; admin: boolean
+function ProductConnectionDialog({ connection, mode, opener, onMode, onClose, onUpdated }: {
+  connection: OrganizationConnection; mode: "manage" | "connect" | "repositories"
   opener: React.MutableRefObject<HTMLElement | null>; onMode: (mode: "manage" | "connect" | "repositories") => void; onClose: () => void; onUpdated: () => void
 }) {
   const mutation = useMutation()
@@ -800,29 +827,29 @@ function ProductConnectionDialog({ connection, mode, admin, opener, onMode, onCl
         <details><summary>Selected projects ({connection.repositories?.length || 0})</summary><ul className="ns-supporting-files">{connection.repositories?.map(project => <li key={project.id}>{project.full_name} · #{project.id}</li>)}</ul></details>
       </div>}
       {connection.tools.length > 0 && <details><summary>Available actions</summary><ul className="ns-supporting-files">{connection.tools.map((tool, index) => <li key={tool.name || index}>{tool.name && <code>{tool.name} · </code>}{tool.description}</li>)}</ul></details>}
-      {admin ? <form onSubmit={event => { event.preventDefault(); void mutation.run(() => updateOrganizationConnectionPolicy({ path: { provider: connection.id }, body: { enabled, read_only: readOnly } }), onUpdated) }}>
+      <form onSubmit={event => { event.preventDefault(); void mutation.run(() => updateOrganizationConnectionPolicy({ path: { provider: connection.id }, body: { enabled, read_only: readOnly } }), onUpdated) }}>
         <div className="ns-fields"><label className="check-label"><Checkbox checked={enabled} disabled={mutation.busy} onCheckedChange={value => setEnabled(value === true)} />Available to organization sessions</label>
           <div className="ns-field"><label>Allowed actions<Choice label="Allowed connection actions" value={readOnly ? "read" : "write"} onChange={value => setReadOnly(value === "read")} disabled={mutation.busy} options={[{ value: "read", label: "Read only" }, { value: "write", label: "Read and write" }]} /></label></div>
           <p className="ns-field-hint">Pausing access or changing it to read only blocks new writes. Actions already sent cannot be recalled.</p></div>
         <div className="ns-dialog-actions"><Button type="submit" disabled={mutation.busy}>{mutation.busy ? "Saving…" : "Save access"}</Button></div>
-      </form> : <p>{connection.enabled ? "Available to sessions." : "Paused for organization sessions."} Ask an administrator to change this policy.</p>}
-      {admin && <div className="ns-row-actions">
+      </form>
+      <div className="ns-row-actions">
         <Button variant="outline" disabled={mutation.busy} onClick={() => onMode("connect")}>{connection.connected ? "Reconnect" : "Connect"} {name}</Button>
         {connection.connected && <Button variant="outline" disabled={mutation.busy} onClick={() => void mutation.run(() => checkOrganizationConnection({ path: { provider: connection.id } }), () => setNotice("The provider confirmed this connection."))}>Check connection</Button>}
         {connection.id === "github" && connection.connected && <Button variant="outline" disabled={mutation.busy} onClick={() => onMode("repositories")}>Choose repositories</Button>}
         {connection.id === "gitlab" && connection.connected && <Button variant="outline" disabled={mutation.busy} onClick={() => onMode("repositories")}>Choose projects</Button>}
         {connection.connected && <Button variant="ghost" disabled={mutation.busy} onClick={() => setDisconnect(true)}>Disconnect…</Button>}
-      </div>}
-      {disconnect && admin && <div className="ns-empty"><h3>Disconnect {name} for the organization?</h3><p>Future tasks cannot use this account. Actions already sent and provider credentials are not recalled.</p><div className="ns-dialog-actions">
+      </div>
+      {disconnect && <div className="ns-empty"><h3>Disconnect {name} for the organization?</h3><p>Future tasks cannot use this account. Actions already sent and provider credentials are not recalled.</p><div className="ns-dialog-actions">
         <Button autoFocus variant="outline" disabled={mutation.busy} onClick={() => setDisconnect(false)}>Cancel</Button>
         <Button variant="destructive" disabled={mutation.busy} onClick={() => void mutation.run(() => disconnectOrganizationConnection({ path: { provider: connection.id } }), onUpdated)}>Disconnect for everyone</Button>
       </div></div>}
     </>}
-    {mode === "connect" && admin && (connection.id === "gitlab"
+    {mode === "connect" && (connection.id === "gitlab"
       ? <ProductGitLabSetup key="connect-gitlab" connection={connection} mode="connect" onDone={onUpdated} onBack={() => onMode("manage")} onBusyChange={setNestedBusy} />
       : <ProductConnectionSetup connection={connection} onDone={onUpdated} onBack={() => onMode("manage")} onBusyChange={setNestedBusy} />)}
-    {mode === "repositories" && admin && connection.id === "github" && <ProductRepositorySelection onDone={onUpdated} onBack={() => onMode("manage")} onBusyChange={setNestedBusy} />}
-    {mode === "repositories" && admin && connection.id === "gitlab" && <ProductGitLabSetup key="projects-gitlab" connection={connection} mode="projects" onDone={onUpdated} onBack={() => onMode("manage")} onBusyChange={setNestedBusy} />}
+    {mode === "repositories" && connection.id === "github" && <ProductRepositorySelection onDone={onUpdated} onBack={() => onMode("manage")} onBusyChange={setNestedBusy} />}
+    {mode === "repositories" && connection.id === "gitlab" && <ProductGitLabSetup key="projects-gitlab" connection={connection} mode="projects" onDone={onUpdated} onBack={() => onMode("manage")} onBusyChange={setNestedBusy} />}
     <Button variant="outline" disabled={mutation.busy || nestedBusy} onClick={onClose}>Close</Button>
   </DialogContent></Dialog>
 }
@@ -1060,22 +1087,29 @@ export function connectionCheckError(error: unknown): string {
   return "Could not check this MCP connection. Verify the server URL and bearer token, then try again."
 }
 
-function ConnectionCheckDialog({ connection, onClose }: { connection: Connection; onClose: () => void }) {
-  const returnFocus = useRef<HTMLElement | null>(document.activeElement instanceof HTMLElement ? document.activeElement : null)
-  const resource = useResource(`/connections/${connection.id}/check:${connection.revision}`, async signal => {
+function useConnectionCheck(connection: Connection) {
+  return useResource(`/connections/${connection.id}/check:${connection.revision}`, async signal => {
     try { return (await checkConnection({ path: { connection_id: connection.id }, signal })).data }
     catch (error) {
       if (!signal.aborted && error instanceof ApiError && error.status === 403) window.dispatchEvent(new Event("moyai:access-changed"))
       throw new Error(connectionCheckError(error))
     }
   })
+}
+function ToolList({ tools, ...list }: { tools: ConnectionToolPreview[] } & React.ComponentProps<"ul">) {
+  return <ul className="ns-supporting-files" {...list}>{tools.map(tool => <li key={tool.name}><code>{tool.name}</code>{tool.description && <p>{tool.description}</p>}</li>)}</ul>
+}
+
+function ConnectionCheckDialog({ connection, onClose }: { connection: Connection; onClose: () => void }) {
+  const returnFocus = useRef<HTMLElement | null>(document.activeElement instanceof HTMLElement ? document.activeElement : null)
+  const resource = useConnectionCheck(connection)
   return <Dialog open onOpenChange={open => { if (!open) onClose() }}><DialogContent className="native-settings-dialog" onCloseAutoFocus={event => { event.preventDefault(); returnFocus.current?.focus() }}>
     <DialogHeader><DialogTitle>Check {connection.name}</DialogTitle><DialogDescription>Preview the tools available under this connection’s policy. Checking does not run any tools.</DialogDescription></DialogHeader>
     {resource.loading ? <p className="ns-muted" role="status">Checking connection…</p>
       : resource.error ? <p className="ns-error" role="alert">{resource.error}</p>
         : resource.data && <div className="ns-tool-preview">
           <p role="status">{count(resource.data.tool_count)} {resource.data.tool_count === 1 ? "tool" : "tools"} available</p>
-          {resource.data.tools.length ? <ul className="ns-supporting-files" tabIndex={0} aria-label="Available MCP tools">{resource.data.tools.map(tool => <li key={tool.name}><code>{tool.name}</code>{tool.description && <p>{tool.description}</p>}</li>)}</ul>
+          {resource.data.tools.length ? <ToolList tools={resource.data.tools} tabIndex={0} aria-label="Available MCP tools" />
             : <p className="ns-help">No tools are available under this connection’s policy. Review the server’s tools, read-only setting and allowed tools.</p>}
         </div>}
     <div className="ns-dialog-actions"><Button variant="outline" onClick={onClose}>Close</Button><Button disabled={resource.loading} onClick={resource.refresh}>{resource.error ? "Try again" : "Check again"}</Button></div>
@@ -1361,7 +1395,7 @@ export function SettingsPage({ user, page, onNavigate, onBack, onStartPrivateCha
                     : current === "connections" ? <ProductConnectionsPage user={user} onStartPrivateChat={onStartPrivateChat} />
                       : current === "personal-slack" ? <ProductPersonalSlack key={user.id} onStartPrivateChat={onStartPrivateChat} individual={user.individual !== false} />
                       : current === "secrets" ? <ProductSecretsPage user={user} />
-                        : current === "admin" ? <><WorkspaceFeatureSettings onFeatures={onFeatures} /><WorkspaceAdminPage /></>
+                        : current === "admin" ? <><WorkspaceFeatureSettings onFeatures={onFeatures} /><WorkspaceAdminPage /><OrganizationConnections /><GatewayConnections user={user} /></>
                         : current === "users" ? <UsersPage user={user} />
                           : current === "performance" || current === "usage" ? <AnalyticsPage kind={current} headingRef={heading} />
                             : <div className="ns-empty"><p>This settings page does not exist.</p><Button variant="outline" onClick={() => navigate("overview")}>Back to overview<ArrowRight /></Button></div>}

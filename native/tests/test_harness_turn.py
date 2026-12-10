@@ -9,7 +9,8 @@ import importlib.util
 import json
 import os
 import sys
-from collections.abc import AsyncIterator
+import tempfile
+from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Self
@@ -131,6 +132,17 @@ TURN = {
 MCP_SERVER = "http://relay/mcp/connection-1"
 
 
+@pytest.fixture(autouse=True)
+def repository_settings(monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+    """Where the runner keeps what it writes for a turn, and the two settings it gives the CLI's own commands."""
+    # The folder holds gh's socket, whose address must be short.
+    with tempfile.TemporaryDirectory(prefix="moyai-", dir="/tmp") as folder:
+        monkeypatch.setattr(runner, "STATE", Path(folder) / "cli-session")
+        for name in ("GIT_CONFIG_SYSTEM", "GH_CONFIG_DIR"):
+            monkeypatch.setenv(name, "")
+        yield Path(folder)
+
+
 @pytest.fixture
 def cli(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> SimpleNamespace:
     """The runner with its events captured and a conversation already saved by an earlier turn."""
@@ -198,8 +210,12 @@ async def test_claude_code_turn_runs_through_the_agent_sdk_on_the_saved_conversa
         }, user_message_uuids=[cli.seen["sent"][0]["uuid"]]),
     ]
 
-    done = await runner.run_turn({**TURN, "harness": "claude_code"}, "http://relay", cli.steering)
+    done = await runner.run_turn(
+        {**TURN, "harness": "claude_code", "git": {"https://github.com": "github"}}, "http://relay", cli.steering,
+    )
 
+    # The turn's git and gh settings are in place before the CLI runs a command.
+    assert "proxy = http://relay" in Path(os.environ["GIT_CONFIG_SYSTEM"]).read_text() and os.environ["GH_CONFIG_DIR"]
     options = cli.seen["options"]
     assert (options["resume"], options["model"], options["cwd"]) == ("conversation-1", "provider/model", "/workspace")
     # Claude Code's own system prompt, no approval prompts, and every model call to the broker with the turn's key.
@@ -346,6 +362,8 @@ async def test_codex_turn_runs_through_the_codex_sdk_on_the_saved_thread(
     done = await runner.run_turn({**TURN, "harness": "codex"}, "http://relay", cli.steering)
 
     settings = cli.seen["settings"]
+    # This chat has no GitHub connection, so gh is given no settings.
+    assert not os.environ["GH_CONFIG_DIR"]
     # A message sent while the turn runs goes to Codex's own steering.
     assert cli.seen["steered"] == "Use tabs." and cli.emitted.pop(0) == {"type": "steered", "id": "turn-2", "accepted": True}
     assert (cli.seen["resumed"], cli.seen["prompt"], cli.seen["closed"]) == ("conversation-1", "List.", True)
@@ -714,7 +732,7 @@ async def test_cli_turn_gives_the_cli_the_broker_and_its_key_and_saves_what_the_
     # The CLI is told where the broker is and given a key made for this turn and this activity, and nothing else.
     assert rig.process.lines == [{
         "harness": "codex", "model": "openai/test-model", "prompt": "List the files.", "workdir": "/workspace",
-        "mcp": [], "gateway": "https://moyai.test/broker/native",
+        "mcp": [], "git": {}, "gateway": "https://moyai.test/broker/native",
         "key": "key for turn of session: default/test/test-run/test/1 default/test/turn/test",
     }]
     assert rig.process.closed
@@ -841,6 +859,20 @@ async def test_cli_turn_sends_mcp_requests_through_the_persons_gateway_connectio
     assert [line for line in rig.process.lines if line.get("id") == 3] == [
         {"id": 3, "status": 502, "headers": {}}, {"id": 3, "data": ""}, {"id": 3, "end": True},
     ]
+
+
+async def test_cli_turn_names_the_hosts_of_the_chats_repository_connections(monkeypatch: pytest.MonkeyPatch) -> None:
+    rig = Rig(monkeypatch, [
+        {"type": "done", "text": "Done.", "stop_reason": "end_turn", "input_tokens": 1, "output_tokens": 1},
+    ])
+    await rig.run(grants=[
+        Grant("one", "github", 1, "", policy={"product": {"repository_id": 1}}),
+        Grant("two", "gitlab", 1, "", policy={"product": {"repository_id": 2, "base_url": "https://gitlab.example.test"}}),
+        Grant("slack", "slack", 1, "", policy={"product": {"access": "organization"}}),
+        Grant("signed-in", "github", 1, "", policy={"oauth": True}),
+    ])
+    # Hosts only: which repositories a connection covers, and its credential, stay with the broker.
+    assert rig.process.lines[0]["git"] == {"https://github.com": "github", "https://gitlab.example.test": "gitlab"}
 
 
 async def test_cli_failure_fails_the_turn_instead_of_becoming_its_answer(monkeypatch: pytest.MonkeyPatch) -> None:

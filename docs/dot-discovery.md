@@ -66,9 +66,7 @@ Provider pagination, next-page cursors and incomplete-result signals also make
 a scan partial, as do failed, denied, interrupted or unrecognized tool results.
 Unsupported rows inside a nonempty collection also make it partial; silently
 dropped rows cannot turn a malformed response into a successful empty scan.
-Native Notion records retain their own page properties or block text alongside
-`last_edited_time`; child text is not borrowed as evidence for a parent. Native
-Slack search, channel and thread reads use the same channel/message identity.
+Native Slack search, channel and thread reads use the same channel/message identity.
 Their returned `revision` fingerprints the observed message text, because a
 message's `ts` is not a last-modified timestamp. Each reply has its own identity;
 optional metadata differences do not revise an unchanged root. Slack permalinks remain

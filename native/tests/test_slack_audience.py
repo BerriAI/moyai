@@ -505,7 +505,7 @@ async def test_rejected_refresh_token_explains_connection_recovery_without_expos
     with pytest.raises(HTTPException) as error:
         await product.database.messages(product.actor, product.session_id)
     assert error.value.status_code == 503
-    assert 'reconnect Slack' in error.value.detail and 'Settings → Connections' in error.value.detail
+    assert 'reconnect Slack' in error.value.detail and 'Settings → Admin settings' in error.value.detail
     assert 'private-provider-body' not in error.value.detail
 
 

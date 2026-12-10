@@ -19,21 +19,15 @@ from moyai.product_connections import ProductConnections
 async def oauth(runtime, monkeypatch, tmp_path):
     runtime.settings.public_url = "https://moyai.test"
     exchanges = []
-    settings = settings_for(tmp_path, public_url="https://moyai.test", linear_client_id="moyai-client",
-                            linear_client_secret="shared-app-secret", notion_client_id="notion-client",
-                            notion_client_secret="shared-notion-secret", github_oauth_client_id="personal-github",
+    settings = settings_for(tmp_path, public_url="https://moyai.test", github_oauth_client_id="personal-github",
                             github_oauth_client_secret="personal-github-secret")
     store = Store(settings.data_dir, settings.agent_model)
     service = ProductConnections(SimpleNamespace(store_proxy=store, security=ProductSecurity(settings), settings=settings), runtime.database)
     service.connectors.github.save_app({"client_id": "github-client", "client_secret": "shared-github-secret"})
 
     async def request(self, method, url, **kwargs):
-        if "token" in url or "access_token" in url:
-            return {"access_token": "private-provider-token", "refresh_token": "private-refresh-token",
-                    "expires_in": 3600, "scope": "repo,read:org"}
-        if "linear" in url:
-            return {"data": {"viewer": {"organization": {"name": "Test workspace"}}}}
-        return {"bot": {"workspace_name": "Test workspace"}}
+        return {"access_token": "private-provider-token", "refresh_token": "private-refresh-token",
+                "expires_in": 3600, "scope": "repo,read:org"}
 
     async def github_request(self, method, path, **kwargs):
         assert path == "/user"
@@ -62,13 +56,13 @@ async def oauth(runtime, monkeypatch, tmp_path):
     store.close()
 
 
-async def begin(client, provider="linear"):
+async def begin(client, provider="github"):
     response = await client.post(f"/api/personal-connections/{provider}/oauth")
     assert response.status_code == 200, response.text
     return parse_qs(urlsplit(response.json()["url"]).query)
 
 
-async def finish(client, params, provider="linear", **extra):
+async def finish(client, params, provider="github", **extra):
     return await client.get(f"/oauth/personal/{provider}/complete", params={
         "state": params["state"][0], "code": "approved-code", **extra,
     })

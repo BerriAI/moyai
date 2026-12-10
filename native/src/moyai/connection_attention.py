@@ -122,7 +122,7 @@ async def view(
     reason: AttentionReason | None = None
     if shared or (reference is not None and not personal_slack):
         reason = "shared_account"
-    elif service is None or not await feature_enabled(db, "automations"):
+    elif service is None or database.dots.off or not await feature_enabled(db, "automations"):
         reason = "automation_unavailable"
     elif not enabled:
         reason = "disconnected"

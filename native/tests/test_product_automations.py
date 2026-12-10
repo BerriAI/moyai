@@ -701,19 +701,19 @@ async def test_automation_captures_real_canonical_connection_ids_and_never_resel
 ):
     ctx = automations
     connections = canonical_connections
-    await save_connection(ctx, "linear")
-    row, binding = await activate(ctx, plugins=["linear"])
+    await save_connection(ctx, "slack")
+    row, binding = await activate(ctx, plugins=["slack"])
     first = await occurrence(ctx, row, binding)
     assert first["status"] == "admitted"
     async with ctx.product.database.sessions() as db:
         original = json.loads((await db.get(Turn, first["turn_id"])).connections)
     async with ctx.product.database.sessions() as db:
         grants = await connections.resolve_grants(ctx.grant.user_id, original, shared_session=True, surface="automation", db=db)
-    assert len(grants) == 1 and grants[0].kind == "linear" and grants[0].credential == ""
-    await save_connection(ctx, "linear", access_token="rotated-synthetic-token")
+    assert len(grants) == 1 and grants[0].kind == "slack" and grants[0].credential == ""
+    await save_connection(ctx, "slack", access_token="rotated-synthetic-token")
     assert (await occurrence(ctx, row, binding))["status"] == "blocked"
     enabled = await ctx.service.mutate(
-        ctx.grant, "enable", row["id"], Mutation(revision=2, request_key="reauthorize-linear"),
+        ctx.grant, "enable", row["id"], Mutation(revision=2, request_key="reauthorize-slack"),
     )
     await ctx.service.reconcile(row["id"])
     async with ctx.product.database.sessions() as db:

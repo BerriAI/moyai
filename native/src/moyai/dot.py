@@ -32,6 +32,11 @@ class Dots:
         from .dot_discovery import Discovery
         self.discovery = Discovery(database)
 
+    @property
+    def off(self) -> bool:
+        """For now Your Dot is off where people sign in through the LiteLLM Gateway: it is not offered and its checks do not run."""
+        return self.database.product_identity.settings.gateway_only()
+
     async def grants(self, db: AsyncSession, owner: str, ids: list[str], *, lock: bool = False) -> list[Grant]:
         """Require explicit personal read-tool policy in addition to provider hints."""
         from .connection_attention import provider_enabled, slack_consent
@@ -131,6 +136,8 @@ class Dots:
             return session.id if session and not session.deleted else None
 
     async def open(self, actor: User) -> str:
+        if self.off:
+            return ""
         async with self.database._admission_session(None) as db:
             grant = await self.database._actor_product_grant(db, actor)
             if not await individual(self.database, db, actor, grant=grant):

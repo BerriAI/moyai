@@ -9,7 +9,7 @@ from .contracts import Grant
 
 __all__ = ["AttentionReason", "ConnectionAttentionView"]
 
-PERSONAL_OAUTH_KINDS = frozenset({"github", "linear", "notion", "gmail", "google_calendar"})
+PERSONAL_OAUTH_KINDS = frozenset({"github", "gmail", "google_calendar"})
 
 
 class ConnectionAttentionEdit(BaseModel):
@@ -50,7 +50,7 @@ def declared_reads(kind: str, policy: ConnectionPolicy) -> frozenset[str] | None
     if personal_slack:
         # "me" and as_bot reads require organization authority, never personal consent.
         return frozenset({"search", "channel", "thread"})
-    if policy.oauth and kind in PERSONAL_OAUTH_KINDS:
+    if policy.oauth:
         # This module is passed through from the worker. Load schemas at module
         # import, before workflow hooks/validators can trigger SDK initialization.
         return frozenset(

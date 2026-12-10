@@ -47,7 +47,7 @@ def provider_failure(error: Exception) -> bool:
     if code == "invalid_refresh_token":
         raise HTTPException(
             503, "The Slack bot connection could not be renewed. An administrator must reconnect Slack "
-            "in Settings → Connections.",
+            "in Settings → Admin settings.",
         ) from None
     raise HTTPException(
         503, "Slack access could not be verified right now. Try again shortly.",

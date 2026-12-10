@@ -2,11 +2,17 @@
 
 With **Login via LiteLLM Gateway**, the Gateway asks which team to use when you belong to several. Moyai connects that team automatically in private web chats, with the MCP tools, skills, and A2A agents the Gateway already grants you and that team. Search for an MCP tool by name, choose a skill in the `/` picker, or ask Moyai to list or message an A2A agent. Moyai asks for approval before calling a delegated MCP tool, sending an agent a message, or uploading a new skill. The Gateway decides whether an upload is published or submitted for review. The Gateway checks resource access when you use it, including changes made after sign-in. Signing out ends the connection. Sign in again to select another team.
 
-A personal virtual key also supports the following setup.
+**Settings > Connections** lists the MCP servers your gateway connection gives you, with each server's tools. The list is read only, for administrators too. That Gateway is the workspace's only one and the only source of MCP servers: nobody connects another gateway or an MCP server by address, and nothing is changed in Settings. Add or remove an MCP server on the Gateway.
+
+A gateway connected by key or an MCP server connected by address before the deployment turned Gateway sign-in on is set aside while sign-in is on: it is not listed and no chat, automation or bot can use it. Nothing is deleted, and a deployment that turns Gateway sign-in off has them back.
+
+For now **Your Dot** is off in a deployment with Gateway sign-in: the app does not offer it and its checks do not run. See [Your Dot](personal-dot.md).
+
+In a deployment without Gateway sign-in, a personal virtual key supports the following setup.
 
 ## Personal virtual key
 
-Connect a LiteLLM gateway in Settings > Connections using your personal virtual key. Moyai prefills the gateway URL from the deployment's inference configuration when available. Model selection and inference continue to use the deployment's configured models and key
+An administrator connects a LiteLLM gateway in Settings > Admin settings using their personal virtual key. Moyai prefills the gateway URL from the deployment's inference configuration when available. Model selection and inference continue to use the deployment's configured models and key
 
 The connection belongs to the signed-in user and is available in private web chats. A gateway connection cannot be shared with the workspace. The key must have access to the requested MCP servers and Skills Hub resources; uploads also require a writable user identity in LiteLLM. Downstream MCP services may require separate account authorization in the gateway
 

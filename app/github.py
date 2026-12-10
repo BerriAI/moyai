@@ -265,7 +265,7 @@ class GitHub(GitHubCoding, GitHubCI, GitHubWriteAccess, GitHubRepositories):
     def app_jwt(self, config=None):
         config = config or self.app_config()
         if not config.get('pem') or not config.get('id'):
-            raise ConnectorError('Register the organization GitHub App in Connections first.')
+            raise ConnectorError('Register the organization GitHub App in Admin settings first.')
         try:
             return jwt.encode({'iat': int(time.time()) - 60, 'exp': int(time.time()) + 540, 'iss': str(config['id'])},
                               config['pem'], algorithm='RS256')
