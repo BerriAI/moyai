@@ -106,7 +106,7 @@ async def teams(admitted_product, monkeypatch):
     view = await database.bot_teams.configure(product.actor, bot.id, BotTeamsConfigure(
         revision=bot.revision, app_id=APP, client_secret="synthetic", tenant_id=APP,
     ))
-    assert view.app_id == APP and view.tenant_id == TENANT
+    assert view.app_id == APP and view.tenant_id == view.app_tenant_id == TENANT
     assert view.messaging_url == f"https://moyai.example.test/hooks/bots/{bot.id}/teams"
     monkeypatch.setattr(database.bot_teams, "adapter", lambda app: channel)
     yield SimpleNamespace(
@@ -320,9 +320,12 @@ async def test_a_message_authenticated_before_the_application_was_replaced_is_no
     assert replaced.value.status_code == 404 and await rows(teams) == []
 
 
-async def test_the_bot_is_in_the_tenant_its_people_sign_in_with_whichever_was_given_with_it(teams):
+async def test_the_bot_is_in_the_tenant_its_people_sign_in_with_and_keeps_it_when_the_setting_goes(teams):
     async with teams.database.sessions() as db:
         app = await db.get(BotTeamsApp, teams.bot_id)
+    assert type(teams.service).adapter(teams.service, app)._tenant_id == TENANT  # Not the one given with it.
+    teams.product.adapter.settings = teams.product.adapter.settings.model_copy(update={"entra_tenant_id": ""})
+    teams.service.adapters.clear()
     assert type(teams.service).adapter(teams.service, app)._tenant_id == TENANT
 
 

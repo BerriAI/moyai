@@ -8982,6 +8982,17 @@
             ],
             "title": "App Id"
           },
+          "app_tenant_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "App Tenant Id"
+          },
           "bot_id": {
             "title": "Bot Id",
             "type": "string"
@@ -9028,6 +9039,7 @@
           "setup_available",
           "app_id",
           "tenant_id",
+          "app_tenant_id",
           "messaging_url"
         ],
         "title": "BotTeamsView",

@@ -98,6 +98,7 @@ class BotTeamsView(BotOutput):
     setup_available: bool
     app_id: str | None
     tenant_id: str | None
+    app_tenant_id: str | None
     messaging_url: str | None
 
 
@@ -156,6 +157,7 @@ class BotTeams:
             bot_id=bot.id, revision=bot.revision, can_configure=actor.id == bot.owner_id,
             setup_available=url is not None, app_id=app.app_id if app else None,
             tenant_id=self.tenant({}) if url else None,
+            app_tenant_id=self.tenant(json.loads(self.database.security.unseal(app.credentials))) if app else None,
             messaging_url=origin(url) + app_path(url, f"/hooks/bots/{bot.id}/teams") if url else None,
         )
 
@@ -168,7 +170,8 @@ class BotTeams:
         if isinstance(body, BotTeamsConfigure):
             if self.public_url() is None:
                 raise HTTPException(409, "Teams needs this deployment's public HTTPS URL, and Microsoft sign-in unless LiteLLM Gateway signs everyone in.")
-            if not self.tenant({"tenant_id": body.tenant_id}):
+            tenant = self.tenant({"tenant_id": body.tenant_id})
+            if not tenant:
                 raise HTTPException(422, "Give the directory (tenant) ID of the bot's Microsoft application.")
         try:
             async with self.database.sessions.begin() as db:
@@ -184,7 +187,7 @@ class BotTeams:
                 app = None
                 if isinstance(body, BotTeamsConfigure):
                     app = BotTeamsApp(bot_id=bot.id, app_id=body.app_id, credentials=self.database.security.seal({
-                        "client_secret": body.client_secret.get_secret_value(), "tenant_id": body.tenant_id,
+                        "client_secret": body.client_secret.get_secret_value(), "tenant_id": tenant,  # Kept if the setting goes.
                     }))
                     db.add(app)
                 self.database.bots._change(

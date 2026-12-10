@@ -112,9 +112,8 @@ Turning this on for an installation that signed people in another way is a fresh
 each person gets a new account for their gateway user. The accounts the earlier sign-in
 made are kept but are no longer accounts here. Nobody can sign in to them, the work
 scheduled under them stops, and they are not listed under **Settings > Users** or
-offered when sharing a chat. Microsoft Teams stops, because a Teams sender is recognised
-by their Microsoft sign-in account. A Slack sender is answered again once they sign in
-from the bot's link, as their new account: what they did from Slack through their
+offered when sharing a chat. A Slack or Microsoft Teams sender is answered again once they
+sign in from the bot's link, as their new account: what they did from Slack through their
 earlier account (personal memory, GitHub sign-in) does not come back. Turning it off
 again brings the accounts back; an automation that came due in between stays paused
 until its owner turns it on again.

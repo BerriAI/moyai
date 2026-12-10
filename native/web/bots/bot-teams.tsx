@@ -29,7 +29,7 @@ export function BotTeamsPage({ bot, onChanged, onAccessLost }: {
         <li>Download the Teams app and upload it in Teams under <strong>Apps</strong>, <strong>Manage your apps</strong>, <strong>Upload an app</strong>. Add it to a team or chat to @mention it there.</li></ol>
       <label>Messaging endpoint<Input readOnly value={teams.messaging_url || ""} onFocus={e => e.target.select()} /></label>
     </div>}
-    {teams.app_id && <div className="bot-slack-events"><div><h2>Connected</h2><p>Application {teams.app_id}</p></div>
+    {teams.app_id && <div className="bot-slack-events"><div><h2>Connected</h2><p>Application {teams.app_id}{teams.app_tenant_id && ` in tenant ${teams.app_tenant_id}`}</p></div>
       <Button variant="outline" asChild><a href={appPath(`/api/bots/${bot.id}/teams/package`)} download>Download Teams app</a></Button>
       {teams.can_configure && <Dialog open={confirming} onOpenChange={setConfirming}>
         <DialogTrigger asChild><Button variant="outline">Disconnect</Button></DialogTrigger>

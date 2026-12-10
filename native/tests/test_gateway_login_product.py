@@ -1160,11 +1160,14 @@ async def test_a_teams_sender_signs_in_once_from_the_bots_link_and_is_then_that_
         unnamed = await alice.put(f"/api/bots/{bot['id']}/teams", json=application)
         assert (unnamed.status_code, unnamed.json()["detail"]) == (422, "Give the directory (tenant) ID of the bot's Microsoft application.")
         assert (await alice.put(f"/api/bots/{bot['id']}/teams", json=application | {"tenant_id": "contoso"})).status_code == 422
-        settings.moyai_gateway_login = False
-        assert teams.public_url() is None
-        settings.moyai_gateway_login = True
+        for name, value in (("moyai_gateway_login", False), ("cloudflare_access_login", True)):
+            with monkeypatch.context() as another_sign_in:
+                another_sign_in.setattr(settings, name, value)
+                assert teams.public_url() is None
         connected = await alice.put(f"/api/bots/{bot['id']}/teams", json=application | {"tenant_id": TENANT})
-        assert connected.status_code == 200 and connected.json()["tenant_id"] is None, connected.text
+        assert connected.status_code == 200, connected.text
+        assert (connected.json()["tenant_id"], connected.json()["app_tenant_id"]) == (None, TENANT)
+        assert (await alice.get(f"/api/bots/{bot['id']}/teams/package")).status_code == 200
         async with database.sessions() as db:
             assert type(teams).adapter(teams, await db.get(BotTeamsApp, bot["id"]))._tenant_id == TENANT
 

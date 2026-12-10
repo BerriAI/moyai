@@ -4998,6 +4998,10 @@ export type BotTeamsView = {
      */
     app_id: string | null;
     /**
+     * App Tenant Id
+     */
+    app_tenant_id: string | null;
+    /**
      * Bot Id
      */
     bot_id: string;
