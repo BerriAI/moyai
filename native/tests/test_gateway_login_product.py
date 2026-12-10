@@ -1336,8 +1336,7 @@ async def test_a_bots_own_slack_app_sends_the_sign_in_link_and_then_answers_that
         alice.headers["X-CSRF-Token"] = (await alice.get("/api/me")).json()["csrf"]
         bot = (await alice.post("/api/bots", json={"request_key": "slack", "name": "Release helper"})).json()["bot"]
         app = (await alice.put(f"/api/bots/{bot['id']}/slack/app", json={
-            "revision": bot["revision"], "app_id": "ATEST001", "client_id": "123.456", "client_secret": "synthetic",
-            "signing_secret": "synthetic-signing-secret",
+            "revision": bot["revision"], "app_id": "ATEST001", "client_id": "123.456", "client_secret": "synthetic", "signing_secret": "synthetic-signing-secret",
         })).json()
         start = (await alice.post(f"/api/bots/{bot['id']}/slack/oauth", json={"revision": app["revision"]})).json()["url"]
         done = {"state": parse_qs(urlsplit(start).query)["state"][0], "code": "synthetic-code"}
@@ -1357,15 +1356,18 @@ async def test_a_bots_own_slack_app_sends_the_sign_in_link_and_then_answers_that
         assert await slack_message() == [] and await turns() == [ACCOUNT] * 3
         assert "is now you in Moyai" in await sign_in_from(bob, gateway, bobs, "bob") and await slack_message("UBOB0001") == [] and await turns() == [ACCOUNT] * 3  # Signing in does not share a bot.
         alice.headers["X-CSRF-Token"] = (await alice.get("/api/me")).json()["csrf"]
+        revision = (await alice.get(f"/api/bots/{bot['id']}/sharing")).json()["revision"]
+        assert (await alice.put(f"/api/bots/{bot['id']}/members", json={"revision": revision, "username": "bob", "acknowledge_history": True, "permissions": {"can_use": True}})).status_code == 200
+        await credential_runs_out(runtime, BOBS_ACCOUNT)  # A sign-in the gateway has since refused does not count, though the bot is now shared.
+        gateway.refuse_token = True
+        (again,) = await slack_message("UBOB0001")
+        gateway.refuse_token = False
+        async with database.sessions.begin() as db:  # A message still waiting ten minutes after it was sent is never answered, however its sender signs in.
+            await db.execute(update(BotSlackInboxSchedule).values(next_attempt="2000"))
+        assert "Send Moyai your message again" in await sign_in_from(bob, gateway, again, "bob") and await slack_message("") == [] and await turns() == [ACCOUNT] * 3
+        assert await slack_message("UBOB0001") == [] and await turns() == [ACCOUNT] * 3 + [BOBS_ACCOUNT]  # Their next one is.
         assert (await alice.post("/api/logout")).status_code == 200  # Signing out of Moyai ends it.
         async with database.sessions() as db:
             taken, sent = await db.scalar(select(SlackInbox.id).where(SlackInbox.status == "bot_admitted")), len(slack_sdk.calls)
         await slack.profiles.refresh(taken)  # A message that was already taken up is shown no link.
-        (again,) = await slack_message()
-        async with database.sessions.begin() as db:  # A message still waiting ten minutes after it was sent is never answered, however its sender signs in.
-            await db.execute(update(BotSlackInboxSchedule).values(next_attempt="2000"))
-        assert len(slack_sdk.calls) == sent + 1 and "Send Moyai your message again" in await sign_in_from(alice, gateway, again, "alice")
-        assert await slack_message("") == [] and await turns() == [ACCOUNT] * 3
-        await credential_runs_out(runtime, BOBS_ACCOUNT)  # A sign-in the gateway has since refused does not count either.
-        gateway.refuse_token = True
-        assert len(await slack_message("UBOB0001")) == 1
+        assert len(await slack_message()) == 1 and len(slack_sdk.calls) == sent + 1

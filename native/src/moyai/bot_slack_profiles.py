@@ -134,12 +134,14 @@ class BotSlackProfiles:
             await db.execute(update(BotSlackInboxSchedule).where(BotSlackInboxSchedule.inbox_id == inbox_id).values(
                 next_attempt=datetime.fromtimestamp(until, UTC).isoformat(),
             ))
-        # The link works only while the sender's latest audit row is the one it was made after. A sign-in that moved
-        # the row while this message was being read found nothing of it held, so the message is brought back here.
+        # The link works only while the sender's latest audit row is the one it was made after. A sign-in or sign-out
+        # that moved the row while this message was being read found nothing of it held, and the link just sent is
+        # dead. So the message is brought back here and read again: taken up, or shown a link that works.
         async with self.database.sessions() as db:
             moved = audit != await db.scalar(latest, {"id": sender_id})
         if moved:
             await self.release(sender_id)
+            await self.sign_in(inbox_id, saved, message)
 
     async def release(self, sender_id: str) -> int:
         """Bring back now the inputs held for this sender's sign-in whose wait is not over. The answer is how many."""
