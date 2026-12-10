@@ -53,7 +53,7 @@ def save_if_unchanged(store, security, provider, credentials, label, expected, *
                    AND session_id=? AND expires>? RETURNING state_hash""",
                 (state, provider, session, time.time()),
             ).fetchone():
-                raise ConnectorError("The connection request changed. Start again from Connections.",
+                raise ConnectorError("The connection request changed. Start again from Admin settings.",
                                      dispatched=False)
         if expected is None:
             changed = conn.execute(
@@ -66,7 +66,7 @@ def save_if_unchanged(store, security, provider, credentials, label, expected, *
                 (encrypted, label, now(), provider, expected),
             ).rowcount
         if not changed:
-            raise ConnectorError("The connection changed. Start again from Connections.", dispatched=False)
+            raise ConnectorError("The connection changed. Start again from Admin settings.", dispatched=False)
         team = ((credentials.get('bot') or {}).get('team') or {}).get('id') if provider == 'slack' else None
         if isinstance(team, str) and re.fullmatch(r'T[A-Z0-9]{7,30}', team):
             # Reconnect repairs the connection, not the sender's identity.

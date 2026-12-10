@@ -11,8 +11,6 @@ import {
 } from "../generated/api"
 
 const descriptions: Record<PersonalOAuthView["provider"], string> = {
-  linear: "Work with your issues, projects, and teams.",
-  notion: "Find and update the pages you authorize.",
   github: "Read commits, work with issues, and open pull requests as your GitHub account.",
   google_calendar: "Let Moyai read your calendars and help you prepare for upcoming meetings.",
   gmail: "Let Moyai read your email and suggest replies or follow-ups.",

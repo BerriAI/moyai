@@ -232,7 +232,7 @@ def complete_install(identity: dict, receipt_path: Path) -> None:
     run(["sh", "moyai.sh", "check"], cwd=APP)
     write_private(receipt_path, json.dumps(identity, indent=2) + "\n")
     (APP / "aws-installation-pending.json").unlink(missing_ok=True)
-    print("Moyai is ready at " + identity["url"] + "; complete Slack OAuth in Connections.")
+    print("Moyai is ready at " + identity["url"] + "; complete Slack OAuth in Admin settings.")
 
 
 def main() -> None:

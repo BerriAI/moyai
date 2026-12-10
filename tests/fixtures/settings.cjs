@@ -19,9 +19,9 @@ const gatewayConnection = (patch={}) => mcpConnection({
 });
 function defaults() {
   return {
-    requests: [], individual: true, role:'admin', userId:'viewer', connections:[],
-    personalApps: [['linear','Linear'],['notion','Notion'],['github','GitHub'],['google_calendar','Google Calendar'],['gmail','Gmail']].map(([provider,name])=>({
-      provider,name,configured:['linear','notion'].includes(provider),connected:false,connection_id:null,
+    requests: [], individual: true, role:'admin', userId:'viewer', connections:[], gatewaySignIn:false,
+    personalApps: [['github','GitHub'],['google_calendar','Google Calendar'],['gmail','Gmail']].map(([provider,name])=>({
+      provider,name,configured:provider==='github',connected:false,connection_id:null,
       revision:0,use_proactively:true,attention_status:'disabled',
     })),
     general: {delivery_mode:'when_idle',connection_ids:null,personal_instructions:'',personal_instructions_revision:0},
@@ -64,7 +64,7 @@ async function settingsFixture() {
           import "/@fs/${path.resolve('frontend/theme.css')}";
           const root=createRoot(document.getElementById("settings-root"));
           window.renderSettingsUser=user=>root.render(React.createElement(SettingsPage,{
-            user,page:"connections",sidebarCollapsed:false,
+            user,page:"admin",sidebarCollapsed:false,
             onNavigate(){},onBack(){},onStartPrivateChat(){},onToggleSidebar(){},onPreferences(){}
           }));
           window.renderSettingsUser({id:"viewer",name:"Alex Example",role:"admin",individual:true});
@@ -77,6 +77,7 @@ async function settingsFixture() {
       state.requests.push({path:url.pathname,method:req.method,body});
       const json=(value,status=200)=>{res.writeHead(status,{'Content-Type':'application/json','Cache-Control':'no-store'});res.end(JSON.stringify(value));};
       if(url.pathname==='/api/me')return json({user:{id:state.userId,name:'Alex Example',role:state.role,individual:state.individual},csrf:'fixture-csrf',models:['test-model'],default_model:'test-model'});
+      if(url.pathname==='/api/auth/config')return json({password_enabled:true,google_enabled:false,entra_enabled:false,okta_enabled:false,access_enabled:false,gateway_enabled:state.gatewaySignIn});
       if(url.pathname==='/api/bot-access-requests')return json({items:[],next_cursor:null,total:0});
       if(url.pathname==='/api/bot-peer-access-requests')return json({items:[],next_cursor:null,total:0});
       if(url.pathname==='/api/personal-connections'){
@@ -199,10 +200,11 @@ async function settingsFixture() {
         return json(state.learning);
       }
       if(url.pathname==='/api/product/connections')return json(state.organizationConnections);
-      if(/^\/api\/connections\/(slack|linear|github)\/oauth$/.test(url.pathname)){
+      if(/^\/api\/connections\/(slack|github)\/oauth$/.test(url.pathname)){
         if(state.organizationOAuthError)return json({detail:state.organizationOAuthError},409);
-        return json({url:`/?fixture-provider=${url.pathname.split('/')[3]}#settings/connections`});
+        return json({url:`/?fixture-provider=${url.pathname.split('/')[3]}#settings/admin`});
       }
+      if(url.pathname==='/api/settings/admin/billing')return json({mode:'message_sender',includes_tool_access:true,revision:1});
       if(url.pathname==='/api/credentials')return json({secrets:[],providers:[{id:'generic',name:'Other service'}],capabilities:{create:true,update:true,delete:true,native_execution:true,scopes:['personal','organization'],lifetimes:['persistent','session']},note:'Internal migration note'});
       if(url.pathname==='/api/product/automations')return json({source:'canonical_product',automations:[],next_offset:null,capabilities:{create:false},event_choices:{}});
       if(url.pathname==='/api/settings/users')return json({source:'product',users:[],capabilities:{roles:true},note:'Internal migration note'});

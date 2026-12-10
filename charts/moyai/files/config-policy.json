@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "fingerprint": "30baf2c0e52294880364f194ea18c2bf7630f613a4d68d7e8519b82dabbec7a7",
+  "fingerprint": "ec9b0b23cded399c1b5a906d7beafeda48c874df47240aa929ce9a314758b0d3",
   "fields": [
     {"consumer": "product", "field": "agent_harness", "kind": "public", "names": ["AGENT_HARNESS"]},
     {"consumer": "product", "field": "agent_model", "kind": "public", "names": ["AGENT_MODEL"]},
@@ -74,8 +74,6 @@
     {"consumer": "product", "field": "langsmith_workspace_id", "kind": "public", "names": ["LANGSMITH_WORKSPACE_ID"]},
     {"consumer": "product", "field": "lens_feedback_api_key", "kind": "credential", "names": ["LENS_FEEDBACK_API_KEY"]},
     {"consumer": "product", "field": "lens_feedback_endpoint", "kind": "public", "names": ["LENS_FEEDBACK_ENDPOINT"]},
-    {"consumer": "product", "field": "linear_client_id", "kind": "public", "names": ["LINEAR_CLIENT_ID"]},
-    {"consumer": "product", "field": "linear_client_secret", "kind": "credential", "names": ["LINEAR_CLIENT_SECRET"]},
     {"consumer": "product", "field": "litellm_api_base", "kind": "public", "names": ["LITELLM_API_BASE"]},
     {"consumer": "product", "field": "litellm_api_key", "kind": "credential", "names": ["LITELLM_API_KEY"]},
     {"consumer": "product", "field": "litellm_spend_recovery_enabled", "kind": "public", "names": ["LITELLM_SPEND_RECOVERY_ENABLED"]},
@@ -124,8 +122,6 @@
     {"consumer": "product", "field": "moyai_worker_build_id", "kind": "public", "names": ["MOYAI_WORKER_BUILD_ID"]},
     {"consumer": "product", "field": "moyai_worker_deployment", "kind": "public", "names": ["MOYAI_WORKER_DEPLOYMENT"]},
     {"consumer": "product", "field": "native_web_search_models", "kind": "public", "names": ["NATIVE_WEB_SEARCH_MODELS"]},
-    {"consumer": "product", "field": "notion_client_id", "kind": "public", "names": ["NOTION_CLIENT_ID"]},
-    {"consumer": "product", "field": "notion_client_secret", "kind": "credential", "names": ["NOTION_CLIENT_SECRET"]},
     {"consumer": "product", "field": "object_storage_access_key_id", "kind": "credential", "names": ["OBJECT_STORAGE_ACCESS_KEY_ID"]},
     {"consumer": "product", "field": "object_storage_bucket", "kind": "public", "names": ["OBJECT_STORAGE_BUCKET"]},
     {"consumer": "product", "field": "object_storage_endpoint", "kind": "public", "names": ["OBJECT_STORAGE_ENDPOINT"]},

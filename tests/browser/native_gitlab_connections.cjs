@@ -54,7 +54,7 @@ async function open(t, { width = 1440, theme = 'dark', connected = false } = {})
     state.origin = body.base_url || state.origin;
     return route.fulfill({ json: { connected: true, label: 'Selected GitLab projects' } });
   });
-  await page.goto(fixture.base + '/#settings/connections');
+  await page.goto(fixture.base + '/#settings/admin');
   await page.getByRole('button', { name: 'Manage for GitLab', exact: true }).click();
   await page.getByRole('dialog', { name: 'GitLab · Organization access' }).waitFor();
   return { page, state };

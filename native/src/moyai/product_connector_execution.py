@@ -158,8 +158,6 @@ class CanonicalConnectorExecution:
             bound.slack_identities.connectors = bound
             bound.slack_identities.check_requester = lambda *_args, **_kwargs: None
             try:
-                if name == "linear_my_issues":
-                    return await bound.my_linear_issues({"active_user_id": account_actor}, args)
                 if grant.kind == "slack" and args.get("as_bot"):
                     await invocation.check()
                 result = await bound.call(

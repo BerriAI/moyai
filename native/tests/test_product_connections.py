@@ -68,7 +68,7 @@ async def mixed_connections(bridge, runtime):
         ))
     bridge.database.sessions = sessions
     bridge.product.identity = SimpleNamespace(schema=None)
-    save(bridge, "linear")
+    save(bridge, "slack")
     try:
         yield bridge
     finally:

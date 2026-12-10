@@ -75,7 +75,8 @@ For new-chat runs, private schedules store exact `connection_ids`. Agent creatio
 captures the source chat's selected accounts; Settings lets the owner select
 authorized accounts explicitly. Personal Slack reads and personal MCP connections
 are supported, with current authorization checked again on execution and resume.
-Provider-name `plugins` are rejected for private definitions. Existing-chat runs
+Provider-name `plugins` (GitHub, GitLab and Slack; Linear and Notion come from
+the gateway's MCP servers) are rejected for private definitions. Existing-chat runs
 use that chat's selected accounts and require review after a selection changes.
 
 Provision `2026-11-21-private-automations-v24` before starting this version. The
