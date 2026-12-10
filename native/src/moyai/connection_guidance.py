@@ -109,7 +109,7 @@ class ConnectionGuide:
                         "Available accounts changed during discovery. Refresh Settings > Connections "
                         "and ask again; no account metadata was released."
                     ) from None
-                if {grant.id: grant.revision for grant in current} != candidates:
+                if {grant.id: grant.stored_revision for grant in current} != candidates:
                     raise ToolFailed(
                         "Available accounts changed during discovery. Refresh Settings > Connections and ask again."
                     )

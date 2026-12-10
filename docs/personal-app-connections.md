@@ -93,6 +93,9 @@ has both uses the sign-in for git.
 
 A person's own automations use their GitHub and GitLab sign-ins whether or not
 "Use proactively" is on. That switch decides only what Dot may read by itself.
+Flipping it changes nothing for the person's chats. Gmail and Calendar are the
+exception: there a flip still counts as a change to the account, so a run in
+flight stops and the next message starts from the visible conversation.
 Where a GitLab does not offer its tool server, or does not allow it for the
 person, the built-in agent goes on without GitLab tools and says the connection
 is unavailable; `git` in a CLI chat is not affected.

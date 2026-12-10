@@ -633,7 +633,7 @@ class ProductAutomationService:
                 except ValueError as error:
                     raise HTTPException(409, str(error)) from None
                 connections = sorted(grant.id for grant in grants)
-                workspace = {"format": "moyai-attention-v1", "grants_key": grant_fingerprint(grants)}
+                workspace = {"format": "moyai-attention-v1", "grants_key": grant_fingerprint(grants, consent=True)}
             elif definition.session_id:
                 connections, workspace = await self._chat_context(
                     db, binding.owner_id, definition.session_id, visibility=definition.visibility,
@@ -706,7 +706,7 @@ class ProductAutomationService:
             repositories(grants, [source.model_dump() for source in definition.attention_sources])
             if (
                 connections != sorted(definition.connection_ids)
-                or workspace != {"format": "moyai-attention-v1", "grants_key": grant_fingerprint(grants)}
+                or workspace != {"format": "moyai-attention-v1", "grants_key": grant_fingerprint(grants, consent=True)}
             ):
                 raise HTTPException(409, "The attention accounts changed. Review and enable this schedule again.")
             return connections, workspace
@@ -1002,7 +1002,7 @@ class ProductAutomationService:
         if session.active_turn != turn.id or turn.status != "running" or turn.actor_id != actor.id:
             raise PermissionError("The execution was stopped or superseded.")
         current = await self.database.scope_grants(db, scope, session)
-        if [(grant.id, grant.revision) for grant in current] != [(grant.id, grant.revision) for grant in scope.grants]:
+        if not await self.database.same_grants(db, scope, session, current):
             raise PermissionError("Selected connection authority changed.")
 
     async def _tool_source(self, db: AsyncSession, scope: RunScope, *, lock: bool) -> None:

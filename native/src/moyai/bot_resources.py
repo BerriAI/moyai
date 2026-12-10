@@ -214,7 +214,7 @@ class BotResources:
         if len(sources) != 1 or sources[0].id != body.connection_id:
             raise HTTPException(422, "Choose one exact connected account, not a provider name.")
         source = sources[0]
-        if source.revision != body.connection_revision:
+        if source.stored_revision != body.connection_revision:
             raise HTTPException(409, "The connection changed. Refresh and review its current access.")
         policy = ConnectionPolicy.model_validate(source.policy)
         if source.kind == "gitlab" and policy.oauth:

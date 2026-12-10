@@ -275,7 +275,7 @@ class SkillLearningService:
         prepared = TypeAdapter(PreparedTurn).validate_json(self.database.security.unseal(turn.preparation))
         expected = replace(
             prepared.scope, surface="skill_learning", model=job.model,
-            grants=[replace(item, credential="", policy={}) for item in prepared.scope.grants],
+            grants=[item.bare for item in prepared.scope.grants],
         )
         if (
             expected.actor_id != actor.id or expected.session_id != session.id or expected.turn_id != turn.id
@@ -309,7 +309,7 @@ class SkillLearningService:
                 ).scope
             if replace(
                 original, surface="skill_learning", model=scope.model,
-                grants=[replace(item, credential="", policy={}) for item in original.grants],
+                grants=[item.bare for item in original.grants],
             ) != scope:
                 raise PermissionError("Repository learning cannot change its original authority.")
             scope = replace(scope, grants=[replace(item, credential="") for item in original.grants])

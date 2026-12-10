@@ -280,7 +280,7 @@ class ProductMemoryReviewService:
             raise PermissionError("The original task's memory visibility changed.")
         expected = replace(
             prepared.scope, model=job.model, surface="memory_review",
-            grants=[replace(item, credential="", policy={}) for item in prepared.scope.grants],
+            grants=[item.bare for item in prepared.scope.grants],
         )
         if (
             expected.turn_id != turn.id or expected.session_id != session.id or expected.actor_id != actor.id

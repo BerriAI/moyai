@@ -124,6 +124,7 @@ def routes(runtime: Runtime, actor) -> APIRouter:
                 policy.use_proactively = body.use_proactively
                 if selected is not None:
                     policy.attention_tools = selected
+                policy.attention_revisions += account.kind not in {"gmail", "google_calendar"}
                 account.policy = policy.model_dump_json()
                 account.revision += 1
                 await db.flush()

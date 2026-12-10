@@ -3,6 +3,7 @@
 from typing import Literal, assert_never
 
 from pydantic import BaseModel, ConfigDict, Field
+from pydantic.json_schema import SkipJsonSchema
 from pydantic_ai.tools import ToolDefinition
 
 from .gateway_config import GatewayConfig, GatewayDiscovery
@@ -41,6 +42,10 @@ class ConnectionPolicy(BaseModel):
     calendar_event_writes: bool = Field(default=False, exclude_if=lambda value: not value)
     use_proactively: bool = False
     attention_tools: list[str] | None = Field(default=None, max_length=200, exclude_if=lambda value: value is None)
+    # How many of the connection's revisions changed only what Dot may read by itself. The server counts them,
+    # and a person's chats follow the revision without them. Gmail and Calendar are not counted: Dot keeps
+    # their watches and baselines on the revision chats see.
+    attention_revisions: SkipJsonSchema[int] = Field(default=0, ge=0, exclude_if=lambda value: not value)
     product: dict[str, object] | None = None
     mcp: RemoteMCPConfig | None = None
     gateway_login: bool = Field(default=False, exclude_if=lambda value: not value)

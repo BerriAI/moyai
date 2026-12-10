@@ -78,9 +78,10 @@ if TYPE_CHECKING:
     from .tracing import LensTracing
 
 
-def grant_fingerprint(grants: list[Grant]) -> str:
+def grant_fingerprint(grants: list[Grant], *, consent: bool = False) -> str:
+    """With consent, as Dot holds its accounts: a change to what it may read by itself counts too."""
     return hashlib.sha256(json.dumps(
-        sorted((grant.id, grant.revision) for grant in grants)
+        sorted((grant.id, grant.stored_revision if consent else grant.revision) for grant in grants)
     ).encode()).hexdigest()
 
 
@@ -610,7 +611,7 @@ class Database:
             ):
                 raise HTTPException(403, "This personal OAuth connection is unavailable.")
             grants.append(Grant(
-                id=row.id, kind=row.kind, revision=row.revision,
+                id=row.id, kind=row.kind, revision=row.revision - policy.get("attention_revisions", 0),
                 credential=row.credential, read_only=row.read_only, policy=policy,
             ))
         return grants
@@ -675,6 +676,25 @@ class Database:
             current = await db.get(Turn, previous) if previous else None
         return None
 
+    async def same_grants(self, db: AsyncSession, scope: RunScope, session: Session, current: list[Grant]) -> bool:
+        """Whether a turn still holds the grants it started with.
+
+        When only what Dot may read by itself changed, a turn a person asked for outside Dot's conversation
+        goes on. Dot and everything else that runs by itself stop, as they do for any other change.
+        """
+        if [(g.id, g.revision) for g in current] != [(g.id, g.revision) for g in scope.grants]:
+            return False
+        return [g.stored_revision for g in current] == [g.stored_revision for g in scope.grants] or (
+            await self.direct_request(db, scope) and not await self.dots.is_conversation(db, scope.actor_id, session)
+        )
+
+    async def direct_request(self, db: AsyncSession, scope: RunScope) -> bool:
+        """A turn its person asked for themselves: not a bot's, Dot's, a sub-agent's or one that runs by itself."""
+        return not (
+            scope.bot or scope.delegation_depth or scope.delegation_generated
+            or scope.goal_generation is not None or scope.swarm_id or scope.responsibility_id or scope.attention
+        ) and await self.human_origin(db, scope) is not None
+
     async def scope_grants(self, db: AsyncSession, scope: RunScope, session: Session) -> list[Grant]:
         """Resolve under persisted execution policy, never private-child presentation."""
         turn = await db.get(Turn, scope.turn_id)
@@ -697,9 +717,7 @@ class Database:
         ):
             raise PermissionError("Personal GitHub in Slack requires a direct request from its owner.")
         if any(grant.policy.get("gateway_login") for grant in scope.grants) and (
-            context != ExecutionContext("private", "web") or scope.bot or scope.delegation_depth or scope.delegation_generated
-            or scope.goal_generation is not None or scope.swarm_id or scope.responsibility_id or scope.attention
-            or await self.human_origin(db, scope) is None
+            context != ExecutionContext("private", "web") or not await self.direct_request(db, scope)
         ):
             raise PermissionError("Gateway sign-in requires a direct private web request.")
         if scope.execution_context is not None and scope.execution_context != context:
@@ -880,7 +898,7 @@ class Database:
             ):
                 raise PermissionError("This execution has been stopped or superseded.")
             current = await self.scope_grants(db, scope, session)
-            if [(g.id, g.revision) for g in current] != [(g.id, g.revision) for g in scope.grants]:
+            if not await self.same_grants(db, scope, session, current):
                 raise PermissionError("Connection access changed. Start a fresh authorized turn.")
             if input_id is not None:
                 pending = await self.latest_guidance(db, turn.id)
@@ -1276,9 +1294,7 @@ class Database:
             current_grants = await self.scope_grants(db, original.scope, session)
             if original.scope.product_grant != product_grant:
                 raise HTTPException(403, "An approval cannot replace the task's original product authority.")
-            if [(g.id, g.revision) for g in current_grants] != [
-                (g.id, g.revision) for g in original.scope.grants
-            ]:
+            if not await self.same_grants(db, original.scope, session, current_grants):
                 raise HTTPException(403, "Access changed while waiting. This approval cannot restore it.")
             from .billing.workspace_policy import shared_web_chat
             if (previous.tool_ownership and results.get("approvals")

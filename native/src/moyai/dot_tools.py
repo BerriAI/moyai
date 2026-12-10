@@ -52,7 +52,7 @@ class DotTools(AbstractCapability[RunScope]):
             # Capture identity before reading, so a replacement cannot authorize
             # data already read from the previous account.
             return {
-                grant.id: (account_key(grant), grant.revision)
+                grant.id: (account_key(grant), grant.stored_revision)
                 for grant in await database.dots.discovery.visible_grants(db, actor)
             }
 
@@ -69,7 +69,7 @@ class DotTools(AbstractCapability[RunScope]):
                 await database.dots.discovery.owner_session(db, actor, lock=True)
                 if returned:
                     grants = await database.dots.grants(db, actor.id, sorted(returned), lock=True)
-                    current = {grant.id: (account_key(grant), grant.revision) for grant in grants}
+                    current = {grant.id: (account_key(grant), grant.stored_revision) for grant in grants}
                     if current != {identity: captured.get(identity) for identity in returned}:
                         raise ToolFailed("Account access changed. Read the saved results again.")
                 # Lock acquisition can wait behind Stop or an authority change.

@@ -167,13 +167,14 @@ async def credentials(database: Database, scope: RunScope, grant: Grant) -> dict
         # Serialize refreshes across processes before reading a rotating token.
         await db.execute(update(Connection).where(
             Connection.id == grant.id, Connection.owner_id == owner,
-            Connection.enabled.is_(True), Connection.shared.is_(False), Connection.revision == grant.revision,
+            Connection.enabled.is_(True), Connection.shared.is_(False),
         ).values(revision=Connection.revision))
         account = await db.get(Connection, grant.id, populate_existing=True)
         saved = await db.get(OAuthCredential, grant.id, populate_existing=True)
         if (
             account is None or saved is None or not account.enabled or account.shared
-            or account.owner_id != owner or account.revision != grant.revision
+            or account.owner_id != owner
+            or account.revision - json.loads(account.policy).get("attention_revisions", 0) != grant.revision
             or account.kind != grant.kind or not saved.encrypted
         ):
             raise PermissionError("This personal connection changed. Connect it again in Settings.")
@@ -471,6 +472,7 @@ def routes(runtime: Runtime, actor) -> APIRouter:
                     raise HTTPException(422, "This connection has no allowed read tools.")
                 policy.attention_tools = reads
             policy.use_proactively = body.use_proactively
+            policy.attention_revisions += account.kind not in {"gmail", "google_calendar"}
             account.policy = policy.model_dump_json()
             account.revision += 1
             revision = account.revision

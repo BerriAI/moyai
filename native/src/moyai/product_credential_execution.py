@@ -98,7 +98,7 @@ class ProductCredentialExecution:
         ):
             raise HTTPException(403, "The original requester no longer owns this execution.")
         grants = await self.database.scope_grants(db, scope, session)
-        if [(grant.id, grant.revision) for grant in grants] != [(grant.id, grant.revision) for grant in scope.grants]:
+        if not await self.database.same_grants(db, scope, session, grants):
             raise HTTPException(403, "Connected account authority changed.")
         return principal
 

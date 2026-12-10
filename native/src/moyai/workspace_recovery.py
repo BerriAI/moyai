@@ -104,7 +104,7 @@ async def locked_scope(
     ):
         raise PermissionError("The workspace authority changed.")
     current = await database.scope_grants(db, scope, session)
-    if [(g.id, g.revision) for g in current] != [(g.id, g.revision) for g in scope.grants]:
+    if not await database.same_grants(db, scope, session, current):
         raise PermissionError("Workspace account access changed.")
     return session, turn
 
