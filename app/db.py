@@ -1104,6 +1104,31 @@ class Store:
         conn.execute("INSERT INTO users(id,kind,name,created_at,updated_at) VALUES(?,'slack',?,?,?) ON CONFLICT DO NOTHING", (user_id, 'Slack ' + user, stamp, stamp))
         return user_id
 
+    def link_sender_to_gateway(self, sender_id, audit, account):
+        """Make a chat sender the gateway account that signed in from the bot's link.
+
+        A link is made after the sender's latest audit row and works only while that row is still the latest: once.
+        """
+        with self.connect() as conn:
+            conn.begin_write()
+            row = conn.execute("SELECT linked_user_id,(SELECT COALESCE(MAX(id),0) FROM identity_audit WHERE source_id=users.id) AS audit "
+                               "FROM users WHERE id=?", (sender_id,)).fetchone()
+            if row is None or row['audit'] != audit:
+                return False
+            conn.execute("UPDATE users SET linked_user_id=?,link_method='gateway',link_status='',updated_at=? WHERE id=?", (account, now(), sender_id))
+            conn.execute('INSERT INTO identity_audit(actor_id,source_id,target_id,created_at,reason,previous_target_id) VALUES(?,?,?,?,?,?)',
+                         (account, sender_id, account, now(), 'gateway_sign_in', row['linked_user_id'] or ''))
+            return True
+
+    def unlink_senders_from_gateway(self, account):
+        """Signing out of the gateway ends the chat links that sign-in made."""
+        with self.connect() as conn:
+            conn.begin_write()
+            conn.execute("INSERT INTO identity_audit(actor_id,source_id,target_id,created_at,reason,previous_target_id) "
+                         "SELECT ?,id,'',?,'gateway_sign_out',? FROM users WHERE link_method='gateway' AND linked_user_id=?", (account, now(), account, account))
+            conn.execute("UPDATE users SET linked_user_id=NULL,link_method='',link_status='',updated_at=? "
+                         "WHERE link_method='gateway' AND linked_user_id=?", (now(), account))
+
     def update_run(self, run_id: str, **fields):
         allowed = {"status", "summary", "error", "sandbox_id", "snapshot_id", "token_hash", "pending_result", "checkpoint_error"}
         if not fields.keys() <= allowed:

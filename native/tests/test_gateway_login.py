@@ -84,8 +84,8 @@ class Gateway:
         self.keys.append(opened_proof(request, "POST", GATEWAY + "/token"))
         if self.down:
             return httpx.Response(503, json={"error": "temporarily_unavailable"})
-        if self.refuse_token:
-            return httpx.Response(400, json={"error": "invalid_grant"})
+        if self.refuse_token:  # True for the answer that a sign-in is no longer good, or what some other refusal says.
+            return httpx.Response(400, json={"error": "invalid_grant"} if self.refuse_token is True else self.refuse_token)
         if form["grant_type"] == "authorization_code":
             assert form["code"] == "code-1" and form["redirect_uri"] == CALLBACK
             assert _hash(form["code_verifier"]) == self.challenge

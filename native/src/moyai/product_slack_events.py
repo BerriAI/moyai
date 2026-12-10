@@ -17,6 +17,7 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 
 from .contracts import ExecutionContext, NewMessage, PreparedTurn
+from .gateway_login import chat_link, signed_in
 from .gateway_login import models as gateway_models
 from .inbound_events import InboundEvent
 from .models import Session, SlackThread, Turn, User
@@ -132,6 +133,8 @@ class SlackEvents:
         if not settings.slack_thread_chat_enabled and not message.mentioned:
             return {"ok": True}
         actor, principal = await self.slack.actor(installed["team_id"], message.origin["user_id"])
+        if settings.gateway_only() and not await self._signed_in(message, principal):
+            return {"ok": True}
         cast(Any, actor).slack_channel_evidence = (message.origin["team_id"], message.origin["channel_id"])
         # Resolve legacy receipts and historical ownership before creating any
         # new native route. Existing history must keep its own continuation.
@@ -163,6 +166,41 @@ class SlackEvents:
         if thread is None and self.slack.app == "dot":
             raise HTTPException(403, "This is not a connected Dot conversation.")
         return await self._admit(message, conversation, actor, principal, installed)
+
+    async def _signed_in(self, message: SlackMessage, sender: ProductPrincipal) -> bool:
+        """While the gateway is the only sign-in, only a sender whose sign-in from the bot's link still stands is answered.
+
+        Anyone else who addresses the bot is shown a link to sign in from, where nobody else sees it.
+        """
+        from app.connector_errors import ConnectorError
+
+        database, origin = self.slack.runtime.database, message.origin
+        async with database.sessions() as db:
+            account = await database._identity().gateway_account(db, sender.id)
+        if account and await signed_in(database, account):
+            return True
+        # Slack delivers a mention in a channel as a message and as a mention; the link goes out for one of them.
+        if message.direct or message.event.get("type") == "app_mention":
+            audit = (await source_database(
+                self.slack.store.rows, "SELECT COALESCE(MAX(id),0) AS id FROM identity_audit WHERE source_id=?", (sender.id,),
+            ))[0]["id"]
+            link = chat_link(database, sender.id, f"Slack account {sender.name} ({origin['user_id']})", audit)
+            try:
+                await self.slack.connectors.request(
+                    "POST", "https://slack.com/api/chat.postEphemeral",
+                    headers={"Authorization": "Bearer " + await self.slack.bot_token()},
+                    json={
+                        "channel": origin["channel_id"], "user": origin["user_id"],
+                        # Slack shows a private reply in a thread only once that thread exists.
+                        **({"thread_ts": origin["thread_ts"]} if origin["thread_ts"] != origin["message_ts"] else {}),
+                        "text": f"<{link}|Sign in with LiteLLM Gateway> to use Moyai from Slack, then send your message "
+                                "again. Open the link within ten minutes; it works once.",
+                    },
+                )
+            except ConnectorError as refused:
+                if not refused.rejected:
+                    raise  # Slack did not take it, so the inbox brings this message back.
+        return False
 
     def _eligible_event(self, payload: dict, installed: dict) -> dict | None:
         event = payload.get("event")
