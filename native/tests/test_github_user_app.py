@@ -1,14 +1,20 @@
 """Protocol tests for both deployment-owned personal GitHub registrations."""
 
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from app.connector_errors import ConnectorError
 from app.db import Store
 from app.security import Security
+from pydantic_ai import Agent, Tool
+from pydantic_ai.models.test import TestModel
+from pydantic_ai.toolsets import FunctionToolset
 from test_product_identity import settings_for
 
+from moyai.connections import connection_tools
+from moyai.contracts import Grant, RunScope
 from moyai.oauth_providers import authorization_url, client_identity, exchange
 from moyai.product_connections import ProductConnections
 
@@ -97,11 +103,10 @@ async def test_personal_gitlab_authorizes_exchanges_and_renews_at_the_gitlab_it_
     assert not await client_identity(service, "gitlab")
     settings.gitlab_oauth_client_id, settings.gitlab_oauth_client_secret = "gitlab-app", "gitlab-secret"
     identity, url = await client_identity(service, "gitlab"), await authorization_url(service, "gitlab", "test-state", "test-verifier")
-    # A sign-in is tied to the GitLab it was made on, at the address as it is read when the settings load.
-    assert identity == "gitlab-app@https://gitlab.example.com"
+    assert identity == "gitlab-app@https://gitlab.example.com"  # Tied to its GitLab, at the address as the settings read it.
     query = parse_qs(urlsplit(url).query)
     assert url.startswith("https://gitlab.example.com/oauth/authorize?") and query["client_id"] == ["gitlab-app"]
-    assert (query["scope"], query["code_challenge_method"], query["redirect_uri"]) == (["read_user write_repository"], ["S256"], [callback])
+    assert (query["scope"], query["code_challenge_method"], query["redirect_uri"]) == (["read_user write_repository mcp"], ["S256"], [callback])
 
     async def gitlab(method, url, *, headers=None, data=None):
         if method == "GET":
@@ -122,5 +127,17 @@ async def test_personal_gitlab_authorizes_exchanges_and_renews_at_the_gitlab_it_
     assert renewed["expires_at"] > saved["expires_at"] - 1 > 7000
     with pytest.raises(ConnectorError, match="GitLab did not confirm your account"):
         await exchange(service, "gitlab", identity, code="another-code")
-    # An address that is no GitLab origin, here plain HTTP with local testing off, is a configuration error as the settings load.
-    pytest.raises(ValueError, settings_for, tmp_path, gitlab_oauth_base_url="http://127.0.0.1:9")
+    pytest.raises(ValueError, settings_for, tmp_path, gitlab_oauth_base_url="http://127.0.0.1:9")  # Plain HTTP with local testing off: a configuration error as the settings load.
+
+
+async def test_built_in_agent_gets_gitlabs_own_tools_with_the_persons_sign_in_and_none_that_merges(service, monkeypatch):
+    seen, scope = [], RunScope("session", "turn", "person", "model", [Grant("own-sign-in", "gitlab", 1, "", False, {"oauth": True})])
+    service.credentials, service.check = AsyncMock(return_value={"access_token": "the-persons-own-token"}), AsyncMock()
+    # GitLab's tool server is stood in for by two of its tools, both marked as only reading.
+    monkeypatch.setattr("moyai.personal_oauth_tools.remote_mcp_toolset", lambda config, token, origins, identity: seen.append((config.url, token, origins)) or FunctionToolset(
+        [Tool(lambda: None, name=name, metadata={"annotations": {"readOnlyHint": True}}) for name in ("get_merge_request", "accept_merge_request")], id=identity))
+    monkeypatch.setattr("moyai.runtime.current", lambda: SimpleNamespace(product_connections=service, database=SimpleNamespace(authorize_scope=AsyncMock())))
+    model = TestModel(call_tools=[], custom_output_text="Done")
+    await Agent(model, capabilities=[connection_tools(service.security)]).run("Hello", deps=scope)
+    assert seen[0] == ("https://gitlab.example.com/api/v4/mcp", "the-persons-own-token", ())  # The person's GitLab, with their token.
+    assert [tool.name for tool in model.last_model_request_parameters.function_tools] == ["gitlab_own-sign_get_merge_request", "search_tools"]

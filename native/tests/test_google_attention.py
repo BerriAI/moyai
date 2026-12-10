@@ -8,6 +8,7 @@ import os
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import cast
+from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 import httpx
@@ -32,7 +33,6 @@ from moyai.automations.product_automation_context_models import (
 from moyai.automations.product_automation_models import ProductAutomationBinding as Binding
 from moyai.automations.product_automations import Mutation, Save, native_schedule_id
 from moyai.connection_policy import ConnectionPolicy
-from moyai.connections import selected_connections
 from moyai.contracts import RunScope
 from moyai.dot_discovery_agent import DiscoveryBounds
 from moyai.dot_models import DotAttentionTurn, DotNotification, PersonalDot
@@ -192,20 +192,26 @@ async def test_connect_creates_one_private_hourly_attention_and_second_account_r
     assert (await inventory(ctx, "gmail"))["attention_status"] == "active"
 
 
-async def test_gitlab_sign_in_is_for_a_private_web_chat_and_never_for_dot(google):
+async def test_gitlab_sign_in_is_for_the_persons_chats_and_automations_and_never_for_dot(google, monkeypatch):
     ctx, database = google, google.product.database
     # No "Use proactively" switch is offered for it, and a request that asks for one is not kept.
     assert (await inventory(ctx, "gitlab"))["use_proactively"] is None
     account = await connect(ctx, "gitlab")
-    async with database.sessions() as db:
+    async with database.sessions.begin() as db:
         row = await db.get(Connection, account["connection_id"])
         assert not ConnectionPolicy.model_validate_json(row.policy).use_proactively and await db.get(PersonalDot, row.owner_id) is None
         grant, = await database.resolve_grants(db, ctx.product.user_id, [row.id])
         assert (grant.kind, grant.policy["oauth"], grant.read_only) == ("gitlab", True, False)
-        with pytest.raises(HTTPException):  # An automation is not given it: one that selects it cannot be switched on.
-            await database.resolve_grants(db, ctx.product.user_id, [row.id], surface="automation")
-    # The built-in agent has no tools for it, so it is left out there and not refused as an unknown service.
-    assert selected_connections(RunScope("session", "turn", ctx.product.user_id, "model", [grant])) == ()
+        assert await database.resolve_grants(db, ctx.product.user_id, [row.id], surface="automation") == [grant]  # Their own automation too.
+        (await db.get(OAuthCredential, row.id)).encrypted = database.security.seal({"client_id": "synthetic-google-client", "expires_at": 1})
+    # A renewal GitLab could not answer is tried again on the next request: the person is not told to reconnect.
+    monkeypatch.setattr(database, "authorize_scope", AsyncMock())
+    monkeypatch.setattr(personal_oauth, "exchange", AsyncMock(side_effect=ConnectorError("GitLab is away.", retryable=True)))
+    with pytest.raises(ConnectorError):
+        await personal_oauth.credentials(database, RunScope("session", "turn", ctx.product.user_id, "model", [grant]), grant)
+    # Once the deployment's application or GitLab address is another one, Settings asks for a new sign-in.
+    monkeypatch.setattr(personal_oauth, "client_identity", AsyncMock(return_value="another-application"))
+    assert (await inventory(ctx, "gitlab")).items() >= {"connected": False, "reconnect_required": True}.items()
 
 
 async def test_account_of_a_removed_provider_is_not_offered_or_checked(google):

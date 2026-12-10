@@ -1,4 +1,4 @@
-"""Personal GitHub reuses the existing capability with live user credentials."""
+"""Personal GitHub and GitLab use the host's own hosted tools with live user credentials."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from pydantic_ai_harness.github import GitHub
 from .connection_catalog import ConnectionDefinitionChanged
 from .connection_policy import read_only_tool
 from .contracts import Grant, RunScope
+from .mcp_remote import RemoteMCPConfig, remote_mcp_toolset
 
 if TYPE_CHECKING:
     from .product_connections import ProductConnections
@@ -32,6 +33,12 @@ class PersonalOAuthToolset(AbstractToolset[RunScope]):
 
     async def native(self, *, write: bool = False):
         value = await self.service.credentials(self.scope, self.grant, write=write)
+        if self.grant.kind == "gitlab":
+            # GitLab's tool server, on the GitLab the person signed in to. Its tools say which of them only read.
+            return remote_mcp_toolset(
+                RemoteMCPConfig(url=self.service.settings.gitlab_oauth_base_url + "/api/v4/mcp"),
+                value["access_token"], (), identity=self.id,
+            )
         return GitHub[RunScope](
             id=self.id, auth=value["access_token"], read_only=self.grant.read_only or self.scope.attention,
             include_instructions=False,

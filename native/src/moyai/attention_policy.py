@@ -9,7 +9,7 @@ from .contracts import Grant
 
 __all__ = ["AttentionReason", "ConnectionAttentionView"]
 
-# The sign-ins that automations, bots and Dot can use. A GitLab one serves git in the person's own CLI chats only.
+# The sign-ins that bots and Dot can use. A GitLab one is for the person's own chats and automations.
 PERSONAL_OAUTH_KINDS = frozenset({"github", "gmail", "google_calendar"})
 
 

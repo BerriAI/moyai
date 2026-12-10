@@ -65,8 +65,6 @@ def selected_connections(scope: RunScope) -> tuple[SelectedConnection, ...]:
     selected = tuple(
         SelectedConnection(grant, ConnectionPolicy.model_validate(grant.policy))
         for grant in sorted(scope.grants, key=lambda item: item.id)
-        # A personal GitLab sign-in is for git in a coding CLI's chat; this agent has no tools that use it.
-        if not (grant.kind == "gitlab" and grant.policy.get("oauth"))
     )
     if any(
         item.grant.kind not in HOSTED_MCP_SERVICES
@@ -76,7 +74,7 @@ def selected_connections(scope: RunScope) -> tuple[SelectedConnection, ...]:
             and (item.grant.read_only or (item.grant.kind == "google_calendar" and item.policy.calendar_event_writes))
             and item.policy.product is None
         )
-        and not (item.grant.kind == "gitlab" and item.policy.product is not None)
+        and not (item.grant.kind == "gitlab" and (item.policy.product is not None or item.policy.oauth))
         for item in selected
     ):
         raise ValueError("Unsupported connected service.")
@@ -184,7 +182,7 @@ def connection_tools(security: Security, *, read_only: bool = False) -> Toolset[
 
             service = product_service()
             native = (
-                PersonalOAuthToolset(service, ctx.deps, grant) if grant.kind == "github"
+                PersonalOAuthToolset(service, ctx.deps, grant) if grant.kind in ("github", "gitlab")
                 else service.toolset(ctx.deps, grant)
             ).filtered(
                 lambda _ctx, tool: not grant.read_only or read_only_tool(tool),

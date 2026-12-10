@@ -67,8 +67,8 @@ callback and should remain separate from production.
 **GitLab.** Register one OAuth application on the GitLab people use: an
 instance-wide application in the Admin area of a self-managed GitLab, or a group
 application on gitlab.com. Make it confidential, give it the deployment's
-`/oauth/gitlab/callback` as its redirect URI and the scopes `read_user` and
-`write_repository`, and store its application ID and secret as
+`/oauth/gitlab/callback` as its redirect URI and the scopes `read_user`,
+`write_repository` and `mcp`, and store its application ID and secret as
 `GITLAB_OAUTH_CLIENT_ID` / `GITLAB_OAUTH_CLIENT_SECRET`. For a self-managed GitLab
 also set `GITLAB_OAUTH_BASE_URL` to its HTTPS origin, such as
 `https://gitlab.example.com`; it must be reachable from the public internet, as
@@ -76,16 +76,23 @@ for the workspace's GitLab connection. A value that is not an HTTPS origin stops
 the application from starting. Sign-in uses S256 PKCE. GitLab's access tokens expire
 (after two hours unless the GitLab is set otherwise) and renew on the server. A
 sign-in belongs to the application and the address it was made with: after
-either changes, git asks the person to connect again.
+either changes, Settings shows Reconnect and nothing uses the saved sign-in until
+the person connects again.
 
-A GitLab sign-in is used by `git` in the person's private Claude Code, Codex and
-OpenCode chats, where it acts as that person (see [Coding CLIs](coding-clis.md)).
-Moyai adds no limit there beyond the workspace's own switches for GitLab: turned
-off, or read-only. It is not used by the built-in agent, Slack, automations, bots
-or Dot, and an automation that would continue a chat that has it selected cannot
-be switched on. It does not replace the workspace's GitLab connection: the
-built-in agent keeps using that one, and a CLI chat that has both selected uses
-the sign-in.
+A GitLab sign-in is used in the person's private chats and in runs of their own
+automations. The built-in agent gets GitLab's own hosted tools with it (GitLab's
+MCP server at `/api/v4/mcp`): a change needs the person's approval, and there is
+no tool to merge, approve a review or delete a pipeline. That server needs GitLab
+18.6 or later and must be allowed for the group on gitlab.com or for the instance
+on a self-managed GitLab. In Claude Code, Codex and OpenCode chats `git` acts as
+that person (see [Coding CLIs](coding-clis.md)), with no limit added by Moyai
+beyond the workspace's own switches for GitLab: turned off, or read-only. The
+sign-in is not used in Slack, by bots or by Dot. It does not replace the
+workspace's GitLab connection, which can be selected beside it; a CLI chat that
+has both uses the sign-in for git.
+
+A person's own automations use their GitHub and GitLab sign-ins whether or not
+"Use proactively" is on. That switch decides only what Dot may read by itself.
 
 Setting either GitHub App user field selects that registration, even when a
 classic OAuth pair is also configured. Both fields must be present to connect.

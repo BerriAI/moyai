@@ -12,7 +12,7 @@ import {
 
 const descriptions: Record<PersonalOAuthView["provider"], string> = {
   github: "Read commits, work with issues, and open pull requests as your GitHub account.",
-  gitlab: "Clone, push and open merge requests as your GitLab account in Claude Code, Codex and OpenCode chats.",
+  gitlab: "Read commits, work with issues, and open merge requests as your GitLab account.",
   google_calendar: "Let Moyai read your calendars and help you prepare for upcoming meetings.",
   gmail: "Let Moyai read your email and suggest replies or follow-ups.",
 }
@@ -158,8 +158,8 @@ export function PersonalConnections({ userId, individual, children }: { userId: 
             <div className="ns-record-title"><h3>{row.name}</h3>{row.connected && <span className="ns-badge ns-oauth-connected"><Check size={13} aria-hidden="true" />Connected</span>}</div>
             <p>{descriptions[row.provider]}</p>
             {row.provider === "github" && <p className="ns-help">With a GitHub App, you can use repositories that both you and the installation can access. Your organization may require approval or SSO. Slack requests use your verified work email and share results with the conversation.</p>}
-            {row.reconnect_required && <p className="ns-notice">Your workspace changed its GitHub connection. Reconnect to authorize the current app.</p>}
-            <small>{row.connected ? readOnly ? "Your account · Read-only access" : row.provider === "gitlab" ? "Your account · git acts as you, with no approval step" : "Your account · Changes require your approval" : row.configured ? "Approve access on the provider’s website." : "Not enabled on this Moyai deployment yet. Ask your administrator."}</small>
+            {row.reconnect_required && <p className="ns-notice">Your workspace changed its {row.name} connection. Reconnect to authorize the current app.</p>}
+            <small>{row.connected ? readOnly ? "Your account · Read-only access" : "Your account · Changes require your approval" : row.configured ? "Approve access on the provider’s website." : "Not enabled on this Moyai deployment yet. Ask your administrator."}</small>
             {row.provider === "google_calendar" && <div className="ns-google-attention">
               <label htmlFor="personal-calendar-event-writes"><Switch id="personal-calendar-event-writes"
                 checked={calendarWrites ?? row.calendar_event_writes ?? false} disabled={busy !== null || !row.configured}

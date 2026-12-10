@@ -215,7 +215,8 @@ act as that person.
 - When the sign-in cannot be used (it expired, or the workspace turned GitHub off), git
   and gh show the reason, such as "Reconnect it in Settings", and reach nothing on
   github.com until it is fixed or the connection is taken off the chat.
-- It is used only in a chat the person is in, not by an automation.
+- It is used in a chat the person is in and in a run of their own automation. "Use
+  proactively" is Dot's switch and does not change this.
 - The token is added by the broker for each request and does not enter the computer.
 
 A GitLab sign-in works the same way for git, with these differences:
@@ -223,15 +224,13 @@ A GitLab sign-in works the same way for git, with these differences:
 - git reaches any project on the GitLab the sign-in was made on (`GITLAB_OAUTH_BASE_URL`,
   `https://gitlab.com` unless the deployment names another), on any branch and with any
   push option. `git push -o merge_request.create` opens the merge request as the person.
-- The sign-in asks for `read_user` and `write_repository`: git over HTTPS and, of
-  GitLab's API, only the person's own profile. There is no `glab` and no GitLab API route
-  in the computer.
+- In a CLI chat only git uses it. There is no `glab` and no GitLab API route in the
+  computer.
 - With both a GitLab sign-in and the workspace's GitLab connection selected, git uses the
   sign-in, and reaches only the GitLab it was made on.
-- Only the coding CLIs use it. The built-in agent has no tools for a personal GitLab
-  sign-in and keeps working through the workspace's GitLab connection.
-- An automation is not given it. One that would continue a chat that has it selected cannot be
-  switched on.
+- The built-in agent uses the same sign-in through GitLab's own hosted tools, where a
+  change needs the person's approval and there is no tool to merge, approve a review or
+  delete a pipeline.
 
 What follows from how the requests are passed on is the same as for a workspace
 connection: git can only clone, fetch and push (no Git LFS), only an address that starts

@@ -422,10 +422,8 @@ async def test_persons_own_github_sign_in_acts_as_them_with_no_limit_added_here(
         refused = (await computer.git("push", "origin", "HEAD:refs/heads/more", cwd="secret")).stderr
         answers = [await cli.get("/github/repos/org/secret/pulls"), await cli.put("/github/repos/org/secret/pulls/7/merge")]
         assert "This provider is read only in the workspace." in refused and [answer.status_code for answer in answers] == [200, 403]
-    # A run nobody watches does not act as them.
-    rig.start_turn(grants=[own], surface="automation")
-    unwatched = await computer.git("ls-remote", "https://github.com/org/secret")
-    assert unwatched.returncode and "No GitHub connection selected for this chat allows reading org/secret." in unwatched.stderr
+    rig.start_turn(grants=[own], surface="automation")  # A run of their own automation acts as them too.
+    assert not (await computer.git("ls-remote", "https://github.com/org/secret")).returncode
 
 
 async def test_persons_own_gitlab_sign_in_reaches_the_gitlab_they_signed_in_to_as_them(rig: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -439,10 +437,10 @@ async def test_persons_own_gitlab_sign_in_reaches_the_gitlab_they_signed_in_to_a
     await computer.commit("secret", "A fix")
     assert not (await computer.git("push", "-q", "-o", "ci.skip", "origin", "HEAD:main", cwd="secret")).returncode
     assert host.credential() == "oauth2:the-persons-own-token" and "ci.skip" in (host.root / "org/secret.git/options").read_text()
-    # It is not sent to GitHub, it stays out of the computer, and a run nobody watches does not act as them.
+    # It is not sent to GitHub, it stays out of the computer, and a Slack thread does not act as them.
     assert (await computer.git("ls-remote", "https://github.com/org/repo")).returncode and not host.seen[-1][1]
     assert not computer.holds("the-persons-own-token")
-    rig.start_turn(grants=[own, *rig.grants], surface="automation")
+    rig.start_turn(grants=[own, *rig.grants], surface="slack")
     assert "No GitLab connection selected for this chat allows reading org/secret." in (await computer.git("ls-remote", "origin", cwd="secret")).stderr
 
 

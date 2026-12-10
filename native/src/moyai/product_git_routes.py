@@ -126,11 +126,11 @@ def own_account(scope: RunScope, provider: str = "github") -> Grant | None:
     """The person's own GitHub or GitLab sign-in, where the chat has it.
 
     git and gh then act as that person, as in their own terminal: the host decides what they may do, and nothing
-    here adds a limit. That is for a chat the person is in, not for a run nobody watches.
+    here adds a limit. That is for a chat the person is in and for a run of their own automation.
     """
     return next((
         grant for grant in scope.grants
-        if grant.kind == provider and grant.policy.get("oauth") and scope.authority.surface == "web"
+        if grant.kind == provider and grant.policy.get("oauth") and scope.authority.surface in ("web", "automation")
     ), None)
 
 

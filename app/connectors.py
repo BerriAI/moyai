@@ -465,8 +465,8 @@ class Connectors:
                 params["scope"] = "repo read:org"
         elif provider == "gitlab":
             base = self.settings.gitlab_oauth_base_url + "/oauth/authorize"
-            # All git over HTTPS needs, reading and pushing, and the account's name.
-            params["scope"] = "read_user write_repository"
+            # The account's name, git over HTTPS (reading and pushing), and GitLab's own hosted tools.
+            params["scope"] = "read_user write_repository mcp"
         elif provider == "slack":
             params.update(user_scope="search:read,channels:history,groups:history,im:history,mpim:history")
             if self.settings.slack_bot_enabled:
