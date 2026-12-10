@@ -67,7 +67,7 @@ message it in a personal chat first. After they sign in, a message from that Tea
 account is a message from their gateway account in every chat with any bot here, and
 who pays follows the workspace billing setting as for a message to the bot on the web.
 As in a thread or a shared chat, the bot's creator pays for someone else's message only
-while the gateway still renews the creator's own sign-in. Signing in to Moyai with
+while the gateway has not refused the creator's own sign-in. Signing in to Moyai with
 Microsoft plays no part. See [bot-teams.md](bot-teams.md).
 
 Their model list follows the gateway too. The picker offers the models LiteLLM lets
