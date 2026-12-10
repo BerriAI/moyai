@@ -96,6 +96,8 @@ async def slack_sdk(runtime, monkeypatch):
         if method == "conversations.join":
             state.channels[body["channel"]]["is_member"] = True
             return web.json_response({"ok": True, "channel": state.channels[body["channel"]]})
+        if method == "chat.postEphemeral":
+            return web.json_response({"ok": True, "message_ts": "1795900002.000001"})
         if method == "chat.postMessage":
             state.post_entered.set()
             if state.post_mode == "rate":

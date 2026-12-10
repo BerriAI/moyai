@@ -29,6 +29,14 @@ approvals name its exact pending call. Only the original sender in the original
 thread can control it. Command receipts deduplicate provider retries and retain
 the original authority through resume without granting web-history access.
 
+With `MOYAI_GATEWAY_LOGIN=true` none of the profile reading below happens. A sender is
+whoever signed in with the gateway from the bot's link, as for the Moyai Slack app
+([authentication](authentication.md)): the bot shows someone who has not signed in the
+link where nobody else sees it, holds their message for up to ten minutes, and answers
+it once they sign in. They still need **Can use**, and signing out of Moyai ends it.
+The Organization members policy, and a direct message the bot starts to a person, are
+not available in this mode.
+
 The per-bot SDK profile adapter reuses the canonical profile eligibility,
 email-conflict and account-linking policy under the existing writer gate.
 Refreshing a healthy profile preserves running authority; changed or ineligible

@@ -19,7 +19,9 @@ from app.connector_errors import ConnectorError
 from app.schema_migrations import migrate
 from fastapi import HTTPException
 from pydantic_ai.models.test import TestModel as LocalTestModel
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
+from test_bot_slack_events import event, signed
+from test_bot_slack_installations import slack_sdk
 from test_bot_teams import APP, TENANT, activity, recorded_channel
 from test_gateway_login import CALLBACK, GATEWAY, MOYAI, Gateway, saved_credential, sign_in
 from test_product_deployment import configured
@@ -27,9 +29,10 @@ from test_product_deployment import environment as deployment_environment
 from test_product_deployment import isolated_postgres as postgres_fixture
 
 from moyai.api import create_app
+from moyai.bot_slack_models import BotSlackInboxSchedule
 from moyai.bot_teams import BotTeamsMessage
 from moyai.gateway_login_models import GatewayCredential
-from moyai.models import Turn
+from moyai.models import SlackInbox, Turn
 from moyai.product_identity import ProductGrant
 from moyai.product_resources import ProductResources
 from moyai.product_start import prepare_native_schema
@@ -38,6 +41,12 @@ from moyai.settings import Settings
 
 environment = deployment_environment
 isolated_postgres = postgres_fixture
+__all__ = ["slack_sdk"]
+
+
+@pytest.fixture
+def runtime(product):
+    return product[0]
 ACCOUNT = "litellm:" + hashlib.sha256(GATEWAY.encode()).hexdigest() + ":alice"
 PASSWORD = "synthetic-bootstrap-password"
 
@@ -1323,3 +1332,68 @@ async def test_a_teams_sender_signs_in_once_from_the_bots_link_and_is_then_that_
         assert "held" in await statuses()
         assert (await alice.post(f"/api/bots/{bot['id']}/teams/disconnect", json={"revision": revision})).status_code == 200
         assert "held" not in await statuses()
+
+
+async def test_a_bots_own_slack_app_sends_the_sign_in_link_and_then_answers_that_account(product, slack_sdk):
+    runtime, gateway, browser = product
+    runtime.settings.public_url, database, slack = MOYAI, runtime.database, runtime.bot_slack
+
+    async def slack_message(user: str = "UALICE01", kind: str = "message", channel: str = "DIRECT01", age: float = 0, **more) -> list[str]:
+        """One Slack event through the bot's own app, or with no user only what waits. The answer is every sign-in link sent."""
+        before = len(slack_sdk.calls)
+        if user:
+            stamp = f"{time.time() - age:.6f}"
+            raw, headers = signed(event(event_id="Ev" + stamp, event={
+                "type": kind, "user": user, "channel": channel, "channel_type": "im" if channel.startswith("D") else "channel",
+                "ts": stamp, "text": "<@UBOT001> hello", **more,
+            }))
+            assert (await alice.post(f"/hooks/bots/{bot['id']}/slack", content=raw, headers=headers)).status_code == 200
+        await slack.inputs()
+        private = [body for method, body in slack_sdk.calls[before:] if method == "chat.postEphemeral"]
+        assert all((body["channel"], body["user"], body.get("thread_ts")) == (channel, user, more.get("thread_ts")) for body in private)
+        return [body["text"].partition("|")[0].removeprefix("<") for body in private]
+
+    async def turns() -> list[str]:
+        async with database.sessions() as db:
+            return list(await db.scalars(select(Turn.actor_id).order_by(Turn.created_at)))
+
+    async with browser() as alice, browser() as bob:
+        assert (await sign_in(alice, gateway)).status_code == 303
+        alice.headers["X-CSRF-Token"] = (await alice.get("/api/me")).json()["csrf"]
+        bot = (await alice.post("/api/bots", json={"request_key": "slack", "name": "Release helper"})).json()["bot"]
+        app = (await alice.put(f"/api/bots/{bot['id']}/slack/app", json={
+            "revision": bot["revision"], "app_id": "ATEST001", "client_id": "123.456", "client_secret": "synthetic", "signing_secret": "synthetic-signing-secret",
+        })).json()
+        start = (await alice.post(f"/api/bots/{bot['id']}/slack/oauth", json={"revision": app["revision"]})).json()["url"]
+        done = {"state": parse_qs(urlsplit(start).query)["state"][0], "code": "synthetic-code"}
+        assert "bot_slack=connected" in (await alice.get("/oauth/bots/slack/complete", params=done)).headers["location"]
+        revision = (await alice.get(f"/api/bots/{bot['id']}")).json()["revision"]
+        assert (await alice.put(f"/api/bots/{bot['id']}/slack/channels", json={"revision": revision, "channel_ids": ["CPUBLIC1"]})).status_code == 200
+        (link,) = await slack_message()  # Not signed in from Slack yet, the bot's creator included: shown the link once, and the message waits.
+        assert link.startswith(MOYAI + "/auth/litellm/chat?link=") and await slack_message("") == [] and await turns() == []
+        async with database.sessions() as db:  # It waits for as long as the link can work, not until the next retry.
+            assert await db.scalar(select(func.count()).where(BotSlackInboxSchedule.next_attempt > (datetime.now(UTC) + timedelta(minutes=5)).isoformat())) == 1
+        assert await slack_message(channel="CPUBLIC1") == []  # Slack delivers a channel mention twice: one of the two gets the link, in its thread.
+        assert len(await slack_message(kind="app_mention", channel="CPUBLIC1", thread_ts="1795900000.000001")) == 1
+        assert await slack_message(age=601) == []  # Too old for a link to still work.
+        (bobs,) = await slack_message("UBOB0001")
+        assert "is answering the message you sent" in await sign_in_from(alice, gateway, link, "alice")
+        assert await slack_message("") == [] and await turns() == [ACCOUNT] * 2  # What waited for that sender is answered, nobody else's.
+        assert await slack_message() == [] and await turns() == [ACCOUNT] * 3
+        assert "is now you in Moyai" in await sign_in_from(bob, gateway, bobs, "bob") and await slack_message("UBOB0001") == [] and await turns() == [ACCOUNT] * 3  # Signing in does not share a bot.
+        alice.headers["X-CSRF-Token"] = (await alice.get("/api/me")).json()["csrf"]
+        revision = (await alice.get(f"/api/bots/{bot['id']}/sharing")).json()["revision"]
+        assert (await alice.put(f"/api/bots/{bot['id']}/members", json={"revision": revision, "username": "bob", "acknowledge_history": True, "permissions": {"can_use": True}})).status_code == 200
+        await credential_runs_out(runtime, BOBS_ACCOUNT)  # A sign-in the gateway has since refused does not count, though the bot is now shared.
+        gateway.refuse_token = True
+        (again,) = await slack_message("UBOB0001")
+        gateway.refuse_token = False
+        async with database.sessions.begin() as db:  # A message still waiting ten minutes after it was sent is never answered, however its sender signs in.
+            await db.execute(update(BotSlackInboxSchedule).values(next_attempt="2000"))
+        assert "Send Moyai your message again" in await sign_in_from(bob, gateway, again, "bob") and await slack_message("") == [] and await turns() == [ACCOUNT] * 3
+        assert await slack_message("UBOB0001") == [] and await turns() == [ACCOUNT] * 3 + [BOBS_ACCOUNT]  # Their next one is.
+        assert (await alice.post("/api/logout")).status_code == 200  # Signing out of Moyai ends it.
+        async with database.sessions() as db:
+            taken, sent = await db.scalar(select(SlackInbox.id).where(SlackInbox.status == "bot_admitted").order_by(SlackInbox.created_at)), len(slack_sdk.calls)
+        await slack.profiles.refresh(taken)  # A message that was already taken up is shown no link.
+        assert len(await slack_message()) == 1 and len(slack_sdk.calls) == sent + 1

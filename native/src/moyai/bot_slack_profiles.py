@@ -15,12 +15,13 @@ from app.db import Store
 from app.identities import PROFILE_REFRESH_SECONDS, profile_fields, record_profile_in
 from fastapi import HTTPException
 from slack_sdk.errors import SlackApiError
-from sqlalchemy import text
+from sqlalchemy import select, text, update
 
 from .background_stop import finish
 from .bot_models import Bot
-from .bot_slack_models import BotSlackApp
-from .models import SlackInbox
+from .bot_slack_models import BotSlackApp, BotSlackInboxSchedule
+from .gateway_login import FLOW_SECONDS, chat_link, signed_in
+from .models import SlackInbox, now
 
 if TYPE_CHECKING:
     from .database import Database
@@ -56,13 +57,18 @@ class ProfileConnection:
         return SimpleNamespace(fetchone=lambda: rows[0] if rows else None, fetchall=lambda: rows)
 
 
+def sender_of(envelope: dict[str, Any]) -> str:
+    return f"slack:{envelope.get('team_id')}:{(envelope.get('event') or {}).get('user')}"
+
+
 class BotSlackProfiles:
     def __init__(self, database: Database):
         self.database = database
 
     async def refresh(self, inbox_id: str, *, force: bool = False) -> None:
         identity = self.database._identity()
-        if not identity.settings.slack_identity_linking_enabled:
+        gateway = identity.settings.gateway_only()
+        if not gateway and not identity.settings.slack_identity_linking_enabled:
             raise HTTPException(403, "Slack identity linking is disabled.")
         async with self.database.sessions() as db:
             inbox = await db.get(SlackInbox, inbox_id)
@@ -80,10 +86,74 @@ class BotSlackProfiles:
             thread = await self.database.bot_slack_inputs.thread(db, app, message)
             if bot is None or bot.state != "active" or not host.accepts(message.source, subscribed=thread is not None):
                 return
+        if gateway:  # No profile is read: a sender is whoever signed in from the bot's link.
+            return await self.sign_in(inbox_id, saved, message) if inbox.status == "bot_pending" else None
         await self.refresh_user(
             saved.bot_id, saved.installation_id, saved.generation,
             message.origin["team_id"], message.origin["user_id"], force=force,
         )
+
+    async def sign_in(self, inbox_id: str, saved: Any, message: Any) -> None:
+        """A sender who has not signed in from the bot's link is shown it, where nobody else sees it.
+
+        Their message is then held (``bot_held``), which nothing reads again by itself. Only that sign-in brings it
+        back (release), and only until ten minutes after it was sent. A message that did not address the bot gets
+        no link and is not held.
+        """
+        identity, origin = self.database._identity(), message.origin
+        sender_id, until = sender_of(saved.envelope), float(origin["message_ts"]) + FLOW_SECONDS
+        latest = text(f"SELECT COALESCE(MAX(id),0) FROM {identity._table('identity_audit')} WHERE source_id=:id")
+        async with self.database.sessions() as db:
+            # The audit row is read first: a sign-in before this read shows in the account, and one after it moves the row.
+            audit = await db.scalar(latest, {"id": sender_id})
+            account = await identity.gateway_account(db, sender_id)
+        if account and await signed_in(self.database, account):
+            return
+        # Slack delivers a mention in a channel as a message and as a mention; the link goes out for one of them.
+        if until <= time.time() or not (message.direct or message.event.get("type") == "app_mention"):
+            raise HTTPException(403, "This Slack sender has not signed in.")
+
+        async def token() -> str:
+            async with self.database.sessions.begin() as db:
+                app = await self.database.bot_slack._app(db, saved.bot_id, lock=True)
+                if app.id != saved.installation_id or app.generation != saved.generation:
+                    raise PermissionError("The Slack installation changed before the sign-in link was sent.")
+                return await self.database.bot_slack.token(db, app)
+
+        # A rotating refresh token must commit even if its caller is cancelled. When Slack does not take the link,
+        # the input stays as it is and is read again while a link can still work.
+        await self.database.bot_slack.client(await finish(asyncio.create_task(token()))).chat_postEphemeral(
+            channel=origin["channel_id"], user=origin["user_id"],
+            # Slack shows a private reply in a thread only once that thread exists.
+            thread_ts=origin["thread_ts"] if origin["thread_ts"] != origin["message_ts"] else None,
+            text=f"<{chat_link(self.database, sender_id, audit)}|Sign in with LiteLLM Gateway> to use this bot from "
+                 "Slack. Open the link within ten minutes; it works once. I then answer what you sent.",
+        )
+        async with self.database.sessions.begin() as db:
+            await db.execute(update(SlackInbox).where(SlackInbox.id == inbox_id, SlackInbox.status == "bot_pending").values(status="bot_held"))
+            await db.execute(update(BotSlackInboxSchedule).where(BotSlackInboxSchedule.inbox_id == inbox_id).values(
+                next_attempt=datetime.fromtimestamp(until, UTC).isoformat(),
+            ))
+        # The link works only while the sender's latest audit row is the one it was made after. A sign-in or sign-out
+        # that moved the row while this message was being read found nothing of it held, and the link just sent is
+        # dead. So the message is brought back here and read again: taken up, or shown a link that works.
+        async with self.database.sessions() as db:
+            moved = audit != await db.scalar(latest, {"id": sender_id})
+        if moved:
+            await self.release(sender_id)
+            await self.sign_in(inbox_id, saved, message)
+
+    async def release(self, sender_id: str) -> int:
+        """Bring back now the inputs held for this sender's sign-in whose wait is not over. The answer is how many."""
+        async with self.database.sessions.begin() as db:
+            # Locked, so that every input counted here does come back: nothing else can finish one meanwhile.
+            held = await db.scalars(select(SlackInbox).join(
+                BotSlackInboxSchedule, BotSlackInboxSchedule.inbox_id == SlackInbox.id,
+            ).where(SlackInbox.status == "bot_held", BotSlackInboxSchedule.next_attempt > now()).with_for_update(of=SlackInbox))
+            waiting = [row.id for row in held if sender_of(self.database.bot_slack_inputs.envelope(row).envelope) == sender_id]
+            await db.execute(update(SlackInbox).where(SlackInbox.id.in_(waiting)).values(status="bot_pending"))
+            await db.execute(update(BotSlackInboxSchedule).where(BotSlackInboxSchedule.inbox_id.in_(waiting)).values(next_attempt=""))
+        return len(waiting)
 
     async def refresh_user(
         self, bot_id: str, installation_id: str, generation: int, team_id: str, user_id: str,

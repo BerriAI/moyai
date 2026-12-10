@@ -503,7 +503,7 @@ def routes(runtime: Runtime, *, enabled: bool) -> APIRouter:
         if chat := flow.get("chat"):
             waiting = await source_io(product.store_proxy.link_sender_to_gateway, chat["id"], chat["audit"], account, chat["name"])
             if waiting is not None:
-                waiting += await database.bot_teams.release(chat["id"])
+                waiting += await database.bot_teams.release(chat["id"]) + await runtime.bot_slack.profiles.release(chat["id"])
             response = finished(_page(LINK_ENDED if waiting is None else (
                 f"The {chat['name']} is now you in Moyai. "
                 + ("Moyai is answering the message you sent." if waiting else "Send Moyai your message again.")
