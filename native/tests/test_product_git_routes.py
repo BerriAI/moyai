@@ -292,7 +292,7 @@ async def test_cli_clones_and_pushes_with_the_chats_connection_and_the_computer_
     assert {credential for _, credential in host.seen} == {""}
     # Two connections for one repository do not say which one the chat means, as for the built-in agent.
     twice = RunScope("session", "turn", "google:owner", "test", 2 * await rig.connections.resolve_grants("google:owner", ["github"]))
-    assert await product_git_routes.access(rig.connections, twice, "github", "", "org/repo", writing=False) == ("org/repo", {})
+    assert await product_git_routes.access(rig.connections, twice, "github", "", "org/repo", writing=False) == ("org/repo", {}, None)
 
 
 async def test_only_what_git_asks_of_a_host_is_sent_on(rig: SimpleNamespace) -> None:
@@ -328,6 +328,47 @@ async def test_gitlab_project_is_pushed_with_its_connections_token_and_the_push_
     assert received.read_text() == "GIT_PUSH_OPTION_0=merge_request.create\nGIT_PUSH_OPTION_1=ci.skip\n"
     assert {host.credential(request) for request in range(len(host.seen))} == {"oauth2:synthetic-token"}
     assert guarded and all(options == {"allow_loopback_http": True} for options in guarded)
+    # A connection that may push and may not open a merge request: GitLab would open one for the option all the same.
+    limited, pkt = {"allowed_tools": ["checkout", "publish_branch"]}, product_git_routes.pkt
+    rig.turn.own.extend(replace(grant, policy=grant.policy | limited) for grant in rig.grants)
+    rig.start_turn()
+    # A push this large is asked about first with an empty one, then sent in pieces.
+    (computer.home / "project/large").write_bytes(os.urandom(2_000_000))
+    await computer.commit("project", "More")
+    # GitLab takes `mr` for `merge_request`, and dots and blanks before the name.
+    refused = await computer.git("push", "origin", "HEAD:main", "HEAD:other", "-o", "ci.skip", "-o", ".. mr .title=More", cwd="project")
+    assert refused.returncode and all(
+        f"! [remote rejected] HEAD -> {branch} ({product_git_routes.NO_MERGE_REQUEST.decode()})" in refused.stderr for branch in ("main", "other")
+    ), refused.stderr
+    reached = len(host.seen)
+    update, asks = b"%b %b refs/heads/main" % (b"0" * 40, b"1" * 40), b"0000" + pkt(b"merge_request.create") + b"0000"
+    async with rig.broker() as cli:
+        for content, status in (
+            # A client that reads no report is told another way, wherever it said that the push has options.
+            *((pkt(update) + pkt(update + b"\0push-options " + offered) + asks, 403) for offered in (b"report-status", b"side-band-64k")),
+            # A push from a shallow clone begins with lines that are not ref updates.
+            (pkt(b"shallow " + b"1" * 40) + pkt(update + b"\0push-options report-status side-band-64k") + asks, 200),
+            # What is not a push as git writes one goes nowhere: cut short, a length git reads as the end of a section
+            # (there are two), one that is no length, and more updates than are read.
+            (pkt(update + b"\0push-options") + b"0000" + pkt(b"ci.skip"), 400), (b"00010" + b"x" * 12 + b"0000", 400),
+            (b"000200" + b"x" * 508 + b"0000", 400), (b"+0x40000", 400), (pkt(b"x" * 60_000) * 18 + b"0000", 400),
+        ):
+            answer = await cli.post("/git/gitlab/group/subgroup/project-7.git/git-receive-pack", content=content)
+            assert answer.status_code == status, content[:60]
+        assert len(host.seen) == reached and "A fix" in await host.git("group/subgroup/project-7", "log", "-1", "--format=%s", "main")
+        # A megabyte of updates is still read and sent on. The host is told of no encoding it would undo before it
+        # reads a push that was read here.
+        large = pkt(b"x" * 60_000) * 17 + b"0000"
+        await cli.post("/git/gitlab/group/subgroup/project-7.git/git-receive-pack", content=large, headers={"content-encoding": "gzip"})
+        assert len(host.seen) == reached + 1 and "content-encoding" not in host.sent[-1]
+    # Its other pushes and its fetches go on as git sent them.
+    assert not (await computer.git("push", "-q", "origin", "HEAD:main", "-o", "ci.skip", cwd="project")).returncode
+    assert received.read_text() == "GIT_PUSH_OPTION_0=ci.skip\n" and "More" in await host.git("group/subgroup/project-7", "log", "-1", "--format=%s", "main")
+    assert not (await computer.git("fetch", "-q", "origin", cwd="project")).returncode
+    # GitHub opens nothing for a push option, so a GitHub connection with the same list is not read.
+    assert not (await computer.git("clone", "-q", "https://github.com/org/repo")).returncode
+    await computer.commit("repo", "A fix")
+    assert not (await computer.git("push", "-q", "origin", "HEAD:main", "-o", "mr.create", cwd="repo")).returncode
     # The selected project was renamed, and its old path may now be another project the token also reaches.
     host.project = "group/renamed"
     del host.seen[:]
@@ -397,7 +438,9 @@ async def test_persons_own_github_sign_in_acts_as_them_with_no_limit_added_here(
 
 
 async def test_persons_own_gitlab_sign_in_reaches_the_gitlab_they_signed_in_to_as_them(rig: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
-    computer, host, own = rig.computer, rig.host, Grant("own", "gitlab", 1, "", False, {"oauth": True, "product": None})
+    # A list of allowed actions is for a workspace connection: none holds the person's own sign-in to anything.
+    policy = {"oauth": True, "product": None, "allowed_tools": ["checkout"]}
+    computer, host, own = rig.computer, rig.host, Grant("own", "gitlab", 1, "", False, policy)
     monkeypatch.setattr(personal_oauth, "credentials", AsyncMock(return_value={"access_token": "the-persons-own-token"}))
     rig.connections.settings.gitlab_oauth_base_url = rig.gitlab
     rig.turn.own.append(own)
@@ -405,8 +448,8 @@ async def test_persons_own_gitlab_sign_in_reaches_the_gitlab_they_signed_in_to_a
     # A project the workspace's connection was never given, any branch of it and any push option: GitLab decides.
     assert not (await computer.git("clone", "-q", rig.gitlab + "/org/secret.git")).returncode
     await computer.commit("secret", "A fix")
-    assert not (await computer.git("push", "-q", "-o", "ci.skip", "origin", "HEAD:main", cwd="secret")).returncode
-    assert host.credential() == "oauth2:the-persons-own-token" and "ci.skip" in (host.root / "org/secret.git/options").read_text()
+    assert not (await computer.git("push", "-q", "-o", "merge_request.create", "origin", "HEAD:main", cwd="secret")).returncode
+    assert host.credential() == "oauth2:the-persons-own-token" and "merge_request.create" in (host.root / "org/secret.git/options").read_text()
     # It is not sent to GitHub, it stays out of the computer, and a Slack thread does not act as them.
     assert (await computer.git("ls-remote", "https://github.com/org/repo")).returncode and not host.seen[-1][1]
     assert not computer.holds("the-persons-own-token")

@@ -38,6 +38,13 @@ PROVIDERS = {"github": "GitHub", "gitlab": "GitLab"}
 TURNED_DOWN = "{} did not accept the connection this chat uses. Reconnect it in Settings."
 # All git asks a host over HTTP: what it has, a fetch and a push.
 CALLS = ("info/refs", "git-upload-pack", "git-receive-pack")
+LENGTH = re.compile(rb"[0-9a-f]{4}")
+UPDATE = re.compile(rb"[0-9a-f]+ [0-9a-f]+ ([^\0\n]+)")
+# A push option GitLab reads as one about a merge request: it takes `mr` for the name too, and dots and blanks around it.
+MERGE_REQUEST = re.compile(rb"[\s.]*(merge_request|mr)\s*\.")
+NO_MERGE_REQUEST = b"the GitLab connection this chat uses may not open merge requests: push without merge_request (mr) options"
+# A push's ref updates and push options are read into memory up to this size, which is some 8,000 refs.
+MAX_HEAD = 1024 * 1024
 SENT_ON = ("accept", "content-encoding", "content-length", "content-type", "git-protocol", "user-agent")
 API_SENT_ON = ("accept", "content-type", "graphql-features", "user-agent", "x-github-api-version")
 # A path GitHub reads one way only, so a request cannot leave its API.
@@ -46,12 +53,71 @@ API_PATH = re.compile(r"[A-Za-z0-9_.~:@,+=/-]+")
 TIMEOUT = httpx.Timeout(300, connect=10)
 
 
+def pkt(line: bytes) -> bytes:
+    return b"%04x" % (len(line) + 4) + line
+
+
+class Head:
+    """The start of a push, kept as it is read so that the push can be sent on whole."""
+
+    def __init__(self, body: AsyncIterator[bytes]) -> None:
+        self.body, self.sent, self.at = body, bytearray(), 0
+
+    async def read(self, size: int) -> bytes:
+        while len(self.sent) < self.at + size:
+            if not (chunk := await anext(self.body, b"")):
+                raise ValueError("The push ends inside its start.")
+            self.sent += chunk
+        self.at += size
+        return bytes(self.sent[self.at - size:self.at])
+
+    async def section(self) -> list[bytes]:
+        """The pkt-lines up to the next flush packet."""
+        lines = list[bytes]()
+        while (length := await self.read(4)) != b"0000":
+            # git's reader also takes capitals and ends a section at 0001 or 0002. Those are refused, so the host
+            # reads the lines that are checked here.
+            if not LENGTH.fullmatch(length) or int(length, 16) < 4 or self.at + int(length, 16) > MAX_HEAD:
+                raise ValueError("Not a pkt-line.")
+            lines.append(await self.read(int(length, 16) - 4))
+        return lines
+
+    async def whole(self) -> AsyncIterator[bytes]:
+        yield bytes(self.sent)
+        async for chunk in self.body:
+            yield chunk
+
+
+async def refusal(head: Head) -> Response | None:
+    """The answer to a push that carries a merge-request push option, as a result git shows for each ref.
+
+    GitLab opens or changes a merge request for such an option as part of the push, with the rights of the token's
+    owner. So a connection that may push and may not open a merge request is held to that here.
+    """
+    try:
+        updates = await head.section()
+        # git reads what a push can do from every update, not only the first.
+        able = b"".join(update.partition(b"\0")[2] for update in updates)
+        if b"push-options" not in able or not any(map(MERGE_REQUEST.match, await head.section())):
+            return None
+    except ValueError:
+        return Response(status_code=400)
+    if b"report-status" not in able or b"side-band-64k" not in able:
+        return PlainTextResponse(NO_MERGE_REQUEST + b"\n", 403)
+    report = pkt(b"unpack ok\n") + b"".join(
+        pkt(b"ng %b %b\n" % (update[1], NO_MERGE_REQUEST)) for update in map(UPDATE.match, updates) if update
+    ) + b"0000"
+    banded = b"".join(pkt(b"\x01" + report[at:at + 60_000]) for at in range(0, len(report), 60_000))
+    return Response(banded + b"0000", media_type="application/x-git-receive-pack-result")
+
+
 def own_account(scope: RunScope, provider: str = "github") -> Grant | None:
     """The person's own GitHub or GitLab sign-in, where the chat has it.
 
     git and gh then act as that person, as in their own terminal. That is for a chat the person is in and for a run
     of their own automation. With either credential the host decides what a push or a request may do: nothing here
-    adds a branch rule or refuses a review or a merge.
+    adds a branch rule or refuses a review or a merge. Only a workspace connection is held to its own setting for
+    merge requests (`refusal`).
     """
     return next((
         grant for grant in scope.grants
@@ -79,25 +145,25 @@ def reason(error: Exception) -> str:
 
 async def access(
     connections: ProductConnections, scope: RunScope, provider: str, origin: str, repository: str, *, writing: bool,
-) -> tuple[str, dict[str, str]]:
+) -> tuple[str, dict[str, str], Grant | None]:
     """The repository's name on its host, and the credential for it: the person's own sign-in, or else the one
-    workspace connection selected for the chat that allows this."""
+    workspace connection selected for the chat that allows this, which is then named too."""
     account, user = own_account(scope, provider), "x-access-token" if provider == "github" else "oauth2"
     if account is not None:
         token = (await connections.credentials(scope, account, write=writing))["access_token"]
-        return repository, {"Authorization": "Basic " + base64.b64encode(f"{user}:{token}".encode()).decode()}
+        return repository, {"Authorization": "Basic " + base64.b64encode(f"{user}:{token}".encode()).decode()}, None
     connector = getattr(connections.connectors, provider)
     try:
         target = await source_database(connector.target, repository)
     except ConnectorError:
-        return repository, {}
+        return repository, {}, None
     selected = [
         grant for grant in scope.grants
         if grant.kind == provider and (grant.policy.get("product") or {}).get("repository_id") == target
         and permits(grant, "publish_branch" if writing else "checkout", writing=writing)
     ]
     if len(selected) != 1:
-        return repository, {}
+        return repository, {}, None
     token = (await connections.credentials(scope, selected[0], write=writing))["access_token"]
     if provider == "github":
         # The token is for that repository alone; its current name also serves one it was renamed from.
@@ -108,7 +174,7 @@ async def access(
             lambda bound: bound.gitlab.request("GET", f"/projects/{target}", token=token, base_url=origin),
         )
         name, _ = metadata(info, origin=origin, target=target, requested_url=f"{origin}/{repository}")
-    return name, {"Authorization": "Basic " + base64.b64encode(f"{user}:{token}".encode()).decode()}
+    return name, {"Authorization": "Basic " + base64.b64encode(f"{user}:{token}".encode()).decode()}, selected[0]
 
 
 async def pull_request_token(connections: ProductConnections, scope: RunScope, *, writing: bool) -> str:
@@ -165,19 +231,29 @@ def product_git_routes(runtime: Runtime) -> APIRouter:
                 repository = urlsplit(canonical_repository_url(f"{origin}/{path.removesuffix('/' + call)}")).path[1:]
             except ValueError:
                 return Response(status_code=403)
-            repository, credential = await access(connections, scope, provider, origin, repository, writing=writing)
+            repository, credential, shared = await access(connections, scope, provider, origin, repository, writing=writing)
         except (PermissionError, HTTPException) as error:
             return PlainTextResponse(reason(error) + "\n", 403)
         except (ConnectorError, LookupError, ValueError, TypeError):
             return PlainTextResponse("The connection for that repository could not be used.\n", 502)
         headers = {name: request.headers[name] for name in SENT_ON if name in request.headers}
+        content = request.stream() if request.method == "POST" else None
+        if content and shared and (provider, call) == ("gitlab", "git-receive-pack") and not permits(
+            shared, "open_merge_request", writing=True,
+        ):
+            head = Head(content)
+            if (refused := await refusal(head)) is not None:
+                return refused
+            # The host is told of no encoding to undo, so it reads the push as it was read here.
+            headers.pop("content-encoding", None)
+            content = head.whole()
         client = httpx.AsyncClient(timeout=TIMEOUT, transport=GitLabTransport(
             allow_loopback_http=connections.connectors.gitlab.allow_loopback_http,
         ) if provider == "gitlab" else None)
         try:
             upstream = await client.send(client.build_request(
                 request.method, f"{origin}/{repository}.git/{call}", params=asked,
-                content=request.stream() if request.method == "POST" else None,
+                content=content,
                 headers={**headers, **credential, "Accept-Encoding": "identity"},
             ), stream=True)
         except BaseException as error:
