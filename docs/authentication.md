@@ -100,7 +100,9 @@ again after five minutes, and keeps offering the last list while the gateway can
 answer. Wherever
 work runs as them (chats, Slack, automations, goals, swarms, responsibilities and
 the bots they own) Moyai accepts the model they name and LiteLLM decides each call.
-Anyone else keeps the models Moyai ships with.
+Anyone else keeps the models Moyai ships with. A message someone else sends to a bot
+is that sender's work unless an administrator chose the creator to pay, so the sender's
+own LiteLLM permissions and budget decide the call to the bot's model.
 
 Their role follows the gateway: at every sign-in a gateway proxy admin becomes a
 Moyai administrator and anyone else a member, so a role edited in Moyai lasts until

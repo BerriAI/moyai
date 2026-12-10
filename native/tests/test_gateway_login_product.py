@@ -1391,6 +1391,8 @@ async def test_a_bots_own_slack_app_sends_the_sign_in_link_and_then_answers_that
             await db.execute(update(BotSlackInboxSchedule).values(next_attempt="2000"))
         assert "Send Moyai your message again" in await sign_in_from(bob, gateway, again, "bob") and await slack_message("") == [] and await turns() == [ACCOUNT] * 3
         assert await slack_message("UBOB0001") == [] and await turns() == [ACCOUNT] * 3 + [BOBS_ACCOUNT]  # Their next one is.
+        async with database.sessions() as db:  # Until an administrator chooses who pays, it is theirs to pay for as well.
+            assert await db.scalar(select(Turn.billing_payer_id).where(Turn.actor_id == BOBS_ACCOUNT)) == BOBS_ACCOUNT
         assert (await alice.post("/api/logout")).status_code == 200  # Signing out of Moyai ends it.
         async with database.sessions() as db:
             taken, sent = await db.scalar(select(SlackInbox.id).where(SlackInbox.status == "bot_admitted").order_by(SlackInbox.created_at)), len(slack_sdk.calls)

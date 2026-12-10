@@ -239,8 +239,9 @@ two concrete implementations genuinely differ.
    budget govern the run.
 3. **Resource grantor:** the account that supplied a particular sign-in, secret,
    repository, environment, session, or bot grant.
-4. **Payer:** the creator's admitted billing identity, independent of the sender
-   and resource grantor.
+4. **Payer:** the billing identity the workspace setting names, independent of
+   the resource grantor: the sender, or the creator where an administrator chose
+   that.
 
 Current `RunScope.actor_id` and `ProductGrant.user_id` assume requester-based
 authority. A shared bot cannot safely be implemented by replacing the sender

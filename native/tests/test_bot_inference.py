@@ -77,6 +77,11 @@ async def shared_bot(ctx, *, connected=False):
     return member, bot
 
 
+async def creator_pays(ctx):
+    async with ctx.product.database.sessions.begin() as db:
+        await change_policy(db, BillingPolicyEdit(mode="session_creator", revision=0), ctx.product.actor)
+
+
 @pytest.mark.parametrize("child", [False, True])
 @pytest.mark.parametrize("setting", [None, "message_sender", "session_creator"])
 async def test_inference_uses_workspace_payer_and_preserves_shared_sender(inference, child, setting):
@@ -110,6 +115,7 @@ async def test_inference_uses_workspace_payer_and_preserves_shared_sender(infere
 
 async def test_payer_revocation_refuses_new_inference_before_dispatch(inference):
     ctx = inference
+    await creator_pays(ctx)
     await shared_bot(ctx)
     await demote(ctx.product)
     with pytest.raises((PermissionError, HTTPException)):
@@ -151,6 +157,7 @@ async def send_through_broker(ctx):
 @pytest.mark.parametrize("child", [False, True])
 async def test_connected_bot_broker_restores_only_sealed_credentials_and_keeps_payer(inference, child):
     ctx = inference
+    await creator_pays(ctx)
     member, _ = await shared_bot(ctx, connected=True)
     if child:
         await DelegationService(ctx.product.database).start(ctx.scope, "child", "Bounded child.")
@@ -161,7 +168,8 @@ async def test_connected_bot_broker_restores_only_sealed_credentials_and_keeps_p
     assert response.status_code == 200 and len(sent) == 1
     async with ctx.product.database.sessions() as db:
         ledger = await db.scalar(select(ProductInferenceRequest))
-        assert ledger.actor_id == (await db.get(Turn, ctx.turn.id)).actor_id == member.id  # The sender pays; the account stays its giver's.
+        assert ledger.actor_id == ctx.product.actor.id
+        assert (await db.get(Turn, ctx.turn.id)).actor_id == member.id
 
 
 @pytest.mark.parametrize("mutation", ["policy", "read_only", "kind", "revision", "resource", "audience", "revoked"])
