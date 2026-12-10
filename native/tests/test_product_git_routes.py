@@ -16,6 +16,7 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -23,13 +24,13 @@ import uvicorn
 from app.db import Store
 from app.security import Security as SourceSecurity
 from cryptography.fernet import Fernet
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from test_harness_turn import runner
 from test_product_connections import github_accounts, gitlab_accounts
 from test_product_identity import settings_for
 
-from moyai import product_git_routes
-from moyai.contracts import RunScope
+from moyai import personal_oauth, product_git_routes
+from moyai.contracts import Grant, RunScope
 from moyai.product_connections import ProductConnections
 from moyai.product_inference_routes import turn_key
 from moyai.security import Security
@@ -37,7 +38,7 @@ from moyai.security import Security
 PRIVATE = {"org/repo", "org/secret", "group/subgroup/project-7"}
 MINE = "this chat pushes only to branches named moyai/session/..."
 OPTIONS = "this chat's pushes take only the merge_request.create, .draft, .target and .title options"
-OVER = "This chat's turn is over, or its connections changed."
+OVER = "This execution has been stopped or superseded."
 # What GitHub's GraphQL answers here, whatever was asked: the repository, with no pull request yet, and a new one.
 GRAPHQL = {"data": {
     "repository": {
@@ -59,7 +60,7 @@ class Host:
         # Each git request with its credential, each API call with its credential and body, and every request's headers.
         self.seen, self.asked, self.sent = list[tuple[str, str]](), list[tuple[str, str, bytes]](), list[dict[str, str]]()
         # The tokens asked for, and GitLab's word on which project has the selected id.
-        self.minted, self.project = list[Any](), "group/subgroup/project-7"
+        self.minted, self.project, self.revoked = list[Any](), "group/subgroup/project-7", set[str]()
 
     def create(self, name: str) -> None:
         path, work = self.root / (name + ".git"), self.root / "work" / name
@@ -119,9 +120,10 @@ class Host:
         call = scope["method"] + " " + scope["path"] + ("?" + query if query else "")
         answer = self.api(call, headers.get("authorization", ""), body)
         if answer is not None:
-            return await reply(200, json.dumps(answer).encode(), {"content-type": "application/json", "x-oauth-scopes": "repo"})
+            status = 401 if headers.get("authorization") in self.revoked else 200
+            return await reply(status, json.dumps(answer).encode(), {"content-type": "application/json", "x-oauth-scopes": "repo"})
         self.seen.append((call, headers.get("authorization", "")))
-        if scope["path"].split(".git/")[0].strip("/") in PRIVATE and "authorization" not in headers:
+        if scope["path"].split(".git/")[0].strip("/") in PRIVATE and headers.get("authorization") in {None, *self.revoked}:
             return await reply(401, b"", {"www-authenticate": "Basic"})
         process = await asyncio.create_subprocess_exec(
             "git", "http-backend", stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, env={
@@ -198,12 +200,12 @@ async def rig(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[
             "INSERT INTO users(id,kind,email,name,created_at,updated_at) VALUES(?,?,?,?,?,?)",
             ("google:owner", "google", "owner@example.test", "Owner", "2026-12-09", "2026-12-09"),
         )
-    turn = SimpleNamespace(over=False)
+    turn = SimpleNamespace(over=False, own=list[Grant]())
 
     async def authorize(scope: RunScope) -> list[Any]:
         if turn.over:
-            raise PermissionError("This execution has been stopped or superseded.")
-        live = {grant.id: grant for grant in await connections.resolve_grants(scope.actor_id, ["github", "gitlab"])}
+            raise HTTPException(403, OVER)
+        live = {grant.id: grant for grant in [*await connections.resolve_grants(scope.actor_id, ["github", "gitlab"]), *turn.own]}
         current = [live[grant.id] for grant in scope.grants if grant.id in live]
         if [(grant.id, grant.revision) for grant in current] != [(grant.id, grant.revision) for grant in scope.grants]:
             raise PermissionError("Connection access changed. Start a fresh authorized turn.")
@@ -387,6 +389,43 @@ async def test_read_only_connection_does_not_push_and_a_turn_that_is_over_reache
         assert (await cli.get("/github/repos/org/repo/pulls")).status_code == 403
         assert (await cli.get("/git/github/org/public.git/info/refs?service=git-upload-pack")).status_code == 403
     assert (len(host.seen), len(host.asked), len(host.minted)) == reached
+
+
+async def test_persons_own_github_sign_in_acts_as_them_with_no_limit_added_here(rig: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    computer, host, own = rig.computer, rig.host, Grant("own", "github", 1, "", False, {"oauth": True})
+    # The saved sign-in is read as the built-in agent reads it; this stands in for what it holds.
+    monkeypatch.setattr(personal_oauth, "credentials", AsyncMock(return_value={"access_token": "the-persons-own-token"}))
+    rig.turn.own.append(own)
+    rig.start_turn(grants=[own, *rig.grants])  # GitLab is still reached with the workspace's connection, never with this token.
+    listed = await computer.git("ls-remote", rig.gitlab + "/group/subgroup/project-7.git")
+    assert (listed.returncode, host.credential()) == (0, "oauth2:synthetic-token")
+    # Any repository GitHub lets them reach and any branch of it, not a list or a naming rule of Moyai's.
+    assert not (await computer.git("clone", "-q", "https://github.com/org/secret")).returncode
+    await computer.commit("secret", "A fix")
+    assert not (await computer.git("push", "-q", "origin", "HEAD:main", cwd="secret")).returncode
+    assert host.credential() == "x-access-token:the-persons-own-token" and not computer.holds("the-persons-own-token")
+    async with rig.broker() as cli:
+        # A merge is theirs to make, with their own token and none made by the App. A push to GitLab keeps the workspace's rule.
+        assert (await cli.put("/github/repos/org/secret/pulls/7/merge")).status_code == 200
+        assert host.asked == [("PUT /repos/org/secret/pulls/7/merge", "Bearer the-persons-own-token", b"")] and not host.minted
+        push = "/git/gitlab/group/subgroup/project-7.git/git-receive-pack"
+        assert (await cli.post(push, content=update("refs/heads/main") + b"0000")).status_code == 403
+        # GitHub turned their token down: they are told to reconnect it, not that nothing is selected.
+        host.revoked = {"Bearer the-persons-own-token", "Basic " + base64.b64encode(b"x-access-token:the-persons-own-token").decode()}
+        said = [(await computer.git("ls-remote", "origin", cwd="secret")).stderr, (await cli.get("/github/repos/org/secret/pulls")).text]
+        assert all("Reconnect it in Settings." in answer for answer in said), said
+        host.revoked.clear()
+        # Where the workspace made GitHub read-only they read and change nothing, and are told why.
+        rig.store.execute("INSERT INTO connection_policies(provider,enabled,read_only) VALUES('github',1,1)")
+        rig.start_turn(grants=[own])
+        cli.headers["authorization"] = "Bearer " + rig.request["key"]
+        refused = (await computer.git("push", "origin", "HEAD:refs/heads/more", cwd="secret")).stderr
+        answers = [await cli.get("/github/repos/org/secret/pulls"), await cli.put("/github/repos/org/secret/pulls/7/merge")]
+        assert "This provider is read only in the workspace." in refused and [answer.status_code for answer in answers] == [200, 403]
+    # A run nobody watches does not act as them.
+    rig.start_turn(grants=[own], surface="automation")
+    unwatched = await computer.git("ls-remote", "https://github.com/org/secret")
+    assert unwatched.returncode and "No GitHub connection selected for this chat allows reading org/secret." in unwatched.stderr
 
 
 @pytest.mark.skipif(shutil.which("gh") is None, reason="gh is not installed here")

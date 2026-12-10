@@ -231,12 +231,9 @@ class TurnAdmission:
             await bind_payer(self.database, transaction, turn, session, bot=bot_input,
                              origin=billing_origin or (bot_input.parent if bot_input else None),
                              interactive=not (swarm_generated or automation_generated or responsibility_generated or delegated_authority))
-            # Where the setting above has a Slack sender pay, their gateway account pays. If the one it names has not
-            # signed in, such as whoever started a thread, the sender of this message pays.
+            # Where a Slack sender pays, the gateway account they signed in as does.
             identity, payer = self.database._identity(), turn.billing_payer_id or actor.id
-            if payer.startswith("slack:") and (account := (
-                await identity.gateway_account(transaction, payer) or await identity.gateway_account(transaction, actor.id)
-            )):
+            if payer.startswith("slack:") and (account := await identity.gateway_account(transaction, payer)):
                 turn.billing_payer_id = account
                 turn.billing_payer_version = (await identity.current_for_admission(transaction, account)).grant.authority_version
             grants = bot_input.grants if bot_input is not None else await self.database.resolve_grants(

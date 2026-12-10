@@ -906,17 +906,18 @@ async def test_cli_turn_answers_requests_for_moyais_own_tools_itself(monkeypatch
         assert rig.process.lines[0]["mcp"] == []
 
 
-async def test_cli_turn_names_the_hosts_of_the_chats_repository_connections(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("github", [{"oauth": True}, {"product": {"repository_id": 1}}])
+async def test_cli_turn_names_the_hosts_of_the_chats_repository_connections(monkeypatch: pytest.MonkeyPatch, github: dict[str, Any]) -> None:
     rig = Rig(monkeypatch, [
         {"type": "done", "text": "Done.", "stop_reason": "end_turn", "input_tokens": 1, "output_tokens": 1},
     ])
     await rig.run(grants=[
-        Grant("one", "github", 1, "", policy={"product": {"repository_id": 1}}),
+        Grant("one", "github", 1, "", policy=github),
         Grant("two", "gitlab", 1, "", policy={"product": {"repository_id": 2, "base_url": "https://gitlab.example.test"}}),
         Grant("slack", "slack", 1, "", policy={"product": {"access": "organization"}}),
-        Grant("signed-in", "github", 1, "", policy={"oauth": True}),
+        Grant("mail", "gmail", 1, "", policy={"oauth": True}),
     ])
-    # Hosts only: which repositories a connection covers, and its credential, stay with the broker.
+    # Their own GitHub sign-in or the workspace's connection, hosts only: the repositories and credentials stay with the broker.
     assert rig.process.lines[0]["git"] == {"https://github.com": "github", "https://gitlab.example.test": "gitlab"}
 
 
