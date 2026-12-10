@@ -183,7 +183,7 @@ Register these URLs in the dedicated Slack app, using your `app_url`:
 - Interactions: `/hooks/slack/interactions`
 
 Enable the message/app-mention subscriptions and scopes requested by Moyai's
-**Connections → Slack** flow, and complete OAuth there. A pasted bot token does
+**Admin settings → Slack** flow, and complete OAuth there. A pasted bot token does
 not replace that installation. Keep the sender/team/domain allowlist scoped while
 testing. The Slack webhook must be reachable over HTTPS with its signing-secret
 validation; do not put an interactive employee SSO challenge in front of it.

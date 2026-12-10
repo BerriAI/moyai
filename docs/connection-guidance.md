@@ -8,8 +8,8 @@ It does not test provider health.
 
 To use an account, open **Settings → General preferences → Connections**, choose
 **Choose connections**, check the account, and send a new message. Add or reconnect
-accounts in **Settings → Connections**. Organization setup may require an
-administrator. Disabled, disconnected, revoked, or ineligible accounts are omitted.
+accounts in **Settings → Connections**. Workspace installs are in **Settings →
+Admin settings** and need an administrator. Disabled, disconnected, revoked, or ineligible accounts are omitted.
 
 ## Access boundary
 

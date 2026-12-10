@@ -51,6 +51,8 @@ def routes(runtime: Runtime, actor) -> APIRouter:
         if row is not None:
             if row.owner_id != user.id or row.shared:
                 raise HTTPException(403, "Attention requires your private accounts. Shared workspace accounts are excluded.")
+            if database.outside_sign_in(row.kind, row.policy):
+                raise HTTPException(403, "A selected connection is no longer available.")
             return native_grant(row), row
         grant = await canonical_slack(database, db, user.id, identity)
         if grant is None:

@@ -63,7 +63,7 @@ def runtime_image(base: Any = None):
     image = base or modal.Image.debian_slim(python_version="3.13")
     image = (
         image.apt_install(
-            "git", "ripgrep", "curl", "jq", "util-linux", "python3", "python3-pip",
+            "git", "gh", "ripgrep", "curl", "jq", "util-linux", "python3", "python3-pip",
             "xvfb", "openbox", "xterm", "xdotool", "chromium", "tint2", "x11vnc",
             "x11-xserver-utils", "fonts-dejavu-core",
         )

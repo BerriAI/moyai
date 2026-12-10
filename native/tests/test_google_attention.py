@@ -190,6 +190,33 @@ async def test_connect_creates_one_private_hourly_attention_and_second_account_r
     assert (await inventory(ctx, "gmail"))["attention_status"] == "active"
 
 
+async def test_account_of_a_removed_provider_is_not_offered_or_checked(google):
+    ctx, database = google, google.product.database
+    gmail = await connect(ctx, "gmail")
+    identity = personal_oauth.connection_id(ctx.product.user_id, "linear")
+    async with database.sessions.begin() as db:
+        db.add(Connection(
+            id=identity, owner_id=ctx.product.user_id, kind="linear", name="Personal Linear",
+            credential=database.security.seal(""), read_only=False, revision=2,
+            policy=ConnectionPolicy(oauth=True, use_proactively=True, attention_tools=["my_issues"]).model_dump_json(),
+        ))
+        await db.flush()
+        db.add(OAuthCredential(connection_id=identity, encrypted=database.security.seal({"access_token": "synthetic-only"})))
+    listed = await ctx.client.get("/api/personal-connections")
+    assert {row["provider"] for row in listed.json()} == {"github", "google_calendar", "gmail"}
+    assert (await ctx.client.post("/api/personal-connections/linear/oauth")).status_code == 422
+    async with database.sessions() as db:
+        with pytest.raises(HTTPException) as refused:
+            await database.resolve_grants(db, ctx.product.user_id, [identity])
+        assert refused.value.status_code == 403
+        dot = await db.get(PersonalDot, ctx.product.user_id)
+        chat = await db.get(Session, dot.session_id)
+        assert await database.dots.connected_accounts(db, ctx.product.user_id, chat) == [gmail["connection_id"]]
+    await attention(ctx, "gmail", False)
+    await attention(ctx, "gmail", True)
+    assert (await saved(ctx))[1]["connection_ids"] == [gmail["connection_id"]]
+
+
 async def test_opt_out_removes_account_scope_and_last_opt_out_pauses(google):
     ctx = google
     await connect(ctx, "gmail")

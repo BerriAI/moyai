@@ -2866,7 +2866,7 @@ export type BotAccountRequest = {
     /**
      * Provider
      */
-    provider: 'linear' | 'notion' | 'github' | 'google_calendar' | 'gmail' | 'slack';
+    provider: 'github' | 'google_calendar' | 'gmail' | 'slack';
     /**
      * Reason
      */
@@ -6081,6 +6081,10 @@ export type ConnectionToolPreview = {
      * Name
      */
     name: string;
+    /**
+     * Server
+     */
+    server: string | null;
 };
 
 /**
@@ -9137,7 +9141,7 @@ export type OrganizationConnection = {
     /**
      * Id
      */
-    id: 'github' | 'gitlab' | 'linear' | 'notion' | 'slack';
+    id: 'github' | 'gitlab' | 'slack';
     /**
      * Identity
      */
@@ -9482,7 +9486,7 @@ export type PersonalOAuthView = {
     /**
      * Provider
      */
-    provider: 'linear' | 'notion' | 'github' | 'google_calendar' | 'gmail';
+    provider: 'github' | 'google_calendar' | 'gmail';
     /**
      * Reconnect Required
      */
@@ -19255,7 +19259,7 @@ export type DisconnectOrganizationConnectionData = {
         /**
          * Provider
          */
-        provider: 'github' | 'gitlab' | 'linear' | 'notion' | 'slack';
+        provider: 'github' | 'gitlab' | 'slack';
     };
     query?: never;
     url: '/api/connections/{provider}';
@@ -19285,7 +19289,7 @@ export type ConnectOrganizationConnectionData = {
         /**
          * Provider
          */
-        provider: 'github' | 'gitlab' | 'linear' | 'notion' | 'slack';
+        provider: 'github' | 'gitlab' | 'slack';
     };
     query?: never;
     url: '/api/connections/{provider}';
@@ -19315,7 +19319,7 @@ export type CheckOrganizationConnectionData = {
         /**
          * Provider
          */
-        provider: 'github' | 'gitlab' | 'linear' | 'notion' | 'slack';
+        provider: 'github' | 'gitlab' | 'slack';
     };
     query?: never;
     url: '/api/connections/{provider}/check';
@@ -19345,7 +19349,7 @@ export type StartOrganizationConnectionOAuthData = {
         /**
          * Provider
          */
-        provider: 'github' | 'gitlab' | 'linear' | 'notion' | 'slack';
+        provider: 'github' | 'gitlab' | 'slack';
     };
     query?: never;
     url: '/api/connections/{provider}/oauth';
@@ -19375,7 +19379,7 @@ export type UpdateOrganizationConnectionPolicyData = {
         /**
          * Provider
          */
-        provider: 'github' | 'gitlab' | 'linear' | 'notion' | 'slack';
+        provider: 'github' | 'gitlab' | 'slack';
     };
     query?: never;
     url: '/api/connections/{provider}/policy';
@@ -20064,7 +20068,7 @@ export type DisconnectPersonalConnectionData = {
         /**
          * Provider
          */
-        provider: 'linear' | 'notion' | 'github' | 'google_calendar' | 'gmail';
+        provider: 'github' | 'google_calendar' | 'gmail';
     };
     query?: never;
     url: '/api/personal-connections/{provider}';
@@ -20094,7 +20098,7 @@ export type UpdatePersonalConnectionAttentionData = {
         /**
          * Provider
          */
-        provider: 'linear' | 'notion' | 'github' | 'google_calendar' | 'gmail';
+        provider: 'github' | 'google_calendar' | 'gmail';
     };
     query?: never;
     url: '/api/personal-connections/{provider}/attention';
@@ -20127,7 +20131,7 @@ export type StartPersonalConnectionData = {
         /**
          * Provider
          */
-        provider: 'linear' | 'notion' | 'github' | 'google_calendar' | 'gmail';
+        provider: 'github' | 'google_calendar' | 'gmail';
     };
     query?: never;
     url: '/api/personal-connections/{provider}/oauth';
@@ -24448,7 +24452,7 @@ export type CallbackOauthProviderCallbackGetData = {
         /**
          * Provider
          */
-        provider: 'github' | 'gitlab' | 'linear' | 'notion' | 'slack';
+        provider: 'github' | 'gitlab' | 'slack';
     };
     query?: {
         /**

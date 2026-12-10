@@ -46,9 +46,9 @@ def connection_id(owner: str, provider: str) -> str:
 
 def native_connections():
     """Only reviewed native accounts join the canonical catalog in product mode."""
-    return Connection.kind.in_(["mcp", "litellm"]) | select(OAuthCredential.connection_id).where(
-        OAuthCredential.connection_id == Connection.id,
-    ).exists()
+    return Connection.kind.in_(["mcp", "litellm"]) | (Connection.kind.in_(list(PROVIDERS)) & select(
+        OAuthCredential.connection_id,
+    ).where(OAuthCredential.connection_id == Connection.id).exists())
 
 
 async def connection_owner(
