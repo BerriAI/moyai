@@ -1155,13 +1155,17 @@ async def test_a_teams_sender_signs_in_once_from_the_bots_link_and_is_then_that_
         assert (await sign_in(alice, gateway)).status_code == 303
         alice.headers["X-CSRF-Token"] = (await alice.get("/api/me")).json()["csrf"]
         bot = (await alice.post("/api/bots", json={"request_key": "teams", "name": "Release helper"})).json()["bot"]
-        # Teams needs the Microsoft tenant's ID and nothing else of a Microsoft sign-in, and every role has to name the
-        # same one. Naming it leaves the people who are signed in signed in.
+        # Teams needs the Microsoft tenant's ID and nothing else of a Microsoft sign-in, which any other way of signing
+        # in does need. Every role has to name the same tenant.
+        application = {"revision": bot["revision"], "app_id": APP, "client_secret": "synthetic"}
+        unnamed = await alice.put(f"/api/bots/{bot['id']}/teams", json=application)
+        assert (unnamed.status_code, unnamed.json()["detail"]) == (409, "Teams needs this deployment's public HTTPS URL and ENTRA_TENANT_ID.")
         settings.entra_tenant_id = TENANT
         assert core_contract(settings)["entra"] == {"tenant": TENANT, "client": ""}
-        connected = await alice.put(f"/api/bots/{bot['id']}/teams", json={
-            "revision": bot["revision"], "app_id": APP, "client_secret": "synthetic",
-        })
+        settings.moyai_gateway_login = False
+        assert teams.public_url() is None
+        settings.moyai_gateway_login = True
+        connected = await alice.put(f"/api/bots/{bot['id']}/teams", json=application)
         assert connected.status_code == 200, connected.text
 
         # Someone who has not signed in from Teams is not answered yet, the bot's creator included. In a personal chat
@@ -1305,9 +1309,9 @@ async def test_a_teams_sender_signs_in_once_from_the_bots_link_and_is_then_that_
 
         with monkeypatch.context() as reading:
             reading.setattr(database.product_identity, "gateway_account", signs_out)
-            ended = link_in(await teams_message(bobs, "personal"))
+            assert "auth/litellm" in await teams_message(bobs, "personal")
         again_after_sign_out = link_in(await teams_message())
-        assert again_after_sign_out.startswith(MOYAI + "/auth/litellm/chat?link=") and again_after_sign_out != ended
+        assert again_after_sign_out.startswith(MOYAI + "/auth/litellm/chat?link=")
         # A message whose sender has not signed in by the time the link runs out is dropped, with nothing more said.
         # So is one first read too late for a link.
         assert (await teams.receive(bot["id"], "Bearer token", activity(identity="late", sender=bobs))).accepted

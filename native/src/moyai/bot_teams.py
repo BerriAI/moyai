@@ -161,7 +161,8 @@ class BotTeams:
 
     async def configure(self, actor: User, bot_id: str, body: BotTeamsConfigure | BotTeamsDisconnect) -> BotTeamsView:
         if isinstance(body, BotTeamsConfigure) and self.public_url() is None:
-            raise HTTPException(409, "Teams needs this deployment's public HTTPS URL and its Microsoft tenant.")
+            needs = "ENTRA_TENANT_ID" if self.settings.gateway_only() else "Microsoft sign-in"
+            raise HTTPException(409, f"Teams needs this deployment's public HTTPS URL and {needs}.")
         try:
             async with self.database.sessions.begin() as db:
                 bot = await self.database.bots.require(db, actor, bot_id, "configure", lock=True)

@@ -23,7 +23,9 @@ Teams needs Microsoft sign-in (`ENTRA_TENANT_ID`, `ENTRA_CLIENT_ID`,
 `ENTRA_CLIENT_SECRET`) and a public HTTPS `MOYAI_PUBLIC_URL`. With
 `MOYAI_GATEWAY_LOGIN=true` nobody signs in with Microsoft, and `ENTRA_TENANT_ID`
 alone is enough: it names the Microsoft tenant whose people the bot answers. Set
-it for every role.
+it for every role. An installation that already has all three set can leave
+them; taking two away changes every role's configuration, so restart all roles
+together.
 The bot's creator then opens **Microsoft Teams** in the bot's settings and:
 
 1. Creates a single-tenant Azure Bot in the same Microsoft tenant, sets its

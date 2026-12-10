@@ -258,26 +258,30 @@ def test_private_network_ui_access_is_explicit_and_preserves_broker_credentials(
             Settings(_env_file=None, **(values | changes))
 
 
+ACCESS = {
+    'public_url': 'https://private.example.test', 'broker_url': 'https://broker.example.test',
+    'cloudflare_access_team_domain': 'example.cloudflareaccess.com', 'cloudflare_access_audience': 'ui-aud',
+    'cloudflare_access_broker_audience': 'broker-aud', 'cloudflare_access_login': True,
+    'google_allowed_domains': 'example.test', 'google_admin_emails': 'admin@example.test',
+}
+
+
 def test_gateway_sign_in_reads_no_slack_profile_unless_cloudflare_access_signs_people_in():
     assert Settings(_env_file=None).slack_identity_linking_enabled
     assert not Settings(_env_file=None, moyai_gateway_login=True).slack_identity_linking_enabled
-    access = {
-        'public_url': 'https://private.example.test', 'broker_url': 'https://broker.example.test',
-        'cloudflare_access_team_domain': 'example.cloudflareaccess.com', 'cloudflare_access_audience': 'ui-aud',
-        'cloudflare_access_broker_audience': 'broker-aud', 'cloudflare_access_login': True,
-        'google_allowed_domains': 'example.test', 'google_admin_emails': 'admin@example.test',
-    }
-    assert Settings(_env_file=None, moyai_gateway_login=True, **access).slack_identity_linking_enabled
+    assert Settings(_env_file=None, moyai_gateway_login=True, **ACCESS).slack_identity_linking_enabled
 
 
 def test_gateway_sign_in_names_the_teams_tenant_by_its_id_alone():
     tenant = "22222222-2222-2222-2222-222222222222"
     assert Settings(_env_file=None, moyai_gateway_login=True, entra_tenant_id=tenant).entra_tenant_id == tenant
-    # Any other sign-in needs the whole Microsoft registration, and so does half of one here. An ID is still an ID.
-    for refused in ({"entra_tenant_id": tenant}, {"moyai_gateway_login": True, "entra_tenant_id": tenant, "entra_client_id": tenant},
-                    {"moyai_gateway_login": True, "entra_tenant_id": "contoso"}):
-        with pytest.raises(ValidationError):
-            Settings(_env_file=None, **refused)
+    # Any other sign-in needs the whole Microsoft registration, Cloudflare Access too, and so does half of one here.
+    for other in ({}, {"moyai_gateway_login": True, "entra_client_id": tenant}, {"moyai_gateway_login": True, "entra_client_secret": "secret"},
+                  {"moyai_gateway_login": True, **ACCESS}):
+        with pytest.raises(ValidationError, match="together"):
+            Settings(_env_file=None, entra_tenant_id=tenant, **other)
+    with pytest.raises(ValidationError, match="directory tenant ID"):  # An ID is still an ID.
+        Settings(_env_file=None, moyai_gateway_login=True, entra_tenant_id="contoso")
 
 
 @pytest.mark.parametrize("issuer", ["https://company.okta.com", "https://login.example.com/oauth2/default"])
