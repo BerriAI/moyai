@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import time
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
@@ -725,11 +726,11 @@ BOBS_ACCOUNT = ACCOUNT.removesuffix("alice") + "bob"
 
 async def slack_message(
     runtime, stamp: str = "", text: str = "<@UBOT00001> hello", *, user: str = "UALICE001", refusal: Exception | None = None,
-    inbox: bool = True, **event,
+    inbox: bool = True, posted: Callable[[str], Awaitable[None]] | None = None, **event,
 ) -> list[str]:
     """One Slack event through the bot's inbox, or with no stamp only what is waiting there to come back.
 
-    The answer is the sign-in link of every private reply the bot posted.
+    The answer is the sign-in link of every private reply the bot posted. What is given as posted happens as one is.
     """
     asked: list[dict] = []
 
@@ -737,6 +738,8 @@ async def slack_message(
         if refusal and url.endswith("chat.postEphemeral"):
             raise refusal
         asked.append({"url": url, **request.get("json", {})})
+        if posted and url.endswith("chat.postEphemeral"):
+            await posted(request["json"]["text"].partition("|")[0].removeprefix("<"))
         return {"ok": True, "messages": [], "ts": stamp, "channel": "CTEST0001"}
 
     event = {
@@ -845,7 +848,7 @@ async def test_a_slack_sender_signs_in_once_from_the_bots_link_and_then_spends_a
     with pytest.raises(PermissionError):  # And nothing of theirs could run on the deployment key.
         await gateway_login.authorize_request(model_call(), runtime.database, ALICE)
 
-    async with browser() as alice, browser() as bob, browser() as admin:
+    async with browser() as alice, browser() as bob, browser() as carol, browser() as admin:
         # The page names the Slack account, and only its button, pressed on this site, starts the sign-in.
         # It names the account by its member ID and shows nothing the sender chooses, such as their name.
         page = await alice.get(link)
@@ -953,12 +956,15 @@ async def test_a_slack_sender_signs_in_once_from_the_bots_link_and_then_spends_a
         await credential_runs_out(runtime, BOBS_ACCOUNT)
         gateway.refuse_token = True
         (again,) = await slack_message(runtime, T + ".020", user="UBOB00001")
-        gateway.refuse_token = False
         # A held message whose ten minutes are over is not answered, even though the gateway takes its sender's
         # sign-in again by then and whether or not the inbox has looked since. The link still works, and its page
-        # promises no answer.
+        # promises no answer. Nor is it any longer the one message held for its sender: their next one is.
         admitted, inbox = len(await turns()), runtime.product_slack.inbox
         await asyncio.to_thread(store.execute, "UPDATE coordinator_hooks SET retry_at=? WHERE status='held' AND detail LIKE ?", (time.time() - 1, BOB + " %"))
+        with pytest.raises(HTTPException) as next_one:
+            await slack_message(runtime, T + ".0201", user="UBOB00001", inbox=False)
+        assert next_one.value.headers["Held-For"] == f"{BOB} {T}.0201"
+        gateway.refuse_token = False
         landed = await sign_in_from(bob, gateway, again, "bob")
         assert connected in landed and "Send Moyai your message again" in landed
         assert await slack_message(runtime) == [] and len(await turns()) == admitted
@@ -977,6 +983,13 @@ async def test_a_slack_sender_signs_in_once_from_the_bots_link_and_then_spends_a
         # The one whose time was over is finished, and what it said is no longer kept.
         over = "SELECT status,payload FROM coordinator_hooks WHERE detail LIKE ?"
         assert await asyncio.to_thread(store.rows, over, (BOB + " %",)) == [{"status": "done", "payload": ""}]
+        # A sign-in that lands while a message is still being handled finds nothing held, and the link shown for that
+        # message no longer works. The message is not held for it: it is handled again at once and answered.
+        async def signs_in(shown: str) -> None:
+            assert "Send Moyai your message again" in await sign_in_from(carol, gateway, shown, "carol")
+
+        assert len(await slack_message(runtime, T + ".0007", "hello", posted=signs_in, **carols)) == 1
+        assert len(await turns()) == admitted + 2 and (await turns())[-1].actor_id == CAROL
 
         # Signing out ends the link, and the link that made it stays used.
         alice.headers["X-CSRF-Token"] = (await alice.get("/api/me")).json()["csrf"]
@@ -1002,7 +1015,7 @@ async def test_a_slack_sender_signs_in_once_from_the_bots_link_and_then_spends_a
 
 
 async def test_a_teams_sender_signs_in_once_from_the_bots_link_and_is_then_that_account(product, monkeypatch):
-    from moyai import gateway_login
+    from moyai import bot_teams, gateway_login
 
     runtime, gateway, browser = product
     database, teams, settings = runtime.database, runtime.database.bot_teams, runtime.product.settings
@@ -1117,6 +1130,18 @@ async def test_a_teams_sender_signs_in_once_from_the_bots_link_and_is_then_that_
             assert await payer_of_bobs_next_message() == payer
         assert await payer_once_the_gateway_refused_the_creators_sign_in() == BOBS_ACCOUNT
         assert await payer_of_bobs_next_message() == ACCOUNT  # She has signed in again, so the setting stands again.
+
+        # A sign-in that lands while a message is being read finds nothing of it held, and the link then shown for
+        # it no longer works. The message is brought back all the same, and answered.
+        def lands(database, sender_id, audit, shown=bot_teams.chat_link) -> str:
+            store.link_sender_to_gateway(sender_id, audit, ACCOUNT, "")
+            return shown(database, sender_id, audit)
+
+        admitted = len(await turns())
+        with monkeypatch.context() as reading:
+            reading.setattr(bot_teams, "chat_link", lands)
+            assert "auth/litellm" in await teams_message("66666666-6666-6666-6666-666666666666", "personal")
+        assert await teams_message() == "" and len(await turns()) == admitted + 1
 
         # When the gateway ends someone's sign-in they are shown a new link, as they are after signing out.
         await credential_runs_out(runtime, BOBS_ACCOUNT)

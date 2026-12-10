@@ -177,11 +177,13 @@ class HookInbox:
             await ingress.receive_payload(envelope, self.missing_cloud())
         except HTTPException as exc:
             if exc.status_code >= 500 or exc.status_code == 429:
-                # An event that has to wait for something is held under its name until Retry-After. It is not handled
-                # again meanwhile: only what it waits for brings it back, and only before then.
-                held = (exc.headers or {}).get('Held-For', '')
-                await database(self.store.execute, "UPDATE coordinator_hooks SET retry_at=?,status=?,detail=? WHERE id=? AND status='pending'",
-                               (time.time() + self.retry_delay(exc), 'held' if held else 'pending', held, row['id']))
+                # An event that waits for its sender's sign-in is held under their name until Retry-After. It is not
+                # handled again meanwhile: only that sign-in brings it back, and only before then.
+                headers, until = exc.headers or {}, time.time() + self.retry_delay(exc)
+                if 'Held-For' in headers:
+                    await database(self.store.hold_for_sign_in, row['id'], until, headers['Held-For'], int(headers['Held-After']))
+                else:
+                    await database(self.store.execute, 'UPDATE coordinator_hooks SET retry_at=? WHERE id=?', (until, row['id']))
                 return True
             await database(self.store.execute,
                 "UPDATE coordinator_hooks SET status='rejected',payload='',detail=? WHERE id=?",

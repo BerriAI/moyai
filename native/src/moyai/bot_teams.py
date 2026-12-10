@@ -258,11 +258,10 @@ class BotTeams:
         until = (datetime.fromisoformat(row.created_at) + timedelta(seconds=FLOW_SECONDS)).isoformat()
         if not message.metadata.get("sender_object_id"):  # Without a directory ID every such sender would be the same one.
             raise HTTPException(403, "I can't tell which Microsoft account sent this, so I can't answer it.")
+        latest = text(f"SELECT COALESCE(MAX(id),0) FROM {identity._table('identity_audit')} WHERE source_id=:id")
         async with self.database.sessions() as db:
             account = await identity.gateway_account(db, sender_id)
-            audit = await db.scalar(text(
-                f"SELECT COALESCE(MAX(id),0) FROM {identity._table('identity_audit')} WHERE source_id=:id",
-            ), {"id": sender_id})
+            audit = await db.scalar(latest, {"id": sender_id})
         if account and await signed_in(self.database, account):
             return account
         late = until <= now()  # The message was first read too late for a link to still work.
@@ -284,6 +283,12 @@ class BotTeams:
             await db.execute(update(BotTeamsMessage).where(BotTeamsMessage.id == row.id, BotTeamsMessage.status == "received").values(
                 {"status": "failed"} if late else {"status": "held", "next_attempt": until},
             ))
+        # The link works only while the sender's latest audit row is the one it was made after. A sign-in that moved
+        # the row while this message was being read found nothing of it held, so the message is brought back here.
+        async with self.database.sessions() as db:
+            moved = audit != await db.scalar(latest, {"id": sender_id})
+        if moved:
+            await self.release(sender_id)
         return None
 
     async def release(self, sender_id: str) -> int:

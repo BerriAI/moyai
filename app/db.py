@@ -1126,6 +1126,15 @@ class Store:
             return conn.execute("UPDATE coordinator_hooks SET status='pending',retry_at=0,detail='' WHERE status='held' AND retry_at>? AND detail LIKE ?",
                                 (time.time(), sender_id + ' %')).rowcount
 
+    def hold_for_sign_in(self, hook_id, until, held, audit):
+        """Hold a Slack event in the inbox, until then, for its sender's sign-in from the link it was shown.
+
+        That link works only while the sender's latest audit row is the one it was made after. A sign-in that has
+        moved the row since found nothing held, so nothing is held now and the inbox handles the event again at once.
+        """
+        return self.execute("UPDATE coordinator_hooks SET retry_at=?,status='held',detail=? WHERE id=? AND status='pending' AND "
+                            "(SELECT COALESCE(MAX(id),0) FROM identity_audit WHERE source_id=?)=?", (until, held, hook_id, held.partition(' ')[0], audit))
+
     def unlink_senders_from_gateway(self, account):
         """Signing out of the gateway ends the chat links that sign-in made."""
         with self.connect() as conn:

@@ -179,8 +179,8 @@ class SlackEvents:
         state = (await source_database(
             self.slack.store.rows,
             "SELECT (SELECT COALESCE(MAX(id),0) FROM identity_audit WHERE source_id=?) AS audit,"
-            "(SELECT COUNT(*) FROM coordinator_hooks WHERE status='held' AND detail LIKE ?) AS waiting",
-            (sender.id, sender.id + " %"),
+            "(SELECT COUNT(*) FROM coordinator_hooks WHERE status='held' AND retry_at>? AND detail LIKE ?) AS waiting",
+            (sender.id, time.time(), sender.id + " %"),
         ))[0]
         async with database.sessions() as db:
             account = await database._identity().gateway_account(db, sender.id)
@@ -209,10 +209,11 @@ class SlackEvents:
                 return False
             # The first message of a sender who was shown the link is held in the inbox, under who sent it and when,
             # until ten minutes after it was sent. Signing in from the link before then brings it back at once.
-            # After that it is not answered, however its sender signs in.
+            # After that it is not answered, however its sender signs in. It is held only while the link can still
+            # work: the inbox compares the sender's audit row with the one the link was made after.
             if not state["waiting"]:
                 raise HTTPException(429, "This message waits for its sender to sign in.", headers={
-                    "Retry-After": f"{wait:.0f}", "Held-For": f"{sender.id} {origin['message_ts']}",
+                    "Retry-After": f"{wait:.0f}", "Held-For": f"{sender.id} {origin['message_ts']}", "Held-After": str(state["audit"]),
                 })
         return False
 
