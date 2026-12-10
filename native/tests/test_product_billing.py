@@ -145,6 +145,8 @@ async def store(tmp_path):
         await conn.exec_driver_sql(
             "INSERT INTO users VALUES ('google-user','google',NULL,'','','PRIVATE_PASSWORD'),"
             "('slack-user','slack','google-user','manual','manual','PRIVATE_PASSWORD'),"
+            "('gateway-user','litellm',NULL,'','','PRIVATE_PASSWORD'),"
+            "('signed-in-slack','slack','gateway-user','gateway','','PRIVATE_PASSWORD'),"
             "('dangling-slack','slack','missing-user','email','review','PRIVATE_PASSWORD')"
         )
         await conn.exec_driver_sql("""
@@ -226,6 +228,9 @@ async def test_existing_rules_and_read_only_projection_preserve_identity_decimal
     assert native.input_tokens == 12 and legacy.cache_write_tokens == 2
     assert charge.timestamp_basis == "legacy_request_created_at"
     assert any(link.source.id == "slack-user" and link.target.id == "google-user" and link.usable
+               for link in result.identity_links)
+    # A Slack sender who signed in from the bot's gateway link is counted as that gateway account.
+    assert any(link.source.id == "signed-in-slack" and link.target.id == "gateway-user" and link.usable
                for link in result.identity_links)
     assert not any(value in repr(result) for value in ("PRIVATE_RESPONSE", "PRIVATE_KEY", "PRIVATE_PASSWORD"))
     assert not any(query.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE", "CREATE", "ALTER"))

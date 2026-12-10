@@ -323,7 +323,7 @@ class Credentials:
 
     def same_requester(self, owner_id, actor_id, *, connection=None):
         from .requester_identity import same_requester
-        return same_requester(self.store, owner_id, actor_id, connection=connection)
+        return same_requester(self.store, owner_id, actor_id, connection=connection, gateway=self.settings.gateway_only())
 
     def audit_in(self, conn, actor, secret, action, run_id=''):
         conn.execute('INSERT INTO credential_audit(actor_id,secret_id,action,run_id,created_at) VALUES(?,?,?,?,?)',

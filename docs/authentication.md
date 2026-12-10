@@ -70,9 +70,17 @@ becomes that Slack account here, so never sign in from a link someone else sent 
 signing out of Moyai undoes it. While this sign-in is on, Moyai does not read a sender's
 Slack profile: no sender is looked up, refused or matched to an account by email, and
 `SLACK_IDENTITY_LINKING_ENABLED` has no effect. A sender Moyai has not seen before is
-shown by their Slack ID, the link from a web chat to a person's Slack direct messages is
-off, and a bot installed in Slack as its own app does not recognise senders or message
-people directly.
+shown by their Slack ID, and a bot installed in Slack as its own app does not recognise
+senders or message people directly.
+
+The Slack account a person signed in from is their Slack account in Moyai. A message the
+bot sends "to me" from a web chat goes there, the link from a web chat to their Slack
+direct messages opens there, and on the web they can open the bot's chats in that
+workspace's public channels and in the private channels that account is in. Usage
+reports count its messages as theirs. Someone with no Slack account signed in, or with
+two in one workspace, is told to message the bot in Slack and sign in from its link.
+Moyai does not read whether a Slack account is a guest: a guest who signs in with a
+gateway account can open the bot's chats in every public channel on the web.
 
 A bot's Microsoft Teams app uses the same link. In a personal chat the bot replies with
 it; in a group chat or channel, where everyone reads the reply, it asks the sender to

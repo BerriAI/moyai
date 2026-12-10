@@ -61,7 +61,7 @@ class ProductCredentialExecution:
 
     async def equivalent(self, db: AsyncSession, owner: str, actor: str) -> bool:
         return await db.run_sync(lambda session: same_requester(
-            ConnectionSnapshot(session, self.identity.schema), owner, actor,
+            ConnectionSnapshot(session, self.identity.schema), owner, actor, gateway=self.identity.settings.gateway_only(),
         ))
 
     async def current_actor(self, db: AsyncSession, principal: ProductPrincipal) -> User:

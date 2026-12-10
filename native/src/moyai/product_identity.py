@@ -509,6 +509,14 @@ class ProductIdentityAdapter:
             return None
         return owners[0]
 
+    async def slack_accounts(self, db: AsyncSession, principal: ProductPrincipal) -> list[str]:
+        """The Slack accounts that are this person: personal_memory_owner, the other way round."""
+        found, value = ("linked_user_id", principal.id) if self.settings.gateway_only() else ("email", principal.email)
+        candidates = (await db.execute(text(
+            f"SELECT id FROM {self._table('users')} WHERE kind='slack' AND {found}=:value ORDER BY id",
+        ), {"value": value})).scalars().all()
+        return [account for account in candidates if await self.personal_memory_owner(db, account) == principal.id]
+
     async def individual_for_admission(self, db: AsyncSession, raw_grant: ProductGrant) -> ProductPrincipal:
         """Capture individual authority during an explicit authenticated action.
 

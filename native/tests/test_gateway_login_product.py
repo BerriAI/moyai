@@ -1014,6 +1014,95 @@ async def test_a_slack_sender_signs_in_once_from_the_bots_link_and_then_spends_a
                 assert opened.status_code == 200 and ended in opened.text and "set-cookie" not in opened.headers
 
 
+async def test_a_slack_sender_who_signed_in_is_that_person_in_every_slack_feature(product):
+    import copy
+
+    from moyai import slack_audience, slack_recipient
+    from moyai.reporting.analytics_identity import report_identities
+
+    runtime, gateway, browser = product
+    settings, identity, store = runtime.product.settings, runtime.product.identity, runtime.product.store_proxy
+    settings.slack_bot_enabled, settings.slack_session_users, settings.slack_signing_secret = True, "*", "local-slack-signature"
+    settings.slack_thread_chat_enabled = settings.slack_dm_enabled = True
+    slack, connections = runtime.product_slack, runtime.product_connections
+    await asyncio.to_thread(slack.connectors.save, "slack", {"access_token": "synthetic-user-token", "bot": {
+        "access_token": "synthetic-bot-token", "bot_user_id": "UBOT00001", "app_id": "ADEV00001",
+        "team": {"id": "TTEST0001"}, "scope": "chat:write",
+    }}, "Local Slack")
+
+    async def refused(request) -> bool:
+        with pytest.raises((HTTPException, ConnectorError)) as told:
+            await request
+        return "sign in from the link" in str(getattr(told.value, "detail", told.value))
+
+    async with browser() as alice, browser() as root:
+        await sign_in(alice, gateway)
+        await gateway_administrator(root, gateway)
+        root_id = ACCOUNT.removesuffix("alice") + "root"
+        # Alice signed in from the bot's link in Slack, and from another workspace's. An earlier Slack profile left
+        # her address on that account, and Bob's Slack account was once matched to her by email: neither says anything now.
+        for sender in (ALICE, BOB):
+            await slack.actor("TTEST0001", sender.rpartition(":")[2])
+        for sender in (ALICE, elsewhere := "slack:TOTHER001:UALICE009"):
+            assert await asyncio.to_thread(store.link_sender_to_gateway, sender, 0, ACCOUNT, "Alice") is not None
+        await asyncio.to_thread(store.execute, "UPDATE users SET email='alice@example.com' WHERE id=?", (ALICE,))
+        await asyncio.to_thread(store.execute, "UPDATE users SET linked_user_id=?,link_method='email' WHERE id=?", (ACCOUNT, BOB))
+        me, boss = await identity.current(ACCOUNT), await identity.current(root_id)
+        installed = await asyncio.to_thread(slack.installation)
+
+        # One rule says a Slack sender is a person, for saved credentials and for the workspace's connections.
+        async with runtime.database.sessions() as db:
+            assert await runtime.product_secrets.execution.equivalent(db, ACCOUNT, ALICE)
+            assert not await runtime.product_secrets.execution.equivalent(db, ACCOUNT, BOB)
+            assert not await runtime.product_secrets.execution.equivalent(db, root_id, ALICE)
+            assert await identity.slack_accounts(db, me) == [elsewhere, ALICE] and await identity.slack_accounts(db, boss) == []
+        rules = (connections.identities.same_requester, runtime.product_secrets.credentials.same_requester)
+        for rule in rules:
+            assert await asyncio.to_thread(rule, ACCOUNT, ALICE) and not await asyncio.to_thread(rule, ACCOUNT, BOB)
+            assert not await asyncio.to_thread(rule, root_id, ALICE)
+        # Her Slack account's work away from Slack (a sub-agent, a review) still finds the workspace's Slack connection.
+        assert await asyncio.to_thread(connections.connectors.personal_slack.owner, ALICE) == ACCOUNT
+        async with runtime.database.sessions() as db:
+            assert [found.kind for found in await runtime.database.resolve_grants(db, ALICE, ["slack"], surface="automation")] == ["slack"]
+
+        # "DM me" from a web chat goes to the Slack account she signed in from. Someone who never did is told how.
+        identities = copy.copy(connections.identities)
+        identities.check_requester = lambda *_: None
+        assert await identities.requester({"id": "chat", "active_user_id": ACCOUNT}) == {
+            "user_id": "UALICE001", "team_id": "TTEST0001", "email": "", "name": "alice",
+        }
+        assert await refused(identities.requester({"id": "chat", "active_user_id": root_id}))
+
+        # So does continuing a web chat in a Slack DM, and Slack is not asked who has her email.
+        slack.connectors.request = None
+        assert slack_recipient.enabled(slack)
+        assert (await slack_recipient.lookup(slack, SimpleNamespace(id=ACCOUNT, product_grant=me.grant), installed)).id == ALICE
+        assert await refused(slack_recipient.lookup(slack, SimpleNamespace(id=root_id, product_grant=boss.grant), installed))
+
+        # On the web she is in the audience of a channel chat her Slack account can read; Boss is not.
+        binding = SimpleNamespace(connection_authority=installed["authority"], team_id="TTEST0001", channel_id="CTEST0001")
+        async with runtime.database.sessions.begin() as db:
+            audience = await slack_audience.audience_context(slack, db, binding, SimpleNamespace(product_grant=me.grant))
+            assert audience.users == ("UALICE001",)
+            assert await slack_audience.audience_context(slack, db, binding, SimpleNamespace(product_grant=boss.grant)) is False
+
+        # Usage reports count her Slack messages as hers.
+        assert (await report_identities(runtime)).canonical_ids[ALICE] == ACCOUNT
+
+        # Two Slack accounts of hers in one workspace cannot be told apart, so nothing is sent to either.
+        assert await asyncio.to_thread(store.link_sender_to_gateway, BOB, 0, ACCOUNT, "Bob") is not None
+        assert await refused(identities.requester({"id": "chat", "active_user_id": ACCOUNT}))
+        assert await refused(slack_recipient.lookup(slack, SimpleNamespace(id=ACCOUNT, product_grant=me.grant), installed))
+
+        # None of it holds for an account an earlier gateway made, or once the gateway no longer signs everyone in.
+        for kind, gateway_signs_in in (("earlier_gateway", True), ("litellm", False)):
+            await asyncio.to_thread(store.execute, "UPDATE users SET kind=? WHERE id=?", (kind, ACCOUNT))
+            settings.moyai_gateway_login = gateway_signs_in
+            assert not any([await asyncio.to_thread(rule, ACCOUNT, ALICE) for rule in rules])
+            async with runtime.database.sessions() as db:
+                assert not await runtime.product_secrets.execution.equivalent(db, ACCOUNT, ALICE)
+
+
 async def test_a_teams_sender_signs_in_once_from_the_bots_link_and_is_then_that_account(product, monkeypatch):
     from moyai import gateway_login
 
