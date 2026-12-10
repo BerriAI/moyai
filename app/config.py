@@ -174,6 +174,16 @@ class Settings(KubernetesSandboxConfig):
             raise ValueError('Only exact automation webhook paths can be exempted from Access.')
         return self
 
+    @field_validator('gitlab_oauth_base_url')
+    @classmethod
+    def validate_gitlab_origin(cls, value, info):
+        from .connector_errors import ConnectorError
+        from .gitlab_transport import normalize_base_url
+        try:
+            return normalize_base_url(value, allow_loopback_http=info.data.get('gitlab_allow_loopback_http') is True)
+        except ConnectorError as error:
+            raise ValueError(str(error)) from None
+
     @field_validator('public_url')
     @classmethod
     def validate_public_path(cls, value):

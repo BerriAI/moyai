@@ -433,19 +433,17 @@ async def test_persons_own_gitlab_sign_in_reaches_the_gitlab_they_signed_in_to_a
     monkeypatch.setattr(personal_oauth, "credentials", AsyncMock(return_value={"access_token": "the-persons-own-token"}))
     rig.connections.settings.gitlab_oauth_base_url = rig.gitlab
     rig.turn.own.append(own)
-    rig.start_turn(grants=[own, *rig.grants])
+    rig.start_turn(grants=[own])
     # A project the workspace's connection was never given, any branch of it and any push option: GitLab decides.
     assert not (await computer.git("clone", "-q", rig.gitlab + "/org/secret.git")).returncode
     await computer.commit("secret", "A fix")
     assert not (await computer.git("push", "-q", "-o", "ci.skip", "origin", "HEAD:main", cwd="secret")).returncode
-    assert "ci.skip" in (host.root / "org/secret.git/options").read_text()
-    assert host.credential() == "oauth2:the-persons-own-token" and not computer.holds("the-persons-own-token")
-    # GitHub is still reached with the workspace's connection, and a run nobody watches does not act as them.
-    assert not (await computer.git("clone", "-q", "https://github.com/org/repo")).returncode
-    assert host.credential().startswith("x-access-token:") and "the-persons-own-token" not in host.credential()
+    assert host.credential() == "oauth2:the-persons-own-token" and "ci.skip" in (host.root / "org/secret.git/options").read_text()
+    # It is not sent to GitHub, it stays out of the computer, and a run nobody watches does not act as them.
+    assert (await computer.git("ls-remote", "https://github.com/org/repo")).returncode and not host.seen[-1][1]
+    assert not computer.holds("the-persons-own-token")
     rig.start_turn(grants=[own, *rig.grants], surface="automation")
-    unwatched = await computer.git("ls-remote", "origin", cwd="secret")
-    assert unwatched.returncode and "No GitLab connection selected for this chat allows reading org/secret." in unwatched.stderr
+    assert "No GitLab connection selected for this chat allows reading org/secret." in (await computer.git("ls-remote", "origin", cwd="secret")).stderr
 
 
 @pytest.mark.skipif(shutil.which("gh") is None, reason="gh is not installed here")

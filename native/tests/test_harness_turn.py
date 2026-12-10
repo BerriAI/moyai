@@ -689,7 +689,7 @@ class Rig:
                 steering_inputs=waiting, steering_receipt=lambda *receipt: record(self.receipts, receipt),
             ),
             objects=SimpleNamespace(get=stored), product_automations=None,
-            product_connections=SimpleNamespace(connectors=SimpleNamespace(gitlab=SimpleNamespace(oauth_base_url="https://own.gitlab.test"))),
+            product_connections=SimpleNamespace(settings=SimpleNamespace(gitlab_oauth_base_url="https://own.gitlab.test")),
         )
 
         async def prepare_guidance(_: object, parent: str, child: str) -> SteeringInput:

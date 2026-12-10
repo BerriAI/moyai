@@ -184,7 +184,7 @@ async def credentials(database: Database, scope: RunScope, grant: Grant) -> dict
             try:
                 tokens = await exchange(service, provider, tokens["client_id"], previous=tokens)
             except ConnectorError as error:
-                if provider in {"gmail", "google_calendar"} and error.retryable:
+                if provider in {"gitlab", "gmail", "google_calendar"} and error.retryable:
                     raise
                 raise PermissionError("Your personal connection could not be renewed. Reconnect it in Settings.") from None
             saved.encrypted = database.security.seal(tokens)

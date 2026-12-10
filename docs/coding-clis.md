@@ -223,12 +223,15 @@ A GitLab sign-in works the same way for git, with these differences:
 - git reaches any project on the GitLab the sign-in was made on (`GITLAB_OAUTH_BASE_URL`,
   `https://gitlab.com` unless the deployment names another), on any branch and with any
   push option. `git push -o merge_request.create` opens the merge request as the person.
-- The sign-in asks for `read_user` and `write_repository`, which is git over HTTPS and
-  nothing of GitLab's API. There is no `glab` and no GitLab API route in the computer.
+- The sign-in asks for `read_user` and `write_repository`: git over HTTPS and, of
+  GitLab's API, only the person's own profile. There is no `glab` and no GitLab API route
+  in the computer.
 - With both a GitLab sign-in and the workspace's GitLab connection selected, git uses the
   sign-in, and reaches only the GitLab it was made on.
 - Only the coding CLIs use it. The built-in agent has no tools for a personal GitLab
   sign-in and keeps working through the workspace's GitLab connection.
+- An automation is not given it. One that would continue a chat that has it selected cannot be
+  switched on.
 
 What follows from how the requests are passed on is the same as for a workspace
 connection: git can only clone, fetch and push (no Git LFS), only an address that starts

@@ -814,8 +814,7 @@ async def test_real_pg_gitlab_continuation_copies_provider_origin_and_project_wi
     selected = Grant("gitlab-selected", "gitlab", 1, "", policy={"product": {
         "base_url": "https://gitlab.example.test", "repository_id": 42,
     }})
-    # A person's own GitLab sign-in names no project, and is passed over for the one that does.
-    own = Grant("a-persons-own", "gitlab", 1, "", policy={"oauth": True, "product": None})
+    own = Grant("a-persons-own", "gitlab", 1, "", policy={"oauth": True, "product": None})  # Names no project.
     connections = SimpleNamespace(prepare_repository=AsyncMock(), resolve_grants=AsyncMock(return_value=[own, selected]))
     product.runtime.product_connections = product.database.product_connections = connections
     result = await admit(product, connections=["gitlab-selected"])

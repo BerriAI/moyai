@@ -140,7 +140,7 @@ def host(connections: ProductConnections, scope: RunScope, provider: str) -> str
     if provider == "github":
         return GITHUB
     if own_account(scope, provider) is not None:
-        return connections.connectors.gitlab.oauth_base_url
+        return connections.settings.gitlab_oauth_base_url
     return next((
         str(grant.policy["product"]["base_url"]) for grant in scope.grants
         if grant.kind == "gitlab" and grant.policy.get("product")

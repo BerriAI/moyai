@@ -160,11 +160,6 @@ class GitLab:
     def normalize_base_url(self, value: str = DEFAULT_BASE_URL) -> str:
         return normalize_base_url(value, allow_loopback_http=self.allow_loopback_http)
 
-    @property
-    def oauth_base_url(self) -> str:
-        """The GitLab that people sign in to with their own account."""
-        return self.normalize_base_url(self.settings.gitlab_oauth_base_url)
-
     def saved_credentials(self, *, connection: Any = None) -> dict[str, Any]:
         rows = self.store.rows(
             "SELECT encrypted FROM connections WHERE provider='gitlab'", connection=connection,

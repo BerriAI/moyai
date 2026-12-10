@@ -312,7 +312,7 @@ class Connectors:
             return await self.github.verify(credentials)
         if provider == 'gitlab':
             if credentials.get("kind") == "oauth_user":
-                user = await self.request("GET", self.gitlab.oauth_base_url + "/api/v4/user",
+                user = await self.request("GET", self.settings.gitlab_oauth_base_url + "/api/v4/user",
                                           headers={"Authorization": f"Bearer {credentials['access_token']}"})
                 if not user.get("id") or not user.get("username"):
                     raise ConnectorError("GitLab did not confirm your account.", dispatched=False)
@@ -464,7 +464,7 @@ class Connectors:
             if personal and not self.settings.github_user_app_selected:
                 params["scope"] = "repo read:org"
         elif provider == "gitlab":
-            base = self.gitlab.oauth_base_url + "/oauth/authorize"
+            base = self.settings.gitlab_oauth_base_url + "/oauth/authorize"
             # All git over HTTPS needs, reading and pushing, and the account's name.
             params["scope"] = "read_user write_repository"
         elif provider == "slack":
@@ -508,7 +508,7 @@ class Connectors:
                                         headers={"Accept": "application/json"}, data=payload)
         elif provider == "gitlab":
             # GitLab is sent the callback with a renewal too.
-            result = await self.request("POST", self.gitlab.oauth_base_url + "/oauth/token",
+            result = await self.request("POST", self.settings.gitlab_oauth_base_url + "/oauth/token",
                                         data={**payload, "redirect_uri": self.redirect_uri(provider)})
         else:
             result = await self.request("POST", "https://slack.com/api/oauth.v2.access", data=payload)

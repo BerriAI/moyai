@@ -1,4 +1,4 @@
-"""Protocol tests for both deployment-owned personal GitHub registrations, and for the personal GitLab one."""
+"""Protocol tests for both deployment-owned personal GitHub registrations."""
 
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
@@ -15,7 +15,9 @@ from moyai.product_connections import ProductConnections
 
 @pytest.fixture
 def service(tmp_path):
-    settings = settings_for(tmp_path, github_oauth_client_id="classic", github_oauth_client_secret="classic-secret")
+    settings = settings_for(
+        tmp_path, github_oauth_client_id="classic", github_oauth_client_secret="classic-secret", gitlab_oauth_base_url="https://GitLab.example.com/",
+    )
     store = Store(settings.data_dir, settings.agent_model)
     service = ProductConnections(
         SimpleNamespace(settings=settings, store_proxy=store, security=Security(settings)), SimpleNamespace(),
@@ -90,11 +92,13 @@ async def test_app_mode_rejects_other_token_types_and_prior_registration(service
         await exchange(service, "github", identity, code="test-code")
 
 
-async def test_personal_gitlab_authorizes_exchanges_and_renews_at_the_gitlab_it_is_registered_on(service, monkeypatch):
-    settings, callback, requests = service.settings, service.settings.public_url + "/oauth/gitlab/callback", []
+async def test_personal_gitlab_authorizes_exchanges_and_renews_at_the_gitlab_it_is_registered_on(service, monkeypatch, tmp_path):
+    settings, callback, requests, names = service.settings, service.settings.public_url + "/oauth/gitlab/callback", [], ["", "test-user"]
     assert not await client_identity(service, "gitlab")
-    settings.gitlab_oauth_client_id, settings.gitlab_oauth_client_secret, settings.gitlab_oauth_base_url = "gitlab-app", "gitlab-secret", "https://gitlab.example.com/"
+    settings.gitlab_oauth_client_id, settings.gitlab_oauth_client_secret = "gitlab-app", "gitlab-secret"
     identity, url = await client_identity(service, "gitlab"), await authorization_url(service, "gitlab", "test-state", "test-verifier")
+    # A sign-in is tied to the GitLab it was made on, at the address as it is read when the settings load.
+    assert identity == "gitlab-app@https://gitlab.example.com"
     query = parse_qs(urlsplit(url).query)
     assert url.startswith("https://gitlab.example.com/oauth/authorize?") and query["client_id"] == ["gitlab-app"]
     assert (query["scope"], query["code_challenge_method"], query["redirect_uri"]) == (["read_user write_repository"], ["S256"], [callback])
@@ -103,7 +107,7 @@ async def test_personal_gitlab_authorizes_exchanges_and_renews_at_the_gitlab_it_
         if method == "GET":
             # An OAuth token is a bearer token to GitLab's API, which takes no such token as PRIVATE-TOKEN.
             assert (url, headers) == ("https://gitlab.example.com/api/v4/user", {"Authorization": "Bearer synthetic-access"})
-            return {"id": 5, "username": "test-user"}
+            return {"id": 5, "username": names.pop()}
         assert (method, url) == ("POST", "https://gitlab.example.com/oauth/token")
         assert (data["client_id"], data["client_secret"], data["redirect_uri"]) == ("gitlab-app", "gitlab-secret", callback)
         requests.append(data)
@@ -113,6 +117,10 @@ async def test_personal_gitlab_authorizes_exchanges_and_renews_at_the_gitlab_it_
     saved = await exchange(service, "gitlab", identity, code="test-code", verifier="test-verifier")
     renewed = await exchange(service, "gitlab", identity, previous=saved)
     assert requests[0]["code_verifier"] == "test-verifier" and requests[1]["refresh_token"] == "refresh-1"
-    # GitLab's tokens last two hours, and a renewal replaces the refresh token: the new one is the one kept.
-    assert (renewed["label"], renewed["refresh_token"], renewed["kind"]) == ("test-user", "refresh-2", "oauth_user")
+    # A renewal replaces the refresh token. The new one is kept, and GitLab is asked nothing more that could lose it.
+    assert (renewed["label"], renewed["refresh_token"], renewed["kind"], names) == ("test-user", "refresh-2", "oauth_user", [""])
     assert renewed["expires_at"] > saved["expires_at"] - 1 > 7000
+    with pytest.raises(ConnectorError, match="GitLab did not confirm your account"):
+        await exchange(service, "gitlab", identity, code="another-code")
+    # An address that is no GitLab origin, here plain HTTP with local testing off, is a configuration error as the settings load.
+    pytest.raises(ValueError, settings_for, tmp_path, gitlab_oauth_base_url="http://127.0.0.1:9")

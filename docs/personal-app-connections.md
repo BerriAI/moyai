@@ -72,14 +72,20 @@ application on gitlab.com. Make it confidential, give it the deployment's
 `GITLAB_OAUTH_CLIENT_ID` / `GITLAB_OAUTH_CLIENT_SECRET`. For a self-managed GitLab
 also set `GITLAB_OAUTH_BASE_URL` to its HTTPS origin, such as
 `https://gitlab.example.com`; it must be reachable from the public internet, as
-for the workspace's GitLab connection. Sign-in uses S256 PKCE. GitLab's tokens
-last two hours and renew on the server.
+for the workspace's GitLab connection. A value that is not an HTTPS origin stops
+the application from starting. Sign-in uses S256 PKCE. GitLab's access tokens expire
+(after two hours unless the GitLab is set otherwise) and renew on the server. A
+sign-in belongs to the application and the address it was made with: after
+either changes, git asks the person to connect again.
 
 A GitLab sign-in is used by `git` in the person's private Claude Code, Codex and
-OpenCode chats, where it acts as that person with no limit added by Moyai (see
-[Coding CLIs](coding-clis.md)). It is not used by the built-in agent, Slack,
-automations, bots or Dot, and it does not replace the workspace's GitLab
-connection, which stays available beside it.
+OpenCode chats, where it acts as that person (see [Coding CLIs](coding-clis.md)).
+Moyai adds no limit there beyond the workspace's own switches for GitLab: turned
+off, or read-only. It is not used by the built-in agent, Slack, automations, bots
+or Dot, and an automation that would continue a chat that has it selected cannot
+be switched on. It does not replace the workspace's GitLab connection: the
+built-in agent keeps using that one, and a CLI chat that has both selected uses
+the sign-in.
 
 Setting either GitHub App user field selects that registration, even when a
 classic OAuth pair is also configured. Both fields must be present to connect.

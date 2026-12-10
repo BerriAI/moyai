@@ -635,8 +635,8 @@ class ProductWorkspaceCompatibility:
                 if not any(
                     item.kind == "gitlab" and item.id == receipt.get("connection_id")
                     and item.revision == receipt.get("connection_revision")
-                    and (item.policy.get("product") or {}).get("repository_id") == receipt.get("gitlab_project_id")
-                    and canonical_origin((item.policy.get("product") or {}).get("base_url", "")) == receipt["repository_origin"]
+                    and item.policy.get("product", {}).get("repository_id") == receipt.get("gitlab_project_id")
+                    and canonical_origin(item.policy.get("product", {}).get("base_url", "")) == receipt["repository_origin"]
                     for item in prepared.scope.grants
                 ):
                     raise PermissionError("The GitLab receipt's original account is no longer selected.")

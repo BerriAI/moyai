@@ -202,7 +202,7 @@ async def test_gitlab_sign_in_is_for_a_private_web_chat_and_never_for_dot(google
         assert not ConnectionPolicy.model_validate_json(row.policy).use_proactively and await db.get(PersonalDot, row.owner_id) is None
         grant, = await database.resolve_grants(db, ctx.product.user_id, [row.id])
         assert (grant.kind, grant.policy["oauth"], grant.read_only) == ("gitlab", True, False)
-        with pytest.raises(HTTPException):
+        with pytest.raises(HTTPException):  # An automation is not given it: one that selects it cannot be switched on.
             await database.resolve_grants(db, ctx.product.user_id, [row.id], surface="automation")
     # The built-in agent has no tools for it, so it is left out there and not refused as an unknown service.
     assert selected_connections(RunScope("session", "turn", ctx.product.user_id, "model", [grant])) == ()
