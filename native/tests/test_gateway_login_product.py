@@ -683,10 +683,11 @@ async def test_a_slack_sender_signs_in_once_from_the_bots_link_and_then_spends_a
     # A private reply Slack turns down is given up on, and nothing waits for a link its sender never saw.
     assert await slack_message(runtime, T + ".0001", refusal=ConnectorError("user_not_in_channel", rejected=True)) == []
     assert await waiting() == 0
+    carols = {"user": "UALICE0012", "channel": "DTEST0002", "channel_type": "im"}
+    assert len(await slack_message(runtime, T + ".0002", "hello", **carols)) == 1 and await waiting(CAROL) == 1
     (link,) = await slack_message(runtime, T + ".001")
     assert link.startswith(MOYAI + "/auth/litellm/chat?link=") and await turns() == [] and await person() is None
-    carols = {"user": "UALICE0012", "channel": "DTEST0002", "channel_type": "im"}
-    assert await waiting() == 1 and len(await slack_message(runtime, T + ".0002", "hello", **carols)) == 1
+    assert await waiting() == 1
     # Slack also delivers that mention as a plain message; the link goes out once.
     assert await slack_message(runtime, T + ".001", type="message") == []
     # A private reply Slack never took makes the inbox bring the message back.
