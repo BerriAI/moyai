@@ -640,6 +640,13 @@ async def sign_in_from(client: httpx.AsyncClient, gateway: Gateway, link: str, u
     return ended.text
 
 
+async def credential_runs_out(runtime, account: str, at: float = 0) -> None:
+    """The gateway sign-in Moyai keeps for this account is due for renewal, unless it is given a later time."""
+    async with runtime.database.sessions.begin() as db:
+        credential = await db.get(GatewayCredential, account)
+        credential.encrypted = runtime.security.seal({**json.loads(runtime.security.unseal(credential.encrypted)), "expires_at": at})
+
+
 async def test_a_slack_sender_signs_in_once_from_the_bots_link_and_then_spends_as_that_account(product):
     from moyai import gateway_login
 
@@ -668,6 +675,7 @@ async def test_a_slack_sender_signs_in_once_from_the_bots_link_and_then_spends_a
         assert await slack_message(runtime, stamp, user="UBOB00001", thread_ts=T + ".001") == []
         *earlier, turn = await turns()
         assert len(earlier) == before and turn.actor_id == BOB
+        assert turn.tool_ownership is None  # Only a chat shared on the web lends anyone's tools.
         return turn.billing_payer_id
 
     def model_call() -> httpx.Request:
@@ -762,11 +770,42 @@ async def test_a_slack_sender_signs_in_once_from_the_bots_link_and_then_spends_a
         assert await payer_of_bobs_next_message(T + ".010") == BOBS_ACCOUNT
         await gateway_administrator(admin, gateway)
         for revision, (mode, payer) in enumerate((("message_sender", BOBS_ACCOUNT), ("session_creator", ACCOUNT))):
-            chosen = await admin.put("/api/settings/admin/billing", json={"mode": mode, "revision": revision})
+            chosen = await admin.put("/api/settings/admin/billing", json={"mode": mode, "revision": revision, "include_tool_access": True})
             assert chosen.status_code == 200, chosen.text
             assert await payer_of_bobs_next_message(f"{T}.01{revision + 1}") == payer
 
-        # A later check of the Slack profile leaves the link alone, so turning gateway sign-in off does not lock the sender out.
+        # Whoever started a thread, or a chat shared on the web, pays for other people's messages there, and in the
+        # shared chat lends them tools, only while Moyai holds a gateway sign-in of theirs that the gateway still takes.
+        # Otherwise each message is its sender's.
+        alice.headers["X-CSRF-Token"] = (await alice.get("/api/me")).json()["csrf"]
+        shared = (await alice.post("/api/sessions", json={"visibility": "shared"})).json()["id"]
+
+        async def payers(stamp: str) -> set[str | None]:
+            """Who pays for Bob's next message in the chat Alice shares on the web and in the thread she started."""
+            bob.headers["X-CSRF-Token"] = (await bob.get("/api/me")).json()["csrf"]
+            sent = await bob.post(f"/api/sessions/{shared}/messages", json={"prompt": "Hello", "request_key": stamp})
+            assert sent.status_code == 202, sent.text
+            web = next(turn for turn in reversed(await turns()) if turn.actor_id == BOBS_ACCOUNT)
+            assert web.tool_ownership == ("message_sender" if web.billing_payer_id == BOBS_ACCOUNT else "session_creator")
+            return {web.billing_payer_id, await payer_of_bobs_next_message(stamp)}
+
+        assert await payers(T + ".013") == {ACCOUNT}
+        # Moyai learns that the gateway no longer takes her sign-in when her credential next comes up for renewal, as
+        # at the model call for a message she pays for. Any other refusal fails that one call and changes nothing.
+        assert (await sign_in(alice, gateway)).status_code == 303  # The stand-in gateway renews only the sign-in it gave last.
+        await credential_runs_out(runtime, ACCOUNT)
+        for stamp, (refusal, payer) in enumerate((({"message": "Too many requests"}, ACCOUNT), (True, BOBS_ACCOUNT)), 4):
+            gateway.refuse_token = refusal
+            with pytest.raises(PermissionError):
+                await gateway_login.authorize_request(model_call(), runtime.database, ACCOUNT)
+            assert await payers(f"{T}.01{stamp}") == {payer}
+        # The gateway can take a sign-in again, so her next request asks it again. Once it renews, she pays again.
+        gateway.refuse_token = False
+        assert await gateway_login.authorize_request(model_call(), runtime.database, ACCOUNT)
+        assert await payers(T + ".016") == {ACCOUNT}
+
+        # A later check of the Slack profile leaves the link alone, and with gateway sign-in turned off a sender whose
+        # profile is eligible is still recognised.
         checked = datetime.now(UTC).isoformat()
         await asyncio.to_thread(runtime.product_connections.identities.record_profile, {"id": BOB}, "bob@example.test", True, checked, "Bob")
         settings.moyai_gateway_login = False
@@ -775,9 +814,7 @@ async def test_a_slack_sender_signs_in_once_from_the_bots_link_and_then_spends_a
         assert await person(BOB) == BOBS_ACCOUNT
 
         # When the gateway ends someone's sign-in, they are shown a new link instead of an answer that would fail.
-        async with runtime.database.sessions.begin() as db:
-            credential = await db.get(GatewayCredential, BOBS_ACCOUNT)
-            credential.encrypted = runtime.security.seal({**json.loads(runtime.security.unseal(credential.encrypted)), "expires_at": 0})
+        await credential_runs_out(runtime, BOBS_ACCOUNT)
         gateway.refuse_token = True
         (again,) = await slack_message(runtime, T + ".020", user="UBOB00001")
         gateway.refuse_token = False
@@ -806,8 +843,8 @@ async def test_a_slack_sender_signs_in_once_from_the_bots_link_and_then_spends_a
         assert not await runtime.database.model_allowed(ALICE, "only-on-the-gateway")
         assert [row["reason"] for row in await asyncio.to_thread(store.rows, audit, (ALICE,))] == ["gateway_sign_in", "gateway_sign_out"]
         assert ended in await sign_in_from(admin, gateway, link, "root") and await person() is None and await waiting() == 1
-        # Whoever started the thread now has no gateway account to pay with, so the sender pays.
-        assert await payer_of_bobs_next_message(T + ".031") == BOBS_ACCOUNT
+        # Whoever started the thread and the shared chat is no longer signed in, so the sender pays in both.
+        assert await payers(T + ".031") == {BOBS_ACCOUNT}
         # Only signing in from the link makes a sender that account: an administrator's link for the spend report does not.
         await asyncio.to_thread(store.execute, "UPDATE users SET linked_user_id=?,link_method='manual' WHERE id=?", (ACCOUNT, ALICE))
         assert await person() is None
@@ -822,6 +859,8 @@ async def test_a_slack_sender_signs_in_once_from_the_bots_link_and_then_spends_a
 
 
 async def test_a_teams_sender_signs_in_once_from_the_bots_link_and_is_then_that_account(product, monkeypatch):
+    from moyai import gateway_login
+
     runtime, gateway, browser = product
     database, teams, settings = runtime.database, runtime.database.bot_teams, runtime.product.settings
     channel, sent, *_ = recorded_channel(monkeypatch)
@@ -912,21 +951,34 @@ async def test_a_teams_sender_signs_in_once_from_the_bots_link_and_is_then_that_
             assert turn.actor_id == BOBS_ACCOUNT
             return turn.billing_payer_id
 
+        async def payer_once_the_gateway_refused_the_creators_sign_in() -> str | None:
+            """Who pays for Bob's next message after the gateway refused to renew Alice's sign-in. She then signs in again."""
+            await credential_runs_out(runtime, ACCOUNT)
+            gateway.refuse_token = True
+            with pytest.raises(PermissionError):
+                await gateway_login.authorize_request(httpx.Request("POST", GATEWAY + "/v1/responses"), database, ACCOUNT)
+            gateway.refuse_token = False
+            payer = await payer_of_bobs_next_message()
+            assert (await sign_in(alice, gateway)).status_code == 303
+            return payer
+
         # Who pays for their messages is the administrator's setting, as for a message to the bot on the web: the
-        # bot's creator until it is set, then the sender or the creator.
+        # bot's creator until it is set, then the sender or the creator. Either way the creator pays only while the
+        # gateway still takes their own sign-in: once it has refused to renew it, the sender pays.
         assert await payer_of_bobs_next_message() is None
+        assert await payer_once_the_gateway_refused_the_creators_sign_in() == BOBS_ACCOUNT
         await gateway_administrator(admin, gateway)
         for revision, (mode, payer) in enumerate((("message_sender", BOBS_ACCOUNT), ("session_creator", ACCOUNT))):
             chosen = await admin.put("/api/settings/admin/billing", json={"mode": mode, "revision": revision})
             assert chosen.status_code == 200, chosen.text
             assert await payer_of_bobs_next_message() == payer
+        assert await payer_once_the_gateway_refused_the_creators_sign_in() == BOBS_ACCOUNT
+        assert await payer_of_bobs_next_message() == ACCOUNT  # She has signed in again, so the setting stands again.
 
         # When the gateway ends someone's sign-in they are shown a new link, as they are after signing out.
-        async with database.sessions.begin() as db:
-            credential = await db.get(GatewayCredential, BOBS_ACCOUNT)
-            credential.encrypted = runtime.security.seal({**json.loads(runtime.security.unseal(credential.encrypted)), "expires_at": 0})
+        await credential_runs_out(runtime, BOBS_ACCOUNT)
         gateway.refuse_token = True
-        again = link_in(await teams_message(bobs, "personal", name=""))
+        again = link_in(await teams_message(bobs, "personal", name=" "))
         gateway.refuse_token = False
         # A message that waited out its link is dropped, not answered ten minutes late, even though the gateway takes
         # its sender's sign-in again by then. The link still works, and its page promises no answer.
@@ -934,7 +986,7 @@ async def test_a_teams_sender_signs_in_once_from_the_bots_link_and_is_then_that_
         await links_run_out()
         assert await teams_message() == "" and len(await turns()) == admitted
         landed = await sign_in_from(bob, gateway, again, "bob")
-        assert "Teams account 29:alice is now you" in landed and "Send Moyai your message again" in landed  # No name: their ID.
+        assert "Teams account 29:alice is now you" in landed and "Send Moyai your message again" in landed  # No name to show: their ID.
         assert await teams_message(bobs, "personal") == "" and len(await turns()) == admitted + 1
         bob.headers["X-CSRF-Token"] = (await bob.get("/api/me")).json()["csrf"]
         assert (await bob.post("/api/logout")).status_code == 200

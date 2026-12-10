@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
 from functools import partial
 from typing import TYPE_CHECKING
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from opentelemetry.trace import get_current_span
 
 from .contracts import RunScope
 from .guest_contracts import (
@@ -25,6 +27,7 @@ from .guest_inference import GuestInference
 from .guest_resolution import GuestResumptions
 from .guest_workspace_tools import GuestWorkspaceTools
 from .steering import prepare_guidance
+from .tracing import SESSION, lens_session
 
 if TYPE_CHECKING:
     from .runtime import Runtime
@@ -40,17 +43,21 @@ def guest_routes(runtime: Runtime) -> APIRouter:
     async def scope(
         execution_id: UUID, operation_id: UUID,
         credential: HTTPAuthorizationCredentials | None = Depends(bearer),
-    ) -> RunScope:
+    ) -> AsyncIterator[RunScope]:
         if (
             not runtime.settings.guest_broker_enabled or credential is None or runtime.product_inference.remote
         ):
             raise HTTPException(403, "Guest execution is unavailable.")
         try:
-            return await runtime.database.guests.resolve(
+            admitted = await runtime.database.guests.resolve(
                 str(execution_id), credential.credentials, str(operation_id),
             )
         except PermissionError:
             raise HTTPException(403, "Guest execution is unavailable.") from None
+        # A guest's request is its own trace: name the session on its span and on every span under it.
+        get_current_span().set_attribute(SESSION, admitted.session_id)
+        with lens_session(admitted.session_id):
+            yield admitted
 
     @router.post("/model", operation_id="requestGuestModel")
     async def model(admitted: RunScope = Depends(scope)) -> GuestModelResult:

@@ -207,7 +207,11 @@ async def authorize_request(request: Any, database: Database, actor_id: str, *, 
                 # A gateway that is down keeps the grant; only a refusal means signing in again.
                 if refused.response.status_code >= 500:
                     raise
-                raise PermissionError(SIGN_IN_AGAIN) from None
+                if not _ended(refused.response):
+                    raise PermissionError(SIGN_IN_AGAIN) from None
+                # The gateway no longer takes this sign-in. That is remembered by dropping its access token, which a
+                # renewal brings back: the gateway may take the sign-in again, so the next request asks it again.
+                renewed = {**saved, "access_token": ""}
             except (ValueError, KeyError, TypeError):
                 raise PermissionError(SIGN_IN_AGAIN) from None
             if (renewed["user_id"], renewed.get("team_id")) != (saved["user_id"], saved.get("team_id")) or (
@@ -216,7 +220,8 @@ async def authorize_request(request: Any, database: Database, actor_id: str, *, 
                 raise PermissionError(SIGN_IN_AGAIN)
             saved = renewed
             row.encrypted, row.revision = database.security.seal(saved), row.revision + 1
-    token = saved["access_token"]
+    if not (token := saved["access_token"]):
+        raise PermissionError(SIGN_IN_AGAIN)
     if not saved["bound"]:
         request.headers["Authorization"] = "Bearer " + token
         return True
@@ -224,6 +229,23 @@ async def authorize_request(request: Any, database: Database, actor_id: str, *, 
     request.headers["Authorization"] = "DPoP " + token
     request.headers["DPoP"] = proof(saved["key"], request.method, saved["issuer"] + route, token)
     return True
+
+
+def _ended(refusal: httpx.Response) -> bool:
+    """Whether a token endpoint's refusal says the sign-in itself is no longer good (RFC 6749, section 5.2)."""
+    try:
+        return refusal.json()["error"] == "invalid_grant"
+    except (ValueError, KeyError, TypeError):
+        return False
+
+
+async def sign_in_stands(database: Database, db: AsyncSession, actor_id: str) -> bool:
+    """Whether Moyai holds a gateway sign-in for this person that the gateway took when last asked to renew it.
+
+    This reads what is stored and asks the gateway nothing, so that a transaction can decide by it.
+    """
+    row = await db.get(GatewayCredential, actor_id)
+    return bool(row and json.loads(database.security.unseal(row.encrypted)).get("access_token"))
 
 
 async def remove_resource_connection(db: AsyncSession, saved: dict[str, Any], user_id: str) -> None:

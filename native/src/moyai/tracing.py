@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping, MutableMapping
+from contextlib import AbstractContextManager
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
@@ -13,6 +14,7 @@ import requests
 from logfire.types import ExceptionCallbackHelper
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
+from opentelemetry.propagate import set_global_textmap
 from opentelemetry.sdk.trace import Event, ReadableSpan
 from opentelemetry.sdk.trace import Span as SDKSpan
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
@@ -44,6 +46,10 @@ if TYPE_CHECKING:
     from fastapi import FastAPI
 
 TRACE_CONTEXT = TraceContextTextMapPropagator()
+# Baggage travels in Temporal headers only: no HTTP or MCP request carries it out, and none can set it.
+# Set on import, so it holds wherever a session can be named, with tracing on or off.
+set_global_textmap(TRACE_CONTEXT)
+SESSION = "session.id"
 TOOL_CONTENT_ATTRIBUTES = {
     "gen_ai.tool.call.arguments", "gen_ai.tool.call.result",
     "tool_arguments", "tool_response",
@@ -66,6 +72,14 @@ def inject_traceparent(headers: MutableMapping[str, str]) -> None:
     if trace_headers(headers):
         return
     TRACE_CONTEXT.inject(headers)
+
+
+def lens_session(session_id: str) -> AbstractContextManager[None]:
+    """Name the session of the work started inside. Lens groups the spans that carry it into one session.
+
+    Logfire copies this baggage onto every span, and Temporal carries it to the workflow and its activities.
+    """
+    return logfire.set_baggage(**{SESSION: session_id})
 
 
 class _NoRedirectSession(requests.Session):
@@ -156,8 +170,9 @@ def _request_context(span: Span, scope: dict[str, Any]) -> None:
 
 
 def _keep_session_id(match: logfire.ScrubMatch) -> str | None:
-    """Allow only Moyai's UUID metadata, not session cookies or arbitrary values."""
-    if match.path == ("attributes", "metadata", "moyai_session_id") and isinstance(match.value, str):
+    """Allow only Moyai's UUID session id, not session cookies or arbitrary values."""
+    kept = {("attributes", "metadata", "moyai_session_id"), ("attributes", SESSION)}
+    if match.path in kept and isinstance(match.value, str):
         try:
             if str(UUID(match.value)) == match.value:
                 return match.value

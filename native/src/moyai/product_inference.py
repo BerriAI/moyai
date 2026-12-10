@@ -377,6 +377,8 @@ class ProductInferenceService:
                 raise InferenceAdmissionError("The requested inference model is not currently allowed.")
             request.headers["x-litellm-call-id"] = request_id
             request.headers["x-litellm-spend-logs-metadata"] = json.dumps({"moyai_request_id": request_id})
+            # The gateway files the call under its session, as Lens does the spans of the turn.
+            request.headers["x-litellm-session-id"] = scope.session_id
             capture.admission = admission
             current = asyncio.current_task()
             assert current is not None

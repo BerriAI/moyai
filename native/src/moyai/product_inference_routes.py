@@ -25,6 +25,7 @@ from anyio.streams.memory import MemoryObjectReceiveStream
 from cryptography.fernet import InvalidToken
 from fastapi import APIRouter, HTTPException, Request
 from itsdangerous import BadSignature, URLSafeTimedSerializer
+from opentelemetry.trace import get_current_span
 from pydantic import TypeAdapter, ValidationError
 from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.types import Receive, Scope, Send
@@ -34,7 +35,7 @@ from .inference_usage import INFERENCE_ACTIVITY, InferenceActivity
 from .models import Turn, now
 from .product_inference import InferenceAdmissionError, drain
 from .product_inference_results import RESPONSE_HEADERS, response_limit
-from .tracing import trace_headers
+from .tracing import SESSION, trace_headers
 
 if TYPE_CHECKING:
     from .inference_usage import UsageCapture
@@ -389,6 +390,8 @@ def product_inference_routes(service: ProductInferenceService) -> APIRouter:
             scope, identity, logical, ordinal, foreground = turn or _verify(
                 service, authorization, route, bytes(content),
             )
+            # Baggage does not cross HTTP, so the request span is named here, from the verified turn.
+            get_current_span().set_attribute(SESSION, scope.session_id)
             if turn is not None:
                 try:
                     # A CLI has its own names for models and its own side requests; the turn has one model.

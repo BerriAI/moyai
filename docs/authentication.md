@@ -46,9 +46,16 @@ that reaches Moyai more than ten minutes after it was sent is not shown a link. 
 they sign in, Moyai answers that Slack account as their gateway account: it can use
 their memory and connected accounts, and its model calls run under a gateway sign-in.
 Whose sign-in follows the workspace billing setting, as it does for a shared chat on the
-web: the sender's own, or that of whoever started the thread. When the one who started
-the thread has not signed in, the sender's is used. Nothing a Slack sender does runs on
-`LITELLM_API_KEY`.
+web: the sender's own, or that of whoever started the thread. Whoever started a thread
+or a shared chat pays for another person's message, and in a shared chat lends them
+tools, only while Moyai holds a gateway sign-in of theirs that the gateway still renews.
+Once they have signed out, or the gateway has refused a renewal as no longer valid
+(`invalid_grant`: the account was deactivated or left its team, or the sign-in was
+revoked or ran out), each new message is its sender's. That lasts until the gateway
+renews the sign-in at a request of their own, or they sign in again. Moyai learns of a
+refusal when the sign-in next comes up for renewal, so a message already accepted with
+them as payer still fails, as does an approval or answer that continues it. Nothing a
+Slack sender does runs on `LITELLM_API_KEY`.
 
 The link between a Slack account and a gateway account lasts until that person signs
 out of Moyai or the gateway ends their sign-in; the bot then shows a new link. Whoever
@@ -64,7 +71,9 @@ answered once the sender has signed in from the link, if that is within ten minu
 of sending them. After they sign in, a message from that Teams
 account is a message from their gateway account in every chat with any bot here, and
 who pays follows the workspace billing setting as for a message to the bot on the web.
-Signing in to Moyai with Microsoft plays no part. See [bot-teams.md](bot-teams.md).
+As in a thread or a shared chat, the bot's creator pays for someone else's message only
+while the gateway still renews the creator's own sign-in. Signing in to Moyai with
+Microsoft plays no part. See [bot-teams.md](bot-teams.md).
 
 Their model list follows the gateway too. The picker offers the models LiteLLM lets
 that user and team call. Moyai keeps the list with their sign-in, asks the gateway
