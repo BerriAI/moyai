@@ -974,7 +974,9 @@ async def test_a_slack_sender_signs_in_once_from_the_bots_link_and_then_spends_a
         assert await asyncio.to_thread(store.rows, "SELECT status,detail FROM coordinator_hooks WHERE id=?", limited) == [{"status": "pending", "detail": ""}]
         await asyncio.to_thread(store.execute, "UPDATE coordinator_hooks SET retry_at=0 WHERE id=?", limited)
         assert await slack_message(runtime, T + ".021", user="UBOB00001") == [] and len(await turns()) == admitted + 1
-        assert await asyncio.to_thread(store.rows, "SELECT id FROM coordinator_hooks WHERE status='held'") == []  # The one whose time was over is finished.
+        # The one whose time was over is finished, and what it said is no longer kept.
+        over = "SELECT status,payload FROM coordinator_hooks WHERE detail LIKE ?"
+        assert await asyncio.to_thread(store.rows, over, (BOB + " %",)) == [{"status": "done", "payload": ""}]
 
         # Signing out ends the link, and the link that made it stays used.
         alice.headers["X-CSRF-Token"] = (await alice.get("/api/me")).json()["csrf"]
@@ -1159,3 +1161,15 @@ async def test_a_teams_sender_signs_in_once_from_the_bots_link_and_is_then_that_
         # With gateway sign-in off, a Teams sender is whoever signs in to Moyai with that Microsoft account, as before.
         settings.moyai_gateway_login = False
         assert "couldn't match your Microsoft account" in await teams_message(alices, "personal")
+        settings.moyai_gateway_login = True
+
+        # Disconnecting the bot's Teams application ends what came in through it, a held message included.
+        async def statuses() -> set[str]:
+            async with database.sessions() as db:
+                return set(await db.scalars(select(BotTeamsMessage.status)))
+
+        alice.headers["X-CSRF-Token"] = (await alice.get("/api/me")).json()["csrf"]
+        revision = (await alice.get(f"/api/bots/{bot['id']}")).json()["revision"]
+        assert "held" in await statuses()
+        assert (await alice.post(f"/api/bots/{bot['id']}/teams/disconnect", json={"revision": revision})).status_code == 200
+        assert "held" not in await statuses()

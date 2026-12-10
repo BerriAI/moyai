@@ -68,7 +68,8 @@ class BotTeamsMessage(Base):
     bot_id: Mapped[str] = mapped_column(ForeignKey("moyai_bots.id"), index=True)
     payload: Mapped[str] = mapped_column(Text)
     # received -> admitted -> ready -> sending -> sent, or failed. A row left in
-    # sending has an unknown outcome and is never sent again.
+    # sending has an unknown outcome and is never sent again. A message that
+    # waits for its sender to sign in is held, until next_attempt, before it is received again.
     status: Mapped[str] = mapped_column(String(20), default="received", index=True)
     turn_id: Mapped[str | None] = mapped_column(ForeignKey("moyai_turns.id"), nullable=True, index=True)
     reply: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -288,12 +289,11 @@ class BotTeams:
     async def release(self, sender_id: str) -> int:
         """Bring back now the messages held for this sender's sign-in whose wait is not over. The answer is how many."""
         async with self.database.sessions.begin() as db:
+            # Locked, so that every message counted here does come back: nothing else can finish one meanwhile.
             waiting = [row.id for row in await db.scalars(select(BotTeamsMessage).where(
                 BotTeamsMessage.status == "held", BotTeamsMessage.next_attempt > now(),
-            )) if self.sender_id(self.message(row)) == sender_id]
-            await db.execute(update(BotTeamsMessage).where(
-                BotTeamsMessage.id.in_(waiting), BotTeamsMessage.status == "held",
-            ).values(status="received", next_attempt=""))
+            ).with_for_update()) if self.sender_id(self.message(row)) == sender_id]
+            await db.execute(update(BotTeamsMessage).where(BotTeamsMessage.id.in_(waiting)).values(status="received", next_attempt=""))
         return len(waiting)
 
     async def sender(self, db: AsyncSession, message: Message, account: str | None) -> User:
