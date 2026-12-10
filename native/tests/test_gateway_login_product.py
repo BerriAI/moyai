@@ -853,9 +853,9 @@ async def test_a_teams_sender_signs_in_once_from_the_bots_link_and_is_then_that_
             credential = await db.get(GatewayCredential, BOBS_ACCOUNT)
             credential.encrypted = runtime.security.seal({**json.loads(runtime.security.unseal(credential.encrypted)), "expires_at": 0})
         gateway.refuse_token = True
-        again = link_in(await teams_message(bobs, name=""))
+        again = link_in(await teams_message(bobs, name=" "))
         gateway.refuse_token = False
-        assert "Teams account 29:alice is now you" in await sign_in_from(bob, gateway, again, "bob")  # No name: their ID.
+        assert "Teams account 29:alice is now you" in await sign_in_from(bob, gateway, again, "bob")  # No name to show: their ID.
         assert await teams_message(bobs) == ""
         bob.headers["X-CSRF-Token"] = (await bob.get("/api/me")).json()["csrf"]
         assert (await bob.post("/api/logout")).status_code == 200

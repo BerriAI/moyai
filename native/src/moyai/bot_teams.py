@@ -262,7 +262,7 @@ class BotTeams:
         if activity["conversation"].get("conversationType") != "personal":
             raise HTTPException(403, "Sign in with LiteLLM Gateway first: message me in a personal chat, then ask me again here.")
         # Anyone can set their Teams name, so it is shown as one short line.
-        name = " ".join((message.sender.display_name or message.sender.id).split())[:80]
+        name = (" ".join((message.sender.display_name or "").split()) or message.sender.id)[:80]
         link = chat_link(self.database, sender_id, f"Teams account {name}", audit)
         raise HTTPException(403, (
             f"[Sign in with LiteLLM Gateway]({link}) to use this bot from Teams, then send your message again. "
