@@ -37,6 +37,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse, RedirectResponse
 from jwt.algorithms import ECAlgorithm
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .connection_policy import ConnectionPolicy
@@ -247,10 +248,13 @@ def _ended(refusal: httpx.Response) -> bool:
 async def sign_in_stands(database: Database, db: AsyncSession, actor_id: str) -> bool:
     """Whether Moyai holds a gateway sign-in for this person that the gateway has not refused as no longer good.
 
-    This reads what is stored and asks the gateway nothing, so that a transaction can decide by it.
+    This reads what is stored and asks the gateway nothing, so that a transaction can decide by it. An account an
+    earlier gateway made is set aside (one_gateway_in), and its sign-in with it.
     """
     row = await db.get(GatewayCredential, actor_id)
-    return bool(row and json.loads(database.security.unseal(row.encrypted)).get("access_token"))
+    return bool(row and json.loads(database.security.unseal(row.encrypted)).get("access_token") and await db.scalar(text(
+        f"SELECT 1 FROM {database._identity()._table('users')} WHERE id=:id AND kind='litellm'",
+    ), {"id": actor_id}))
 
 
 async def remove_resource_connection(db: AsyncSession, saved: dict[str, Any], user_id: str) -> None:
@@ -342,21 +346,19 @@ async def signed_in(database: Database, actor_id: str) -> bool:
         return False
 
 
-def chat_link(database: Database, sender_id: str, name: str, audit: int) -> str:
+def chat_link(database: Database, sender_id: str, audit: int) -> str:
     """Where a bot sends a chat sender to sign in. Signing in from it makes that sender the gateway account.
 
-    ``name`` is what the sender calls themself there. ``audit`` is the sender's latest identity audit row. The
-    link has to be opened within ten minutes, and works until that sender is next tied to an account or untied
-    from one: once.
+    ``audit`` is the sender's latest identity audit row. The link has to be opened within ten minutes, and works
+    until that sender is next tied to an account or untied from one: once.
+
+    The page tells the person which chat account it is by the platform and the account's ID there. It shows nothing
+    the sender chooses, such as their name: a link someone else sent must not read as the reader's own account.
     """
-    platform, account = sender_id.partition(":")[0].title(), sender_id.rpartition(":")[2]
-    # The page tells the person which chat account it is. Anyone can choose their name there, so only what can be
-    # seen of it is shown, as one short line, and always with the account's ID, which is not theirs to choose.
-    seen = " ".join("".join(char if char.isprintable() else " " for char in name).split())[:80]
     return database.settings.public_url.rstrip("/") + "/auth/litellm/chat?" + urlencode({"link": database.security.seal({
         "chat_link": {
             "id": sender_id, "audit": audit,
-            "name": f"{platform} account {seen} ({account})" if seen and account not in seen else f"{platform} account {account}",
+            "name": f"{sender_id.partition(':')[0].title()} account {sender_id.rpartition(':')[2]}",
         },
     })})
 
