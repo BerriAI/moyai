@@ -60,7 +60,9 @@ here, so never sign in from a link someone else sent you.
 
 Who pays for a Teams message is the workspace billing setting, as for a message
 to the bot on the web: the bot's creator until an administrator chooses, then
-the sender or the creator.
+the sender or the creator. Either way the creator pays for someone else's
+message only while Moyai holds a gateway sign-in of the creator's that the
+gateway still renews. While the gateway refuses to, the sender pays.
 
 Because a Teams message is a web chat message from that person, the bot can use
 the accounts given to it in Teams as it can in web chat, and it posts the answer

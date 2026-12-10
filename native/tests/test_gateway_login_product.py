@@ -801,6 +801,8 @@ async def test_a_slack_sender_signs_in_once_from_the_bots_link_and_then_spends_a
 
 
 async def test_a_teams_sender_signs_in_once_from_the_bots_link_and_is_then_that_account(product, monkeypatch):
+    from moyai import gateway_login
+
     runtime, gateway, browser = product
     database, teams, settings = runtime.database, runtime.database.bot_teams, runtime.product.settings
     channel, sent, *_ = recorded_channel(monkeypatch)
@@ -877,19 +879,32 @@ async def test_a_teams_sender_signs_in_once_from_the_bots_link_and_is_then_that_
             assert turn.actor_id == BOBS_ACCOUNT
             return turn.billing_payer_id
 
+        async def payer_once_the_gateway_refused_the_creators_sign_in() -> str | None:
+            """Who pays for Bob's next message after the gateway refused to renew Alice's sign-in. She then signs in again."""
+            await credential_runs_out(runtime, ACCOUNT)
+            gateway.refuse_token = True
+            with pytest.raises(PermissionError):
+                await gateway_login.authorize_request(httpx.Request("POST", GATEWAY + "/v1/responses"), database, ACCOUNT)
+            gateway.refuse_token = False
+            payer = await payer_of_bobs_next_message()
+            assert (await sign_in(alice, gateway)).status_code == 303
+            return payer
+
         # Who pays for their messages is the administrator's setting, as for a message to the bot on the web: the
-        # bot's creator until it is set, then the sender or the creator.
+        # bot's creator until it is set, then the sender or the creator. Either way the creator pays only while the
+        # gateway still takes their own sign-in: once it has refused to renew it, the sender pays.
         assert await payer_of_bobs_next_message() is None
+        assert await payer_once_the_gateway_refused_the_creators_sign_in() == BOBS_ACCOUNT
         await gateway_administrator(admin, gateway)
         for revision, (mode, payer) in enumerate((("message_sender", BOBS_ACCOUNT), ("session_creator", ACCOUNT))):
             chosen = await admin.put("/api/settings/admin/billing", json={"mode": mode, "revision": revision})
             assert chosen.status_code == 200, chosen.text
             assert await payer_of_bobs_next_message() == payer
+        assert await payer_once_the_gateway_refused_the_creators_sign_in() == BOBS_ACCOUNT
+        assert await payer_of_bobs_next_message() == ACCOUNT  # She has signed in again, so the setting stands again.
 
         # When the gateway ends someone's sign-in they are shown a new link, as they are after signing out.
-        async with database.sessions.begin() as db:
-            credential = await db.get(GatewayCredential, BOBS_ACCOUNT)
-            credential.encrypted = runtime.security.seal({**json.loads(runtime.security.unseal(credential.encrypted)), "expires_at": 0})
+        await credential_runs_out(runtime, BOBS_ACCOUNT)
         gateway.refuse_token = True
         again = link_in(await teams_message(bobs, name=" "))
         gateway.refuse_token = False
