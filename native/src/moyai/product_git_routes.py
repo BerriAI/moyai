@@ -19,7 +19,6 @@ from urllib.parse import urlsplit
 import httpx
 from app.connector_errors import ConnectorError
 from app.db import database as source_database
-from app.github_coding import SCOPES
 from app.gitlab_transport import GitLabTransport
 from app.repository_identity import canonical_repository_url
 from fastapi import APIRouter, HTTPException, Request
@@ -27,7 +26,7 @@ from starlette.responses import JSONResponse, PlainTextResponse, Response, Strea
 
 from .contracts import Grant, RunScope
 from .product_github_routing import permits
-from .product_gitlab_bootstrap import metadata, valid_branch
+from .product_gitlab_bootstrap import metadata
 from .product_inference_routes import _authorize_broker_scope, _turn
 
 if TYPE_CHECKING:
@@ -39,94 +38,20 @@ PROVIDERS = {"github": "GitHub", "gitlab": "GitLab"}
 TURNED_DOWN = "{} did not accept the connection this chat uses. Reconnect it in Settings."
 # All git asks a host over HTTP: what it has, a fetch and a push.
 CALLS = ("info/refs", "git-upload-pack", "git-receive-pack")
-LENGTH = re.compile(rb"[0-9a-f]{4}")
-UPDATE = re.compile(rb"[0-9a-f]+ [0-9a-f]+ ([^\0\n]+)(\0[^\n]*)?\n?")
-# All a push may ask of the host beyond its branches: a GitLab merge request, which nothing here merges.
-OPTION = re.compile(rb"merge_request\.(create|draft|target=[^\n]+|title=[^\n]+)\n?")
-OPTIONS = b"this chat's pushes take only the merge_request.create, .draft, .target and .title options"
 SENT_ON = ("accept", "content-encoding", "content-length", "content-type", "git-protocol", "user-agent")
 API_SENT_ON = ("accept", "content-type", "graphql-features", "user-agent", "x-github-api-version")
-# GitHub must read the same path that is checked here, so one it could read another way is refused.
+# A path GitHub reads one way only, so a request cannot leave its API.
 API_PATH = re.compile(r"[A-Za-z0-9_.~:@,+=/-]+")
-# Refused with the workspace's App, as for the built-in agent: its review can count towards a merge, and it merges nothing.
-REVIEW_OR_MERGE = re.compile(
-    r"PullRequestReview|ReviewThread|mergePullRequest|PullRequestAutoMerge|enqueuePullRequest|updatePullRequestBranch"
-    r"|mergeBranch|/pulls/[^/]+/(reviews|merge|update-branch)|/merges$", re.IGNORECASE,
-)
-MAX_UPDATES = 1024 * 1024
 # git waits this long for a host that is packing a large repository.
 TIMEOUT = httpx.Timeout(300, connect=10)
-
-
-def pkt(line: bytes) -> bytes:
-    return b"%04x" % (len(line) + 4) + line
-
-
-class Packets:
-    """What a push has sent so far, read one section of pkt-lines at a time."""
-
-    def __init__(self, body: AsyncIterator[bytes]) -> None:
-        self.body, self.sent, self.at = body, bytearray(), 0
-
-    async def section(self) -> list[bytes]:
-        """The lines up to the next flush packet."""
-        lines = list[bytes]()
-        while True:
-            while len(self.sent) >= self.at + 4:
-                length = bytes(self.sent[self.at:self.at + 4])
-                # git's own reader takes nothing else for a length, so the host reads what is checked here.
-                if not LENGTH.fullmatch(length) or len(self.sent) > MAX_UPDATES:
-                    raise ValueError("Not a section of pkt-lines.")
-                end = self.at + (int(length, 16) or 4)
-                if length == b"0000":
-                    self.at = end
-                    return lines
-                if len(self.sent) < end:
-                    break
-                lines.append(bytes(self.sent[self.at + 4:end]))
-                self.at = end
-            chunk = await anext(self.body, b"")
-            if not chunk:
-                raise ValueError("The push ended inside a section.")
-            self.sent += chunk
-
-
-def own(ref: bytes, branches: str) -> bool:
-    name = ref.decode().removeprefix("refs/heads/")
-    return ref.startswith(b"refs/heads/") and name.startswith(branches) and valid_branch(name)
-
-
-async def refusal(packets: Packets, session: str) -> Response | None:
-    """The answer to a push that would do more than write this chat's branches, as a result git shows for each ref.
-
-    The branches are the ones the built-in agent would make for the chat, so one chat cannot move another's.
-    """
-    pushed = list[re.Match[bytes]]()
-    for line in await packets.section():
-        update = UPDATE.fullmatch(line)
-        if update is not None:
-            pushed.append(update)
-        elif not line.startswith(b"shallow "):
-            raise ValueError("Not a list of ref updates.")
-    # The host takes what the push says it can do from every update, not only the first.
-    able, branches, reason = b" ".join(update[2] or b"" for update in pushed), f"moyai/{session[:12]}/", b""
-    if not all(own(update[1], branches) for update in pushed):
-        reason = f"this chat pushes only to branches named {branches}...".encode()
-    elif b"push-options" in able and not all(OPTION.fullmatch(option) for option in await packets.section()):
-        reason = OPTIONS
-    if not reason:
-        return None
-    report = pkt(b"unpack ok\n") + b"".join(pkt(b"ng %b %b\n" % (update[1], reason)) for update in pushed) + b"0000"
-    if b"report-status" not in able or b"side-band-64k" not in able or len(report) > 60_000:
-        return PlainTextResponse(reason + b"\n", 403)
-    return Response(pkt(b"\x01" + report) + b"0000", media_type="application/x-git-receive-pack-result")
 
 
 def own_account(scope: RunScope, provider: str = "github") -> Grant | None:
     """The person's own GitHub or GitLab sign-in, where the chat has it.
 
-    git and gh then act as that person, as in their own terminal: the host decides what they may do, and nothing
-    here adds a limit. That is for a chat the person is in and for a run of their own automation.
+    git and gh then act as that person, as in their own terminal. That is for a chat the person is in and for a run
+    of their own automation. With either credential the host decides what a push or a request may do: nothing here
+    adds a branch rule or refuses a review or a merge.
     """
     return next((
         grant for grant in scope.grants
@@ -187,9 +112,10 @@ async def access(
 
 
 async def pull_request_token(connections: ProductConnections, scope: RunScope, *, writing: bool) -> str:
-    """An App token for the chat's GitHub repositories that reads code and reads or writes pull requests.
+    """An App token for code and pull requests in the chat's GitHub repositories, as git's own token is.
 
-    It cannot push or merge. Writing covers only the repositories whose connection lets the chat open one.
+    Writing covers only the repositories whose connection lets the chat open a pull request, and changes code,
+    which a merge does, only where every one of them also lets it push.
     """
     grants = [
         grant for grant in scope.grants if grant.kind == "github" and grant.policy.get("product")
@@ -203,7 +129,10 @@ async def pull_request_token(connections: ProductConnections, scope: RunScope, *
         "POST", f"/app/installations/{int(bound.github.saved_credentials()['installation_id'])}/access_tokens",
         token=bound.github.app_jwt(), json={
             "repository_ids": [grant.policy["product"]["repository_id"] for grant in grants],
-            "permissions": SCOPES["contents_read"] | SCOPES["pull_requests_write" if writing else "pull_requests_read"],
+            "permissions": {
+                "contents": "write" if writing and all(permits(grant, "publish_branch", writing=True) for grant in grants) else "read",
+                "pull_requests": "write" if writing else "read",
+            },
         },
     ))
     await connections.check(scope, grants[0])
@@ -241,32 +170,14 @@ def product_git_routes(runtime: Runtime) -> APIRouter:
             return PlainTextResponse(reason(error) + "\n", 403)
         except (ConnectorError, LookupError, ValueError, TypeError):
             return PlainTextResponse("The connection for that repository could not be used.\n", 502)
-        body = request.stream()
-        packets = Packets(body)
         headers = {name: request.headers[name] for name in SENT_ON if name in request.headers}
-        if call == "git-receive-pack" and own_account(scope, provider) is None:
-            try:
-                # git never compresses a push, and the host must read the same bytes that are checked here.
-                if "content-encoding" in headers:
-                    raise ValueError("A compressed push.")
-                refused = await refusal(packets, scope.session_id)
-            except ValueError:
-                return Response(status_code=400)
-            if refused is not None:
-                return refused
-
-        async def content() -> AsyncIterator[bytes]:
-            yield bytes(packets.sent)
-            async for chunk in body:
-                yield chunk
-
         client = httpx.AsyncClient(timeout=TIMEOUT, transport=GitLabTransport(
             allow_loopback_http=connections.connectors.gitlab.allow_loopback_http,
         ) if provider == "gitlab" else None)
         try:
             upstream = await client.send(client.build_request(
                 request.method, f"{origin}/{repository}.git/{call}", params=asked,
-                content=content() if request.method == "POST" else None,
+                content=request.stream() if request.method == "POST" else None,
                 headers={**headers, **credential, "Accept-Encoding": "identity"},
             ), stream=True)
         except BaseException as error:
@@ -299,9 +210,8 @@ def product_git_routes(runtime: Runtime) -> APIRouter:
         "/broker/native/github/{path:path}", methods=["GET", "POST", "PATCH", "PUT", "DELETE"], include_in_schema=False,
     )
     async def github(request: Request, path: str) -> Response:
-        """GitHub's API for gh, with the person's own sign-in, or else an App token that can open and change pull
-        requests and nothing else."""
-        turn, body, asked = _turn(service, request.headers.get("authorization", "")), await request.body(), "/" + path
+        """GitHub's API for gh, with the person's own sign-in, or else an App token for the chat's repositories."""
+        turn, body, asked = _turn(service, request.headers.get("authorization", "")), await request.body(), ""
         if turn is None or not API_PATH.fullmatch(path) or any(not part.strip(".") for part in path.split("/")):
             return Response(status_code=403)
         graphql = path.lower() == "graphql"
@@ -317,8 +227,6 @@ def product_git_routes(runtime: Runtime) -> APIRouter:
         try:
             scope = await live(turn[0])
             account = own_account(scope)
-            if account is None and writing and REVIEW_OR_MERGE.search(asked):
-                return JSONResponse({"message": "A chat does not review or merge pull requests."}, 403)
             token = (
                 (await connections.credentials(scope, account, write=writing))["access_token"] if account is not None
                 else await pull_request_token(connections, scope, writing=writing)
