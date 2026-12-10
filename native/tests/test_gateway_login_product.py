@@ -7,6 +7,7 @@ import hashlib
 import json
 import time
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
@@ -358,6 +359,17 @@ async def test_failed_warmup_retries_and_pool_discards_gateway_cookies(product):
     async with browser() as client:
         assert (await sign_in(client, gateway)).headers["location"] == "/"
     assert paths == ["/.well-known/litellm-cli-auth", "/.well-known/litellm-cli-auth", "/register", "/token"]
+
+
+async def test_a_gateway_sign_in_may_use_the_automation_tools_in_chat(product):
+    runtime, gateway, browser = product
+    async with browser() as alice:
+        await sign_in(alice, gateway)
+    person = await runtime.product_identity.current(ACCOUNT)
+    assert (person.individual, person.email) == (True, "")  # No email is kept, so no email domain can be asked for.
+    async with runtime.database.sessions.begin() as db:
+        turn = SimpleNamespace(product_grant=person.grant, surface="web")
+        assert (await runtime.product_automations.management_principal(db, turn)).id == ACCOUNT
 
 
 async def test_a_gateway_sign_in_uses_the_models_litellm_gives_that_person(product, monkeypatch):
