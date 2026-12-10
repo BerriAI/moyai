@@ -60,7 +60,7 @@ class Host:
         # Each git request with its credential, each API call with its credential and body, and every request's headers.
         self.seen, self.asked, self.sent = list[tuple[str, str]](), list[tuple[str, str, bytes]](), list[dict[str, str]]()
         # The tokens asked for, and GitLab's word on which project has the selected id.
-        self.minted, self.project = list[Any](), "group/subgroup/project-7"
+        self.minted, self.project, self.revoked = list[Any](), "group/subgroup/project-7", set[str]()
 
     def create(self, name: str) -> None:
         path, work = self.root / (name + ".git"), self.root / "work" / name
@@ -120,9 +120,10 @@ class Host:
         call = scope["method"] + " " + scope["path"] + ("?" + query if query else "")
         answer = self.api(call, headers.get("authorization", ""), body)
         if answer is not None:
-            return await reply(200, json.dumps(answer).encode(), {"content-type": "application/json", "x-oauth-scopes": "repo"})
+            status = 401 if headers.get("authorization") in self.revoked else 200
+            return await reply(status, json.dumps(answer).encode(), {"content-type": "application/json", "x-oauth-scopes": "repo"})
         self.seen.append((call, headers.get("authorization", "")))
-        if scope["path"].split(".git/")[0].strip("/") in PRIVATE and "authorization" not in headers:
+        if scope["path"].split(".git/")[0].strip("/") in PRIVATE and headers.get("authorization") in {None, *self.revoked}:
             return await reply(401, b"", {"www-authenticate": "Basic"})
         process = await asyncio.create_subprocess_exec(
             "git", "http-backend", stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, env={
@@ -409,6 +410,11 @@ async def test_persons_own_github_sign_in_acts_as_them_with_no_limit_added_here(
         assert host.asked == [("PUT /repos/org/secret/pulls/7/merge", "Bearer the-persons-own-token", b"")] and not host.minted
         push = "/git/gitlab/group/subgroup/project-7.git/git-receive-pack"
         assert (await cli.post(push, content=update("refs/heads/main") + b"0000")).status_code == 403
+        # GitHub turned their token down: they are told to reconnect it, not that nothing is selected.
+        host.revoked = {"Bearer the-persons-own-token", "Basic " + base64.b64encode(b"x-access-token:the-persons-own-token").decode()}
+        said = [(await computer.git("ls-remote", "origin", cwd="secret")).stderr, (await cli.get("/github/repos/org/secret/pulls")).text]
+        assert all("Reconnect it in Settings." in answer for answer in said), said
+        host.revoked.clear()
         # Where the workspace made GitHub read-only they read and change nothing, and are told why.
         rig.store.execute("INSERT INTO connection_policies(provider,enabled,read_only) VALUES('github',1,1)")
         rig.start_turn(grants=[own])

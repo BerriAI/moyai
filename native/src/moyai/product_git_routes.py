@@ -36,6 +36,7 @@ if TYPE_CHECKING:
 
 GITHUB = "https://github.com"
 PROVIDERS = {"github": "GitHub", "gitlab": "GitLab"}
+TURNED_DOWN = "{} did not accept the connection this chat uses. Reconnect it in Settings."
 # All git asks a host over HTTP: what it has, a fetch and a push.
 CALLS = ("info/refs", "git-upload-pack", "git-receive-pack")
 LENGTH = re.compile(rb"[0-9a-f]{4}")
@@ -264,12 +265,13 @@ def product_git_routes(runtime: Runtime) -> APIRouter:
                 return Response(status_code=502)
             raise
         if upstream.status_code == 401:
-            # The host asks for a sign-in: no connection selected for this chat allows this on that repository.
+            # The host asks for a sign-in: it turned down the one that was sent, or no connection selected for this
+            # chat allows this on that repository.
             await client.aclose()
-            return PlainTextResponse(
+            return PlainTextResponse(TURNED_DOWN.format(PROVIDERS[provider]) + "\n" if credential else (
                 f"No {PROVIDERS[provider]} connection selected for this chat allows "
-                f"{'pushing to' if writing else 'reading'} {repository}.\n", 403,
-            )
+                f"{'pushing to' if writing else 'reading'} {repository}.\n"
+            ), 403)
 
         async def answer() -> AsyncIterator[bytes]:
             try:
@@ -328,6 +330,8 @@ def product_git_routes(runtime: Runtime) -> APIRouter:
                 )
         except httpx.HTTPError:
             return JSONResponse({"message": "GitHub did not answer."}, 502)
+        if answer.status_code == 401:
+            return JSONResponse({"message": TURNED_DOWN.format("GitHub")}, 403)
         return Response(answer.content, answer.status_code, headers={
             name: answer.headers[name] for name in ("content-type", "link") if name in answer.headers
         })
