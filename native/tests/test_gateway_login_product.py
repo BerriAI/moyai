@@ -1196,13 +1196,16 @@ async def test_a_teams_sender_signs_in_once_from_the_bots_link_and_is_then_that_
             assert turn.actor_id == BOBS_ACCOUNT
             return turn.billing_payer_id
 
-        async def payer_once_the_gateway_refused_the_creators_sign_in() -> str | None:
-            """Who pays for Bob's next message after the gateway refused to renew Alice's sign-in. She then signs in again."""
+        async def the_gateway_refuses_the_creators_sign_in() -> None:
             await credential_runs_out(runtime, ACCOUNT)
             gateway.refuse_token = True
             with pytest.raises(PermissionError):
                 await gateway_login.authorize_request(httpx.Request("POST", GATEWAY + "/v1/responses"), database, ACCOUNT)
             gateway.refuse_token = False
+
+        async def payer_once_the_gateway_refused_the_creators_sign_in() -> str | None:
+            """Who pays for Bob's next message after the gateway refused to renew Alice's sign-in. She then signs in again."""
+            await the_gateway_refuses_the_creators_sign_in()
             payer = await payer_of_bobs_next_message()
             assert (await sign_in(alice, gateway)).status_code == 303
             return payer
@@ -1219,6 +1222,29 @@ async def test_a_teams_sender_signs_in_once_from_the_bots_link_and_is_then_that_
             assert await payer_of_bobs_next_message() == payer
         assert await payer_once_the_gateway_refused_the_creators_sign_in() == BOBS_ACCOUNT
         assert await payer_of_bobs_next_message() == ACCOUNT  # She has signed in again, so the setting stands again.
+
+        # A bot works under the sign-in its creator set it up in. When she signs out it is stopped for everyone, and
+        # once she has signed in again it goes on by itself, for them and for her.
+        alice.headers["X-CSRF-Token"] = (await alice.get("/api/me")).json()["csrf"]
+        assert (await alice.post("/api/logout")).status_code == 200
+        assert "can't start this for you right now" in await teams_message(bobs, "personal")
+        stopped = await bob.post(f"/api/bots/{bot['id']}/messages", json={"prompt": "Hello", "request_key": "stopped"})
+        assert (stopped.status_code, stopped.json()["detail"]) == (409, "The bot payer's access changed.")
+        assert (await sign_in(alice, gateway)).status_code == 303
+        assert await payer_of_bobs_next_message() == ACCOUNT
+        alice.headers["X-CSRF-Token"] = (await alice.get("/api/me")).json()["csrf"]
+        assert (await alice.post(f"/api/bots/{bot['id']}/messages", json={"prompt": "Hello", "request_key": "again"})).status_code == 202
+        # While her sign-in stands the bot follows it: an administrator changing her role does not stop the bot. Once
+        # the gateway has refused it, a change to her access stops the bot until the gateway takes her sign-in again.
+        roles = "/api/settings/users/role"
+        assert (await admin.put(roles, json={"user_id": ACCOUNT, "role": "admin", "revision": 0})).status_code == 200
+        assert await payer_of_bobs_next_message() == ACCOUNT
+        await the_gateway_refuses_the_creators_sign_in()
+        assert await payer_of_bobs_next_message() == BOBS_ACCOUNT
+        assert (await admin.put(roles, json={"user_id": ACCOUNT, "role": "member", "revision": 1})).status_code == 200
+        assert "can't start this for you right now" in await teams_message(bobs, "personal")
+        assert await gateway_login.authorize_request(httpx.Request("POST", GATEWAY + "/v1/responses"), database, ACCOUNT)
+        assert await payer_of_bobs_next_message() == ACCOUNT
 
         # A sign-in that lands while a message is being read, here just after its sender was found not signed in,
         # finds nothing of it held, and the link then shown for it no longer works. The message is brought back all
