@@ -174,6 +174,16 @@ class Settings(KubernetesSandboxConfig):
             raise ValueError('Only exact automation webhook paths can be exempted from Access.')
         return self
 
+    @field_validator('gitlab_oauth_base_url')
+    @classmethod
+    def validate_gitlab_origin(cls, value, info):
+        from .connector_errors import ConnectorError
+        from .gitlab_transport import normalize_base_url
+        try:
+            return normalize_base_url(value, allow_loopback_http=info.data.get('gitlab_allow_loopback_http') is True)
+        except ConnectorError as error:
+            raise ValueError(str(error)) from None
+
     @field_validator('public_url')
     @classmethod
     def validate_public_path(cls, value):
@@ -377,6 +387,10 @@ class Settings(KubernetesSandboxConfig):
     demo_step_seconds: float = Field(default=0.8, ge=0, le=10)
     # Explicit opt-in for a local GitLab instance; remote origins require HTTPS.
     gitlab_allow_loopback_http: bool = False
+    # Personal GitLab authorizations use one application registered on this GitLab.
+    gitlab_oauth_base_url: str = "https://gitlab.com"
+    gitlab_oauth_client_id: str = ""
+    gitlab_oauth_client_secret: str = Field(default="", repr=False)
     github_client_id: str = ""
     github_client_secret: str = ""
     # Personal GitHub authorizations use one deployment-owned registration.

@@ -48,12 +48,12 @@ class SelectedConnection:
     def optional_mcp(self) -> bool:
         """Static-token MCP leaves own their listing/call connection contexts.
 
-        The hosted registry contains only Harness capabilities with that contract.
+        The hosted registry contains only Harness capabilities with that contract. A GitLab sign-in is optional
+        too: not every GitLab has its tool server on, and a chat goes on without it.
         """
-        return (
-            (self.grant.kind == "mcp" or self.grant.kind in HOSTED_MCP_SERVICES)
-            and self.policy.product is None
-            and not self.policy.oauth
+        return self.policy.product is None and (
+            self.grant.kind == "gitlab" if self.policy.oauth
+            else self.grant.kind == "mcp" or self.grant.kind in HOSTED_MCP_SERVICES
         )
 
     @property
@@ -74,7 +74,7 @@ def selected_connections(scope: RunScope) -> tuple[SelectedConnection, ...]:
             and (item.grant.read_only or (item.grant.kind == "google_calendar" and item.policy.calendar_event_writes))
             and item.policy.product is None
         )
-        and not (item.grant.kind == "gitlab" and item.policy.product is not None)
+        and not (item.grant.kind == "gitlab" and (item.policy.product is not None or item.policy.oauth))
         for item in selected
     ):
         raise ValueError("Unsupported connected service.")
@@ -182,7 +182,7 @@ def connection_tools(security: Security, *, read_only: bool = False) -> Toolset[
 
             service = product_service()
             native = (
-                PersonalOAuthToolset(service, ctx.deps, grant) if grant.kind == "github"
+                PersonalOAuthToolset(service, ctx.deps, grant) if grant.kind in ("github", "gitlab")
                 else service.toolset(ctx.deps, grant)
             ).filtered(
                 lambda _ctx, tool: not grant.read_only or read_only_tool(tool),

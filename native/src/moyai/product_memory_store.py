@@ -168,9 +168,9 @@ class ProductMemoryStore:
                     or descriptor["gitlab_project_id"] != repository_id
                     or not any(
                         grant.kind == "gitlab"
-                        and type(grant.policy.get("product", {}).get("repository_id")) is int
-                        and grant.policy.get("product", {}).get("repository_id") == repository_id
-                        and canonical_origin(grant.policy.get("product", {}).get("base_url", "")) == origin
+                        and type((grant.policy.get("product") or {}).get("repository_id")) is int
+                        and (grant.policy.get("product") or {}).get("repository_id") == repository_id
+                        and canonical_origin((grant.policy.get("product") or {}).get("base_url", "")) == origin
                         for grant in self.scope.grants
                     )
                 ):

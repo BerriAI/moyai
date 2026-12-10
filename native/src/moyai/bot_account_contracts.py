@@ -6,10 +6,10 @@ from pydantic import Field, ValidationError
 from pydantic_ai import DeferredToolRequests
 
 from .bot_contracts import BotInput, BotOutput, BotPersonalConnectionGrant
-from .oauth_providers import OAuthProvider
 
 ACCOUNT_TOOL = "request_bot_account"
-BotAccountProvider = OAuthProvider | Literal["slack"]
+# The accounts a bot can be given, which a personal GitLab sign-in is not.
+BotAccountProvider = Literal["github", "google_calendar", "gmail", "slack"]
 
 
 class BotAccountRequest(BotInput):
