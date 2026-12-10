@@ -66,8 +66,8 @@ async def chat_policy(database: Database, db: AsyncSession, session: Session) ->
     """The workspace setting as it applies to one chat, thread or bot.
 
     Where people sign in through the gateway, whoever made it pays for other people's messages and lends them tools
-    only while Moyai holds a gateway sign-in of theirs that the gateway still takes. Otherwise each message is its
-    sender's.
+    only while Moyai holds a gateway sign-in of theirs that the gateway has not refused. Otherwise each message is
+    its sender's.
     """
     setting, identity = await policy(db), database._identity()
     if identity.settings.gateway_only() and not await sign_in_stands(
