@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+from dataclasses import replace
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import cast
@@ -26,15 +27,19 @@ from sqlalchemy import func, select, text
 from temporalio.testing import WorkflowEnvironment
 from test_product_identity import google_cookie
 
-from moyai import google_attention, personal_oauth
+from moyai import connection_attention_api, google_attention, personal_oauth
+from moyai.api import ConnectionInput
 from moyai.automations.product_automation_context_models import (
     ProductAutomationExecutionContext as ExecutionContext,
 )
 from moyai.automations.product_automation_models import ProductAutomationBinding as Binding
 from moyai.automations.product_automations import Mutation, Save, native_schedule_id
 from moyai.bot_contracts import BotConnectionAdd, BotCreate
+from moyai.connection_guidance import ConnectionGuide
 from moyai.connection_policy import ConnectionPolicy
-from moyai.contracts import RunScope
+from moyai.contracts import NewMessage, NewSession, RunScope
+from moyai.database import grant_fingerprint
+from moyai.delegation import DelegationService
 from moyai.dot_discovery_agent import DiscoveryBounds
 from moyai.dot_models import DotAttentionTurn, DotNotification, PersonalDot
 from moyai.dot_sources import GITHUB_MCP
@@ -93,6 +98,7 @@ async def google(automations, canonical_connections, monkeypatch):
     monkeypatch.setattr(personal_oauth, "exchange", exchange)
     app = FastAPI()
     app.include_router(personal_oauth.routes(cast(Runtime, runtime), actor))
+    app.include_router(connection_attention_api.routes(cast(Runtime, runtime), actor))
     cookie, csrf = google_cookie(product.adapter, sub=product.subject)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url=runtime.settings.public_url,
@@ -217,6 +223,55 @@ async def test_gitlab_sign_in_is_for_the_persons_chats_and_automations_and_never
     # Once the deployment's application or GitLab address is another one, Settings asks for a new sign-in.
     monkeypatch.setattr(personal_oauth, "client_identity", AsyncMock(return_value="another-application"))
     assert (await inventory(ctx, "gitlab")).items() >= {"connected": False, "reconnect_required": True}.items()
+
+
+async def test_the_dot_switch_on_a_github_sign_in_changes_nothing_for_the_persons_own_chat(google):
+    ctx, database, actor = google, google.product.database, google.product.actor
+    account, scopes = await connect(ctx, "github"), {}
+    for name, session in {"chat": (await database.create_session(actor, NewSession(visibility="private"))).id, "dot": await database.dots.open(actor)}.items():
+        turn = await database.admission.submit(actor, session, NewMessage(prompt="Open a pull request.", request_key=name, connections=[account["connection_id"]]), dot_accounts=True)
+        await database.claim_batch(20)
+        scopes[name] = (await database.admission.prepare(turn.id)).scope
+    grant, = scopes["chat"].grants
+    # Settings has two ways to the switch, and both count it. The count is the server's: a connection saved with one is refused.
+    off = (await ctx.client.patch(f"/api/connections/{grant.id}/attention", json={"revision": account["revision"], "use_proactively": False})).json()
+    with pytest.raises(ValueError, match="server counts"):
+        ConnectionInput(kind="mcp", name="Tools", credential="", policy={"mcp": {"url": "https://mcp.example.test/tools"}, "attention_revisions": 1})
+    # The connection itself moved on: an older Settings page cannot switch Dot back on, and a bot is given the connection as it is now.
+    assert off["revision"] == account["revision"] + 1
+    assert (await ctx.client.patch("/api/personal-connections/github/attention", json={"revision": account["revision"], "use_proactively": True})).status_code == 409
+    bot = (await database.bots.create(actor, BotCreate(request_key="helper", name="Helper"))).bot
+    await database.bot_resources.add(actor, bot.id, BotConnectionAdd(revision=bot.revision, connection_id=grant.id, connection_revision=off["revision"], acknowledge_access=True))
+    async with database.sessions() as db:
+        current, = await database.resolve_grants(db, ctx.product.user_id, [grant.id])
+        # Work that runs by itself, such as a sub-agent already under way, stops as it does for any other change.
+        assert not await database.same_grants(db, replace(scopes["chat"], delegation_depth=1), await db.get(Session, scopes["chat"].session_id), [current])
+    # The person's chat keeps its run, its sign-in, its computer, its history and its memory. It can still list its connections,
+    # hand work to a sub-agent, and have its memory reviewed afterwards.
+    await database.authorize_scope(scopes["chat"])
+    await database.product_connections.require_scope(scopes["chat"])
+    assert await ConnectionGuide(database).private_caller(scopes["chat"], scopes["chat"].root_run_id, {grant.id: off["revision"]})
+    assert current != grant and (current.bare.credential, current.bare.stored_revision) == ("", off["revision"])
+    await DelegationService(database).start(scopes["chat"], "call", "Open the pull request.")
+    assert (await personal_oauth.credentials(database, scopes["chat"], grant))["access_token"]
+    after = replace(scopes["chat"], grants=[current])
+    assert (after.workspace_key, after.conversation_id, after.memory_namespace) == (scopes["chat"].workspace_key, scopes["chat"].conversation_id, scopes["chat"].memory_namespace)
+    # Dot follows the switch: its conversation stops, and the accounts a schedule captured no longer match, also once it is on again.
+    with pytest.raises(PermissionError, match="Connection access changed"):
+        await database.authorize_scope(scopes["dot"])
+    await attention(ctx, "github", True)
+    async with database.sessions() as db:
+        again, = await database.resolve_grants(db, ctx.product.user_id, [grant.id])
+    assert again.revision == grant.revision and grant_fingerprint([again], consent=True) != grant_fingerprint([grant], consent=True)
+    await database.authorize_scope((await admit(ctx))[1].scope)  # Its check runs again on the consent given now.
+    # A flip on Gmail is not counted, so it is a change for chats as before. A real change to the sign-in still stops the chat.
+    gmail = await connect(ctx, "gmail")
+    await attention(ctx, "gmail", False)
+    async with database.sessions() as db:
+        assert "attention_revisions" not in (await db.get(Connection, gmail["connection_id"])).policy
+    await connect(ctx, "github")
+    with pytest.raises(PermissionError, match="Connection access changed"):
+        await database.authorize_scope(scopes["chat"])
 
 
 async def test_account_of_a_removed_provider_is_not_offered_or_checked(google):

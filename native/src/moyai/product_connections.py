@@ -311,7 +311,9 @@ class ProductConnections:
 
     @staticmethod
     def _check_grants(scope: RunScope, current: list[Grant]) -> None:
-        if sorted(current, key=lambda item: item.id) != sorted(scope.grants, key=lambda item: item.id):
+        def held(grants: list[Grant]) -> list[Grant]:
+            return sorted((item.access for item in grants), key=lambda item: item.id)
+        if held(current) != held(scope.grants):
             raise PermissionError("The selected product account authority changed.")
 
     async def check(self, scope: RunScope, grant: Grant, *, write: bool = False) -> None:

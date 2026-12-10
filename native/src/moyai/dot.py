@@ -266,11 +266,11 @@ class Dots:
             # A deferred account changing or revoking consent invalidates the
             # current occurrence too. Publication holds every native row fence.
             all_grants = await self.grants(db, turn.actor_id, pool, lock=publication)
-            if workspace != {"format": "moyai-attention-v1", "grants_key": grant_fingerprint(all_grants)}:
+            if workspace != {"format": "moyai-attention-v1", "grants_key": grant_fingerprint(all_grants, consent=True)}:
                 raise PermissionError("The attention account pool changed. Review and enable it again.")
             grants = [grant for grant in all_grants if grant.id in selected]
-        if grant_fingerprint(grants) != record.grants_key or (
-            scope is not None and scope.grants_key != record.grants_key
+        if grant_fingerprint(grants, consent=True) != record.grants_key or (
+            scope is not None and grant_fingerprint(scope.grants, consent=True) != record.grants_key
         ):
             raise PermissionError("The attention check's selected accounts changed. Review and enable it again.")
         return record

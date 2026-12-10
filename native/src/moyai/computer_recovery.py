@@ -82,7 +82,7 @@ async def locked_computer(
     ):
         raise PermissionError("The computer's authority changed.")
     grants = await database.scope_grants(db, scope, current)
-    if [(g.id, g.revision) for g in grants] != [(g.id, g.revision) for g in scope.grants]:
+    if not await database.same_grants(db, scope, current, grants):
         raise PermissionError("Workspace account access changed.")
     await database.swarms.authorize(db, turn, scope=scope)
     await database.goals.authorize(db, turn)

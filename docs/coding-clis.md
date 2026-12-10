@@ -216,9 +216,10 @@ act as that person.
   and gh show the reason, such as "Reconnect it in Settings", and reach nothing on
   github.com until it is fixed or the connection is taken off the chat.
 - It is used in a chat the person is in and in a run of their own automation, with "Use
-  proactively" on or off: that switch is Dot's. Flipping it is still a change to the
-  connection, like a reconnect: a run in flight stops, and a chat that has a computer asks
-  for a new conversation.
+  proactively" on or off: that switch is Dot's. Flipping it changes nothing for the
+  person's chats: a run they asked for goes on, and the chat keeps its computer, its
+  history and its memory. Only work that runs by itself and is in flight at that moment
+  (an automation run, a sub-agent, Dot) stops, and its next run starts as usual.
 - The token is added by the broker for each request and does not enter the computer.
 
 A GitLab sign-in works the same way for git, with these differences:

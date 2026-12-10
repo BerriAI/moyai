@@ -250,9 +250,7 @@ class ProductMemoryStore:
 
     async def _connections(self, db: AsyncSession, session: Session) -> None:
         current = await self.service.database.scope_grants(db, self.scope, session)
-        if [(grant.id, grant.revision) for grant in current] != [
-            (grant.id, grant.revision) for grant in self.scope.grants
-        ]:
+        if not await self.service.database.same_grants(db, self.scope, session, current):
             raise ToolFailed("Connection authority changed before memory access.")
 
     async def _inputs(self, db: AsyncSession) -> list[Message]:

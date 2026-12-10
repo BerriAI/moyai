@@ -102,6 +102,20 @@ async def test_changed_connection_requires_owner_reauthorization(automations, ca
         assert await db.scalar(select(DotAttentionTurn.turn_id)) is None
 
 
+async def test_a_change_to_what_dot_may_read_stops_its_check_and_asks_for_a_new_review(automations, canonical_connections):
+    ctx, database = automations, automations.product.database
+    _, connection, row, binding = await setup(ctx)
+    admitted = await occurrence(ctx, row, binding)
+    await database.claim_batch(10)
+    prepared = await database.admission.prepare(admitted["turn_id"])
+    async with database.sessions.begin() as db:  # The switch went off and on again: a person's chat sees no change, Dot does.
+        account = await db.get(Connection, connection.id)
+        account.revision, account.policy = account.revision + 2, json.dumps({**json.loads(account.policy), "attention_revisions": 2})
+    with pytest.raises(PermissionError, match="account pool changed"):
+        await database.authorize_scope(prepared.scope)
+    assert (await occurrence(ctx, row, binding))["status"] == "blocked"
+
+
 async def test_attention_history_and_run_now_link_to_dot(automations, canonical_connections):
     ctx = automations
     destination, _, row, _ = await setup(ctx)

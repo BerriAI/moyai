@@ -455,9 +455,7 @@ class TurnAdmission:
                 await self.database.bot_execution.authorize(db, turn, scope=prepared.scope)
                 if prepared.scope.product_grant != product_grant:
                     raise PermissionError("The prepared task's original product authority changed.")
-                if [(g.id, g.revision) for g in prepared.scope.grants] != [
-                    (g.id, g.revision) for g in grants
-                ]:
+                if not await self.database.same_grants(db, prepared.scope, session, grants):
                     raise PermissionError("Connection access changed during preparation.")
                 if delegation or context.surface == "automation":
                     prepared.scope.execution_context = context

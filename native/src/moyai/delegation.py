@@ -258,10 +258,10 @@ class DelegationService:
             if depth > MAX_DEPTH or scope.swarm_id:
                 raise PermissionError("This conversation cannot delegate another level of work.")
             current = await database.scope_grants(db, scope, parent)
-            if current != scope.grants:
+            if [grant.access for grant in current] != [grant.access for grant in scope.grants]:
                 raise PermissionError("Connection access changed before delegation.")
             # A private Gateway login belongs to the human's direct chat.
-            granted = [grant for grant in scope.grants if not grant.policy.get("gateway_login")]
+            granted = [grant for grant in current if not grant.policy.get("gateway_login")]
             authority = DelegatedAuthority(scope.authority, granted)
             names = set(await db.scalars(select(DelegatedSession.name).where(
                 DelegatedSession.parent_session_id == parent.id,

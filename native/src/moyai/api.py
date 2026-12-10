@@ -142,6 +142,8 @@ class ConnectionInput(BaseModel):
     def service_configuration(self) -> ConnectionInput:
         if self.policy.gateway_login:
             raise ValueError("This connection is managed by LiteLLM Gateway sign-in.")
+        if self.policy.attention_revisions:
+            raise ValueError("The server counts a connection's revisions.")
         if self.policy.oauth:
             raise ValueError("Manage personal OAuth accounts through Connect and Disconnect.")
         if self.kind == "litellm":

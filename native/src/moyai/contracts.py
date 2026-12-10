@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, PrivateAttr, model_validator
@@ -29,6 +29,26 @@ class Grant:
     credential: str  # Encrypted; opened only on the trusted worker.
     read_only: bool = True
     policy: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def stored_revision(self) -> int:
+        """The connection's own revision. `revision` leaves out the changes to what Dot may read by itself."""
+        return self.revision + self.policy.get("attention_revisions", 0)
+
+    @property
+    def bare(self) -> Grant:
+        """The grant as a background review holds it: no credential and no policy, but still following Dot's switch."""
+        return replace(self, credential="", policy={
+            key: value for key, value in self.policy.items() if key == "attention_revisions"
+        })
+
+    @property
+    def access(self) -> Grant:
+        """The grant as a person's chat holds it: without what Dot may read by itself."""
+        return replace(self, policy={
+            key: value for key, value in self.policy.items()
+            if key not in {"use_proactively", "attention_tools", "attention_revisions"}
+        })
 
 
 @dataclass(frozen=True)

@@ -303,7 +303,7 @@ class ProductInferenceService:
                 ):
                     raise InferenceAdmissionError("Inference authority changed before dispatch.")
                 grants = await self.database.scope_grants(db, scope, session)
-                if [(g.id, g.revision) for g in grants] != [(g.id, g.revision) for g in scope.grants]:
+                if not await self.database.same_grants(db, scope, session, grants):
                     raise InferenceAdmissionError("Connection access changed before inference dispatch.")
                 if scope.guest is not None:
                     identity = await self.database.guests.model_identity(db, scope, fingerprint)
