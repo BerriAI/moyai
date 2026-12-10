@@ -1102,6 +1102,8 @@ class Store:
         """Make a chat sender the gateway account that signed in from the bot's link.
 
         A link is made after the sender's latest audit row and works only while that row is still the latest: once.
+        The answer is how many of the sender's Slack messages were waiting for this and now go ahead, or None
+        when the link no longer works.
         """
         with self.connect() as conn:
             conn.begin_write()
@@ -1111,11 +1113,12 @@ class Store:
             row = conn.execute("SELECT linked_user_id,(SELECT COALESCE(MAX(id),0) FROM identity_audit WHERE source_id=users.id) AS audit "
                                "FROM users WHERE id=?", (sender_id,)).fetchone()
             if row is None or row['audit'] != audit:
-                return False
+                return None
             conn.execute("UPDATE users SET linked_user_id=?,link_method='gateway',link_status='',updated_at=? WHERE id=?", (account, now(), sender_id))
             conn.execute('INSERT INTO identity_audit(actor_id,source_id,target_id,created_at,reason,previous_target_id) VALUES(?,?,?,?,?,?)',
                          (account, sender_id, account, now(), 'gateway_sign_in', row['linked_user_id'] or ''))
-            return True
+            return conn.execute("UPDATE coordinator_hooks SET retry_at=0,detail='' WHERE status='pending' AND detail LIKE ?",
+                                (sender_id + ' %',)).rowcount
 
     def unlink_senders_from_gateway(self, account):
         """Signing out of the gateway ends the chat links that sign-in made."""

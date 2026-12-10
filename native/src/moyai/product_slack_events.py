@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
@@ -17,7 +18,7 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 
 from .contracts import ExecutionContext, NewMessage, PreparedTurn
-from .gateway_login import chat_link, signed_in
+from .gateway_login import FLOW_SECONDS, chat_link, signed_in
 from .gateway_login import models as gateway_models
 from .inbound_events import InboundEvent
 from .models import Session, SlackThread, Turn, User
@@ -175,16 +176,25 @@ class SlackEvents:
         from app.connector_errors import ConnectorError
 
         database, origin = self.slack.runtime.database, message.origin
+        mark = f"{sender.id} {origin['message_ts']}"  # What the inbox keeps a message under while it waits for a sign-in.
+        state = (await source_database(
+            self.slack.store.rows,
+            "SELECT (SELECT COALESCE(MAX(id),0) FROM identity_audit WHERE source_id=?) AS audit,"
+            "(SELECT COUNT(*) FROM coordinator_hooks WHERE status='pending' AND detail LIKE ?) AS waiting,"
+            "(SELECT COUNT(*) FROM coordinator_hooks WHERE status='pending' AND detail=?) AS waited",
+            (sender.id, sender.id + " %", mark),
+        ))[0]
+        if state["waited"]:  # It waited out its link, and is not answered ten minutes late however its sender signed in since.
+            return False
         async with database.sessions() as db:
             account = await database._identity().gateway_account(db, sender.id)
         if account and await signed_in(database, account):
             return True
-        # Slack delivers a mention in a channel as a message and as a mention; the link goes out for one of them.
-        if message.direct or message.event.get("type") == "app_mention":
-            audit = (await source_database(
-                self.slack.store.rows, "SELECT COALESCE(MAX(id),0) AS id FROM identity_audit WHERE source_id=?", (sender.id,),
-            ))[0]["id"]
-            link = chat_link(database, sender.id, f"Slack account {sender.name} ({origin['user_id']})", audit)
+        # Slack delivers a mention in a channel as a message and as a mention; the link goes out for one of them,
+        # and only while the message is younger than a link lasts.
+        wait = float(origin["message_ts"]) + FLOW_SECONDS - time.time()
+        if (message.direct or message.event.get("type") == "app_mention") and wait > 0:
+            link = chat_link(database, sender.id, f"Slack account {sender.name} ({origin['user_id']})", state["audit"])
             try:
                 await self.slack.connectors.request(
                     "POST", "https://slack.com/api/chat.postEphemeral",
@@ -193,13 +203,18 @@ class SlackEvents:
                         "channel": origin["channel_id"], "user": origin["user_id"],
                         # Slack shows a private reply in a thread only once that thread exists.
                         **({"thread_ts": origin["thread_ts"]} if origin["thread_ts"] != origin["message_ts"] else {}),
-                        "text": f"<{link}|Sign in with LiteLLM Gateway> to use Moyai from Slack, then send your message "
-                                "again. Open the link within ten minutes; it works once.",
+                        "text": f"<{link}|Sign in with LiteLLM Gateway> to use Moyai from Slack. Open the link within ten "
+                                "minutes; it works once. Moyai then answers the first message you sent it.",
                     },
                 )
             except ConnectorError as refused:
                 if not refused.rejected:
                     raise  # Slack did not take it, so the inbox brings this message back.
+                return False
+            # The first message of a sender who was shown the link waits in the inbox: signing in from the link
+            # brings it back at once, and otherwise it comes back, to be dropped, when the link has run out.
+            if not state["waiting"]:
+                raise HTTPException(429, mark, headers={"Retry-After": f"{wait:.0f}"})
         return False
 
     def _eligible_event(self, payload: dict, installed: dict) -> dict | None:

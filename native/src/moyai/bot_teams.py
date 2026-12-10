@@ -34,7 +34,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 from .bot_contracts import BotInput, BotOutput
 from .bot_models import Bot
 from .contracts import NewMessage
-from .gateway_login import chat_link, signed_in
+from .gateway_login import FLOW_SECONDS, chat_link, signed_in
 from .models import Base, Turn, User, now
 from .questions import can_reply_with_text, pending_questions
 
@@ -60,7 +60,7 @@ class BotTeamsApp(Base):
 
 
 class BotTeamsMessage(Base):
-    """One saved Teams message and the one reply it gets."""
+    """One saved Teams message and the one reply it gets. A notice of where to sign in is a row of its own."""
 
     __tablename__ = "moyai_bot_teams_messages"
 
@@ -244,30 +244,58 @@ class BotTeams:
     def message(self, row: BotTeamsMessage) -> Message:
         return SAVED.validate_json(self.database.security.unseal(row.payload))
 
-    async def gateway_sender(self, message: Message) -> str:
-        """The gateway account this sender signed in as from the bot's link. Anyone else is told how to sign in."""
-        identity, subject = self.database._identity(), message.metadata.get("sender_object_id")
-        if not subject:  # Without a directory ID every such sender would be the same one.
+    def sender_id(self, message: Message) -> str:
+        return f"teams:{self.settings.entra_tenant_id}:{message.metadata.get('sender_object_id')}".lower()
+
+    async def gateway_sender(self, row: BotTeamsMessage, message: Message) -> str | None:
+        """The gateway account this sender signed in as from the bot's link.
+
+        Anyone else is told once how to sign in, and the answer is None: their message waits for a sign-in from the
+        link for as long as a link lasts, and is dropped if it comes back without one.
+        """
+        identity, sender_id = self.database._identity(), self.sender_id(message)
+        until = (datetime.fromisoformat(row.created_at) + timedelta(seconds=FLOW_SECONDS)).isoformat()
+        if not message.metadata.get("sender_object_id"):  # Without a directory ID every such sender would be the same one.
             raise HTTPException(403, "I can't tell which Microsoft account sent this, so I can't answer it.")
-        sender_id = f"teams:{self.settings.entra_tenant_id}:{subject}".lower()
         async with self.database.sessions() as db:
             account = await identity.gateway_account(db, sender_id)
             audit = await db.scalar(text(
                 f"SELECT COALESCE(MAX(id),0) FROM {identity._table('identity_audit')} WHERE source_id=:id",
             ), {"id": sender_id})
-        if account and await signed_in(self.database, account):
+        # A message that waited out its link is not answered ten minutes late, however its sender signed in since.
+        if row.next_attempt != until and account and await signed_in(self.database, account):
             return account
+        late = until <= now()  # No link would still work: the message waited one out, or was first read too late for one.
         # Everyone in a group chat or channel reads the bot's reply, so the link goes to a personal chat only.
         activity: Any = message.metadata["continuation_activity"]
-        if activity["conversation"].get("conversationType") != "personal":
-            raise HTTPException(403, "Sign in with LiteLLM Gateway first: message me in a personal chat, then ask me again here.")
-        # Anyone can set their Teams name, so it is shown as one short line.
-        name = " ".join((message.sender.display_name or message.sender.id).split())[:80]
-        link = chat_link(self.database, sender_id, f"Teams account {name}", audit)
-        raise HTTPException(403, (
-            f"[Sign in with LiteLLM Gateway]({link}) to use this bot from Teams, then send your message again. "
-            "Open the link within ten minutes; it works once."
-        ))
+        told = "Sign in with LiteLLM Gateway first: message me in a personal chat for the link. Sign in within ten minutes and I answer this."
+        if activity["conversation"].get("conversationType") == "personal":
+            # Anyone can set their Teams name, so it is shown as one short line.
+            name = " ".join((message.sender.display_name or message.sender.id).split())[:80]
+            link = chat_link(self.database, sender_id, f"Teams account {name}", audit)
+            told = (
+                f"[Sign in with LiteLLM Gateway]({link}) to use this bot from Teams. Open the link within ten minutes; "
+                "it works once. I then answer what you sent."
+            )
+        notice = self.database.security.object_id(json.dumps([row.id, "sign-in"]).encode())
+        async with self.database.sessions.begin() as db:
+            if not late and await db.get(BotTeamsMessage, notice) is None:
+                db.add(BotTeamsMessage(
+                    id=notice, bot_id=row.bot_id, payload=row.payload, status="ready", reply=self.database.security.seal(told),
+                ))
+            # Signing in from the link brings the message back at once. Otherwise it comes back when the link has run out.
+            await db.execute(update(BotTeamsMessage).where(BotTeamsMessage.id == row.id, BotTeamsMessage.status == "received").values(
+                {"status": "failed"} if late else {"next_attempt": until},
+            ))
+        return None
+
+    async def release(self, sender_id: str) -> int:
+        """Bring back now the messages that wait for this sender to sign in. The answer is how many."""
+        async with self.database.sessions.begin() as db:
+            waiting = [row.id for row in await db.scalars(select(BotTeamsMessage).where(BotTeamsMessage.status == "received"))
+                       if self.sender_id(self.message(row)) == sender_id]
+            await db.execute(update(BotTeamsMessage).where(BotTeamsMessage.id.in_(waiting)).values(next_attempt=""))
+        return len(waiting)
 
     async def sender(self, db: AsyncSession, message: Message, account: str | None) -> User:
         """The Moyai individual who signs in with the Microsoft account that sent this message."""
@@ -294,7 +322,9 @@ class BotTeams:
             if not message.text.strip():
                 raise HTTPException(422, "I can only read text messages for now.")
             # While the gateway is the only sign-in, its link says who a sender is, not a Microsoft sign-in to Moyai.
-            account = await self.gateway_sender(message) if self.settings.gateway_only() else None
+            account = None
+            if self.settings.gateway_only() and (account := await self.gateway_sender(row, message)) is None:
+                return
             async with self.database.sessions.begin() as db:
                 actor = await self.sender(db, message, account)
                 asked = (await db.execute(select(BotTeamsMessage, Turn).join(

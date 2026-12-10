@@ -175,8 +175,10 @@ class HookInbox:
             await ingress.receive_payload(envelope, self.missing_cloud())
         except HTTPException as exc:
             if exc.status_code >= 500 or exc.status_code == 429:
-                await database(self.store.execute, 'UPDATE coordinator_hooks SET retry_at=? WHERE id=?',
-                               (time.time() + self.retry_delay(exc), row['id']))
+                # What a held event waits for is kept, so that it can be brought back as soon as that happens. An
+                # outage on the way leaves it as it is.
+                await database(self.store.execute, 'UPDATE coordinator_hooks SET retry_at=?,detail=COALESCE(?,detail) WHERE id=?',
+                               (time.time() + self.retry_delay(exc), str(exc.detail) if exc.status_code == 429 else None, row['id']))
                 return True
             await database(self.store.execute,
                 "UPDATE coordinator_hooks SET status='rejected',payload='',detail=? WHERE id=?",

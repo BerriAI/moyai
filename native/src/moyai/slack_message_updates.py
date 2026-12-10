@@ -8,6 +8,7 @@ import re
 from typing import Any, cast
 
 from agentchat.channels.slack.host import SlackHost
+from app.db import database as source_database
 from fastapi import HTTPException
 from sqlalchemy import select, update
 
@@ -31,7 +32,13 @@ async def receive_update(events, payload: dict, installed: dict) -> bool:
     if events._eligible_event({**payload, "event": verified}, installed) is None:
         return False
     slack = events.slack
-    actor, _ = await slack.actor(installed["team_id"], user)
+    actor, sender = await slack.actor(installed["team_id"], user)
+    if slack.settings.gateway_only() and (deleted or original.get("text") != current.get("text")):
+        # A message that still waits for its sender to sign in is not answered later as it was first sent.
+        await source_database(
+            slack.store.execute, "UPDATE coordinator_hooks SET status='done',payload='' WHERE status='pending' AND detail=?",
+            (f"{sender.id} {stamp}",),
+        )
     cast(Any, actor).slack_channel_evidence = (installed["team_id"], channel)
     origin = {
         "team_id": installed["team_id"], "channel_id": channel,
