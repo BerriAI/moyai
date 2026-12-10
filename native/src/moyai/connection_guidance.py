@@ -145,7 +145,7 @@ class ConnectionGuide:
         selected = {grant.id for grant in scope.grants}
         async with self.database.sessions() as db:
             query = select(
-                Connection.id, Connection.name, Connection.kind, Connection.read_only, Connection.revision,
+                Connection.id, Connection.name, Connection.kind, Connection.read_only, Connection.revision, Connection.policy,
             ).where(
                 Connection.enabled.is_(True),
                 or_(Connection.owner_id == scope.actor_id, Connection.shared.is_(True)),
@@ -158,7 +158,7 @@ class ConnectionGuide:
                 query = query.where(native_connections())
             rows += [dict(row) for row in (await db.execute(
                 query.order_by(Connection.id.in_(selected).desc(), Connection.name, Connection.id).limit(LIMIT + 1),
-            )).mappings()]
+            )).mappings() if not self.database.outside_sign_in(row["kind"], row["policy"])]
 
         rows.sort(key=lambda row: (row["id"] not in selected, str(row["name"]).casefold(), row["id"]))
         # Explicit allowlist projection: never serialize IDs, owners, policies,
@@ -182,8 +182,8 @@ class ConnectionGuide:
                 "Only selected accounts are admitted for this turn. To use another account, open "
                 "Settings > General preferences > Connections, choose 'Choose connections', check "
                 "the account, then return to this private chat and send a new message. "
-                "Open Settings > Connections to add an MCP connection, connect or reconnect a supported "
-                "account, or ask an administrator to manage an organization connection. "
+                "Open Settings > Connections to connect or reconnect a supported account, or ask an "
+                "administrator to add an MCP connection or manage an organization connection. "
                 "Missing accounts may be disconnected, disabled, revoked, or unavailable to you; refresh "
                 "Settings and select the current account again. If truncated, Settings shows the full list "
                 "and omitted accounts may also be selected. No accounts were connected or selected, "

@@ -123,7 +123,7 @@ def routes(connectors, security, store, settings):
         with store.connect() as conn:
             rows = conn.execute(query, (digest(state), provider, digest(sid), time.time())).fetchall()
         if not rows:
-            raise HTTPException(400, 'Expired or invalid GitHub setup. Start again from Connections.')
+            raise HTTPException(400, 'Expired or invalid GitHub setup. Start again from Admin settings.')
 
     def install_url(sid):
         slug = github.app_config()['slug']
@@ -183,7 +183,7 @@ def routes(connectors, security, store, settings):
     def registration_owner(state):
         rows = store.rows('SELECT * FROM github_registration WHERE state_hash=?', (digest(state),))
         if not rows:
-            raise HTTPException(400, 'Start GitHub registration again from Connections.')
+            raise HTTPException(400, 'Start GitHub registration again from Admin settings.')
         return rows[0]
 
     @router.post('/api/connections/github/refresh', operation_id='refreshGitHubConnection')
@@ -295,7 +295,7 @@ def routes(connectors, security, store, settings):
         sid = security.require(request, admin=True)
         check_state(sid, 'github', state)
         if not installation_id.isdecimal() or len(installation_id) > 20 or setup_action not in {'install', 'update'}:
-            raise HTTPException(400, 'GitHub did not confirm an installation. Start again from Connections.')
+            raise HTTPException(400, 'GitHub did not confirm an installation. Start again from Admin settings.')
         async with github.setup_lock:
             current = await github.ensure_connection() if github.saved_credentials() else None
             expected = github.connection_version()
@@ -315,7 +315,7 @@ def routes(connectors, security, store, settings):
                 store.execute("UPDATE connections SET label=? WHERE provider='github'", (label,))
         connectors.record_check('github', 'healthy')
         connectors.audit('github', 'Connected ' + label + ': PR publishing and ruleset inspection; reviewer edits require Administration write; PR reviews and merges blocked')
-        return RedirectResponse(app_path(settings.public_url, '/?connection=success#connections'), status_code=303)
+        return RedirectResponse(app_path(settings.public_url, '/?connection=success#admin'), status_code=303)
 
     return router
 

@@ -73,6 +73,9 @@ def test_json_schema_matches_original_public_contract(name):
         assert bot["anyOf"][0]["pattern"] == destination["anyOf"][0]["pattern"]
         assert "bot_id" not in definition.get("required", [])
         assert definition["properties"].pop("gitlab_project_id")["default"] is None
+        cli = definition["properties"].pop("cli")
+        assert cli["default"] is None and cli["anyOf"][0]["enum"] == ["codex", "claude_code", "opencode"]
+        assert "cli" not in definition.get("required", [])
         visibility = definition["properties"].pop("visibility")
         assert visibility["enum"] == ["private", "shared"] and visibility["default"] == "shared"
         assert definition["properties"].pop("connection_ids")["maxItems"] == 30
@@ -203,6 +206,26 @@ def test_optional_gitlab_fields_preserve_old_automation_digest():
     old_payload["triggers"][0]["event"].pop("gitlab_origin")
     assert definition_payload(definition) == old_payload
     assert definition_digest(definition) == _digest(old_payload)
+    # A chosen coding CLI is part of the definition, so enabling must be repeated after it changes.
+    definition.cli = "codex"
+    assert definition_payload(definition) == {**old_payload, "cli": "codex"}
+
+
+def test_a_coding_cli_is_a_choice_for_new_chat_task_runs_only():
+    chosen = definitions.Definition(name="Nightly triage", prompt="Read the queue", cli="claude_code")
+    assert definitions.Definition.model_validate_json(chosen.model_dump_json()) == chosen
+    # A release without the field refuses a definition that carries it, so one with no choice is saved without it.
+    assert "cli" not in definitions.Definition(name="Nightly triage", prompt="Read the queue").model_dump()
+    with pytest.raises(ValidationError):
+        definitions.Definition(name="Nightly triage", prompt="Read the queue", cli="hermes")
+    bot = {"name": "Bot check", "prompt": "Read the queue", "bot_id": "d2aeb2f5-4295-49c3-98a4-66f996546743",
+           "visibility": "private", "environment_id": "none"}
+    attention = {"name": "Dot check", "prompt": "Read the inbox", "kind": "attention", "visibility": "private",
+                 "environment_id": "none"}
+    for accepted in (bot, attention):
+        definitions.Definition.model_validate(accepted)
+        with pytest.raises(ValidationError):
+            definitions.Definition.model_validate({**accepted, "cli": "codex"})
 
 
 def test_gitlab_events_match_permanent_project_and_origin_but_keep_legacy_path_filters():

@@ -44,6 +44,7 @@ from moyai.automations.product_automations import (
 )
 from moyai.contracts import NewMessage, NewSession, RunScope
 from moyai.effects import EffectReceipts, effect_id
+from moyai.harness_mcp import MoyaiTools
 from moyai.models import Effect, Session, Turn
 from moyai.product_connections import ProductConnections
 from moyai.storage import ObjectStore, encrypted_converter
@@ -271,7 +272,7 @@ async def test_migration_fences_old_schedules_and_native_admission_is_atomic_ide
     assert results[0] == results[1] and results[0]["status"] == "admitted"
     async with ctx.product.database.sessions() as db:
         session = await db.get(Session, results[0]["session_id"])
-        assert session.visibility == "shared" and session.surface == "automation"
+        assert session.visibility == "shared" and session.surface == "automation" and session.harness is None
         assert await db.scalar(select(func.count()).select_from(Turn)) == 1
         assert await db.scalar(text("SELECT count(*) FROM moyai.runs")) == 0
         receipt = (await db.execute(text("SELECT * FROM moyai.automation_runs"))).mappings().one()
@@ -281,6 +282,27 @@ async def test_migration_fences_old_schedules_and_native_admission_is_atomic_ide
     assert (await ctx.service.history(ctx.grant, row["id"]))["history"][0]["turn_id"] == results[0]["turn_id"]
     with pytest.raises(ValueError, match="harness"):
         ctx.service.settings.harness_model("pydantic-v1", "test")
+
+
+async def test_a_chosen_coding_cli_runs_each_new_chat_and_needs_a_modal_computer(automations, monkeypatch):
+    ctx = automations
+    monkeypatch.setattr(ctx.product.database.settings, "sandbox_provider", "kubernetes")
+    with pytest.raises(HTTPException) as refused:
+        await create(ctx, cli="codex")
+    assert refused.value.status_code == 422 and refused.value.detail == "Coding CLIs need a Modal computer."
+    monkeypatch.setattr(ctx.product.database.settings, "sandbox_provider", "modal")
+    row, binding = await activate(ctx, cli="codex")
+    admitted = await occurrence(ctx, row, binding)
+    assert admitted["status"] == "admitted"
+    async with ctx.product.database.sessions() as db:
+        session = await db.get(Session, admitted["session_id"])
+        assert session.surface == "automation" and session.harness == "codex"
+    # An existing chat keeps its own agent, so the choice is not saved with one.
+    chat = await ctx.product.database.create_session(ctx.product.actor, NewSession())
+    continued = await create(ctx, session_id=chat.id, cli="codex")
+    async with ctx.product.source.connect() as db:
+        saved = await db.scalar(text("SELECT definition FROM moyai.automations WHERE id=:id"), {"id": continued["id"]})
+    assert json.loads(saved)["session_id"] == chat.id and "cli" not in json.loads(saved)
 
 
 async def test_workspace_disabled_skips_each_occurrence_and_preserves_schedule(automations):
@@ -527,6 +549,156 @@ async def reserved_call(ctx, run_ctx, name, body):
     return native_tools, tool, identity
 
 
+def cli_mcp(ctx, scope):
+    """What Claude Code's MCP client sends for this turn, and what it gets back."""
+    served = MoyaiTools(
+        ctx.service, FunctionModel(lambda *_: ModelResponse(parts=[TextPart("unused")])), scope, "claude_code",
+    )
+
+    async def rpc(method, **params):
+        response = await served.request(
+            "POST", "/mcp", content=json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}),
+            headers={"accept": "application/json, text/event-stream", "content-type": "application/json"},
+        )
+        return response.json()["result"]
+
+    async def call(name, **arguments):
+        result = await rpc("tools/call", name=name, arguments=arguments)
+        return result.get("isError", False), result["content"][0]["text"]
+
+    return rpc, call
+
+
+async def test_a_coding_cli_manages_automations_through_moyais_mcp_server(automations, monkeypatch):
+    ctx = automations
+    monkeypatch.setattr(ctx.service, "credentials", object())
+    monkeypatch.setattr(ctx.product.database.settings, "sandbox_provider", "modal")
+    run_ctx = await tool_context(ctx)
+    rpc, call = cli_mcp(ctx, run_ctx.deps)
+    client = {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "codex", "version": "1"}}
+    assert (await rpc("initialize", **client))["serverInfo"]["name"] == "moyai"
+    # The CLI is offered the built-in agent's automation tools, with the same descriptions. Two are left out:
+    # the one for a bot's own run, and webhook setup, which takes a credential request a CLI cannot make.
+    builtin = await toolset(ctx.service).get_tools(run_ctx)
+    offered = {tool["name"]: tool for tool in (await rpc("tools/list"))["tools"]}
+    assert set(builtin) - set(offered) == {"automation_complete_current", "automation_webhook_setup"}
+    assert set(offered) < set(builtin)
+    create = offered["automation_create"]
+    assert create["description"] == builtin["automation_create"].tool_def.description
+    assert "definition" in create["inputSchema"]["required"] and create["annotations"] == {"readOnlyHint": False}
+
+    failed, listing = await call("automation_list")
+    assert not failed and json.loads(listing)["automations"] == []
+    request = {
+        "revision": 0, "request_key": "asked-in-a-cli-chat", "turn_id": json.loads(listing)["turn_id"],
+        "destination": "new_chat", "definition": definition().model_dump(mode="json"),
+    }
+    failed, saved = await call("automation_create", **request)
+    assert not failed
+    # It is the automation the Automations page lists, and its receipt is settled, so the chat can change more.
+    listed = await ctx.service.listing(ctx.grant, limit=20, offset=0)
+    assert [row["id"] for row in listed["automations"]] == [json.loads(saved)["id"]]
+
+    async def agent(reply):
+        chosen = (await ctx.service.preview(ctx.grant, json.loads(reply)["id"]))["definition"]
+        return chosen["session_id"], chosen.get("cli")
+
+    # Asked for in a Claude Code chat, its new chats run on Claude Code, unless the request names another CLI.
+    assert await agent(saved) == (None, "claude_code")
+    # A later edit that leaves the CLI out keeps it.
+    at_ten = definition(triggers=[{"id": "default", "schedule": {"frequency": "daily", "time": "10:00", "timezone": "UTC"}}])
+    failed, edited = await call(
+        "automation_update", automation_id=json.loads(saved)["id"], revision=1, request_key="at-ten-oclock",
+        turn_id=request["turn_id"], definition=at_ten.model_dump(mode="json"),
+    )
+    assert not failed and await agent(edited) == (None, "claude_code")
+    _, named = await call("automation_create", **{
+        **request, "request_key": "names-codex", "definition": definition(cli="codex").model_dump(mode="json"),
+    })
+    assert await agent(named) == (None, "codex")
+    # An edit that moves it into a chat drops the CLI, and sending the same edit again gives the saved result.
+    into_chat = {
+        "automation_id": json.loads(named)["id"], "revision": 1, "request_key": "into-this-chat",
+        "turn_id": request["turn_id"], "definition": definition(session_id=run_ctx.deps.session_id).model_dump(mode="json"),
+    }
+    assert await call("automation_update", **into_chat) == await call("automation_update", **into_chat)
+    assert await agent(named) == (run_ctx.deps.session_id, None)
+    # One that continues this chat runs on the chat's own agent, which is Claude Code already.
+    _, continued = await call("automation_create", **{**request, "request_key": "continues", "destination": "current_chat"})
+    assert await agent(continued) == (run_ctx.deps.session_id, None)
+    failed, paused = await call(
+        "automation_pause", automation_id=json.loads(saved)["id"], revision=2, request_key="pause-it",
+        turn_id=request["turn_id"],
+    )
+    assert not failed and json.loads(paused)["legacy_paused"]
+
+    # A refusal reaches the CLI as a failed call, with the reason the built-in agent is given.
+    failed, reason = await call("automation_create", **{**request, "request_key": "stale-turn", "turn_id": "earlier"})
+    assert failed and reason.startswith("The automation change was refused before dispatch.")
+    failed, reason = await call("automation_create", revision=0)
+    assert failed and "request_key" in reason
+    assert await call("automation_delete_everything") == (
+        True, "The call failed. If it was a change, read automation_list before trying it again.",
+    )
+    # Changes the CLI asks for together are made one after another, so none is refused for the other's receipt.
+    together = await asyncio.gather(*(
+        call("automation_create", **{**request, "request_key": f"together-{number}"}) for number in range(3)
+    ))
+    assert [failed for failed, _ in together] == [False, False, False]
+    async with ctx.product.database.sessions() as db:
+        states = (await db.scalars(select(Effect.state).order_by(Effect.created_at))).all()
+    assert states.count("not_dispatched") == 1 and states.count("confirmed") == len(states) - 1 == 10
+
+
+async def test_a_definition_refused_for_the_chat_it_was_asked_in_does_not_block_the_next_change(
+    automations, monkeypatch,
+):
+    ctx = automations
+    monkeypatch.setattr(ctx.product.database.settings, "sandbox_provider", "modal")
+    run_ctx = await tool_context(ctx, visibility="private")
+    _, call = cli_mcp(ctx, run_ctx.deps)
+    request = {"revision": 0, "turn_id": run_ctx.deps.turn_id, "destination": "new_chat"}
+    # A private chat's automations run on a schedule only, which is known once the chat's visibility is applied.
+    on_event = definition(triggers=[{"id": "hook", "event": {"provider": "webhook", "event": "*"}}])
+    failed, reason = await call(
+        "automation_create", **request, request_key="private-event", definition=on_event.model_dump(mode="json"),
+    )
+    assert failed and reason.startswith("The automation change was refused before dispatch.")
+    failed, _ = await call(
+        "automation_create", **request, request_key="private-daily", definition=definition().model_dump(mode="json"),
+    )
+    assert not failed
+
+
+async def test_an_automated_cli_run_changes_only_what_its_owner_allowed(automations, monkeypatch):
+    ctx = automations
+    monkeypatch.setattr(ctx.product.database.settings, "sandbox_provider", "modal")
+    row, binding = await activate(ctx, cli="codex", self_management={"instructions": True})
+    run = await occurrence(ctx, row, binding)
+    await ctx.product.database.claim_next()
+    scope = (await ctx.product.database.admission.prepare(run["turn_id"])).scope
+    _, call = cli_mcp(ctx, scope)
+
+    failed, own = await call("automation_self_read")
+    assert not failed
+    assert [(item["id"], item["permissions"]) for item in json.loads(own)["automations"]] == [(row["id"], ["instructions"])]
+    failed, _ = await call(
+        "automation_self_update", automation_id=row["id"], revision=row["revision"], request_key="rewrite-itself",
+        turn_id=scope.turn_id, prompt="Report failures only.",
+    )
+    assert not failed
+    saved = (await ctx.service.preview(ctx.grant, row["id"]))["definition"]
+    assert (saved["prompt"], saved["cli"]) == ("Report failures only.", "codex")
+    # The run was started by a schedule, not by a person, so it can neither see nor make other automations.
+    assert (await call("automation_list"))[0]
+    failed, reason = await call(
+        "automation_create", revision=0, request_key="make-another", turn_id=scope.turn_id, destination="new_chat",
+        definition=definition().model_dump(mode="json"),
+    )
+    assert failed and reason.startswith("The automation change was refused before dispatch.")
+    assert [item["id"] for item in (await ctx.service.listing(ctx.grant, limit=20, offset=0))["automations"]] == [row["id"]]
+
+
 @pytest.mark.parametrize("reason", ["delegate", "wrong_turn", "revision", "blocker", "shared_password"])
 async def test_trusted_tool_refusals_settle_only_the_current_unstarted_attempt(automations, reason):
     ctx = automations
@@ -701,19 +873,19 @@ async def test_automation_captures_real_canonical_connection_ids_and_never_resel
 ):
     ctx = automations
     connections = canonical_connections
-    await save_connection(ctx, "linear")
-    row, binding = await activate(ctx, plugins=["linear"])
+    await save_connection(ctx, "slack")
+    row, binding = await activate(ctx, plugins=["slack"])
     first = await occurrence(ctx, row, binding)
     assert first["status"] == "admitted"
     async with ctx.product.database.sessions() as db:
         original = json.loads((await db.get(Turn, first["turn_id"])).connections)
     async with ctx.product.database.sessions() as db:
         grants = await connections.resolve_grants(ctx.grant.user_id, original, shared_session=True, surface="automation", db=db)
-    assert len(grants) == 1 and grants[0].kind == "linear" and grants[0].credential == ""
-    await save_connection(ctx, "linear", access_token="rotated-synthetic-token")
+    assert len(grants) == 1 and grants[0].kind == "slack" and grants[0].credential == ""
+    await save_connection(ctx, "slack", access_token="rotated-synthetic-token")
     assert (await occurrence(ctx, row, binding))["status"] == "blocked"
     enabled = await ctx.service.mutate(
-        ctx.grant, "enable", row["id"], Mutation(revision=2, request_key="reauthorize-linear"),
+        ctx.grant, "enable", row["id"], Mutation(revision=2, request_key="reauthorize-slack"),
     )
     await ctx.service.reconcile(row["id"])
     async with ctx.product.database.sessions() as db:

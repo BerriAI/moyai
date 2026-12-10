@@ -12,7 +12,7 @@ const definition=(extra={})=>({name:'Daily project review',prompt:'Review progre
 const chat=(extra={})=>({id:chatId,owner_id:'viewer',title:'Project progress',surface:'web',visibility:'shared',archived:false,deleted:false,can_manage:true,participated:true,pinned:false,folder:'',model:'test-model',status:'idle',active_turn:null,save_warning:null,unread:false,updated_at:'2026-10-19T10:00:00Z',workspace:null,...extra});
 before(async()=>{fixture=await settingsFixture();browser=await chromium.launch({headless:true});});
 after(async()=>{await browser?.close();await fixture?.close();});
-async function open(t,{width=1440,theme='dark',saved=null,chats=[chat()],chatFailure=false}={}){
+async function open(t,{width=1440,theme='dark',saved=null,chats=[chat()],chatFailure=false,harnesses=[]}={}){
  const page=await browser.newPage({viewport:{width,height:1000},reducedMotion:'reduce'});t.after(()=>page.close());
  const errors=[];page.on('pageerror',e=>errors.push(e.message));t.after(()=>assert.deepEqual(errors,[]));
  const state={saved,writes:[],chatFailure};
@@ -20,6 +20,7 @@ async function open(t,{width=1440,theme='dark',saved=null,chats=[chat()],chatFai
  await page.addInitScript(theme=>localStorage.setItem('moyai-appearance',theme),theme);
  await page.route('**/api/sessions',route=>route.fulfill({status:state.chatFailure?503:200,json:state.chatFailure?{detail:'Chats are temporarily unavailable.'}:chats}));
  await page.route('**/api/product/environments',route=>route.fulfill({json:[]}));
+ await page.route('**/api/me',async route=>route.fulfill({json:{...await (await route.fetch()).json(),harnesses}}));
  await page.route('**/api/product/automations**',async route=>{
   const request=route.request(),url=new URL(request.url());
   if(request.method()!=='GET'){
@@ -58,6 +59,26 @@ for(const width of [1440,768,320])for(const theme of ['light','dark'])test(`Auto
  await choose(page,'Project progress');
  await page.getByRole('button',{name:'Save paused',exact:true}).click();await dialog.waitFor({state:'hidden'});
  assert.equal(state.writes[0].definition.session_id,chatId);
+});
+for(const [width,theme] of [[1440,'dark'],[320,'light']])test(`Automation agent for new-chat runs at ${width}px in ${theme}`,async t=>{
+ const {page,state}=await open(t,{width,theme,harnesses:['codex','claude_code','opencode']});
+ await page.getByRole('button',{name:'Create automation',exact:true}).click();
+ const dialog=page.getByRole('dialog',{name:'Create automation'});await dialog.waitFor();
+ await page.getByLabel('Automation name',{exact:true}).fill('Nightly triage');
+ await page.getByLabel('Instructions',{exact:true}).fill('Read the queue and fix what is broken.');
+ const agent=page.getByRole('combobox',{name:'Automation agent',exact:true});
+ assert.match(await agent.innerText(),/Moyai/);
+ await agent.click();await page.getByRole('option',{name:'Claude Code',exact:true}).click();
+ await page.getByText(/Each run starts a new chat on Claude Code/).waitFor();
+ assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+ assert.equal(await dialog.evaluate(el=>el.scrollWidth<=el.clientWidth),true);
+ if(process.env.MOYAI_UI_CAPTURE_DIR){await fs.mkdir(process.env.MOYAI_UI_CAPTURE_DIR,{recursive:true});await agent.scrollIntoViewIfNeeded();await page.screenshot({path:path.join(process.env.MOYAI_UI_CAPTURE_DIR,`automation-agent-${width}-${theme}.png`)});}
+ await choose(page,'Project progress');assert.equal(await agent.count(),0);
+ await choose(page,'New chat each run');assert.match(await agent.innerText(),/Claude Code/);
+ await page.getByRole('button',{name:'Save paused',exact:true}).click();await dialog.waitFor({state:'hidden'});
+ assert.equal(state.writes[0].definition.cli,'claude_code');assert.equal(state.writes[0].definition.session_id,null);
+ await page.getByRole('button',{name:'Review Nightly triage'}).click();
+ await page.getByText('Claude Code',{exact:true}).waitFor();
 });
 test('Saved unavailable destination survives edits and filtering recovers',async t=>{
  const {page,state}=await open(t,{saved:definition(),chats:[]});

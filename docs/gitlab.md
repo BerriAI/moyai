@@ -16,7 +16,7 @@ GitHub do not have identical APIs or workflow capabilities.
    administrator's personal token: activity is attributed to the bot, and its
    narrower project/group permissions reduce the blast radius. Personal access
    tokens with `api` scope are also supported.
-2. As a Moyai organization admin, open **Settings → Connections**, choose
+2. As a Moyai organization admin, open **Settings → Admin settings**, choose
    **GitLab**, and select **Connect**. Enter the **GitLab URL** and token.
    Use `https://gitlab.com` or the HTTPS origin of a self-hosted instance,
    such as `https://gitlab.example.com`. Enter the origin only, without a project

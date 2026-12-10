@@ -46,6 +46,7 @@ from .models import (
     ComputerOperation,
     Connection,
     Event,
+    Harness,
     LoginAttempt,
     Message,
     ProductTurnAuthority,
@@ -505,7 +506,7 @@ class Database:
     async def admit_automation(
         self, db: AsyncSession, *, grant: ProductGrant, title: str, prompt: str,
         model: str, request_key: str, connections: list[str] | None = None, session_id: str | None = None,
-        visibility: Literal["private", "shared"] = "shared",
+        visibility: Literal["private", "shared"] = "shared", harness: Harness | None = None,
     ) -> tuple[Session, Turn]:
         """Admit using the original owner grant in the caller's occurrence transaction.
 
@@ -535,7 +536,7 @@ class Database:
                 session = await self.automation_session(db, actor.id, session_id, visibility=visibility)
             else:
                 session = await self.create_session(actor, NewSession(
-                    title=title, model=model, visibility=visibility,
+                    title=title, model=model, visibility=visibility, harness=harness,
                 ), db=db)
                 session.surface = "automation"
             turn = await self.admission.submit(actor, session.id, NewMessage(
@@ -570,6 +571,13 @@ class Database:
             raise HTTPException(503, "Canonical product connections are not configured.")
         return await self.native_grants(db, actor_id, ids, shared_session=shared_session, surface=surface, personal_mcp=personal_mcp)
 
+    def outside_sign_in(self, kind: str, policy: str) -> bool:
+        """Where people sign in through the gateway, that sign-in is the only gateway and the only source of MCP servers."""
+        return (
+            kind in {"mcp", "litellm"} and not json.loads(policy).get("gateway_login")
+            and self.product_identity.settings.gateway_only()
+        )
+
     async def native_grants(
         self, db: AsyncSession, actor_id: str, ids: list[str], *, shared_session: bool = False,
         kinds: frozenset[str] | None = None, surface: str = "web", personal_mcp: bool = False,
@@ -587,6 +595,7 @@ class Database:
                 row is None or not row.enabled or (not row.shared and row.owner_id != owner)
                 or (kinds is not None and row.kind not in kinds)
                 or (row.kind == "litellm" and (row.shared or row.owner_id != actor_id))
+                or self.outside_sign_in(row.kind, row.policy)
             ):
                 raise HTTPException(403, "A selected connection is no longer available.")
             if policy.get("gateway_login") and (not self.settings.gateway_login or shared_session or surface != "web"):

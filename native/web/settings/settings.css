@@ -48,8 +48,8 @@
 .native-settings .ns-muted, .native-settings-dialog .ns-muted { color: var(--ui-muted); font-size: 13px; }
 .native-settings .ns-link { color: var(--ui-primary); text-decoration: underline; text-underline-offset: 3px; }
 .native-settings-dialog .ns-link { color: var(--ui-primary); text-decoration: underline; text-underline-offset: 3px; }
-.native-settings-dialog .ns-supporting-files { padding-inline-start: 20px; overflow-wrap: anywhere; }
-.native-settings-dialog .ns-supporting-files li { padding-block: 6px; }
+.native-settings .ns-supporting-files, .native-settings-dialog .ns-supporting-files { padding-inline-start: 20px; overflow-wrap: anywhere; }
+.native-settings .ns-supporting-files li, .native-settings-dialog .ns-supporting-files li { padding-block: 6px; }
 .native-settings-dialog .ns-row-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .native-settings-dialog fieldset.ns-fields { border: 0; padding: 0; min-width: 0; }
 .native-settings-dialog .ns-credential-variable { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; align-items: end; gap: 12px; }
@@ -90,7 +90,7 @@
 .native-settings .ns-gateway-capabilities .ns-help { margin-top: 4px; color: var(--ui-foreground); }
 .native-settings-dialog .ns-tool-preview { min-width: 0; overflow-wrap: anywhere; }
 .native-settings-dialog .ns-tool-preview ul { max-height: 320px; overflow-y: auto; }
-.native-settings-dialog .ns-tool-preview li > p { margin-top: 4px; color: var(--ui-muted); }
+.native-settings .ns-supporting-files li > p, .native-settings-dialog .ns-tool-preview li > p { margin-top: 4px; color: var(--ui-muted); }
 .native-settings .ns-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; margin-block: 24px; }
 .native-settings .ns-search { display: flex; align-items: center; gap: 8px; flex: 1 1 220px; min-width: 0; padding-inline-start: 12px; border: 1px solid var(--ui-control-border); border-radius: 8px; color: var(--ui-muted); }
 .native-settings .ns-search > svg { flex: none; }
@@ -213,7 +213,7 @@
   .native-settings *, .native-settings-dialog * { animation: none; transition: none; scroll-behavior: auto; }
 }
 .ns-personal-connections { margin-bottom: 2rem; }
-.ns-personal-connections h3 { margin: 0; font-size: inherit; font-weight: 600; }
+.ns-personal-connections h3, .ns-mcp-connections h3 { margin: 0; font-size: inherit; font-weight: 600; }
 .ns-google-attention { margin-top: 12px; }
 .ns-google-attention label { display: flex; align-items: center; gap: 8px; }
 .ns-google-attention p { margin-top: 6px; }

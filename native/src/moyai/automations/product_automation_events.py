@@ -259,6 +259,8 @@ class ProductAutomationEvents:
     ) -> bool:
         from .product_automations import definition_digest
         if not binding or not await feature_enabled(db, "automations") or (
+            definition.kind == "attention" and self.service.database.dots.off
+        ) or (
             binding.state != "active" or binding.sync_state not in {"ready", "pending"}
             or binding.owner_id != row["owner_id"] or binding.source_revision != row["revision"]
             or not row["paused"] or definition.harness != CORE_IDENTITY
@@ -805,7 +807,7 @@ class ProductAutomationEvents:
                 db, grant=grant, title=f"Automation · {definition.name}", prompt=prompt,
                 model=service.model(definition),
                 request_key="automation-" + hashlib.sha256(occurrence.encode()).hexdigest(),
-                connections=connections, session_id=definition.session_id,
+                connections=connections, session_id=definition.session_id, harness=definition.cli,
             )
             if service.workspace is not None:
                 await service.workspace.bind_automation_turn(db, session, turn, workspace)

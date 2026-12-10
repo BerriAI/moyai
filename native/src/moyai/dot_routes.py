@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 
 from .dot_contracts import DotItemEdit, DotItemsView, DotItemView, DotView
 from .dot_notifications import DotNotificationEdit, DotNotifications, DotNotificationSettings
@@ -9,7 +9,11 @@ from .workspace_features import feature_enabled
 
 
 def routes(runtime, actor) -> APIRouter:
-    router = APIRouter()
+    def on() -> None:
+        if runtime.database.dots.off:
+            raise HTTPException(404, "Your Dot is off for now.")
+
+    router = APIRouter(dependencies=[Depends(on)])
     notifications = DotNotifications(runtime)
 
     async def attention_available() -> bool:

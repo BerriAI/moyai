@@ -2726,6 +2726,23 @@
             "description": "Message this bot\u2019s current web coordinator. Bot access controls apply; its current accounts, instructions and models supply execution authority. Fixed after creation.",
             "title": "Bot Id"
           },
+          "cli": {
+            "anyOf": [
+              {
+                "enum": [
+                  "codex",
+                  "claude_code",
+                  "opencode"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Coding CLI that runs each new-chat run in place of the built-in agent. Existing-chat runs use that chat\u2019s own agent. Left out of a chat tool call, an edit keeps the saved choice and a new automation gets the chat\u2019s own CLI, if it has one.",
+            "title": "Cli"
+          },
           "connection_ids": {
             "description": "Exact authorized connection IDs for new-chat runs. Existing-chat runs retain that chat\u2019s selected accounts.",
             "items": {
@@ -5335,8 +5352,6 @@
             "anyOf": [
               {
                 "enum": [
-                  "linear",
-                  "notion",
                   "github",
                   "google_calendar",
                   "gmail"
@@ -10988,11 +11003,23 @@
           "name": {
             "title": "Name",
             "type": "string"
+          },
+          "server": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Server"
           }
         },
         "required": [
           "name",
-          "description"
+          "description",
+          "server"
         ],
         "title": "ConnectionToolPreview",
         "type": "object"
@@ -16175,8 +16202,6 @@
             "enum": [
               "github",
               "gitlab",
-              "linear",
-              "notion",
               "slack"
             ],
             "title": "Id",
@@ -16782,8 +16807,6 @@
           },
           "provider": {
             "enum": [
-              "linear",
-              "notion",
               "github",
               "google_calendar",
               "gmail"
@@ -17142,6 +17165,23 @@
             ],
             "description": "Message this bot\u2019s current web coordinator. Bot access controls apply; its current accounts, instructions and models supply execution authority. Fixed after creation.",
             "title": "Bot Id"
+          },
+          "cli": {
+            "anyOf": [
+              {
+                "enum": [
+                  "codex",
+                  "claude_code",
+                  "opencode"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Coding CLI that runs each new-chat run in place of the built-in agent. Existing-chat runs use that chat\u2019s own agent. Left out of a chat tool call, an edit keeps the saved choice and a new automation gets the chat\u2019s own CLI, if it has one.",
+            "title": "Cli"
           },
           "connection_ids": {
             "description": "Exact authorized connection IDs for new-chat runs. Existing-chat runs retain that chat\u2019s selected accounts.",
@@ -32580,8 +32620,6 @@
               "enum": [
                 "github",
                 "gitlab",
-                "linear",
-                "notion",
                 "slack"
               ],
               "title": "Provider",
@@ -32624,8 +32662,6 @@
               "enum": [
                 "github",
                 "gitlab",
-                "linear",
-                "notion",
                 "slack"
               ],
               "title": "Provider",
@@ -32680,8 +32716,6 @@
               "enum": [
                 "github",
                 "gitlab",
-                "linear",
-                "notion",
                 "slack"
               ],
               "title": "Provider",
@@ -32726,8 +32760,6 @@
               "enum": [
                 "github",
                 "gitlab",
-                "linear",
-                "notion",
                 "slack"
               ],
               "title": "Provider",
@@ -32772,8 +32804,6 @@
               "enum": [
                 "github",
                 "gitlab",
-                "linear",
-                "notion",
                 "slack"
               ],
               "title": "Provider",
@@ -33809,8 +33839,6 @@
             "required": true,
             "schema": {
               "enum": [
-                "linear",
-                "notion",
                 "github",
                 "google_calendar",
                 "gmail"
@@ -33855,8 +33883,6 @@
             "required": true,
             "schema": {
               "enum": [
-                "linear",
-                "notion",
                 "github",
                 "google_calendar",
                 "gmail"
@@ -33911,8 +33937,6 @@
             "required": true,
             "schema": {
               "enum": [
-                "linear",
-                "notion",
                 "github",
                 "google_calendar",
                 "gmail"
@@ -40780,8 +40804,6 @@
               "enum": [
                 "github",
                 "gitlab",
-                "linear",
-                "notion",
                 "slack"
               ],
               "title": "Provider",

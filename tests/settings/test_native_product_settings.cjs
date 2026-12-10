@@ -58,9 +58,9 @@ test('retained skill library displays original references and archive state with
   assert.doesNotMatch(html,/Use in chat|Save skill|Delete skill|Restore/);
 });
 
-test('account metadata preserves canonical provider identity and member-only view actions',()=>{
-  const html=render(ui.ProductConnectionRows,{admin:false,connections:[{id:'github',connected:true,scope:'organization',oauth_configured:true,label:'BerriAI/moyai',identity:'Organization GitHub App',enabled:false,read_only:true,tools:[]}],onManage(){}});
-  assert.match(html,/Organization GitHub App/);assert.match(html,/Paused/);assert.match(html,/Read-only policy/);assert.match(html,/View access/);assert.doesNotMatch(html,/>Manage</);
+test('account metadata preserves canonical provider identity',()=>{
+  const html=render(ui.ProductConnectionRows,{connections:[{id:'github',connected:true,scope:'organization',oauth_configured:true,label:'BerriAI/moyai',identity:'Organization GitHub App',enabled:false,read_only:true,tools:[]}],onManage(){}});
+  assert.match(html,/Organization GitHub App/);assert.match(html,/Paused/);assert.match(html,/Read-only policy/);assert.match(html,/>Manage</);
 });
 
 const connectionDraft=(row=mcpConnection(),patch={})=>({name:row.name,kind:row.kind,url:row.policy.gateway?.url??row.policy.mcp?.url??'',credential:'',clear_credential:false,shared:row.shared,read_only:row.read_only,enabled:row.enabled,...patch});

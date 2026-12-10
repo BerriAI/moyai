@@ -269,7 +269,7 @@ function App() {
         {features.bots && me.user.individual !== false && <Button variant="ghost" className="rail-button" aria-current={botsOpen ? "page" : undefined} onClick={() => { location.hash = "bots"; setMobileNav(false) }}><Users />Bots</Button>}
         <Button variant="ghost" className="rail-button" onClick={() => navigateSettings("skills")}><FileText />Skills</Button>
         {features.automations && <Button variant="ghost" className="rail-button" onClick={() => navigateSettings("automations")}><Clock />Automations</Button>}
-        {me.user.individual !== false && <Button variant="ghost" className="rail-button" aria-current={personalDot.dot?.session_id === nativeSelected ? "page" : undefined} disabled={personalDot.opening} onClick={() => void personalDot.open()}><MessageSquare />{personalDot.opening ? "Opening Dot…" : "Your Dot"}</Button>}
+        {personalDot.dot && <Button variant="ghost" className="rail-button" aria-current={personalDot.dot.session_id === nativeSelected ? "page" : undefined} disabled={personalDot.opening} onClick={() => void personalDot.open()}><MessageSquare />{personalDot.opening ? "Opening Dot…" : "Your Dot"}</Button>}
         <Button variant="ghost" className="rail-button" onClick={() => navigateSettings("connections")}><Link2 />Connections</Button>
       </nav>
       <SessionSidebar key={me.user.id} sessions={sessions.map(row => ({ ...sessionUpdates.apply(row), pull_requests: sessionIsReadOnly(row) ? [] : prStates[row.id] ?? [] }))} folders={folders} selected={nativeSelected || selected} userId={me.user.id} view={listView}

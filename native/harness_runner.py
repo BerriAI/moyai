@@ -41,6 +41,10 @@ CODEX_CONVERSATION = {"userMessage", "reasoning", "plan", "hookPrompt", "context
 CODEX_INPUT = ("command", "cwd", "changes", "server", "arguments", "query", "path", "prompt")
 LINE_LIMIT = 64 * 1024 * 1024
 MCP_HEADERS = {b"accept", b"content-type", b"last-event-id", b"mcp-protocol-version", b"mcp-session-id"}
+# What a request from git or gh says about its own connection, or that the runner says in its place.
+OWN = {b"accept-encoding", b"authorization", b"connection", b"host", b"proxy-connection", b"transfer-encoding"}
+# What the broker's answer says that git and gh read.
+RETURNED = {b"content-type", b"link"}
 
 
 def emit(**message: Any) -> None:
@@ -394,13 +398,90 @@ async def opencode(
 DRIVERS = {"claude_code": claude_code, "codex": codex, "opencode": opencode}
 
 
+def hosts(request: dict[str, Any]) -> dict[str, str]:
+    """Where in the broker each host of the chat's repository connections is, and GitHub's API beside GitHub."""
+    connected = request.get("git", {})
+    paths = {origin.partition("://")[2]: "/git/" + provider for origin, provider in connected.items()}
+    return paths | ({"api.github.com": "/github"} if "github" in connected.values() else {})
+
+
+class Repositories:
+    """Passes what git and gh ask the hosts of the chat's repository connections on to the broker.
+
+    The broker adds the connection's credential, so the computer holds none. git comes here as its proxy for
+    those hosts and gh over a socket, each by a setting of its own. Anything else is for the MCP relay.
+    """
+
+    def __init__(self, request: dict[str, Any], relay: McpRelay) -> None:
+        self.request, self.relay, self.hosts = request, relay, hosts(request)
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        host = dict(scope.get("headers", ())).get(b"host", b"")
+        if host.decode() not in self.hosts:
+            await self.relay(scope, receive, send)
+            return
+        import httpx
+
+        async def body() -> AsyncIterator[bytes]:
+            more = True
+            while more:
+                message = await receive()
+                if message["type"] == "http.disconnect":
+                    raise ConnectionError("The request was cut off.")
+                more = message.get("more_body", False)
+                yield message.get("body", b"")
+
+        # As a proxy git names the whole address; the broker is given what follows the host.
+        path = scope["raw_path"].split(b"//" + host, 1)[-1].decode()
+        query = scope["query_string"].decode()
+        async with httpx.AsyncClient(timeout=None) as client, client.stream(
+            scope["method"], self.request["gateway"] + self.hosts[host.decode()] + path + ("?" + query if query else ""),
+            headers=[
+                *((name, value) for name, value in scope["headers"] if name not in OWN),
+                (b"authorization", b"Bearer " + self.request["key"].encode()), (b"accept-encoding", b"identity"),
+            ],
+            content=None if scope["method"] == "GET" else body(),
+        ) as answer:
+            await send({"type": "http.response.start", "status": answer.status_code, "headers": [
+                (name.lower(), value) for name, value in answer.headers.raw if name.lower() in RETURNED
+            ]})
+            async for chunk in answer.aiter_raw():
+                await send({"type": "http.response.body", "body": chunk, "more_body": True})
+            await send({"type": "http.response.body", "body": b""})
+
+
+def repository_settings(request: dict[str, Any], runner: str) -> None:
+    """Have git and gh in this turn's CLI ask the runner for the hosts of the chat's repository connections.
+
+    Their own settings say so, so `git clone`, `git push` and `gh pr create` work for the CLI as they do in a
+    terminal. A checkout still names its host, which is how gh knows its repository.
+    """
+    settings = STATE.with_name("gitconfig")
+    # git speaks to its proxy in the clear for an http address, so the runner can pass the request on.
+    settings.write_text("[include]\n\tpath = /etc/gitconfig\n" + "".join(
+        f'[url "http://{host}/"]\n\tinsteadOf = {origin}/\n[http "http://{host}/"]\n\tproxy = {runner}\n'
+        for origin in request.get("git", {}) for host in [origin.partition("://")[2]]
+    ))
+    os.environ["GIT_CONFIG_SYSTEM"] = str(settings)
+    if "github" in request.get("git", {}).values():
+        folder = STATE.with_name("gh")
+        folder.mkdir(exist_ok=True)
+        (folder / "config.yml").write_text(f"http_unix_socket: {STATE.with_name('gh.sock')}\n")
+        # gh sends nothing until it has a token; the broker puts the connection's in its place.
+        (folder / "hosts.yml").write_text("github.com:\n    oauth_token: the-broker-adds-it\n")
+        os.environ["GH_CONFIG_DIR"] = str(folder)
+
+
 async def run_turn(request: dict[str, Any], relay: str, steering: asyncio.Queue[dict[str, Any]]) -> dict[str, Any]:
     """Run the turn on the CLI's own conversation and return how it ended."""
-    # Each of the person's gateway connections is one MCP server, reached through the relay.
-    servers = {f"litellm_{connection[:8]}": f"{relay}/mcp/{connection}" for connection in request.get("mcp", ())}
+    # Each of the person's gateway connections is one MCP server, reached through the relay. So are Moyai's own tools.
+    servers = {
+        connection if connection == "moyai" else f"litellm_{connection[:8]}": f"{relay}/mcp/{connection}"
+        for connection in request.get("mcp", ())
+    }
+    repository_settings(request, relay)
     # One CLI at a time on a computer: until a stopped turn's CLI has exited it holds the conversation, and
     # Codex refuses a second one.
-    STATE.parent.mkdir(parents=True, exist_ok=True)
     lock = os.open(STATE.with_name("cli-turn.lock"), os.O_CREAT | os.O_WRONLY)
     try:
         for _ in range(EXIT_WAIT * 2):
@@ -423,9 +504,16 @@ async def main() -> None:
     relay = McpRelay()
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
+    # gh sends its requests to a socket, which its settings name.
+    STATE.parent.mkdir(parents=True, exist_ok=True)
+    STATE.with_name("gh.sock").unlink(missing_ok=True)
+    gh = socket.socket(socket.AF_UNIX)
+    gh.bind(str(STATE.with_name("gh.sock")))
     # A request the finished CLI left open would otherwise keep the server, and the turn, from ending.
-    server = uvicorn.Server(uvicorn.Config(relay, log_level="critical", lifespan="off", timeout_graceful_shutdown=1))
-    serving = asyncio.create_task(server.serve(sockets=[listener]))
+    server = uvicorn.Server(uvicorn.Config(
+        Repositories(request, relay), log_level="critical", lifespan="off", timeout_graceful_shutdown=1,
+    ))
+    serving = asyncio.create_task(server.serve(sockets=[listener, gh]))
     turn = asyncio.create_task(run_turn(request, f"http://127.0.0.1:{listener.getsockname()[1]}", relay.steering))
     worker = asyncio.create_task(relay.deliver(reader))
     try:

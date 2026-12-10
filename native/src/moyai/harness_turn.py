@@ -3,7 +3,8 @@
 The CLI makes its own model requests, to the model broker and with a key for this turn
 only, so they pass the same admission and accounting as the built-in agent's. Its MCP
 requests come back over the runner's stdio and leave through the person's gateway
-connection. Tools, files and the CLI's own conversation history stay in the computer.
+connection, or are answered here when they are for Moyai's own tools. Tools, files and
+the CLI's own conversation history stay in the computer.
 """
 
 from __future__ import annotations
@@ -46,7 +47,10 @@ from .activity_heartbeat import heartbeating
 from .connection_policy import ConnectionPolicy
 from .contracts import CompletedTurn, InputImage, PreparedTurn, SteeringInput
 from .gateway import GatewayClient, gateway_client
+from .harness_mcp import NAME as MOYAI
+from .harness_mcp import MoyaiTools
 from .live_events import PUBLIC_TOPIC, ResponseStart
+from .product_git_routes import GITHUB
 from .product_inference_routes import turn_key
 from .runtime import current
 from .steering import guidance_request, prepare_guidance
@@ -134,13 +138,18 @@ async def harness_turn(prepared: PreparedTurn) -> CompletedTurn:
         async def authorize() -> None:
             await runtime.database.authorize_scope(scope)
 
-        gateways: dict[str, GatewayClient] = {}
+        gateways: dict[str, GatewayClient | MoyaiTools] = {}
         for grant in scope.grants:
             policy = ConnectionPolicy.model_validate(grant.policy)
             # MCP calls pass through unchecked, so a connection limited to reading or to named tools is left out.
             if (grant.kind == "litellm" and policy.gateway and policy.gateway.mcp
                     and not grant.read_only and policy.allowed_tools is None):
                 gateways[grant.id] = gateway_client(runtime.database, grant, authorize, actor_id=scope.actor_id)
+        automations = runtime.product_automations
+        # Moyai's own tools are one more server on the relay, answered here instead of by a gateway. A bot's chat
+        # gets none: what a bot may schedule is decided by checks only the built-in agent's turn runs.
+        if automations is not None and scope.automations_enabled and scope.bot is None:
+            gateways[MOYAI] = MoyaiTools(automations, runtime.models[scope.model], scope, prepared.harness)
 
         async def mcp_call(request: dict[str, Any]) -> None:
             try:
@@ -214,6 +223,12 @@ async def harness_turn(prepared: PreparedTurn) -> CompletedTurn:
 
         await send(
             harness=prepared.harness, model=scope.model, prompt=prompt, workdir="/workspace", mcp=list(gateways),
+            # The hosts of the chat's repository connections. The CLI's git reaches them through the broker, which
+            # adds the connection's credential.
+            git={
+                grant.policy["product"].get("base_url", GITHUB): grant.kind
+                for grant in scope.grants if grant.kind in ("github", "gitlab") and grant.policy.get("product")
+            },
             # Where the CLI sends its model requests: the broker, at the address computers reach it by. Its key is
             # for this turn. No other credential enters the computer.
             gateway=settings.guest_broker_url.rstrip("/") + "/broker/native",

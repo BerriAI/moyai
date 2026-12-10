@@ -122,7 +122,7 @@ For Slack, export `SLACK_CLIENT_ID`, `SLACK_CLIENT_SECRET`,
 `GOOGLE_ALLOWED_DOMAINS` (approved Slack members' email domains for identity linking)
 before first configuration. The installer retains these settings and treats
 Slack secrets like other provider credentials in `--secrets-from-env` mode.
-Then install the app through Moyai's Connections page. Environment variables
+Then install the app through Moyai's Admin settings page. Environment variables
 alone do not install the workspace bot. See the [Slack and recovery acceptance
 steps](../../docs/aws-lambda-microvms.md#slack-and-checkpointrestore-acceptance).
 

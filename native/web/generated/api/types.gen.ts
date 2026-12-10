@@ -1537,6 +1537,12 @@ export type AutomationDefinition = {
      */
     bot_id?: string | null;
     /**
+     * Cli
+     *
+     * Coding CLI that runs each new-chat run in place of the built-in agent. Existing-chat runs use that chat’s own agent. Left out of a chat tool call, an edit keeps the saved choice and a new automation gets the chat’s own CLI, if it has one.
+     */
+    cli?: 'codex' | 'claude_code' | 'opencode' | null;
+    /**
      * Connection Ids
      *
      * Exact authorized connection IDs for new-chat runs. Existing-chat runs retain that chat’s selected accounts.
@@ -2866,7 +2872,7 @@ export type BotAccountRequest = {
     /**
      * Provider
      */
-    provider: 'linear' | 'notion' | 'github' | 'google_calendar' | 'gmail' | 'slack';
+    provider: 'github' | 'google_calendar' | 'gmail' | 'slack';
     /**
      * Reason
      */
@@ -6081,6 +6087,10 @@ export type ConnectionToolPreview = {
      * Name
      */
     name: string;
+    /**
+     * Server
+     */
+    server: string | null;
 };
 
 /**
@@ -9137,7 +9147,7 @@ export type OrganizationConnection = {
     /**
      * Id
      */
-    id: 'github' | 'gitlab' | 'linear' | 'notion' | 'slack';
+    id: 'github' | 'gitlab' | 'slack';
     /**
      * Identity
      */
@@ -9482,7 +9492,7 @@ export type PersonalOAuthView = {
     /**
      * Provider
      */
-    provider: 'linear' | 'notion' | 'github' | 'google_calendar' | 'gmail';
+    provider: 'github' | 'google_calendar' | 'gmail';
     /**
      * Reconnect Required
      */
@@ -9694,6 +9704,12 @@ export type ProductAutomationDefinition = {
      * Message this bot’s current web coordinator. Bot access controls apply; its current accounts, instructions and models supply execution authority. Fixed after creation.
      */
     bot_id: string | null;
+    /**
+     * Cli
+     *
+     * Coding CLI that runs each new-chat run in place of the built-in agent. Existing-chat runs use that chat’s own agent. Left out of a chat tool call, an edit keeps the saved choice and a new automation gets the chat’s own CLI, if it has one.
+     */
+    cli?: 'codex' | 'claude_code' | 'opencode' | null;
     /**
      * Connection Ids
      *
@@ -19255,7 +19271,7 @@ export type DisconnectOrganizationConnectionData = {
         /**
          * Provider
          */
-        provider: 'github' | 'gitlab' | 'linear' | 'notion' | 'slack';
+        provider: 'github' | 'gitlab' | 'slack';
     };
     query?: never;
     url: '/api/connections/{provider}';
@@ -19285,7 +19301,7 @@ export type ConnectOrganizationConnectionData = {
         /**
          * Provider
          */
-        provider: 'github' | 'gitlab' | 'linear' | 'notion' | 'slack';
+        provider: 'github' | 'gitlab' | 'slack';
     };
     query?: never;
     url: '/api/connections/{provider}';
@@ -19315,7 +19331,7 @@ export type CheckOrganizationConnectionData = {
         /**
          * Provider
          */
-        provider: 'github' | 'gitlab' | 'linear' | 'notion' | 'slack';
+        provider: 'github' | 'gitlab' | 'slack';
     };
     query?: never;
     url: '/api/connections/{provider}/check';
@@ -19345,7 +19361,7 @@ export type StartOrganizationConnectionOAuthData = {
         /**
          * Provider
          */
-        provider: 'github' | 'gitlab' | 'linear' | 'notion' | 'slack';
+        provider: 'github' | 'gitlab' | 'slack';
     };
     query?: never;
     url: '/api/connections/{provider}/oauth';
@@ -19375,7 +19391,7 @@ export type UpdateOrganizationConnectionPolicyData = {
         /**
          * Provider
          */
-        provider: 'github' | 'gitlab' | 'linear' | 'notion' | 'slack';
+        provider: 'github' | 'gitlab' | 'slack';
     };
     query?: never;
     url: '/api/connections/{provider}/policy';
@@ -20064,7 +20080,7 @@ export type DisconnectPersonalConnectionData = {
         /**
          * Provider
          */
-        provider: 'linear' | 'notion' | 'github' | 'google_calendar' | 'gmail';
+        provider: 'github' | 'google_calendar' | 'gmail';
     };
     query?: never;
     url: '/api/personal-connections/{provider}';
@@ -20094,7 +20110,7 @@ export type UpdatePersonalConnectionAttentionData = {
         /**
          * Provider
          */
-        provider: 'linear' | 'notion' | 'github' | 'google_calendar' | 'gmail';
+        provider: 'github' | 'google_calendar' | 'gmail';
     };
     query?: never;
     url: '/api/personal-connections/{provider}/attention';
@@ -20127,7 +20143,7 @@ export type StartPersonalConnectionData = {
         /**
          * Provider
          */
-        provider: 'linear' | 'notion' | 'github' | 'google_calendar' | 'gmail';
+        provider: 'github' | 'google_calendar' | 'gmail';
     };
     query?: never;
     url: '/api/personal-connections/{provider}/oauth';
@@ -24448,7 +24464,7 @@ export type CallbackOauthProviderCallbackGetData = {
         /**
          * Provider
          */
-        provider: 'github' | 'gitlab' | 'linear' | 'notion' | 'slack';
+        provider: 'github' | 'gitlab' | 'slack';
     };
     query?: {
         /**

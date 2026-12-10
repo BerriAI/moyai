@@ -7,16 +7,19 @@ model.
 
 The choice is saved on the session (`moyai_sessions.harness`) and does not change
 afterwards, so a later message sent with another model stays on the same CLI.
-Sessions created without `harness`, such as those from Slack, automations or the
-API, run the built-in agent. `GET /api/me` lists the available CLIs in `harnesses`.
+Sessions created without `harness`, such as those from Slack or the API, run the
+built-in agent. An automation can choose a CLI for the chats it starts (see
+[Automations](#automations)). `GET /api/me` lists the available CLIs in `harnesses`.
 The list is empty unless computers run on Modal. With an empty list no Agent select
 is shown, and creating a CLI session returns 422.
 
 ## How a turn runs
 
 The CLI runs inside the chat's computer, so its shell, file edits, planning and
-conversation history are the CLI's own. Moyai adds no tools to it; MCP servers come
-from the person's LiteLLM gateway connection (see [MCP servers](#mcp-servers)).
+conversation history are the CLI's own. Its MCP servers are the person's LiteLLM
+gateway connection and Moyai's own automation tools (see [MCP servers](#mcp-servers)),
+and the CLI's own `git` and `gh` reach the repositories of the workspace's GitHub and
+GitLab connections (see [Repositories](#repositories)).
 
 1. The worker activity `moyai_harness_turn_v1` (`native/src/moyai/harness_turn.py`)
    starts `/opt/moyai/harness_runner.py` in the computer and sends it the prompt.
@@ -39,7 +42,9 @@ request that the turn is still running, so the key stops working when the turn e
 or is stopped. While the turn runs, anything in the computer can use the key to make
 model requests, and could send it elsewhere. Such requests are billed like the CLI's
 own and count against the turn's request limit where one is set
-(`MAX_AGENT_ITERATIONS`; there is none by default).
+(`MAX_AGENT_ITERATIONS`; there is none by default). The same key reaches the chat's
+repositories within the limits under [Repositories](#repositories); those requests
+are not counted.
 
 The broker replaces the model name in each request with the session's and sends the
 rest of the request on as the CLI wrote it. Codex calls the Responses route, Claude
@@ -59,12 +64,14 @@ without it a CLI turn fails at once, before a computer is made, and the worker's
 says which setting is missing. The workers' own address for the broker
 (`MOYAI_BROKER_URL`) is never given to a CLI, because it may ask for a sign-in a
 computer does not have. A Modal computer reaches public addresses only, so the address
-must be a public one. On the way to `/broker/native/v1/`:
+must be a public one. On the way to `/broker/native/v1/`, `/broker/native/git/` and
+`/broker/native/github/`:
 
 - nothing may ask for a sign-in the computer does not have, such as a Cloudflare Access
   service token;
 - a request body as large as a model request must pass, and the answer must not be
-  buffered;
+  buffered. A `git push` is one request as large as what it sends: the bundled nginx
+  allows 21 MB (`client_max_body_size`), and a larger push fails;
 - a connection must be allowed to stay silent for as long as a model takes to start
   answering.
 
@@ -130,8 +137,122 @@ when the model looks it up.
   because the worker forwards MCP calls without inspecting them.
 - A reply is passed back whole once the gateway has finished it, and the gateway
   client allows 30 seconds for it.
-- Only gateway connections are offered. Connections Moyai holds itself, such as a
-  GitHub or Slack sign-in, are not.
+- Only gateway connections are offered as MCP servers. The workspace's GitHub and
+  GitLab connections reach the CLI through `git` instead (see
+  [Repositories](#repositories)); its Slack connection does not reach the CLI.
+
+### Moyai's automation tools
+
+The CLI also gets one MCP server named `moyai`, on the same relay. It carries the
+automation tools the built-in agent has (`automation_list`, `automation_create`,
+`automation_pause` and the rest), with the same names and descriptions, so a person
+can ask a CLI chat to schedule something and the result is on the Automations page.
+The worker answers these requests itself (`native/src/moyai/harness_mcp.py`), as the
+turn's requester, with the checks the tools make for the built-in agent. They are not
+forwarded to a gateway, and the computer gets no credential for them.
+
+- A change is recorded with the same receipt as the built-in agent's tool call. While
+  one has an unknown outcome, further automation changes in that turn are refused. It is
+  closed by the time the chat's next turn starts.
+- As for the built-in agent, the tools answer only a person signed in as themselves:
+  through LiteLLM Gateway, or with Google, Okta or Cloudflare Access from an allowed email
+  domain. The shared workspace password is not enough.
+- `automation_webhook_setup` is not offered. It takes a credential request, which only
+  the built-in agent can make.
+- A message the person sends mid-turn does not hold a call back until the CLI has taken
+  it, as with the CLI's other tools.
+- The server is left out where the workspace has automations switched off, and in a
+  bot's chat.
+- A CLI on a computer started before this server existed knows it as `litellm_moyai`.
+- The tool definitions add about 17 KB to each model request Codex makes and about
+  28 KB to each one OpenCode makes. Claude Code loads a tool when the model looks it up.
+
+## Repositories
+
+A chat that has the workspace's GitHub or GitLab connection selected can use the CLI's
+own `git`, and for GitHub `gh`, on the repositories that connection covers, at their
+ordinary address (`https://github.com/<owner>/<repository>`). The CLI can clone, push a
+branch and open the pull request (`gh pr create`). No token enters the computer.
+
+1. The worker tells the runner which hosts the chat has a repository connection for:
+   `https://github.com`, and the address of the connected GitLab.
+2. The runner passes git's and gh's requests for those hosts on to the broker, with the
+   turn's key. Before it starts the CLI it writes settings that only this turn's CLI
+   and the commands it runs read, through `GIT_CONFIG_SYSTEM` and `GH_CONFIG_DIR` in
+   the CLI's environment. The computer's own `~/.gitconfig` and any `gh` sign-in are
+   not changed, and the key is in none of these settings.
+   - git uses `http://<host>/` for the host, with the runner as its proxy
+     (`url.http://<host>/.insteadOf`, `http.http://<host>/.proxy`), so it hands the
+     runner its request on the loopback address. A checkout still names its host,
+     which is how gh knows the repository.
+   - gh sends its requests to a socket the runner listens on (`http_unix_socket`),
+     with a placeholder token so that it sends them.
+3. The broker (`native/src/moyai/product_git_routes.py`) checks the key the way a
+   model request's is checked, so it stops working when the turn ends. It adds a token
+   of the connection selected for the chat and sends the request on to the host:
+   - `/broker/native/git/<provider>/<repository>/...`, for git, with a GitHub App
+     installation token for that repository only, or the GitLab token;
+   - `/broker/native/github/...`, for gh, with a GitHub App installation token for the
+     chat's GitHub repositories that reads code and reads or writes pull requests.
+
+What git may do:
+
+- Only clone, fetch and push (`info/refs`, `git-upload-pack`, `git-receive-pack`).
+  Git LFS is not passed on.
+- A push may write only branches named `moyai/<first 12 characters of the session
+  id>/...`, the names the built-in agent uses for the chat. It cannot move `main`, a
+  tag or another chat's branch. On its own branches it may force-push and delete. A
+  refused push does not reach the host, and git shows the reason, with the name to
+  use, next to each ref.
+- A push may carry the options `merge_request.create`, `.draft`, `.target=` and
+  `.title=`, which is how the CLI opens a GitLab merge request
+  (`git push -o merge_request.create`). Any other option is refused: merging when the
+  pipeline succeeds, a description (which can carry quick actions), CI variables and
+  skipping checks.
+- The route reads the ref updates and options at the start of a push and refuses a
+  push it cannot read (a signed or compressed one).
+- A read-only connection can clone and fetch and cannot push.
+- GitHub's token is for the one repository. GitLab's reaches every project of the
+  connection, so the broker first has GitLab confirm that the path is still the
+  selected project.
+- GitHub refuses a push that changes `.github/workflows`, because the token has no
+  permission for workflows.
+- A repository that no selected connection covers is sent on with no credential. A
+  public repository therefore still clones, and for a private one git shows that no
+  connection selected for the chat allows it.
+- While a chat has a connection for a host, all of the CLI's git requests to that host
+  go through the runner and the broker, public repositories included, and
+  `git remote -v` shows `http://<host>/...`. A program that does not read git's proxy
+  setting (some libgit2-based tools) asks the host itself and gets no credential.
+- Only an address that starts with exactly `https://<host>/` is sent this way. An ssh
+  address (`git@github.com:...`), one with a user name in it or one that spells the
+  host in capitals goes to the host itself with no credential.
+- git reaches those hosts only while a turn is running, because the runner is what
+  passes its requests on. A git credential helper the person set up in the computer is
+  not asked for those hosts.
+
+What gh may do:
+
+- Its requests reach GitHub's API with a token that reads code and reads or writes
+  pull requests in the chat's GitHub repositories. It can open, change, comment on and
+  close a pull request and ask for reviewers. The pull request is opened by the GitHub
+  App, as the built-in agent's are.
+- That permission is GitHub's, and it is wider than opening a pull request: it also
+  lets the CLI edit or delete review comments that other people wrote on a pull
+  request in those repositories.
+- It cannot push or merge. The broker refuses a merge, a branch update, auto-merge and
+  the merge queue, and the token only reads code, so GitHub would refuse them too.
+  GitHub also refuses what the token has no permission for, such as `gh pr checks`,
+  issues, releases and workflow runs.
+- The broker refuses a review (approve, request changes, resolve a thread), as the
+  built-in agent's tools do: a review from the App can count towards a merge.
+- Changing a pull request needs a connection that is not read-only. A read-only one
+  reads them.
+- Each request gets a token of its own from GitHub, made when the request arrives.
+
+A push and a pull request run without Moyai's approval step, like the CLI's own shell.
+Unlike the built-in agent, the CLI can change or close a pull request it did not open,
+and its pushes and pull requests are not in Moyai's publication record.
 
 ## What the chat shows
 
@@ -144,6 +265,32 @@ seconds after the chat shows the turn as stopped. The next message continues the
 conversation, which records that the turn was interrupted. A runner waits for the previous
 turn's CLI to exit before it starts its own, for up to 30 seconds if that CLI was left
 behind by a worker that was lost.
+
+## Automations
+
+An automation that starts a new chat for each run can run on a coding CLI. The
+automation editor shows an Agent field next to the model, saved as `cli` in the
+automation's definition. Each run's chat is then created on that CLI, and the run is a
+CLI turn like any other. The automation service keeps the schedule, the event triggers,
+the hourly limit and the run history. Nothing is scheduled inside the CLI.
+
+- An automation that continues an existing chat has no Agent field. Its runs use the
+  agent that chat was created with.
+- Bot schedules and attention checks always run the built-in agent, and a definition
+  that gives them a CLI is refused.
+- Saving a definition with a CLI returns 422 unless computers run on Modal.
+- Changing the CLI is an edit like any other, so the automation must be enabled again.
+- A run reaches the automation tools through the `moyai` MCP server. As with the
+  built-in agent, a run a schedule started can read and change only its own automation,
+  and only what the owner allowed under self-management.
+- An automation created from a CLI chat runs on that chat's CLI. By default it
+  continues the chat. One that starts a new chat for each run gets the chat's CLI as
+  its `cli`, unless the request names another CLI. An edit made in any chat keeps the
+  saved `cli` unless it names another. To give the automation the built-in agent,
+  change the Agent field on the Automations page.
+- Accounts chosen for an automation reach a CLI run as they reach any CLI chat: a
+  GitHub or GitLab connection through `git` (see [Repositories](#repositories)), and
+  the others Moyai holds itself, such as Slack, not at all.
 
 ## Cost
 
@@ -159,12 +306,14 @@ runner with the Claude Agent SDK and the Codex SDK at pinned versions. Each SDK
 brings the Claude Code or Codex build it was released with, so raising a pin raises
 the SDK and its CLI together. OpenCode comes from the locked `tools/package.json`.
 Its plugin package is installed at build time because OpenCode otherwise installs it
-during a chat's first turn and stalls that turn for about a minute.
+during a chat's first turn and stalls that turn for about a minute. `gh` is one of the
+computer image's system packages, next to `git`.
 
 ## Limits
 
-- Private repository checkout and the connections Moyai holds itself are not
-  available to the CLI yet.
+- The CLI is not told which repositories the chat's connections cover; the person
+  names the repository. Moyai's own review and CI tools, and its Slack connection, are
+  not available to the CLI.
 - A CLI cannot ask the person a question or for an approval. Its ask-the-user tool is
   off and its tool calls run without one.
 - OpenCode is told that every model reads images, because it otherwise replaces each
@@ -174,4 +323,8 @@ during a chat's first turn and stalls that turn for about a minute.
 - A chat whose computer was made before the CLIs called the broker themselves keeps the
   earlier runner, which asks the worker for its model calls. Its turns fail with the
   ordinary failed-turn message, and the worker's log says to start a new chat. A new
-  chat works.
+  chat works. A computer made before `gh` was added to the image has neither `gh` nor a
+  runner that reaches the chat's repositories; a new chat has both.
+- `gh` works for the chat's GitHub repositories only. Inside the CLI it does not see a
+  `gh` sign-in the person made in the computer, and what needs another host, such as
+  `gh auth login`, fails.

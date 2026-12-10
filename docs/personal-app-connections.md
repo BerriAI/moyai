@@ -13,15 +13,12 @@ as the person who authorized Moyai.
 
 | Provider | Shared app configuration | Callback |
 | --- | --- | --- |
-| Linear | Existing `LINEAR_CLIENT_ID` and `LINEAR_CLIENT_SECRET` | `/oauth/linear/callback` |
-| Notion | Existing `NOTION_CLIENT_ID` and `NOTION_CLIENT_SECRET` | `/oauth/notion/callback` |
 | GitHub | `GITHUB_USER_APP_CLIENT_ID` and `GITHUB_USER_APP_CLIENT_SECRET` for a GitHub App, or `GITHUB_OAUTH_CLIENT_ID` and `GITHUB_OAUTH_CLIENT_SECRET` for a classic OAuth App | `/oauth/github/callback` |
 | Slack | Existing Personal Slack service and `SLACK_CLIENT_ID` / `SLACK_CLIENT_SECRET` | Existing `/oauth/slack/callback` |
 
-Linear and Notion delegate authorization, code exchange, refresh, verification,
-and tool execution to `app.connectors.Connectors`. GitHub uses the selected
-personal registration and the existing GitHub capability for repository, commit, issue
-and PR tools. The encrypted `github_app` registration and `GITHUB_CLIENT_ID` /
+Linear and Notion are not built-in accounts: the gateway's MCP servers provide
+them. GitHub uses the selected personal registration and the existing GitHub
+capability for repository, commit, issue and PR tools. The encrypted `github_app` registration and `GITHUB_CLIENT_ID` /
 `GITHUB_CLIENT_SECRET` remain separate installation-based configuration for
 organization workflows. They are never a fallback for personal consent.
 
@@ -40,9 +37,7 @@ path above, including any application path prefix. Reuse a Moyai-owned app.
 Only an operator creates a registration if none exists. Provider workspace or
 organization restrictions can still require an administrator's approval.
 
-Linear uses its existing `read,write` user consent and S256 PKCE. Notion retains
-the capabilities configured on the shared connection and the pages authorized
-by the person. Both GitHub registration types use S256 PKCE.
+Both GitHub registration types use S256 PKCE.
 
 **GitHub App.** Install the app once in the organization. For branch pushes
 and pull requests, grant repository **Contents** and **Pull requests** read
@@ -97,7 +92,7 @@ Product-dev's configuration lives in `BerriAI/litellm-ops` under
 Follow its ConfigMap and ExternalSecret pattern. Shared app secrets belong in
 AWS Secrets Manager, not Helm values, source control, or user settings.
 
-For example, after validating and staging a Notion pair in
+For example, after validating and staging a GitHub App pair in
 `litellm-product-dev/moyai/runtime`, a JSON6902 patch on the existing
 `moyai-runtime` ExternalSecret can add:
 
@@ -105,20 +100,20 @@ For example, after validating and staging a Notion pair in
 - op: add
   path: /spec/data/-
   value:
-    secretKey: NOTION_CLIENT_ID
+    secretKey: GITHUB_USER_APP_CLIENT_ID
     remoteRef:
       key: litellm-product-dev/moyai/runtime
-      property: NOTION_CLIENT_ID
+      property: GITHUB_USER_APP_CLIENT_ID
 - op: add
   path: /spec/data/-
   value:
-    secretKey: NOTION_CLIENT_SECRET
+    secretKey: GITHUB_USER_APP_CLIENT_SECRET
     remoteRef:
       key: litellm-product-dev/moyai/runtime
-      property: NOTION_CLIENT_SECRET
+      property: GITHUB_USER_APP_CLIENT_SECRET
 ```
 
-Use the same mapping for a validated Linear or GitHub pair when needed. Stage
+Use the same mapping for a validated classic OAuth App pair when needed. Stage
 the referenced properties before syncing the patch: missing properties can
 prevent the ExternalSecret from reconciling. Use the usual reviewed GitOps
 rollout for every application role; publishing application code does not
@@ -137,9 +132,8 @@ configure provider registrations or deploy these credentials automatically.
 - Per-user tokens and pending PKCE material are encrypted in native tables.
   Shared app secrets stay in the existing deployment configuration or encrypted
   GitHub registration. Durable chat grants contain references, not tokens.
-- Linear and Notion personal grants stay in private web chats. Personal GitHub
-  also works for direct human requests in Slack, using the requesting person's
-  individual account, resolved through a current, unambiguous verified work
+- Besides private web chats, personal GitHub works for direct human requests in
+  Slack, using the requesting person's individual account, resolved through a current, unambiguous verified work
   email. Stale, conflicting or disabled identity links grant no access.
   Accounting/manual links alone are insufficient. Personal Slack keeps its
   existing service and surface rules.

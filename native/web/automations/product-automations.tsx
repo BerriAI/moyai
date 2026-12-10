@@ -26,6 +26,8 @@ import { listOrganizationConnections, listProductEnvironments } from "../generat
 import "./product-automations.css"
 
 const base = "/product/automations"
+type Agent = NonNullable<AutomationDefinition["cli"]>
+const AGENTS = { codex: "Codex", claude_code: "Claude Code", opencode: "OpenCode" } satisfies Record<Agent, string>
 const timeLabel = (value: string) => Number.isFinite(Date.parse(value)) ? new Date(value).toLocaleString() : "Not recorded"
 const errorLabel = (reason: unknown) => reason instanceof ApiError && reason.status === 404
   ? "This automation service or saved definition is not available."
@@ -339,7 +341,7 @@ function AutomationDialog({ id, mode, canCreate, eventChoices, onMode, onSaved, 
       <HistoryRows id={id!} version={historyVersion} />
     </>}
     {mode !== "review" && models.data && (mode === "new" ? canCreate : ready && caps?.update) && <DefinitionEditor
-      key={mode === "new" ? "new" : `${ready!.id}:${ready!.revision}`} existing={mode === "new" ? undefined : ready!.definition} models={models.data.models} defaultModel={models.data.default_model} eventChoices={eventChoices}
+      key={mode === "new" ? "new" : `${ready!.id}:${ready!.revision}`} existing={mode === "new" ? undefined : ready!.definition} models={models.data.models} defaultModel={models.data.default_model} agents={models.data.harnesses} eventChoices={eventChoices}
       chats={(chats.data ?? []).filter(chat => chat.owner_id === models.data!.user.id && chat.surface === "web" && !chat.archived && !chat.deleted)} chatError={chats.error} chatLoading={chats.loading} onRefreshChats={chats.refresh}
       environments={environments.data ?? []} environmentError={environments.error} environmentLoading={environments.loading} onRefreshEnvironments={environments.refresh} busy={busy}
       connections={connections.data ?? []} connectionError={connections.error} connectionLoading={connections.loading} onRefreshConnections={connections.refresh}
@@ -357,6 +359,7 @@ export function UnsupportedSettings({ definition }: { definition: AutomationDefi
   const entries = [
     !definition.session_id && definition.plugins.length ? ["Connections", definition.plugins.join(", ")] : null,
     !definition.session_id && (definition.repo_url || definition.github_repository_id || definition.gitlab_project_id) ? ["Repository", definition.repo_url || `Repository ID ${definition.github_repository_id ?? definition.gitlab_project_id}`] : null,
+    !definition.session_id && definition.cli ? ["Agent", AGENTS[definition.cli]] : null,
     definition.kind === "attention" ? ["Connections", "Saved personal read-only accounts"] : definition.session_id ? ["Project and connections", "From the selected chat"] : ["Environment", definition.environment_id],
     definition.attention_mode === "discovery" ? ["Attention", "Discover useful developments without per-item reminders"] : null,
     definition.attention_mode === "discovery" ? ["Scan scope", definition.attention_sources.length ? definition.attention_sources.map(source => source.source).join("\n") : "Selected accounts"] : null,
@@ -430,8 +433,8 @@ export function EventFields({ event, choices, disabled, onChange }: {
   </div>
 }
 
-export function DefinitionEditor({ existing, models, defaultModel, chats = [], chatError = "", chatLoading = false, onRefreshChats, eventChoices = {}, environments = [], environmentError = "", environmentLoading = false, onRefreshEnvironments, connections = [], connectionError = "", connectionLoading = false, onRefreshConnections, personalConnections = [], personalConnectionError = "", personalConnectionLoading = false, onRefreshPersonalConnections, busy, onCancel, onSave }: {
-  existing?: AutomationDefinition; models: string[]; defaultModel: string; busy: boolean
+export function DefinitionEditor({ existing, models, defaultModel, agents = [], chats = [], chatError = "", chatLoading = false, onRefreshChats, eventChoices = {}, environments = [], environmentError = "", environmentLoading = false, onRefreshEnvironments, connections = [], connectionError = "", connectionLoading = false, onRefreshConnections, personalConnections = [], personalConnectionError = "", personalConnectionLoading = false, onRefreshPersonalConnections, busy, onCancel, onSave }: {
+  existing?: AutomationDefinition; models: string[]; defaultModel: string; agents?: Agent[]; busy: boolean
   chats?: SessionListItem[]; chatError?: string; chatLoading?: boolean; onRefreshChats?: () => void
   eventChoices?: Record<string, [string, string][]>
   environments?: AutomationEnvironment[]; environmentError?: string; environmentLoading?: boolean; onRefreshEnvironments?: () => void
@@ -440,7 +443,7 @@ export function DefinitionEditor({ existing, models, defaultModel, chats = [], c
   onCancel: () => void; onSave: (definition: AutomationDefinition) => Promise<void>
 }) {
   const [definition, setDefinition] = useState<AutomationDefinition>(() => existing ? structuredClone(existing) : {
-    name: "", prompt: "", kind: "task", attention_mode: "focused", attention_sources: [], visibility: "shared", connection_ids: [], session_id: null, bot_id: null, model: defaultModel, mode: "modal", harness: "pydantic-v1", repo_url: "", github_repository_id: null, gitlab_project_id: null,
+    name: "", prompt: "", kind: "task", attention_mode: "focused", attention_sources: [], visibility: "shared", connection_ids: [], session_id: null, bot_id: null, model: defaultModel, cli: null, mode: "modal", harness: "pydantic-v1", repo_url: "", github_repository_id: null, gitlab_project_id: null,
     environment_id: "auto", plugins: [], metadata: {}, queue_events: false, max_runs_per_hour: 50,
     self_management: { instructions: false, schedule: false },
     triggers: [{ id: crypto.randomUUID(), schedule: { ...automationDefaultSchedule(), cron: "", run_at: null } }],
@@ -455,6 +458,7 @@ export function DefinitionEditor({ existing, models, defaultModel, chats = [], c
   const changeTrigger = (id: string, trigger: AutomationTrigger) => changeTriggers(definition.triggers.map(item => item.id === id ? trigger : item))
   const sourceOptions = [{ value: "schedule", label: "Schedule" }, ...Object.keys(eventChoices).filter(provider => definition.visibility !== "private" && automationEventFields[provider]).map(value => ({ value, label: automationSources[value] || value }))]
   const eligibleChats = chats.filter(chat => chat.visibility === definition.visibility)
+  const agentChoices = [...new Set([...agents, ...(definition.cli ? [definition.cli] : [])])]
   const availableModels = [...new Set([definition.model, ...models])].map(value => ({ value: value || "__default__", label: value ? `${value}${models.includes(value) ? "" : " (not currently enabled)"}` : "Workspace default" }))
   const chatOptions = [
     { value: "__new__", label: "New chat each run" },
@@ -492,6 +496,9 @@ export function DefinitionEditor({ existing, models, defaultModel, chats = [], c
         {chatError && <p className="ns-error" role="alert">{chatError}{onRefreshChats && <Button type="button" variant="outline" onClick={onRefreshChats}>Retry chats</Button>}</p>}
       </div>
       <div className="ns-field"><label htmlFor={`${id}-model`}>Model</label><Choice id={`${id}-model`} label="Automation model" value={definition.model || "__default__"} options={availableModels} disabled={busy} onChange={value => change({ model: value === "__default__" ? "" : value })} /></div>
+      {!definition.session_id && definition.kind !== "attention" && (agents.length > 0 || definition.cli) && <div className="ns-field"><label htmlFor={`${id}-agent`}>Agent</label><Choice id={`${id}-agent`} label="Automation agent" value={definition.cli ?? "moyai"} options={[{ value: "moyai", label: "Moyai" }, ...agentChoices.map(value => ({ value, label: AGENTS[value] }))]} disabled={busy} onChange={value => change({ cli: agentChoices.find(item => item === value) ?? null })} />
+        {definition.cli && <p className="ns-field-hint">Each run starts a new chat on {AGENTS[definition.cli]}, which works with its own tools. The connections below do not reach it, apart from a LiteLLM gateway’s MCP servers.</p>}
+      </div>}
       {!definition.session_id && <><div className="ns-field"><label htmlFor={`${id}-repository`}>Repository</label><Input id={`${id}-repository`} type="url" maxLength={500} placeholder="https://gitlab.com/group/project" value={definition.repo_url} disabled={busy} onChange={event => setDefinition(previous => changeAutomationRepository(previous, event.target.value))} /><p className="ns-field-hint">GitLab projects require their selected GitLab connection. Public GitHub repositories support credential-free checkout; private repositories require their selected connection. GitHub and GitLab repositories can use a matching validated environment.</p></div>
       <div className="ns-field"><label htmlFor={`${id}-environment`}>Execution environment</label><Choice id={`${id}-environment`} label="Execution environment" value={definition.environment_id} options={environmentOptions} disabled={busy || environmentLoading} onChange={value => change({ environment_id: value })} />
         {environmentLoading && <p className="ns-field-hint" role="status">Loading saved environments…</p>}
@@ -531,7 +538,7 @@ export function DefinitionEditor({ existing, models, defaultModel, chats = [], c
     {!definition.session_id && definition.visibility !== "private" && <section className="pa-editor-section"><h3>Connections and tools</h3><p className="ns-field-hint">Choose which connected apps this workflow may use. The service rechecks account permissions for shared automation sessions before activation.</p>
       {connectionLoading && <p role="status" className="ns-muted">Loading connected apps…</p>}
       {connectionError && <p className="ns-error" role="alert">{connectionError}{onRefreshConnections && <Button type="button" variant="outline" onClick={onRefreshConnections}>Retry connections</Button>}</p>}
-      {(["linear", "github", "gitlab", "slack", "notion"] as const).map(provider => {
+      {[...new Set([...(["github", "gitlab", "slack"] as const), ...definition.plugins])].map(provider => {
         const account = connections.find(connection => connection.id === provider), selected = definition.plugins.includes(provider)
         return <div className="pa-connection" key={provider}><CheckField label={`${automationSources[provider] || (provider === "notion" ? "Notion" : provider)} · ${account ? !account.connected ? "Not connected" : !account.enabled ? "Disabled" : account.read_only ? "Read only" : "Connected" : "Availability unavailable"}`}
           checked={selected} disabled={busy || (!selected && (connectionLoading || !account?.connected || !account.enabled))} onChange={checked => change({ plugins: checked ? [...definition.plugins, provider] : definition.plugins.filter(value => value !== provider) })} />

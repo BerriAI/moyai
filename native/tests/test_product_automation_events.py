@@ -171,6 +171,16 @@ async def test_native_event_inbox_isolated_from_old_dispatch_and_admission_dedup
 
 
 @requires_pg
+async def test_an_event_run_starts_its_new_chat_on_the_chosen_coding_cli(events):
+    ctx = events
+    row = await event_automation(ctx, cli="claude_code")
+    await deliver(ctx, row)
+    result = await ctx.events.admit((await pending(ctx))[0]["occurrence"])
+    async with ctx.product.database.sessions() as db:
+        assert (await db.get(Session, result["session_id"])).harness == "claude_code"
+
+
+@requires_pg
 @pytest.mark.parametrize("change", ["pause", "receiver", "authority"])
 async def test_saved_events_never_reauthorize_after_pause_rotation_or_revocation(events, change):
     ctx = events

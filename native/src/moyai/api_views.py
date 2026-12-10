@@ -615,6 +615,7 @@ class ConnectionView(ApiView):
 class ConnectionToolPreview(ApiView):
     name: str
     description: str | None
+    server: str | None = None
 
 
 class ConnectionCheck(ApiView):
