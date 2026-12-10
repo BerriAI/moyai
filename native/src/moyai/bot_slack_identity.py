@@ -37,7 +37,8 @@ class BotSlackIdentity:
 
         identity = self.database._identity()
         await identity.admission_gate(db)
-        if not identity.settings.slack_identity_linking_enabled:
+        gateway = identity.settings.gateway_only()  # Then the sign-in link is the relationship, and no profile is read.
+        if not gateway and not identity.settings.slack_identity_linking_enabled:
             raise HTTPException(403, "Slack identity linking is disabled.")
         source_id = f"slack:{team_id}:{user_id}"
         row = (await db.execute(text(
@@ -46,7 +47,7 @@ class BotSlackIdentity:
         controls = await identity._native_controls(source_id, db)
         if (
             row is None or not controls[0] or not row.get("linked_user_id")
-            or row.get("link_status") not in {"linked", "manual"}
+            or not (gateway or row.get("link_status") in {"linked", "manual"})
             or any(row.get(key) for key in ("disabled", "disabled_at", "deleted_at", "revoked_at"))
             or row.get("enabled", True) not in (True, 1) or row.get("is_active", True) not in (True, 1)
         ):
