@@ -22,6 +22,23 @@ propagate W3C trace context through Temporal and the authenticated model broker.
 The broker forwards only a valid `traceparent`, without forwarding arbitrary
 headers or baggage.
 
+Lens groups spans into a session by their `session.id`. The spans of a turn,
+memory review or skill review carry the Moyai session ID there, and each model
+request sends the same ID to the gateway as `x-litellm-session-id`, so a
+session's turns and their gateway model spans appear as one session in Lens. The
+ID is named as baggage where the workflow starts: Logfire copies it onto each
+span and Temporal carries it, in its workflow and activity headers, to the
+workflow and its activities. The broker names a model request's span, and every
+span of a guest's request, from the turn that request proved. The ID goes no
+further, with tracing on or off: HTTP and MCP requests carry only `traceparent`,
+inbound baggage is ignored, and for that the process-wide propagator carries
+trace context alone.
+
+A span started in a raw thread pool gets no baggage, so no session. A turn
+already running when this is deployed is split: its own spans stay outside the
+session while its model requests join it. A broker request refused before its
+turn is verified carries no session.
+
 Native spans include the agent name, session and turn IDs, model usage, tool
 names and timings. Prompt and response capture is off by default. To show
 conversation text in Lens, explicitly set this on the API, coordinator and workers:
@@ -47,7 +64,7 @@ traces.
 
 Logfire's default scrubbing remains enabled. Tool payloads keep diagnostic prose
 such as "authentication failed" while credential values are redacted. Only a valid UUID in the exact
-`metadata.moyai_session_id` field is exempted from its `session` pattern, so the
+`session.id` or `metadata.moyai_session_id` field is exempted from its `session` pattern, so the
 application's session can be correlated without allowing session cookies or
 other credential fields through.
 
@@ -95,7 +112,7 @@ The exporter uses a bounded background queue and a three-second request timeout.
 An unavailable collector does not fail or retry model inference. Shutdown
 flushes the remaining telemetry. The Pydantic AI Temporal plugin prevents
 workflow replay from emitting duplicate spans; telemetry is configured on a
-local provider without changing other agents' global instrumentation.
+local provider. The propagator described above is process-wide.
 
 ## Instrumentation contract
 
@@ -141,6 +158,7 @@ verification.
 After deployment, run a small real Moyai task that calls a tool. Find its exact
 turn ID in the `moyai` agent span's metadata, then confirm the same trace
 contains the tool and gateway model spans, permitted conversation text when
-enabled, and matched request cost. Reconnect the task's computer and find its
+enabled, and matched request cost. Send a second message in the same chat and
+confirm Lens shows both turns in one session. Reconnect the task's computer and find its
 separate request trace through the session ID. Test replay separately and verify
 that it adds no duplicate spans.

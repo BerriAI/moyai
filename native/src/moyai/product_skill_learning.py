@@ -45,6 +45,7 @@ from .product_memory_review import ReviewDeferred, ReviewInput, fingerprint
 from .product_memory_store import ProductMemoryStore
 from .product_skill_learning_models import LearnedSkill, SkillLearningJob, SkillLearningPreference
 from .skill_learning_prompt import INSTRUCTIONS, SkillReview
+from .tracing import lens_session
 
 AGENT_NAME = "moyai_skill_learning"
 WORKFLOW_PREFIX = "moyai-skill-learning-v1:"
@@ -565,10 +566,11 @@ class SkillLearningService:
         client = await runtime.connect()
         for job in jobs:
             try:
-                await client.start_workflow(
-                    SkillLearningWorkflow.run, job.turn_id, id=job.workflow_id,
-                    task_queue=self.database.settings.temporal_queue,
-                )
+                with lens_session(job.session_id):
+                    await client.start_workflow(
+                        SkillLearningWorkflow.run, job.turn_id, id=job.workflow_id,
+                        task_queue=self.database.settings.temporal_queue,
+                    )
             except WorkflowAlreadyStartedError:
                 pass
         return len(jobs)

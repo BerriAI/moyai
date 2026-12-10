@@ -20,6 +20,8 @@ import test_product_authority as authority
 from app.model_slots import PostgresModelSlots
 from fastapi import FastAPI
 from openai import AsyncOpenAI
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.trace import use_span
 from pydantic_ai.messages import BinaryContent, ModelRequest, UserPromptPart
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models.openai import OpenAIResponsesModel
@@ -800,6 +802,7 @@ async def test_broker_relay_has_one_scoped_ledger_and_blocks_paid_replay(inferen
         assert request.headers["authorization"] == "Bearer synthetic-inference-key"
         assert request.headers["traceparent"] == TRACE_PARENT
         assert "baggage" not in request.headers
+        assert request.headers["x-litellm-session-id"] == ctx.session.id
         assert all(name not in request.headers for name in ACCESS_HEADERS)
         if image:
             assert len(request.content) > 8 * 1024 * 1024
@@ -815,6 +818,7 @@ async def test_broker_relay_has_one_scoped_ledger_and_blocks_paid_replay(inferen
     app = FastAPI()
     app.include_router(product_inference_routes(ctx.service))
     broker_calls = []
+    request_span = TracerProvider().get_tracer("test").start_span("request")
 
     @app.middleware("http")
     async def access_gate(request, call_next):
@@ -824,7 +828,8 @@ async def test_broker_relay_has_one_scoped_ledger_and_blocks_paid_replay(inferen
             return Response("Synthetic Cloudflare Access refusal", status_code=401)
         if not protected:
             assert all(name not in request.headers for name in ACCESS_HEADERS)
-        return await call_next(request)
+        with use_span(request_span):
+            return await call_next(request)
 
     worker_database = SimpleNamespace(
         settings=ctx.product.settings, product_identity=ctx.product.adapter,
@@ -877,6 +882,7 @@ async def test_broker_relay_has_one_scoped_ledger_and_blocks_paid_replay(inferen
         assert len(calls) == 1 and row.id == calls[0].headers["x-litellm-call-id"]
         assert row.gateway_id == "exact-call-id"
         assert len(broker_calls) == 2
+        assert request_span.attributes["session.id"] == ctx.session.id
         if ctx.product.database.performance_tasks:
             await asyncio.gather(*ctx.product.database.performance_tasks)
         async with ctx.product.database.sessions() as db:
