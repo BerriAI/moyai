@@ -1,9 +1,14 @@
 from __future__ import annotations
 
+import asyncio
 import json
+from datetime import timedelta
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, PropertyMock
 
 import httpx2
 import pytest
+from opentelemetry import baggage, propagate
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from pydantic import ValidationError
@@ -22,10 +27,14 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.workspaces import WorkspaceUnavailableError
+from temporalio import activity, workflow
+from temporalio.testing import WorkflowEnvironment
+from temporalio.worker import Worker
 
 from moyai import tracing
 from moyai.inference_usage import InferenceUsageTransport
 from moyai.settings import Settings
+from moyai.worker import dispatch_once
 
 PARENT = "00-12345678901234567890123456789012-1234567890123456-01"
 
@@ -150,6 +159,40 @@ async def test_opt_in_captures_conversation_but_not_private_context_or_private_t
         assert "private-tool-result" in str(observed[1])
         assert history[0].parts[0].content[0].content == "private-preference"
         assert capture.instrumentation.include_content is True
+    finally:
+        await capture.close()
+
+
+@workflow.defn(name="MoyaiPydanticTurnV1", sandboxed=False)
+class SessionTurn:
+    @workflow.run
+    async def run(self, turn: str) -> None:
+        await workflow.execute_activity("work", start_to_close_timeout=timedelta(seconds=10))
+
+
+async def test_a_dispatched_turn_has_its_session_on_every_span_and_never_sends_it_out(monkeypatch):
+    exporter, chat, sent = InMemorySpanExporter(), "01234567-89ab-4cde-8f01-23456789abcd", {}
+    monkeypatch.setattr(tracing, "OTLPSpanExporter", lambda **kwargs: exporter)
+    settings = Settings(_env_file=None, trace_endpoint="http://127.0.0.1:4318/v1/traces", trace_api_key="k")
+    capture = tracing.LensTracing(settings)
+    runtime = AsyncMock(product_drain=None, product_automations=None, settings=settings)
+    type(runtime.database).sessions = PropertyMock(side_effect=RuntimeError)  # other dispatch steps stop here
+    runtime.database.starting_turns.return_value = [SimpleNamespace(id="t", session_id=chat, workflow_id="w")]
+
+    @activity.defn(name="work")
+    async def work() -> None:
+        propagate.inject(sent)
+    try:
+        async with await WorkflowEnvironment.start_local(plugins=[capture.plugin]) as env, Worker(
+            env.client, task_queue=settings.temporal_queue, workflows=[SessionTurn], activities=[work],
+        ):
+            runtime.connect.return_value = env.client
+            assert await dispatch_once(runtime) == 1
+            await asyncio.wait_for(env.client.get_workflow_handle("w").result(), 30)
+        assert capture.logfire.force_flush()
+        spans = [(span.name, span.attributes.get("session.id")) for span in exporter.get_finished_spans()]
+        assert ("RunActivity:work", chat) in spans and {session for _, session in spans} == {chat}
+        assert list(sent) == ["traceparent"] and not baggage.get_all(propagate.extract({"baggage": "a=b"}))
     finally:
         await capture.close()
 

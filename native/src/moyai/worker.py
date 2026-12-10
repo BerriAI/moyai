@@ -31,6 +31,7 @@ from .responsibility_dispatch import ResponsibilityDispatch, dispatch_responsibi
 from .responsibility_workflow import ResponsibilityWorkflow, responsibility_step
 from .runtime import Runtime, configure
 from .swarm_runtime import SWARM_ACTIVITIES, SwarmWorkflow, dispatch_missions
+from .tracing import lens_session
 from .worker_capacity import ActivityCapacity, WorkerPools
 from .workflow import TurnWorkflow
 
@@ -175,11 +176,12 @@ async def dispatch_once(runtime: Runtime, state: DispatchState | None = None) ->
         async with slots:
             try:
                 async with asyncio.timeout(10):
-                    await client.start_workflow(
-                        TurnWorkflow.run, turn.id, id=turn.workflow_id,
-                        task_queue=runtime.settings.temporal_queue,
-                        id_reuse_policy=WorkflowIDReusePolicy.REJECT_DUPLICATE,
-                    )
+                    with lens_session(turn.session_id):
+                        await client.start_workflow(
+                            TurnWorkflow.run, turn.id, id=turn.workflow_id,
+                            task_queue=runtime.settings.temporal_queue,
+                            id_reuse_policy=WorkflowIDReusePolicy.REJECT_DUPLICATE,
+                        )
             except WorkflowAlreadyStartedError:
                 # The deterministic ID also reconciles a lost acknowledgment.
                 pass
