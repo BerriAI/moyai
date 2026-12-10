@@ -817,8 +817,8 @@ async def test_a_slack_sender_signs_in_once_from_the_bots_link_and_then_spends_a
         return httpx.Request("POST", GATEWAY + "/v1/responses")
 
     async def waiting(sender: str = ALICE) -> int:
-        """How many of this sender's messages wait in the inbox until the link they were shown runs out."""
-        held = "SELECT COUNT(*) AS held FROM coordinator_hooks WHERE status='pending' AND retry_at BETWEEN ? AND ? AND detail LIKE ?"
+        """How many of this sender's messages the inbox holds until the link they were shown runs out."""
+        held = "SELECT COUNT(*) AS held FROM coordinator_hooks WHERE status='held' AND retry_at BETWEEN ? AND ? AND detail LIKE ?"
         return (await asyncio.to_thread(store.rows, held, (int(T) + 599, int(T) + 601, sender + " %")))[0]["held"]
 
     # Someone who has not signed in is not answered yet: the bot shows them, and only them, where to sign in, and
@@ -954,22 +954,27 @@ async def test_a_slack_sender_signs_in_once_from_the_bots_link_and_then_spends_a
         gateway.refuse_token = True
         (again,) = await slack_message(runtime, T + ".020", user="UBOB00001")
         gateway.refuse_token = False
-        # A message that waited out its link is dropped and gets no other link, even though the gateway takes its
-        # sender's sign-in again by then, and even if Slack intake fails once on the way. The link still works, and
-        # its page promises no answer.
-        async def outage(*_):
-            raise HTTPException(503, "Slack intake is unavailable.")
-
-        admitted, ran_out = len(await turns()), ("UPDATE coordinator_hooks SET retry_at=0 WHERE detail LIKE ?", (BOB + " %",))
-        await asyncio.to_thread(store.execute, *ran_out)
-        runtime.product_slack.receive_payload = outage
-        await runtime.product_slack.inbox.drain_one()
-        del runtime.product_slack.receive_payload
-        await asyncio.to_thread(store.execute, *ran_out)
-        assert await slack_message(runtime) == [] and len(await turns()) == admitted
+        # A held message whose ten minutes are over is not answered, even though the gateway takes its sender's
+        # sign-in again by then and whether or not the inbox has looked since. The link still works, and its page
+        # promises no answer.
+        admitted, inbox = len(await turns()), runtime.product_slack.inbox
+        await asyncio.to_thread(store.execute, "UPDATE coordinator_hooks SET retry_at=? WHERE status='held' AND detail LIKE ?", (time.time() - 1, BOB + " %"))
         landed = await sign_in_from(bob, gateway, again, "bob")
         assert connected in landed and "Send Moyai your message again" in landed
+        assert await slack_message(runtime) == [] and len(await turns()) == admitted
+        # Only a message that waits for a sign-in is held. One that meets a rate limit stays in line and is handled later.
+        async def busy(*_):
+            raise HTTPException(429, "Slack intake is busy.")
+
+        limited = ("event:TTEST0001:limited",)
+        await asyncio.to_thread(inbox.enqueue, *limited, inbox.envelope({"type": "event_callback"}, dot=False))
+        runtime.product_slack.receive_payload = busy
+        await inbox.drain_one()
+        del runtime.product_slack.receive_payload
+        assert await asyncio.to_thread(store.rows, "SELECT status,detail FROM coordinator_hooks WHERE id=?", limited) == [{"status": "pending", "detail": ""}]
+        await asyncio.to_thread(store.execute, "UPDATE coordinator_hooks SET retry_at=0 WHERE id=?", limited)
         assert await slack_message(runtime, T + ".021", user="UBOB00001") == [] and len(await turns()) == admitted + 1
+        assert await asyncio.to_thread(store.rows, "SELECT id FROM coordinator_hooks WHERE status='held'") == []  # The one whose time was over is finished.
 
         # Signing out ends the link, and the link that made it stays used.
         alice.headers["X-CSRF-Token"] = (await alice.get("/api/me")).json()["csrf"]
@@ -1023,10 +1028,10 @@ async def test_a_teams_sender_signs_in_once_from_the_bots_link_and_is_then_that_
         return reply.partition("](")[2].partition(")")[0]
 
     async def links_run_out() -> None:
-        """Every message that waits becomes as old as a link lasts, and comes back."""
-        sent_at, unread = datetime.now(UTC) - timedelta(minutes=11), update(BotTeamsMessage).where(BotTeamsMessage.status == "received")
+        """Every message that waits becomes older than a link lasts."""
+        sent_at, unread = datetime.now(UTC) - timedelta(minutes=11), update(BotTeamsMessage).where(BotTeamsMessage.status.in_(["received", "held"]))
         async with database.sessions.begin() as db:
-            await db.execute(unread.where(BotTeamsMessage.next_attempt != "").values(next_attempt=(sent_at + timedelta(minutes=10)).isoformat()))
+            await db.execute(unread.where(BotTeamsMessage.status == "held").values(next_attempt=(sent_at + timedelta(minutes=10)).isoformat()))
             await db.execute(unread.values(created_at=sent_at.isoformat()))
 
     async def turns() -> list[Turn]:
@@ -1117,13 +1122,14 @@ async def test_a_teams_sender_signs_in_once_from_the_bots_link_and_is_then_that_
         gateway.refuse_token = True
         again = link_in(await teams_message(bobs, "personal", name="\u202e \u200b"))
         gateway.refuse_token = False
-        # A message that waited out its link is dropped, not answered ten minutes late, even though the gateway takes
-        # its sender's sign-in again by then. The link still works, and its page promises no answer.
+        # A held message whose ten minutes are over is not answered, even though the gateway takes its sender's
+        # sign-in again by then and whether or not the bot has looked at its messages since. The link still works,
+        # and its page promises no answer.
         admitted = len(await turns())
         await links_run_out()
-        assert await teams_message() == "" and len(await turns()) == admitted
         landed = await sign_in_from(bob, gateway, again, "bob")
         assert f"Teams account {bobs} is now you" in landed and "Send Moyai your message again" in landed  # Nothing of the name to see: the ID.
+        assert await teams_message() == "" and len(await turns()) == admitted
         assert await teams_message(bobs, "personal") == "" and len(await turns()) == admitted + 1
         bob.headers["X-CSRF-Token"] = (await bob.get("/api/me")).json()["csrf"]
         assert (await bob.post("/api/logout")).status_code == 200

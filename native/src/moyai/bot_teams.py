@@ -168,7 +168,7 @@ class BotTeams:
                 await db.execute(delete(BotTeamsApp).where(BotTeamsApp.bot_id == bot.id))
                 # Work that came in through the previous connection is not carried over to the next one.
                 await db.execute(update(BotTeamsMessage).where(
-                    BotTeamsMessage.bot_id == bot.id, BotTeamsMessage.status.in_(["received", "admitted", "ready"]),
+                    BotTeamsMessage.bot_id == bot.id, BotTeamsMessage.status.in_(["received", "held", "admitted", "ready"]),
                 ).values(status="failed"))
                 app = None
                 if isinstance(body, BotTeamsConfigure):
@@ -250,8 +250,8 @@ class BotTeams:
     async def gateway_sender(self, row: BotTeamsMessage, message: Message) -> str | None:
         """The gateway account this sender signed in as from the bot's link.
 
-        Anyone else is told once how to sign in, and the answer is None: their message waits for a sign-in from the
-        link for as long as a link lasts, and is dropped if it comes back without one.
+        Anyone else is told once how to sign in, and the answer is None: their message is held for a sign-in from
+        the link until ten minutes after it arrived. Only that sign-in brings it back (release), and only before then.
         """
         identity, sender_id = self.database._identity(), self.sender_id(message)
         until = (datetime.fromisoformat(row.created_at) + timedelta(seconds=FLOW_SECONDS)).isoformat()
@@ -262,10 +262,9 @@ class BotTeams:
             audit = await db.scalar(text(
                 f"SELECT COALESCE(MAX(id),0) FROM {identity._table('identity_audit')} WHERE source_id=:id",
             ), {"id": sender_id})
-        # A message that waited out its link is not answered ten minutes late, however its sender signed in since.
-        if row.next_attempt != until and account and await signed_in(self.database, account):
+        if account and await signed_in(self.database, account):
             return account
-        late = until <= now()  # No link would still work: the message waited one out, or was first read too late for one.
+        late = until <= now()  # The message was first read too late for a link to still work.
         # Everyone in a group chat or channel reads the bot's reply, so the link goes to a personal chat only.
         activity: Any = message.metadata["continuation_activity"]
         told = "Sign in with LiteLLM Gateway first: message me in a personal chat for the link. Sign in within ten minutes and I answer this."
@@ -281,18 +280,20 @@ class BotTeams:
                 db.add(BotTeamsMessage(
                     id=notice, bot_id=row.bot_id, payload=row.payload, status="ready", reply=self.database.security.seal(told),
                 ))
-            # Signing in from the link brings the message back at once. Otherwise it comes back when the link has run out.
             await db.execute(update(BotTeamsMessage).where(BotTeamsMessage.id == row.id, BotTeamsMessage.status == "received").values(
-                {"status": "failed"} if late else {"next_attempt": until},
+                {"status": "failed"} if late else {"status": "held", "next_attempt": until},
             ))
         return None
 
     async def release(self, sender_id: str) -> int:
-        """Bring back now the messages that wait for this sender to sign in. The answer is how many."""
+        """Bring back now the messages held for this sender's sign-in whose wait is not over. The answer is how many."""
         async with self.database.sessions.begin() as db:
-            waiting = [row.id for row in await db.scalars(select(BotTeamsMessage).where(BotTeamsMessage.status == "received"))
-                       if self.sender_id(self.message(row)) == sender_id]
-            await db.execute(update(BotTeamsMessage).where(BotTeamsMessage.id.in_(waiting)).values(next_attempt=""))
+            waiting = [row.id for row in await db.scalars(select(BotTeamsMessage).where(
+                BotTeamsMessage.status == "held", BotTeamsMessage.next_attempt > now(),
+            )) if self.sender_id(self.message(row)) == sender_id]
+            await db.execute(update(BotTeamsMessage).where(
+                BotTeamsMessage.id.in_(waiting), BotTeamsMessage.status == "held",
+            ).values(status="received", next_attempt=""))
         return len(waiting)
 
     async def sender(self, db: AsyncSession, message: Message, account: str | None) -> User:
@@ -432,6 +433,10 @@ class BotTeams:
             await db.execute(delete(BotTeamsMessage).where(
                 BotTeamsMessage.created_at < (datetime.now(UTC) - KEPT).isoformat(),
             ))
+            # A held message whose wait is over is not answered, however its sender signs in after that.
+            await db.execute(update(BotTeamsMessage).where(
+                BotTeamsMessage.status == "held", BotTeamsMessage.next_attempt <= now(),
+            ).values(status="failed"))
             received = list(await db.scalars(select(BotTeamsMessage).where(
                 BotTeamsMessage.status == "received", BotTeamsMessage.next_attempt <= now(),
             ).order_by(BotTeamsMessage.created_at).limit(20)))

@@ -34,9 +34,9 @@ async def receive_update(events, payload: dict, installed: dict) -> bool:
     slack = events.slack
     actor, sender = await slack.actor(installed["team_id"], user)
     if slack.settings.gateway_only() and (deleted or original.get("text") != current.get("text")):
-        # A message that still waits for its sender to sign in is not answered later as it was first sent.
+        # A message that is still held for its sender to sign in is not answered later as it was first sent.
         await source_database(
-            slack.store.execute, "UPDATE coordinator_hooks SET status='done',payload='' WHERE status='pending' AND detail=?",
+            slack.store.execute, "UPDATE coordinator_hooks SET status='done',payload='' WHERE status='held' AND detail=?",
             (f"{sender.id} {stamp}",),
         )
     cast(Any, actor).slack_channel_evidence = (installed["team_id"], channel)

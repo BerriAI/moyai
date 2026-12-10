@@ -176,16 +176,12 @@ class SlackEvents:
         from app.connector_errors import ConnectorError
 
         database, origin = self.slack.runtime.database, message.origin
-        mark = f"{sender.id} {origin['message_ts']}"  # What the inbox keeps a message under while it waits for a sign-in.
         state = (await source_database(
             self.slack.store.rows,
             "SELECT (SELECT COALESCE(MAX(id),0) FROM identity_audit WHERE source_id=?) AS audit,"
-            "(SELECT COUNT(*) FROM coordinator_hooks WHERE status='pending' AND detail LIKE ?) AS waiting,"
-            "(SELECT COUNT(*) FROM coordinator_hooks WHERE status='pending' AND detail=?) AS waited",
-            (sender.id, sender.id + " %", mark),
+            "(SELECT COUNT(*) FROM coordinator_hooks WHERE status='held' AND detail LIKE ?) AS waiting",
+            (sender.id, sender.id + " %"),
         ))[0]
-        if state["waited"]:  # It waited out its link, and is not answered ten minutes late however its sender signed in since.
-            return False
         async with database.sessions() as db:
             account = await database._identity().gateway_account(db, sender.id)
         if account and await signed_in(database, account):
@@ -211,10 +207,13 @@ class SlackEvents:
                 if not refused.rejected:
                     raise  # Slack did not take it, so the inbox brings this message back.
                 return False
-            # The first message of a sender who was shown the link waits in the inbox: signing in from the link
-            # brings it back at once, and otherwise it comes back, to be dropped, when the link has run out.
+            # The first message of a sender who was shown the link is held in the inbox, under who sent it and when,
+            # until ten minutes after it was sent. Signing in from the link before then brings it back at once.
+            # After that it is not answered, however its sender signs in.
             if not state["waiting"]:
-                raise HTTPException(429, mark, headers={"Retry-After": f"{wait:.0f}"})
+                raise HTTPException(429, "This message waits for its sender to sign in.", headers={
+                    "Retry-After": f"{wait:.0f}", "Held-For": f"{sender.id} {origin['message_ts']}",
+                })
         return False
 
     def _eligible_event(self, payload: dict, installed: dict) -> dict | None:

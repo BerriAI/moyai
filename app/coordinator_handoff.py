@@ -47,6 +47,8 @@ class HookInbox:
         conn.execute("DELETE FROM coordinator_hooks WHERE status!='pending' AND created_at<?", (cutoff,))
         pending_cutoff = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
         conn.execute("UPDATE coordinator_hooks SET status='expired',payload='',detail='Event expired after seven days without admission.' WHERE status='pending' AND created_at<?", (pending_cutoff,))
+        # A held event whose wait is over is finished as it stands. Nobody takes one for held from then on.
+        conn.execute("UPDATE coordinator_hooks SET status='done',payload='' WHERE status='held' AND retry_at<=?", (time.time(),))
         if self.security is not None:
             # Explicit product cutovers drain old workers before new encrypted
             # inbox payloads are admitted. Retain read compatibility with old rows.
@@ -175,10 +177,11 @@ class HookInbox:
             await ingress.receive_payload(envelope, self.missing_cloud())
         except HTTPException as exc:
             if exc.status_code >= 500 or exc.status_code == 429:
-                # What a held event waits for is kept, so that it can be brought back as soon as that happens. An
-                # outage on the way leaves it as it is.
-                await database(self.store.execute, 'UPDATE coordinator_hooks SET retry_at=?,detail=COALESCE(?,detail) WHERE id=?',
-                               (time.time() + self.retry_delay(exc), str(exc.detail) if exc.status_code == 429 else None, row['id']))
+                # An event that has to wait for something is held under its name until Retry-After. It is not handled
+                # again meanwhile: only what it waits for brings it back, and only before then.
+                held = (exc.headers or {}).get('Held-For', '')
+                await database(self.store.execute, "UPDATE coordinator_hooks SET retry_at=?,status=?,detail=? WHERE id=? AND status='pending'",
+                               (time.time() + self.retry_delay(exc), 'held' if held else 'pending', held, row['id']))
                 return True
             await database(self.store.execute,
                 "UPDATE coordinator_hooks SET status='rejected',payload='',detail=? WHERE id=?",
