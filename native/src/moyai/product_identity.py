@@ -462,11 +462,16 @@ class ProductIdentityAdapter:
         }
 
     async def gateway_account(self, db: AsyncSession, actor_id: str) -> str | None:
-        """The gateway account a Slack sender signed in as from the bot's link, while the gateway is the only sign-in."""
+        """The gateway account a Slack sender signed in as from the bot's link, while the gateway is the only sign-in.
+
+        An account an earlier gateway made is set aside (one_gateway_in), so a link to one is no link.
+        """
         if not self.settings.gateway_only() or not actor_id.startswith("slack:"):
             return None
+        users = self._table("users")
         return await db.scalar(text(
-            f"SELECT linked_user_id FROM {self._table('users')} WHERE id=:id AND link_method='gateway'",
+            f"SELECT account.id FROM {users} sender JOIN {users} account ON account.id=sender.linked_user_id "
+            "WHERE sender.id=:id AND sender.link_method='gateway' AND account.kind='litellm'",
         ), {"id": actor_id})
 
     async def personal_memory_owner(self, db: AsyncSession, actor_id: str) -> str | None:

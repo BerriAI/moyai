@@ -817,11 +817,21 @@ async def test_a_slack_sender_signs_in_once_from_the_bots_link_and_then_spends_a
     async with browser() as alice, browser() as bob, browser() as admin:
         # The page names the Slack account, and only its button, pressed on this site, starts the sign-in.
         page = await alice.get(link)
-        assert page.status_code == 200 and "Slack UALICE001 (UALICE001)" in page.text and "set-cookie" not in page.headers
+        assert page.status_code == 200 and "the Slack account UALICE001 you in Moyai" in page.text and "set-cookie" not in page.headers
+        # Anyone can choose their name in a chat, so the page shows only what can be seen of it, as one short line,
+        # and always the account's ID: a name of nothing visible, or of characters that reorder a line, changes neither.
+        long = "Al\u200bice\n" + "a" * 90
+        for name, shown in {"\u202e\u200b \n": "UALICE001", long: f"{('Al ice ' + 'a' * 90)[:80]} (UALICE001)"}.items():
+            chosen = await alice.get(gateway_login.chat_link(runtime.database, ALICE, name, 0))
+            assert f"make the Slack account {shown} you in Moyai" in chosen.text
         assert (await alice.post(link, headers={"Origin": "https://elsewhere.example"})).status_code == 403
         landed = await sign_in_from(alice, gateway, link, "alice")
-        assert connected in landed and "Slack UALICE001 (UALICE001)" in landed
+        assert connected in landed and "The Slack account UALICE001 is now you" in landed
         assert (await alice.get("/api/me")).json()["user"]["id"] == ACCOUNT and await person() == ACCOUNT
+        # An account an earlier gateway made is set aside, and with it the Slack account's link to it.
+        for kind, linked in (("earlier_gateway", None), ("litellm", ACCOUNT)):
+            await asyncio.to_thread(store.execute, "UPDATE users SET kind=? WHERE id=?", (kind, ACCOUNT))
+            assert await person() == linked
         audit = "SELECT actor_id,target_id,reason,previous_target_id FROM identity_audit WHERE source_id=? ORDER BY id"
         assert await asyncio.to_thread(store.rows, audit, (ALICE,)) == [
             {"actor_id": ACCOUNT, "target_id": ACCOUNT, "reason": "gateway_sign_in", "previous_target_id": ""},

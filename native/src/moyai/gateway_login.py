@@ -345,12 +345,19 @@ async def signed_in(database: Database, actor_id: str) -> bool:
 def chat_link(database: Database, sender_id: str, name: str, audit: int) -> str:
     """Where a bot sends a chat sender to sign in. Signing in from it makes that sender the gateway account.
 
-    ``name`` tells the person which chat account it is. ``audit`` is the sender's latest identity audit row. The
+    ``name`` is what the sender calls themself there. ``audit`` is the sender's latest identity audit row. The
     link has to be opened within ten minutes, and works until that sender is next tied to an account or untied
     from one: once.
     """
+    platform, account = sender_id.partition(":")[0].title(), sender_id.rpartition(":")[2]
+    # The page tells the person which chat account it is. Anyone can choose their name there, so only what can be
+    # seen of it is shown, as one short line, and always with the account's ID, which is not theirs to choose.
+    seen = " ".join("".join(char if char.isprintable() else " " for char in name).split())[:80]
     return database.settings.public_url.rstrip("/") + "/auth/litellm/chat?" + urlencode({"link": database.security.seal({
-        "chat_link": {"id": sender_id, "name": name, "audit": audit},
+        "chat_link": {
+            "id": sender_id, "audit": audit,
+            "name": f"{platform} account {seen} ({account})" if seen and account not in seen else f"{platform} account {account}",
+        },
     })})
 
 
