@@ -943,8 +943,7 @@ async def test_a_teams_sender_signs_in_once_from_the_bots_link_and_is_then_that_
     channel, sent, *_ = recorded_channel(monkeypatch)
     monkeypatch.setattr(teams, "adapter", lambda app: channel)
     alices, bobs = "ABCDEF33-3333-3333-3333-333333333333", "44444444-4444-4444-4444-444444444444"
-    # The page shows what can be seen of a Teams name, as one line of at most eighty characters, and the directory ID.
-    shown = f"Teams account Alice {'a' * 74} ({alices.lower()})"
+    shown = f"Teams account {alices.lower()}"  # The page names the account by its directory ID, never by the name its sender chose.
     asked = 0
 
     async def teams_message(sender: str | None, kind: str = "personal", **how) -> str:
@@ -1044,7 +1043,7 @@ async def test_a_teams_sender_signs_in_once_from_the_bots_link_and_is_then_that_
         gateway.refuse_token = True
         again = link_in(await teams_message(bobs, name="\u202e \u200b"))
         gateway.refuse_token = False
-        assert f"Teams account {bobs} is now you" in await sign_in_from(bob, gateway, again, "bob")  # Nothing of the name to see: the ID.
+        assert f"<p>The Teams account {bobs} is now you" in await sign_in_from(bob, gateway, again, "bob")  # Whatever their name is.
         assert await teams_message(bobs) == ""
         bob.headers["X-CSRF-Token"] = (await bob.get("/api/me")).json()["csrf"]
         assert (await bob.post("/api/logout")).status_code == 200

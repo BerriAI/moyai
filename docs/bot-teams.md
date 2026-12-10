@@ -50,8 +50,8 @@ does not let a person use the bot.
 With `MOYAI_GATEWAY_LOGIN=true` the sender is matched to a LiteLLM Gateway
 account instead. The first time someone messages a bot in a personal chat, it
 replies with a link to sign in with the gateway. The page behind the link names
-their Teams account; the link has to be opened within ten minutes and works
-once. From then on their Teams messages, to any bot and in any chat, are
+their Teams account by its Microsoft directory ID, not by a display name; the
+link has to be opened within ten minutes and works once. From then on their Teams messages, to any bot and in any chat, are
 messages from that gateway account, until they sign out of Moyai or the gateway
 ends their sign-in. In a group chat or channel the bot does not post the link,
 because everyone there would see it: it asks the sender to message it in a
