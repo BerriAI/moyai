@@ -48,12 +48,12 @@ class SelectedConnection:
     def optional_mcp(self) -> bool:
         """Static-token MCP leaves own their listing/call connection contexts.
 
-        The hosted registry contains only Harness capabilities with that contract.
+        The hosted registry contains only Harness capabilities with that contract. A GitLab sign-in is optional
+        too: not every GitLab has its tool server on, and a chat goes on without it.
         """
-        return (
-            (self.grant.kind == "mcp" or self.grant.kind in HOSTED_MCP_SERVICES)
-            and self.policy.product is None
-            and not self.policy.oauth
+        return self.policy.product is None and (
+            self.grant.kind == "gitlab" if self.policy.oauth
+            else self.grant.kind == "mcp" or self.grant.kind in HOSTED_MCP_SERVICES
         )
 
     @property

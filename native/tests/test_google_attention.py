@@ -32,6 +32,7 @@ from moyai.automations.product_automation_context_models import (
 )
 from moyai.automations.product_automation_models import ProductAutomationBinding as Binding
 from moyai.automations.product_automations import Mutation, Save, native_schedule_id
+from moyai.bot_contracts import BotConnectionAdd, BotCreate
 from moyai.connection_policy import ConnectionPolicy
 from moyai.contracts import RunScope
 from moyai.dot_discovery_agent import DiscoveryBounds
@@ -209,6 +210,9 @@ async def test_gitlab_sign_in_is_for_the_persons_chats_and_automations_and_never
     monkeypatch.setattr(personal_oauth, "exchange", AsyncMock(side_effect=ConnectorError("GitLab is away.", retryable=True)))
     with pytest.raises(ConnectorError):
         await personal_oauth.credentials(database, RunScope("session", "turn", ctx.product.user_id, "model", [grant]), grant)
+    with pytest.raises(HTTPException, match="not for a bot"):  # Whoever configures the bot.
+        bot = (await database.bots.create(ctx.product.actor, BotCreate(request_key="helper", name="Helper"))).bot
+        await database.bot_resources.add(ctx.product.actor, bot.id, BotConnectionAdd(revision=bot.revision, connection_id=row.id, connection_revision=row.revision, acknowledge_access=True))
     # Once the deployment's application or GitLab address is another one, Settings asks for a new sign-in.
     monkeypatch.setattr(personal_oauth, "client_identity", AsyncMock(return_value="another-application"))
     assert (await inventory(ctx, "gitlab")).items() >= {"connected": False, "reconnect_required": True}.items()

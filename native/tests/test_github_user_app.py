@@ -1,7 +1,7 @@
 """Protocol tests for both deployment-owned personal GitHub registrations."""
 
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -141,3 +141,7 @@ async def test_built_in_agent_gets_gitlabs_own_tools_with_the_persons_sign_in_an
     await Agent(model, capabilities=[connection_tools(service.security)]).run("Hello", deps=scope)
     assert seen[0] == ("https://gitlab.example.com/api/v4/mcp", "the-persons-own-token", ())  # The person's GitLab, with their token.
     assert [tool.name for tool in model.last_model_request_parameters.function_tools] == ["gitlab_own-sign_get_merge_request", "search_tools"]
+    # A GitLab whose tool server is off or away does not stop the chat, which is told that this connection is unavailable.
+    monkeypatch.setattr("moyai.personal_oauth_tools.remote_mcp_toolset", Mock(side_effect=TimeoutError))
+    await Agent(model, capabilities=[connection_tools(service.security)]).run("Hello", deps=scope)
+    assert [tool.name for tool in model.last_model_request_parameters.function_tools] == ["gitlab_own-sign_connection_unavailable"]

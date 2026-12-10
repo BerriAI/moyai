@@ -215,8 +215,10 @@ act as that person.
 - When the sign-in cannot be used (it expired, or the workspace turned GitHub off), git
   and gh show the reason, such as "Reconnect it in Settings", and reach nothing on
   github.com until it is fixed or the connection is taken off the chat.
-- It is used in a chat the person is in and in a run of their own automation. "Use
-  proactively" is Dot's switch and does not change this.
+- It is used in a chat the person is in and in a run of their own automation, with "Use
+  proactively" on or off: that switch is Dot's. Flipping it is still a change to the
+  connection, like a reconnect: a run in flight stops, and a chat that has a computer asks
+  for a new conversation.
 - The token is added by the broker for each request and does not enter the computer.
 
 A GitLab sign-in works the same way for git, with these differences:

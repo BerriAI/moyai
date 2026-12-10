@@ -14,7 +14,7 @@ from pydantic_ai_harness.github import GitHub
 from .connection_catalog import ConnectionDefinitionChanged
 from .connection_policy import read_only_tool
 from .contracts import Grant, RunScope
-from .mcp_remote import RemoteMCPConfig, remote_mcp_toolset
+from .mcp_remote import RemoteMCPConfig, remote_discovery_failure, remote_mcp_toolset
 
 if TYPE_CHECKING:
     from .product_connections import ProductConnections
@@ -52,7 +52,9 @@ class PersonalOAuthToolset(AbstractToolset[RunScope]):
             return {name: replace(tool, toolset=self) for name, tool in tools.items()}
         except PermissionError:
             raise
-        except Exception:  # noqa: BLE001 - provider exceptions may contain credentials
+        except Exception as error:  # Provider exceptions may contain credentials.
+            if self.grant.kind == "gitlab" and remote_discovery_failure(error):
+                raise  # The optional wrapper turns this into "unavailable" and shows the chat nothing of the error.
             raise ToolFailed("Could not load this personal connection. Reconnect it in Settings if access expired.") from None
 
     async def call_tool(
