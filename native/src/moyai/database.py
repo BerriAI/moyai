@@ -46,6 +46,7 @@ from .models import (
     ComputerOperation,
     Connection,
     Event,
+    Harness,
     LoginAttempt,
     Message,
     ProductTurnAuthority,
@@ -505,7 +506,7 @@ class Database:
     async def admit_automation(
         self, db: AsyncSession, *, grant: ProductGrant, title: str, prompt: str,
         model: str, request_key: str, connections: list[str] | None = None, session_id: str | None = None,
-        visibility: Literal["private", "shared"] = "shared",
+        visibility: Literal["private", "shared"] = "shared", harness: Harness | None = None,
     ) -> tuple[Session, Turn]:
         """Admit using the original owner grant in the caller's occurrence transaction.
 
@@ -535,7 +536,7 @@ class Database:
                 session = await self.automation_session(db, actor.id, session_id, visibility=visibility)
             else:
                 session = await self.create_session(actor, NewSession(
-                    title=title, model=model, visibility=visibility,
+                    title=title, model=model, visibility=visibility, harness=harness,
                 ), db=db)
                 session.surface = "automation"
             turn = await self.admission.submit(actor, session.id, NewMessage(

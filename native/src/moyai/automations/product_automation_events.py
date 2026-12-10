@@ -807,7 +807,7 @@ class ProductAutomationEvents:
                 db, grant=grant, title=f"Automation · {definition.name}", prompt=prompt,
                 model=service.model(definition),
                 request_key="automation-" + hashlib.sha256(occurrence.encode()).hexdigest(),
-                connections=connections, session_id=definition.session_id,
+                connections=connections, session_id=definition.session_id, harness=definition.cli,
             )
             if service.workspace is not None:
                 await service.workspace.bind_automation_turn(db, session, turn, workspace)

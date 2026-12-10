@@ -98,7 +98,8 @@ async def locked_scope(
     assert session is not None
     if (
         turn.status != session.status or session.visibility != scope.visibility
-        or session.surface != scope.surface
+        # A scheduled run that continues a web chat is marked as automated. The chat itself stays a web chat.
+        or (session.surface != scope.surface and (scope.surface, session.surface) != ("automation", "web"))
         or (bot is None and await requester_lost_access(db, session, turn))
     ):
         raise PermissionError("The workspace authority changed.")

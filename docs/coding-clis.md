@@ -7,17 +7,18 @@ model.
 
 The choice is saved on the session (`moyai_sessions.harness`) and does not change
 afterwards, so a later message sent with another model stays on the same CLI.
-Sessions created without `harness`, such as those from Slack, automations or the
-API, run the built-in agent. `GET /api/me` lists the available CLIs in `harnesses`.
+Sessions created without `harness`, such as those from Slack or the API, run the
+built-in agent. An automation can choose a CLI for the chats it starts (see
+[Automations](#automations)). `GET /api/me` lists the available CLIs in `harnesses`.
 The list is empty unless computers run on Modal. With an empty list no Agent select
 is shown, and creating a CLI session returns 422.
 
 ## How a turn runs
 
 The CLI runs inside the chat's computer, so its shell, file edits, planning and
-conversation history are the CLI's own. Moyai adds no tools to it; MCP servers come
-from the person's LiteLLM gateway connection (see [MCP servers](#mcp-servers)), and
-the CLI's own `git` and `gh` reach the repositories of the workspace's GitHub and
+conversation history are the CLI's own. Its MCP servers are the person's LiteLLM
+gateway connection and Moyai's own automation tools (see [MCP servers](#mcp-servers)),
+and the CLI's own `git` and `gh` reach the repositories of the workspace's GitHub and
 GitLab connections (see [Repositories](#repositories)).
 
 1. The worker activity `moyai_harness_turn_v1` (`native/src/moyai/harness_turn.py`)
@@ -140,6 +141,32 @@ when the model looks it up.
   GitLab connections reach the CLI through `git` instead (see
   [Repositories](#repositories)); its Slack connection does not reach the CLI.
 
+### Moyai's automation tools
+
+The CLI also gets one MCP server named `moyai`, on the same relay. It carries the
+automation tools the built-in agent has (`automation_list`, `automation_create`,
+`automation_pause` and the rest), with the same names and descriptions, so a person
+can ask a CLI chat to schedule something and the result is on the Automations page.
+The worker answers these requests itself (`native/src/moyai/harness_mcp.py`), as the
+turn's requester, with the checks the tools make for the built-in agent. They are not
+forwarded to a gateway, and the computer gets no credential for them.
+
+- A change is recorded with the same receipt as the built-in agent's tool call. While
+  one has an unknown outcome, further automation changes in that turn are refused. It is
+  closed by the time the chat's next turn starts.
+- As for the built-in agent, the tools answer only a person signed in as themselves:
+  through LiteLLM Gateway, or with Google, Okta or Cloudflare Access from an allowed email
+  domain. The shared workspace password is not enough.
+- `automation_webhook_setup` is not offered. It takes a credential request, which only
+  the built-in agent can make.
+- A message the person sends mid-turn does not hold a call back until the CLI has taken
+  it, as with the CLI's other tools.
+- The server is left out where the workspace has automations switched off, and in a
+  bot's chat.
+- A CLI on a computer started before this server existed knows it as `litellm_moyai`.
+- The tool definitions add about 17 KB to each model request Codex makes and about
+  28 KB to each one OpenCode makes. Claude Code loads a tool when the model looks it up.
+
 ## Repositories
 
 A chat that has the workspace's GitHub or GitLab connection selected can use the CLI's
@@ -238,6 +265,32 @@ seconds after the chat shows the turn as stopped. The next message continues the
 conversation, which records that the turn was interrupted. A runner waits for the previous
 turn's CLI to exit before it starts its own, for up to 30 seconds if that CLI was left
 behind by a worker that was lost.
+
+## Automations
+
+An automation that starts a new chat for each run can run on a coding CLI. The
+automation editor shows an Agent field next to the model, saved as `cli` in the
+automation's definition. Each run's chat is then created on that CLI, and the run is a
+CLI turn like any other. The automation service keeps the schedule, the event triggers,
+the hourly limit and the run history. Nothing is scheduled inside the CLI.
+
+- An automation that continues an existing chat has no Agent field. Its runs use the
+  agent that chat was created with.
+- Bot schedules and attention checks always run the built-in agent, and a definition
+  that gives them a CLI is refused.
+- Saving a definition with a CLI returns 422 unless computers run on Modal.
+- Changing the CLI is an edit like any other, so the automation must be enabled again.
+- A run reaches the automation tools through the `moyai` MCP server. As with the
+  built-in agent, a run a schedule started can read and change only its own automation,
+  and only what the owner allowed under self-management.
+- An automation created from a CLI chat runs on that chat's CLI. By default it
+  continues the chat. One that starts a new chat for each run gets the chat's CLI as
+  its `cli`, unless the request names another CLI. An edit made in any chat keeps the
+  saved `cli` unless it names another. To give the automation the built-in agent,
+  change the Agent field on the Automations page.
+- Accounts chosen for an automation reach a CLI run as they reach any CLI chat: a
+  GitHub or GitLab connection through `git` (see [Repositories](#repositories)), and
+  the others Moyai holds itself, such as Slack, not at all.
 
 ## Cost
 

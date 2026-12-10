@@ -168,6 +168,11 @@ class Definition(BaseModel):
                                 description='Reusable project environment id from automation_environments. Each run pins its active validated build. auto matches the repository, or the workspace default when no repository is set; none uses base tools.')
     plugins: list[Literal['linear', 'github', 'gitlab', 'slack', 'notion']] = Field(default_factory=list, max_length=5)
     model: str = Field(default='', max_length=120)
+    # Left out of a saved definition when unset, so a release without this field can still read it.
+    cli: Literal['codex', 'claude_code', 'opencode'] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+        description='Coding CLI that runs each new-chat run in place of the built-in agent. Existing-chat runs use that chat’s own agent. Left out of a chat tool call, an edit keeps the saved choice and a new automation gets the chat’s own CLI, if it has one.',
+    )
     # Missing on old saved definitions: preserve their original runtime.
     harness: str = Field(default='hermes', min_length=1, max_length=80)
     mode: Literal['modal', 'demo'] = 'modal'
@@ -198,7 +203,7 @@ class Definition(BaseModel):
     def distinct_triggers(self):
         if self.bot_id is not None and (
             self.kind != 'task' or self.visibility != 'private'
-            or self.session_id or self.connection_ids or self.plugins or self.model
+            or self.session_id or self.connection_ids or self.plugins or self.model or self.cli
             or self.repo_url or self.github_repository_id or self.gitlab_project_id
             or self.environment_id != 'none' or self.mode != 'modal'
             or self.self_management.allowed() or any(trigger.event for trigger in self.triggers)
@@ -222,7 +227,7 @@ class Definition(BaseModel):
             raise ValueError('Private automations require exact connection_ids or the selected chat’s accounts.')
         if self.kind == 'attention' and (
             self.visibility != 'private' or any(t.event for t in self.triggers)
-            or self.repo_url or self.environment_id != 'none' or self.plugins
+            or self.repo_url or self.environment_id != 'none' or self.plugins or self.cli
             or self.self_management.allowed()
         ):
             raise ValueError('Attention checks require a private Dot chat, calendar schedules, no project, environment_id="none", and no self-management.')
