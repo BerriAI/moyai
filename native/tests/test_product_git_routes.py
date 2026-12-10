@@ -36,8 +36,6 @@ from moyai.product_inference_routes import turn_key
 from moyai.security import Security
 
 PRIVATE = {"org/repo", "org/secret", "group/subgroup/project-7"}
-MINE = "this chat pushes only to branches named moyai/session/..."
-OPTIONS = "this chat's pushes take only the merge_request.create, .draft, .target and .title options"
 OVER = "This execution has been stopped or superseded."
 # What GitHub's GraphQL answers here, whatever was asked: the repository, with no pull request yet, and a new one.
 GRAPHQL = {"data": {
@@ -275,12 +273,11 @@ async def test_cli_clones_and_pushes_with_the_chats_connection_and_the_computer_
     pushed = await computer.git("push", "-q", "origin", "HEAD:refs/heads/moyai/session/a-fix", cwd="repo")
     assert not pushed.returncode, pushed.stderr
     assert host.credential() == "x-access-token:write-code-write-pulls-1"
-    # Anything but this chat's own branches is refused in words git shows, another chat's branch included.
-    for refs in (["HEAD:main"], ["HEAD:refs/heads/moyai/session/ok", "HEAD:refs/tags/v1"], [":main"], ["--force", "HEAD:moyai/other/work"]):
-        refused = await computer.git("push", "origin", *refs, cwd="repo")
-        assert refused.returncode and MINE in refused.stderr and "[remote rejected]" in refused.stderr, refused.stderr
+    # Where a push may write is the host's to decide: main, a tag and another chat's branch go to it as they are.
+    for refs in (["HEAD:main", "HEAD:refs/tags/v1"], ["--force", "HEAD:moyai/other/work"]):
+        assert not (await computer.git("push", "-q", "origin", *refs, cwd="repo")).returncode
     assert await host.git("org/repo", "for-each-ref", "--format=%(refname) %(subject)") == (
-        "refs/heads/main First\nrefs/heads/moyai/other/work First\nrefs/heads/moyai/session/a-fix A fix\n"
+        "refs/heads/main A fix\nrefs/heads/moyai/other/work A fix\nrefs/heads/moyai/session/a-fix A fix\nrefs/tags/v1 A fix\n"
     )
     # The checkout names GitHub, which is how gh knows it. No token and no key is in the computer or in what the
     # runner wrote, and the turn's key never reaches the host.
@@ -298,12 +295,7 @@ async def test_cli_clones_and_pushes_with_the_chats_connection_and_the_computer_
     assert await product_git_routes.access(rig.connections, twice, "github", "", "org/repo", writing=False) == ("org/repo", {})
 
 
-def update(ref: str, able: str = "") -> bytes:
-    return product_git_routes.pkt(f"{'0' * 40} {'1' * 40} {ref}{able}\n".encode())
-
-
-async def test_only_what_git_asks_of_a_host_and_a_push_that_can_be_read_are_sent_on(rig: SimpleNamespace) -> None:
-    allowed, push = update("refs/heads/moyai/session/a-fix") + b"0000", "/git/github/org/repo.git/git-receive-pack"
+async def test_only_what_git_asks_of_a_host_is_sent_on(rig: SimpleNamespace) -> None:
     async with rig.broker() as cli:
         for method, path in (
             ("POST", "github/org/repo.git/HEAD"), ("GET", "github/org/%2e%2e/info/refs"), ("GET", "github/repo.git/info/refs"),
@@ -312,28 +304,13 @@ async def test_only_what_git_asks_of_a_host_and_a_push_that_can_be_read_are_sent
             ("GET", "github/org/repo.git/git-receive-pack"), ("POST", "github/org/repo.git/info/refs?service=git-receive-pack"),
         ):
             assert (await cli.request(method, "/git/" + path)).status_code == 403, path
-        for status, body, encoding in (
-            # A signed push names its refs elsewhere; a compressed body; a length git's own reader would not take.
-            (400, b"000epush-cert\n0000", ""), (400, allowed, "deflate"), (400, b"+" + allowed[1:], ""),
-            # A list that ends where a looser reader would say it does, one that never ends, one longer than any push.
-            (400, allowed[:-4] + b"+000" + update("refs/heads/main") + b"0000", ""), (400, allowed[:-4], ""),
-            (400, allowed[:-4] * 20_000 + b"0000", ""),
-            # A push that could not be shown a refusal per ref is refused whole, as is a name that only looks like this chat's.
-            (403, update("refs/heads/main") + b"0000", ""), (403, update("refs/heads/moyai/session/../../main") + b"0000", ""),
-            (403, update("moyai/session/a-fix") + b"0000", ""),
-            # The host takes "this push sends options" from any update, so an option after a later one is read too.
-            (403, update("refs/heads/moyai/session/a") + update("refs/heads/moyai/session/b", "\0push-options") + b"0000"
-             + product_git_routes.pkt(b"ci.skip") + b"0000", ""),
-        ):
-            refused = await cli.post(push, content=body, headers={"content-encoding": encoding} if encoding else {})
-            assert refused.status_code == status, body[:80]
         assert not rig.host.seen
-        # The same push, said plainly, is sent on, with nothing in its address but what git puts there.
-        await cli.post(push + "?private_token=other", content=allowed)
+        # A push is sent on with nothing in its address but what git puts there.
+        await cli.post("/git/github/org/repo.git/git-receive-pack?private_token=other", content=b"0000")
     assert [call for call, _ in rig.host.seen] == ["POST /org/repo.git/git-receive-pack"]
 
 
-async def test_gitlab_project_is_pushed_with_its_connections_token_and_a_push_asks_only_for_a_merge_request(
+async def test_gitlab_project_is_pushed_with_its_connections_token_and_the_push_options_git_was_given(
     rig: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     computer, host, guarded, transport = rig.computer, rig.host, list[Any](), product_git_routes.GitLabTransport
@@ -344,18 +321,13 @@ async def test_gitlab_project_is_pushed_with_its_connections_token_and_a_push_as
     rig.start_turn(grants=[replace(grant, policy=grant.policy | elsewhere) for grant in rig.grants if grant.kind == "gitlab"])
     assert not (await computer.git("clone", "-q", rig.gitlab + "/group/subgroup/project-7.git", "project")).returncode
     await computer.commit("project", "A fix")
-    push = ["push", "origin", "HEAD:refs/heads/moyai/session/a-fix", "-o", "merge_request.create"]
-    opened = await computer.git(*push, "-o", "merge_request.title=A fix", cwd="project")
+    # Any branch and any push option: GitLab decides what the connection's token may do with them.
+    opened = await computer.git("push", "origin", "HEAD:main", "-o", "merge_request.create", "-o", "ci.skip", cwd="project")
     assert not opened.returncode, opened.stderr
     received = host.root / "group/subgroup/project-7.git" / "options"
-    assert received.read_text() == "GIT_PUSH_OPTION_0=merge_request.create\nGIT_PUSH_OPTION_1=merge_request.title=A fix\n"
+    assert received.read_text() == "GIT_PUSH_OPTION_0=merge_request.create\nGIT_PUSH_OPTION_1=ci.skip\n"
     assert {host.credential(request) for request in range(len(host.seen))} == {"oauth2:synthetic-token"}
     assert guarded and all(options == {"allow_loopback_http": True} for options in guarded)
-    received.unlink()
-    await computer.commit("project", "More")
-    for option in ("merge_request.merge_when_pipeline_succeeds", "ci.skip"):
-        refused = await computer.git(*push, "-o", option, cwd="project")
-        assert refused.returncode and OPTIONS in refused.stderr and not received.exists(), refused.stderr
     # The selected project was renamed, and its old path may now be another project the token also reaches.
     host.project = "group/renamed"
     del host.seen[:]
@@ -405,11 +377,9 @@ async def test_persons_own_github_sign_in_acts_as_them_with_no_limit_added_here(
     assert not (await computer.git("push", "-q", "origin", "HEAD:main", cwd="secret")).returncode
     assert host.credential() == "x-access-token:the-persons-own-token" and not computer.holds("the-persons-own-token")
     async with rig.broker() as cli:
-        # A merge is theirs to make, with their own token and none made by the App. A push to GitLab keeps the workspace's rule.
+        # A merge is theirs to make, with their own token and none made by the App.
         assert (await cli.put("/github/repos/org/secret/pulls/7/merge")).status_code == 200
         assert host.asked == [("PUT /repos/org/secret/pulls/7/merge", "Bearer the-persons-own-token", b"")] and not host.minted
-        push = "/git/gitlab/group/subgroup/project-7.git/git-receive-pack"
-        assert (await cli.post(push, content=update("refs/heads/main") + b"0000")).status_code == 403
         # GitHub turned their token down: they are told to reconnect it, not that nothing is selected.
         host.revoked = {"Bearer the-persons-own-token", "Basic " + base64.b64encode(b"x-access-token:the-persons-own-token").decode()}
         said = [(await computer.git("ls-remote", "origin", cwd="secret")).stderr, (await cli.get("/github/repos/org/secret/pulls")).text]
@@ -461,48 +431,36 @@ async def test_gh_in_a_checkout_knows_its_repository_and_opens_a_pull_request_wi
     opened = await computer.run("gh", "pr", "create", "--title", "A fix", "--body", "Fixes it.", cwd="repo")
     assert (opened.returncode, opened.stdout) == (0, "https://github.com/org/repo/pull/7\n"), opened.stderr
     call, credential, sent = host.asked[-1]
-    assert (call, credential) == ("POST /graphql", "Bearer read-code-write-pulls-1") and b"createPullRequest" in sent
+    assert (call, credential) == ("POST /graphql", "Bearer write-code-write-pulls-1") and b"createPullRequest" in sent
     assert json.loads(sent)["variables"]["input"]["headRefName"] == "moyai/session/a-fix" and not computer.holds("pulls-1")
     reviewed = await computer.run("gh", "api", "repos/org/repo/pulls/7/reviews", "-f", "event=APPROVE", cwd="repo")
-    assert reviewed.returncode and "A chat does not review or merge pull requests." in reviewed.stdout + reviewed.stderr
+    assert not reviewed.returncode and host.asked[-1][0] == "POST /repos/org/repo/pulls/7/reviews", reviewed.stderr
 
 
-async def test_github_api_gets_a_token_for_the_chats_repositories_that_cannot_push_review_or_merge(rig: SimpleNamespace) -> None:
+async def test_github_api_gets_a_token_for_code_and_pull_requests_in_the_chats_repositories(rig: SimpleNamespace) -> None:
     host, review = rig.host, "mutation { addPullRequestReview { clientMutationId } }"
     async with rig.broker() as cli:
         opened = await cli.post("/github/repos/org/repo/pulls?a=1&a=2", json={"title": "A fix"}, headers={"x-other": "1"})
         # GitHub is sent the document that was checked, not another reading of the same bytes.
         twice = b'{"query": "%s", "query": "query { viewer { login } }"}' % review.encode()
         assert (await cli.post("/github/graphql?query=mutation%7BaddPullRequestReview%7D", content=twice)).status_code == 200
-        for method, path, document in (
-            ("POST", "repos/org/repo/pulls/7/reviews", ""), ("PUT", "repos/org/repo/pulls/7/reviews/1/events", ""),
-            ("POST", "repos/org/repo/PULLS/7/Reviews", ""), ("POST", "repos/org/repo/pulls/7/review%2573", ""),
-            ("POST", "repos/org/repo/pulls/7/../7/reviews", ""), ("POST", "repos/org/repo/pulls/7/%2e/reviews", ""),
-            # However the address spells GraphQL, it is the document that is checked.
-            ("POST", "graphql", review), ("POST", "GRAPHQL", review), ("POST", "graphql%3F", review), ("POST", "graphql", [review]),
-            ("POST", "graphql", "mutation { resolveReviewThread(input: {}) { clientMutationId } }"),
-            # Nothing a chat does merges: GitHub's token would refuse these, and so does the broker.
-            ("PUT", "repos/org/repo/pulls/7/merge", ""), ("PUT", "repos/org/repo/pulls/7/update-branch", ""),
-            ("POST", "repos/org/repo/merges", ""), ("POST", "graphql", "mutation { mergePullRequest(input: {}) { clientMutationId } }"),
-            ("POST", "graphql", "mutation { enablePullRequestAutoMerge(input: {}) { clientMutationId } }"),
-            ("POST", "graphql", "mutation { enqueuePullRequest(input: {}) { clientMutationId } }"),
-            ("POST", "graphql", "mutation { updatePullRequestBranch(input: {}) { clientMutationId } }"),
-            ("POST", "graphql", "mutation { mergeBranch(input: {}) { clientMutationId } }"),
-        ):
-            # What is checked is the document itself, however its text is written down.
-            content = json.dumps({"query": document}).replace("Review", "\\u0052eview") if document else ""
-            assert (await cli.request(method, "/github/" + path, content=content)).status_code in (400, 403), (path, document)
-        # Reading reviews is a question, not a review.
-        assert (await cli.get("/github/repos/org/repo/pulls/7/reviews")).status_code == 200
+        # A review and a merge go on to GitHub, which decides: nothing here refuses them.
+        assert (await cli.post("/github/graphql", json={"query": review})).status_code == 200
+        assert (await cli.put("/github/repos/org/repo/pulls/7/merge")).status_code == 200
+        # An address GitHub could read another way, or a request that is not a GraphQL document, goes nowhere.
+        for path, content in (("repos/org/repo/pulls/7/%2e/reviews", ""), ("graphql%3F", "{}"), ("graphql", '{"query": []}')):
+            assert (await cli.post("/github/" + path, content=content)).status_code in (400, 403), path
+        # A connection that may open pull requests and not push gets a token that changes no code, so GitHub refuses a merge.
+        narrow = {"allowed_tools": ["checkout", "pull_request_read", "open_pull_request"]}
+        rig.turn.own.extend(replace(grant, policy=grant.policy | narrow) for grant in rig.grants)
+        assert (await cli.put("/github/repos/org/repo/pulls/7/merge")).status_code == 200
     assert (opened.status_code, opened.json()) == (200, {"html_url": "https://github.com/org/repo/pull/7"})
     # Of what the CLI sent, only what GitHub's API reads goes on, and what GitHub says about the token does not come back.
     assert not any("x-other" in sent or rig.request["key"] in "".join(sent.values()) for sent in host.sent)
     assert opened.headers["content-type"] == "application/json" and "x-oauth-scopes" not in opened.headers
     assert [(call, credential) for call, credential, _ in host.asked] == [
-        ("POST /repos/org/repo/pulls?a=1&a=2", "Bearer read-code-write-pulls-1"), ("POST /graphql", "Bearer read-code-read-pulls-1"),
-        ("GET /repos/org/repo/pulls/7/reviews", "Bearer read-code-read-pulls-1"),
+        ("POST /repos/org/repo/pulls?a=1&a=2", "Bearer write-code-write-pulls-1"), ("POST /graphql", "Bearer read-code-read-pulls-1"),
+        ("POST /graphql", "Bearer write-code-write-pulls-1"), ("PUT /repos/org/repo/pulls/7/merge", "Bearer write-code-write-pulls-1"),
+        ("PUT /repos/org/repo/pulls/7/merge", "Bearer read-code-write-pulls-1"),
     ] and host.asked[1][2] == b'{"query": "query { viewer { login } }"}'
-    # Each token is for the chat's own repositories, and reads code at most: pushes stay with the git route.
-    assert host.minted == [
-        {"repository_ids": [1], "permissions": {"contents": "read", "pull_requests": level}} for level in ("write", "read", "read")
-    ]
+    assert [asked["repository_ids"] for asked in host.minted] == 5 * [[1]]
