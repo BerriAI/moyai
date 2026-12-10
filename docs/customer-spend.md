@@ -13,8 +13,14 @@ can choose **Shared chat ownership** under **Spend attribution and tool access**
 The setting applies to new messages. Existing billing-only settings retain their
 original behavior until an admin selects and saves shared chat ownership. An
 unconfigured workspace bills ordinary chats to the sender and bots to the bot
-creator. Bot and Slack billing follows the selected mode. Bot resources,
-Slack account permissions and scheduled bot work retain their existing policies.
+creator. Bot and Slack billing follows the selected mode. Where people sign in
+through LiteLLM Gateway, whoever started a thread or a shared chat pays for
+another person's message, and in a shared chat lends them tools, only while
+Moyai holds a gateway sign-in of theirs that the gateway still renews; otherwise
+each new message is its sender's. A bot's creator likewise stops paying for
+other people's messages while the gateway refuses to renew their sign-in. Bot
+resources, Slack account permissions and scheduled bot work retain their
+existing policies.
 
 In shared web chats (including invite-only chats), participants see the results
 of tools used in the conversation. Eligible connections include workspace

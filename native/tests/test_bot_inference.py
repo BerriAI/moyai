@@ -78,13 +78,13 @@ async def shared_bot(ctx, *, connected=False):
 
 
 @pytest.mark.parametrize("child", [False, True])
-@pytest.mark.parametrize("sender_pays", [False, True])
-async def test_inference_uses_workspace_payer_and_preserves_shared_sender(inference, child, sender_pays):
-    ctx = inference
+@pytest.mark.parametrize("setting", [None, "message_sender", "session_creator"])
+async def test_inference_uses_workspace_payer_and_preserves_shared_sender(inference, child, setting):
+    ctx, sender_pays = inference, setting == "message_sender"
     ctx.service.settings.moyai_customer_org_alias = "moyai"
-    if sender_pays:
+    if setting:  # The creator pays by default and by setting, whether or not anyone signs in through a gateway.
         async with ctx.product.database.sessions.begin() as db:
-            await change_policy(db, BillingPolicyEdit(mode="message_sender", revision=0), ctx.product.actor)
+            await change_policy(db, BillingPolicyEdit(mode=setting, revision=0), ctx.product.actor)
     member, _ = await shared_bot(ctx)
     if sender_pays:
         async with ctx.product.database.sessions.begin() as db:
