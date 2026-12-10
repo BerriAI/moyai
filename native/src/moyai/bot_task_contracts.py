@@ -22,7 +22,7 @@ class BotTaskBoardView(BotOutput):
     can_share: bool
     can_open_bot: bool
     organization_available: bool
-    assignee_lookup: Literal["email", "username"] = "username"
+    assignee_lookup: Literal["email", "gateway_user_id", "username"] = "username"
 
 
 class BotTaskBoards(BotOutput):

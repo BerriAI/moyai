@@ -89,11 +89,14 @@ async def sharing(runtime: Runtime, db: AsyncSession, chat: Session, actor: User
                              .order_by(User.display_name, User.id))).all()
     for user, member in rows:
         members.append(ChatMember.model_validate({**person(user), "role": member.role, "revision": member.revision}))
-    profiles = await runtime.product_identity.account_profiles(db, [m.id for m in members])
+    identity = runtime.product_identity
+    profiles = await identity.account_profiles(db, [m.id for m in members])
     for member in members:
         profile = profiles.get(member.id)
-        if profile:
-            member.name, member.username = profile.name, profile.email or member.id
+        # Under a name goes what the search below finds that person by: their locator, else their account ID, which
+        # it takes too except where only gateway accounts are found. Anyone else has nothing to be found by.
+        by_id = "" if identity.settings.gateway_only() else member.id
+        member.name, member.username = (profile.name, profile.locator or by_id) if profile else (member.name, "")
     return ChatSharing(members=members, role=next(m.role for m in members if m.id == actor.id))
 
 
@@ -120,11 +123,10 @@ def routes(runtime: Runtime, actor) -> APIRouter:
                 return []
             identity = runtime.product_identity
             match = User.id == query
-            if "@" in query:
-                recipient = await identity.individual_recipient(db, email=query)
-                if recipient is not None:
-                    match |= User.id == recipient.id
-            else:
+            recipient = await identity.individual_recipient(db, email=query)
+            if recipient is not None:
+                match |= User.id == recipient.id
+            if "@" not in query:
                 directory = table("users", column("id"), column("name"), schema=identity.schema)
                 match |= User.id.in_(select(directory.c.id).where(directory.c.name.icontains(query, autoescape=True)))
             only = [User.id.startswith("litellm:")] if identity.settings.gateway_only() else []
@@ -139,7 +141,7 @@ def routes(runtime: Runtime, actor) -> APIRouter:
                 if profile is None:
                     continue
                 result.append(ChatCandidate(id=candidate.id, name=profile.name if profile else candidate.display_name,
-                    username=(profile.email or candidate.id) if profile else candidate.username, revision=revision or 0))
+                    username=(profile.locator or candidate.id) if profile else candidate.username, revision=revision or 0))
             return result
 
     @router.put("/api/sessions/{session_id}/sharing", operation_id="setChatMember")

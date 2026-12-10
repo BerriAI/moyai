@@ -4351,7 +4351,7 @@ export type BotSharing = {
     /**
      * Member Lookup
      */
-    member_lookup: 'email' | 'username';
+    member_lookup: 'email' | 'gateway_user_id' | 'username';
     /**
      * Members
      */
@@ -4692,7 +4692,7 @@ export type BotTaskBoardView = {
     /**
      * Assignee Lookup
      */
-    assignee_lookup: 'email' | 'username';
+    assignee_lookup: 'email' | 'gateway_user_id' | 'username';
     /**
      * Bot Id
      */

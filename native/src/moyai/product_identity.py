@@ -59,7 +59,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
 from fastapi import HTTPException, Request
 from itsdangerous import BadSignature, SignatureExpired
@@ -88,8 +88,7 @@ class ProductGrant:
 @dataclass(frozen=True)
 class ProductAccountProfile:
     name: str
-    email: str
-    locator: str  # What finds this account when sharing: its email, or its LiteLLM Gateway user ID.
+    locator: str  # What the lookup takes for this account here (ProductIdentityAdapter.locator), or "".
 
 
 class _GrantedUser(Protocol):
@@ -403,6 +402,21 @@ class ProductIdentityAdapter:
             raise HTTPException(401, "Product authority changed; fresh authorization is required.")
         return principal
 
+    @property
+    def locator(self) -> tuple[Literal["email", "gateway_user_id"], str, str]:
+        """What finds a person when sharing: what a screen calls it, the SQL that reads it from an account, and the
+        kinds of account that have one. A list shows this same value under a person's name, so whatever a list
+        shows is what the lookup takes.
+
+        A gateway account's ID is "litellm:", 64 hex characters for its gateway, ":", then the gateway's user ID. A
+        deployment has one gateway (one_gateway_in sets another's accounts aside), so that user ID names one person.
+        The gateway verifies it; the name it states is one a person can change, so it locates nobody. Two IDs that
+        differ only by spaces around them or by case read as one, so the lookup finds neither.
+        """
+        if self.settings.gateway_only():
+            return "gateway_user_id", "trim(substr(id, 74))", "('litellm')"
+        return "email", "email", "('google','cloudflare','okta')"
+
     async def individual_recipient(
         self, db: AsyncSession, *, email: str | None = None, user_id: str | None = None,
     ) -> ProductPrincipal | None:
@@ -417,15 +431,9 @@ class ProductIdentityAdapter:
         if (email is None) == (user_id is None):
             raise ValueError("Provide one recipient identifier.")
         if email is not None:
-            # A gateway account's ID is "litellm:", 64 hex characters for its gateway, ":", then the gateway's user
-            # ID. A deployment has one gateway (one_gateway_in sets another's accounts aside), so that user ID names one
-            # person. The gateway verifies it; the name it states is one a person can change, so it locates nobody.
-            located = (
-                "lower(substr(id, 74))=:email AND kind='litellm'" if self.settings.gateway_only()
-                else "lower(email)=:email AND kind IN ('google','cloudflare','okta')"
-            )
+            _, value, kinds = self.locator
             matches = (await db.execute(text(
-                f"SELECT id FROM {self._table('users')} WHERE {located} LIMIT 2"
+                f"SELECT id FROM {self._table('users')} WHERE lower({value})=:email AND kind IN {kinds} LIMIT 2"
             ), {"email": email.strip().lower()})).scalars().all()
             if len(matches) != 1:
                 return None
@@ -443,16 +451,14 @@ class ProductIdentityAdapter:
         """Read display metadata for already-authorized IDs; this grants no access."""
         if not user_ids:
             return {}
+        _, value, kinds = self.locator
         rows = (await db.execute(text(
             "SELECT id,name,CASE WHEN kind='entra' THEN '' ELSE email END AS email,"
-            f"CASE WHEN kind='litellm' THEN substr(id, 74) ELSE '' END AS gateway_id FROM {self._table('users')} "
+            f"CASE WHEN kind IN {kinds} THEN {value} ELSE '' END AS locator FROM {self._table('users')} "
             "WHERE id IN :ids AND kind IN ('google','cloudflare','okta','entra','litellm','account')"
         ).bindparams(bindparam("ids", expanding=True)), {"ids": user_ids})).mappings()
         return {
-            row["id"]: ProductAccountProfile(
-                name=row["name"] or row["email"], email=row["email"], locator=row["email"] or row["gateway_id"],
-            )
-            for row in rows
+            row["id"]: ProductAccountProfile(name=row["name"] or row["email"], locator=row["locator"]) for row in rows
         }
 
     async def personal_memory_owner(self, db: AsyncSession, actor_id: str) -> str | None:

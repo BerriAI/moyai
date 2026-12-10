@@ -224,6 +224,11 @@ function TaskForm({ botId, task, assigneeLookup, close, changed, accessLost }: {
   const [assigneeMode, setAssigneeMode] = useState<"keep" | "assign" | "unassign">("keep")
   const [assigneeName, setAssigneeName] = useState("")
   const [remove, setRemove] = useState(false)
+  const [assigneeLabel, assigneeExample] = ({
+    email: ["Assignee sign-in email", "person@example.com"],
+    gateway_user_id: ["Assignee LiteLLM Gateway user ID", "Exact user ID"],
+    username: ["Assignee sign-in name", "Exact sign-in name"],
+  } as const)[assigneeLookup]
   const stale = task && baseVersion !== task.version
   const path = { bot_id: botId, task_id: task?.id ?? "" }
   const reset = () => {
@@ -264,9 +269,8 @@ function TaskForm({ botId, task, assigneeLookup, close, changed, accessLost }: {
     <fieldset className="bot-form-fields"><legend>Assignee</legend>
       <p>{assigneeMode === "unassign" ? "Unassigned when saved" : task?.assignee?.name ?? "Unassigned"}</p>
       {assigneeMode === "assign" && <label htmlFor={`${id}-assignee`}>
-        {assigneeLookup === "email" ? "Assignee sign-in email" : "Assignee sign-in name"}
-        <Input id={`${id}-assignee`} required maxLength={254} value={assigneeName}
-          placeholder={assigneeLookup === "email" ? "person@example.com" : "Exact sign-in name"}
+        {assigneeLabel}
+        <Input id={`${id}-assignee`} required maxLength={254} value={assigneeName} placeholder={assigneeExample}
           autoComplete="off" aria-describedby={`${id}-assignee-help`} onChange={event => setAssigneeName(event.target.value)} />
       </label>}
       <p className="bot-hint" id={`${id}-assignee-help`}>Choose someone who has already signed in to Moyai.

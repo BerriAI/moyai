@@ -320,7 +320,7 @@ class Bots:
             ))
         return BotSharing(
             bot_id=bot.id, revision=bot.revision, members=members,
-            member_lookup="email" if identity and not identity.settings.gateway_only() else "username",
+            member_lookup=identity.locator[0] if identity else "username",
             exposure=[
                 "Can use includes the bot's existing conversation, memory, and managed sessions.",
                 "People using the bot can ask it to act with the resources granted to it.",

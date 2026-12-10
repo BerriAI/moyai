@@ -11,7 +11,7 @@ The username is resolved as an exact sign-in email (where LiteLLM Gateway signs
 everyone in, as the person's gateway user ID) through the canonical
 identity adapter, which rejects missing, disabled and nonindividual accounts. A creator can assign
 themselves. An assignee need not already have board access; assignment grants
-none. The board response declares whether its locator is an email or username.
+none. The board response declares whether its locator is an email, a gateway user ID or a username.
 
 On edit, omit `assignee` to preserve it, or send `assignee: null` to clear it.
 Edits use the existing task version, request key, encrypted audit and bot/actor

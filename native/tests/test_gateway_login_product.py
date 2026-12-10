@@ -414,6 +414,8 @@ async def test_a_gateway_sign_in_is_a_person_wherever_one_is_asked_for(product):
 async def test_a_gateway_person_is_found_and_shown_by_their_gateway_user_id(product):
     from sqlalchemy import text
 
+    from moyai.models import ChatMembership, User
+
     runtime, gateway, browser = product
     root_id, rita_id = (ACCOUNT.removesuffix("alice") + name for name in ("root", "rita@example.com"))
     async with browser() as alice, browser() as root, browser() as rita:
@@ -438,7 +440,7 @@ async def test_a_gateway_person_is_found_and_shown_by_their_gateway_user_id(prod
             })
 
         shared = (await share(" ROOT ")).json()
-        assert shared["member_lookup"] == "username"
+        assert shared["member_lookup"] == "gateway_user_id"
         assert [(member["user_id"], member["name"], member["username"]) for member in shared["members"]] == [
             (ACCOUNT, "alice", "alice"), (root_id, "Boss", "root"),
         ]
@@ -446,7 +448,7 @@ async def test_a_gateway_person_is_found_and_shown_by_their_gateway_user_id(prod
             "title": "Assigned", "request_key": "task", "assignee": {"username": "root"},
         })
         assert assigned.json()["assignee"]["user_id"] == root_id, assigned.text
-        assert (await alice.get(f"/api/bots/{bot}/tasks")).json()["board"]["assignee_lookup"] == "username"
+        assert (await alice.get(f"/api/bots/{bot}/tasks")).json()["board"]["assignee_lookup"] == "gateway_user_id"
 
         # A person can change the name the gateway states, so it finds nobody. Their gateway user ID does, even
         # when an earlier Google sign-in left an account behind with that address, and an ID that ends the same
@@ -459,6 +461,40 @@ async def test_a_gateway_person_is_found_and_shown_by_their_gateway_user_id(prod
         assert (await share("Margarita")).status_code == 422
         members = (await share("Rita@Example.com")).json()["members"]
         assert (rita_id, "Margarita", "rita@example.com") in [(m["user_id"], m["name"], m["username"]) for m in members]
+
+        # Sharing a chat shows the same ID under a name and finds a person by it, or by part of the name beside it.
+        chat = (await alice.post("/api/sessions", json={"visibility": "restricted"})).json()["id"]
+        for typed in ("ROOT", "bos"):
+            found, = (await alice.get(f"/api/sessions/{chat}/sharing/people", params={"q": typed})).json()
+            assert (found["id"], found["name"], found["username"]) == (root_id, "Boss", "root")
+        invited = await alice.put(f"/api/sessions/{chat}/sharing", json={"user_id": root_id, "revision": 0, "role": "viewer"})
+        assert [(m["name"], m["username"]) for m in invited.json()["members"]] == [("alice", "alice"), ("Boss", "root")]
+        # Someone invited before the gateway signed people in, or whose account is gone, stays on the list by name
+        # with nothing to find them by.
+        async with runtime.database.sessions.begin() as db:
+            db.add_all(User(id=account, username=name, display_name=name, password="!")
+                       for account, name in ((earlier, "Rita"), ("deleted", "Gone")))
+            await db.flush()
+            db.add_all(ChatMembership(session_id=chat, user_id=account, role="viewer", revision=1)
+                       for account in (earlier, "deleted"))
+        listed = (await alice.get(f"/api/sessions/{chat}/sharing")).json()["members"]
+        assert {("Rita", ""), ("Gone", "")} <= {(m["name"], m["username"]) for m in listed}
+        gateway.profile = {}  # With no name of their own a person is listed under their user ID, here an address,
+        await sign_in(rita, gateway)  # and part of an address finds nobody.
+        assert (await alice.get(f"/api/sessions/{chat}/sharing/people", params={"q": "@example"})).json() == []
+        # Two gateway user IDs that read the same cannot be told apart when typed, so neither is found.
+        async with runtime.database.engine.begin() as db:
+            await db.execute(text(f"INSERT INTO moyai.users VALUES ('{root_id} ','litellm','','Twin',NULL,'c','u')"))
+        assert (await share("root")).status_code == 422
+
+    # A list shows an ID only under an account this deployment's sign-in made, and nothing under one another
+    # sign-in made, so the ID shown for one person never leads to another.
+    async with runtime.database.sessions() as db:
+        for gateway_signs_in, shown in ((True, {rita_id: "rita@example.com", earlier: ""}),
+                                        (False, {rita_id: "", earlier: "rita@example.com"})):
+            runtime.product.settings.moyai_gateway_login = gateway_signs_in
+            profiles = await runtime.product.identity.account_profiles(db, [rita_id, earlier])
+            assert {account: profile.locator for account, profile in profiles.items()} == shown
 
 
 async def test_a_gateway_sign_in_uses_the_models_litellm_gives_that_person(product, monkeypatch):

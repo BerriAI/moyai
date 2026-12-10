@@ -58,7 +58,7 @@ export function ShareChat({ sessionId, restricted, onCreated }: {
       }}>Create restricted chat</Button>}
       {sharing && <>
         <ul className="chat-sharing-members">{sharing.members.map(m => <li key={m.id}>
-          <div className="chat-sharing-person"><strong>{m.name}</strong><small>{m.username}</small></div>
+          <div className="chat-sharing-person"><strong>{m.name}</strong><small>{m.username || "Account unavailable"}</small></div>
           {sharing.role === "owner" && m.role !== "owner" ? <>
             <Select value={m.role} disabled={busy} onValueChange={value => void update({
               user_id: m.id, revision: m.revision, role: value === "viewer" ? "viewer" : "contributor",

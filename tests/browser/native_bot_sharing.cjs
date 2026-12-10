@@ -70,6 +70,20 @@ test("new product recipient uses sign-in email and explicit history acknowledgme
   await page.getByText("new@example.test", { exact: true }).waitFor();
 });
 
+for (const [lookup, label, example, help] of [
+  ["email", "Sign-in email", "person@example.com", "Use the email of someone who has already signed in to Moyai."],
+  ["gateway_user_id", "LiteLLM Gateway user ID", "Exact user ID", "Use the user ID shown under the name of someone who has already signed in to Moyai."],
+  ["username", "Moyai sign-in name", "Exact sign-in name", "Use an existing individual Moyai account."],
+]) test(`a deployment that finds people by ${lookup} asks for exactly that`, async t => {
+  const { page, state } = await open(t);
+  state.sharing.member_lookup = lookup;
+  await page.reload();
+  await page.getByRole("button", { name: "Add person" }).click();
+  const dialog = page.getByRole("dialog", { name: "Add person", exact: true });
+  assert.equal(await dialog.getByLabel(label, { exact: true }).getAttribute("placeholder"), example);
+  await dialog.getByText(help, { exact: true }).waitFor();
+});
+
 test("editing a renamed account sends its stable member ID and cannot change the recipient", async t => {
   const { page, state } = await open(t);
   await page.getByRole("button", { name: "Edit", exact: true }).click();

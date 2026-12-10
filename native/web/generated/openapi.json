@@ -7791,6 +7791,7 @@
             "default": "username",
             "enum": [
               "email",
+              "gateway_user_id",
               "username"
             ],
             "title": "Member Lookup",
@@ -8380,6 +8381,7 @@
             "default": "username",
             "enum": [
               "email",
+              "gateway_user_id",
               "username"
             ],
             "title": "Assignee Lookup",

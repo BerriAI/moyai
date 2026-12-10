@@ -1023,7 +1023,7 @@ async def test_entra_browser_login_rename_roles_linking_and_local_disable(entra_
                 found = await adapter.individual_recipient(db, email=google["email"])
                 assert found and found.id == owner
                 profiles = await adapter.account_profiles(db, [original.id, owner])
-                assert profiles[original.id].email == "" and profiles[owner].email == google["email"]
+                assert profiles[original.id].locator == "" and profiles[owner].locator == google["email"]
             state.roles.change(RoleChange(user_id=original.id, role="admin", revision=0), {"method": "password", "role": "admin"})
             state.claims.update(email=google["email"], name="Renamed")
             renamed = await login()

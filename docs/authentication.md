@@ -32,7 +32,10 @@ Moyai member shown under the name the gateway holds for them: their user alias, 
 their email, else their user ID. An older gateway states only the ID. The gateway does
 not verify the alias or the email, so Moyai uses them as a display name only. To share a
 bot with one of these people or assign them a task, enter their gateway user ID, which the
-gateway does verify; a bot's member and request lists show it under each name. Their
+gateway does verify. The forms ask for it by that name, and a bot's member and request
+lists and a chat's sharing list show it under each name. An account another sign-in made
+has no such ID, so those lists show none under it and the ID under one person never leads
+to someone else. Their
 model calls then run as that user and team, so the gateway's own model access, budgets
 and rate limits apply to them. Work that runs for anyone else, such as a Slack sender,
 keeps using `LITELLM_API_KEY`.
