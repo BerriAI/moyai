@@ -41,11 +41,15 @@ and rate limits apply to them. Work that runs for anyone else keeps using
 `LITELLM_API_KEY`.
 
 Slack uses the same sign-in. When someone who has not signed in from Slack mentions the
-bot or sends it a direct message, the bot does not answer. It shows them, where nobody
-else sees it, a link to sign in with the gateway. The page behind the link names their
-Slack account by its member ID, and shows nothing a sender chooses, such as a display
-name. The link has to be opened within ten minutes and works once. After they
-sign in from it, Moyai answers that Slack account as their gateway account: it can use
+bot or sends it a direct message, the bot does not answer yet. It shows them, where
+nobody else sees it, a link to sign in with the gateway. The page behind the link names
+their Slack account by its member ID, and shows nothing a sender chooses, such as a
+display name. The link has to be opened within ten minutes and works once. The
+first message they sent waits for it: once they sign in from the link, Moyai answers
+that message without their sending it again. It is dropped instead if they have not
+done so ten minutes after sending it, or if they delete or rewrite it first. A message
+that reaches Moyai more than ten minutes after it was sent is not shown a link. After
+they sign in, Moyai answers that Slack account as their gateway account: it can use
 their memory and connected accounts, and its model calls run under a gateway sign-in.
 Whose sign-in follows the workspace billing setting, as it does for a shared chat on the
 web: the sender's own, or that of whoever started the thread. Whoever started a thread
@@ -72,7 +76,9 @@ people directly.
 
 A bot's Microsoft Teams app uses the same link. In a personal chat the bot replies with
 it; in a group chat or channel, where everyone reads the reply, it asks the sender to
-message it in a personal chat first. After they sign in, a message from that Teams
+message it in a personal chat first. Messages sent before signing in wait and are
+answered once the sender has signed in from the link, if that is within ten minutes
+of sending them. After they sign in, a message from that Teams
 account is a message from their gateway account in every chat with any bot here, and
 who pays follows the workspace billing setting as for a message to the bot on the web.
 As in a thread or a shared chat, the bot's creator pays for someone else's message only

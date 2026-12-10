@@ -501,11 +501,14 @@ def routes(runtime: Runtime, *, enabled: bool) -> APIRouter:
             return finished("/?signin=failed")
         response = finished("/")
         if chat := flow.get("chat"):
-            linked = await source_io(product.store_proxy.link_sender_to_gateway, chat["id"], chat["audit"], account, chat["name"])
-            response = finished(_page(
-                f"The {chat['name']} is now you in Moyai. Send Moyai your message again. "
-                "To undo this, sign out of Moyai." if linked else LINK_ENDED,
-            ))
+            waiting = await source_io(product.store_proxy.link_sender_to_gateway, chat["id"], chat["audit"], account, chat["name"])
+            if waiting is not None:
+                waiting += await database.bot_teams.release(chat["id"])
+            response = finished(_page(LINK_ENDED if waiting is None else (
+                f"The {chat['name']} is now you in Moyai. "
+                + ("Moyai is answering the message you sent." if waiting else "Send Moyai your message again.")
+                + " To undo this, sign out of Moyai."
+            )))
         # Signing out raises the version, which ends every product session of this person.
         with _timing("session_cookie"):
             product.security.new_session(

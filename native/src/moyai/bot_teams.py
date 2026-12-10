@@ -34,7 +34,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 from .bot_contracts import BotInput, BotOutput
 from .bot_models import Bot
 from .contracts import NewMessage
-from .gateway_login import chat_link, signed_in
+from .gateway_login import FLOW_SECONDS, chat_link, signed_in
 from .models import Base, Turn, User, now
 from .questions import can_reply_with_text, pending_questions
 
@@ -60,7 +60,7 @@ class BotTeamsApp(Base):
 
 
 class BotTeamsMessage(Base):
-    """One saved Teams message and the one reply it gets."""
+    """One saved Teams message and the one reply it gets. A notice of where to sign in is a row of its own."""
 
     __tablename__ = "moyai_bot_teams_messages"
 
@@ -68,7 +68,8 @@ class BotTeamsMessage(Base):
     bot_id: Mapped[str] = mapped_column(ForeignKey("moyai_bots.id"), index=True)
     payload: Mapped[str] = mapped_column(Text)
     # received -> admitted -> ready -> sending -> sent, or failed. A row left in
-    # sending has an unknown outcome and is never sent again.
+    # sending has an unknown outcome and is never sent again. A message that
+    # waits for its sender to sign in is held, until next_attempt, before it is received again.
     status: Mapped[str] = mapped_column(String(20), default="received", index=True)
     turn_id: Mapped[str | None] = mapped_column(ForeignKey("moyai_turns.id"), nullable=True, index=True)
     reply: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -168,7 +169,7 @@ class BotTeams:
                 await db.execute(delete(BotTeamsApp).where(BotTeamsApp.bot_id == bot.id))
                 # Work that came in through the previous connection is not carried over to the next one.
                 await db.execute(update(BotTeamsMessage).where(
-                    BotTeamsMessage.bot_id == bot.id, BotTeamsMessage.status.in_(["received", "admitted", "ready"]),
+                    BotTeamsMessage.bot_id == bot.id, BotTeamsMessage.status.in_(["received", "held", "admitted", "ready"]),
                 ).values(status="failed"))
                 app = None
                 if isinstance(body, BotTeamsConfigure):
@@ -244,28 +245,62 @@ class BotTeams:
     def message(self, row: BotTeamsMessage) -> Message:
         return SAVED.validate_json(self.database.security.unseal(row.payload))
 
-    async def gateway_sender(self, message: Message) -> str:
-        """The gateway account this sender signed in as from the bot's link. Anyone else is told how to sign in."""
-        identity, subject = self.database._identity(), message.metadata.get("sender_object_id")
-        if not subject:  # Without a directory ID every such sender would be the same one.
+    def sender_id(self, message: Message) -> str:
+        return f"teams:{self.settings.entra_tenant_id}:{message.metadata.get('sender_object_id')}".lower()
+
+    async def gateway_sender(self, row: BotTeamsMessage, message: Message) -> str | None:
+        """The gateway account this sender signed in as from the bot's link.
+
+        Anyone else is told once how to sign in, and the answer is None: their message is held for a sign-in from
+        the link until ten minutes after it arrived. Only that sign-in brings it back (release), and only before then.
+        """
+        identity, sender_id = self.database._identity(), self.sender_id(message)
+        until = (datetime.fromisoformat(row.created_at) + timedelta(seconds=FLOW_SECONDS)).isoformat()
+        if not message.metadata.get("sender_object_id"):  # Without a directory ID every such sender would be the same one.
             raise HTTPException(403, "I can't tell which Microsoft account sent this, so I can't answer it.")
-        sender_id = f"teams:{self.settings.entra_tenant_id}:{subject}".lower()
+        latest = text(f"SELECT COALESCE(MAX(id),0) FROM {identity._table('identity_audit')} WHERE source_id=:id")
         async with self.database.sessions() as db:
+            # The audit row is read first: a sign-in before this read shows in the account, and one after it moves the row.
+            audit = await db.scalar(latest, {"id": sender_id})
             account = await identity.gateway_account(db, sender_id)
-            audit = await db.scalar(text(
-                f"SELECT COALESCE(MAX(id),0) FROM {identity._table('identity_audit')} WHERE source_id=:id",
-            ), {"id": sender_id})
         if account and await signed_in(self.database, account):
             return account
+        late = until <= now()  # The message was first read too late for a link to still work.
         # Everyone in a group chat or channel reads the bot's reply, so the link goes to a personal chat only.
         activity: Any = message.metadata["continuation_activity"]
-        if activity["conversation"].get("conversationType") != "personal":
-            raise HTTPException(403, "Sign in with LiteLLM Gateway first: message me in a personal chat, then ask me again here.")
-        link = chat_link(self.database, sender_id, audit)
-        raise HTTPException(403, (
-            f"[Sign in with LiteLLM Gateway]({link}) to use this bot from Teams, then send your message again. "
-            "Open the link within ten minutes; it works once."
-        ))
+        told = "Sign in with LiteLLM Gateway first: message me in a personal chat for the link. Sign in within ten minutes and I answer this."
+        if activity["conversation"].get("conversationType") == "personal":
+            link = chat_link(self.database, sender_id, audit)
+            told = (
+                f"[Sign in with LiteLLM Gateway]({link}) to use this bot from Teams. Open the link within ten minutes; "
+                "it works once. I then answer what you sent."
+            )
+        notice = self.database.security.object_id(json.dumps([row.id, "sign-in"]).encode())
+        async with self.database.sessions.begin() as db:
+            if not late and await db.get(BotTeamsMessage, notice) is None:
+                db.add(BotTeamsMessage(
+                    id=notice, bot_id=row.bot_id, payload=row.payload, status="ready", reply=self.database.security.seal(told),
+                ))
+            await db.execute(update(BotTeamsMessage).where(BotTeamsMessage.id == row.id, BotTeamsMessage.status == "received").values(
+                {"status": "failed"} if late else {"status": "held", "next_attempt": until},
+            ))
+        # The link works only while the sender's latest audit row is the one it was made after. A sign-in that moved
+        # the row while this message was being read found nothing of it held, so the message is brought back here.
+        async with self.database.sessions() as db:
+            moved = audit != await db.scalar(latest, {"id": sender_id})
+        if moved:
+            await self.release(sender_id)
+        return None
+
+    async def release(self, sender_id: str) -> int:
+        """Bring back now the messages held for this sender's sign-in whose wait is not over. The answer is how many."""
+        async with self.database.sessions.begin() as db:
+            # Locked, so that every message counted here does come back: nothing else can finish one meanwhile.
+            waiting = [row.id for row in await db.scalars(select(BotTeamsMessage).where(
+                BotTeamsMessage.status == "held", BotTeamsMessage.next_attempt > now(),
+            ).with_for_update()) if self.sender_id(self.message(row)) == sender_id]
+            await db.execute(update(BotTeamsMessage).where(BotTeamsMessage.id.in_(waiting)).values(status="received", next_attempt=""))
+        return len(waiting)
 
     async def sender(self, db: AsyncSession, message: Message, account: str | None) -> User:
         """The Moyai individual who signs in with the Microsoft account that sent this message."""
@@ -292,7 +327,9 @@ class BotTeams:
             if not message.text.strip():
                 raise HTTPException(422, "I can only read text messages for now.")
             # While the gateway is the only sign-in, its link says who a sender is, not a Microsoft sign-in to Moyai.
-            account = await self.gateway_sender(message) if self.settings.gateway_only() else None
+            account = None
+            if self.settings.gateway_only() and (account := await self.gateway_sender(row, message)) is None:
+                return
             async with self.database.sessions.begin() as db:
                 actor = await self.sender(db, message, account)
                 asked = (await db.execute(select(BotTeamsMessage, Turn).join(
@@ -402,6 +439,10 @@ class BotTeams:
             await db.execute(delete(BotTeamsMessage).where(
                 BotTeamsMessage.created_at < (datetime.now(UTC) - KEPT).isoformat(),
             ))
+            # A held message whose wait is over is not answered, however its sender signs in after that.
+            await db.execute(update(BotTeamsMessage).where(
+                BotTeamsMessage.status == "held", BotTeamsMessage.next_attempt <= now(),
+            ).values(status="failed"))
             received = list(await db.scalars(select(BotTeamsMessage).where(
                 BotTeamsMessage.status == "received", BotTeamsMessage.next_attempt <= now(),
             ).order_by(BotTeamsMessage.created_at).limit(20)))
@@ -411,11 +452,12 @@ class BotTeams:
             except Exception as error:  # noqa: BLE001 - one message's failure must not hold back the others
                 logger.warning("A Teams message could not be admitted (%s).", type(error).__name__)
                 later = datetime.now(UTC) + timedelta(seconds=30)
-                # Retried for an hour, then dropped: a stale request must not start work much later.
+                # Retried for an hour, then dropped: a stale request must not start work much later. A message held
+                # just before the failure is read again too: whether its sender signed in meanwhile is not known.
                 stale = row.created_at < (later - timedelta(hours=1)).isoformat()
                 async with self.database.sessions.begin() as db:
                     await db.execute(update(BotTeamsMessage).where(BotTeamsMessage.id == row.id).values(
-                        {"status": "failed"} if stale else {"next_attempt": later.isoformat()},
+                        {"status": "failed"} if stale else {"status": "received", "next_attempt": later.isoformat()},
                     ))
         await self.stage()
         async with self.database.sessions() as db:

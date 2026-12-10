@@ -55,8 +55,11 @@ link has to be opened within ten minutes and works once. From then on their Team
 messages from that gateway account, until they sign out of Moyai or the gateway
 ends their sign-in. In a group chat or channel the bot does not post the link,
 because everyone there would see it: it asks the sender to message it in a
-personal chat first. Whoever signs in from a link becomes that Teams account
-here, so never sign in from a link someone else sent you.
+personal chat first. A message sent before signing in waits. The bot answers it
+once its sender has signed in from the link, without their sending it again, if
+that is within ten minutes of sending it; after that the message is dropped.
+Whoever signs in from a link becomes that Teams account here, so never sign in
+from a link someone else sent you.
 
 Who pays for a Teams message is the workspace billing setting, as for a message
 to the bot on the web: the bot's creator until an administrator chooses, then

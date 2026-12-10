@@ -47,6 +47,8 @@ class HookInbox:
         conn.execute("DELETE FROM coordinator_hooks WHERE status!='pending' AND created_at<?", (cutoff,))
         pending_cutoff = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
         conn.execute("UPDATE coordinator_hooks SET status='expired',payload='',detail='Event expired after seven days without admission.' WHERE status='pending' AND created_at<?", (pending_cutoff,))
+        # A held event whose wait is over is finished as it stands. Nobody takes one for held from then on.
+        conn.execute("UPDATE coordinator_hooks SET status='done',payload='' WHERE status='held' AND retry_at<=?", (time.time(),))
         if self.security is not None:
             # Explicit product cutovers drain old workers before new encrypted
             # inbox payloads are admitted. Retain read compatibility with old rows.
@@ -175,8 +177,13 @@ class HookInbox:
             await ingress.receive_payload(envelope, self.missing_cloud())
         except HTTPException as exc:
             if exc.status_code >= 500 or exc.status_code == 429:
-                await database(self.store.execute, 'UPDATE coordinator_hooks SET retry_at=? WHERE id=?',
-                               (time.time() + self.retry_delay(exc), row['id']))
+                # An event that waits for its sender's sign-in is held under their name until Retry-After. It is not
+                # handled again meanwhile: only that sign-in brings it back, and only before then.
+                headers, until = exc.headers or {}, time.time() + self.retry_delay(exc)
+                if 'Held-For' in headers:
+                    await database(self.store.hold_for_sign_in, row['id'], until, headers['Held-For'], int(headers['Held-After']))
+                else:
+                    await database(self.store.execute, 'UPDATE coordinator_hooks SET retry_at=? WHERE id=?', (until, row['id']))
                 return True
             await database(self.store.execute,
                 "UPDATE coordinator_hooks SET status='rejected',payload='',detail=? WHERE id=?",
