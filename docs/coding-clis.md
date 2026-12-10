@@ -145,7 +145,11 @@ turn's requester, with the checks the tools make for the built-in agent. They ar
 forwarded to a gateway, and the computer gets no credential for them.
 
 - A change is recorded with the same receipt as the built-in agent's tool call. While
-  one has an unknown outcome, further automation changes from that chat are refused.
+  one has an unknown outcome, further automation changes in that turn are refused. It is
+  closed by the time the chat's next turn starts.
+- As for the built-in agent, the tools answer only a person signed in as themselves whose
+  email domain is in `GOOGLE_ALLOWED_DOMAINS` (or `OKTA_ALLOWED_DOMAINS` with Okta sign-in).
+  The shared workspace password is not enough.
 - `automation_webhook_setup` is not offered. It takes a credential request, which only
   the built-in agent can make.
 - A message the person sends mid-turn does not hold a call back until the CLI has taken
@@ -153,8 +157,8 @@ forwarded to a gateway, and the computer gets no credential for them.
 - The server is left out where the workspace has automations switched off, and in a
   bot's chat.
 - A CLI on a computer started before this server existed knows it as `litellm_moyai`.
-- The tool definitions add about 17 KB to each model request Codex makes. Claude Code
-  loads a tool when the model looks it up.
+- The tool definitions add about 17 KB to each model request Codex makes and about
+  28 KB to each one OpenCode makes. Claude Code loads a tool when the model looks it up.
 
 ## What the chat shows
 
