@@ -1,4 +1,4 @@
-"""Protocol tests for both deployment-owned personal GitHub registrations."""
+"""Protocol tests for both deployment-owned personal GitHub registrations, and for the personal GitLab one."""
 
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
@@ -88,3 +88,31 @@ async def test_app_mode_rejects_other_token_types_and_prior_registration(service
     monkeypatch.setattr(service.connectors, "request", wrong_token)
     with pytest.raises(ConnectorError, match="GitHub App user access token"):
         await exchange(service, "github", identity, code="test-code")
+
+
+async def test_personal_gitlab_authorizes_exchanges_and_renews_at_the_gitlab_it_is_registered_on(service, monkeypatch):
+    settings, callback, requests = service.settings, service.settings.public_url + "/oauth/gitlab/callback", []
+    assert not await client_identity(service, "gitlab")
+    settings.gitlab_oauth_client_id, settings.gitlab_oauth_client_secret, settings.gitlab_oauth_base_url = "gitlab-app", "gitlab-secret", "https://gitlab.example.com/"
+    identity, url = await client_identity(service, "gitlab"), await authorization_url(service, "gitlab", "test-state", "test-verifier")
+    query = parse_qs(urlsplit(url).query)
+    assert url.startswith("https://gitlab.example.com/oauth/authorize?") and query["client_id"] == ["gitlab-app"]
+    assert (query["scope"], query["code_challenge_method"], query["redirect_uri"]) == (["read_user write_repository"], ["S256"], [callback])
+
+    async def gitlab(method, url, *, headers=None, data=None):
+        if method == "GET":
+            # An OAuth token is a bearer token to GitLab's API, which takes no such token as PRIVATE-TOKEN.
+            assert (url, headers) == ("https://gitlab.example.com/api/v4/user", {"Authorization": "Bearer synthetic-access"})
+            return {"id": 5, "username": "test-user"}
+        assert (method, url) == ("POST", "https://gitlab.example.com/oauth/token")
+        assert (data["client_id"], data["client_secret"], data["redirect_uri"]) == ("gitlab-app", "gitlab-secret", callback)
+        requests.append(data)
+        return {"access_token": "synthetic-access", "refresh_token": f"refresh-{len(requests)}", "expires_in": 7200}
+
+    monkeypatch.setattr(service.connectors, "request", gitlab)
+    saved = await exchange(service, "gitlab", identity, code="test-code", verifier="test-verifier")
+    renewed = await exchange(service, "gitlab", identity, previous=saved)
+    assert requests[0]["code_verifier"] == "test-verifier" and requests[1]["refresh_token"] == "refresh-1"
+    # GitLab's tokens last two hours, and a renewal replaces the refresh token: the new one is the one kept.
+    assert (renewed["label"], renewed["refresh_token"], renewed["kind"]) == ("test-user", "refresh-2", "oauth_user")
+    assert renewed["expires_at"] > saved["expires_at"] - 1 > 7000

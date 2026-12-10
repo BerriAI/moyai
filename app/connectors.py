@@ -311,6 +311,12 @@ class Connectors:
                 return user["login"]
             return await self.github.verify(credentials)
         if provider == 'gitlab':
+            if credentials.get("kind") == "oauth_user":
+                user = await self.request("GET", self.gitlab.oauth_base_url + "/api/v4/user",
+                                          headers={"Authorization": f"Bearer {credentials['access_token']}"})
+                if not user.get("id") or not user.get("username"):
+                    raise ConnectorError("GitLab did not confirm your account.", dispatched=False)
+                return user["username"]
             return await self.gitlab.verify(credentials)
         result = await self.request("POST", "https://slack.com/api/auth.test", headers={"Authorization": f"Bearer {credentials['access_token']}"})
         return result.get("team", "Slack workspace")
@@ -442,6 +448,8 @@ class Connectors:
             if self.settings.github_user_app_selected:
                 return self.settings.github_user_app_client_id, self.settings.github_user_app_client_secret
             return self.settings.github_oauth_client_id, self.settings.github_oauth_client_secret
+        if provider == "gitlab":
+            return self.settings.gitlab_oauth_client_id, self.settings.gitlab_oauth_client_secret
         if provider == "github":
             app = self.github.app_config()
             if app.get("client_id") and app.get("client_secret"):
@@ -455,6 +463,10 @@ class Connectors:
             base = "https://github.com/login/oauth/authorize"
             if personal and not self.settings.github_user_app_selected:
                 params["scope"] = "repo read:org"
+        elif provider == "gitlab":
+            base = self.gitlab.oauth_base_url + "/oauth/authorize"
+            # All git over HTTPS needs, reading and pushing, and the account's name.
+            params["scope"] = "read_user write_repository"
         elif provider == "slack":
             params.update(user_scope="search:read,channels:history,groups:history,im:history,mpim:history")
             if self.settings.slack_bot_enabled:
@@ -467,7 +479,7 @@ class Connectors:
         elif provider == "slack_dot":
             params["scope"] = "chat:write,im:write,im:history,users:read,users:read.email,files:read,files:write"
             base = "https://slack.com/oauth/v2/authorize"
-        if code_challenge and provider == "github":
+        if code_challenge and provider in ("github", "gitlab"):
             params.update(code_challenge=code_challenge, code_challenge_method="S256")
         return base + "?" + urlencode(params)
 
@@ -488,12 +500,16 @@ class Connectors:
             payload["refresh_token"] = refresh_token
         else:
             payload.update(code=code, redirect_uri=self.redirect_uri(provider))
-            if code_verifier and provider == "github":
+            if code_verifier and provider in ("github", "gitlab"):
                 payload["code_verifier"] = code_verifier
         payload.update(client_id=client_id, client_secret=client_secret)
         if provider == "github":
             result = await self.request("POST", "https://github.com/login/oauth/access_token",
                                         headers={"Accept": "application/json"}, data=payload)
+        elif provider == "gitlab":
+            # GitLab is sent the callback with a renewal too.
+            result = await self.request("POST", self.gitlab.oauth_base_url + "/oauth/token",
+                                        data={**payload, "redirect_uri": self.redirect_uri(provider)})
         else:
             result = await self.request("POST", "https://slack.com/api/oauth.v2.access", data=payload)
         if provider == "slack_dot" and not refresh_token:
@@ -526,7 +542,7 @@ class Connectors:
                 # GitHub normalizes previously granted scopes to their superset.
                 if "repo" not in scopes or not scopes.intersection({"read:org", "write:org", "admin:org"}):
                     raise ConnectorError("Approve repository and organization read access to connect GitHub.", dispatched=False)
-        result["kind"] = "oauth_user" if provider == "github" else "oauth"
+        result["kind"] = "oauth_user" if provider in ("github", "gitlab") else "oauth"
         if "expires_in" in result:
             lifetime = result["expires_in"]
             if type(lifetime) not in (int, float) or not math.isfinite(lifetime) or lifetime <= 0:

@@ -65,6 +65,8 @@ def selected_connections(scope: RunScope) -> tuple[SelectedConnection, ...]:
     selected = tuple(
         SelectedConnection(grant, ConnectionPolicy.model_validate(grant.policy))
         for grant in sorted(scope.grants, key=lambda item: item.id)
+        # A personal GitLab sign-in is for git in a coding CLI's chat; this agent has no tools that use it.
+        if not (grant.kind == "gitlab" and grant.policy.get("oauth"))
     )
     if any(
         item.grant.kind not in HOSTED_MCP_SERVICES

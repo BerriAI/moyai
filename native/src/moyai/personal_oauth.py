@@ -263,6 +263,7 @@ def routes(runtime: Runtime, actor) -> APIRouter:
                 connection_id=connected.get(provider),
                 revision=rows[provider].revision if rows.get(provider) else 0,
                 use_proactively=(
+                    None if provider not in PERSONAL_OAUTH_KINDS else
                     ConnectionPolicy.model_validate_json(rows[provider].policy).use_proactively
                     if rows.get(provider) else True
                 ),
@@ -327,7 +328,7 @@ def routes(runtime: Runtime, actor) -> APIRouter:
                 encrypted=security.seal(AuthorizationMaterial(
                     verifier=verifier, client_id=client, calendar_event_writes=calendar_event_writes,
                     calendar_existing_changes=calendar_existing_changes,
-                    use_proactively=(
+                    use_proactively=provider in PERSONAL_OAUTH_KINDS and (
                         body.use_proactively if body is not None else
                         True if created is not None else ConnectionPolicy.model_validate_json(account.policy).use_proactively
                     ),

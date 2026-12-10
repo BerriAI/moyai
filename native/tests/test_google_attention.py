@@ -32,6 +32,8 @@ from moyai.automations.product_automation_context_models import (
 from moyai.automations.product_automation_models import ProductAutomationBinding as Binding
 from moyai.automations.product_automations import Mutation, Save, native_schedule_id
 from moyai.connection_policy import ConnectionPolicy
+from moyai.connections import selected_connections
+from moyai.contracts import RunScope
 from moyai.dot_discovery_agent import DiscoveryBounds
 from moyai.dot_models import DotAttentionTurn, DotNotification, PersonalDot
 from moyai.dot_sources import GITHUB_MCP
@@ -190,6 +192,22 @@ async def test_connect_creates_one_private_hourly_attention_and_second_account_r
     assert (await inventory(ctx, "gmail"))["attention_status"] == "active"
 
 
+async def test_gitlab_sign_in_is_for_a_private_web_chat_and_never_for_dot(google):
+    ctx, database = google, google.product.database
+    # No "Use proactively" switch is offered for it, and a request that asks for one is not kept.
+    assert (await inventory(ctx, "gitlab"))["use_proactively"] is None
+    account = await connect(ctx, "gitlab")
+    async with database.sessions() as db:
+        row = await db.get(Connection, account["connection_id"])
+        assert not ConnectionPolicy.model_validate_json(row.policy).use_proactively and await db.get(PersonalDot, row.owner_id) is None
+        grant, = await database.resolve_grants(db, ctx.product.user_id, [row.id])
+        assert (grant.kind, grant.policy["oauth"], grant.read_only) == ("gitlab", True, False)
+        with pytest.raises(HTTPException):
+            await database.resolve_grants(db, ctx.product.user_id, [row.id], surface="automation")
+    # The built-in agent has no tools for it, so it is left out there and not refused as an unknown service.
+    assert selected_connections(RunScope("session", "turn", ctx.product.user_id, "model", [grant])) == ()
+
+
 async def test_account_of_a_removed_provider_is_not_offered_or_checked(google):
     ctx, database = google, google.product.database
     gmail = await connect(ctx, "gmail")
@@ -203,7 +221,7 @@ async def test_account_of_a_removed_provider_is_not_offered_or_checked(google):
         await db.flush()
         db.add(OAuthCredential(connection_id=identity, encrypted=database.security.seal({"access_token": "synthetic-only"})))
     listed = await ctx.client.get("/api/personal-connections")
-    assert {row["provider"] for row in listed.json()} == {"github", "google_calendar", "gmail"}
+    assert {row["provider"] for row in listed.json()} == {"github", "gitlab", "google_calendar", "gmail"}
     assert (await ctx.client.post("/api/personal-connections/linear/oauth")).status_code == 422
     async with database.sessions() as db:
         with pytest.raises(HTTPException) as refused:

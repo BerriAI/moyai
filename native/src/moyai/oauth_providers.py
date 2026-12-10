@@ -14,8 +14,10 @@ if TYPE_CHECKING:
     from .product_connections import ProductConnections
 
 # Slack keeps its existing PersonalSlack service, storage, callback and tools.
-OAuthProvider = Literal["github", "google_calendar", "gmail"]
-PROVIDERS: dict[OAuthProvider, str] = {"github": "GitHub", "google_calendar": "Google Calendar", "gmail": "Gmail"}
+OAuthProvider = Literal["github", "gitlab", "google_calendar", "gmail"]
+PROVIDERS: dict[OAuthProvider, str] = {
+    "github": "GitHub", "gitlab": "GitLab", "google_calendar": "Google Calendar", "gmail": "Gmail",
+}
 
 
 async def client_identity(service: ProductConnections, provider: OAuthProvider) -> str:

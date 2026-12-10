@@ -1,7 +1,7 @@
 """Git and gh for a coding CLI in a session computer: the broker adds the repository connection's credential.
 
 git and gh in the computer send their requests here with the turn's key; the runner passes them on. Each goes
-on to GitHub or GitLab with the person's own GitHub sign-in, or else with a token of the workspace connection
+on to GitHub or GitLab with the person's own sign-in there, or else with a token of the workspace connection
 selected for the chat, so no token enters the computer. A git request for a repository no selected connection
 covers goes on without one, as if git had asked the host itself.
 """
@@ -123,15 +123,28 @@ async def refusal(packets: Packets, session: str) -> Response | None:
 
 
 def own_account(scope: RunScope, provider: str = "github") -> Grant | None:
-    """The person's own GitHub sign-in, where the chat has it.
+    """The person's own GitHub or GitLab sign-in, where the chat has it.
 
-    git and gh then act as that person, as in their own terminal: GitHub decides what they may do, and nothing
+    git and gh then act as that person, as in their own terminal: the host decides what they may do, and nothing
     here adds a limit. That is for a chat the person is in, not for a run nobody watches.
     """
     return next((
         grant for grant in scope.grants
-        if grant.kind == provider == "github" and grant.policy.get("oauth") and scope.authority.surface == "web"
+        if grant.kind == provider and grant.policy.get("oauth") and scope.authority.surface == "web"
     ), None)
+
+
+def host(connections: ProductConnections, scope: RunScope, provider: str) -> str:
+    """Where the chat's git finds a provider: GitHub, or the GitLab the person signed in to, or else the one of the
+    workspace connection as it names it now."""
+    if provider == "github":
+        return GITHUB
+    if own_account(scope, provider) is not None:
+        return connections.connectors.gitlab.oauth_base_url
+    return next((
+        str(grant.policy["product"]["base_url"]) for grant in scope.grants
+        if grant.kind == "gitlab" and grant.policy.get("product")
+    ), "")
 
 
 def reason(error: Exception) -> str:
@@ -144,7 +157,7 @@ async def access(
 ) -> tuple[str, dict[str, str]]:
     """The repository's name on its host, and the credential for it: the person's own sign-in, or else the one
     workspace connection selected for the chat that allows this."""
-    account, user = own_account(scope, provider), "x-access-token"
+    account, user = own_account(scope, provider), "x-access-token" if provider == "github" else "oauth2"
     if account is not None:
         token = (await connections.credentials(scope, account, write=writing))["access_token"]
         return repository, {"Authorization": "Basic " + base64.b64encode(f"{user}:{token}".encode()).decode()}
@@ -169,7 +182,7 @@ async def access(
         info = await connections.execution.call(
             lambda bound: bound.gitlab.request("GET", f"/projects/{target}", token=token, base_url=origin),
         )
-        (name, _), user = metadata(info, origin=origin, target=target, requested_url=f"{origin}/{repository}"), "oauth2"
+        name, _ = metadata(info, origin=origin, target=target, requested_url=f"{origin}/{repository}")
     return name, {"Authorization": "Basic " + base64.b64encode(f"{user}:{token}".encode()).decode()}
 
 
@@ -216,11 +229,8 @@ def product_git_routes(runtime: Runtime) -> APIRouter:
         writing = "git-receive-pack" in (call, asked.get("service"))
         try:
             scope = await live(turn[0])
-            # The host is the one the connection names now, not the one the key was made with.
-            origin = GITHUB if provider == "github" else next((
-                str(grant.policy["product"]["base_url"]) for grant in scope.grants
-                if grant.kind == "gitlab" and grant.policy.get("product")
-            ), "")
+            # Read from the grants as they are now, not as they were when the key was made.
+            origin = host(connections, scope, provider)
             try:
                 # The repository address as the built-in agent reads one: a host's own path and nothing that steers it.
                 repository = urlsplit(canonical_repository_url(f"{origin}/{path.removesuffix('/' + call)}")).path[1:]

@@ -174,8 +174,8 @@ own `git`, and for GitHub `gh`, on the repositories that connection covers, at t
 ordinary address (`https://github.com/<owner>/<repository>`). The CLI can clone, push a
 branch and open the pull request (`gh pr create`). No token enters the computer.
 
-1. The worker tells the runner which hosts the chat has a repository connection for:
-   `https://github.com`, and the address of the connected GitLab.
+1. The worker tells the runner which hosts the chat has a repository connection or the
+   person's own sign-in for: `https://github.com`, and the address of the GitLab.
 2. The runner passes git's and gh's requests for those hosts on to the broker, with the
    turn's key. Before it starts the CLI it writes settings that only this turn's CLI
    and the commands it runs read, through `GIT_CONFIG_SYSTEM` and `GH_CONFIG_DIR` in
@@ -195,11 +195,11 @@ branch and open the pull request (`gh pr create`). No token enters the computer.
    - `/broker/native/github/...`, for gh, with a GitHub App installation token for the
      chat's GitHub repositories that reads code and reads or writes pull requests.
 
-### The person's own GitHub sign-in
+### The person's own GitHub or GitLab sign-in
 
-A private chat that has the person's own GitHub sign-in selected (**Settings →
+A private chat that has the person's own GitHub or GitLab sign-in selected (**Settings →
 Connections → Your apps**, see [Personal app connections](personal-app-connections.md))
-uses that sign-in for GitHub instead of the workspace's connection. `git` and `gh` then
+uses that sign-in for that host instead of the workspace's connection. `git` and `gh` then
 act as that person.
 
 - git reaches any repository on github.com with the person's token, and gh reaches
@@ -218,11 +218,24 @@ act as that person.
 - It is used only in a chat the person is in, not by an automation.
 - The token is added by the broker for each request and does not enter the computer.
 
+A GitLab sign-in works the same way for git, with these differences:
+
+- git reaches any project on the GitLab the sign-in was made on (`GITLAB_OAUTH_BASE_URL`,
+  `https://gitlab.com` unless the deployment names another), on any branch and with any
+  push option. `git push -o merge_request.create` opens the merge request as the person.
+- The sign-in asks for `read_user` and `write_repository`, which is git over HTTPS and
+  nothing of GitLab's API. There is no `glab` and no GitLab API route in the computer.
+- With both a GitLab sign-in and the workspace's GitLab connection selected, git uses the
+  sign-in, and reaches only the GitLab it was made on.
+- Only the coding CLIs use it. The built-in agent has no tools for a personal GitLab
+  sign-in and keeps working through the workspace's GitLab connection.
+
 What follows from how the requests are passed on is the same as for a workspace
 connection: git can only clone, fetch and push (no Git LFS), only an address that starts
-with `https://github.com/` is sent this way, only while a turn runs, and gh gets back an
-answer's body but does not follow a redirect to a download. The branch rule, the push
-options and the review and merge refusals below are for the workspace's connections.
+with `https://github.com/` or the GitLab's address is sent this way, only while a turn
+runs, and gh gets back an answer's body but does not follow a redirect to a download. The
+branch rule, the push options and the review and merge refusals below are for the
+workspace's connections.
 
 What git may do:
 

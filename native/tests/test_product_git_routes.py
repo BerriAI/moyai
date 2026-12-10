@@ -428,6 +428,26 @@ async def test_persons_own_github_sign_in_acts_as_them_with_no_limit_added_here(
     assert unwatched.returncode and "No GitHub connection selected for this chat allows reading org/secret." in unwatched.stderr
 
 
+async def test_persons_own_gitlab_sign_in_reaches_the_gitlab_they_signed_in_to_as_them(rig: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    computer, host, own = rig.computer, rig.host, Grant("own", "gitlab", 1, "", False, {"oauth": True, "product": None})
+    monkeypatch.setattr(personal_oauth, "credentials", AsyncMock(return_value={"access_token": "the-persons-own-token"}))
+    rig.connections.settings.gitlab_oauth_base_url = rig.gitlab
+    rig.turn.own.append(own)
+    rig.start_turn(grants=[own, *rig.grants])
+    # A project the workspace's connection was never given, any branch of it and any push option: GitLab decides.
+    assert not (await computer.git("clone", "-q", rig.gitlab + "/org/secret.git")).returncode
+    await computer.commit("secret", "A fix")
+    assert not (await computer.git("push", "-q", "-o", "ci.skip", "origin", "HEAD:main", cwd="secret")).returncode
+    assert "ci.skip" in (host.root / "org/secret.git/options").read_text()
+    assert host.credential() == "oauth2:the-persons-own-token" and not computer.holds("the-persons-own-token")
+    # GitHub is still reached with the workspace's connection, and a run nobody watches does not act as them.
+    assert not (await computer.git("clone", "-q", "https://github.com/org/repo")).returncode
+    assert host.credential().startswith("x-access-token:") and "the-persons-own-token" not in host.credential()
+    rig.start_turn(grants=[own, *rig.grants], surface="automation")
+    unwatched = await computer.git("ls-remote", "origin", cwd="secret")
+    assert unwatched.returncode and "No GitLab connection selected for this chat allows reading org/secret." in unwatched.stderr
+
+
 @pytest.mark.skipif(shutil.which("gh") is None, reason="gh is not installed here")
 async def test_gh_in_a_checkout_knows_its_repository_and_opens_a_pull_request_with_no_token_of_its_own(
     rig: SimpleNamespace,

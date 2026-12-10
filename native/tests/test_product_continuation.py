@@ -814,7 +814,9 @@ async def test_real_pg_gitlab_continuation_copies_provider_origin_and_project_wi
     selected = Grant("gitlab-selected", "gitlab", 1, "", policy={"product": {
         "base_url": "https://gitlab.example.test", "repository_id": 42,
     }})
-    connections = SimpleNamespace(prepare_repository=AsyncMock(), resolve_grants=AsyncMock(return_value=[selected]))
+    # A person's own GitLab sign-in names no project, and is passed over for the one that does.
+    own = Grant("a-persons-own", "gitlab", 1, "", policy={"oauth": True, "product": None})
+    connections = SimpleNamespace(prepare_repository=AsyncMock(), resolve_grants=AsyncMock(return_value=[own, selected]))
     product.runtime.product_connections = product.database.product_connections = connections
     result = await admit(product, connections=["gitlab-selected"])
     async with product.database.sessions() as db:
@@ -849,7 +851,7 @@ async def test_real_pg_gitlab_historical_memory_rechecks_exact_frozen_selection(
             "repository_id": 43 if case == "wrong-project" else 42,
         }},
     )
-    prepared.scope.grants = [selected]
+    prepared.scope.grants = [Grant("a-persons-own", "gitlab", 1, "", policy={"oauth": True, "product": None}), selected]
     prepared.workspace = {"provider": "modal", "id": "sb-gitlab-original"}
     context = await workspace._selection(None, {
         "repo_url": "https://gitlab.example.test/group/sub/project", "gitlab_project_id": 42,

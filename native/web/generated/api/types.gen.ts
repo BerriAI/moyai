@@ -9492,7 +9492,7 @@ export type PersonalOAuthView = {
     /**
      * Provider
      */
-    provider: 'github' | 'google_calendar' | 'gmail';
+    provider: 'github' | 'gitlab' | 'google_calendar' | 'gmail';
     /**
      * Reconnect Required
      */
@@ -20080,7 +20080,7 @@ export type DisconnectPersonalConnectionData = {
         /**
          * Provider
          */
-        provider: 'github' | 'google_calendar' | 'gmail';
+        provider: 'github' | 'gitlab' | 'google_calendar' | 'gmail';
     };
     query?: never;
     url: '/api/personal-connections/{provider}';
@@ -20110,7 +20110,7 @@ export type UpdatePersonalConnectionAttentionData = {
         /**
          * Provider
          */
-        provider: 'github' | 'google_calendar' | 'gmail';
+        provider: 'github' | 'gitlab' | 'google_calendar' | 'gmail';
     };
     query?: never;
     url: '/api/personal-connections/{provider}/attention';
@@ -20143,7 +20143,7 @@ export type StartPersonalConnectionData = {
         /**
          * Provider
          */
-        provider: 'github' | 'google_calendar' | 'gmail';
+        provider: 'github' | 'gitlab' | 'google_calendar' | 'gmail';
     };
     query?: never;
     url: '/api/personal-connections/{provider}/oauth';

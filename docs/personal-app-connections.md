@@ -14,6 +14,7 @@ as the person who authorized Moyai.
 | Provider | Shared app configuration | Callback |
 | --- | --- | --- |
 | GitHub | `GITHUB_USER_APP_CLIENT_ID` and `GITHUB_USER_APP_CLIENT_SECRET` for a GitHub App, or `GITHUB_OAUTH_CLIENT_ID` and `GITHUB_OAUTH_CLIENT_SECRET` for a classic OAuth App | `/oauth/github/callback` |
+| GitLab | `GITLAB_OAUTH_CLIENT_ID` and `GITLAB_OAUTH_CLIENT_SECRET` for an OAuth application on `GITLAB_OAUTH_BASE_URL` (`https://gitlab.com` unless set) | `/oauth/gitlab/callback` |
 | Slack | Existing Personal Slack service and `SLACK_CLIENT_ID` / `SLACK_CLIENT_SECRET` | Existing `/oauth/slack/callback` |
 
 Linear and Notion are not built-in accounts: the gateway's MCP servers provide
@@ -62,6 +63,23 @@ homepage and exact callback using the deployment URL, and store its client pair
 under `GITHUB_OAUTH_CLIENT_ID` / `GITHUB_OAUTH_CLIENT_SECRET`. Users only click
 Connect; they never create an app. A local test registration can use a loopback
 callback and should remain separate from production.
+
+**GitLab.** Register one OAuth application on the GitLab people use: an
+instance-wide application in the Admin area of a self-managed GitLab, or a group
+application on gitlab.com. Make it confidential, give it the deployment's
+`/oauth/gitlab/callback` as its redirect URI and the scopes `read_user` and
+`write_repository`, and store its application ID and secret as
+`GITLAB_OAUTH_CLIENT_ID` / `GITLAB_OAUTH_CLIENT_SECRET`. For a self-managed GitLab
+also set `GITLAB_OAUTH_BASE_URL` to its HTTPS origin, such as
+`https://gitlab.example.com`; it must be reachable from the public internet, as
+for the workspace's GitLab connection. Sign-in uses S256 PKCE. GitLab's tokens
+last two hours and renew on the server.
+
+A GitLab sign-in is used by `git` in the person's private Claude Code, Codex and
+OpenCode chats, where it acts as that person with no limit added by Moyai (see
+[Coding CLIs](coding-clis.md)). It is not used by the built-in agent, Slack,
+automations, bots or Dot, and it does not replace the workspace's GitLab
+connection, which stays available beside it.
 
 Setting either GitHub App user field selects that registration, even when a
 classic OAuth pair is also configured. Both fields must be present to connect.

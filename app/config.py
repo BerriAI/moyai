@@ -377,6 +377,10 @@ class Settings(KubernetesSandboxConfig):
     demo_step_seconds: float = Field(default=0.8, ge=0, le=10)
     # Explicit opt-in for a local GitLab instance; remote origins require HTTPS.
     gitlab_allow_loopback_http: bool = False
+    # Personal GitLab authorizations use one application registered on this GitLab.
+    gitlab_oauth_base_url: str = "https://gitlab.com"
+    gitlab_oauth_client_id: str = ""
+    gitlab_oauth_client_secret: str = Field(default="", repr=False)
     github_client_id: str = ""
     github_client_secret: str = ""
     # Personal GitHub authorizations use one deployment-owned registration.

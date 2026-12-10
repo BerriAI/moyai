@@ -5349,21 +5349,14 @@
             "title": "Connection Id"
           },
           "provider": {
-            "anyOf": [
-              {
-                "enum": [
-                  "github",
-                  "google_calendar",
-                  "gmail"
-                ],
-                "type": "string"
-              },
-              {
-                "const": "slack",
-                "type": "string"
-              }
+            "enum": [
+              "github",
+              "google_calendar",
+              "gmail",
+              "slack"
             ],
-            "title": "Provider"
+            "title": "Provider",
+            "type": "string"
           },
           "reason": {
             "maxLength": 500,
@@ -16808,6 +16801,7 @@
           "provider": {
             "enum": [
               "github",
+              "gitlab",
               "google_calendar",
               "gmail"
             ],
@@ -33840,6 +33834,7 @@
             "schema": {
               "enum": [
                 "github",
+                "gitlab",
                 "google_calendar",
                 "gmail"
               ],
@@ -33884,6 +33879,7 @@
             "schema": {
               "enum": [
                 "github",
+                "gitlab",
                 "google_calendar",
                 "gmail"
               ],
@@ -33938,6 +33934,7 @@
             "schema": {
               "enum": [
                 "github",
+                "gitlab",
                 "google_calendar",
                 "gmail"
               ],
