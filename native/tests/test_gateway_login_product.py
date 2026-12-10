@@ -16,7 +16,6 @@ import psycopg
 import pytest
 import pytest_asyncio
 from app.connector_errors import ConnectorError
-from app.native_contract import core_contract
 from app.schema_migrations import migrate
 from fastapi import HTTPException
 from pydantic_ai.models.test import TestModel as LocalTestModel
@@ -31,7 +30,7 @@ from test_product_deployment import isolated_postgres as postgres_fixture
 
 from moyai.api import create_app
 from moyai.bot_slack_models import BotSlackInboxSchedule
-from moyai.bot_teams import BotTeamsMessage
+from moyai.bot_teams import BotTeamsApp, BotTeamsMessage
 from moyai.gateway_login_models import GatewayCredential
 from moyai.models import SlackInbox, Turn
 from moyai.product_identity import ProductGrant
@@ -1155,18 +1154,19 @@ async def test_a_teams_sender_signs_in_once_from_the_bots_link_and_is_then_that_
         assert (await sign_in(alice, gateway)).status_code == 303
         alice.headers["X-CSRF-Token"] = (await alice.get("/api/me")).json()["csrf"]
         bot = (await alice.post("/api/bots", json={"request_key": "teams", "name": "Release helper"})).json()["bot"]
-        # Teams needs the Microsoft tenant's ID and nothing else of a Microsoft sign-in, which any other way of signing
-        # in does need. Every role has to name the same tenant.
+        # Teams needs no Microsoft sign-in here, which any other way of signing in does need: its people sign in with
+        # the gateway. The tenant of the bot's Microsoft application is given with its ID and secret, and is the bot's.
         application = {"revision": bot["revision"], "app_id": APP, "client_secret": "synthetic"}
         unnamed = await alice.put(f"/api/bots/{bot['id']}/teams", json=application)
-        assert (unnamed.status_code, unnamed.json()["detail"]) == (409, "Teams needs this deployment's public HTTPS URL and ENTRA_TENANT_ID.")
-        settings.entra_tenant_id = TENANT
-        assert core_contract(settings)["entra"] == {"tenant": TENANT, "client": ""}
+        assert (unnamed.status_code, unnamed.json()["detail"]) == (422, "Give the directory (tenant) ID of the bot's Microsoft application.")
+        assert (await alice.put(f"/api/bots/{bot['id']}/teams", json=application | {"tenant_id": "contoso"})).status_code == 422
         settings.moyai_gateway_login = False
         assert teams.public_url() is None
         settings.moyai_gateway_login = True
-        connected = await alice.put(f"/api/bots/{bot['id']}/teams", json=application)
-        assert connected.status_code == 200, connected.text
+        connected = await alice.put(f"/api/bots/{bot['id']}/teams", json=application | {"tenant_id": TENANT})
+        assert connected.status_code == 200 and connected.json()["tenant_id"] is None, connected.text
+        async with database.sessions() as db:
+            assert type(teams).adapter(teams, await db.get(BotTeamsApp, bot["id"]))._tenant_id == TENANT
 
         # Someone who has not signed in from Teams is not answered yet, the bot's creator included. In a personal chat
         # the bot says where to sign in; where others would read its reply, it asks for a personal chat. Their

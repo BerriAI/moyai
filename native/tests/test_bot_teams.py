@@ -104,7 +104,7 @@ async def teams(admitted_product, monkeypatch):
     channel, sent, replies, failures = recorded_channel(monkeypatch)
     bot = (await database.bots.create(product.actor, BotCreate(request_key="teams", name="Release helper"))).bot
     view = await database.bot_teams.configure(product.actor, bot.id, BotTeamsConfigure(
-        revision=bot.revision, app_id=APP, client_secret="synthetic",
+        revision=bot.revision, app_id=APP, client_secret="synthetic", tenant_id=APP,
     ))
     assert view.app_id == APP and view.tenant_id == TENANT
     assert view.messaging_url == f"https://moyai.example.test/hooks/bots/{bot.id}/teams"
@@ -318,6 +318,21 @@ async def test_a_message_authenticated_before_the_application_was_replaced_is_no
     with pytest.raises(HTTPException) as replaced:
         await receive(teams, activity())
     assert replaced.value.status_code == 404 and await rows(teams) == []
+
+
+async def test_the_bot_is_in_the_tenant_its_people_sign_in_with_whichever_was_given_with_it(teams):
+    async with teams.database.sessions() as db:
+        app = await db.get(BotTeamsApp, teams.bot_id)
+    assert type(teams.service).adapter(teams.service, app)._tenant_id == TENANT
+
+
+async def test_teams_is_not_connected_at_an_address_microsoft_cannot_reach(teams, monkeypatch):
+    monkeypatch.setattr(teams.database.settings, "public_url", "http://moyai.example.test")
+    with pytest.raises(HTTPException) as unreachable:
+        await teams.service.configure(teams.product.actor, teams.bot_id, BotTeamsConfigure(revision=1, app_id=APP, client_secret="s"))
+    assert (unreachable.value.status_code, unreachable.value.detail) == (
+        409, "Teams needs this deployment's public HTTPS URL, and Microsoft sign-in unless LiteLLM Gateway signs everyone in.",
+    )
 
 
 async def test_the_routes_bound_the_request_and_serve_the_package_as_a_download(teams):

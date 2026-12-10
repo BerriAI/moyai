@@ -19,19 +19,19 @@ do in web chat. Files, cards and streamed progress are not supported yet.
 
 ## Setup
 
-Teams needs Microsoft sign-in (`ENTRA_TENANT_ID`, `ENTRA_CLIENT_ID`,
-`ENTRA_CLIENT_SECRET`) and a public HTTPS `MOYAI_PUBLIC_URL`. With
-`MOYAI_GATEWAY_LOGIN=true` nobody signs in with Microsoft, and `ENTRA_TENANT_ID`
-alone is enough: it names the Microsoft tenant whose people the bot answers. Set
-it for every role. An installation that already has all three set can leave
-them; taking two away changes every role's configuration, so restart all roles
-together.
+Teams needs a public HTTPS `MOYAI_PUBLIC_URL`. With `MOYAI_GATEWAY_LOGIN=true`
+it needs nothing else: people sign in with LiteLLM Gateway from the bot's link,
+and no Microsoft sign-in setting is read. Any other way of signing in also needs
+Microsoft sign-in (`ENTRA_TENANT_ID`, `ENTRA_CLIENT_ID`, `ENTRA_CLIENT_SECRET`).
 The bot's creator then opens **Microsoft Teams** in the bot's settings and:
 
-1. Creates a single-tenant Azure Bot in the same Microsoft tenant, sets its
-   messaging endpoint to the address shown, and turns on the Teams channel.
-2. Saves the application (client) ID and a client secret. Moyai stores the
-   secret encrypted and never shows it again.
+1. Creates a single-tenant Azure Bot, sets its messaging endpoint to the address
+   shown, and turns on the Teams channel. Where the deployment has Microsoft
+   sign-in, the bot is created in that tenant.
+2. Saves the application (client) ID and a client secret, and with
+   `MOYAI_GATEWAY_LOGIN=true` the directory (tenant) ID Azure shows beside them:
+   a single-tenant bot cannot reply without it. Moyai stores the secret
+   encrypted and never shows it again.
 3. Downloads the Teams app package and uploads it in Teams, then adds it to
    each team or chat where people should be able to @mention it.
 

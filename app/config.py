@@ -234,11 +234,10 @@ class Settings(KubernetesSandboxConfig):
         from uuid import UUID
         values = (self.entra_tenant_id, self.entra_client_id, self.entra_client_secret)
         if any(values):
-            # Where LiteLLM Gateway signs everyone in, the tenant alone names whose people a bot answers in Teams.
-            if not all(values) and (any(values[1:]) or not self.gateway_only()):
+            if not all(values):
                 raise ValueError("Set ENTRA_TENANT_ID, ENTRA_CLIENT_ID and ENTRA_CLIENT_SECRET together.")
             try:
-                for value in filter(None, values[:2]):
+                for value in values[:2]:
                     if str(UUID(value)) != value.lower():
                         raise ValueError
             except ValueError:
