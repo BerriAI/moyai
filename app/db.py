@@ -1075,7 +1075,7 @@ class Store:
         slack_count = conn.execute("SELECT COUNT(*) FROM users WHERE kind='slack' AND email=?", (email,)).fetchone()[0]
         ambiguous = len(google) > 1 or slack_count > 1
         for row in slack:
-            if row['link_method'] in ('manual', 'gateway'):
+            if row['link_method'] == 'manual':
                 continue
             target = google[0]['id'] if len(google) == 1 else None
             if row['linked_user_id']:

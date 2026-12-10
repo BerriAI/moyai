@@ -258,6 +258,18 @@ def test_private_network_ui_access_is_explicit_and_preserves_broker_credentials(
             Settings(_env_file=None, **(values | changes))
 
 
+def test_gateway_sign_in_reads_no_slack_profile_unless_cloudflare_access_signs_people_in():
+    assert Settings(_env_file=None).slack_identity_linking_enabled
+    assert not Settings(_env_file=None, moyai_gateway_login=True).slack_identity_linking_enabled
+    access = {
+        'public_url': 'https://private.example.test', 'broker_url': 'https://broker.example.test',
+        'cloudflare_access_team_domain': 'example.cloudflareaccess.com', 'cloudflare_access_audience': 'ui-aud',
+        'cloudflare_access_broker_audience': 'broker-aud', 'cloudflare_access_login': True,
+        'google_allowed_domains': 'example.test', 'google_admin_emails': 'admin@example.test',
+    }
+    assert Settings(_env_file=None, moyai_gateway_login=True, **access).slack_identity_linking_enabled
+
+
 @pytest.mark.parametrize("issuer", ["https://company.okta.com", "https://login.example.com/oauth2/default"])
 def test_okta_settings_require_scoped_verified_identity_policy(issuer):
     values = dict(_env_file=None, okta_issuer=issuer, okta_client_id="client", okta_client_secret="secret",

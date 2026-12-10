@@ -57,9 +57,12 @@ The link between a Slack account and a gateway account lasts until that person s
 of Moyai; the bot then shows a new link. It shows one too while the gateway refuses
 their sign-in, and answers again if the gateway renews it. Whoever signs in from a link
 becomes that Slack account here, so never sign in from a link someone else sent you;
-signing out of Moyai undoes it. While this sign-in is on, a Slack profile's email no
-longer decides who a sender is and no longer refuses anyone. A bot installed in Slack as
-its own app does not recognise senders while this sign-in is on.
+signing out of Moyai undoes it. While this sign-in is on, Moyai does not read a sender's
+Slack profile: no sender is looked up, refused or matched to an account by email, and
+`SLACK_IDENTITY_LINKING_ENABLED` has no effect. A sender Moyai has not seen before is
+shown by their Slack ID, the link from a web chat to a person's Slack direct messages is
+off, and a bot installed in Slack as its own app does not recognise senders or message
+people directly.
 
 Their model list follows the gateway too. The picker offers the models LiteLLM lets
 that user and team call. Moyai keeps the list with their sign-in, asks the gateway

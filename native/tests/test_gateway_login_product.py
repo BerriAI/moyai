@@ -6,7 +6,6 @@ import asyncio
 import hashlib
 import json
 import time
-from datetime import UTC, datetime
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
@@ -609,6 +608,7 @@ async def slack_message(
         "type": "event_callback", "team_id": "TTEST0001", "event_id": f"event-{stamp}-{event['type']}", "event": event,
     })
     private = [request for request in asked if request["url"] == "https://slack.com/api/chat.postEphemeral"]
+    assert not any("/users." in request["url"] for request in asked)  # No sender is looked up in Slack.
     assert all((reply["channel"], reply["user"], reply.get("thread_ts")) == (event["channel"], user, event.get("thread_ts")) for reply in private)
     return [reply["text"].partition("|")[0].removeprefix("<") for reply in private]
 
@@ -640,7 +640,8 @@ async def test_a_slack_sender_signs_in_once_from_the_bots_link_and_then_spends_a
     runtime, gateway, browser = product
     settings, identity, store = runtime.product.settings, runtime.product.identity, runtime.product.store_proxy
     settings.slack_bot_enabled, settings.slack_session_users, settings.slack_signing_secret = True, "*", "local-slack-signature"
-    settings.slack_thread_chat_enabled, settings.slack_dm_enabled, settings.slack_identity_linking_enabled = True, True, False
+    settings.slack_thread_chat_enabled = settings.slack_dm_enabled = True
+    assert not settings.slack_identity_linking_enabled  # No Slack profile is read where the gateway signs everyone in.
     await asyncio.to_thread(runtime.product_slack.connectors.save, "slack", {"access_token": "synthetic-user-token", "bot": {
         "access_token": "synthetic-bot-token", "bot_user_id": "UBOT00001", "app_id": "ADEV00001",
         "team": {"id": "TTEST0001"}, "scope": "chat:write",
@@ -758,15 +759,6 @@ async def test_a_slack_sender_signs_in_once_from_the_bots_link_and_then_spends_a
         gateway.refuse_token = False
         assert await gateway_login.authorize_request(model_call(), runtime.database, ACCOUNT)
         assert await payers("1792100000.016") == {ACCOUNT}
-
-        # A later check of the Slack profile leaves the link alone, and with gateway sign-in turned off a sender whose
-        # profile is eligible is still recognised.
-        checked = datetime.now(UTC).isoformat()
-        await asyncio.to_thread(runtime.product_connections.identities.record_profile, {"id": BOB}, "bob@example.test", True, checked, "Bob")
-        settings.moyai_gateway_login = False
-        assert (await identity.current(BOB)).id == BOB
-        settings.moyai_gateway_login = True
-        assert await person(BOB) == BOBS_ACCOUNT
 
         # When the gateway ends someone's sign-in, they are shown a new link instead of an answer that would fail.
         await credential_runs_out(runtime, BOBS_ACCOUNT)
