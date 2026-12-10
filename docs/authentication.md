@@ -64,8 +64,9 @@ due in between stays paused until its owner turns it on again.
 
 In Helm and Docker installations the person is an individual account, listed
 under **Settings > Users**.
-The account belongs to that gateway: the same user ID on a different gateway is a
-different account. Set the variable for every role. It is unavailable while
+A deployment signs people in through one gateway. Once someone has signed in,
+pointing `LITELLM_API_BASE` at a different gateway makes sign-in fail: it does not
+start a second set of accounts beside the first. Set the variable for every role. It is unavailable while
 Cloudflare Access sign-in is on.
 
 Set it up once:

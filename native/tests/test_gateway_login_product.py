@@ -108,6 +108,24 @@ async def test_an_account_stops_working_when_the_deployment_turns_gateway_sign_i
         assert (await alice.get("/api/me")).status_code == 401
 
 
+async def test_a_deployment_signs_people_in_through_one_gateway(product):
+    from sqlalchemy import text
+
+    runtime, gateway, browser = product
+
+    async def account(identity: str) -> None:
+        async with runtime.database.engine.begin() as db:
+            await db.execute(text("INSERT INTO moyai.users VALUES (:id,'litellm','','Earlier',NULL,'c','u')"), {"id": identity})
+
+    await account("litellm:" + "0" * 64 + ":zed")
+    async with browser() as alice:
+        assert (await sign_in(alice, gateway)).headers["location"] == "/?signin=failed"
+        assert (await alice.get("/api/me")).status_code == 401
+        # A deployment an earlier release let onto two gateways keeps both.
+        await account(ACCOUNT.removesuffix("alice") + "bob")
+        assert (await sign_in(alice, gateway)).headers["location"] == "/"
+
+
 async def gateway_administrator(client: httpx.AsyncClient, gateway: Gateway) -> None:
     """Sign in a second gateway user, whom the gateway calls a proxy admin."""
     gateway.user_id, gateway.user_role = "root", "proxy_admin"
