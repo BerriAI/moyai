@@ -461,6 +461,14 @@ class ProductIdentityAdapter:
             row["id"]: ProductAccountProfile(name=row["name"] or row["email"], locator=row["locator"]) for row in rows
         }
 
+    async def gateway_account(self, db: AsyncSession, actor_id: str) -> str | None:
+        """The gateway account a Slack sender signed in as from the bot's link, while the gateway is the only sign-in."""
+        if not self.settings.gateway_only() or not actor_id.startswith("slack:"):
+            return None
+        return await db.scalar(text(
+            f"SELECT linked_user_id FROM {self._table('users')} WHERE id=:id AND link_method='gateway'",
+        ), {"id": actor_id})
+
     async def personal_memory_owner(self, db: AsyncSession, actor_id: str) -> str | None:
         """Resolve a verified relationship, never issue an owner's authority.
 
@@ -469,6 +477,8 @@ class ProductIdentityAdapter:
         """
         from app.identities import PROFILE_MAX_AGE_SECONDS
 
+        if self.settings.gateway_only():
+            return await self.gateway_account(db, actor_id)
         if not self.settings.person_login_enabled():
             return None
         actor = (await db.execute(text(

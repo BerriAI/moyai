@@ -9,6 +9,7 @@ from sqlalchemy import or_, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ..gateway_login import sign_in_stands
 from ..models import PayerMode, Session, Turn, User, WorkspaceBillingPolicy
 from ..product_identity import ProductGrant
 
@@ -61,6 +62,21 @@ async def change_policy(db: AsyncSession, edit: BillingPolicyEdit, admin: User) 
     return BillingPolicyView(mode=edit.mode, revision=edit.revision + 1, includes_tool_access=bool(updated[0]))
 
 
+async def chat_policy(database: Database, db: AsyncSession, session: Session) -> BillingPolicyView:
+    """The workspace setting as it applies to one chat, thread or bot.
+
+    Where people sign in through the gateway, whoever made it pays for other people's messages and lends them tools
+    only while Moyai holds a gateway sign-in of theirs that the gateway has not refused. Otherwise each message is
+    its sender's.
+    """
+    setting, identity = await policy(db), database._identity()
+    if identity.settings.gateway_only() and not await sign_in_stands(
+        database, db, await identity.gateway_account(db, session.owner_id) or session.owner_id,
+    ):
+        return setting.model_copy(update={"mode": "message_sender"})
+    return setting
+
+
 def shared_web_chat(session: Session) -> bool:
     return session.surface == "restricted_web" or (session.surface == "web" and session.visibility == "shared")
 
@@ -76,7 +92,7 @@ async def bind_payer(database: Database, db: AsyncSession, turn: Turn, session: 
     collaborative = interactive and bot is None and shared_web_chat(session)
     if session.owner_id == turn.actor_id and not collaborative:
         return
-    setting = await policy(db)
+    setting = await chat_policy(database, db, session)
     if collaborative and setting.includes_tool_access:
         turn.tool_ownership = setting.mode
     if session.owner_id == turn.actor_id:

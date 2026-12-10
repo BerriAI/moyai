@@ -37,8 +37,37 @@ lists and a chat's sharing list show it under each name. An account another sign
 has no such ID, so those lists show none under it and the ID under one person never leads
 to someone else. Their
 model calls then run as that user and team, so the gateway's own model access, budgets
-and rate limits apply to them. Work that runs for anyone else, such as a Slack sender,
-keeps using `LITELLM_API_KEY`.
+and rate limits apply to them. Work that runs for anyone else keeps using
+`LITELLM_API_KEY`.
+
+Slack uses the same sign-in. When someone who has not signed in from Slack mentions the
+bot or sends it a direct message, the bot does not answer. It shows them, where nobody
+else sees it, a link to sign in with the gateway. The page behind the link names their
+Slack account. The link has to be opened within ten minutes and works once. After they
+sign in from it, Moyai answers that Slack account as their gateway account: it can use
+their memory and connected accounts, and its model calls run under a gateway sign-in.
+Whose sign-in follows the workspace billing setting, as it does for a shared chat on the
+web: the sender's own, or that of whoever started the thread. Whoever started a thread
+or a shared chat pays for another person's message, and in a shared chat lends them
+tools, only while Moyai holds a gateway sign-in of theirs that the gateway has not
+refused. Once they have signed out, or the gateway has refused a renewal as no longer
+valid (`invalid_grant`, for example because the account was deactivated or left its
+team, or the sign-in was revoked or ran out), each new message is its sender's. That
+lasts until the gateway renews the sign-in at a request of their own, or they sign in
+again. Moyai learns of a refusal when the sign-in next comes up for renewal, so a
+message already accepted with them as payer still fails, as does an approval or answer
+that continues it. Nothing a Slack sender does runs on `LITELLM_API_KEY`.
+
+The link between a Slack account and a gateway account lasts until that person signs out
+of Moyai; the bot then shows a new link. It shows one too while the gateway refuses
+their sign-in, and answers again if the gateway renews it. Whoever signs in from a link
+becomes that Slack account here, so never sign in from a link someone else sent you;
+signing out of Moyai undoes it. While this sign-in is on, Moyai does not read a sender's
+Slack profile: no sender is looked up, refused or matched to an account by email, and
+`SLACK_IDENTITY_LINKING_ENABLED` has no effect. A sender Moyai has not seen before is
+shown by their Slack ID, the link from a web chat to a person's Slack direct messages is
+off, and a bot installed in Slack as its own app does not recognise senders or message
+people directly.
 
 Their model list follows the gateway too. The picker offers the models LiteLLM lets
 that user and team call. Moyai keeps the list with their sign-in, asks the gateway
@@ -60,10 +89,11 @@ each person gets a new account for their gateway user. The accounts the earlier 
 made are kept but are no longer accounts here. Nobody can sign in to them, the work
 scheduled under them stops, and they are not listed under **Settings > Users** or
 offered when sharing a chat. Microsoft Teams stops, because a Teams sender is recognised
-by their Microsoft sign-in account. A Slack sender is still recognised, but what they
-did from Slack through their earlier account (personal memory, their bots, GitHub
-sign-in) stops. Turning it off again brings the accounts back; an automation that came
-due in between stays paused until its owner turns it on again.
+by their Microsoft sign-in account. A Slack sender is answered again once they sign in
+from the bot's link, as their new account: what they did from Slack through their
+earlier account (personal memory, GitHub sign-in) does not come back. Turning it off
+again brings the accounts back; an automation that came due in between stays paused
+until its owner turns it on again.
 
 In Helm and Docker installations the person is an individual account, listed
 under **Settings > Users**.

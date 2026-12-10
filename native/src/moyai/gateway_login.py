@@ -13,6 +13,7 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import html
 import json
 import secrets
 import time
@@ -34,7 +35,7 @@ from cryptography.fernet import InvalidToken
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from fastapi import APIRouter, HTTPException, Request, Response
-from fastapi.responses import RedirectResponse
+from fastapi.responses import HTMLResponse, RedirectResponse
 from jwt.algorithms import ECAlgorithm
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -53,6 +54,7 @@ FLOW_SECONDS = 600
 RENEW_BEFORE_SECONDS = 60
 MODELS_SECONDS = 300
 SIGN_IN_AGAIN = "Sign in to LiteLLM Gateway again to keep using models."
+LINK_ENDED = "This link has expired or was already used. Message Moyai again for a new one."
 Unreachable = httpx.HTTPError  # The gateway did not answer a renewal; the grant is kept and the call retried.
 
 
@@ -186,7 +188,8 @@ async def authorize_request(request: Any, database: Database, actor_id: str, *, 
     async with database.sessions.begin() as db:
         row = await db.get(GatewayCredential, actor_id, with_for_update=True)
         if row is None:
-            if connection_id is not None:
+            # While the gateway is the only sign-in, a Slack sender who has not signed in has no key to fall back to.
+            if connection_id is not None or (actor_id.startswith("slack:") and database._identity().settings.gateway_only()):
                 raise PermissionError(SIGN_IN_AGAIN)
             return False
         saved = json.loads(database.security.unseal(row.encrypted))
@@ -206,10 +209,14 @@ async def authorize_request(request: Any, database: Database, actor_id: str, *, 
                     "grant_type": "refresh_token", "refresh_token": saved["refresh_token"],
                 })
             except httpx.HTTPStatusError as refused:
-                # A gateway that is down keeps the grant; only a refusal means signing in again.
+                # A gateway that is down says nothing about the sign-in; only a refusal does.
                 if refused.response.status_code >= 500:
                     raise
-                raise PermissionError(SIGN_IN_AGAIN) from None
+                if not _ended(refused.response):
+                    raise PermissionError(SIGN_IN_AGAIN) from None
+                # The gateway no longer takes this sign-in. That is remembered by dropping its access token, which a
+                # renewal brings back: the gateway may take the sign-in again, so the next request asks it again.
+                renewed = {**saved, "access_token": ""}
             except (ValueError, KeyError, TypeError):
                 raise PermissionError(SIGN_IN_AGAIN) from None
             if (renewed["user_id"], renewed.get("team_id")) != (saved["user_id"], saved.get("team_id")) or (
@@ -218,7 +225,8 @@ async def authorize_request(request: Any, database: Database, actor_id: str, *, 
                 raise PermissionError(SIGN_IN_AGAIN)
             saved = renewed
             row.encrypted, row.revision = database.security.seal(saved), row.revision + 1
-    token = saved["access_token"]
+    if not (token := saved["access_token"]):
+        raise PermissionError(SIGN_IN_AGAIN)
     if not saved["bound"]:
         request.headers["Authorization"] = "Bearer " + token
         return True
@@ -226,6 +234,23 @@ async def authorize_request(request: Any, database: Database, actor_id: str, *, 
     request.headers["Authorization"] = "DPoP " + token
     request.headers["DPoP"] = proof(saved["key"], request.method, saved["issuer"] + route, token)
     return True
+
+
+def _ended(refusal: httpx.Response) -> bool:
+    """Whether a token endpoint's refusal says the sign-in itself is no longer good (RFC 6749, section 5.2)."""
+    try:
+        return refusal.json()["error"] == "invalid_grant"
+    except (ValueError, KeyError, TypeError):
+        return False
+
+
+async def sign_in_stands(database: Database, db: AsyncSession, actor_id: str) -> bool:
+    """Whether Moyai holds a gateway sign-in for this person that the gateway has not refused as no longer good.
+
+    This reads what is stored and asks the gateway nothing, so that a transaction can decide by it.
+    """
+    row = await db.get(GatewayCredential, actor_id)
+    return bool(row and json.loads(database.security.unseal(row.encrypted)).get("access_token"))
 
 
 async def remove_resource_connection(db: AsyncSession, saved: dict[str, Any], user_id: str) -> None:
@@ -251,6 +276,7 @@ async def models(database: Database, actor_id: str) -> list[str]:
     """
     enabled = database.settings.models
     async with database.sessions() as db:
+        actor_id = await database._identity().gateway_account(db, actor_id) or actor_id
         row = await db.get(GatewayCredential, actor_id) if database.settings.gateway_login else None
     saved = json.loads(database.security.unseal(row.encrypted)) if row else {}
     connection_id, listed = saved.get("connection_id"), saved.get("models", [])
@@ -282,12 +308,14 @@ async def models(database: Database, actor_id: str) -> list[str]:
     return [*listed, *(name for name in enabled if name not in listed and gateway_model(name) in listed)] or enabled
 
 
-async def sign_out(database: Database, user_id: str) -> None:
-    """End every session of someone who signed in through the gateway, and their gateway grant.
+async def sign_out(runtime: Runtime, user_id: str) -> None:
+    """End every session of someone who signed in through the gateway, their gateway grant and their chat links.
 
     The emptied row stays so their unfinished work cannot continue on the deployment key. Revocation
     is best effort; the credential expires in minutes either way.
     """
+    database = runtime.database
+    await source_io(runtime.product.store_proxy.unlink_senders_from_gateway, user_id)
     async with database.sessions.begin() as db:
         user = await db.get(User, user_id, with_for_update=True)
         row = await db.get(GatewayCredential, user_id, with_for_update=True)
@@ -306,21 +334,55 @@ async def sign_out(database: Database, user_id: str) -> None:
         pass
 
 
+async def signed_in(database: Database, actor_id: str) -> bool:
+    """Whether a model call for this person would leave under their own gateway sign-in right now."""
+    try:
+        return await authorize_request(httpx.Request("GET", origin(database)), database, actor_id)
+    except PermissionError:
+        return False
+
+
+def chat_link(database: Database, sender_id: str, name: str, audit: int) -> str:
+    """Where a bot sends a chat sender to sign in. Signing in from it makes that sender the gateway account.
+
+    ``name`` tells the person which chat account it is. ``audit`` is the sender's latest identity audit row. The
+    link has to be opened within ten minutes, and works until that sender is next tied to an account or untied
+    from one: once.
+    """
+    return database.settings.public_url.rstrip("/") + "/auth/litellm/chat?" + urlencode({"link": database.security.seal({
+        "chat_link": {"id": sender_id, "name": name, "audit": audit},
+    })})
+
+
+def _page(text: str, action: str = "") -> HTMLResponse:
+    return HTMLResponse(
+        '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">'
+        f"<title>Sign in · Moyai</title></head><body><p>{html.escape(text)}</p>"
+        + (f'<form method="post" action="{html.escape(action)}"><button>Continue</button></form>' if action else "")
+        + "</body></html>"
+    )
+
+
 def routes(runtime: Runtime, *, enabled: bool) -> APIRouter:
     router = APIRouter()
     settings, database, security, product = runtime.settings, runtime.database, runtime.security, runtime.product
     callback_uri = callback_url(settings.public_url)
     database.gateway_login_client.one_gateway = lambda issuer: source_io(product.store_proxy.one_gateway, issuer)
-    flow_cookie = cookie_name(COOKIE, settings.public_url)
-    flow_path = app_path(settings.public_url, "/auth/litellm")
+    # Host-only, so that no other site under the same domain can hand a browser a sign-in it did not start.
+    flow_cookie = ("__Host-" if settings.secure_cookies else "") + cookie_name(COOKIE, settings.public_url)
 
-    def finished(target: str) -> RedirectResponse:
-        response = RedirectResponse(app_path(settings.public_url, target), status_code=303)
-        response.delete_cookie(flow_cookie, path=flow_path)
+    def finished(target: str | Response) -> Response:
+        response = RedirectResponse(app_path(settings.public_url, target), status_code=303) if isinstance(target, str) else target
+        response.delete_cookie(flow_cookie, secure=settings.secure_cookies, httponly=True)
         return response
 
-    @router.post("/api/auth/litellm/start", operation_id="startGatewaySignIn")
-    async def start(request: Request, response: Response) -> SignInRedirect:
+    def chat_sender(link: str) -> dict[str, Any] | None:
+        try:
+            return json.loads(security.cipher.decrypt(link.encode(), ttl=FLOW_SECONDS)).get("chat_link")
+        except (InvalidToken, ValueError, AttributeError):
+            return None
+
+    async def begin(request: Request, response: Response, **flow: Any) -> str:
         if not enabled:
             raise HTTPException(409, "LiteLLM Gateway sign-in is not enabled.")
         await database.limit_login(request.client.host if request.client else "unknown", "litellm-gateway")
@@ -331,16 +393,42 @@ def routes(runtime: Runtime, *, enabled: bool) -> APIRouter:
             raise HTTPException(503, "LiteLLM Gateway sign-in is temporarily unavailable.") from None
         state, verifier = secrets.token_urlsafe(32), secrets.token_urlsafe(48)
         response.set_cookie(
-            flow_cookie, security.seal({"state": state, "verifier": verifier, "client_id": registration.client_id, "issuer": registration.issuer}),
-            max_age=FLOW_SECONDS, httponly=True, secure=settings.secure_cookies, samesite="lax", path=flow_path,
+            flow_cookie, security.seal({"state": state, "verifier": verifier, "client_id": registration.client_id, "issuer": registration.issuer, **flow}),
+            max_age=FLOW_SECONDS, httponly=True, secure=settings.secure_cookies, samesite="lax",
         )
-        return SignInRedirect(url=registration.authorize + "?" + urlencode({
+        return registration.authorize + "?" + urlencode({
             "response_type": "code", "client_id": registration.client_id, "redirect_uri": callback_uri, "state": state,
             "code_challenge": _digest(verifier), "code_challenge_method": "S256", "resource": registration.issuer,
-        }))
+        })
 
-    @router.get("/auth/litellm/callback", response_class=RedirectResponse, include_in_schema=False)
-    async def callback(request: Request, state: str = "", code: str = "", error: str = "") -> RedirectResponse:
+    @router.post("/api/auth/litellm/start", operation_id="startGatewaySignIn")
+    async def start(request: Request, response: Response) -> SignInRedirect:
+        return SignInRedirect(url=await begin(request, response))
+
+    @router.get("/auth/litellm/chat", include_in_schema=False)
+    async def chat(link: str = "") -> HTMLResponse:
+        sender = chat_sender(link)
+        if sender is None:
+            return _page(LINK_ENDED)
+        # Whoever signs in reads whose chat account they are taking on: a link someone else sent is that person's.
+        return _page(
+            f"Sign in with LiteLLM Gateway to make the {sender['name']} you in Moyai. Whoever uses that account can "
+            "then message Moyai as you: it is charged to you and can use your memory and your connected accounts. "
+            "Continue only if you asked Moyai for this link yourself. If someone sent it to you, close this page.",
+            app_path(settings.public_url, "/auth/litellm/chat") + "?" + urlencode({"link": link}),
+        )
+
+    @router.post("/auth/litellm/chat", include_in_schema=False)
+    async def chat_start(request: Request, link: str = "") -> Response:
+        sender = chat_sender(link)
+        if sender is None:
+            return _page(LINK_ENDED)
+        response = Response(status_code=303)
+        response.headers["Location"] = await begin(request, response, chat=sender)
+        return response
+
+    @router.get("/auth/litellm/callback", include_in_schema=False)
+    async def callback(request: Request, state: str = "", code: str = "", error: str = "") -> Response:
         if not enabled:
             raise HTTPException(409, "LiteLLM Gateway sign-in is not enabled.")
         try:
@@ -403,6 +491,12 @@ def routes(runtime: Runtime, *, enabled: bool) -> APIRouter:
         except (ValueError, HTTPException):
             return finished("/?signin=failed")
         response = finished("/")
+        if chat := flow.get("chat"):
+            linked = await source_io(product.store_proxy.link_sender_to_gateway, chat["id"], chat["audit"], account)
+            response = finished(_page(
+                f"The {chat['name']} is now you in Moyai. Send Moyai your message again. "
+                "To undo this, sign out of Moyai." if linked else LINK_ENDED,
+            ))
         # Signing out raises the version, which ends every product session of this person.
         with _timing("session_cookie"):
             product.security.new_session(
