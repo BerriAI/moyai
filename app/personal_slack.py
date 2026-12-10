@@ -14,7 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from .connection_attention_models import ConnectionAttentionView
 from .connector_errors import ConnectorError
 from .db import database
-from .oidc_identity import active_user
+from .oidc_identity import LOCAL, PEOPLE, active_user
 from .security import digest
 
 LIMITATION = 'Personal Slack reads require your private web chat. Start a private chat, or disconnect personal Slack in Settings > Personal Slack to use organization access.'
@@ -81,8 +81,12 @@ class PersonalSlack:
                 raise ConnectorError('Sign in again with your individual work account.')
             return None
         user = rows[0]
-        if user['kind'] in {'google', 'cloudflare', 'okta', 'entra'}:
-            if user['kind'] == 'entra':
+        if user['kind'] in PEOPLE:
+            if user['kind'] in LOCAL:
+                allowed = active_user(user) and (
+                    self.settings.gateway_only() if user['kind'] == 'litellm'
+                    else self.settings.password_login_enabled and not self.settings.only_sign_in())
+            elif user['kind'] == 'entra':
                 allowed = (self.settings.entra_enabled() and not self.settings.cloudflare_access_login
                            and active_user(user) and self.store.rows(
                                'SELECT user_id FROM entra_identities WHERE issuer=? AND user_id=?',

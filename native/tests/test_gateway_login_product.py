@@ -190,6 +190,13 @@ async def test_an_administrator_gives_a_person_a_username_and_password_of_their_
         assert (await bob.post("/api/settings/users", json={
             "username": "mallory", "display_name": "Mallory", "password": secret,
         })).status_code == 403
+        # A username account is a person like any other: it carries no email, and none is asked for.
+        learning = await bob.put("/api/product/skill-learning/personal", json={"enabled": True, "revision": 0})
+        assert learning.status_code == 200, learning.text
+        person = await runtime.product_identity.current("account:bob")
+        async with runtime.database.sessions.begin() as db:
+            turn = SimpleNamespace(product_grant=person.grant, surface="web")
+            assert (await runtime.product_automations.management_principal(db, turn)).id == "account:bob"
 
         listed, = [user for user in (await admin.get("/api/settings/users")).json()["users"] if user["id"] == "account:bob"]
         assert (listed["username"], listed["display_name"], listed["role"], listed["enabled"]) == ("bob", "Bob Builder", "member", True)
@@ -353,15 +360,76 @@ async def test_failed_warmup_retries_and_pool_discards_gateway_cookies(product):
     assert paths == ["/.well-known/litellm-cli-auth", "/.well-known/litellm-cli-auth", "/register", "/token"]
 
 
-async def test_a_gateway_sign_in_may_use_the_automation_tools_in_chat(product):
+async def test_a_gateway_sign_in_is_a_person_wherever_one_is_asked_for(product):
+    from moyai.models import Session
+
     runtime, gateway, browser = product
-    async with browser() as alice:
+    async with browser() as alice, browser() as root:
         await sign_in(alice, gateway)
+        alice.headers["X-CSRF-Token"] = (await alice.get("/api/me")).json()["csrf"]
+        await gateway_administrator(root, gateway)
+        learning = await alice.put("/api/product/skill-learning/personal", json={"enabled": True, "revision": 0})
+        assert learning.status_code == 200 and learning.json()["personal"]["can_manage"], learning.text
+        assert (await root.get("/api/product/skill-learning")).json()["organization"]["can_manage"]
+        assert (await alice.get("/api/connections/slack/personal")).json()["available"]
     person = await runtime.product_identity.current(ACCOUNT)
     assert (person.individual, person.email) == (True, "")  # No email is kept, so no email domain can be asked for.
+    own_chat = Session(surface="web", visibility="private", owner_id=ACCOUNT)
+    assert runtime.product_skill_learning._scope(person, own_chat) == ACCOUNT
     async with runtime.database.sessions.begin() as db:
         turn = SimpleNamespace(product_grant=person.grant, surface="web")
         assert (await runtime.product_automations.management_principal(db, turn)).id == ACCOUNT
+    assert runtime.product_connections.connectors.slack_sender_name({"active_user_id": ACCOUNT}) == "alice"
+
+
+async def test_a_gateway_person_is_found_and_shown_by_their_gateway_user_id(product):
+    from sqlalchemy import text
+
+    runtime, gateway, browser = product
+    root_id, rita_id = (ACCOUNT.removesuffix("alice") + name for name in ("root", "rita@example.com"))
+    async with browser() as alice, browser() as root, browser() as rita:
+        await sign_in(alice, gateway)
+        alice.headers["X-CSRF-Token"] = (await alice.get("/api/me")).json()["csrf"]
+        gateway.profile = {"user_alias": "Boss"}
+        await gateway_administrator(root, gateway)
+        bot = (await alice.post("/api/bots", json={"name": "Helper", "request_key": "bot"})).json()["bot"]["id"]
+        other = (await root.post("/api/bots", json={"name": "Other", "request_key": "other"})).json()["bot"]["id"]
+        asking = {"revision": 0, "action": "request"}
+        assert (await root.put(f"/api/bots/{bot}/access-request", json=asking)).status_code == 200
+        peer = await root.put(f"/api/bots/{other}/peer-requests/{bot}", json={**asking, "acknowledge_audience": True})
+        assert peer.status_code == 200, peer.text
+        for requests in ("access-requests", "peer-access-requests"):
+            listed = (await alice.get(f"/api/bots/{bot}/{requests}")).json()["items"]
+            assert [(item["requester_name"], item["requester_username"]) for item in listed] == [("Boss", "root")]
+
+        async def share(name: str) -> httpx.Response:
+            revision = (await alice.get(f"/api/bots/{bot}/sharing")).json()["revision"]
+            return await alice.put(f"/api/bots/{bot}/members", json={
+                "revision": revision, "username": name, "acknowledge_history": True, "permissions": {"can_use": True},
+            })
+
+        shared = (await share(" ROOT ")).json()
+        assert shared["member_lookup"] == "username"
+        assert [(member["user_id"], member["name"], member["username"]) for member in shared["members"]] == [
+            (ACCOUNT, "alice", "alice"), (root_id, "Boss", "root"),
+        ]
+        assigned = await alice.post(f"/api/bots/{bot}/tasks", json={
+            "title": "Assigned", "request_key": "task", "assignee": {"username": "root"},
+        })
+        assert assigned.json()["assignee"]["user_id"] == root_id, assigned.text
+        assert (await alice.get(f"/api/bots/{bot}/tasks")).json()["board"]["assignee_lookup"] == "username"
+
+        # A person can change the name the gateway states, so it finds nobody. Their gateway user ID does, even
+        # when an earlier Google sign-in left an account behind with that address, and an ID that ends the same
+        # way: that one can no longer sign in.
+        gateway.user_id, gateway.profile = "rita@example.com", {"user_alias": "Margarita"}
+        await sign_in(rita, gateway)
+        earlier = "google:" + "x" * 66 + "rita@example.com"
+        async with runtime.database.engine.begin() as db:
+            await db.execute(text(f"INSERT INTO moyai.users VALUES ('{earlier}','google','rita@example.com','Rita',NULL,'c','u')"))
+        assert (await share("Margarita")).status_code == 422
+        members = (await share("Rita@Example.com")).json()["members"]
+        assert (rita_id, "Margarita", "rita@example.com") in [(m["user_id"], m["name"], m["username"]) for m in members]
 
 
 async def test_a_gateway_sign_in_uses_the_models_litellm_gives_that_person(product, monkeypatch):

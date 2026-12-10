@@ -39,7 +39,7 @@ class BotTaskAssigneeInput(BotInput):
     user_id: str | None = Field(default=None, min_length=1, max_length=512)
     username: str | None = Field(
         default=None, min_length=1, max_length=254,
-        description="Exact sign-in email, or the username of a username account.",
+        description="Exact sign-in email, or LiteLLM Gateway user ID where the gateway signs everyone in.",
     )
 
     @model_validator(mode="after")

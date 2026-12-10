@@ -89,6 +89,7 @@ class ProductGrant:
 class ProductAccountProfile:
     name: str
     email: str
+    locator: str  # What finds this account when sharing: its email, or its LiteLLM Gateway user ID.
 
 
 class _GrantedUser(Protocol):
@@ -113,7 +114,9 @@ class ProductPrincipal:
 
     @property
     def individual(self) -> bool:
-        return self.kind in {"google", "cloudflare", "okta", "entra", "litellm", "account"} and self.method in {"google", "cloudflare", "okta", "oidc"}
+        from app.oidc_identity import PEOPLE
+
+        return self.kind in PEOPLE and self.method in {"google", "cloudflare", "okta", "oidc"}
 
     @property
     def grant(self) -> ProductGrant:
@@ -405,16 +408,23 @@ class ProductIdentityAdapter:
     ) -> ProductPrincipal | None:
         """Resolve an existing recipient under the caller's canonical writer fence.
 
-        Email is a locator, never authentication or account linking. Ambiguous
-        emails fail closed; the recipient retains its canonical account ID.
+        Email is a locator, never authentication or account linking. Where LiteLLM
+        Gateway signs everyone in, no account carries an email, so the locator is the
+        gateway's user ID. Ambiguous locators fail closed; the recipient
+        retains its canonical account ID.
         The caller must already have authorized its own mutation in this db.
         """
         if (email is None) == (user_id is None):
             raise ValueError("Provide one recipient identifier.")
         if email is not None:
+            # A gateway account's ID is "litellm:", 64 hex characters for its gateway, ":", then the gateway's user
+            # ID. The gateway verifies that ID; the name it states is one a person can change, so it locates nobody.
+            located = (
+                "lower(substr(id, 74))=:email AND kind='litellm'" if self.settings.gateway_only()
+                else "lower(email)=:email AND kind IN ('google','cloudflare','okta')"
+            )
             matches = (await db.execute(text(
-                f"SELECT id FROM {self._table('users')} "
-                "WHERE lower(email)=:email AND kind IN ('google','cloudflare','okta') LIMIT 2"
+                f"SELECT id FROM {self._table('users')} WHERE {located} LIMIT 2"
             ), {"email": email.strip().lower()})).scalars().all()
             if len(matches) != 1:
                 return None
@@ -433,11 +443,14 @@ class ProductIdentityAdapter:
         if not user_ids:
             return {}
         rows = (await db.execute(text(
-            f"SELECT id,name,CASE WHEN kind='entra' THEN '' ELSE email END AS email FROM {self._table('users')} "
+            "SELECT id,name,CASE WHEN kind='entra' THEN '' ELSE email END AS email,"
+            f"CASE WHEN kind='litellm' THEN substr(id, 74) ELSE '' END AS gateway_id FROM {self._table('users')} "
             "WHERE id IN :ids AND kind IN ('google','cloudflare','okta','entra','litellm','account')"
         ).bindparams(bindparam("ids", expanding=True)), {"ids": user_ids})).mappings()
         return {
-            row["id"]: ProductAccountProfile(name=row["name"] or row["email"], email=row["email"])
+            row["id"]: ProductAccountProfile(
+                name=row["name"] or row["email"], email=row["email"], locator=row["email"] or row["gateway_id"],
+            )
             for row in rows
         }
 

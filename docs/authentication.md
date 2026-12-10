@@ -30,10 +30,12 @@ are not offered while it is on, and sessions they started end. A
 person signs in on the gateway at `LITELLM_API_BASE`, picks a team, and returns as a
 Moyai member shown under the name the gateway holds for them: their user alias, else
 their email, else their user ID. An older gateway states only the ID. The gateway does
-not verify the alias or the email, so Moyai uses them as a display name only: sharing a
-chat by email does not find these accounts. Their model calls then run as that user and
-team, so the gateway's own model access, budgets and rate limits apply to them. Work
-that runs for anyone else, such as a Slack sender, keeps using `LITELLM_API_KEY`.
+not verify the alias or the email, so Moyai uses them as a display name only. To share a
+bot with one of these people or assign them a task, enter their gateway user ID, which the
+gateway does verify; a bot's member and request lists show it under each name. Their
+model calls then run as that user and team, so the gateway's own model access, budgets
+and rate limits apply to them. Work that runs for anyone else, such as a Slack sender,
+keeps using `LITELLM_API_KEY`.
 
 Their model list follows the gateway too. The picker offers the models LiteLLM lets
 that user and team call. Moyai keeps the list with their sign-in, asks the gateway

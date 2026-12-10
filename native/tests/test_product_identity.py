@@ -1077,3 +1077,15 @@ def test_personal_slack_requires_an_active_microsoft_binding(entra_provider):
     state.store.execute("UPDATE users SET disabled=1 WHERE id=?", (owner,))
     with pytest.raises(ConnectorError, match="Sign in again"):
         personal.owner(owner)
+
+
+def test_personal_slack_accepts_a_gateway_or_username_account_while_its_sign_in_is_on(entra_provider):
+    from app.personal_slack import PersonalSlack
+
+    state = entra_provider
+    personal = PersonalSlack(state.store, state.flow.security, state.settings, None)
+    gateway = state.store.oidc_identity("litellm", {"issuer": "https://gateway.test", "sub": "alice", "name": "Alice"})
+    named = state.store.oidc_identity("account", {"sub": "bob", "name": "Bob"})
+    assert (personal.owner(gateway), personal.owner(named)) == (None, named)
+    personal.settings = state.settings.model_copy(update={"moyai_gateway_login": True})
+    assert (personal.owner(gateway), personal.owner(named)) == (gateway, None)

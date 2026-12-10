@@ -4648,7 +4648,7 @@ export type BotTaskAssigneeInput = {
     /**
      * Username
      *
-     * Exact sign-in email, or the username of a username account.
+     * Exact sign-in email, or LiteLLM Gateway user ID where the gateway signs everyone in.
      */
     username?: string | null;
 };

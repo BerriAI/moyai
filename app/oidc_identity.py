@@ -7,6 +7,9 @@ PROVIDERS = ("google", "okta")
 # Accounts this deployment keeps itself, with no identity provider binding: people who signed in
 # through LiteLLM Gateway, and people an administrator gave a username and password.
 LOCAL = ("litellm", "account")
+# Every kind of account that is one person signed in as themselves. A feature that needs a person asks only
+# this, never which sign-in it was or whether it carries an email.
+PEOPLE = (*PROVIDERS, "cloudflare", "entra", *LOCAL)
 
 
 class IdentityLinkRequired(ValueError):
