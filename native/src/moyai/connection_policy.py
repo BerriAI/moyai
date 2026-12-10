@@ -11,6 +11,7 @@ from .mcp_remote import RemoteMCPConfig
 PROHIBITED_TOOLS = frozenset({
     "merge_pull_request", "delete_repository", "delete_file",
     "pull_request_review_write", "create_and_submit_pull_request_review",
+    "accept_merge_request", "save_merge_request_review", "delete_pipeline",  # GitLab's merge, review and delete.
 })
 ApprovalRequirement = Literal["always", "never", "connection"]
 

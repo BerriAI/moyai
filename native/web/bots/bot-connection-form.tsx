@@ -21,7 +21,7 @@ export function BotConnectionForm({ access, userId, personal, onRefresh, onSaved
   const [revision, setRevision] = useState(access.revision)
   const [conflict, setConflict] = useState<{ access: BotConnections; accounts: ConnectionView[] | undefined } | null>(null)
   const write = useBotWrite(onAccessLost, () => { setConflict({ access, accounts: read.data }); read.refresh(); onRefresh() }), id = useId()
-  const choices = read.data?.filter(item => item.enabled && (!personal || item.owner_id === userId && !item.shared && access.personal_connection_kinds.includes(item.kind))
+  const choices = read.data?.filter(item => item.enabled && !(item.kind === "gitlab" && item.policy.oauth) && (!personal || item.owner_id === userId && !item.shared && access.personal_connection_kinds.includes(item.kind))
     && (!eligible || eligible(item))
     && !access.items.some(grant => grant.connection_id === item.id && grant.status !== "revoked"))
   const stale = Boolean(conflict) || revision !== access.revision || Boolean(selected && read.data && !choices?.some(item => item.id === selected.id && item.revision === selected.revision))

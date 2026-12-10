@@ -5,6 +5,11 @@ feature-branch publication, merge request creation and follow-up, and reviews.
 This guide describes the implemented native tools and their limits; GitLab and
 GitHub do not have identical APIs or workflow capabilities.
 
+A person can also sign in with their own GitLab account, which `git` in their
+Claude Code, Codex and OpenCode chats then uses as them: see
+[Personal app connections](personal-app-connections.md). The rest of this guide
+is about the workspace's connection.
+
 ## Connect selected projects
 
 1. Create an active **project or group access token with the `api` scope** on the GitLab

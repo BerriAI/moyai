@@ -689,6 +689,7 @@ class Rig:
                 steering_inputs=waiting, steering_receipt=lambda *receipt: record(self.receipts, receipt),
             ),
             objects=SimpleNamespace(get=stored), product_automations=None,
+            product_connections=SimpleNamespace(settings=SimpleNamespace(gitlab_oauth_base_url="https://own.gitlab.test")),
         )
 
         async def prepare_guidance(_: object, parent: str, child: str) -> SteeringInput:
@@ -906,19 +907,20 @@ async def test_cli_turn_answers_requests_for_moyais_own_tools_itself(monkeypatch
         assert rig.process.lines[0]["mcp"] == []
 
 
-@pytest.mark.parametrize("github", [{"oauth": True}, {"product": {"repository_id": 1}}])
-async def test_cli_turn_names_the_hosts_of_the_chats_repository_connections(monkeypatch: pytest.MonkeyPatch, github: dict[str, Any]) -> None:
+@pytest.mark.parametrize("own", [{"oauth": True}, None])
+async def test_cli_turn_names_the_hosts_of_the_chats_repository_connections(monkeypatch: pytest.MonkeyPatch, own: dict[str, Any] | None) -> None:
     rig = Rig(monkeypatch, [
         {"type": "done", "text": "Done.", "stop_reason": "end_turn", "input_tokens": 1, "output_tokens": 1},
     ])
     await rig.run(grants=[
-        Grant("one", "github", 1, "", policy=github),
+        Grant("one", "github", 1, "", policy=own or {"product": {"repository_id": 1}}),
         Grant("two", "gitlab", 1, "", policy={"product": {"repository_id": 2, "base_url": "https://gitlab.example.test"}}),
         Grant("slack", "slack", 1, "", policy={"product": {"access": "organization"}}),
         Grant("mail", "gmail", 1, "", policy={"oauth": True}),
+        *([Grant("three", "gitlab", 1, "", policy=own)] if own else []),
     ])
-    # Their own GitHub sign-in or the workspace's connection, hosts only: the repositories and credentials stay with the broker.
-    assert rig.process.lines[0]["git"] == {"https://github.com": "github", "https://gitlab.example.test": "gitlab"}
+    # Their own sign-in, where the chat has one, and else the workspace's connection. Hosts only: the repositories and credentials stay with the broker.
+    assert rig.process.lines[0]["git"] == {"https://github.com": "github", "https://own.gitlab.test" if own else "https://gitlab.example.test": "gitlab"}
 
 
 async def test_cli_failure_fails_the_turn_instead_of_becoming_its_answer(monkeypatch: pytest.MonkeyPatch) -> None:
