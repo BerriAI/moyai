@@ -1368,6 +1368,6 @@ async def test_a_bots_own_slack_app_sends_the_sign_in_link_and_then_answers_that
         assert await slack_message("UBOB0001") == [] and await turns() == [ACCOUNT] * 3 + [BOBS_ACCOUNT]  # Their next one is.
         assert (await alice.post("/api/logout")).status_code == 200  # Signing out of Moyai ends it.
         async with database.sessions() as db:
-            taken, sent = await db.scalar(select(SlackInbox.id).where(SlackInbox.status == "bot_admitted")), len(slack_sdk.calls)
+            taken, sent = await db.scalar(select(SlackInbox.id).where(SlackInbox.status == "bot_admitted").order_by(SlackInbox.created_at)), len(slack_sdk.calls)
         await slack.profiles.refresh(taken)  # A message that was already taken up is shown no link.
         assert len(await slack_message()) == 1 and len(slack_sdk.calls) == sent + 1
