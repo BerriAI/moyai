@@ -117,6 +117,35 @@ async def test_an_account_stops_working_when_the_deployment_turns_gateway_sign_i
         assert (await alice.get("/api/me")).status_code == 401
 
 
+async def test_pointing_the_deployment_at_a_different_gateway_starts_over_with_its_users(product):
+    runtime, gateway, browser = product
+    client = runtime.database.gateway_login_client
+
+    async def restart_on(issuer: str) -> None:
+        gateway.issuer, client._registration = issuer, None
+        await client.warm(runtime.database, CALLBACK)
+
+    async with browser() as alice:
+        await sign_in(alice, gateway)
+        await restart_on("https://other.example")
+        assert (await alice.get("/api/me")).status_code == 401  # Before anyone has signed in through it.
+        # Pointed back, each person has their account again once they sign in.
+        await restart_on(GATEWAY)
+        assert (await alice.get("/api/me")).status_code == 401
+        assert (await sign_in(alice, gateway)).headers["location"] == "/"
+        assert (await alice.get("/api/me")).json()["user"]["id"] == ACCOUNT
+        # A sign-in does the same, for a rollout during which two processes disagree about the gateway.
+        other = {"issuer": "https://other.example", "sub": "alice", "name": "Alice"}
+        moved = await asyncio.to_thread(runtime.product.store.oidc_identity, "litellm", other)
+        assert moved != ACCOUNT and (await alice.get("/api/me")).status_code == 401
+        assert (await sign_in(alice, gateway)).headers["location"] == "/"
+    # Only one gateway's users are current, so a gateway user ID names one person.
+    async with runtime.database.sessions.begin() as db:
+        assert (await runtime.product_identity.individual_recipient(db, email="alice")).id == ACCOUNT
+    with pytest.raises(HTTPException):
+        await runtime.product_identity.current(moved)
+
+
 async def gateway_administrator(client: httpx.AsyncClient, gateway: Gateway) -> None:
     """Sign in a second gateway user, whom the gateway calls a proxy admin."""
     gateway.user_id, gateway.user_role = "root", "proxy_admin"
@@ -199,6 +228,13 @@ async def test_an_administrator_gives_a_person_a_username_and_password_of_their_
         assert (await bob.post("/api/settings/users", json={
             "username": "mallory", "display_name": "Mallory", "password": secret,
         })).status_code == 403
+        # A username account is a person like any other: it carries no email, and none is asked for.
+        learning = await bob.put("/api/product/skill-learning/personal", json={"enabled": True, "revision": 0})
+        assert learning.status_code == 200, learning.text
+        person = await runtime.product_identity.current("account:bob")
+        async with runtime.database.sessions.begin() as db:
+            turn = SimpleNamespace(product_grant=person.grant, surface="web")
+            assert (await runtime.product_automations.management_principal(db, turn)).id == "account:bob"
 
         listed, = [user for user in (await admin.get("/api/settings/users")).json()["users"] if user["id"] == "account:bob"]
         assert (listed["username"], listed["display_name"], listed["role"], listed["enabled"]) == ("bob", "Bob Builder", "member", True)
@@ -362,15 +398,112 @@ async def test_failed_warmup_retries_and_pool_discards_gateway_cookies(product):
     assert paths == ["/.well-known/litellm-cli-auth", "/.well-known/litellm-cli-auth", "/register", "/token"]
 
 
-async def test_a_gateway_sign_in_may_use_the_automation_tools_in_chat(product):
+async def test_a_gateway_sign_in_is_a_person_wherever_one_is_asked_for(product):
+    from moyai.models import Session
+
     runtime, gateway, browser = product
-    async with browser() as alice:
+    async with browser() as alice, browser() as root:
         await sign_in(alice, gateway)
+        alice.headers["X-CSRF-Token"] = (await alice.get("/api/me")).json()["csrf"]
+        await gateway_administrator(root, gateway)
+        learning = await alice.put("/api/product/skill-learning/personal", json={"enabled": True, "revision": 0})
+        assert learning.status_code == 200 and learning.json()["personal"]["can_manage"], learning.text
+        assert (await root.get("/api/product/skill-learning")).json()["organization"]["can_manage"]
+        assert (await alice.get("/api/connections/slack/personal")).json()["available"]
     person = await runtime.product_identity.current(ACCOUNT)
     assert (person.individual, person.email) == (True, "")  # No email is kept, so no email domain can be asked for.
+    own_chat = Session(surface="web", visibility="private", owner_id=ACCOUNT)
+    assert runtime.product_skill_learning._scope(person, own_chat) == ACCOUNT
     async with runtime.database.sessions.begin() as db:
         turn = SimpleNamespace(product_grant=person.grant, surface="web")
         assert (await runtime.product_automations.management_principal(db, turn)).id == ACCOUNT
+    assert runtime.product_connections.connectors.slack_sender_name({"active_user_id": ACCOUNT}) == "alice"
+
+
+async def test_a_gateway_person_is_found_and_shown_by_their_gateway_user_id(product):
+    from sqlalchemy import text
+
+    from moyai.models import ChatMembership, User
+
+    runtime, gateway, browser = product
+    root_id, rita_id = (ACCOUNT.removesuffix("alice") + name for name in ("root", "rita@example.com"))
+    async with browser() as alice, browser() as root, browser() as rita:
+        await sign_in(alice, gateway)
+        alice.headers["X-CSRF-Token"] = (await alice.get("/api/me")).json()["csrf"]
+        gateway.profile = {"user_alias": "Boss"}
+        await gateway_administrator(root, gateway)
+        bot = (await alice.post("/api/bots", json={"name": "Helper", "request_key": "bot"})).json()["bot"]["id"]
+        other = (await root.post("/api/bots", json={"name": "Other", "request_key": "other"})).json()["bot"]["id"]
+        asking = {"revision": 0, "action": "request"}
+        assert (await root.put(f"/api/bots/{bot}/access-request", json=asking)).status_code == 200
+        peer = await root.put(f"/api/bots/{other}/peer-requests/{bot}", json={**asking, "acknowledge_audience": True})
+        assert peer.status_code == 200, peer.text
+        for requests in ("access-requests", "peer-access-requests"):
+            listed = (await alice.get(f"/api/bots/{bot}/{requests}")).json()["items"]
+            assert [(item["requester_name"], item["requester_username"]) for item in listed] == [("Boss", "root")]
+
+        async def share(name: str) -> httpx.Response:
+            revision = (await alice.get(f"/api/bots/{bot}/sharing")).json()["revision"]
+            return await alice.put(f"/api/bots/{bot}/members", json={
+                "revision": revision, "username": name, "acknowledge_history": True, "permissions": {"can_use": True},
+            })
+
+        shared = (await share(" ROOT ")).json()
+        assert shared["member_lookup"] == "gateway_user_id"
+        assert [(member["user_id"], member["name"], member["username"]) for member in shared["members"]] == [
+            (ACCOUNT, "alice", "alice"), (root_id, "Boss", "root"),
+        ]
+        assigned = await alice.post(f"/api/bots/{bot}/tasks", json={
+            "title": "Assigned", "request_key": "task", "assignee": {"username": "root"},
+        })
+        assert assigned.json()["assignee"]["user_id"] == root_id, assigned.text
+        assert (await alice.get(f"/api/bots/{bot}/tasks")).json()["board"]["assignee_lookup"] == "gateway_user_id"
+
+        # A person can change the name the gateway states, so it finds nobody. Their gateway user ID does, even
+        # when an earlier Google sign-in left an account behind with that address, and an ID that ends the same
+        # way: that one can no longer sign in.
+        gateway.user_id, gateway.profile = "rita@example.com", {"user_alias": "Margarita"}
+        await sign_in(rita, gateway)
+        earlier = "google:" + "x" * 66 + "rita@example.com"
+        async with runtime.database.engine.begin() as db:
+            await db.execute(text(f"INSERT INTO moyai.users VALUES ('{earlier}','google','rita@example.com','Rita',NULL,'c','u')"))
+        assert (await share("Margarita")).status_code == 422
+        members = (await share("Rita@Example.com")).json()["members"]
+        assert (rita_id, "Margarita", "rita@example.com") in [(m["user_id"], m["name"], m["username"]) for m in members]
+
+        # Sharing a chat shows the same ID under a name and finds a person by it, or by part of the name beside it.
+        chat = (await alice.post("/api/sessions", json={"visibility": "restricted"})).json()["id"]
+        for typed in ("ROOT", "bos"):
+            found, = (await alice.get(f"/api/sessions/{chat}/sharing/people", params={"q": typed})).json()
+            assert (found["id"], found["name"], found["username"]) == (root_id, "Boss", "root")
+        invited = await alice.put(f"/api/sessions/{chat}/sharing", json={"user_id": root_id, "revision": 0, "role": "viewer"})
+        assert [(m["name"], m["username"]) for m in invited.json()["members"]] == [("alice", "alice"), ("Boss", "root")]
+        # Someone invited before the gateway signed people in, or whose account is gone, stays on the list by name
+        # with nothing to find them by.
+        async with runtime.database.sessions.begin() as db:
+            db.add_all(User(id=account, username=name, display_name=name, password="!")
+                       for account, name in ((earlier, "Rita"), ("deleted", "Gone")))
+            await db.flush()
+            db.add_all(ChatMembership(session_id=chat, user_id=account, role="viewer", revision=1)
+                       for account in (earlier, "deleted"))
+        listed = (await alice.get(f"/api/sessions/{chat}/sharing")).json()["members"]
+        assert {("Rita", ""), ("Gone", "")} <= {(m["name"], m["username"]) for m in listed}
+        gateway.profile = {}  # With no name of their own a person is listed under their user ID, here an address,
+        await sign_in(rita, gateway)  # and part of an address finds nobody.
+        assert (await alice.get(f"/api/sessions/{chat}/sharing/people", params={"q": "@example"})).json() == []
+        # Two gateway user IDs that read the same cannot be told apart when typed, so neither is found.
+        async with runtime.database.engine.begin() as db:
+            await db.execute(text(f"INSERT INTO moyai.users VALUES ('{root_id} ','litellm','','Twin',NULL,'c','u')"))
+        assert (await share("root")).status_code == 422
+
+    # A list shows an ID only under an account this deployment's sign-in made, and nothing under one another
+    # sign-in made, so the ID shown for one person never leads to another.
+    async with runtime.database.sessions() as db:
+        for gateway_signs_in, shown in ((True, {rita_id: "rita@example.com", earlier: ""}),
+                                        (False, {rita_id: "", earlier: "rita@example.com"})):
+            runtime.product.settings.moyai_gateway_login = gateway_signs_in
+            profiles = await runtime.product.identity.account_profiles(db, [rita_id, earlier])
+            assert {account: profile.locator for account, profile in profiles.items()} == shown
 
 
 async def test_a_gateway_sign_in_uses_the_models_litellm_gives_that_person(product, monkeypatch):
@@ -622,6 +755,7 @@ async def slack_message(
     unfinished = "SELECT id,status,detail FROM coordinator_hooks WHERE status!='done' AND detail NOT LIKE 'slack:%'"
     assert await asyncio.to_thread(runtime.product.store_proxy.rows, unfinished) == []  # Each event was handled, or waits for its sender.
     private = [request for request in asked if request["url"] == "https://slack.com/api/chat.postEphemeral"]
+    assert not any("/users." in request["url"] for request in asked)  # No sender is looked up in Slack.
     assert all((reply["channel"], reply["user"], reply.get("thread_ts")) == (event["channel"], user, event.get("thread_ts")) for reply in private)
     return [reply["text"].partition("|")[0].removeprefix("<") for reply in private]
 
@@ -653,7 +787,8 @@ async def test_a_slack_sender_signs_in_once_from_the_bots_link_and_then_spends_a
     runtime, gateway, browser = product
     settings, identity, store = runtime.product.settings, runtime.product.identity, runtime.product.store_proxy
     settings.slack_bot_enabled, settings.slack_session_users, settings.slack_signing_secret = True, "*", "local-slack-signature"
-    settings.slack_thread_chat_enabled, settings.slack_dm_enabled, settings.slack_identity_linking_enabled = True, True, False
+    settings.slack_thread_chat_enabled = settings.slack_dm_enabled = True
+    assert not settings.slack_identity_linking_enabled  # No Slack profile is read where the gateway signs everyone in.
     await asyncio.to_thread(runtime.product_slack.connectors.save, "slack", {"access_token": "synthetic-user-token", "bot": {
         "access_token": "synthetic-bot-token", "bot_user_id": "UBOT00001", "app_id": "ADEV00001",
         "team": {"id": "TTEST0001"}, "scope": "chat:write",
@@ -713,11 +848,21 @@ async def test_a_slack_sender_signs_in_once_from_the_bots_link_and_then_spends_a
     async with browser() as alice, browser() as bob, browser() as admin:
         # The page names the Slack account, and only its button, pressed on this site, starts the sign-in.
         page = await alice.get(link)
-        assert page.status_code == 200 and "Slack UALICE001 (UALICE001)" in page.text and "set-cookie" not in page.headers
+        assert page.status_code == 200 and "the Slack account UALICE001 you in Moyai" in page.text and "set-cookie" not in page.headers
+        # Anyone can choose their name in a chat, so the page shows only what can be seen of it, as one short line,
+        # and always the account's ID: a name of nothing visible, or of characters that reorder a line, changes neither.
+        long = "Al\u200bice\n" + "a" * 90
+        for name, shown in {"\u202e\u200b \n": "UALICE001", long: f"{('Al ice ' + 'a' * 90)[:80]} (UALICE001)"}.items():
+            chosen = await alice.get(gateway_login.chat_link(runtime.database, ALICE, name, 0))
+            assert f"make the Slack account {shown} you in Moyai" in chosen.text
         assert (await alice.post(link, headers={"Origin": "https://elsewhere.example"})).status_code == 403
         landed = await sign_in_from(alice, gateway, link, "alice")
-        assert connected in landed and "Slack UALICE001 (UALICE001)" in landed and "is answering the message you sent" in landed
+        assert connected in landed and "The Slack account UALICE001 is now you" in landed and "is answering the message you sent" in landed
         assert (await alice.get("/api/me")).json()["user"]["id"] == ACCOUNT and await person() == ACCOUNT
+        # An account an earlier gateway made is set aside, and with it the Slack account's link to it.
+        for kind, linked in (("earlier_gateway", None), ("litellm", ACCOUNT)):
+            await asyncio.to_thread(store.execute, "UPDATE users SET kind=? WHERE id=?", (kind, ACCOUNT))
+            assert await person() == linked
         audit = "SELECT actor_id,target_id,reason,previous_target_id FROM identity_audit WHERE source_id=? ORDER BY id"
         assert await asyncio.to_thread(store.rows, audit, (ALICE,)) == [
             {"actor_id": ACCOUNT, "target_id": ACCOUNT, "reason": "gateway_sign_in", "previous_target_id": ""},
@@ -804,15 +949,6 @@ async def test_a_slack_sender_signs_in_once_from_the_bots_link_and_then_spends_a
         assert await gateway_login.authorize_request(model_call(), runtime.database, ACCOUNT)
         assert await payers(T + ".016") == {ACCOUNT}
 
-        # A later check of the Slack profile leaves the link alone, and with gateway sign-in turned off a sender whose
-        # profile is eligible is still recognised.
-        checked = datetime.now(UTC).isoformat()
-        await asyncio.to_thread(runtime.product_connections.identities.record_profile, {"id": BOB}, "bob@example.test", True, checked, "Bob")
-        settings.moyai_gateway_login = False
-        assert (await identity.current(BOB)).id == BOB
-        settings.moyai_gateway_login = True
-        assert await person(BOB) == BOBS_ACCOUNT
-
         # When the gateway ends someone's sign-in, they are shown a new link instead of an answer that would fail.
         await credential_runs_out(runtime, BOBS_ACCOUNT)
         gateway.refuse_token = True
@@ -866,7 +1002,8 @@ async def test_a_teams_sender_signs_in_once_from_the_bots_link_and_is_then_that_
     channel, sent, *_ = recorded_channel(monkeypatch)
     monkeypatch.setattr(teams, "adapter", lambda app: channel)
     alices, bobs = "ABCDEF33-3333-3333-3333-333333333333", "44444444-4444-4444-4444-444444444444"
-    shown = f"Teams account Alice {'a' * 74}"  # A Teams name is shown as one line of at most eighty characters.
+    # The page shows what can be seen of a Teams name, as one line of at most eighty characters, and the directory ID.
+    shown = f"Teams account Alice {'a' * 74} ({alices.lower()})"
     asked = 0
 
     async def teams_message(sender: str | None = None, kind: str = "", **how) -> str:
@@ -978,7 +1115,7 @@ async def test_a_teams_sender_signs_in_once_from_the_bots_link_and_is_then_that_
         # When the gateway ends someone's sign-in they are shown a new link, as they are after signing out.
         await credential_runs_out(runtime, BOBS_ACCOUNT)
         gateway.refuse_token = True
-        again = link_in(await teams_message(bobs, "personal", name=" "))
+        again = link_in(await teams_message(bobs, "personal", name="\u202e \u200b"))
         gateway.refuse_token = False
         # A message that waited out its link is dropped, not answered ten minutes late, even though the gateway takes
         # its sender's sign-in again by then. The link still works, and its page promises no answer.
@@ -986,7 +1123,7 @@ async def test_a_teams_sender_signs_in_once_from_the_bots_link_and_is_then_that_
         await links_run_out()
         assert await teams_message() == "" and len(await turns()) == admitted
         landed = await sign_in_from(bob, gateway, again, "bob")
-        assert "Teams account 29:alice is now you" in landed and "Send Moyai your message again" in landed  # No name to show: their ID.
+        assert f"Teams account {bobs} is now you" in landed and "Send Moyai your message again" in landed  # Nothing of the name to see: the ID.
         assert await teams_message(bobs, "personal") == "" and len(await turns()) == admitted + 1
         bob.headers["X-CSRF-Token"] = (await bob.get("/api/me")).json()["csrf"]
         assert (await bob.post("/api/logout")).status_code == 200

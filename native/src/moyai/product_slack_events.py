@@ -194,7 +194,7 @@ class SlackEvents:
         # and only while the message is younger than a link lasts.
         wait = float(origin["message_ts"]) + FLOW_SECONDS - time.time()
         if (message.direct or message.event.get("type") == "app_mention") and wait > 0:
-            link = chat_link(database, sender.id, f"Slack account {sender.name} ({origin['user_id']})", state["audit"])
+            link = chat_link(database, sender.id, sender.name, state["audit"])
             try:
                 await self.slack.connectors.request(
                     "POST", "https://slack.com/api/chat.postEphemeral",

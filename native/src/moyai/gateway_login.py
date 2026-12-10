@@ -17,7 +17,7 @@ import html
 import json
 import secrets
 import time
-from collections.abc import Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from http.cookiejar import Cookie, CookieJar, DefaultCookiePolicy
 from typing import TYPE_CHECKING, Any
@@ -76,6 +76,7 @@ class GatewayLoginClient:
         self._lock = asyncio.Lock()
         self._registration: GatewayRegistration | None = None
         self._renew_at = 0.0
+        self.one_gateway: Callable[[str], Awaitable[None]] | None = None
 
     async def http(self, database: Database) -> httpx.AsyncClient:
         async with self._pool_lock:
@@ -105,6 +106,10 @@ class GatewayLoginClient:
                 value = await register(await self.http(database), gateway, callback)
                 # Old installations discover a fresh registration after a gateway key rotation.
                 self._renew_at = time.monotonic() + 300
+            if self.one_gateway:
+                # This process has just learned which gateway the deployment is on, first at startup after its
+                # configuration changed: the accounts of any other gateway stop working now.
+                await self.one_gateway(value.issuer)
             self._registration = value
             return value
 
@@ -340,12 +345,19 @@ async def signed_in(database: Database, actor_id: str) -> bool:
 def chat_link(database: Database, sender_id: str, name: str, audit: int) -> str:
     """Where a bot sends a chat sender to sign in. Signing in from it makes that sender the gateway account.
 
-    ``name`` tells the person which chat account it is. ``audit`` is the sender's latest identity audit row. The
+    ``name`` is what the sender calls themself there. ``audit`` is the sender's latest identity audit row. The
     link has to be opened within ten minutes, and works until that sender is next tied to an account or untied
     from one: once.
     """
+    platform, account = sender_id.partition(":")[0].title(), sender_id.rpartition(":")[2]
+    # The page tells the person which chat account it is. Anyone can choose their name there, so only what can be
+    # seen of it is shown, as one short line, and always with the account's ID, which is not theirs to choose.
+    seen = " ".join("".join(char if char.isprintable() else " " for char in name).split())[:80]
     return database.settings.public_url.rstrip("/") + "/auth/litellm/chat?" + urlencode({"link": database.security.seal({
-        "chat_link": {"id": sender_id, "name": name, "audit": audit},
+        "chat_link": {
+            "id": sender_id, "audit": audit,
+            "name": f"{platform} account {seen} ({account})" if seen and account not in seen else f"{platform} account {account}",
+        },
     })})
 
 
@@ -362,6 +374,7 @@ def routes(runtime: Runtime, *, enabled: bool) -> APIRouter:
     router = APIRouter()
     settings, database, security, product = runtime.settings, runtime.database, runtime.security, runtime.product
     callback_uri = callback_url(settings.public_url)
+    database.gateway_login_client.one_gateway = lambda issuer: source_io(product.store_proxy.one_gateway, issuer)
     # Host-only, so that no other site under the same domain can hand a browser a sign-in it did not start.
     flow_cookie = ("__Host-" if settings.secure_cookies else "") + cookie_name(COOKIE, settings.public_url)
 
