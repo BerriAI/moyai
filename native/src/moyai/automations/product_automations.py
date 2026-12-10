@@ -984,15 +984,7 @@ class ProductAutomationService:
         if (principal.kind == "slack") != (scope.surface == "slack"):
             raise HTTPException(403, "The requester and persisted chat surface do not match.")
         allowed_local = principal.id == "shared:local:admin" and self.identity.legacy_security.local_preview()
-        if not allowed_local:
-            principal = await self.identity.individual_for_admission(db, scope.product_grant)
-        if not allowed_local and (
-            not principal.individual or not self.settings.person_login_enabled()
-            # LiteLLM Gateway decides who signs in through it, and Moyai keeps no email for that account.
-            or (principal.kind != "litellm" and principal.email.rpartition("@")[2] not in self.settings.identity_domains())
-        ):
-            raise HTTPException(403, "Automation tools require an individual Google or Cloudflare identity.")
-        return principal
+        return principal if allowed_local else await self.identity.individual_for_admission(db, scope.product_grant)
 
     async def check_tool_caller(self, scope: RunScope, run_id: str | None, grant: ProductGrant) -> None:
         if (await self.authorize_tool(scope, run_id)).grant != grant:

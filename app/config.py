@@ -405,6 +405,13 @@ class Settings(KubernetesSandboxConfig):
     slack_session_users: str = ""
 
     @model_validator(mode='after')
+    def gateway_sign_in_reads_no_slack_profile(self):
+        """Where LiteLLM Gateway signs everyone in, nobody is looked up, judged or matched by a Slack profile's email."""
+        if self.gateway_only():
+            self.slack_identity_linking_enabled = False
+        return self
+
+    @model_validator(mode='after')
     def maintenance_requires_durability(self):
         if self.maintenance_drain and not self.temporal_enabled:
             raise ValueError('Maintenance draining requires Temporal to preserve queued work.')

@@ -58,6 +58,7 @@ class Gateway:
         self.user_role: str | None = None
         self.profile: dict[str, str | None] = {}
         self.models: list[str] | None = None
+        self.issuer = GATEWAY
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
@@ -69,7 +70,7 @@ class Gateway:
             return httpx.Response(200, json={"data": [{"id": name} for name in self.models]})
         if path == "/.well-known/litellm-cli-auth":
             return httpx.Response(200, json={
-                "issuer": GATEWAY, "resource": GATEWAY, "authorization_endpoint": GATEWAY + "/authorize",
+                "issuer": self.issuer, "resource": self.issuer, "authorization_endpoint": self.issuer + "/authorize",
                 "dpop_signing_alg_values_supported": ["ES256"],
             })
         if path == "/register":

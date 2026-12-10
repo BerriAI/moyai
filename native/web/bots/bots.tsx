@@ -423,15 +423,19 @@ function MemberForm({ sharing, member, onClose, onSaved, onAccessLost }: {
   const [ack, setAck] = useState(false), [revision] = useState(sharing.revision)
   const write = useBotWrite(onAccessLost), id = useId()
   const requiresAck = permissions.can_use && !member?.permissions.can_use
-  const identifierLabel = sharing.member_lookup === "email" ? "Sign-in email" : "Moyai sign-in name"
+  const [identifierLabel, identifierExample, identifierHelp] = ({
+    email: ["Sign-in email", "person@example.com", "Use the email of someone who has already signed in to Moyai."],
+    gateway_user_id: ["LiteLLM Gateway user ID", "Exact user ID", "Use the user ID shown under the name of someone who has already signed in to Moyai."],
+    username: ["Moyai sign-in name", "Exact sign-in name", "Use an existing individual Moyai account."],
+  } as const)[sharing.member_lookup]
   const options = [
     { key: "can_use", title: "Can use", detail: "Chat, existing history, memory, and managed sessions." },
     { key: "can_configure", title: "Can configure", detail: "Change the bot’s settings." },
     { key: "can_share", title: "Can share", detail: "Manage who has access." },
   ] satisfies { key: keyof BotPermissionsOutput; title: string; detail: string }[]
   return <form onSubmit={event => { event.preventDefault(); void write.run(() => setBotMember({ path: { bot_id: sharing.bot_id }, body: { revision, ...(member ? { user_id: member.user_id } : { username }), permissions, acknowledge_history: ack } }), onSaved) }}>
-    <div className="ns-fields"><div className="ns-field"><label htmlFor={`${id}-username`}>{identifierLabel}</label><Input id={`${id}-username`} value={username} readOnly={Boolean(member)} required={!member} maxLength={254} placeholder={sharing.member_lookup === "email" ? "person@example.com" : "Exact sign-in name"} aria-describedby={`${id}-identifier-help`} onChange={e => setUsername(e.target.value)} />
-      <p id={`${id}-identifier-help`}>{member ? "Changes apply to this existing member." : sharing.member_lookup === "email" ? "Use the email of someone who has already signed in to Moyai." : "Use an existing individual Moyai account."}</p></div>
+    <div className="ns-fields"><div className="ns-field"><label htmlFor={`${id}-username`}>{identifierLabel}</label><Input id={`${id}-username`} value={username} readOnly={Boolean(member)} required={!member} maxLength={254} placeholder={identifierExample} aria-describedby={`${id}-identifier-help`} onChange={e => setUsername(e.target.value)} />
+      <p id={`${id}-identifier-help`}>{member ? "Changes apply to this existing member." : identifierHelp}</p></div>
       {options.map(option => <div className="bot-permission-option" key={option.key}><Checkbox id={`${id}-${option.key}`} checked={permissions[option.key]} onCheckedChange={checked => setPermissions({ ...permissions, [option.key]: checked === true })} /><label htmlFor={`${id}-${option.key}`}><strong>{option.title}</strong><span>{option.detail}</span></label></div>)}
       {requiresAck && <div className="bot-permission-option bot-sharing-ack"><Checkbox id={`${id}-ack`} checked={ack} onCheckedChange={value => setAck(value === true)} /><label htmlFor={`${id}-ack`}>I understand this person can access existing bot history and ask it to use its granted resources, including other bots. Existing bot grants stay available to this larger audience.</label></div>}
     </div>
