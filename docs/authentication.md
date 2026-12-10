@@ -43,7 +43,8 @@ and rate limits apply to them. Work that runs for anyone else keeps using
 Slack uses the same sign-in. When someone who has not signed in from Slack mentions the
 bot or sends it a direct message, the bot does not answer. It shows them, where nobody
 else sees it, a link to sign in with the gateway. The page behind the link names their
-Slack account. The link has to be opened within ten minutes and works once. After they
+Slack account by its member ID, and shows nothing a sender chooses, such as a display
+name. The link has to be opened within ten minutes and works once. After they
 sign in from it, Moyai answers that Slack account as their gateway account: it can use
 their memory and connected accounts, and its model calls run under a gateway sign-in.
 Whose sign-in follows the workspace billing setting, as it does for a shared chat on the
