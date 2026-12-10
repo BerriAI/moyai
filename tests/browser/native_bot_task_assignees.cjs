@@ -120,6 +120,18 @@ test("standalone creation accepts an exact sign-in name without account discover
   assert.equal(state.writes.length, 1);
 });
 
+for (const [lookup, label, example] of [
+  ["email", "Assignee sign-in email", "person@example.com"],
+  ["gateway_user_id", "Assignee LiteLLM Gateway user ID", "Exact user ID"],
+  ["username", "Assignee sign-in name", "Exact sign-in name"],
+]) test(`a deployment that finds people by ${lookup} asks for exactly that assignee`, async t => {
+  const { page } = await open(t, { lookup });
+  await page.getByRole("button", { name: "New task", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "New task" });
+  await dialog.getByRole("button", { name: "Assign person", exact: true }).click();
+  assert.equal(await dialog.getByLabel(label, { exact: true }).getAttribute("placeholder"), example);
+});
+
 test("assignee filters are exclusive, reset pagination and survive other filters", async t => {
   const { page, state } = await open(t, { route: "?after=7&status=working" });
   const filter = page.getByRole("combobox", { name: "Filter by assignee", exact: true });

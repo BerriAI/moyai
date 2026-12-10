@@ -111,7 +111,7 @@ class BotTasks:
             can_edit=permissions.can_use or (visibility == "organization" and self.organization_available),
             can_share=permissions.can_share, can_open_bot=permissions.can_use,
             organization_available=self.organization_available,
-            assignee_lookup="email" if self.organization_available else "username",
+            assignee_lookup=self.database._identity().locator[0] if self.organization_available else "username",
         )
 
     async def boards(self, actor: User) -> BotTaskBoards:

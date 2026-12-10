@@ -303,7 +303,7 @@ class Bots:
 
         def profile(user: User) -> tuple[str, str]:
             current = profiles.get(user.id)
-            return (current.name, current.email) if current else ("Former member", "")
+            return (current.name, current.locator) if current else ("Former member", "")
 
         name, username = profile(owner)
         members = [BotMember(
@@ -320,7 +320,7 @@ class Bots:
             ))
         return BotSharing(
             bot_id=bot.id, revision=bot.revision, members=members,
-            member_lookup="email" if identity else "username",
+            member_lookup=identity.locator[0] if identity else "username",
             exposure=[
                 "Can use includes the bot's existing conversation, memory, and managed sessions.",
                 "People using the bot can ask it to act with the resources granted to it.",
@@ -353,7 +353,7 @@ class Bots:
         identity = self.database._identity()
         principal = await identity.individual_recipient(db, email=username, user_id=user_id)
         if principal is None:
-            raise HTTPException(422, "Choose the sign-in email of one existing, active individual Moyai account.")
+            raise HTTPException(422, "Choose the sign-in email or LiteLLM Gateway user ID of one existing, active individual Moyai account.")
         if principal.id in {bot.owner_id, actor.id}:
             raise HTTPException(422, "You cannot change the creator's access or your own permissions.")
         target = await identity.read_native_user(db, principal)
