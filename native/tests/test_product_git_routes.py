@@ -450,9 +450,12 @@ async def test_github_api_gets_a_token_for_code_and_pull_requests_in_the_chats_r
         # An address GitHub could read another way, or a request that is not a GraphQL document, goes nowhere.
         for path, content in (("repos/org/repo/pulls/7/%2e/reviews", ""), ("graphql%3F", "{}"), ("graphql", '{"query": []}')):
             assert (await cli.post("/github/" + path, content=content)).status_code in (400, 403), path
-        # A connection that may open pull requests and not push gets a token that changes no code, so GitHub refuses a merge.
-        narrow = {"allowed_tools": ["checkout", "pull_request_read", "open_pull_request"]}
-        rig.turn.own.extend(replace(grant, policy=grant.policy | narrow) for grant in rig.grants)
+        # With a second repository whose connection may open pull requests and not push, the token changes no code in either.
+        github = next(grant for grant in rig.grants if grant.kind == "github")
+        other = {"allowed_tools": ["open_pull_request"], "product": github.policy["product"] | {"repository_id": 2}}
+        rig.turn.own.append(replace(github, id="other", policy=github.policy | other))
+        rig.start_turn(grants=[*rig.grants, rig.turn.own[-1]])
+        cli.headers["authorization"] = "Bearer " + rig.request["key"]
         assert (await cli.put("/github/repos/org/repo/pulls/7/merge")).status_code == 200
     assert (opened.status_code, opened.json()) == (200, {"html_url": "https://github.com/org/repo/pull/7"})
     # Of what the CLI sent, only what GitHub's API reads goes on, and what GitHub says about the token does not come back.
@@ -461,6 +464,9 @@ async def test_github_api_gets_a_token_for_code_and_pull_requests_in_the_chats_r
     assert [(call, credential) for call, credential, _ in host.asked] == [
         ("POST /repos/org/repo/pulls?a=1&a=2", "Bearer write-code-write-pulls-1"), ("POST /graphql", "Bearer read-code-read-pulls-1"),
         ("POST /graphql", "Bearer write-code-write-pulls-1"), ("PUT /repos/org/repo/pulls/7/merge", "Bearer write-code-write-pulls-1"),
-        ("PUT /repos/org/repo/pulls/7/merge", "Bearer read-code-write-pulls-1"),
+        ("PUT /repos/org/repo/pulls/7/merge", "Bearer read-code-write-pulls-1-2"),
     ] and host.asked[1][2] == b'{"query": "query { viewer { login } }"}'
-    assert [asked["repository_ids"] for asked in host.minted] == 5 * [[1]]
+    # Each token is for the chat's own repositories, and for code and pull requests alone.
+    assert host.minted == [{"repository_ids": ids, "permissions": {"contents": code, "pull_requests": pulls}} for ids, code, pulls in (
+        ([1], "write", "write"), ([1], "read", "read"), ([1], "write", "write"), ([1], "write", "write"), ([1, 2], "read", "write"),
+    )]

@@ -94,9 +94,13 @@ environment build-authoring service in this checkout for either provider.
 
 ## Write and review safeguards
 
-Moyai does not expose GitLab merge, approval, branch deletion, arbitrary API or
-quick-action execution. It refuses direct publication to the default branch or
-a protected branch, including names covered by wildcard protection rules.
+These are the built-in agent's safeguards. `git` in a coding CLI chat pushes with the
+same connection to any branch GitLab allows and with any push option; see
+[Coding CLIs](coding-clis.md#repositories).
+
+The built-in agent's tools do not expose GitLab merge, approval, branch deletion,
+arbitrary API or quick-action execution. They refuse direct publication to the default
+branch or a protected branch, including names covered by wildcard protection rules.
 Incomplete protection information fails closed. An MR may target the default
 branch for review; publishing its feature branch does not merge into the target.
 

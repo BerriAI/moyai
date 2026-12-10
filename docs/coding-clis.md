@@ -253,7 +253,9 @@ What git may do:
 - A push goes to the host as git sent it: any branch, a tag, a force-push, a delete,
   and any push option. `git push -o merge_request.create` opens a GitLab merge request,
   and options such as merging when the pipeline succeeds or skipping CI are passed on
-  too. The host accepts or refuses each ref.
+  too. The host accepts or refuses each ref. A connection that may push can therefore
+  open a GitLab merge request with a push option, whatever its own merge-request
+  setting says, and GitLab decides which project an option may target.
 - A read-only connection can clone and fetch and cannot push.
 - GitHub's token is for the one repository. GitLab's reaches every project of the
   connection, so the broker first has GitLab confirm that the path is still the
@@ -280,21 +282,22 @@ What gh may do:
   GitHub repositories, the same two permissions git's token has. It can open, change,
   comment on, review, merge and close a pull request. The pull request, the review and
   the merge are made by the GitHub App, as the built-in agent's pull requests are.
+- The code permission is GitHub's, and it is wider than a merge: it also lets the CLI
+  write files, branches and tags and create a release through the API.
 - A review from the App can count towards a required approval, so anyone who can use
   the connection can have it approve a pull request, their own included. GitHub's
   branch protection is what limits that.
 - A change needs a connection that is not read-only and that lets the chat open pull
-  requests; a read-only one reads them. The token changes code, which a merge does, only
-  where every GitHub connection of the chat also lets it push.
-- GitHub refuses what the token has no permission for, such as `gh pr checks`, issues,
-  releases and workflow runs.
+  requests; a read-only one reads them. The token changes code only where every
+  repository it covers also lets the chat push.
+- GitHub refuses what the token has no permission for, such as `gh pr checks`, issues
+  and workflow runs.
 - Each request gets a token of its own from GitHub, made when the request arrives.
 
 A push, a pull request, a review and a merge run without Moyai's approval step, like the
-CLI's own shell. The built-in agent is stricter with the same connection: it asks for
-approval before a change and has no tool to merge or review. Unlike the built-in agent,
-the CLI can change or close a pull request it did not open, and its pushes and pull
-requests are not in Moyai's publication record.
+CLI's own shell. Unlike the built-in agent, the CLI can push to any branch the host
+allows, merge, and change or close a pull request it did not open, and its pushes and
+pull requests are not in Moyai's publication record.
 
 ## What the chat shows
 
