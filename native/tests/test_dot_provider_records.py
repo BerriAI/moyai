@@ -23,45 +23,6 @@ async def scan(provider, tool, payload, args=None):
     )
 
 
-async def test_notion_page_properties_keep_identity_version_and_quotable_content():
-    result = await scan("notion", "discover", {
-        "object": "list", "has_more": False, "next_cursor": None,
-        "results": [{
-            "object": "page", "id": "page-one", "url": "https://www.notion.so/page-one",
-            "last_edited_time": "2026-11-26T09:00:00.000Z",
-            "properties": {
-                "Name": {"type": "title", "title": [{"plain_text": "Review the launch plan"}]},
-                "Status": {"type": "status", "status": {"name": "Needs review"}},
-                "Due": {"type": "date", "date": {"start": "2026-11-27", "end": None}},
-            },
-        }],
-    })
-    record = next(row for row in result["records"] if row.get("id") == "page-one")
-    assert record["revision"] == "2026-11-26T09:00:00.000Z"
-    assert record["property:Name"] == "Review the launch plan"
-    assert record["property:Status"] == "Needs review"
-    assert record["property:Due:start"] == "2026-11-27"
-    assert not result["limited"] and result["scanned"]
-    assert match(DotEvidence(
-        connection_id="account-1", source=record["url"], source_version=record["revision"],
-        quote="Review the launch plan",
-    ), "account-1", record)
-
-
-async def test_notion_block_content_never_borrows_text_from_child_records():
-    result = await scan("notion", "page", {"results": [{
-        "object": "block", "id": "block-one", "type": "to_do",
-        "last_edited_time": "2026-11-26T09:00:00.000Z",
-        "to_do": {"rich_text": [{"plain_text": "Prepare meeting notes"}], "checked": False,
-                  "children": [{"paragraph": {"rich_text": [{"plain_text": "Unrelated private child"}]}}]},
-    }], "has_more": False})
-    record = next(row for row in result["records"] if row.get("id") == "block-one")
-    assert record["text"] == "Prepare meeting notes"
-    assert record["checked"] is False
-    assert "Unrelated private child" not in str(result)
-    assert not result["limited"]
-
-
 async def test_slack_search_and_thread_use_same_identity_and_observed_revision():
     message = {"type": "message", "ts": "1795683600.000001", "text": "Could you review this today?"}
     search = await scan("slack", "search", {
@@ -118,11 +79,10 @@ async def test_slack_messages_without_verified_channel_are_not_promoted_to_evide
     assert not any(row.get("revision") for row in result["records"])
 
 
-async def test_notion_oversized_text_remains_partial_and_does_not_mix_records():
-    result = await scan("notion", "object", {
-        "object": "page", "id": "page-one", "last_edited_time": "2026-11-26T09:00:00.000Z",
-        "properties": {"Name": {"type": "title", "title": [{"plain_text": "a" * 3000}]}},
-    })
-    record = next(row for row in result["records"] if row.get("id") == "page-one")
-    assert record["property:Name"] == "a" * 2000
+async def test_slack_oversized_text_remains_partial():
+    result = await scan("slack", "channel", {
+        "messages": [{"ts": "1795683600.000001", "text": "a" * 3000}], "has_more": False,
+    }, {"channel": "C123"})
+    record = next(row for row in result["records"] if row.get("id") == "slack:C123:1795683600.000001")
+    assert record["text"] == "a" * 2000
     assert result["limited"]

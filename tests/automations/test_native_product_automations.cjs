@@ -55,11 +55,12 @@ test('calendar validation rejects invalid IANA zones, cron ranges and duplicate 
 });
 
 test('saved event and execution settings remain intact while the expanded editor exposes them',()=>{
-  const original=definition({plugins:['github'],repo_url:'https://github.com/BerriAI/moyai',environment_id:'auto',metadata:{destination:'Existing channel'},self_management:{instructions:true,schedule:false},triggers:[{id:'old-event',event:{provider:'github',event:'push',repository:'BerriAI/moyai'}},{id:'old-calendar',schedule:timing()}]});
+  const original=definition({plugins:['github','linear'],repo_url:'https://github.com/BerriAI/moyai',environment_id:'auto',metadata:{destination:'Existing channel'},self_management:{instructions:true,schedule:false},triggers:[{id:'old-event',event:{provider:'github',event:'push',repository:'BerriAI/moyai'}},{id:'old-calendar',schedule:timing()}]});
   const before=structuredClone(original);data.validateAutomation(original);assert.deepEqual(original,before);
   const html=render(ui.DefinitionEditor,{existing:original,models:['enabled-model'],defaultModel:'enabled-model',eventChoices:{github:[['push','Push']]},busy:false,onCancel(){},async onSave(){}});
   for(const label of ['Connections and tools','Repository','Metadata','Self-management','Maximum runs per hour','Queue overlapping event runs','Event type'])assert.ok(html.includes(label),label);
   assert.match(html,/Existing channel/);assert.match(html,/value="BerriAI\/moyai"/);
+  assert.match(html,/Linear · Availability unavailable/);assert.doesNotMatch(html,/Notion · /);
   assert.doesNotMatch(html,/<button[^>]*>Run now|Enable schedule|cannot be converted|awaiting migration support/);
 });
 

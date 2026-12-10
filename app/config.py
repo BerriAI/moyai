@@ -377,8 +377,6 @@ class Settings(KubernetesSandboxConfig):
     demo_step_seconds: float = Field(default=0.8, ge=0, le=10)
     # Explicit opt-in for a local GitLab instance; remote origins require HTTPS.
     gitlab_allow_loopback_http: bool = False
-    linear_client_id: str = ""
-    linear_client_secret: str = ""
     github_client_id: str = ""
     github_client_secret: str = ""
     # Personal GitHub authorizations use one deployment-owned registration.
@@ -405,8 +403,6 @@ class Settings(KubernetesSandboxConfig):
     # Comma-separated Slack user IDs, or * for all users in the installed team.
     # Empty disables inbound sessions even when the bot is installed.
     slack_session_users: str = ""
-    notion_client_id: str = ""
-    notion_client_secret: str = ""
 
     @model_validator(mode='after')
     def maintenance_requires_durability(self):

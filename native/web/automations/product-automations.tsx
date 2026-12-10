@@ -538,7 +538,7 @@ export function DefinitionEditor({ existing, models, defaultModel, agents = [], 
     {!definition.session_id && definition.visibility !== "private" && <section className="pa-editor-section"><h3>Connections and tools</h3><p className="ns-field-hint">Choose which connected apps this workflow may use. The service rechecks account permissions for shared automation sessions before activation.</p>
       {connectionLoading && <p role="status" className="ns-muted">Loading connected apps…</p>}
       {connectionError && <p className="ns-error" role="alert">{connectionError}{onRefreshConnections && <Button type="button" variant="outline" onClick={onRefreshConnections}>Retry connections</Button>}</p>}
-      {(["linear", "github", "gitlab", "slack", "notion"] as const).map(provider => {
+      {[...new Set([...(["github", "gitlab", "slack"] as const), ...definition.plugins])].map(provider => {
         const account = connections.find(connection => connection.id === provider), selected = definition.plugins.includes(provider)
         return <div className="pa-connection" key={provider}><CheckField label={`${automationSources[provider] || (provider === "notion" ? "Notion" : provider)} · ${account ? !account.connected ? "Not connected" : !account.enabled ? "Disabled" : account.read_only ? "Read only" : "Connected" : "Availability unavailable"}`}
           checked={selected} disabled={busy || (!selected && (connectionLoading || !account?.connected || !account.enabled))} onChange={checked => change({ plugins: checked ? [...definition.plugins, provider] : definition.plugins.filter(value => value !== provider) })} />

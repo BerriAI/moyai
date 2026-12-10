@@ -315,9 +315,11 @@ or the connected product's account services when running in a hosted workspace.
   admissions; work already admitted follows the normal Stop controls. Creation
   requires a registered Settings worker. Schedules are private and belong to
   their requester.
-- **Connections:** manage accounts and remote MCP servers available to your chats.
-  Hosted workspaces show organization accounts alongside personal and shared MCP
-  connections. Choose defaults in **General**.
+- **Connections:** connect your own accounts under **Your apps**. Choose defaults
+  in **General**.
+- **Admin settings:** administrators install the workspace's Slack bot, GitHub App
+  and GitLab projects under **Organization connections**, and manage LiteLLM
+  gateways and remote MCP servers.
 - **Secrets:** encrypted personal/shared storage with metadata-only reads and
   rotation. Values are never returned to the browser or automatically injected
   into tools or computers. Explicit scoped runtime secret grants remain future
@@ -423,12 +425,14 @@ account context; changing that context requires a new conversation, rather than
 inheriting files from an account that is no longer selected.
 
 - GitHub uses a token with the intended repository permissions.
-- Linear uses an API key or OAuth access token.
-- Notion's hosted tools require an OAuth access token, not an integration token.
+- Linear and Notion have no built-in account: the gateway's MCP servers provide them.
 - Personal Slack tools require a user token, not a bot token.
 
-To add a remote MCP connection, open **Settings → Connections → Add MCP
-connection**. Enter a name and a Streamable HTTP server
+In a deployment where people sign in through the LiteLLM Gateway, MCP servers
+come only from that gateway and Settings adds none; see
+[Personal LiteLLM gateways](litellm-gateway.md). Elsewhere, to add a remote MCP
+connection, an administrator opens **Settings → Admin
+settings → Add MCP connection**. Enter a name and a Streamable HTTP server
 URL such as `https://gateway.example.com/mcp`. Leave **Bearer token** blank for
 an unauthenticated server, or enter its bearer token. Interactive OAuth, local
 stdio servers and custom authentication headers are not supported.

@@ -259,6 +259,8 @@ class ProductAutomationEvents:
     ) -> bool:
         from .product_automations import definition_digest
         if not binding or not await feature_enabled(db, "automations") or (
+            definition.kind == "attention" and self.service.database.dots.off
+        ) or (
             binding.state != "active" or binding.sync_state not in {"ready", "pending"}
             or binding.owner_id != row["owner_id"] or binding.source_revision != row["revision"]
             or not row["paused"] or definition.harness != CORE_IDENTITY

@@ -145,8 +145,6 @@ async def test_connection_resolution_reuses_transaction_while_pool_one_writer_wa
         await database(store.execute,
                        "INSERT INTO users(id,kind,email,name,created_at,updated_at) VALUES(?,?,?,?,?,?)",
                        ("google:owner", "google", "owner@example.test", "Owner", "c", "u"))
-        await database(service.connectors.save, "linear", {"access_token": "local-only"}, "Local")
-        await database(service.connectors.save, "notion", {"access_token": "local-only"}, "Local")
         await database(service.connectors.save, "github", {
             "kind": "github_app", "installation_id": 1, "account_id": 1, "repository_ids": [7],
         }, "Local")
@@ -176,9 +174,9 @@ async def test_connection_resolution_reuses_transaction_while_pool_one_writer_wa
 
             monkeypatch.setattr(store, "rows", forbidden_pool_checkout)
             grants = await asyncio.wait_for(service.resolve_grants(
-                "google:owner", ["linear", "notion", "github", "slack"], db=db,
+                "google:owner", ["github", "slack"], db=db,
             ), 2)
-            assert len(grants) == 5 and all(grant.credential == "" for grant in grants)
+            assert len(grants) == 3 and all(grant.credential == "" for grant in grants)
             installation = await asyncio.wait_for(service.slack_installation(db=db), 2)
             assert installation["installed"] and "access_token" not in installation
             from moyai.product_slack import ProductSlack

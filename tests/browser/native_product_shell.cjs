@@ -1455,7 +1455,7 @@ function savedComposer(overrides={}) {
   reset({status:'idle',models:['test-model','saved-model','edited-model'],
     sessionOverrides:{[sessionId]:{model:'saved-model'}},
     turns:[{id:turnId,actor_id:'viewer',status:'completed',connections:['saved'],usage:{}}],
-    connections:[{id:'saved',name:'Saved account',owner_id:'viewer',kind:'linear',enabled:true,shared:true,read_only:true}],
+    connections:[{id:'saved',name:'Saved account',owner_id:'viewer',kind:'github',enabled:true,shared:true,read_only:true}],
     ...overrides});
 }
 
@@ -2995,7 +2995,7 @@ test('standalone child pickers use its server-scoped catalogs instead of private
   const childId='d'.repeat(32);
   reset({status:'idle',
     sessionOverrides:{[childId]:{title:'Curie',visibility:'private',parent_session_id:sessionId}},
-    connections:[{id:'personal',name:'Personal test connector',kind:'linear',enabled:true,shared:false,read_only:true}],
+    connections:[{id:'personal',name:'Personal test connector',kind:'github',enabled:true,shared:false,read_only:true}],
     connectionsBySession:{[childId]:[]},
     skills:[{id:'personal',name:'personal-test',description:'Personal test skill',scope:'personal',reference:'personal:personal-test'}],
     skillsBySession:{[childId]:[]}});

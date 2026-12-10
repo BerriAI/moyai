@@ -1259,7 +1259,7 @@ class ProductAutomationService:
             return live[0][0].id
         record, binding = live[0] if live else (None, None)
         if record is None:
-            if initial is None or not await feature_enabled(db, "automations"):
+            if initial is None or self.database.dots.off or not await feature_enabled(db, "automations"):
                 return None
             definition = self.normalize_definition(initial)
             identity = uuid4().hex
@@ -1587,6 +1587,8 @@ class ProductAutomationService:
             if not await feature_enabled(db, "automations"):
                 return await receipt(db, row, binding, trigger_id, occurrence, "skipped", "Automations are disabled for this workspace.")
             definition = _definition(row)
+            if definition.kind == "attention" and self.database.dots.off:
+                return await receipt(db, row, binding, trigger_id, occurrence, "skipped", "Your Dot is off for now.")
             trigger = next((item for item in definition.triggers if item.id == trigger_id and item.schedule), None)
             if (
                 binding.state != "active" or binding.generation != generation
@@ -1672,6 +1674,8 @@ class ProductAutomationService:
             row = await self._row(db, identity)
             await self._owner(db, row, principal)
             definition = _definition(row)
+            if definition.kind == "attention" and self.database.dots.off:
+                raise HTTPException(409, "Your Dot is off for now.")
             if definition.bot_id:
                 await self.bots.require(db, principal, definition.bot_id, "use", lock=True)
             previous = await db.get(Occurrence, key)

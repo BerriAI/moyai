@@ -267,7 +267,7 @@ upgrades](../deploy/docker/README.md).
 ### Slack and checkpoint/restore acceptance
 
 Use a dedicated test Slack app and isolated data for evaluation. In split mode,
-configure OAuth and install through **Connections → Slack**; a raw bot token does
+configure OAuth and install through **Admin settings → Slack**; a raw bot token does
 not substitute for the canonical workspace installation. Use the application's
 requested scopes. Register `/oauth/slack/callback` as the redirect URL,
 `/hooks/slack/events` for events and `/hooks/slack/interactions` for interactions,

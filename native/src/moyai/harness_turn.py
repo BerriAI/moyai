@@ -50,6 +50,7 @@ from .gateway import GatewayClient, gateway_client
 from .harness_mcp import NAME as MOYAI
 from .harness_mcp import MoyaiTools
 from .live_events import PUBLIC_TOPIC, ResponseStart
+from .product_git_routes import GITHUB
 from .product_inference_routes import turn_key
 from .runtime import current
 from .steering import guidance_request, prepare_guidance
@@ -222,6 +223,12 @@ async def harness_turn(prepared: PreparedTurn) -> CompletedTurn:
 
         await send(
             harness=prepared.harness, model=scope.model, prompt=prompt, workdir="/workspace", mcp=list(gateways),
+            # The hosts of the chat's repository connections. The CLI's git reaches them through the broker, which
+            # adds the connection's credential.
+            git={
+                grant.policy["product"].get("base_url", GITHUB): grant.kind
+                for grant in scope.grants if grant.kind in ("github", "gitlab") and grant.policy.get("product")
+            },
             # Where the CLI sends its model requests: the broker, at the address computers reach it by. Its key is
             # for this turn. No other credential enters the computer.
             gateway=settings.guest_broker_url.rstrip("/") + "/broker/native",

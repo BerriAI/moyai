@@ -44,7 +44,7 @@ MAX_RESPONSE = 3 * 1024 * 1024
 MAX_TEXT = 60_000
 CONNECT_ERROR = (
     "GitHub could not expose this PR. It may be private, missing, or inaccessible to your account. "
-    "Add or update an enabled GitHub connection with repository read access in Connections, "
+    "Add or update an enabled GitHub connection with repository read access in Settings, "
     "then refresh. Shared sessions require a shared connection."
 )
 

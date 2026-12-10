@@ -185,6 +185,7 @@ def create_app(runtime: Runtime, *, run_dispatcher: bool = True) -> FastAPI:
     session_cookie = cookie_name(COOKIE, runtime.settings.public_url)
     session_reads = SessionReads(runtime)
     gateway_sign_in = runtime.settings.gateway_login and not runtime.product.settings.cloudflare_access_login
+    one_gateway = "This workspace uses the one LiteLLM Gateway people sign in through. Its MCP servers are added on the gateway; nothing is connected or changed here."
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -313,9 +314,11 @@ def create_app(runtime: Runtime, *, run_dispatcher: bool = True) -> FastAPI:
             if policy.gateway_login:
                 from .gateway import gateway_client
                 from .gateway_tools import mcp_tool_previews
-                preview = [ConnectionToolPreview(name=name, description=description) for name, description in (
-                    await mcp_tool_previews(gateway_client(runtime.database, grant, authorize, actor_id=user.id))
-                )]
+                preview = [
+                    ConnectionToolPreview(name=name, description=description, server=server)
+                    for name, description, server
+                    in await mcp_tool_previews(gateway_client(runtime.database, grant, authorize, actor_id=user.id))
+                ]
             else:
                 credential = runtime.security.unseal(grant.credential).decode()
                 async with remote_mcp_toolset(
@@ -378,6 +381,8 @@ def create_app(runtime: Runtime, *, run_dispatcher: bool = True) -> FastAPI:
     app.include_router(runtime.product_secrets.routes())
     from .product_inference_routes import product_inference_routes
     app.include_router(product_inference_routes(runtime.product_inference))
+    from .product_git_routes import product_git_routes
+    app.include_router(product_git_routes(runtime))
     from .guest_routes import guest_routes
     app.include_router(guest_routes(runtime))
     from .product_memory import routes as product_memory_routes
@@ -1011,7 +1016,9 @@ def create_app(runtime: Runtime, *, run_dispatcher: bool = True) -> FastAPI:
             query = query.where(native_connections())
             rows = await db.scalars(query.order_by(Connection.id))
             result = canonical + [
-                ConnectionView.model_validate(connection_view(row)) for row in rows if not shared or row.shared or (personal_mcp and row.kind == "mcp")
+                ConnectionView.model_validate(connection_view(row)) for row in rows
+                if (not shared or row.shared or (personal_mcp and row.kind == "mcp"))
+                and not runtime.database.outside_sign_in(row.kind, row.policy)
             ]
             from .connection_attention import view as attention_view
             from .contracts import Grant
@@ -1036,6 +1043,8 @@ def create_app(runtime: Runtime, *, run_dispatcher: bool = True) -> FastAPI:
 
         if body.shared and user.role != "admin":
             raise HTTPException(403, "Only administrators can publish a shared connection.")
+        if gateway_sign_in:
+            raise HTTPException(403, one_gateway)
         if body.shared and body.policy.use_proactively:
             raise HTTPException(422, "Proactive checks require a private personal account.")
         if body.kind != "mcp" and not body.credential.get_secret_value():
@@ -1099,6 +1108,8 @@ def create_app(runtime: Runtime, *, run_dispatcher: bool = True) -> FastAPI:
                 raise HTTPException(422, "Create a new connection to change its service.")
             if (row.shared or body.shared) and user.role != "admin":
                 raise HTTPException(403, "Only administrators can change a shared connection.")
+            if gateway_sign_in:
+                raise HTTPException(403, one_gateway)
         if "use_proactively" not in body.policy.model_fields_set:
             body.policy.use_proactively = previous.use_proactively
             if (
