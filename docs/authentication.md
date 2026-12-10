@@ -66,9 +66,9 @@ In Helm and Docker installations the person is an individual account, listed
 under **Settings > Users**.
 The account belongs to that gateway, and a deployment has one gateway. Point
 `LITELLM_API_BASE` at a different one and everyone signs in again, as that gateway's
-user: from the first sign-in through it, the earlier gateway's accounts stop working, like
-accounts from an earlier way of signing in. Point it back and each person has their
-account again once they sign in. Set the variable for every role. It is unavailable while
+user: once the deployment has started and reached the new gateway, the earlier gateway's
+accounts stop working, like accounts from an earlier way of signing in. Point it back and
+each person has their account again once they sign in. Set the variable for every role. It is unavailable while
 Cloudflare Access sign-in is on.
 
 Set it up once:

@@ -108,18 +108,29 @@ async def test_an_account_stops_working_when_the_deployment_turns_gateway_sign_i
         assert (await alice.get("/api/me")).status_code == 401
 
 
-async def test_signing_in_through_a_different_gateway_starts_over_with_its_users(product):
+async def test_pointing_the_deployment_at_a_different_gateway_starts_over_with_its_users(product):
     runtime, gateway, browser = product
+    client = runtime.database.gateway_login_client
+
+    async def restart_on(issuer: str) -> None:
+        gateway.issuer, client._registration = issuer, None
+        await client.warm(runtime.database, CALLBACK)
+
     async with browser() as alice:
         await sign_in(alice, gateway)
-        # The deployment is pointed at another gateway, and the first person signs in through it.
+        await restart_on("https://other.example")
+        assert (await alice.get("/api/me")).status_code == 401  # Before anyone has signed in through it.
+        # Pointed back, each person has their account again once they sign in.
+        await restart_on(GATEWAY)
+        assert (await alice.get("/api/me")).status_code == 401
+        assert (await sign_in(alice, gateway)).headers["location"] == "/"
+        assert (await alice.get("/api/me")).json()["user"]["id"] == ACCOUNT
+        # A sign-in does the same, for a rollout during which two processes disagree about the gateway.
         other = {"issuer": "https://other.example", "sub": "alice", "name": "Alice"}
         moved = await asyncio.to_thread(runtime.product.store.oidc_identity, "litellm", other)
         assert moved != ACCOUNT and (await alice.get("/api/me")).status_code == 401
-        # Pointed back, each person has their account again once they sign in, and that gateway's users are
-        # the only ones: a gateway user ID names one person.
         assert (await sign_in(alice, gateway)).headers["location"] == "/"
-        assert (await alice.get("/api/me")).json()["user"]["id"] == ACCOUNT
+    # Only one gateway's users are current, so a gateway user ID names one person.
     async with runtime.database.sessions.begin() as db:
         assert (await runtime.product_identity.individual_recipient(db, email="alice")).id == ACCOUNT
     with pytest.raises(HTTPException):

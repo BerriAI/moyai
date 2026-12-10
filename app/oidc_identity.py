@@ -49,6 +49,14 @@ def local_user_id(provider, identity):
     return provider + ':' + (digest(identity['issuer']) + ':' if provider == 'litellm' else '') + identity['sub']
 
 
+def one_gateway_in(conn, issuer):
+    """One deployment has one LiteLLM Gateway. Pointing it at a different one starts over with that gateway's
+    users: the accounts another gateway made are set aside, so a gateway user ID names one person. Someone who
+    signs in through their gateway again gets their account back."""
+    conn.execute("UPDATE users SET kind='earlier_gateway' WHERE kind='litellm' AND id NOT LIKE ?",
+                 (local_user_id('litellm', {'issuer': issuer, 'sub': ''}) + '%',))
+
+
 def resolve_in(conn, provider, identity, *, require_binding=False):
     """Read-only resolution. Legacy cookies may use their original account only."""
     if provider in LOCAL:
@@ -116,11 +124,7 @@ def enroll_in(conn, provider, identity, stamp, *, link_info=None):
     if provider == 'entra':
         return enroll_entra(conn, identity, stamp, target)
     if provider == 'litellm':
-        # One deployment has one LiteLLM Gateway. Signing in through a different one starts over with that
-        # gateway's users: the accounts another gateway made are set aside, so a gateway user ID names one person.
-        # Someone who signs in through their gateway again gets their account back.
-        conn.execute("UPDATE users SET kind='earlier_gateway' WHERE kind='litellm' AND id NOT LIKE ?",
-                     (local_user_id(provider, {**identity, 'sub': ''}) + '%',))
+        one_gateway_in(conn, identity['issuer'])
     if provider in LOCAL:
         conn.execute("INSERT INTO users(id,kind,email,name,created_at,updated_at) VALUES(?,?,'',?,?,?) "
                      'ON CONFLICT(id) DO UPDATE SET kind=excluded.kind,name=excluded.name,updated_at=excluded.updated_at',

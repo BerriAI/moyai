@@ -418,7 +418,7 @@ class ProductIdentityAdapter:
             raise ValueError("Provide one recipient identifier.")
         if email is not None:
             # A gateway account's ID is "litellm:", 64 hex characters for its gateway, ":", then the gateway's user
-            # ID. A deployment has one gateway (enroll_in sets another's accounts aside), so that user ID names one
+            # ID. A deployment has one gateway (one_gateway_in sets another's accounts aside), so that user ID names one
             # person. The gateway verifies it; the name it states is one a person can change, so it locates nobody.
             located = (
                 "lower(substr(id, 74))=:email AND kind='litellm'" if self.settings.gateway_only()
