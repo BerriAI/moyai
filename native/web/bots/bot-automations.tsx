@@ -178,7 +178,7 @@ function BotAutomationForm({ bot, preview, busy, onCancel, onSave }: {
   const id = useId()
   const [definition, setDefinition] = useState<ProductAutomationDefinition>(() => preview?.definition ?? {
     name: "", prompt: "", bot_id: bot.id, kind: "task", visibility: "private", session_id: null,
-    attention_mode: "focused", attention_sources: [], connection_ids: [], model: "", mode: "modal", harness: "pydantic-v1",
+    attention_mode: "focused", attention_sources: [], connection_ids: [], model: "", cli: null, mode: "modal", harness: "pydantic-v1",
     repo_url: "", github_repository_id: null, gitlab_project_id: null, environment_id: "none", plugins: [], metadata: {},
     queue_events: false, max_runs_per_hour: 50, self_management: { instructions: false, schedule: false },
     triggers: [{ id: crypto.randomUUID(), event: null, schedule: { ...automationDefaultSchedule(), cron: "", run_at: null } }],

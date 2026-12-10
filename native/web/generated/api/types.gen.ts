@@ -1537,6 +1537,12 @@ export type AutomationDefinition = {
      */
     bot_id?: string | null;
     /**
+     * Cli
+     *
+     * Coding CLI that runs each new-chat run in place of the built-in agent. Existing-chat runs use that chat’s own agent. Left out of a chat tool call, an edit keeps the saved choice and a new automation gets the chat’s own CLI, if it has one.
+     */
+    cli?: 'codex' | 'claude_code' | 'opencode' | null;
+    /**
      * Connection Ids
      *
      * Exact authorized connection IDs for new-chat runs. Existing-chat runs retain that chat’s selected accounts.
@@ -9698,6 +9704,12 @@ export type ProductAutomationDefinition = {
      * Message this bot’s current web coordinator. Bot access controls apply; its current accounts, instructions and models supply execution authority. Fixed after creation.
      */
     bot_id: string | null;
+    /**
+     * Cli
+     *
+     * Coding CLI that runs each new-chat run in place of the built-in agent. Existing-chat runs use that chat’s own agent. Left out of a chat tool call, an edit keeps the saved choice and a new automation gets the chat’s own CLI, if it has one.
+     */
+    cli?: 'codex' | 'claude_code' | 'opencode' | null;
     /**
      * Connection Ids
      *
