@@ -442,6 +442,8 @@ def routes(runtime: Runtime, actor) -> APIRouter:
         provider: OAuthProvider, body: PersonalAttentionEdit, request: Request, user: User = Depends(actor),
     ) -> PersonalAttentionUpdated:
         require_individual(request)
+        if provider not in PERSONAL_OAUTH_KINDS:
+            raise HTTPException(409, "Dot does not use this connection.")
         if body.use_proactively and runtime.product_automations is None:
             raise HTTPException(409, "Background attention is unavailable on this installation.")
         await current(request, user)

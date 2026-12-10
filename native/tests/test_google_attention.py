@@ -198,6 +198,7 @@ async def test_gitlab_sign_in_is_for_the_persons_chats_and_automations_and_never
     # No "Use proactively" switch is offered for it, and a request that asks for one is not kept.
     assert (await inventory(ctx, "gitlab"))["use_proactively"] is None
     account = await connect(ctx, "gitlab")
+    assert (await ctx.client.patch("/api/personal-connections/gitlab/attention", json={"revision": account["revision"], "use_proactively": True})).status_code == 409
     async with database.sessions.begin() as db:
         row = await db.get(Connection, account["connection_id"])
         assert not ConnectionPolicy.model_validate_json(row.policy).use_proactively and await db.get(PersonalDot, row.owner_id) is None
