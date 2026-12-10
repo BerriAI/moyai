@@ -43,7 +43,8 @@ and rate limits apply to them. Work that runs for anyone else keeps using
 Slack uses the same sign-in. When someone who has not signed in from Slack mentions the
 bot or sends it a direct message, the bot does not answer. It shows them, where nobody
 else sees it, a link to sign in with the gateway. The page behind the link names their
-Slack account. The link has to be opened within ten minutes and works once. After they
+Slack account by its member ID, and shows nothing a sender chooses, such as a display
+name. The link has to be opened within ten minutes and works once. After they
 sign in from it, Moyai answers that Slack account as their gateway account: it can use
 their memory and connected accounts, and its model calls run under a gateway sign-in.
 Whose sign-in follows the workspace billing setting, as it does for a shared chat on the
@@ -68,6 +69,15 @@ Slack profile: no sender is looked up, refused or matched to an account by email
 shown by their Slack ID, the link from a web chat to a person's Slack direct messages is
 off, and a bot installed in Slack as its own app does not recognise senders or message
 people directly.
+
+A bot's Microsoft Teams app uses the same link. In a personal chat the bot replies with
+it; in a group chat or channel, where everyone reads the reply, it asks the sender to
+message it in a personal chat first. After they sign in, a message from that Teams
+account is a message from their gateway account in every chat with any bot here, and
+who pays follows the workspace billing setting as for a message to the bot on the web.
+As in a thread or a shared chat, the bot's creator pays for someone else's message only
+while the gateway has not refused the creator's own sign-in. Signing in to Moyai with
+Microsoft plays no part. See [bot-teams.md](bot-teams.md).
 
 Their model list follows the gateway too. The picker offers the models LiteLLM lets
 that user and team call. Moyai keeps the list with their sign-in, asks the gateway

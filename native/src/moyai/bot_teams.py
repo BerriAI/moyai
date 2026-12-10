@@ -3,7 +3,7 @@
 AgentChat's Teams adapter owns the Microsoft protocol: request authentication,
 activity normalization (only a message addressed to the bot comes back) and the
 reply route. This module saves each message before acknowledging it, resolves
-the sender's Microsoft sign-in to a Moyai individual and passes the text through
+the sender's Microsoft account to a Moyai individual and passes the text through
 the bot's ordinary chat admission. The person's access, the bot's state and its
 budget are checked there, as for web.
 """
@@ -34,6 +34,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 from .bot_contracts import BotInput, BotOutput
 from .bot_models import Bot
 from .contracts import NewMessage
+from .gateway_login import chat_link, signed_in
 from .models import Base, Turn, User, now
 from .questions import can_reply_with_text, pending_questions
 
@@ -243,11 +244,34 @@ class BotTeams:
     def message(self, row: BotTeamsMessage) -> Message:
         return SAVED.validate_json(self.database.security.unseal(row.payload))
 
-    async def sender(self, db: AsyncSession, message: Message) -> User:
+    async def gateway_sender(self, message: Message) -> str:
+        """The gateway account this sender signed in as from the bot's link. Anyone else is told how to sign in."""
+        identity, subject = self.database._identity(), message.metadata.get("sender_object_id")
+        if not subject:  # Without a directory ID every such sender would be the same one.
+            raise HTTPException(403, "I can't tell which Microsoft account sent this, so I can't answer it.")
+        sender_id = f"teams:{self.settings.entra_tenant_id}:{subject}".lower()
+        async with self.database.sessions() as db:
+            account = await identity.gateway_account(db, sender_id)
+            audit = await db.scalar(text(
+                f"SELECT COALESCE(MAX(id),0) FROM {identity._table('identity_audit')} WHERE source_id=:id",
+            ), {"id": sender_id})
+        if account and await signed_in(self.database, account):
+            return account
+        # Everyone in a group chat or channel reads the bot's reply, so the link goes to a personal chat only.
+        activity: Any = message.metadata["continuation_activity"]
+        if activity["conversation"].get("conversationType") != "personal":
+            raise HTTPException(403, "Sign in with LiteLLM Gateway first: message me in a personal chat, then ask me again here.")
+        link = chat_link(self.database, sender_id, audit)
+        raise HTTPException(403, (
+            f"[Sign in with LiteLLM Gateway]({link}) to use this bot from Teams, then send your message again. "
+            "Open the link within ten minutes; it works once."
+        ))
+
+    async def sender(self, db: AsyncSession, message: Message, account: str | None) -> User:
         """The Moyai individual who signs in with the Microsoft account that sent this message."""
         identity = self.database._identity()
         # The adapter already bound this message to the deployment's Microsoft tenant.
-        user_id = await db.scalar(text(
+        user_id = account or await db.scalar(text(
             f"SELECT user_id FROM {identity._table('entra_identities')} WHERE issuer=:issuer AND object_id=:subject",
         ), {"issuer": self.settings.entra_issuer, "subject": str(message.metadata.get("sender_object_id")).lower()})
         if user_id is None:
@@ -267,8 +291,10 @@ class BotTeams:
         try:
             if not message.text.strip():
                 raise HTTPException(422, "I can only read text messages for now.")
+            # While the gateway is the only sign-in, its link says who a sender is, not a Microsoft sign-in to Moyai.
+            account = await self.gateway_sender(message) if self.settings.gateway_only() else None
             async with self.database.sessions.begin() as db:
-                actor = await self.sender(db, message)
+                actor = await self.sender(db, message, account)
                 asked = (await db.execute(select(BotTeamsMessage, Turn).join(
                     Turn, Turn.id == BotTeamsMessage.turn_id,
                 ).where(

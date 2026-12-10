@@ -18,7 +18,7 @@ export function BotTeamsPage({ bot, onChanged, onAccessLost }: {
   const teams = read.data, path = { bot_id: bot.id }
   const changed = () => { setDraft(empty); setConfirming(false); read.refresh(); onChanged() }
   return <div className="bot-slack">
-    <p className="bot-slack-intro">Give {bot.name} its own Microsoft Teams app. People message it in a personal chat or @mention it in a group chat or channel. It answers people who are allowed to use it and who sign in to Moyai with the same Microsoft account.</p>
+    <p className="bot-slack-intro">Give {bot.name} its own Microsoft Teams app. People message it in a personal chat or @mention it in a group chat or channel. It answers people who are allowed to use it, and tells anyone it does not recognize how to sign in.</p>
     <p className="bot-hint">In Teams, {bot.name} uses the same accounts and saved knowledge as in its web chat. Everyone in a group chat or channel sees its answers there. Review what it can access before connecting.</p>
     <ReadNotice error={read.error} retry={read.refresh} />
     {!teams.setup_available && <p role="status">Teams needs Microsoft sign-in and a public HTTPS address for this Moyai installation. Ask your administrator to configure them, then refresh this page.</p>}

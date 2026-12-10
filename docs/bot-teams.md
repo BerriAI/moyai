@@ -20,8 +20,10 @@ do in web chat. Files, cards and streamed progress are not supported yet.
 ## Setup
 
 Teams needs Microsoft sign-in (`ENTRA_TENANT_ID`, `ENTRA_CLIENT_ID`,
-`ENTRA_CLIENT_SECRET`) and a public HTTPS `MOYAI_PUBLIC_URL`. The bot's creator
-then opens **Microsoft Teams** in the bot's settings and:
+`ENTRA_CLIENT_SECRET`) and a public HTTPS `MOYAI_PUBLIC_URL`. With
+`MOYAI_GATEWAY_LOGIN=true` nobody signs in with Microsoft, but the three values
+are still needed: they name the Microsoft tenant whose people the bot answers.
+The bot's creator then opens **Microsoft Teams** in the bot's settings and:
 
 1. Creates a single-tenant Azure Bot in the same Microsoft tenant, sets its
    messaging endpoint to the address shown, and turns on the Teams channel.
@@ -44,6 +46,23 @@ from that person, so the bot's sharing, state, budget and account grants all
 apply unchanged. A sender with no matching account is told how to link one and
 no work starts. This holds in a group chat or channel too: being a member there
 does not let a person use the bot.
+
+With `MOYAI_GATEWAY_LOGIN=true` the sender is matched to a LiteLLM Gateway
+account instead. The first time someone messages a bot in a personal chat, it
+replies with a link to sign in with the gateway. The page behind the link names
+their Teams account by its Microsoft directory ID, not by a display name; the
+link has to be opened within ten minutes and works once. From then on their Teams messages, to any bot and in any chat, are
+messages from that gateway account, until they sign out of Moyai or the gateway
+ends their sign-in. In a group chat or channel the bot does not post the link,
+because everyone there would see it: it asks the sender to message it in a
+personal chat first. Whoever signs in from a link becomes that Teams account
+here, so never sign in from a link someone else sent you.
+
+Who pays for a Teams message is the workspace billing setting, as for a message
+to the bot on the web: the bot's creator until an administrator chooses, then
+the sender or the creator. Either way the creator pays for someone else's
+message only while Moyai holds a gateway sign-in of the creator's that the
+gateway has not refused. While the gateway refuses it, the sender pays.
 
 Because a Teams message is a web chat message from that person, the bot can use
 the accounts given to it in Teams as it can in web chat, and it posts the answer

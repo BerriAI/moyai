@@ -1104,13 +1104,16 @@ class Store:
         conn.execute("INSERT INTO users(id,kind,name,created_at,updated_at) VALUES(?,'slack',?,?,?) ON CONFLICT DO NOTHING", (user_id, 'Slack ' + user, stamp, stamp))
         return user_id
 
-    def link_sender_to_gateway(self, sender_id, audit, account):
+    def link_sender_to_gateway(self, sender_id, audit, account, name):
         """Make a chat sender the gateway account that signed in from the bot's link.
 
         A link is made after the sender's latest audit row and works only while that row is still the latest: once.
         """
         with self.connect() as conn:
             conn.begin_write()
+            # A Slack sender has a row from their first message. A Teams sender gets theirs here.
+            conn.execute("INSERT INTO users(id,kind,name,created_at,updated_at) VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING",
+                         (sender_id, sender_id.partition(':')[0], name, now(), now()))
             row = conn.execute("SELECT linked_user_id,(SELECT COALESCE(MAX(id),0) FROM identity_audit WHERE source_id=users.id) AS audit "
                                "FROM users WHERE id=?", (sender_id,)).fetchone()
             if row is None or row['audit'] != audit:

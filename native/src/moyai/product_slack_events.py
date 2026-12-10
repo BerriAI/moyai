@@ -184,7 +184,7 @@ class SlackEvents:
             audit = (await source_database(
                 self.slack.store.rows, "SELECT COALESCE(MAX(id),0) AS id FROM identity_audit WHERE source_id=?", (sender.id,),
             ))[0]["id"]
-            link = chat_link(database, sender.id, f"Slack account {sender.name} ({origin['user_id']})", audit)
+            link = chat_link(database, sender.id, audit)
             try:
                 await self.slack.connectors.request(
                     "POST", "https://slack.com/api/chat.postEphemeral",

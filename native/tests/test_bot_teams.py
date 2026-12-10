@@ -44,15 +44,42 @@ ALICE = "33333333-3333-3333-3333-333333333333"
 SERVICE_URL = "https://smba.trafficmanager.net/amer/"
 
 
-def activity(content="Summarize the release", *, identity="first", kind="personal", sender=ALICE, mentioned=True):
+def activity(content="Summarize the release", *, identity="first", kind="personal", sender=ALICE, mentioned=True, name="Alice"):
     mention = {"type": "mention", "text": "<at>Bot</at>", "mentioned": {"id": f"28:{APP}"}}
     return json.dumps({
         "id": identity, "type": "message", "channelId": "msteams", "text": content, "entities": [mention] * mentioned,
         "serviceUrl": SERVICE_URL,
-        "from": {"id": "29:alice", "name": "Alice", "aadObjectId": sender},
+        "from": {"id": "29:alice", "name": name, **({"aadObjectId": sender} if sender else {})},
         "recipient": {"id": f"28:{APP}", "name": "Bot"},
         "conversation": {"id": "conversation", "conversationType": kind, "tenantId": TENANT},
     }).encode()
+
+
+def recorded_channel(monkeypatch):
+    """The real Teams adapter, with Microsoft's signature check and its Bot Connector replaced: replies are kept."""
+    monkeypatch.setattr(JwtTokenValidator, "validate_token", AsyncMock(return_value=ClaimsIdentity({
+        "aud": APP, "iss": "https://api.botframework.com", "serviceurl": SERVICE_URL,
+    }, "JWT")))
+    sent, replies, failures = [], [], []
+
+    async def send(*args):
+        failure = failures.pop(0) if failures else None
+        if failure:
+            raise failure
+        sent.append(args[-1].text)
+        replies.append(args[-1])
+        return ResourceResponse.model_construct(id=f"reply-{len(sent)}")
+
+    connector = SimpleNamespace(
+        conversations=SimpleNamespace(send_to_conversation=send, reply_to_activity=send), close=AsyncMock(),
+    )
+    return Teams(app_id=APP, app_password="synthetic", tenant_id=TENANT, adapter=CloudAdapter(
+        channel_service_client_factory=SimpleNamespace(
+            create_connector_client=AsyncMock(return_value=connector),
+            create_user_token_client=AsyncMock(return_value=SimpleNamespace(close=AsyncMock())),
+        ),
+        host_validator=OutboundHostValidator(enabled=True),
+    )), sent, replies, failures
 
 
 @pytest_asyncio.fixture
@@ -74,29 +101,7 @@ async def teams(admitted_product, monkeypatch):
     async with database.sessions.begin() as db:  # Enabling a sign-in method renews the owner's authority.
         principal = await product.adapter.current_for_admission(db, product.user_id)
         product.actor = await product.adapter.project_native_user(db, principal)
-    monkeypatch.setattr(JwtTokenValidator, "validate_token", AsyncMock(return_value=ClaimsIdentity({
-        "aud": APP, "iss": "https://api.botframework.com", "serviceurl": SERVICE_URL,
-    }, "JWT")))
-    sent, replies, failures = [], [], []
-
-    async def send(*args):
-        failure = failures.pop(0) if failures else None
-        if failure:
-            raise failure
-        sent.append(args[-1].text)
-        replies.append(args[-1])
-        return ResourceResponse.model_construct(id=f"reply-{len(sent)}")
-
-    connector = SimpleNamespace(
-        conversations=SimpleNamespace(send_to_conversation=send, reply_to_activity=send), close=AsyncMock(),
-    )
-    channel = Teams(app_id=APP, app_password="synthetic", tenant_id=TENANT, adapter=CloudAdapter(
-        channel_service_client_factory=SimpleNamespace(
-            create_connector_client=AsyncMock(return_value=connector),
-            create_user_token_client=AsyncMock(return_value=SimpleNamespace(close=AsyncMock())),
-        ),
-        host_validator=OutboundHostValidator(enabled=True),
-    ))
+    channel, sent, replies, failures = recorded_channel(monkeypatch)
     bot = (await database.bots.create(product.actor, BotCreate(request_key="teams", name="Release helper"))).bot
     view = await database.bot_teams.configure(product.actor, bot.id, BotTeamsConfigure(
         revision=bot.revision, app_id=APP, client_secret="synthetic",
