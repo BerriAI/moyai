@@ -19,7 +19,7 @@ for (const width of [320, 768, 1440]) {
     let role = "owner";
     const owner = { id: "viewer", name: "Owner", username: "owner@example.test", role: "owner", revision: 0 };
     const teammate = { id: "alex", name: "Alex", username: "alex@example.test", revision: 0 };
-    const members = [owner];
+    const members = [owner, { id: "earlier", name: "Earlier", username: "", role: "viewer", revision: 0 }];
     await page.route(/\/api\/sessions(?:\/|$|\?)/, async route => {
       const request = route.request();
       const path = new URL(request.url()).pathname;
@@ -59,6 +59,7 @@ for (const width of [320, 768, 1440]) {
     await page.getByRole("button", { name: "Share", exact: true }).click();
     const dialog = page.getByRole("dialog", { name: "Share chat" });
     const find = dialog.getByLabel("Find a teammate");
+    await dialog.getByText("Account unavailable", { exact: true }).waitFor();
     await find.fill("offline");
     await dialog.getByRole("alert").waitFor();
     await find.fill("a".repeat(201));

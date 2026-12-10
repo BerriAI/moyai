@@ -17,7 +17,7 @@ import html
 import json
 import secrets
 import time
-from collections.abc import Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from http.cookiejar import Cookie, CookieJar, DefaultCookiePolicy
 from typing import TYPE_CHECKING, Any
@@ -76,6 +76,7 @@ class GatewayLoginClient:
         self._lock = asyncio.Lock()
         self._registration: GatewayRegistration | None = None
         self._renew_at = 0.0
+        self.one_gateway: Callable[[str], Awaitable[None]] | None = None
 
     async def http(self, database: Database) -> httpx.AsyncClient:
         async with self._pool_lock:
@@ -105,6 +106,10 @@ class GatewayLoginClient:
                 value = await register(await self.http(database), gateway, callback)
                 # Old installations discover a fresh registration after a gateway key rotation.
                 self._renew_at = time.monotonic() + 300
+            if self.one_gateway:
+                # This process has just learned which gateway the deployment is on, first at startup after its
+                # configuration changed: the accounts of any other gateway stop working now.
+                await self.one_gateway(value.issuer)
             self._registration = value
             return value
 
@@ -362,6 +367,7 @@ def routes(runtime: Runtime, *, enabled: bool) -> APIRouter:
     router = APIRouter()
     settings, database, security, product = runtime.settings, runtime.database, runtime.security, runtime.product
     callback_uri = callback_url(settings.public_url)
+    database.gateway_login_client.one_gateway = lambda issuer: source_io(product.store_proxy.one_gateway, issuer)
     # Host-only, so that no other site under the same domain can hand a browser a sign-in it did not start.
     flow_cookie = ("__Host-" if settings.secure_cookies else "") + cookie_name(COOKIE, settings.public_url)
 

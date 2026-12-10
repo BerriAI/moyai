@@ -204,7 +204,7 @@ class BotPeerRequests:
                     target_bot_id=target.id, target_name=target.name, target_revision=target.revision,
                     requester_id=user.id,
                     requester_name=profile.name if profile else "Former member" if identity else user.display_name,
-                    requester_username=profile.email if profile else "" if identity else user.username,
+                    requester_username=profile.locator if profile else "" if identity else user.username,
                     source_user_count=1 + counts.get(source.id, 0), source_bot_count=peer_counts.get(source.id, 0),
                     reason=self.database.security.unseal(row.reason).decode(),
                     revision=row.revision, created_at=row.created_at,

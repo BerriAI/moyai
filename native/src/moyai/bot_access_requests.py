@@ -134,7 +134,7 @@ class BotAccessRequestsService:
                     id=row.id, bot_id=bot.id, bot_name=bot.name, bot_revision=bot.revision,
                     requester_id=user.id,
                     requester_name=profile.name if profile else "Former member" if identity else user.display_name,
-                    requester_username=profile.email if profile else "" if identity else user.username,
+                    requester_username=profile.locator if profile else "" if identity else user.username,
                     reason=self.database.security.unseal(row.reason).decode(),
                     revision=row.revision, created_at=row.created_at,
                 ))

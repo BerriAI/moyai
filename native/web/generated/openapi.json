@@ -7791,6 +7791,7 @@
             "default": "username",
             "enum": [
               "email",
+              "gateway_user_id",
               "username"
             ],
             "title": "Member Lookup",
@@ -8318,7 +8319,7 @@
                 "type": "null"
               }
             ],
-            "description": "Exact sign-in email, or the username of a username account.",
+            "description": "Exact sign-in email, or LiteLLM Gateway user ID where the gateway signs everyone in.",
             "title": "Username"
           }
         },
@@ -8380,6 +8381,7 @@
             "default": "username",
             "enum": [
               "email",
+              "gateway_user_id",
               "username"
             ],
             "title": "Assignee Lookup",

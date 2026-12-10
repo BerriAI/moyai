@@ -982,6 +982,12 @@ class Store:
         with self.connect() as conn:
             return resolve_in(conn, info['method'], info['identity'], require_binding=info.get('oidc_bound', False))
 
+    def one_gateway(self, issuer):
+        from .oidc_identity import one_gateway_in
+        with self.connect() as conn:
+            conn.begin_write()
+            one_gateway_in(conn, issuer)
+
     def oidc_identity(self, provider, identity, *, link_info=None):
         from .oidc_identity import enroll_in
         with self.connect() as conn:

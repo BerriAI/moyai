@@ -202,7 +202,7 @@ class BotSharing(BotOutput):
     revision: int
     members: list[BotMember]
     exposure: list[str]
-    member_lookup: Literal["email", "username"] = "username"
+    member_lookup: Literal["email", "gateway_user_id", "username"] = "username"
 
 
 class BotMemberEdit(BotInput):
