@@ -378,6 +378,8 @@ def create_app(runtime: Runtime, *, run_dispatcher: bool = True) -> FastAPI:
     app.include_router(runtime.product_secrets.routes())
     from .product_inference_routes import product_inference_routes
     app.include_router(product_inference_routes(runtime.product_inference))
+    from .product_git_routes import product_git_routes
+    app.include_router(product_git_routes(runtime))
     from .guest_routes import guest_routes
     app.include_router(guest_routes(runtime))
     from .product_memory import routes as product_memory_routes
