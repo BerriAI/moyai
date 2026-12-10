@@ -59,6 +59,7 @@ from .product_memory import ProductMemoryService
 from .product_memory_models import ProductMemoryBarrier
 from .product_memory_review_models import ProductMemoryReview
 from .product_memory_store import ProductMemoryStore, RepositoryScope
+from .tracing import lens_session
 
 if TYPE_CHECKING:
     from .product_skill_learning import SkillLearningService
@@ -538,10 +539,11 @@ class ProductMemoryReviewService:
         client = await runtime.connect()
         for job in jobs:
             try:
-                await client.start_workflow(
-                    MemoryReviewWorkflow.run, job.turn_id, id=job.workflow_id,
-                    task_queue=self.database.settings.temporal_queue,
-                )
+                with lens_session(job.session_id):
+                    await client.start_workflow(
+                        MemoryReviewWorkflow.run, job.turn_id, id=job.workflow_id,
+                        task_queue=self.database.settings.temporal_queue,
+                    )
             except WorkflowAlreadyStartedError:
                 pass
         return len(jobs)

@@ -195,6 +195,35 @@ branch and open the pull request (`gh pr create`). No token enters the computer.
    - `/broker/native/github/...`, for gh, with a GitHub App installation token for the
      chat's GitHub repositories that reads code and reads or writes pull requests.
 
+### The person's own GitHub sign-in
+
+A private chat that has the person's own GitHub sign-in selected (**Settings →
+Connections → Your apps**, see [Personal app connections](personal-app-connections.md))
+uses that sign-in for GitHub instead of the workspace's connection. `git` and `gh` then
+act as that person.
+
+- git reaches any repository on github.com with the person's token, and gh reaches
+  GitHub's API with it. GitHub decides what the person may do.
+- The broker adds no limit of its own: no branch rule, and no refusal of a review or a
+  merge. Pushes and pull requests are the person's own. The built-in agent is stricter
+  with the same sign-in: it has no merge, review or delete tool, and asks for approval
+  before a change.
+- What the sign-in was granted is the boundary. A GitHub App sign-in is held to the
+  App's installed repositories and permissions. A classic OAuth App sign-in asks for
+  `repo` and `read:org`.
+- Where the workspace has made GitHub read-only, the sign-in reads and changes nothing.
+- When the sign-in cannot be used (it expired, or the workspace turned GitHub off), git
+  and gh show the reason, such as "Reconnect it in Settings", and reach nothing on
+  github.com until it is fixed or the connection is taken off the chat.
+- It is used only in a chat the person is in, not by an automation.
+- The token is added by the broker for each request and does not enter the computer.
+
+What follows from how the requests are passed on is the same as for a workspace
+connection: git can only clone, fetch and push (no Git LFS), only an address that starts
+with `https://github.com/` is sent this way, only while a turn runs, and gh gets back an
+answer's body but does not follow a redirect to a download. The branch rule, the push
+options and the review and merge refusals below are for the workspace's connections.
+
 What git may do:
 
 - Only clone, fetch and push (`info/refs`, `git-upload-pack`, `git-receive-pack`).
