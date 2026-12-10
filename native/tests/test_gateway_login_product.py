@@ -775,7 +775,7 @@ async def test_a_slack_sender_signs_in_once_from_the_bots_link_and_then_spends_a
             assert await payer_of_bobs_next_message(f"{T}.01{revision + 1}") == payer
 
         # Whoever started a thread, or a chat shared on the web, pays for other people's messages there, and in the
-        # shared chat lends them tools, only while Moyai holds a gateway sign-in of theirs that the gateway still takes.
+        # shared chat lends them tools, only while Moyai holds a gateway sign-in of theirs that the gateway has not refused.
         # Otherwise each message is its sender's.
         alice.headers["X-CSRF-Token"] = (await alice.get("/api/me")).json()["csrf"]
         shared = (await alice.post("/api/sessions", json={"visibility": "shared"})).json()["id"]

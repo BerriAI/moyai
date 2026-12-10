@@ -204,7 +204,7 @@ async def authorize_request(request: Any, database: Database, actor_id: str, *, 
                     "grant_type": "refresh_token", "refresh_token": saved["refresh_token"],
                 })
             except httpx.HTTPStatusError as refused:
-                # A gateway that is down keeps the grant; only a refusal means signing in again.
+                # A gateway that is down says nothing about the sign-in; only a refusal does.
                 if refused.response.status_code >= 500:
                     raise
                 if not _ended(refused.response):
@@ -240,7 +240,7 @@ def _ended(refusal: httpx.Response) -> bool:
 
 
 async def sign_in_stands(database: Database, db: AsyncSession, actor_id: str) -> bool:
-    """Whether Moyai holds a gateway sign-in for this person that the gateway took when last asked to renew it.
+    """Whether Moyai holds a gateway sign-in for this person that the gateway has not refused as no longer good.
 
     This reads what is stored and asks the gateway nothing, so that a transaction can decide by it.
     """
