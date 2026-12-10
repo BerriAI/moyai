@@ -1,9 +1,9 @@
 """Git and gh for a coding CLI in a session computer: the broker adds the repository connection's credential.
 
 git and gh in the computer send their requests here with the turn's key; the runner passes them on. Each goes
-on to GitHub or GitLab with a token of the connection selected for the chat, so no token enters the computer.
-A git request for a repository no selected connection covers goes on without one, as if git had asked the host
-itself.
+on to GitHub or GitLab with the person's own GitHub sign-in, or else with a token of the workspace connection
+selected for the chat, so no token enters the computer. A git request for a repository no selected connection
+covers goes on without one, as if git had asked the host itself.
 """
 
 from __future__ import annotations
@@ -25,7 +25,7 @@ from app.repository_identity import canonical_repository_url
 from fastapi import APIRouter, HTTPException, Request
 from starlette.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
 
-from .contracts import RunScope
+from .contracts import Grant, RunScope
 from .product_github_routing import permits
 from .product_gitlab_bootstrap import metadata, valid_branch
 from .product_inference_routes import _authorize_broker_scope, _turn
@@ -36,7 +36,6 @@ if TYPE_CHECKING:
 
 GITHUB = "https://github.com"
 PROVIDERS = {"github": "GitHub", "gitlab": "GitLab"}
-OVER = "This chat's turn is over, or its connections changed."
 # All git asks a host over HTTP: what it has, a fetch and a push.
 CALLS = ("info/refs", "git-upload-pack", "git-receive-pack")
 LENGTH = re.compile(rb"[0-9a-f]{4}")
@@ -48,7 +47,7 @@ SENT_ON = ("accept", "content-encoding", "content-length", "content-type", "git-
 API_SENT_ON = ("accept", "content-type", "graphql-features", "user-agent", "x-github-api-version")
 # GitHub must read the same path that is checked here, so one it could read another way is refused.
 API_PATH = re.compile(r"[A-Za-z0-9_.~:@,+=/-]+")
-# Refused as they are for the built-in agent: a review from the App can count towards a merge, and a chat merges nothing.
+# Refused with the workspace's App, as for the built-in agent: its review can count towards a merge, and it merges nothing.
 REVIEW_OR_MERGE = re.compile(
     r"PullRequestReview|ReviewThread|mergePullRequest|PullRequestAutoMerge|enqueuePullRequest|updatePullRequestBranch"
     r"|mergeBranch|/pulls/[^/]+/(reviews|merge|update-branch)|/merges$", re.IGNORECASE,
@@ -122,11 +121,32 @@ async def refusal(packets: Packets, session: str) -> Response | None:
     return Response(pkt(b"\x01" + report) + b"0000", media_type="application/x-git-receive-pack-result")
 
 
+def own_account(scope: RunScope, provider: str = "github") -> Grant | None:
+    """The person's own GitHub sign-in, where the chat has it.
+
+    git and gh then act as that person, as in their own terminal: GitHub decides what they may do, and nothing
+    here adds a limit. That is for a chat the person is in, not for a run nobody watches.
+    """
+    return next((
+        grant for grant in scope.grants
+        if grant.kind == provider == "github" and grant.policy.get("oauth") and scope.authority.surface == "web"
+    ), None)
+
+
+def reason(error: Exception) -> str:
+    """Why the turn may not use a connection, in the words the built-in agent is given for it."""
+    return str(getattr(error, "detail", error))
+
+
 async def access(
     connections: ProductConnections, scope: RunScope, provider: str, origin: str, repository: str, *, writing: bool,
 ) -> tuple[str, dict[str, str]]:
-    """The repository's name on its host, and the credential of the one connection selected for the chat that
-    allows this."""
+    """The repository's name on its host, and the credential for it: the person's own sign-in, or else the one
+    workspace connection selected for the chat that allows this."""
+    account, user = own_account(scope, provider), "x-access-token"
+    if account is not None:
+        token = (await connections.credentials(scope, account, write=writing))["access_token"]
+        return repository, {"Authorization": "Basic " + base64.b64encode(f"{user}:{token}".encode()).decode()}
     connector = getattr(connections.connectors, provider)
     try:
         target = await source_database(connector.target, repository)
@@ -142,7 +162,7 @@ async def access(
     token = (await connections.credentials(scope, selected[0], write=writing))["access_token"]
     if provider == "github":
         # The token is for that repository alone; its current name also serves one it was renamed from.
-        name, user = await source_database(connector.repository_name, target), "x-access-token"
+        name = await source_database(connector.repository_name, target)
     else:
         # The token reaches every project of the connection, so GitLab confirms this path is still that project.
         info = await connections.execution.call(
@@ -206,14 +226,14 @@ def product_git_routes(runtime: Runtime) -> APIRouter:
             except ValueError:
                 return Response(status_code=403)
             repository, credential = await access(connections, scope, provider, origin, repository, writing=writing)
-        except (PermissionError, HTTPException):
-            return PlainTextResponse(OVER + "\n", 403)
-        except (ConnectorError, ValueError, TypeError):
+        except (PermissionError, HTTPException) as error:
+            return PlainTextResponse(reason(error) + "\n", 403)
+        except (ConnectorError, LookupError, ValueError, TypeError):
             return PlainTextResponse("The connection for that repository could not be used.\n", 502)
         body = request.stream()
         packets = Packets(body)
         headers = {name: request.headers[name] for name in SENT_ON if name in request.headers}
-        if call == "git-receive-pack":
+        if call == "git-receive-pack" and own_account(scope, provider) is None:
             try:
                 # git never compresses a push, and the host must read the same bytes that are checked here.
                 if "content-encoding" in headers:
@@ -267,7 +287,8 @@ def product_git_routes(runtime: Runtime) -> APIRouter:
         "/broker/native/github/{path:path}", methods=["GET", "POST", "PATCH", "PUT", "DELETE"], include_in_schema=False,
     )
     async def github(request: Request, path: str) -> Response:
-        """GitHub's API for gh, with a token that can open and change pull requests and nothing else."""
+        """GitHub's API for gh, with the person's own sign-in, or else an App token that can open and change pull
+        requests and nothing else."""
         turn, body, asked = _turn(service, request.headers.get("authorization", "")), await request.body(), "/" + path
         if turn is None or not API_PATH.fullmatch(path) or any(not part.strip(".") for part in path.split("/")):
             return Response(status_code=403)
@@ -281,12 +302,17 @@ def product_git_routes(runtime: Runtime) -> APIRouter:
             except (ValueError, KeyError, TypeError, RecursionError):
                 return Response(status_code=400)
         writing = "mutation" in asked if graphql else request.method != "GET"
-        if writing and REVIEW_OR_MERGE.search(asked):
-            return JSONResponse({"message": "A chat does not review or merge pull requests."}, 403)
         try:
-            token = await pull_request_token(connections, await live(turn[0]), writing=writing)
-        except (PermissionError, HTTPException):
-            return JSONResponse({"message": OVER}, 403)
+            scope = await live(turn[0])
+            account = own_account(scope)
+            if account is None and writing and REVIEW_OR_MERGE.search(asked):
+                return JSONResponse({"message": "A chat does not review or merge pull requests."}, 403)
+            token = (
+                (await connections.credentials(scope, account, write=writing))["access_token"] if account is not None
+                else await pull_request_token(connections, scope, writing=writing)
+            )
+        except (PermissionError, HTTPException) as error:
+            return JSONResponse({"message": reason(error)}, 403)
         except (ConnectorError, LookupError, ValueError, TypeError):
             return JSONResponse({"message": "The GitHub connection could not be used."}, 502)
         if not token:
