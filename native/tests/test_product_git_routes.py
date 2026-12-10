@@ -249,7 +249,7 @@ async def rig(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[
                 runner.repository_settings(request, forwarder)
                 yield SimpleNamespace(
                     host=host, gitlab=address, computer=Computer(tmp_path / "computer", state), turn=turn, request=request,
-                    start_turn=start_turn, connections=connections, store=store,
+                    start_turn=start_turn, connections=connections, store=store, grants=grants,
                     broker=lambda: httpx.AsyncClient(
                         base_url=request["gateway"], headers={"authorization": "Bearer " + request["key"]},
                     ),
@@ -304,7 +304,7 @@ async def test_only_what_git_asks_of_a_host_and_a_push_that_can_be_read_are_sent
     allowed, push = update("refs/heads/moyai/session/a-fix") + b"0000", "/git/github/org/repo.git/git-receive-pack"
     async with rig.broker() as cli:
         for method, path in (
-            ("GET", "github/org/repo.git/HEAD"), ("GET", "github/org/%2e%2e/info/refs"), ("GET", "github/repo.git/info/refs"),
+            ("POST", "github/org/repo.git/HEAD"), ("GET", "github/org/%2e%2e/info/refs"), ("GET", "github/repo.git/info/refs"),
             ("GET", "github/org/re%2540po.git/info/refs"), ("GET", "bitbucket/org/repo.git/info/refs"),
             # Each of git's three requests has its own method, so a push cannot arrive as a question.
             ("GET", "github/org/repo.git/git-receive-pack"), ("POST", "github/org/repo.git/info/refs?service=git-receive-pack"),
@@ -337,6 +337,9 @@ async def test_gitlab_project_is_pushed_with_its_connections_token_and_a_push_as
     computer, host, guarded, transport = rig.computer, rig.host, list[Any](), product_git_routes.GitLabTransport
     # GitLab's address is the connection's own, so its requests go through the transport that vets where they land.
     monkeypatch.setattr(product_git_routes, "GitLabTransport", lambda **options: guarded.append(options) or transport(**options))
+    # The token goes to the host the connection names now, whatever host the key's copy of the connection names.
+    elsewhere = {"product": {"repository_id": 7, "base_url": "http://127.0.0.1:9"}}
+    rig.start_turn(grants=[replace(grant, policy=grant.policy | elsewhere) for grant in rig.grants if grant.kind == "gitlab"])
     assert not (await computer.git("clone", "-q", rig.gitlab + "/group/subgroup/project-7.git", "project")).returncode
     await computer.commit("project", "A fix")
     push = ["push", "origin", "HEAD:refs/heads/moyai/session/a-fix", "-o", "merge_request.create"]

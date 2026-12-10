@@ -189,21 +189,22 @@ def product_git_routes(runtime: Runtime) -> APIRouter:
     async def git(request: Request, provider: str, path: str) -> Response:
         call = next((call for call in CALLS if path.endswith("/" + call)), "")
         turn = _turn(service, request.headers.get("authorization", ""))
-        try:
-            if provider not in PROVIDERS or turn is None or not call or (request.method == "GET") != (call == "info/refs"):
-                raise ValueError("Not a request git makes of a host.")
-            origin = GITHUB if provider == "github" else next((
-                str(grant.policy["product"]["base_url"]) for grant in turn[0].grants
-                if grant.kind == "gitlab" and grant.policy.get("product")
-            ), "")
-            # The repository address as the built-in agent reads one: a host's own path and nothing that steers it.
-            repository = urlsplit(canonical_repository_url(f"{origin}/{path.removesuffix('/' + call)}")).path[1:]
-        except ValueError:
+        if provider not in PROVIDERS or turn is None or not call or (request.method == "GET") != (call == "info/refs"):
             return Response(status_code=403)
         asked = {name: value for name, value in request.query_params.items() if name == "service"}
         writing = "git-receive-pack" in (call, asked.get("service"))
         try:
             scope = await live(turn[0])
+            # The host is the one the connection names now, not the one the key was made with.
+            origin = GITHUB if provider == "github" else next((
+                str(grant.policy["product"]["base_url"]) for grant in scope.grants
+                if grant.kind == "gitlab" and grant.policy.get("product")
+            ), "")
+            try:
+                # The repository address as the built-in agent reads one: a host's own path and nothing that steers it.
+                repository = urlsplit(canonical_repository_url(f"{origin}/{path.removesuffix('/' + call)}")).path[1:]
+            except ValueError:
+                return Response(status_code=403)
             repository, credential = await access(connections, scope, provider, origin, repository, writing=writing)
         except (PermissionError, HTTPException):
             return PlainTextResponse(OVER + "\n", 403)
