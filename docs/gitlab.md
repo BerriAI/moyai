@@ -95,7 +95,8 @@ environment build-authoring service in this checkout for either provider.
 ## Write and review safeguards
 
 These are the built-in agent's safeguards. `git` in a coding CLI chat pushes with the
-same connection to any branch GitLab allows and with any push option; see
+same connection to any branch GitLab allows and with any push option, except a
+merge-request option where the connection may not open merge requests; see
 [Coding CLIs](coding-clis.md#repositories).
 
 The built-in agent's tools do not expose GitLab merge, approval, branch deletion,

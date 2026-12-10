@@ -241,7 +241,8 @@ with `https://github.com/` or the GitLab's address is sent this way, only while 
 runs, and gh gets back an answer's body but does not follow a redirect to a download.
 
 With a workspace connection the broker adds no limit of its own either: no branch rule, no
-list of push options, and no refusal of a review or a merge. The credential is the
+list of push options, and no refusal of a review or a merge. It only keeps a GitLab
+connection to its own setting for merge requests, as described below. The credential is the
 workspace's, shared by everyone who can select the connection, in web chats, Slack
 threads, bots and automations. What it may do is decided by the host: the repositories the
 admin selected, what the GitHub App or the GitLab token was granted, and the host's own
@@ -254,9 +255,15 @@ What git may do:
 - A push goes to the host as git sent it: any branch, a tag, a force-push, a delete,
   and any push option. `git push -o merge_request.create` opens a GitLab merge request,
   and options such as merging when the pipeline succeeds or skipping CI are passed on
-  too. The host accepts or refuses each ref. A connection that may push can therefore
-  open a GitLab merge request with a push option, whatever its own merge-request
-  setting says, and GitLab decides which project an option may target.
+  too. The host accepts or refuses each ref, and GitLab decides which project an
+  option may target.
+- A GitLab connection that lets the chat push and not open merge requests
+  (`open_merge_request`) cannot open or change one with a push option either. GitLab
+  acts on a `merge_request.` or `mr.` option as part of the push, so the broker reads
+  the start of that connection's pushes, its ref updates and options, and refuses one
+  that carries such an option. git shows why for each ref. Other options are passed
+  on. A push whose ref updates and options exceed 1 MiB, some 8,000 refs, is
+  refused on such a connection, and git shows only an HTTP 400 for it.
 - A read-only connection can clone and fetch and cannot push.
 - GitHub's token is for the one repository. GitLab's reaches every project of the
   connection, so the broker first has GitLab confirm that the path is still the
