@@ -116,15 +116,14 @@ def enroll_in(conn, provider, identity, stamp, *, link_info=None):
     if provider == 'entra':
         return enroll_entra(conn, identity, stamp, target)
     if provider == 'litellm':
-        # One deployment signs people in through one LiteLLM Gateway. Once it has accounts from one, a gateway
-        # it has none from is refused, so a gateway user ID names one person here.
-        gateway = local_user_id(provider, {**identity, 'sub': ''}) + '%'
-        if conn.execute("SELECT 1 FROM users WHERE kind='litellm' AND id NOT LIKE ? AND NOT EXISTS "
-                        "(SELECT 1 FROM users WHERE kind='litellm' AND id LIKE ?) LIMIT 1", (gateway, gateway)).fetchone():
-            raise IdentityLinkRequired('This deployment already signs people in through another LiteLLM Gateway.')
+        # One deployment has one LiteLLM Gateway. Signing in through a different one starts over with that
+        # gateway's users: the accounts another gateway made are set aside, so a gateway user ID names one person.
+        # Someone who signs in through their gateway again gets their account back.
+        conn.execute("UPDATE users SET kind='earlier_gateway' WHERE kind='litellm' AND id NOT LIKE ?",
+                     (local_user_id(provider, {**identity, 'sub': ''}) + '%',))
     if provider in LOCAL:
         conn.execute("INSERT INTO users(id,kind,email,name,created_at,updated_at) VALUES(?,?,'',?,?,?) "
-                     'ON CONFLICT(id) DO UPDATE SET name=excluded.name,updated_at=excluded.updated_at',
+                     'ON CONFLICT(id) DO UPDATE SET kind=excluded.kind,name=excluded.name,updated_at=excluded.updated_at',
                      (local_user_id(provider, identity), provider, identity['name'], stamp, stamp))
         return resolve_in(conn, provider, identity)
     key = identity_key(provider, identity)

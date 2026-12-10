@@ -64,9 +64,11 @@ due in between stays paused until its owner turns it on again.
 
 In Helm and Docker installations the person is an individual account, listed
 under **Settings > Users**.
-A deployment signs people in through one gateway. Once someone has signed in,
-pointing `LITELLM_API_BASE` at a different gateway makes sign-in fail: it does not
-start a second set of accounts beside the first. Set the variable for every role. It is unavailable while
+The account belongs to that gateway, and a deployment has one gateway. Point
+`LITELLM_API_BASE` at a different one and everyone signs in again, as that gateway's
+user: from the first sign-in through it, the earlier gateway's accounts stop working, like
+accounts from an earlier way of signing in. Point it back and each person has their
+account again once they sign in. Set the variable for every role. It is unavailable while
 Cloudflare Access sign-in is on.
 
 Set it up once:
