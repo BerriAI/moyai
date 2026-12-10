@@ -44,7 +44,8 @@ def actor_grant(actor: User) -> ProductGrant:
 
 def enabled(slack: ProductSlack) -> bool:
     settings = slack.settings
-    return bool(settings.slack_bot_enabled and settings.slack_identity_linking_enabled
+    # Where LiteLLM Gateway signs everyone in, its sign-in link does the linking.
+    return bool(settings.slack_bot_enabled and (settings.slack_identity_linking_enabled or settings.gateway_only())
                 and settings.slack_dm_enabled and settings.slack_thread_chat_enabled)
 
 
@@ -52,19 +53,28 @@ async def lookup(slack: ProductSlack, actor: User, installed: dict) -> User:
     if not enabled(slack):
         raise HTTPException(409, "Enable Slack identity linking and direct-message conversations first.")
     principal = await slack.product.identity.require_current(actor_grant(actor))
-    if not principal.individual or principal.email.rpartition("@")[2] not in slack.settings.identity_domains():
-        raise HTTPException(403, "An eligible organization sign-in is required.")
-    token = await slack.bot_token()
-    result = await slack.connectors.request(
-        "GET", "https://slack.com/api/users.lookupByEmail",
-        headers={"Authorization": "Bearer " + token}, params={"email": principal.email},
-        allowed_errors=("users_not_found", "missing_scope"),
-    )
-    profile = result.get("user") or {}
-    recipient = profile.get("id")
-    if (result.get("ok") is not True or not isinstance(recipient, str) or not ID.fullmatch(recipient)
-            or profile.get("team_id") != installed["team_id"]):
-        raise HTTPException(409, "Your Slack account could not be verified. Check the bot's profile permissions.")
+    if slack.settings.gateway_only():
+        # The Slack account is the one this person signed in from; Slack is not asked who has their email.
+        async with slack.runtime.database.sessions() as db:
+            linked = await slack.product.identity.slack_accounts(db, principal)
+        mine = [account.split(":")[2] for account in linked if account.startswith(f"slack:{installed['team_id']}:")]
+        if len(mine) != 1:
+            raise HTTPException(409, "Moyai needs one Slack account in this workspace signed in as you. Message Moyai in Slack and sign in from the link it shows you.")
+        recipient = mine[0]
+    else:
+        if not principal.individual or principal.email.rpartition("@")[2] not in slack.settings.identity_domains():
+            raise HTTPException(403, "An eligible organization sign-in is required.")
+        token = await slack.bot_token()
+        result = await slack.connectors.request(
+            "GET", "https://slack.com/api/users.lookupByEmail",
+            headers={"Authorization": "Bearer " + token}, params={"email": principal.email},
+            allowed_errors=("users_not_found", "missing_scope"),
+        )
+        profile = result.get("user") or {}
+        recipient = profile.get("id")
+        if (result.get("ok") is not True or not isinstance(recipient, str) or not ID.fullmatch(recipient)
+                or profile.get("team_id") != installed["team_id"]):
+            raise HTTPException(409, "Your Slack account could not be verified. Check the bot's profile permissions.")
     allowed = {value.strip() for value in slack.settings.slack_session_users.split(",")}
     if "*" not in allowed and recipient not in allowed:
         raise HTTPException(403, "Your Slack account is not enabled for Moyai conversations.")

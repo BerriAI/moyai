@@ -119,11 +119,7 @@ async def audience_context(slack, db, binding, actor) -> AudienceContext | bool:
     if principal.kind == "slack":
         slack_ids = [principal.id]
     elif principal.individual:
-        candidates = (await db.execute(text(
-            f"SELECT id FROM {identity._table('users')} WHERE kind='slack' AND email=:email",
-        ), {"email": principal.email})).scalars().all()
-        slack_ids = [value for value in candidates if
-                     await identity.personal_memory_owner(db, value) == principal.id]
+        slack_ids = await identity.slack_accounts(db, principal)
     else:
         return False
     users = [value.split(":")[2] for value in slack_ids if value.startswith(f"slack:{binding.team_id}:")]

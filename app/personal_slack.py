@@ -101,7 +101,7 @@ class PersonalSlack:
             return None
         if user['kind'] == 'slack':
             match = self.same_requester or getattr(self.connectors.slack_identities, 'same_requester', None)
-            individuals = self.store.rows("SELECT id,email FROM users WHERE kind IN ('google','cloudflare','okta')")
+            individuals = self.store.rows("SELECT id,email FROM users WHERE kind IN ('google','cloudflare','okta','litellm')")
             candidates = [u['id'] for u in individuals if match and match(u['id'], actor)]
             if len(candidates) != 1:
                 # A never-linked Slack sender has no personal owner/grant.

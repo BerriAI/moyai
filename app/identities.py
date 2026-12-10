@@ -89,7 +89,7 @@ class SlackIdentities:
         if not actor and run and not run.get('chat_enabled'):
             actor = run.get('owner_id')
         rows = await database(self.store.rows, 'SELECT * FROM users WHERE id=?', (actor,)) if isinstance(actor, str) and actor else []
-        if not rows or rows[0]['kind'] not in {'google', 'cloudflare', 'okta', 'slack'} or not run:
+        if not rows or rows[0]['kind'] not in {'google', 'cloudflare', 'okta', 'litellm', 'slack'} or not run:
             raise ConnectorError('Slack identity requires an identified requester. Use organization sign-in or message the bot in Slack.')
         user = rows[0]
         installation = await database(self.connectors.slack_installation)
@@ -102,6 +102,13 @@ class SlackIdentities:
             if not re.fullmatch(r'[UW][A-Z0-9]{7,30}', recipient):
                 raise ConnectorError('Your Slack identity belongs to a different workspace.')
             return {'user_id': recipient, 'team_id': team, 'email': user['email'], 'name': user['name']}
+        if self.settings.gateway_only():
+            # The Slack account is the one this person signed in from; no profile email is read or compared.
+            linked = await database(self.store.rows, "SELECT id FROM users WHERE kind='slack' AND id LIKE ? AND linked_user_id=?", (f'slack:{team}:%', actor))
+            mine = [row['id'] for row in linked if await database(self.same_requester, actor, row['id'])]
+            if len(mine) != 1:
+                raise ConnectorError('Moyai needs one Slack account in this workspace signed in as you. Message Moyai in Slack and sign in from the link it shows you.')
+            return {'user_id': mine[0].removeprefix(f'slack:{team}:'), 'team_id': team, 'email': '', 'name': user['name']}
         email = user['email']
         if not email or email.rpartition('@')[2] not in self.settings.identity_domains():
             raise ConnectorError('Your verified work email is no longer allowed in this workspace.')

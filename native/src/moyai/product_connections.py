@@ -87,7 +87,6 @@ class ProductConnections:
     def __init__(self, product: ProductResources, database: Database):
         from app.connectors import Connectors
         from app.identities import SlackIdentities
-        from app.requester_identity import same_requester
 
         self.product, self.database = product, database
         self.store, self.security, self.settings = product.store_proxy, product.security, product.settings
@@ -95,7 +94,7 @@ class ProductConnections:
         self.github_mcp_url: str | None = None
         self.identities = SlackIdentities(
             self.store, self.connectors, self.settings, self.security, CommittedSourceWrites(),
-            lambda owner, actor: same_requester(self.store, owner, actor),
+            self._same_requester(self.store),
         )
         cast(Any, self.connectors).slack_identities = self.identities
         self.execution = CanonicalConnectorExecution(self)
@@ -104,6 +103,12 @@ class ProductConnections:
         self._public_repository_locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
         if getattr(database, "execution_schema", None):
             cast(Any, self.connectors.github).source_run_mutable = self.source_run_mutable
+
+    def _same_requester(self, store: Any):
+        """Whether a Slack sender is this person, read from the given view of the accounts."""
+        from app.requester_identity import same_requester
+
+        return lambda owner, actor: same_requester(store, owner, actor, gateway=self.settings.gateway_only())
 
     def source_run_mutable(self, connection: Any, run_id: str) -> bool:
         native = self.database.execution_schema
@@ -251,16 +256,13 @@ class ProductConnections:
             from types import SimpleNamespace
 
             from app.connectors import Connectors
-            from app.requester_identity import same_requester
 
             from .product_connection_store import ConnectionSnapshot
 
             def snapshot(session):
                 source = ConnectionSnapshot(session, self.product.identity.schema)
                 connectors: Any = Connectors(cast(Any, source), self.security, self.settings)
-                connectors.slack_identities = SimpleNamespace(
-                    same_requester=lambda owner, actor: same_requester(source, owner, actor),
-                )
+                connectors.slack_identities = SimpleNamespace(same_requester=self._same_requester(source))
                 return self._grants(
                     actor_id, shared_session=shared_session, surface=surface,
                     source_store=source, source_connectors=connectors, selected_ids=selections,
