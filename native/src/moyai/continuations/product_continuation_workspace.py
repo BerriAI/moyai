@@ -131,9 +131,9 @@ class ProductWorkspaceCompatibility:
                     raise ValueError
                 selected = [
                     grant for grant in grants if grant.kind == "gitlab"
-                    and type(grant.policy.get("product", {}).get("repository_id")) is int
-                    and grant.policy.get("product", {}).get("repository_id") == target
-                    and canonical_origin(grant.policy.get("product", {}).get("base_url", "")) == origin
+                    and type((grant.policy.get("product") or {}).get("repository_id")) is int
+                    and (grant.policy.get("product") or {}).get("repository_id") == target
+                    and canonical_origin((grant.policy.get("product") or {}).get("base_url", "")) == origin
                 ]
                 if len(selected) != 1:
                     raise ValueError
@@ -535,8 +535,8 @@ class ProductWorkspaceCompatibility:
             raise PermissionError("Current GitLab authority is unavailable.")
         selected = next(
             grant for grant in scope.grants if grant.kind == "gitlab"
-            and grant.policy.get("product", {}).get("repository_id") == context["gitlab_project_id"]
-            and canonical_origin(grant.policy.get("product", {}).get("base_url", "")) == context["repository_origin"]
+            and (grant.policy.get("product") or {}).get("repository_id") == context["gitlab_project_id"]
+            and canonical_origin((grant.policy.get("product") or {}).get("base_url", "")) == context["repository_origin"]
         )
         await connections.require_scope(scope)
         if not historical:

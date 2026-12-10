@@ -217,6 +217,8 @@ class BotResources:
         if source.revision != body.connection_revision:
             raise HTTPException(409, "The connection changed. Refresh and review its current access.")
         policy = ConnectionPolicy.model_validate(source.policy)
+        if source.kind == "gitlab" and policy.oauth:
+            raise HTTPException(403, "A personal GitLab sign-in is for your own chats and automations, not for a bot.")
         if personal:
             # The same live resolver supplies execution authority. A shared
             # account in the giver's catalog does not prove that they own it.

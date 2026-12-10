@@ -43,7 +43,8 @@ and rate limits apply to them. Work that runs for anyone else keeps using
 Slack uses the same sign-in. When someone who has not signed in from Slack mentions the
 bot or sends it a direct message, the bot does not answer yet. It shows them, where
 nobody else sees it, a link to sign in with the gateway. The page behind the link names
-their Slack account. The link has to be opened within ten minutes and works once. The
+their Slack account by its member ID, and shows nothing a sender chooses, such as a
+display name. The link has to be opened within ten minutes and works once. The
 first message they sent waits for it: once they sign in from the link, Moyai answers
 that message without their sending it again. It is dropped instead if they have not
 done so ten minutes after sending it, or if they delete or rewrite it first. A message

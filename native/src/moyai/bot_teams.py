@@ -269,7 +269,7 @@ class BotTeams:
         activity: Any = message.metadata["continuation_activity"]
         told = "Sign in with LiteLLM Gateway first: message me in a personal chat for the link. Sign in within ten minutes and I answer this."
         if activity["conversation"].get("conversationType") == "personal":
-            link = chat_link(self.database, sender_id, message.sender.display_name or "", audit)
+            link = chat_link(self.database, sender_id, audit)
             told = (
                 f"[Sign in with LiteLLM Gateway]({link}) to use this bot from Teams. Open the link within ten minutes; "
                 "it works once. I then answer what you sent."

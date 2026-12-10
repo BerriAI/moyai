@@ -1,21 +1,29 @@
 """Protocol tests for both deployment-owned personal GitHub registrations."""
 
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from app.connector_errors import ConnectorError
 from app.db import Store
 from app.security import Security
+from pydantic_ai import Agent, Tool
+from pydantic_ai.models.test import TestModel
+from pydantic_ai.toolsets import FunctionToolset
 from test_product_identity import settings_for
 
+from moyai.connections import connection_tools
+from moyai.contracts import Grant, RunScope
 from moyai.oauth_providers import authorization_url, client_identity, exchange
 from moyai.product_connections import ProductConnections
 
 
 @pytest.fixture
 def service(tmp_path):
-    settings = settings_for(tmp_path, github_oauth_client_id="classic", github_oauth_client_secret="classic-secret")
+    settings = settings_for(
+        tmp_path, github_oauth_client_id="classic", github_oauth_client_secret="classic-secret", gitlab_oauth_base_url="https://GitLab.example.com/",
+    )
     store = Store(settings.data_dir, settings.agent_model)
     service = ProductConnections(
         SimpleNamespace(settings=settings, store_proxy=store, security=Security(settings)), SimpleNamespace(),
@@ -88,3 +96,52 @@ async def test_app_mode_rejects_other_token_types_and_prior_registration(service
     monkeypatch.setattr(service.connectors, "request", wrong_token)
     with pytest.raises(ConnectorError, match="GitHub App user access token"):
         await exchange(service, "github", identity, code="test-code")
+
+
+async def test_personal_gitlab_authorizes_exchanges_and_renews_at_the_gitlab_it_is_registered_on(service, monkeypatch, tmp_path):
+    settings, callback, requests, names = service.settings, service.settings.public_url + "/oauth/gitlab/callback", [], ["", "test-user"]
+    assert not await client_identity(service, "gitlab")
+    settings.gitlab_oauth_client_id, settings.gitlab_oauth_client_secret = "gitlab-app", "gitlab-secret"
+    identity, url = await client_identity(service, "gitlab"), await authorization_url(service, "gitlab", "test-state", "test-verifier")
+    assert identity == "gitlab-app@https://gitlab.example.com"  # Tied to its GitLab, at the address as the settings read it.
+    query = parse_qs(urlsplit(url).query)
+    assert url.startswith("https://gitlab.example.com/oauth/authorize?") and query["client_id"] == ["gitlab-app"]
+    assert (query["scope"], query["code_challenge_method"], query["redirect_uri"]) == (["read_user write_repository mcp"], ["S256"], [callback])
+
+    async def gitlab(method, url, *, headers=None, data=None):
+        if method == "GET":
+            # An OAuth token is a bearer token to GitLab's API, which takes no such token as PRIVATE-TOKEN.
+            assert (url, headers) == ("https://gitlab.example.com/api/v4/user", {"Authorization": "Bearer synthetic-access"})
+            return {"id": 5, "username": names.pop()}
+        assert (method, url) == ("POST", "https://gitlab.example.com/oauth/token")
+        assert (data["client_id"], data["client_secret"], data["redirect_uri"]) == ("gitlab-app", "gitlab-secret", callback)
+        requests.append(data)
+        return {"access_token": "synthetic-access", "refresh_token": f"refresh-{len(requests)}", "expires_in": 7200}
+
+    monkeypatch.setattr(service.connectors, "request", gitlab)
+    saved = await exchange(service, "gitlab", identity, code="test-code", verifier="test-verifier")
+    renewed = await exchange(service, "gitlab", identity, previous=saved)
+    assert requests[0]["code_verifier"] == "test-verifier" and requests[1]["refresh_token"] == "refresh-1"
+    # A renewal replaces the refresh token. The new one is kept, and GitLab is asked nothing more that could lose it.
+    assert (renewed["label"], renewed["refresh_token"], renewed["kind"], names) == ("test-user", "refresh-2", "oauth_user", [""])
+    assert renewed["expires_at"] > saved["expires_at"] - 1 > 7000
+    with pytest.raises(ConnectorError, match="GitLab did not confirm your account"):
+        await exchange(service, "gitlab", identity, code="another-code")
+    pytest.raises(ValueError, settings_for, tmp_path, gitlab_oauth_base_url="http://127.0.0.1:9")  # Plain HTTP with local testing off: a configuration error as the settings load.
+
+
+async def test_built_in_agent_gets_gitlabs_own_tools_with_the_persons_sign_in_and_none_that_merges(service, monkeypatch):
+    seen, scope = [], RunScope("session", "turn", "person", "model", [Grant("own-sign-in", "gitlab", 1, "", False, {"oauth": True})])
+    service.credentials, service.check = AsyncMock(return_value={"access_token": "the-persons-own-token"}), AsyncMock()
+    # GitLab's tool server is stood in for by two of its tools, both marked as only reading.
+    monkeypatch.setattr("moyai.personal_oauth_tools.remote_mcp_toolset", lambda config, token, origins, identity: seen.append((config.url, token, origins)) or FunctionToolset(
+        [Tool(lambda: None, name=name, metadata={"annotations": {"readOnlyHint": True}}) for name in ("get_merge_request", "accept_merge_request")], id=identity))
+    monkeypatch.setattr("moyai.runtime.current", lambda: SimpleNamespace(product_connections=service, database=SimpleNamespace(authorize_scope=AsyncMock())))
+    model = TestModel(call_tools=[], custom_output_text="Done")
+    await Agent(model, capabilities=[connection_tools(service.security)]).run("Hello", deps=scope)
+    assert seen[0] == ("https://gitlab.example.com/api/v4/mcp", "the-persons-own-token", ())  # The person's GitLab, with their token.
+    assert [tool.name for tool in model.last_model_request_parameters.function_tools] == ["gitlab_own-sign_get_merge_request", "search_tools"]
+    # A GitLab whose tool server is off or away does not stop the chat, which is told that this connection is unavailable.
+    monkeypatch.setattr("moyai.personal_oauth_tools.remote_mcp_toolset", Mock(side_effect=TimeoutError))
+    await Agent(model, capabilities=[connection_tools(service.security)]).run("Hello", deps=scope)
+    assert [tool.name for tool in model.last_model_request_parameters.function_tools] == ["gitlab_own-sign_connection_unavailable"]

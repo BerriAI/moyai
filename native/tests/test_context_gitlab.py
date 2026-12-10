@@ -34,6 +34,7 @@ def setup(*, origin="https://gitlab.example", revoke=False):
     ))
     scope = RunScope("session", "turn", "actor", "model", grants=[
         Grant("selected", "gitlab", 1, "", policy={"product": {"repository_id": 1, "base_url": origin}}),
+        Grant("a-persons-own", "gitlab", 1, "", policy={"oauth": True, "product": None}),  # Names no project.
     ])
     return GitLabProjects(service), scope, checks
 

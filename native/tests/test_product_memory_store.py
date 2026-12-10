@@ -16,7 +16,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.memory import InMemoryStore, MemoryOperation, MemoryOperationConflictError
 from sqlalchemy import select, text, update
 
-from moyai.contracts import NewMessage, NewSession
+from moyai.contracts import Grant, NewMessage, NewSession
 from moyai.models import Message, User
 from moyai.presentation import saved_activity
 from moyai.product_memory import Preferences
@@ -375,10 +375,13 @@ async def test_verified_repository_automatic_recall_is_scoped_to_exact_turn_but_
     {"repository_id": 42, "repo_url": "https://user:secret@github.com/owner/repo"},
     {"repository_id": 42, "repo_url": "https://github.com/owner/repo", "source_schema": "other"},
     {"repository_id": 42, "repo_url": "https://github.com/owner/repo", "context_fingerprint": "unknown"},
+    # A GitLab project that only a person's own sign-in is selected for: a sign-in names no project.
+    {"repository_id": 42, "gitlab_project_id": 42, "repo_url": "https://gitlab.com/g/p", "repository_provider": "gitlab", "repository_origin": "https://gitlab.com"},
 ])
 async def test_unknown_repository_provenance_never_falls_back_to_general_scope(memory_product, descriptor):
     product = memory_product
     _, turn, scope, _ = await memory_execution(product)
+    scope.grants = [*scope.grants, Grant("own", "gitlab", 1, "", policy={"oauth": True, "product": None})]
 
     async def repository_scope(*args, **kwargs):
         return {

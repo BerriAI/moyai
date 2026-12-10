@@ -14,8 +14,10 @@ if TYPE_CHECKING:
     from .product_connections import ProductConnections
 
 # Slack keeps its existing PersonalSlack service, storage, callback and tools.
-OAuthProvider = Literal["github", "google_calendar", "gmail"]
-PROVIDERS: dict[OAuthProvider, str] = {"github": "GitHub", "google_calendar": "Google Calendar", "gmail": "Gmail"}
+OAuthProvider = Literal["github", "gitlab", "google_calendar", "gmail"]
+PROVIDERS: dict[OAuthProvider, str] = {
+    "github": "GitHub", "gitlab": "GitLab", "google_calendar": "Google Calendar", "gmail": "Gmail",
+}
 
 
 async def client_identity(service: ProductConnections, provider: OAuthProvider) -> str:
@@ -25,6 +27,9 @@ async def client_identity(service: ProductConnections, provider: OAuthProvider) 
             return ""
         if provider == "github" and service.settings.github_user_app_selected:
             return f"github-app:{identity}"
+        if provider == "gitlab":
+            # A sign-in belongs to the GitLab it was made on, so its token is never sent to another one.
+            return f"{identity}@{service.settings.gitlab_oauth_base_url}"
         return identity
     return await source_database(read)
 
@@ -77,7 +82,8 @@ async def exchange(
             if provider != "google_calendar" or CALENDAR_EVENTS_SCOPE not in value.get("scope", "").split():
                 raise ConnectorError("Google did not grant event editing access.", dispatched=False)
             value["calendar_event_writes"] = True
-        label = await connectors.verify(provider, value)
+        # GitLab has replaced the refresh token by now, so a renewal does not ask it anything more that could fail.
+        label = previous["label"] if previous and provider == "gitlab" else await connectors.verify(provider, value)
         return {**value, "client_id": identity, "label": label}
 
     value = await service.execution.call(redeem)

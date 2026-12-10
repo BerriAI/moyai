@@ -55,7 +55,7 @@ async def connection_owner(
     database: Database, db: AsyncSession, actor_id: str, provider: str, surface: str,
 ) -> str | None:
     """Keep the sender's authority; resolve only a verified credential owner."""
-    if surface == "web" or (surface == "automation" and provider in PERSONAL_OAUTH_KINDS):
+    if surface in ("web", "automation"):
         return actor_id
     if surface != "slack" or provider != "github":
         return None
@@ -184,7 +184,7 @@ async def credentials(database: Database, scope: RunScope, grant: Grant) -> dict
             try:
                 tokens = await exchange(service, provider, tokens["client_id"], previous=tokens)
             except ConnectorError as error:
-                if provider in {"gmail", "google_calendar"} and error.retryable:
+                if provider in {"gitlab", "gmail", "google_calendar"} and error.retryable:
                     raise
                 raise PermissionError("Your personal connection could not be renewed. Reconnect it in Settings.") from None
             saved.encrypted = database.security.seal(tokens)
@@ -228,18 +228,16 @@ def routes(runtime: Runtime, actor) -> APIRouter:
             rows = {row.kind: row for row in await db.scalars(select(Connection).join(
                 OAuthCredential, OAuthCredential.connection_id == Connection.id,
             ).where(Connection.owner_id == user.id, Connection.shared.is_(False)))}
-            github = rows.get("github")
-            reconnect_github = False
-            if github and github.enabled:
-                saved = await db.get(OAuthCredential, github.id)
-                saved_client = (
-                    json.loads(security.unseal(saved.encrypted)).get("client_id") if saved and saved.encrypted else None
-                )
-                reconnect_github = not clients["github"] or clients["github"] != saved_client
-            connected = {
-                provider: row.id for provider, row in rows.items()
-                if row.enabled and not (provider == "github" and reconnect_github)
-            }
+            reconnect = set()  # GitHub and GitLab sign-ins made with an application the deployment no longer uses.
+            for provider in ("github", "gitlab"):
+                if (row := rows.get(provider)) and row.enabled:
+                    saved = await db.get(OAuthCredential, row.id)
+                    saved_client = (
+                        json.loads(security.unseal(saved.encrypted)).get("client_id") if saved and saved.encrypted else None
+                    )
+                    if not clients[provider] or clients[provider] != saved_client:
+                        reconnect.add(provider)
+            connected = {provider: row.id for provider, row in rows.items() if row.enabled and provider not in reconnect}
             from .connection_attention import native_grant, view
             attention = {
                 provider: await view(
@@ -257,12 +255,13 @@ def routes(runtime: Runtime, actor) -> APIRouter:
             PersonalOAuthView(
                 provider=provider, name=name, configured=bool(clients[provider]),
                 connected=provider in connected,
-                reconnect_required=provider == "github" and reconnect_github,
+                reconnect_required=provider in reconnect,
                 calendar_event_writes=provider == "google_calendar" and "create_event" in calendar_tools,
                 calendar_existing_changes=provider == "google_calendar" and {"edit_event", "cancel_event"} <= calendar_tools,
                 connection_id=connected.get(provider),
                 revision=rows[provider].revision if rows.get(provider) else 0,
                 use_proactively=(
+                    None if provider not in PERSONAL_OAUTH_KINDS else
                     ConnectionPolicy.model_validate_json(rows[provider].policy).use_proactively
                     if rows.get(provider) else True
                 ),
@@ -327,7 +326,7 @@ def routes(runtime: Runtime, actor) -> APIRouter:
                 encrypted=security.seal(AuthorizationMaterial(
                     verifier=verifier, client_id=client, calendar_event_writes=calendar_event_writes,
                     calendar_existing_changes=calendar_existing_changes,
-                    use_proactively=(
+                    use_proactively=provider in PERSONAL_OAUTH_KINDS and (
                         body.use_proactively if body is not None else
                         True if created is not None else ConnectionPolicy.model_validate_json(account.policy).use_proactively
                     ),
@@ -443,6 +442,8 @@ def routes(runtime: Runtime, actor) -> APIRouter:
         provider: OAuthProvider, body: PersonalAttentionEdit, request: Request, user: User = Depends(actor),
     ) -> PersonalAttentionUpdated:
         require_individual(request)
+        if provider not in PERSONAL_OAUTH_KINDS:
+            raise HTTPException(409, "Dot does not use this connection.")
         if body.use_proactively and runtime.product_automations is None:
             raise HTTPException(409, "Background attention is unavailable on this installation.")
         await current(request, user)

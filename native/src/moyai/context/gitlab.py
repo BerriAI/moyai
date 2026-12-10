@@ -24,7 +24,7 @@ class GitLabProjects(ContextSource):
         return False  # Project identities and authority are read from saved data.
 
     async def render(self, scope: RunScope) -> str:
-        grants = [grant for grant in scope.grants if grant.kind == "gitlab"]
+        grants = [grant for grant in scope.grants if grant.kind == "gitlab" and grant.policy.get("product")]
         projects = {
             value
             for grant in grants
