@@ -260,8 +260,9 @@ class BotTeams:
             raise HTTPException(403, "I can't tell which Microsoft account sent this, so I can't answer it.")
         latest = text(f"SELECT COALESCE(MAX(id),0) FROM {identity._table('identity_audit')} WHERE source_id=:id")
         async with self.database.sessions() as db:
-            account = await identity.gateway_account(db, sender_id)
+            # The audit row is read first: a sign-in before this read shows in the account, and one after it moves the row.
             audit = await db.scalar(latest, {"id": sender_id})
+            account = await identity.gateway_account(db, sender_id)
         if account and await signed_in(self.database, account):
             return account
         late = until <= now()  # The message was first read too late for a link to still work.
@@ -451,11 +452,12 @@ class BotTeams:
             except Exception as error:  # noqa: BLE001 - one message's failure must not hold back the others
                 logger.warning("A Teams message could not be admitted (%s).", type(error).__name__)
                 later = datetime.now(UTC) + timedelta(seconds=30)
-                # Retried for an hour, then dropped: a stale request must not start work much later.
+                # Retried for an hour, then dropped: a stale request must not start work much later. A message held
+                # just before the failure is read again too: whether its sender signed in meanwhile is not known.
                 stale = row.created_at < (later - timedelta(hours=1)).isoformat()
                 async with self.database.sessions.begin() as db:
                     await db.execute(update(BotTeamsMessage).where(BotTeamsMessage.id == row.id).values(
-                        {"status": "failed"} if stale else {"next_attempt": later.isoformat()},
+                        {"status": "failed"} if stale else {"status": "received", "next_attempt": later.isoformat()},
                     ))
         await self.stage()
         async with self.database.sessions() as db:

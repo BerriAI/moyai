@@ -1015,7 +1015,7 @@ async def test_a_slack_sender_signs_in_once_from_the_bots_link_and_then_spends_a
 
 
 async def test_a_teams_sender_signs_in_once_from_the_bots_link_and_is_then_that_account(product, monkeypatch):
-    from moyai import bot_teams, gateway_login
+    from moyai import gateway_login
 
     runtime, gateway, browser = product
     database, teams, settings = runtime.database, runtime.database.bot_teams, runtime.product.settings
@@ -1131,17 +1131,27 @@ async def test_a_teams_sender_signs_in_once_from_the_bots_link_and_is_then_that_
         assert await payer_once_the_gateway_refused_the_creators_sign_in() == BOBS_ACCOUNT
         assert await payer_of_bobs_next_message() == ACCOUNT  # She has signed in again, so the setting stands again.
 
-        # A sign-in that lands while a message is being read finds nothing of it held, and the link then shown for
-        # it no longer works. The message is brought back all the same, and answered.
-        def lands(database, sender_id, audit, shown=bot_teams.chat_link) -> str:
-            store.link_sender_to_gateway(sender_id, audit, ACCOUNT, "")
-            return shown(database, sender_id, audit)
+        # A sign-in that lands while a message is being read, here just after its sender was found not signed in,
+        # finds nothing of it held, and the link then shown for it no longer works. The message is brought back all
+        # the same and answered. When bringing it back fails, it is read again.
+        async def lands(db, sender_id, found=database.product_identity.gateway_account) -> str | None:
+            account = await found(db, sender_id)
+            await asyncio.to_thread(store.link_sender_to_gateway, sender_id, 0, ACCOUNT, "")
+            return account
+
+        async def fails(sender_id) -> int:
+            raise OSError("The database did not answer.")
 
         admitted = len(await turns())
-        with monkeypatch.context() as reading:
-            reading.setattr(bot_teams, "chat_link", lands)
-            assert "auth/litellm" in await teams_message("66666666-6666-6666-6666-666666666666", "personal")
-        assert await teams_message() == "" and len(await turns()) == admitted + 1
+        for racer, brought_back in (("66666666-6666-6666-6666-666666666666", teams.release), ("77777777-7777-7777-7777-777777777777", fails)):
+            with monkeypatch.context() as reading:
+                reading.setattr(database.product_identity, "gateway_account", lands)
+                reading.setattr(teams, "release", brought_back)
+                assert "auth/litellm" in await teams_message(racer, "personal")
+            async with database.sessions.begin() as db:  # A read that failed is due again.
+                await db.execute(update(BotTeamsMessage).where(BotTeamsMessage.status == "received").values(next_attempt=""))
+            assert await teams_message() == ""
+        assert len(await turns()) == admitted + 2
 
         # When the gateway ends someone's sign-in they are shown a new link, as they are after signing out.
         await credential_runs_out(runtime, BOBS_ACCOUNT)
