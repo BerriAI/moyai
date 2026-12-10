@@ -147,9 +147,9 @@ forwarded to a gateway, and the computer gets no credential for them.
 - A change is recorded with the same receipt as the built-in agent's tool call. While
   one has an unknown outcome, further automation changes in that turn are refused. It is
   closed by the time the chat's next turn starts.
-- As for the built-in agent, the tools answer only a person signed in as themselves whose
-  email domain is in `GOOGLE_ALLOWED_DOMAINS` (or `OKTA_ALLOWED_DOMAINS` with Okta sign-in).
-  The shared workspace password is not enough.
+- As for the built-in agent, the tools answer only a person signed in as themselves:
+  through LiteLLM Gateway, or with Google, Okta or Cloudflare Access from an allowed email
+  domain. The shared workspace password is not enough.
 - `automation_webhook_setup` is not offered. It takes a credential request, which only
   the built-in agent can make.
 - A message the person sends mid-turn does not hold a call back until the CLI has taken

@@ -355,6 +355,7 @@ async def test_shared_automation_owner_stays_shared_and_keeps_saved_authority(ad
 
 @pytest.mark.parametrize("harness", [None, "claude_code"])
 async def test_a_scheduled_run_may_use_the_computer_of_the_chat_it_continues(admitted_product, harness):
+    from moyai.computer_recovery import locked_computer
     from moyai.workspace_recovery import locked_scope
 
     product, database = admitted_product, admitted_product.database
@@ -375,14 +376,20 @@ async def test_a_scheduled_run_may_use_the_computer_of_the_chat_it_continues(adm
     assert (await database.claim_next()).id == run.id
     prepared = await database.admission.prepare(run.id)
     assert (prepared.scope.surface, prepared.workspace) == ("automation", reference)
+    checks = (
+        lambda db: locked_scope(database, db, prepared.scope, status="running"),
+        lambda db: locked_computer(database, db, prepared.scope, session, "running"),  # The person's Reconnect.
+    )
     async with database.sessions.begin() as db:
-        session, _ = await locked_scope(database, db, prepared.scope, status="running")
+        session, _ = await checks[0](db)
+        await checks[1](db)
         assert session.surface == "web"
         # A chat that is no longer the web chat the run was admitted to is still refused.
         session.surface = "slack"
-    with pytest.raises(PermissionError, match="authority changed"):
-        async with database.sessions.begin() as db:
-            await locked_scope(database, db, prepared.scope, status="running")
+    for check in checks:
+        with pytest.raises(PermissionError, match="authority changed"):
+            async with database.sessions.begin() as db:
+                await check(db)
 
 
 async def test_public_transaction_seams_reuse_native_policy_without_commit(admitted_product):

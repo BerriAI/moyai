@@ -74,7 +74,9 @@ async def locked_computer(
     await db.refresh(turn)
     assert current is not None
     if (
-        turn.status != turn_status or current.visibility != scope.visibility or current.surface != scope.surface
+        turn.status != turn_status or current.visibility != scope.visibility
+        # As in locked_scope: a scheduled run that continues a web chat is marked as automated.
+        or (current.surface != scope.surface and (scope.surface, current.surface) != ("automation", "web"))
         or current.workspace_scope != scope.workspace_key
         or await requester_lost_access(db, current, turn)
     ):
