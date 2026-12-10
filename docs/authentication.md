@@ -156,7 +156,10 @@ stores the credential, its rotating refresh token and the key encrypted, renews
 the credential before each model call that needs it, and signs every model
 request. A credential that cannot be renewed fails the request; it never falls
 back to `LITELLM_API_KEY`. Signing out ends all of that person's sessions and
-revokes the gateway grant.
+revokes the gateway grant. A bot they created is stopped for everyone while they
+are signed out, and takes new messages again by itself once they have signed in
+again. That does not bring back the accounts they gave the bot or its schedules:
+remove those accounts and give them again, and turn the schedules back on.
 
 It does not change MCP or skills, which still use a personal LiteLLM Gateway
 connection.

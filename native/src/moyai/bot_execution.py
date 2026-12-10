@@ -37,6 +37,7 @@ from .bot_execution_models import (
 from .bot_models import Bot, BotSharedCoordinator, BotSharedMemory
 from .bot_resource_models import BotConnectionGrant
 from .contracts import ExecutionContext, Grant, NewMessage, RunScope
+from .gateway_login import sign_in_stands
 from .models import Session, Turn, User, new_id
 from .product_identity import ProductGrant
 from .workspace_features import require_feature
@@ -146,16 +147,24 @@ class BotExecution:
         return state
 
     async def payer(self, db: AsyncSession, state: BotRuntimeState) -> ProductGrant | None:
+        """The creator's authority the bot works under.
+
+        The bot keeps a record of the creator's sign-in. While Moyai holds a gateway sign-in of theirs that the
+        gateway has not refused, the record follows their sign-in as it is now. Otherwise any other sign-in than the
+        recorded one, as after they sign out, stops the bot for everyone until they have signed in again.
+        """
         user = await db.get(User, state.payer_id, populate_existing=True)
-        if user is None or not user.enabled or user.auth_version != state.payer_auth_version:
+        if user is None or not user.enabled:
             raise PermissionError("The bot payer's access changed.")
-        if state.payer_product_version is None:
-            raise PermissionError("The bot has no admitted billing authority.")
-        grant = ProductGrant(state.payer_id, state.payer_product_version)
-        principal = await self.database._identity().authorize_admission(db, grant)
+        principal = await self.database._identity().current_for_admission(db, user.id)
+        current = principal.native_auth_version, principal.authority_version  # One reading of the account gives both.
+        if current != (state.payer_auth_version, state.payer_product_version):
+            if not await sign_in_stands(self.database, db, user.id):
+                raise PermissionError("The bot payer's access changed.")
+            state.payer_auth_version, state.payer_product_version = current
         if not principal.individual:
             raise PermissionError("The bot payer is no longer an eligible individual.")
-        return grant
+        return principal.grant
 
     async def require_session(self, db: AsyncSession, actor: User, session_id: str) -> BotSession | None:
         link = await db.get(BotSession, session_id, populate_existing=True)
@@ -401,8 +410,9 @@ class BotExecution:
         authority = BotExecutionAuthority(
             bot_id=bot.id, input_id=receipt.id, settings_revision=bot.revision,
             authority_revision=bot.authority_revision, sender_auth_version=actor.auth_version,
-            payer_id=state.payer_id, payer_auth_version=state.payer_auth_version,
-            payer_product_grant=await self.payer(db, state), resources=resources,
+            # Asked first: it takes up a sign-in of the creator's that came in meanwhile, which the next line then reads.
+            payer_product_grant=await self.payer(db, state),
+            payer_id=state.payer_id, payer_auth_version=state.payer_auth_version, resources=resources,
             audience=audience, slack=slack, child_model=child_model or coordinator_model,
             peers=ceiling.peers if ceiling else await self.database.bot_peers.capture(db, bot.id, audience=audience), peer=peer,
             memory_scope=await self.memory_scope(db, bot.id),
