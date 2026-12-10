@@ -23,6 +23,7 @@ from .github import TOOLS as GITHUB_TOOLS
 from .github import GitHub
 from .github_coding import READS as GITHUB_CODING_READS
 from .gitlab import GitLab
+from .oidc_identity import PEOPLE
 from .personal_slack import PersonalSlack
 from .slack_apps import slack_provider
 from .slack_origin import metadata as slack_metadata
@@ -375,8 +376,8 @@ class Connectors:
         if not actor and run and not run.get('chat_enabled'):
             actor = run.get('owner_id')
         rows = self.store.rows('SELECT name,email,kind FROM users WHERE id=?', (actor,)) if actor else []
-        if not rows or rows[0]['kind'] not in {'google', 'cloudflare', 'okta', 'slack'}:
-            raise ConnectorError('Slack sends require an identified requester. Sign in with Google or send from your Slack account.', dispatched=False)
+        if not rows or rows[0]['kind'] not in (*PEOPLE, 'slack'):
+            raise ConnectorError('Slack sends require an identified requester. Sign in as yourself or send from your Slack account.', dispatched=False)
         label = ' '.join((rows[0]['name'] or rows[0]['email']).split())
         if not label:
             raise ConnectorError('The Slack requester has no profile name. Reconnect your sign-in before sending.', dispatched=False)
