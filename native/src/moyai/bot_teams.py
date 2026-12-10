@@ -128,8 +128,10 @@ class BotTeams:
         value = self.database.settings.public_url
         parsed = urlsplit(value)
         usable = parsed.scheme == "https" and parsed.netloc and not (parsed.username or parsed.query or parsed.fragment)
-        # A sender is recognized by the Microsoft sign-in this deployment already trusts.
-        return value if usable and self.settings.entra_enabled() else None
+        # A sender is recognized in the Microsoft tenant this deployment names: the one its people sign in with, or
+        # by its ID alone where LiteLLM Gateway signs everyone in.
+        named = self.settings.entra_tenant_id if self.settings.gateway_only() else self.settings.entra_enabled()
+        return value if usable and named else None
 
     def adapter(self, app: BotTeamsApp) -> Teams:
         from agentchat.channels.teams import Teams
@@ -159,7 +161,7 @@ class BotTeams:
 
     async def configure(self, actor: User, bot_id: str, body: BotTeamsConfigure | BotTeamsDisconnect) -> BotTeamsView:
         if isinstance(body, BotTeamsConfigure) and self.public_url() is None:
-            raise HTTPException(409, "Teams needs this deployment's public HTTPS URL and Microsoft sign-in.")
+            raise HTTPException(409, "Teams needs this deployment's public HTTPS URL and its Microsoft tenant.")
         try:
             async with self.database.sessions.begin() as db:
                 bot = await self.database.bots.require(db, actor, bot_id, "configure", lock=True)
@@ -269,13 +271,15 @@ class BotTeams:
         # Everyone in a group chat or channel reads the bot's reply, so the link goes to a personal chat only.
         activity: Any = message.metadata["continuation_activity"]
         told = "Sign in with LiteLLM Gateway first: message me in a personal chat for the link. Sign in within ten minutes and I answer this."
+        key: list[Any] = [row.id, "sign-in"]
         if activity["conversation"].get("conversationType") == "personal":
             link = chat_link(self.database, sender_id, audit)
             told = (
                 f"[Sign in with LiteLLM Gateway]({link}) to use this bot from Teams. Open the link within ten minutes; "
                 "it works once. I then answer what you sent."
             )
-        notice = self.database.security.object_id(json.dumps([row.id, "sign-in"]).encode())
+            key.append(audit)  # A message read again after its link ended, as below, is told the link that works.
+        notice = self.database.security.object_id(json.dumps(key).encode())
         async with self.database.sessions.begin() as db:
             if not late and await db.get(BotTeamsMessage, notice) is None:
                 db.add(BotTeamsMessage(
@@ -284,8 +288,9 @@ class BotTeams:
             await db.execute(update(BotTeamsMessage).where(BotTeamsMessage.id == row.id, BotTeamsMessage.status == "received").values(
                 {"status": "failed"} if late else {"status": "held", "next_attempt": until},
             ))
-        # The link works only while the sender's latest audit row is the one it was made after. A sign-in that moved
-        # the row while this message was being read found nothing of it held, so the message is brought back here.
+        # The link works only while the sender's latest audit row is the one it was made after. A sign-in or sign-out
+        # that moved the row while this message was being read found nothing of it held, and the link just told is
+        # dead. So the message is brought back here and read again: taken up, or told a link that works.
         async with self.database.sessions() as db:
             moved = audit != await db.scalar(latest, {"id": sender_id})
         if moved:

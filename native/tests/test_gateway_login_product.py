@@ -16,6 +16,7 @@ import psycopg
 import pytest
 import pytest_asyncio
 from app.connector_errors import ConnectorError
+from app.native_contract import core_contract
 from app.schema_migrations import migrate
 from fastapi import HTTPException
 from pydantic_ai.models.test import TestModel as LocalTestModel
@@ -1154,8 +1155,10 @@ async def test_a_teams_sender_signs_in_once_from_the_bots_link_and_is_then_that_
         assert (await sign_in(alice, gateway)).status_code == 303
         alice.headers["X-CSRF-Token"] = (await alice.get("/api/me")).json()["csrf"]
         bot = (await alice.post("/api/bots", json={"request_key": "teams", "name": "Release helper"})).json()["bot"]
-        # Naming the Microsoft tenant for Teams bots leaves the people who are signed in signed in.
-        settings.entra_tenant_id, settings.entra_client_id, settings.entra_client_secret = TENANT, "client", "synthetic"
+        # Teams needs the Microsoft tenant's ID and nothing else of a Microsoft sign-in, and every role has to name the
+        # same one. Naming it leaves the people who are signed in signed in.
+        settings.entra_tenant_id = TENANT
+        assert core_contract(settings)["entra"] == {"tenant": TENANT, "client": ""}
         connected = await alice.put(f"/api/bots/{bot['id']}/teams", json={
             "revision": bot["revision"], "app_id": APP, "client_secret": "synthetic",
         })
@@ -1292,9 +1295,19 @@ async def test_a_teams_sender_signs_in_once_from_the_bots_link_and_is_then_that_
         assert await teams_message() == "" and len(await turns()) == admitted
         assert await teams_message(bobs, "personal") == "" and len(await turns()) == admitted + 1
         bob.headers["X-CSRF-Token"] = (await bob.get("/api/me")).json()["csrf"]
-        assert (await bob.post("/api/logout")).status_code == 200
-        again_after_sign_out = link_in(await teams_message(bobs, "personal"))
-        assert again_after_sign_out.startswith(MOYAI + "/auth/litellm/chat?link=")
+
+        # Signing out ends it too. When that lands while their message is being read, the link first told for it has
+        # ended with the sign-out: the message is read again and they are told one that works.
+        async def signs_out(db, sender_id, found=database.product_identity.gateway_account) -> str | None:
+            account = await found(db, sender_id)
+            assert not account or (await bob.post("/api/logout")).status_code == 200
+            return account
+
+        with monkeypatch.context() as reading:
+            reading.setattr(database.product_identity, "gateway_account", signs_out)
+            ended = link_in(await teams_message(bobs, "personal"))
+        again_after_sign_out = link_in(await teams_message())
+        assert again_after_sign_out.startswith(MOYAI + "/auth/litellm/chat?link=") and again_after_sign_out != ended
         # A message whose sender has not signed in by the time the link runs out is dropped, with nothing more said.
         # So is one first read too late for a link.
         assert (await teams.receive(bot["id"], "Bearer token", activity(identity="late", sender=bobs))).accepted

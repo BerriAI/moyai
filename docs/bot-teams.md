@@ -21,8 +21,9 @@ do in web chat. Files, cards and streamed progress are not supported yet.
 
 Teams needs Microsoft sign-in (`ENTRA_TENANT_ID`, `ENTRA_CLIENT_ID`,
 `ENTRA_CLIENT_SECRET`) and a public HTTPS `MOYAI_PUBLIC_URL`. With
-`MOYAI_GATEWAY_LOGIN=true` nobody signs in with Microsoft, but the three values
-are still needed: they name the Microsoft tenant whose people the bot answers.
+`MOYAI_GATEWAY_LOGIN=true` nobody signs in with Microsoft, and `ENTRA_TENANT_ID`
+alone is enough: it names the Microsoft tenant whose people the bot answers. Set
+it for every role.
 The bot's creator then opens **Microsoft Teams** in the bot's settings and:
 
 1. Creates a single-tenant Azure Bot in the same Microsoft tenant, sets its

@@ -270,6 +270,16 @@ def test_gateway_sign_in_reads_no_slack_profile_unless_cloudflare_access_signs_p
     assert Settings(_env_file=None, moyai_gateway_login=True, **access).slack_identity_linking_enabled
 
 
+def test_gateway_sign_in_names_the_teams_tenant_by_its_id_alone():
+    tenant = "22222222-2222-2222-2222-222222222222"
+    assert Settings(_env_file=None, moyai_gateway_login=True, entra_tenant_id=tenant).entra_tenant_id == tenant
+    # Any other sign-in needs the whole Microsoft registration, and so does half of one here. An ID is still an ID.
+    for refused in ({"entra_tenant_id": tenant}, {"moyai_gateway_login": True, "entra_tenant_id": tenant, "entra_client_id": tenant},
+                    {"moyai_gateway_login": True, "entra_tenant_id": "contoso"}):
+        with pytest.raises(ValidationError):
+            Settings(_env_file=None, **refused)
+
+
 @pytest.mark.parametrize("issuer", ["https://company.okta.com", "https://login.example.com/oauth2/default"])
 def test_okta_settings_require_scoped_verified_identity_policy(issuer):
     values = dict(_env_file=None, okta_issuer=issuer, okta_client_id="client", okta_client_secret="secret",

@@ -21,7 +21,7 @@ export function BotTeamsPage({ bot, onChanged, onAccessLost }: {
     <p className="bot-slack-intro">Give {bot.name} its own Microsoft Teams app. People message it in a personal chat or @mention it in a group chat or channel. It answers people who are allowed to use it, and tells anyone it does not recognize how to sign in.</p>
     <p className="bot-hint">In Teams, {bot.name} uses the same accounts and saved knowledge as in its web chat. Everyone in a group chat or channel sees its answers there. Review what it can access before connecting.</p>
     <ReadNotice error={read.error} retry={read.refresh} />
-    {!teams.setup_available && <p role="status">Teams needs Microsoft sign-in and a public HTTPS address for this Moyai installation. Ask your administrator to configure them, then refresh this page.</p>}
+    {!teams.setup_available && <p role="status">Teams needs the Microsoft tenant and a public HTTPS address of this Moyai installation. Ask your administrator to configure them, then refresh this page.</p>}
     {teams.setup_available && <div className="bot-slack-event-instructions">
       <ol><li>In the Azure portal, create an <strong>Azure Bot</strong> for {bot.name}. Choose <strong>Single Tenant</strong> in tenant <code>{teams.tenant_id}</code>.</li>
         <li>Set its messaging endpoint to the address below and turn on the <strong>Microsoft Teams</strong> channel.</li>
