@@ -22,7 +22,7 @@ PAYER_MODE = TypeAdapter(PayerMode)
 
 class BillingPolicyView(BaseModel):
     includes_tool_access: bool
-    mode: PayerMode | None
+    mode: PayerMode
     revision: int
 
 
@@ -36,8 +36,8 @@ class BillingPolicyEdit(BaseModel):
 
 async def policy(db: AsyncSession) -> BillingPolicyView:
     row = await db.get(WorkspaceBillingPolicy, 1)
-    if row is None:
-        return BillingPolicyView(mode=None, revision=0, includes_tool_access=False)
+    if row is None:  # Until an administrator chooses, each message is its sender's: in a chat, and to a bot.
+        return BillingPolicyView(mode="message_sender", revision=0, includes_tool_access=False)
     return BillingPolicyView(mode=PAYER_MODE.validate_python(row.mode), revision=row.revision,
                              includes_tool_access=bool(row.includes_tool_access))
 
@@ -97,10 +97,7 @@ async def bind_payer(database: Database, db: AsyncSession, turn: Turn, session: 
         turn.tool_ownership = setting.mode
     if session.owner_id == turn.actor_id:
         return
-    mode = setting.mode
-    if mode is None:
-        return  # Historical behavior is sender for chats, creator for bots.
-    payer_id = turn.actor_id if mode == "message_sender" else session.owner_id
+    payer_id = turn.actor_id if setting.mode == "message_sender" else session.owner_id
     turn.billing_payer_id = payer_id
     if payer_id == turn.actor_id:
         return  # The turn already persists the sender's authorization.

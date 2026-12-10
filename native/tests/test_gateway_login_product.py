@@ -1220,10 +1220,9 @@ async def test_a_teams_sender_signs_in_once_from_the_bots_link_and_is_then_that_
             return payer
 
         # Who pays for their messages is the administrator's setting, as for a message to the bot on the web: the
-        # bot's creator until it is set, then the sender or the creator. Either way the creator pays only while the
-        # gateway still takes their own sign-in: once it has refused to renew it, the sender pays.
-        assert await payer_of_bobs_next_message() is None
-        assert await payer_once_the_gateway_refused_the_creators_sign_in() == BOBS_ACCOUNT
+        # sender until it is set, then the sender or the creator. The creator pays only while the gateway still
+        # takes their own sign-in: once it has refused to renew it, the sender pays.
+        assert await payer_of_bobs_next_message() == BOBS_ACCOUNT
         await gateway_administrator(admin, gateway)
         for revision, (mode, payer) in enumerate((("message_sender", BOBS_ACCOUNT), ("session_creator", ACCOUNT))):
             chosen = await admin.put("/api/settings/admin/billing", json={"mode": mode, "revision": revision})

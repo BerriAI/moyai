@@ -1324,7 +1324,7 @@ function WorkspaceAdminPage() {
       <p className="ns-field-hint"><strong>Session creator owned.</strong> The creator pays for every message. Contributors use the creator’s eligible tools, and the creator reviews tool approvals.</p>
       <p className="ns-field-hint"><strong>User specific.</strong> Each sender pays for their messages and uses their own eligible tools. Any contributor with access to the requested tool on the same connection can approve it.</p>
       <p className="ns-field-hint">Applies to new messages. Tool ownership applies to shared web chats. The spend setting also applies to bots, where the bot creator is the session creator.</p>
-      {!policy.includes_tool_access && <p className="ns-field-hint">Current billing uses {policy.mode === "session_creator" ? "the session creator" : policy.mode === "message_sender" ? "the message sender" : "the message sender for chats and the creator for bots"}. Select an ownership mode to apply it to tools.</p>}
+      {!policy.includes_tool_access && <p className="ns-field-hint">Current billing uses {policy.mode === "session_creator" ? "the session creator" : "the message sender"}. Select an ownership mode to apply it to tools.</p>}
     </div>
     <div className="ns-actions"><Button disabled={!draft || (draft === policy.mode && policy.includes_tool_access) || mutation.busy || resource.loading} onClick={() => {
       if (!draft) return

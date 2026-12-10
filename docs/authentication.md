@@ -88,10 +88,11 @@ message it in a personal chat first. Messages sent before signing in wait and ar
 answered once the sender has signed in from the link, if that is within ten minutes
 of sending them. After they sign in, a message from that Teams
 account is a message from their gateway account in every chat with any bot here, and
-who pays follows the workspace billing setting as for a message to the bot on the web.
-As in a thread or a shared chat, the bot's creator pays for someone else's message only
-while the gateway has not refused the creator's own sign-in. Signing in to Moyai with
-Microsoft plays no part. See [bot-teams.md](bot-teams.md).
+who pays follows the workspace billing setting as for a message to the bot on the web:
+the sender, unless an administrator chose the creator. As in a thread or a shared chat,
+the bot's creator then pays for someone else's message only while the gateway has not
+refused the creator's own sign-in. Signing in to Moyai with Microsoft plays no part. See
+[bot-teams.md](bot-teams.md).
 
 Their model list follows the gateway too. The picker offers the models LiteLLM lets
 that user and team call. Moyai keeps the list with their sign-in, asks the gateway
