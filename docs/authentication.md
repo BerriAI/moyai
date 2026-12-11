@@ -88,10 +88,11 @@ message it in a personal chat first. Messages sent before signing in wait and ar
 answered once the sender has signed in from the link, if that is within ten minutes
 of sending them. After they sign in, a message from that Teams
 account is a message from their gateway account in every chat with any bot here, and
-who pays follows the workspace billing setting as for a message to the bot on the web.
-As in a thread or a shared chat, the bot's creator pays for someone else's message only
-while the gateway has not refused the creator's own sign-in. Signing in to Moyai with
-Microsoft plays no part. See [bot-teams.md](bot-teams.md).
+who pays follows the workspace billing setting as for a message to the bot on the web:
+the sender, unless an administrator chose the creator. As in a thread or a shared chat,
+the bot's creator then pays for someone else's message only while the gateway has not
+refused the creator's own sign-in. Signing in to Moyai with Microsoft plays no part. See
+[bot-teams.md](bot-teams.md).
 
 Their model list follows the gateway too. The picker offers the models LiteLLM lets
 that user and team call. Moyai keeps the list with their sign-in, asks the gateway
@@ -99,7 +100,9 @@ again after five minutes, and keeps offering the last list while the gateway can
 answer. Wherever
 work runs as them (chats, Slack, automations, goals, swarms, responsibilities and
 the bots they own) Moyai accepts the model they name and LiteLLM decides each call.
-Anyone else keeps the models Moyai ships with.
+Anyone else keeps the models Moyai ships with. A message someone else sends to a bot
+is that sender's work unless an administrator chose the creator to pay, so the sender's
+own LiteLLM permissions and budget decide the call to the bot's model.
 
 Their role follows the gateway: at every sign-in a gateway proxy admin becomes a
 Moyai administrator and anyone else a member, so a role edited in Moyai lasts until

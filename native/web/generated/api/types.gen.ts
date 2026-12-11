@@ -2102,7 +2102,7 @@ export type BillingPolicyView = {
     /**
      * Mode
      */
-    mode: 'message_sender' | 'session_creator' | null;
+    mode: 'message_sender' | 'session_creator';
     /**
      * Revision
      */

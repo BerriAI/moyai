@@ -3864,19 +3864,12 @@
             "type": "boolean"
           },
           "mode": {
-            "anyOf": [
-              {
-                "enum": [
-                  "message_sender",
-                  "session_creator"
-                ],
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
+            "enum": [
+              "message_sender",
+              "session_creator"
             ],
-            "title": "Mode"
+            "title": "Mode",
+            "type": "string"
           },
           "revision": {
             "title": "Revision",

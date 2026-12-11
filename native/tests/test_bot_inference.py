@@ -77,18 +77,23 @@ async def shared_bot(ctx, *, connected=False):
     return member, bot
 
 
+async def creator_pays(ctx):
+    async with ctx.product.database.sessions.begin() as db:
+        await change_policy(db, BillingPolicyEdit(mode="session_creator", revision=0), ctx.product.actor)
+
+
 @pytest.mark.parametrize("child", [False, True])
 @pytest.mark.parametrize("setting", [None, "message_sender", "session_creator"])
 async def test_inference_uses_workspace_payer_and_preserves_shared_sender(inference, child, setting):
-    ctx, sender_pays = inference, setting == "message_sender"
+    ctx, sender_pays = inference, setting != "session_creator"
     ctx.service.settings.moyai_customer_org_alias = "moyai"
-    if setting:  # The creator pays by default and by setting, whether or not anyone signs in through a gateway.
+    if setting:  # The sender pays until an administrator chooses, and the creator only once one chose that.
         async with ctx.product.database.sessions.begin() as db:
             await change_policy(db, BillingPolicyEdit(mode=setting, revision=0), ctx.product.actor)
     member, _ = await shared_bot(ctx)
-    if sender_pays:
+    if sender_pays:  # A choice made after a message was taken up does not move it.
         async with ctx.product.database.sessions.begin() as db:
-            await change_policy(db, BillingPolicyEdit(mode="session_creator", revision=1), ctx.product.actor)
+            await change_policy(db, BillingPolicyEdit(mode="session_creator", revision=int(bool(setting))), ctx.product.actor)
     if child:
         await DelegationService(ctx.product.database).start(ctx.scope, "child", "Bounded child.")
         ctx.turn = await ctx.product.database.claim_next()
@@ -110,6 +115,7 @@ async def test_inference_uses_workspace_payer_and_preserves_shared_sender(infere
 
 async def test_payer_revocation_refuses_new_inference_before_dispatch(inference):
     ctx = inference
+    await creator_pays(ctx)
     await shared_bot(ctx)
     await demote(ctx.product)
     with pytest.raises((PermissionError, HTTPException)):
@@ -151,6 +157,7 @@ async def send_through_broker(ctx):
 @pytest.mark.parametrize("child", [False, True])
 async def test_connected_bot_broker_restores_only_sealed_credentials_and_keeps_payer(inference, child):
     ctx = inference
+    await creator_pays(ctx)
     member, _ = await shared_bot(ctx, connected=True)
     if child:
         await DelegationService(ctx.product.database).start(ctx.scope, "child", "Bounded child.")

@@ -1230,10 +1230,9 @@ async def test_a_teams_sender_signs_in_once_from_the_bots_link_and_is_then_that_
             return payer
 
         # Who pays for their messages is the administrator's setting, as for a message to the bot on the web: the
-        # bot's creator until it is set, then the sender or the creator. Either way the creator pays only while the
-        # gateway still takes their own sign-in: once it has refused to renew it, the sender pays.
-        assert await payer_of_bobs_next_message() is None
-        assert await payer_once_the_gateway_refused_the_creators_sign_in() == BOBS_ACCOUNT
+        # sender until it is set, then the sender or the creator. The creator pays only while the gateway still
+        # takes their own sign-in: once it has refused to renew it, the sender pays.
+        assert await payer_of_bobs_next_message() == BOBS_ACCOUNT
         await gateway_administrator(admin, gateway)
         for revision, (mode, payer) in enumerate((("message_sender", BOBS_ACCOUNT), ("session_creator", ACCOUNT))):
             chosen = await admin.put("/api/settings/admin/billing", json={"mode": mode, "revision": revision})
@@ -1412,6 +1411,8 @@ async def test_a_bots_own_slack_app_sends_the_sign_in_link_and_then_answers_that
             await db.execute(update(BotSlackInboxSchedule).values(next_attempt="2000"))
         assert "Send Moyai your message again" in await sign_in_from(bob, gateway, again, "bob") and await slack_message("") == [] and await turns() == [ACCOUNT] * 3
         assert await slack_message("UBOB0001") == [] and await turns() == [ACCOUNT] * 3 + [BOBS_ACCOUNT]  # Their next one is.
+        async with database.sessions() as db:  # Until an administrator chooses who pays, it is theirs to pay for as well.
+            assert await db.scalar(select(Turn.billing_payer_id).where(Turn.actor_id == BOBS_ACCOUNT)) == BOBS_ACCOUNT
         assert (await alice.post("/api/logout")).status_code == 200  # Signing out of Moyai ends it.
         async with database.sessions() as db:
             taken, sent = await db.scalar(select(SlackInbox.id).where(SlackInbox.status == "bot_admitted").order_by(SlackInbox.created_at)), len(slack_sdk.calls)
