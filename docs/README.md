@@ -5,6 +5,7 @@
 | Guide | Purpose |
 | --- | --- |
 | [Using Moyai](usage.md) | Chat, computer, files, Settings, connections and Slack |
+| [GitHub repository instructions](github-repository-instructions.md) | Load a selected repository’s AGENTS.md through GitHub MCP before the first model request |
 | [GitLab](gitlab.md) | Selected-project setup, native MR workflows, reviews and capability boundaries |
 | [Architecture](architecture.md) | Execution ownership, service roles and storage boundaries |
 | [Docker installation](../deploy/docker/README.md) | Versioned services and upgrades |

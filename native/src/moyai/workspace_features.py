@@ -9,12 +9,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from .models import WorkspaceFeature
 
-FeatureName = Literal["bots", "automations"]
+FeatureName = Literal["bots", "automations", "github_instructions"]
 
 
 class WorkspaceFeatures(BaseModel):
     bots: bool
     automations: bool
+    github_instructions: bool
 
 
 class WorkspaceFeatureEdit(BaseModel):
@@ -24,8 +25,9 @@ class WorkspaceFeatureEdit(BaseModel):
 
 
 async def workspace_features(db: AsyncSession) -> WorkspaceFeatures:
-    disabled = set(await db.scalars(select(WorkspaceFeature.name).where(WorkspaceFeature.enabled.is_(False))))
-    return WorkspaceFeatures(bots="bots" not in disabled, automations="automations" not in disabled)
+    saved = dict((await db.execute(select(WorkspaceFeature.name, WorkspaceFeature.enabled))).tuples().all())
+    return WorkspaceFeatures(bots=saved.get("bots", True), automations=saved.get("automations", True),
+                             github_instructions=saved.get("github_instructions", False))
 
 
 async def set_feature(db: AsyncSession, edit: WorkspaceFeatureEdit) -> WorkspaceFeatures:
@@ -36,10 +38,12 @@ async def set_feature(db: AsyncSession, edit: WorkspaceFeatureEdit) -> Workspace
 
 
 async def feature_enabled(db: AsyncSession, feature: FeatureName) -> bool:
-    return await db.scalar(select(WorkspaceFeature.enabled).where(WorkspaceFeature.name == feature)) is not False
+    saved = await db.scalar(select(WorkspaceFeature.enabled).where(WorkspaceFeature.name == feature))
+    return saved if saved is not None else feature != "github_instructions"
 
 
 async def require_feature(db: AsyncSession, feature: FeatureName) -> None:
     if not await feature_enabled(db, feature):
-        label = "Bots" if feature == "bots" else "Automations and schedules"
+        label = {"bots": "Bots", "automations": "Automations and schedules",
+                 "github_instructions": "GitHub repository instructions"}[feature]
         raise HTTPException(403, f"{label} are disabled for this workspace.")

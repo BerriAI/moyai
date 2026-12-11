@@ -247,6 +247,7 @@ class PreparedTurn:
     checkpoint_waiting: bool = False
     # Recorded by preparation, never inferred from worker settings during replay.
     execution: Literal["central", "lambda_guest"] = "central"
+    load_github_instructions: bool = False
     # The session's coding CLI; None runs the built-in agent.
     harness: Harness | None = None
 

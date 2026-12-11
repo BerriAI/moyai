@@ -97,6 +97,12 @@ export function connectionInput(values: FormValues, policy: ConnectionPolicy, or
       throw new Error("Changing the server URL requires a replacement bearer token or “Clear saved token”.")
     }
     nextPolicy = { ...policy, mcp: { url, transport: "streamable_http" } }
+    if (typeof values.github_repository === "string") {
+      const repository = values.github_repository.trim()
+      nextPolicy.github_instructions = repository && values.shared && values.read_only ? {
+        repository, tool: String(values.github_file_tool || "get_file_contents").trim(),
+      } : null
+    }
   }
   if (typeof values.use_proactively === "boolean") {
     nextPolicy = {
@@ -1174,9 +1180,13 @@ function ConnectionsPage({ user, kind, dotAttention = false }: { user: SettingsU
           {row.kind === kind && canManage(row) && <><Button variant="outline" size="sm" onClick={() => setEditor(row)}>Edit<span className="visually-hidden"> {row.name}</span></Button>{row.enabled && <Button variant="ghost" size="sm" onClick={() => setDisable(row)}>Disable<span className="visually-hidden"> {row.name}</span></Button>}</>}
         </div>
       </article>)}</div> : <Empty filtered={Boolean(search)} noun={mcpOnly ? "MCP connections" : "connections"} onClear={() => setSearch("")} />}
-      {editor && (editor === "new" || data.some(row => row.id === editor.id && canManage(row))) && <Editor title={editor === "new" ? mcpOnly ? "Add MCP connection" : "Connect LiteLLM Gateway" : "Edit connection"} description="Connect your own accounts. LiteLLM connects personal MCP tools and Skills Hub; model access stays managed by your workspace." initial={editor === "new" ? { name: "", kind, url: defaults.data?.url ?? "", credential: "", clear_credential: false, shared: false, read_only: true, enabled: true, gateway_skills: true, gateway_mcp: true, use_proactively: dotAttention } : { name: editor.name, kind: editor.kind, url: editor.policy.gateway?.url ?? editor.policy.mcp?.url ?? "", credential: "", clear_credential: false, shared: editor.shared, read_only: editor.read_only, enabled: editor.enabled, gateway_skills: editor.policy.gateway?.skills ?? true, gateway_mcp: editor.policy.gateway?.mcp ?? true, use_proactively: editor.policy.use_proactively ?? false }} fields={values => [
+      {editor && (editor === "new" || data.some(row => row.id === editor.id && canManage(row))) && <Editor title={editor === "new" ? mcpOnly ? "Add MCP connection" : "Connect LiteLLM Gateway" : "Edit connection"} description="Connect your own accounts. LiteLLM connects personal MCP tools and Skills Hub; model access stays managed by your workspace." initial={editor === "new" ? { name: "", kind, url: defaults.data?.url ?? "", credential: "", clear_credential: false, shared: false, read_only: true, enabled: true, gateway_skills: true, gateway_mcp: true, use_proactively: dotAttention } : { name: editor.name, kind: editor.kind, url: editor.policy.gateway?.url ?? editor.policy.mcp?.url ?? "", credential: "", clear_credential: false, github_repository: editor.policy.github_instructions?.repository ?? "", github_file_tool: editor.policy.github_instructions?.tool ?? "get_file_contents", shared: editor.shared, read_only: editor.read_only, enabled: editor.enabled, gateway_skills: editor.policy.gateway?.skills ?? true, gateway_mcp: editor.policy.gateway?.mcp ?? true, use_proactively: editor.policy.use_proactively ?? false }} fields={values => [
         { name: "name", label: "Account name", required: true, maxLength: 150 },
         ...(values.kind === "mcp" ? [{ name: "url", label: "Server URL", type: "url" as const, required: true, hint: "For example, https://gateway.example.com/mcp. Use a Streamable HTTP endpoint; OAuth and local stdio servers are not supported." }] : []),
+        ...(values.kind === "mcp" && values.shared && values.read_only && user.role === "admin" ? [
+          { name: "github_repository", label: "GitHub repository for AGENTS.md (optional)", hint: "Enter owner/repository for this connection. Enable loading in Admin settings to use its instructions." },
+          ...(values.github_repository ? [{ name: "github_file_tool", label: "GitHub file read tool", hint: "Use get_file_contents or its gateway-prefixed name." }] : []),
+        ] : []),
         ...(values.kind === "litellm" ? [
           { name: "url", label: "Gateway URL", type: "url" as const, required: true, hint: "For example, https://gateway.example.com or https://gateway.example.com/v1." },
           { name: "gateway_skills", label: "Connect Skills Hub", type: "checkbox" as const, hint: "Skills appear in the / picker. Instructions load when you invoke a skill." },
@@ -1281,6 +1291,7 @@ function SignInPage() {
 }
 
 const featureRows = [
+  { feature: "github_instructions", label: "Load GitHub repository instructions", description: "Read the selected repository’s root AGENTS.md through GitHub MCP before the first model request. Select one repository per task." },
   { feature: "bots", label: "Bots", description: "Let people create, share, and chat with bots." },
   { feature: "automations", label: "Automations and schedules", description: "Let people automate work and run it on a schedule." },
 ] as const

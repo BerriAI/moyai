@@ -4,6 +4,11 @@ from temporalio.exceptions import ApplicationError
 
 PREPARATION_BLOCKED_TYPE = "ProductPreparationBlocked"
 MESSAGES = {
+    "github_instructions_ambiguous": "Choose one GitHub repository connection for this task and retry.",
+    "github_instructions_unavailable": (
+        "Moyai could not load the root AGENTS.md before starting this task. Check that the file exists on "
+        "the selected repository’s default branch and the selected GitHub MCP connection permits the file read."
+    ),
     "guest_configuration_missing": (
         "This chat requires a protected Lambda agent. Configure the guest broker and its authenticated "
         "Temporal service before retrying. No central agent ran."

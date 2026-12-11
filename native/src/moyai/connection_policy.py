@@ -2,6 +2,7 @@
 
 from typing import Literal, assert_never
 
+from app.github import REPOSITORY
 from pydantic import BaseModel, ConfigDict, Field
 from pydantic.json_schema import SkipJsonSchema
 from pydantic_ai.tools import ToolDefinition
@@ -32,6 +33,12 @@ def approval_requirement(tool: ToolDefinition) -> ApprovalRequirement:
     return "connection"
 
 
+class GitHubInstructionSource(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    repository: str = Field(pattern="^" + REPOSITORY + "$", max_length=140)
+    tool: str = Field(default="get_file_contents", pattern=r"^(?:[A-Za-z0-9_-]+[-_])?get_file_contents$", max_length=128)
+
+
 class ConnectionPolicy(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -47,6 +54,7 @@ class ConnectionPolicy(BaseModel):
     # their watches and baselines on the revision chats see.
     attention_revisions: SkipJsonSchema[int] = Field(default=0, ge=0, exclude_if=lambda value: not value)
     product: dict[str, object] | None = None
+    github_instructions: GitHubInstructionSource | None = Field(default=None, exclude_if=lambda value: value is None)
     mcp: RemoteMCPConfig | None = None
     gateway_login: bool = Field(default=False, exclude_if=lambda value: not value)
     gateway: GatewayConfig | None = None

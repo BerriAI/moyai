@@ -140,6 +140,8 @@ class ConnectionInput(BaseModel):
 
     @model_validator(mode="after")
     def service_configuration(self) -> ConnectionInput:
+        if self.policy.github_instructions and not (self.kind == "mcp" and self.shared and self.read_only):
+            raise ValueError("A GitHub instruction source requires a shared, read-only MCP connection.")
         if self.policy.gateway_login:
             raise ValueError("This connection is managed by LiteLLM Gateway sign-in.")
         if self.policy.attention_revisions:
@@ -1112,6 +1114,9 @@ def create_app(runtime: Runtime, *, run_dispatcher: bool = True) -> FastAPI:
                 raise HTTPException(403, "Only administrators can change a shared connection.")
             if gateway_sign_in:
                 raise HTTPException(403, one_gateway)
+        if ("github_instructions" not in body.policy.model_fields_set and body.shared and body.read_only
+                and body.policy.mcp == previous.mcp and not body.clear_credential and not body.credential.get_secret_value()):
+            body.policy.github_instructions = previous.github_instructions
         if "use_proactively" not in body.policy.model_fields_set:
             body.policy.use_proactively = previous.use_proactively
             if (
