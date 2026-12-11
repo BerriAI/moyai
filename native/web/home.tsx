@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react"
 import { ArrowUpRight, Bug, Clock3, Code2, Globe, ListChecks, LockKeyhole, Search, Send } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { SkillComposer } from "./messages/skill-composer"
+import { ModelPicker } from "./messages/model-picker"
 import { GoalChip, goalCommandAction } from "./messages/goal"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { SpaceBackdrop } from "./space-backdrop"
@@ -149,7 +150,7 @@ export function Home({ models, defaultModel, harnesses = [], initiallyPrivate = 
             </div>
             <div className="send-actions">
               {harnesses.length > 0 && <Select value={harness ?? "moyai"} onValueChange={value => setHarness(harnesses.find(item => item === value) ?? null)}><SelectTrigger aria-label="Agent"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="moyai">Moyai</SelectItem>{harnesses.map(value => <SelectItem value={value} key={value}>{HARNESS_NAMES[value]}</SelectItem>)}</SelectContent></Select>}
-              <Select value={model} onValueChange={setModel}><SelectTrigger aria-label="Model"><SelectValue /></SelectTrigger><SelectContent>{models.map(value => <SelectItem value={value} key={value}>{value.replace(/^openai\//, "")}</SelectItem>)}</SelectContent></Select>
+              <ModelPicker models={models} value={model} onChange={setModel} compact />
               <Button type="submit" size="icon" aria-label="Send message" disabled={busy || pictures.uploading || pictures.hasErrors || !accountsReady || (!draft.trim() && (goalMode || !pictures.files.length))}><Send /></Button>
             </div>
           </div>
