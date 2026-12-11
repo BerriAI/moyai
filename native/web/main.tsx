@@ -10,7 +10,7 @@ import { SkillComposer } from "./messages/skill-composer"
 import { GoalChip, GoalEditor, GoalMessageLabel, GoalPanel, goalCommandAction, type Goal } from "./messages/goal"
 import { SkillMessage } from "./messages/skill-content"
 import { SkillMarkdown, SkillMarkdownProvider } from "./messages/skill-markdown"
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
+import { ModelPicker } from "./messages/model-picker"
 import "@/theme.css"
 import { ShareChat } from "./navigation/share-chat"
 import "./style.css"
@@ -102,13 +102,6 @@ const searchSessions: PaletteSearchAdapter = async (query, { signal, limit }) =>
 }
 function openSessionReference(session: SessionReference) {
   location.hash = sessionReferenceHash(session)
-}
-
-function Choice({ value, onChange, options, label }: { value: string; onChange: (value: string) => void; options: { value: string; label: string }[]; label: string }) {
-  return <Select value={value} onValueChange={onChange}>
-    <SelectTrigger aria-label={label}><SelectValue /></SelectTrigger>
-    <SelectContent>{options.map(option => <SelectItem key={option.value} value={option.value}>{option.label}</SelectItem>)}</SelectContent>
-  </Select>
 }
 
 function App() {
@@ -949,7 +942,7 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, for
               <AttachButton add={pictures.add} disabled={Boolean(editing) || busy || sendBlocked} compact />
               {!editing && goalMode && <GoalChip disabled={busy} replacing={Boolean(view.goal)} onRemove={() => { setGoalMode(false); setComposerFocus(value => value + 1) }} />}
               {(!session.chat_role || session.chat_role === "owner") && (session.active_turn || view.goal?.status === "active") && <Button type="button" variant="outline" aria-label="Stop task" onClick={() => void runConversationAction(() => stopSession({ path: { session_id: id } }))}><Square size={13} /><span className="composer-optional-label">Stop</span></Button>}
-              {!isBot && <Choice value={model} onChange={setModel} label="Model" options={me.models.map(item => ({ value: item, label: item }))} />}
+              {!isBot && <ModelPicker models={me.models} value={model} onChange={setModel} />}
             </div>
           </div>
           {!isBot && accountNotice && !skipAccounts && <p className="notice" role="status">{accountNotice}<Button type="button" variant="ghost" size="sm" onClick={() => setAccountNotice("")}>Continue</Button><a href="#settings/general">Preferences</a></p>}

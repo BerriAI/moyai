@@ -255,6 +255,7 @@ html[data-theme="light"] {
   box-sizing: border-box; min-height: 32px; padding: 6px 32px 6px 8px;
   font-size: .933333rem; line-height: 1.45; white-space: normal; overflow-wrap: anywhere;
 }
+[data-slot="select-item"][hidden] { display: none; }
 [data-slot="select-item"][data-highlighted] { background: var(--ui-secondary); color: var(--ui-foreground); }
 [data-slot="select-item"][data-state="checked"] { font-weight: 500; }
 [data-slot="select-error"] { display: block; margin-block-start: 4px; color: var(--settings-danger, var(--ui-danger)); font-size: .866667rem; }
