@@ -1208,35 +1208,42 @@ for(const [label,prompt] of [
 });
 
 for (const [screen, route] of [['home', ''], ['chat', '#' + sessionId]]) {
-  test(`${screen} model picker filters while typing without a search field`, async t => {
-    const models = ['test-model', 'vendor/alpha-mini', 'vendor/beta-mini'];
+  test(`${screen} model picker scrolls to a typed match and keeps the full list`, async t => {
+    const models = ['test-model', ...Array.from({length: 24}, (_, i) => `sample-${i}`),
+      'vendor/alpha-mini', 'vendor/mini-fast', 'vendor/mini-pro'];
     reset({status: 'idle', models});
     const page = await pageFor(t, route);
     const draft = page.getByRole('textbox', {name: 'Message Moyai'});
     const picker = page.getByRole('combobox', {name: 'Model', exact: true});
     const list = page.getByRole('listbox');
     const options = list.getByRole('option');
+    const focused = () => list.locator('[role="option"]:focus').innerText();
     await draft.fill('Keep my draft');
     await picker.press('Enter');
-    await page.keyboard.type('b');
-    await page.keyboard.press('Enter');
-    await list.waitFor({state: 'hidden'});
-    assert.equal(await picker.innerText(), models[2]);
-    await picker.click();
+    const viewport = list.locator('[data-slot="select-viewport"]');
+    assert.equal(await viewport.evaluate(el => el.scrollTop), 0);
     await page.keyboard.type('MiNi');
-    assert.deepEqual(await options.allTextContents(), models.slice(1));
+    assert.equal(await focused(), 'vendor/mini-fast');
+    assert.ok(await viewport.evaluate(el => {
+      const item = document.activeElement.getBoundingClientRect();
+      const view = el.getBoundingClientRect();
+      return el.scrollTop > 0 && item.top >= view.top - 1 && item.bottom <= view.bottom + 1;
+    }));
+    assert.deepEqual(await options.allTextContents(), models);
     assert.equal(await list.getByRole('textbox').count(), 0);
-    await page.keyboard.type('x');
-    await list.getByText('No models match “MiNix”').waitFor();
-    await page.keyboard.press('Backspace');
+    assert.equal(await list.locator('[role="option"][data-state="checked"]').innerText(), 'test-model');
+    await page.keyboard.type('z');
+    assert.equal(await focused(), 'vendor/mini-fast');
+    await page.keyboard.press('ArrowDown');
+    await list.locator('[role="option"]:focus').filter({hasText: 'vendor/mini-pro'}).waitFor();
     await page.keyboard.press('Enter');
     await list.waitFor({state: 'hidden'});
-    assert.equal(await picker.innerText(), models[1]);
+    assert.equal(await picker.innerText(), 'vendor/mini-pro');
     await picker.click();
-    assert.deepEqual(await options.allTextContents(), models);
-    await page.keyboard.type('beta');
+    await page.keyboard.type('pha');
+    assert.equal(await focused(), 'vendor/alpha-mini');
     await page.keyboard.press('Escape');
-    assert.equal(await picker.innerText(), models[1]);
+    assert.equal(await picker.innerText(), 'vendor/mini-pro');
     assert.equal(await draft.innerText(), 'Keep my draft');
   });
 }
