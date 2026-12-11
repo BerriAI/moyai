@@ -146,7 +146,7 @@ class BotTeams:
         if cached is None or cached[0] != app.credentials:
             saved = json.loads(self.database.security.unseal(app.credentials))
             cached = app.credentials, Teams(
-                app_id=app.app_id, app_password=saved["client_secret"], tenant_id=self.tenant(saved),
+                app_id=app.app_id, app_password=saved["client_secret"], tenant_id=self.tenant(saved) or "",
             )
             self.adapters[app.bot_id] = cached
         return cached[1]
@@ -167,10 +167,10 @@ class BotTeams:
             return self.view(actor, bot, await db.get(BotTeamsApp, bot.id))
 
     async def configure(self, actor: User, bot_id: str, body: BotTeamsConfigure | BotTeamsDisconnect) -> BotTeamsView:
+        tenant = self.tenant({"tenant_id": body.tenant_id}) if isinstance(body, BotTeamsConfigure) else None
         if isinstance(body, BotTeamsConfigure):
             if self.public_url() is None:
                 raise HTTPException(409, "Teams needs this deployment's public HTTPS URL, and Microsoft sign-in unless LiteLLM Gateway signs everyone in.")
-            tenant = self.tenant({"tenant_id": body.tenant_id})
             if not tenant:
                 raise HTTPException(422, "Give the directory (tenant) ID of the bot's Microsoft application.")
         try:

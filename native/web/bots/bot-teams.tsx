@@ -11,7 +11,7 @@ export function BotTeamsPage({ bot, onChanged, onAccessLost }: {
   bot: BotSummary; onChanged: () => void; onAccessLost: () => void
 }) {
   const read = useBotRead(`${bot.id}:teams`, async signal => (await getBotTeams({ path: { bot_id: bot.id }, signal })).data)
-  const empty = { app_id: "", client_secret: "", tenant_id: "" }
+  const empty: { app_id: string; client_secret: string; tenant_id?: string } = { app_id: "", client_secret: "" }
   const [draft, setDraft] = useState(empty), [confirming, setConfirming] = useState(false)
   const write = useBotWrite(() => { read.clear(); onAccessLost() })
   if (!read.data) return <ReadState error={read.error} retry={read.refresh} />
@@ -43,11 +43,11 @@ export function BotTeamsPage({ bot, onChanged, onAccessLost }: {
     {!teams.can_configure ? <p className="bot-hint">Only this bot’s creator can connect its Teams application.</p>
       : teams.setup_available && bot.state !== "archived" && <form onSubmit={event => {
         event.preventDefault()
-        void write.run(() => configureBotTeams({ path, body: { revision: teams.revision, ...draft, tenant_id: draft.tenant_id || null } }), changed)
+        void write.run(() => configureBotTeams({ path, body: { revision: teams.revision, ...draft } }), changed)
       }}>
         <div className="bot-form-fields">
           <label>Application (client) ID<Input required minLength={36} maxLength={36} autoComplete="off" value={draft.app_id} onChange={e => setDraft({ ...draft, app_id: e.target.value.trim().toLowerCase() })} placeholder="00000000-0000-0000-0000-000000000000" /></label>
-          {!teams.tenant_id && <label>Directory (tenant) ID<Input required minLength={36} maxLength={36} autoComplete="off" value={draft.tenant_id} onChange={e => setDraft({ ...draft, tenant_id: e.target.value.trim().toLowerCase() })} placeholder="00000000-0000-0000-0000-000000000000" /></label>}
+          {!teams.tenant_id && <label>Directory (tenant) ID<Input required minLength={36} maxLength={36} autoComplete="off" value={draft.tenant_id ?? ""} onChange={e => setDraft({ ...draft, tenant_id: e.target.value.trim().toLowerCase() })} placeholder="00000000-0000-0000-0000-000000000000" /></label>}
           <label>Client secret<Input required maxLength={400} type="password" autoComplete="new-password" value={draft.client_secret} onChange={e => setDraft({ ...draft, client_secret: e.target.value })} /></label>
         </div>
         <p className="bot-hint">The secret is encrypted and is never displayed again.</p>
