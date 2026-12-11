@@ -362,11 +362,11 @@ class Database:
         self, actor: User, body: NewSession, *, db: AsyncSession | None = None,
     ) -> Session:
         model = body.model or self.settings.default_model
-        if not await self.model_allowed(actor.id, model, db=db):
-            raise HTTPException(422, "Choose an enabled model.")
-        if body.harness and self.settings.sandbox_provider != "modal":
-            raise HTTPException(422, "Coding CLIs need a Modal computer.")
         async with self._admission_session(db) as transaction:
+            if not await self.model_allowed(actor.id, model, db=transaction):
+                raise HTTPException(422, "Choose an enabled model.")
+            if body.harness and self.settings.sandbox_provider != "modal":
+                raise HTTPException(422, "Coding CLIs need a Modal computer.")
             grant = await self._actor_product_grant(transaction, actor)
             if grant is not None:
                 principal = await self._identity().authorize_admission(transaction, grant)
