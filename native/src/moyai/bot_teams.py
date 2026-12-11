@@ -48,6 +48,7 @@ PART_BYTES = 24_000  # AgentChat's limit for one Teams text reply.
 KEPT = timedelta(days=30)  # Long enough to recognize a redelivery and to answer a waiting task.
 UNSHARED = "You don't have access to this bot. Ask its creator to share it with you in Moyai."
 SAVED = TypeAdapter(Message)
+DIRECTORY_ID = r"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"
 
 
 class BotTeamsApp(Base):
@@ -81,8 +82,9 @@ class BotTeamsMessage(Base):
 class BotTeamsConfigure(BotInput):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, hide_input_in_errors=True)
     revision: int = Field(ge=1)
-    app_id: str = Field(pattern=r"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
+    app_id: str = Field(pattern=DIRECTORY_ID)
     client_secret: SecretStr = Field(min_length=1, max_length=400)
+    tenant_id: str | None = Field(None, pattern=DIRECTORY_ID)
 
 
 class BotTeamsDisconnect(BotInput):
@@ -96,6 +98,7 @@ class BotTeamsView(BotOutput):
     setup_available: bool
     app_id: str | None
     tenant_id: str | None
+    app_tenant_id: str | None
     messaging_url: str | None
 
 
@@ -128,17 +131,22 @@ class BotTeams:
         value = self.database.settings.public_url
         parsed = urlsplit(value)
         usable = parsed.scheme == "https" and parsed.netloc and not (parsed.username or parsed.query or parsed.fragment)
-        # A sender is recognized by the Microsoft sign-in this deployment already trusts.
-        return value if usable and self.settings.entra_enabled() else None
+        # A sender is recognized by the sign-in this deployment trusts: from the bot's link where LiteLLM Gateway
+        # signs everyone in, else by Microsoft's.
+        return value if usable and (self.settings.gateway_only() or self.settings.entra_enabled()) else None
+
+    def tenant(self, saved: dict[str, Any]) -> str | None:
+        """The Microsoft tenant of a bot's application: the one this deployment names, else the one given with it."""
+        return self.settings.entra_tenant_id.lower() or saved.get("tenant_id")
 
     def adapter(self, app: BotTeamsApp) -> Teams:
         from agentchat.channels.teams import Teams
 
         cached = self.adapters.get(app.bot_id)
         if cached is None or cached[0] != app.credentials:
-            secret = json.loads(self.database.security.unseal(app.credentials))["client_secret"]
+            saved = json.loads(self.database.security.unseal(app.credentials))
             cached = app.credentials, Teams(
-                app_id=app.app_id, app_password=secret, tenant_id=self.settings.entra_tenant_id.lower(),
+                app_id=app.app_id, app_password=saved["client_secret"], tenant_id=self.tenant(saved) or "",
             )
             self.adapters[app.bot_id] = cached
         return cached[1]
@@ -148,7 +156,8 @@ class BotTeams:
         return BotTeamsView(
             bot_id=bot.id, revision=bot.revision, can_configure=actor.id == bot.owner_id,
             setup_available=url is not None, app_id=app.app_id if app else None,
-            tenant_id=self.settings.entra_tenant_id.lower() if url else None,
+            tenant_id=self.tenant({}) if url else None,
+            app_tenant_id=self.tenant(json.loads(self.database.security.unseal(app.credentials))) if app else None,
             messaging_url=origin(url) + app_path(url, f"/hooks/bots/{bot.id}/teams") if url else None,
         )
 
@@ -158,8 +167,12 @@ class BotTeams:
             return self.view(actor, bot, await db.get(BotTeamsApp, bot.id))
 
     async def configure(self, actor: User, bot_id: str, body: BotTeamsConfigure | BotTeamsDisconnect) -> BotTeamsView:
-        if isinstance(body, BotTeamsConfigure) and self.public_url() is None:
-            raise HTTPException(409, "Teams needs this deployment's public HTTPS URL and Microsoft sign-in.")
+        tenant = self.tenant({"tenant_id": body.tenant_id}) if isinstance(body, BotTeamsConfigure) else None
+        if isinstance(body, BotTeamsConfigure):
+            if self.public_url() is None:
+                raise HTTPException(409, "Teams needs this deployment's public HTTPS URL, and Microsoft sign-in unless LiteLLM Gateway signs everyone in.")
+            if not tenant:
+                raise HTTPException(422, "Give the directory (tenant) ID of the bot's Microsoft application.")
         try:
             async with self.database.sessions.begin() as db:
                 bot = await self.database.bots.require(db, actor, bot_id, "configure", lock=True)
@@ -174,7 +187,7 @@ class BotTeams:
                 app = None
                 if isinstance(body, BotTeamsConfigure):
                     app = BotTeamsApp(bot_id=bot.id, app_id=body.app_id, credentials=self.database.security.seal({
-                        "client_secret": body.client_secret.get_secret_value(),
+                        "client_secret": body.client_secret.get_secret_value(), "tenant_id": tenant,  # Kept if the setting goes.
                     }))
                     db.add(app)
                 self.database.bots._change(
@@ -246,7 +259,7 @@ class BotTeams:
         return SAVED.validate_json(self.database.security.unseal(row.payload))
 
     def sender_id(self, message: Message) -> str:
-        return f"teams:{self.settings.entra_tenant_id}:{message.metadata.get('sender_object_id')}".lower()
+        return f"teams:{message.metadata.get('tenant_id')}:{message.metadata.get('sender_object_id')}".lower()
 
     async def gateway_sender(self, row: BotTeamsMessage, message: Message) -> str | None:
         """The gateway account this sender signed in as from the bot's link.
@@ -269,13 +282,15 @@ class BotTeams:
         # Everyone in a group chat or channel reads the bot's reply, so the link goes to a personal chat only.
         activity: Any = message.metadata["continuation_activity"]
         told = "Sign in with LiteLLM Gateway first: message me in a personal chat for the link. Sign in within ten minutes and I answer this."
+        key: list[Any] = [row.id, "sign-in"]
         if activity["conversation"].get("conversationType") == "personal":
             link = chat_link(self.database, sender_id, audit)
             told = (
                 f"[Sign in with LiteLLM Gateway]({link}) to use this bot from Teams. Open the link within ten minutes; "
                 "it works once. I then answer what you sent."
             )
-        notice = self.database.security.object_id(json.dumps([row.id, "sign-in"]).encode())
+            key.append(audit)  # A message read again after its link ended, as below, is told the link that works.
+        notice = self.database.security.object_id(json.dumps(key).encode())
         async with self.database.sessions.begin() as db:
             if not late and await db.get(BotTeamsMessage, notice) is None:
                 db.add(BotTeamsMessage(
@@ -284,8 +299,9 @@ class BotTeams:
             await db.execute(update(BotTeamsMessage).where(BotTeamsMessage.id == row.id, BotTeamsMessage.status == "received").values(
                 {"status": "failed"} if late else {"status": "held", "next_attempt": until},
             ))
-        # The link works only while the sender's latest audit row is the one it was made after. A sign-in that moved
-        # the row while this message was being read found nothing of it held, so the message is brought back here.
+        # The link works only while the sender's latest audit row is the one it was made after. A sign-in or sign-out
+        # that moved the row while this message was being read found nothing of it held, and the link just told is
+        # dead. So the message is brought back here and read again: taken up, or told a link that works.
         async with self.database.sessions() as db:
             moved = audit != await db.scalar(latest, {"id": sender_id})
         if moved:

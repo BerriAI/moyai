@@ -8916,6 +8916,18 @@
             "minimum": 1.0,
             "title": "Revision",
             "type": "integer"
+          },
+          "tenant_id": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tenant Id"
           }
         },
         "required": [
@@ -8970,6 +8982,17 @@
             ],
             "title": "App Id"
           },
+          "app_tenant_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "App Tenant Id"
+          },
           "bot_id": {
             "title": "Bot Id",
             "type": "string"
@@ -9016,6 +9039,7 @@
           "setup_available",
           "app_id",
           "tenant_id",
+          "app_tenant_id",
           "messaging_url"
         ],
         "title": "BotTeamsView",

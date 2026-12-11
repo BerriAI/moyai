@@ -229,14 +229,15 @@ async function open(t, route = "bots/bot-one/general", width = 1440, theme = "da
       return json({ ...state.models, bot_id: state.bot.id, revision: state.bot.revision });
     }
     if (url.pathname.includes("/teams")) {
+      const named = state.teamsTenantUnnamed ? null : "22222222-2222-2222-2222-222222222222";
       if (method !== "GET") {
         const edit = request.request().postDataJSON();
         state.writes.push(edit);
-        state.teamsApp = url.pathname.endsWith("/disconnect") ? null : edit.app_id;
+        state.teamsApp = url.pathname.endsWith("/disconnect") ? null : { ...edit, tenant_id: named ?? edit.tenant_id };
         state.bot.revision += 1;
       }
       return json({ bot_id: state.bot.id, revision: state.bot.revision, can_configure: state.bot.owner_id === "viewer",
-        setup_available: true, app_id: state.teamsApp ?? null, tenant_id: "22222222-2222-2222-2222-222222222222",
+        setup_available: true, app_id: state.teamsApp?.app_id ?? null, tenant_id: named, app_tenant_id: state.teamsApp?.tenant_id ?? null,
         messaging_url: "https://moyai.example.test/hooks/bots/bot-one/teams" });
     }
     if (url.pathname.includes("/slack")) {
@@ -1009,7 +1010,7 @@ for (const [width, theme] of [[1440, "dark"], [320, "light"]]) test(`Teams conne
   await page.getByLabel("Application (client) ID").fill(app.toUpperCase());
   await page.getByLabel("Client secret").fill("synthetic");
   await page.getByRole("button", { name: "Connect Teams", exact: true }).click();
-  await page.getByText(`Application ${app}`).waitFor();
+  await page.getByText(`Application ${app} in tenant 22222222-2222-2222-2222-222222222222`).waitFor();
   assert.deepEqual(state.writes, [{ revision: 1, app_id: app, client_secret: "synthetic" }]);
   assert.equal(await page.getByLabel("Client secret").inputValue(), "");
   // A plain browser download: the server names the file and sends the zip.
@@ -1024,6 +1025,24 @@ for (const [width, theme] of [[1440, "dark"], [320, "light"]]) test(`Teams conne
   await page.getByRole("dialog", { name: "Disconnect Teams" }).getByRole("button", { name: "Disconnect", exact: true }).click();
   await page.getByRole("button", { name: "Connect Teams", exact: true }).waitFor();
   assert.deepEqual(state.writes[1], { revision: 2 });
+});
+
+test("Teams asks for the tenant of the bot's application where the installation names none", async t => {
+  const { page, state } = await open(t, "bots/bot-one/teams");
+  const app = "11111111-1111-1111-1111-111111111111", tenant = "abcdef33-3333-3333-3333-333333333333";
+  await page.getByLabel("Application (client) ID").waitFor();
+  assert.equal(await page.getByLabel("Directory (tenant) ID").count(), 0);
+  state.teamsTenantUnnamed = true;
+  await page.reload();
+  await page.getByLabel("Application (client) ID").fill(app);
+  await page.getByLabel("Client secret").fill("synthetic");
+  const connect = page.getByRole("button", { name: "Connect Teams", exact: true });
+  assert.equal(await connect.isDisabled(), true);
+  await page.getByLabel("Directory (tenant) ID").fill(tenant.toUpperCase());
+  await connect.click();
+  await page.getByText(`Application ${app} in tenant ${tenant}`).waitFor();
+  assert.deepEqual(state.writes, [{ revision: 1, app_id: app, client_secret: "synthetic", tenant_id: tenant }]);
+  assert.equal(await page.getByLabel("Directory (tenant) ID").inputValue(), "");
 });
 
 test("Slack disconnect explains local removal and requires the explicit action", async t => {

@@ -4963,6 +4963,10 @@ export type BotTeamsConfigure = {
      * Revision
      */
     revision: number;
+    /**
+     * Tenant Id
+     */
+    tenant_id?: string | null;
 };
 
 /**
@@ -4993,6 +4997,10 @@ export type BotTeamsView = {
      * App Id
      */
     app_id: string | null;
+    /**
+     * App Tenant Id
+     */
+    app_tenant_id: string | null;
     /**
      * Bot Id
      */
@@ -15320,6 +15328,10 @@ export type BotTeamsConfigureWritable = {
      * Revision
      */
     revision: number;
+    /**
+     * Tenant Id
+     */
+    tenant_id?: string | null;
 };
 
 /**

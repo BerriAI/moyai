@@ -19,18 +19,27 @@ do in web chat. Files, cards and streamed progress are not supported yet.
 
 ## Setup
 
-Teams needs Microsoft sign-in (`ENTRA_TENANT_ID`, `ENTRA_CLIENT_ID`,
-`ENTRA_CLIENT_SECRET`) and a public HTTPS `MOYAI_PUBLIC_URL`. With
-`MOYAI_GATEWAY_LOGIN=true` nobody signs in with Microsoft, but the three values
-are still needed: they name the Microsoft tenant whose people the bot answers.
+Teams needs a public HTTPS `MOYAI_PUBLIC_URL`. Where LiteLLM Gateway signs
+everyone in (`MOYAI_GATEWAY_LOGIN=true` without Cloudflare Access sign-in) it
+needs nothing else: people sign in with the gateway from the bot's link. Any
+other way of signing in also needs Microsoft sign-in (`ENTRA_TENANT_ID`,
+`ENTRA_CLIENT_ID`, `ENTRA_CLIENT_SECRET`).
 The bot's creator then opens **Microsoft Teams** in the bot's settings and:
 
-1. Creates a single-tenant Azure Bot in the same Microsoft tenant, sets its
-   messaging endpoint to the address shown, and turns on the Teams channel.
-2. Saves the application (client) ID and a client secret. Moyai stores the
+1. Creates a single-tenant Azure Bot, sets its messaging endpoint to the address
+   shown, and turns on the Teams channel. Where the deployment sets
+   `ENTRA_TENANT_ID`, every bot is created in that tenant.
+2. Saves the application (client) ID and a client secret and, where the
+   deployment sets no `ENTRA_TENANT_ID`, the directory (tenant) ID Azure shows
+   beside them: a single-tenant bot cannot reply without it. Moyai stores the
    secret encrypted and never shows it again.
 3. Downloads the Teams app package and uploads it in Teams, then adds it to
    each team or chat where people should be able to @mention it.
+
+An installation that signs everyone in with LiteLLM Gateway and set the three
+`ENTRA_*` values for Teams can remove them. A bot connected on this release
+keeps its tenant. One connected on an earlier release saved none: its creator
+saves its application again, with the tenant ID.
 
 ## Who the bot answers
 
