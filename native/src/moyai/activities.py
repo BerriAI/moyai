@@ -66,6 +66,9 @@ async def _prepare_turn(turn_id: str, recover_workspace: bool) -> PreparedTurn:
             return prepared
         if generated_goal is None:
             prepared.prompt = await runtime.skill_invocations.expand(prepared.prompt, prepared.scope)
+            if prepared.load_github_instructions:
+                from .repository_instructions import with_repository_instructions
+                prepared.prompt = await with_repository_instructions(runtime, prepared.scope, prepared.prompt)
         else:
             from .skill_invocations import has_invocations
             # Peer assignments cannot select skills on the human's behalf.

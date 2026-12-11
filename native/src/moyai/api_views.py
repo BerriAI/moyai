@@ -20,6 +20,7 @@ from .bot_contracts import BotConversation, BotDefinition
 from .bot_creation_proposals import TOOL_NAME as BOT_CREATION_TOOL
 from .bot_creation_proposals import definition as bot_definition
 from .connection_attention_models import ConnectionAttentionView
+from .connection_policy import GitHubInstructionSource
 from .contracts import Harness
 from .gateway_config import GatewayConfig, GatewayDiscovery
 from .mcp_remote import RemoteMCPConfig
@@ -585,6 +586,7 @@ class EffectResolveResult(ApiView):
 
 
 class ConnectionPolicyView(ApiView):
+    github_instructions: GitHubInstructionSource | MISSING = absent()
     gateway_login: bool | MISSING = absent()
     allowed_tools: list[str] | None = None
     require_approval: bool = True

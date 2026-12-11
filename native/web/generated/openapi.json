@@ -10839,6 +10839,16 @@
             "title": "Gateway Login",
             "type": "boolean"
           },
+          "github_instructions": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GitHubInstructionSource"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "mcp": {
             "anyOf": [
               {
@@ -10938,6 +10948,9 @@
           "gateway_login": {
             "title": "Gateway Login",
             "type": "boolean"
+          },
+          "github_instructions": {
+            "$ref": "#/components/schemas/GitHubInstructionSource"
           },
           "mcp": {
             "anyOf": [
@@ -13375,6 +13388,29 @@
           "repositories"
         ],
         "title": "GitHubConnectionRefresh",
+        "type": "object"
+      },
+      "GitHubInstructionSource": {
+        "additionalProperties": false,
+        "properties": {
+          "repository": {
+            "maxLength": 140,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$",
+            "title": "Repository",
+            "type": "string"
+          },
+          "tool": {
+            "default": "get_file_contents",
+            "maxLength": 128,
+            "pattern": "^(?:[A-Za-z0-9_-]+[-_])?get_file_contents$",
+            "title": "Tool",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repository"
+        ],
+        "title": "GitHubInstructionSource",
         "type": "object"
       },
       "GitHubRepositoryChoices": {
@@ -26596,7 +26632,8 @@
           "feature": {
             "enum": [
               "bots",
-              "automations"
+              "automations",
+              "github_instructions"
             ],
             "title": "Feature",
             "type": "string"
@@ -26618,11 +26655,16 @@
           "bots": {
             "title": "Bots",
             "type": "boolean"
+          },
+          "github_instructions": {
+            "title": "Github Instructions",
+            "type": "boolean"
           }
         },
         "required": [
           "bots",
-          "automations"
+          "automations",
+          "github_instructions"
         ],
         "title": "WorkspaceFeatures",
         "type": "object"

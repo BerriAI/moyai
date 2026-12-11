@@ -581,6 +581,7 @@ class TurnAdmission:
                 deferred_results=json.loads(self.database.security.unseal(turn.deferred_results))
                 if turn.deferred_results else None,
                 harness=session.harness,
+                load_github_instructions=features.github_instructions,
             )
             turn.preparation = self.database.security.seal(TypeAdapter(PreparedTurn).dump_json(prepared))
             from .performance import evidence

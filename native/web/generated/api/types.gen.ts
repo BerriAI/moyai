@@ -6015,6 +6015,7 @@ export type ConnectionPolicy = {
      * Gateway Login
      */
     gateway_login?: boolean;
+    github_instructions?: GitHubInstructionSource | null;
     mcp?: RemoteMcpConfigInput | null;
     /**
      * Oauth
@@ -6058,6 +6059,7 @@ export type ConnectionPolicyView = {
      * Gateway Login
      */
     gateway_login?: boolean;
+    github_instructions?: GitHubInstructionSource;
     mcp: RemoteMcpConfigOutput | null;
     /**
      * Oauth
@@ -7508,6 +7510,20 @@ export type GitHubConnectionRefresh = {
      * Repositories
      */
     repositories: Array<GitHubRepositoryOption>;
+};
+
+/**
+ * GitHubInstructionSource
+ */
+export type GitHubInstructionSource = {
+    /**
+     * Repository
+     */
+    repository: string;
+    /**
+     * Tool
+     */
+    tool?: string;
 };
 
 /**
@@ -14968,7 +14984,7 @@ export type WorkspaceFeatureEdit = {
     /**
      * Feature
      */
-    feature: 'bots' | 'automations';
+    feature: 'bots' | 'automations' | 'github_instructions';
 };
 
 /**
@@ -14983,6 +14999,10 @@ export type WorkspaceFeatures = {
      * Bots
      */
     bots: boolean;
+    /**
+     * Github Instructions
+     */
+    github_instructions: boolean;
 };
 
 /**
