@@ -105,6 +105,10 @@ spec:
               - key: moyai.ai/role
                 operator: In
                 values: [api, broker, coordinator, worker]
+            {{- else if .Values.application.highAvailability.workerPool.enabled }}
+            matchLabels: {app.kubernetes.io/instance: {{ .Release.Name | quote }}}
+            matchExpressions:
+              - {key: app.kubernetes.io/component, operator: In, values: [moyai-ha, moyai-worker]}
             {{- else }}
             matchLabels: {{ include "moyai.applicationSelector" . }}
             {{- end }}

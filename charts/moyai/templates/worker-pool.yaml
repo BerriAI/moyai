@@ -1,0 +1,87 @@
+{{- $pool := .Values.application.highAvailability.workerPool -}}
+{{- $scaling := $pool.autoscaling -}}
+{{- if and $pool.enabled (ne .Values.application.mode "highAvailability") }}{{ fail "workerPool.enabled requires application.mode=highAvailability" }}{{ end -}}
+{{- if and $scaling.enabled (not $pool.enabled) }}{{ fail "workerPool.autoscaling requires workerPool.enabled" }}{{ end -}}
+{{- if $pool.enabled -}}
+{{- $name := printf "%s-worker" (include "moyai.name" .) -}}
+{{- $selector := dict "app.kubernetes.io/instance" .Release.Name "app.kubernetes.io/component" "moyai-worker" -}}
+{{- $labels := include "moyai.extraLabels" (dict "root" . "workload" "application") | fromJson -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  {{- with $labels }}
+  labels: {{ . | toJson }}
+  {{- end }}
+spec:
+  {{- if not $scaling.enabled }}
+  replicas: {{ $pool.replicas }}
+  {{- end }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: {maxUnavailable: 0, maxSurge: 1}
+  selector:
+    matchLabels: {{ $selector | toJson }}
+  template:
+    metadata:
+      labels: {{ mergeOverwrite $labels $selector | toJson }}
+      annotations:
+        checksum/config: {{ include "moyai.consumerConfig" (dict "root" . "consumer" "application") | sha256sum }}
+    spec:
+      {{- include "moyai.applicationPodSettings" . | nindent 6 }}
+      {{- include "moyai.replicaSpread" ($selector | toJson) | nindent 6 }}
+      initContainers:
+        {{- include "moyai.permissionsInit" . | nindent 8 }}
+        {{- include "moyai.prepareReplica" . | nindent 8 }}
+      containers:
+        {{- include "moyai.roleContainer" (dict "root" . "role" "worker" "port" 8790 "separate" true) | nindent 8 }}
+      volumes:
+        {{- include "moyai.applicationVolumes" (dict "root" .) | nindent 8 }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $name }}
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels: {{ $selector | toJson }}
+{{- if $scaling.enabled }}
+{{- if lt (int $scaling.maxReplicas) (int $pool.replicas) }}{{ fail "workerPool.autoscaling.maxReplicas must be at least workerPool.replicas" }}{{ end }}
+{{- $tls := and (not .Values.temporal.bundled) .Values.temporal.tls }}
+{{- if and $tls (not $scaling.authenticationRef) }}{{ fail "Temporal TLS requires a workerPool.autoscaling.authenticationRef with KEDA Temporal credentials" }}{{ end }}
+{{- $endpoint := .Values.temporal.address }}
+{{- if .Values.temporal.bundled }}{{ $endpoint = printf "%s-temporal.%s.svc:7233" (include "moyai.name" .) .Release.Namespace }}{{ end }}
+---
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: {{ $name }}
+spec:
+  scaleTargetRef: {name: {{ $name }}, envSourceContainerName: worker}
+  minReplicaCount: {{ $pool.replicas }}
+  maxReplicaCount: {{ $scaling.maxReplicas }}
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        scaleDown:
+          stabilizationWindowSeconds: 300
+          policies: [{type: Pods, value: 1, periodSeconds: 60}]
+  triggers:
+    {{- range $suffix := list "" "-control" "-model" "-tools" }}
+    - type: temporal
+      metadata:
+        endpoint: {{ $endpoint | quote }}
+        namespace: {{ $.Values.temporal.namespace | quote }}
+        taskQueue: {{ printf "%s-native-v1%s" $.Values.installationId $suffix | quote }}
+        queueTypes: {{ ternary "workflow,activity" "activity" (eq $suffix "") | quote }}
+        enableTLS: {{ $tls | quote }}
+        targetQueueSize: {{ $scaling.targetQueueSize | quote }}
+        workerDeploymentNameFromEnv: MOYAI_WORKER_DEPLOYMENT
+        workerDeploymentBuildIdFromEnv: MOYAI_WORKER_BUILD_ID
+      {{- with $scaling.authenticationRef }}
+      authenticationRef: {name: {{ . | quote }}}
+      {{- end }}
+    {{- end }}
+{{- end }}
+{{- end }}

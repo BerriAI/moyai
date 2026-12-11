@@ -49,7 +49,7 @@ def close_ingress(*_args: object) -> None:
     MARKER.unlink(missing_ok=True)
 
 
-def serve(role: str) -> None:
+def serve(role: str, *, separate_worker: bool = False) -> None:
     from moyai.deployment_config import InstallationError
     from moyai.installation_context import load_entrypoint_config
     from moyai.product_start import start_product
@@ -59,13 +59,14 @@ def serve(role: str) -> None:
         config = load_entrypoint_config(dict(os.environ), operation="serve", role=role)
         if config.installation is None:
             raise InstallationError("Use the initialized split installation and its exact image revision.")
-        wait_for(DEPENDENCIES[role])
+        if not separate_worker:
+            wait_for(DEPENDENCIES[role])
         start_product(config, host="0.0.0.0", port=PORTS[role])
     finally:
         close_ingress()
 
 
-async def join_replica() -> None:
+async def join_replica(local_roles: tuple[str, ...] = tuple(PORTS)) -> None:
     """Maintain this pod's ingress marker using a read-only check of shared admission."""
     import psycopg
     from psycopg import sql
@@ -93,7 +94,7 @@ async def join_replica() -> None:
                     async with asyncio.timeout(5):
                         result = await connection.execute(query)
                         admitted = await result.fetchone() == (False,)
-                    if admitted and all(healthy(role) for role in PORTS):
+                    if admitted and all(healthy(role) for role in local_roles):
                         if not MARKER.exists():
                             ingress(environment, ready=True)
                     else:
@@ -104,7 +105,7 @@ async def join_replica() -> None:
             await asyncio.sleep(5)
 
 
-def activate(*, replica: bool = False) -> None:
+def activate(*, replica: bool = False, separate_worker: bool = False) -> None:
     def stop(*_args: object) -> None:
         close_ingress()
         raise SystemExit(0)
@@ -116,7 +117,8 @@ def activate(*, replica: bool = False) -> None:
         # Checking the public Service here could select another broker, or
         # deadlock a cold start when every endpoint is waiting for admission.
         try:
-            asyncio.run(join_replica())
+            local_roles = tuple(role for role in PORTS if not (separate_worker and role == "worker"))
+            asyncio.run(join_replica(local_roles))
         finally:
             close_ingress()
         return
@@ -133,6 +135,9 @@ def activate(*, replica: bool = False) -> None:
 
 def main() -> None:
     command, *arguments = sys.argv[1:]
+    separate_worker = arguments == ["--separate-worker"] and command in {"worker", "join-replica"}
+    if separate_worker:
+        arguments = []
     if command in {"prepare-replica", "join-replica"} and not arguments:
         from .deployment_config import InstallationError
         try:
@@ -140,13 +145,13 @@ def main() -> None:
                 from .kubernetes_fleet import prepare
                 prepare(Path("/installation/installation.json"), replica=True)
             else:
-                activate(replica=True)
+                activate(replica=True, separate_worker=separate_worker)
         except InstallationError as error:
             raise SystemExit(str(error)) from None
         except Exception as error:  # noqa: BLE001 - settings and driver errors may contain credentials
             raise SystemExit(f"{type(error).__name__}: {command} failed.") from None
     elif command in PORTS and not arguments:
-        serve(command)
+        serve(command, separate_worker=separate_worker)
     elif command == "activate" and not arguments:
         activate()
     elif command == "probe" and len(arguments) == 1 and arguments[0] in PORTS:

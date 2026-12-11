@@ -18,6 +18,16 @@ application:
     replicas: 2
     # Existing Secret with the activated installation.json for this exact image.
     installationSecret: ""
+    workerPool:
+      enabled: false
+      # Fixed worker count, or the minimum when autoscaling is enabled.
+      replicas: 2
+      autoscaling:
+        enabled: false
+        maxReplicas: 10
+        targetQueueSize: 5
+        # Existing namespaced KEDA TriggerAuthentication for the product Temporal service.
+        authenticationRef: ""
   fleetIngress: ""
   # Fresh dependency staging, or an already-drained maintenance window.
   suspended: false

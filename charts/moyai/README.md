@@ -11,6 +11,7 @@ For Lambda session computers, see
 
 The default `singlePod` deployment keeps one writable installation receipt. For
 replicas on separate nodes and zones, see [high availability](docs/high-availability.md).
+HA installations can also [scale workers independently](docs/high-availability.md#scale-workers-independently) using a fixed pool or KEDA.
 Bundled PostgreSQL/Temporal are persistent development dependencies. Use external
 services when availability requirements exceed this layout, or replicate bundled
 Temporal on remote PostgreSQL with `temporal.replicas`. No Terraform, cloud
