@@ -1,5 +1,5 @@
-{{- $pool := .Values.application.highAvailability.workerPool -}}
-{{- $scaling := $pool.autoscaling -}}
+{{- $pool := .Values.application.highAvailability.workerPool | default dict -}}
+{{- $scaling := $pool.autoscaling | default dict -}}
 {{- if and $pool.enabled (ne .Values.application.mode "highAvailability") }}{{ fail "workerPool.enabled requires application.mode=highAvailability" }}{{ end -}}
 {{- if and $scaling.enabled (not $pool.enabled) }}{{ fail "workerPool.autoscaling requires workerPool.enabled" }}{{ end -}}
 {{- if $pool.enabled -}}

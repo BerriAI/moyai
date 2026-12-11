@@ -1,5 +1,6 @@
 {{- if ne .Values.application.mode "externalFleets" -}}
 {{- $ha := eq .Values.application.mode "highAvailability" -}}
+{{- $workerPool := .Values.application.highAvailability.workerPool | default dict -}}
 {{- $name := include "moyai.name" . -}}
 {{- $labels := include "moyai.extraLabels" (dict "root" . "workload" "application") | fromJson -}}
 apiVersion: apps/v1
@@ -48,12 +49,12 @@ spec:
         {{- end }}
       containers:
         {{- $roles := dict "api" 8787 "coordinator" 8788 "broker" 8789 }}
-        {{- if not .Values.application.highAvailability.workerPool.enabled }}{{ $_ := set $roles "worker" 8790 }}{{ end }}
+        {{- if not $workerPool.enabled }}{{ $_ := set $roles "worker" 8790 }}{{ end }}
         {{- range $role, $port := $roles }}
         {{- include "moyai.roleContainer" (dict "root" $ "role" $role "port" $port) | nindent 8 }}
         {{- end }}
         - name: activation
-          command: [/app/.venv/bin/python, -m, moyai.kubernetes_runtime, {{ ternary "join-replica" "activate" $ha }}{{ if .Values.application.highAvailability.workerPool.enabled }}, --separate-worker{{ end }}]
+          command: [/app/.venv/bin/python, -m, moyai.kubernetes_runtime, {{ ternary "join-replica" "activate" $ha }}{{ if $workerPool.enabled }}, --separate-worker{{ end }}]
           {{- include "moyai.applicationContainer" (dict "root" .) | nindent 10 }}
           readinessProbe:
             {{- if $ha }}

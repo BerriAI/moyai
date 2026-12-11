@@ -80,3 +80,12 @@ def test_bundled_temporal_and_kubernetes_computers_share_release_scope(tmp_path)
     assert peer['namespaceSelector']['matchLabels'] == {'kubernetes.io/metadata.name': 'team'}
     assert peer['podSelector']['matchLabels'] == {'app.kubernetes.io/instance': 'test'}
     assert peer['podSelector']['matchExpressions'][0]['values'] == ['moyai-ha', 'moyai-worker']
+
+
+def test_existing_ha_release_values_without_worker_pool_keep_local_worker(tmp_path):
+    config = values()
+    config['application']['highAvailability']['workerPool'] = None
+    resources = objects(render_values(tmp_path, config, example='external'))
+    roles = named(resources, 'Deployment', 'test-moyai-ha')['spec']['template']['spec']['containers']
+    assert 'worker' in {c['name'] for c in roles}
+    assert not any(r['metadata']['name'] == 'test-moyai-worker' for r in resources)
