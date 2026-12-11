@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "moyai-sdk"
+version = "0.1.0"
+description = "Agent SDK that routes each coding task to the harness and model past results favour."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "pytest-asyncio>=0.24", "ruff>=0.8", "pyright>=1.1.390"]
+
+[project.scripts]
+moyai-sdk = "moyai_sdk.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["moyai_sdk*"]
+
+[tool.setuptools.package-data]
+moyai_sdk = ["router/seeds/data/*.json", "py.typed"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["B008"]
+
+[tool.pyright]
+include = ["moyai_sdk"]
+pythonVersion = "3.10"
+typeCheckingMode = "standard"

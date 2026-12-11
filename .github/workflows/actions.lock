@@ -56,6 +56,9 @@ workflows:
         - 'astral-sh/setup-uv@v6.8.0'
         - 'docker/setup-qemu-action@v3.7.0'
         - 'dtolnay/rust-toolchain@master'
+    '.github/workflows/sdk.yml':
+        - 'actions/checkout@v4.4.0'
+        - 'astral-sh/setup-uv@v6.8.0'
     '.github/workflows/ui-unit.yml':
         - 'actions/checkout@v4.4.0'
         - 'actions/setup-node@v4.4.0'
