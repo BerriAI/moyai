@@ -117,7 +117,7 @@ class SwarmService:
                 if previous is not None:
                     return await self._existing(db, actor, previous, fingerprint)
                 models = request.worker_models or [request.model or self.database.settings.default_model]
-                if not all([await self.database.model_allowed(actor.id, model) for model in models]):
+                if not all([await self.database.model_allowed(actor.id, model, db=db) for model in models]):
                     raise HTTPException(422, "Choose enabled worker models.")
                 root = await self.database.create_session(actor, NewSession(
                     title=request.prompt.strip().splitlines()[0][:100],
