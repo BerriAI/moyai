@@ -36,6 +36,26 @@
           "required": ["replicas", "installationSecret"],
           "properties": {
             "replicas": {"type": "integer", "minimum": 2},
+            "workerPool": {
+              "type": "object", "additionalProperties": false,
+              "required": ["enabled", "replicas", "autoscaling"],
+              "properties": {
+                "enabled": {"type": "boolean"},
+                "replicas": {"type": "integer", "minimum": 2},
+                "autoscaling": {
+                  "type": "object", "additionalProperties": false,
+                  "required": ["enabled", "targetQueueSize", "authenticationRef"],
+                  "if": {"properties": {"enabled": {"const": true}}},
+                  "then": {"required": ["maxReplicas"]},
+                  "properties": {
+                    "enabled": {"type": "boolean"},
+                    "maxReplicas": {"type": "integer", "minimum": 2},
+                    "targetQueueSize": {"type": "integer", "minimum": 1},
+                    "authenticationRef": {"type": "string", "maxLength": 253, "pattern": "^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"}
+                  }
+                }
+              }
+            },
             "installationSecret": {
               "type": "string", "maxLength": 253,
               "pattern": "^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"

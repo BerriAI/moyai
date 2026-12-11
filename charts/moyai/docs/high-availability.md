@@ -2,7 +2,7 @@
 
 Use `application.mode: highAvailability` to keep the Moyai application serving
 through one application node failure. This follows the [LiteLLM Gateway HA
-model](https://docs.litellm.ai/docs/proxy/deploy/ha/overview). Each replica runs
+model](https://docs.litellm.ai/docs/proxy/deploy/ha/overview). By default each replica runs
 an API, broker, coordinator, worker and ingress proxy. APIs and brokers can serve
 concurrently. One coordinator holds a PostgreSQL advisory lock for background
 work. Workers poll the same Temporal queue and retain the existing checks for
@@ -67,6 +67,62 @@ completed or uncertain operations. The sandbox provider stays as configured.
    revision and installation scope. Each replica checks local role health and the shared maintenance
    flag every five seconds while serving. Only the initial single-pod installer creates schemas,
    generates keys, verifies the public broker route and resumes the installation.
+
+## Scale workers independently
+
+Enable the worker pool on an activated HA release when Temporal tasks wait for a worker.
+The API, broker, coordinator and proxy stay together at `highAvailability.replicas`.
+Workers move to a separate Deployment with their own readiness checks and disruption
+budget. They share the installation receipt, queues and graceful shutdown settings.
+Each worker can handle tasks for many sessions. Lambda still allocates the session computers.
+
+```yaml
+application:
+  mode: highAvailability
+  highAvailability:
+    installationSecret: moyai-activated-revision
+    replicas: 2
+    workerPool:
+      enabled: true
+      replicas: 2
+      autoscaling:
+        enabled: true
+        maxReplicas: 25  # Example ceiling for this deployment.
+        targetQueueSize: 5
+        authenticationRef: moyai-temporal-scaler
+```
+
+`workerPool.replicas` sets a fixed count when autoscaling is off and a floor when
+it is on. When enabling autoscaling, set `workerPool.autoscaling.maxReplicas` in
+your deployment's Helm values to the maximum number of worker pods that installation
+can support. Helm requires a value at least as large as `workerPool.replicas`.
+Install KEDA 2.21 or later in the cluster before enabling autoscaling.
+For external Temporal use an endpoint resolvable from KEDA's namespace. For TLS,
+reference a `TriggerAuthentication` in the Moyai release namespace with a Temporal
+`apiKey` or an mTLS `cert` and `key`. Give that identity access to describe the
+product namespace's task queues (and worker deployment version if configured).
+For bundled Temporal omit `authenticationRef`. The chart derives the service
+endpoint, namespace and queue names from the installation values. Versioned workers
+use `MOYAI_WORKER_DEPLOYMENT` and `MOYAI_WORKER_BUILD_ID` from the worker environment.
+
+KEDA watches the product workflow/legacy activity queue and the control, model and
+tool activity queues separately. The HPA uses the largest desired worker count
+across those queues. The target is waiting tasks per worker. Select it from load
+tests and check schedule-to-start latency against your service objective. The HPA
+retains the highest recommendation for five minutes before scaling down and removes
+at most one worker per minute. Each terminating worker gets the installation's
+grace period to finish in-flight activities. Size database connection limits and
+node capacity for `maxReplicas` and rolling-update surge pods.
+
+Allow the `moyai-worker` component in any operator-managed network policies for
+Temporal, PostgreSQL, object storage, model and sandbox access. Check
+`kubectl get scaledobject,hpa,deploy` in the release namespace while submitting work.
+Before switching back to singleton maintenance, disable both `workerPool.autoscaling.enabled`
+and `workerPool.enabled` in the same Helm upgrade and wait for all HA pods to stop.
+
+[KEDA Temporal scaler](https://keda.sh/docs/2.21/scalers/temporal/) ·
+[Temporal worker performance](https://docs.temporal.io/develop/worker-performance) ·
+[Kubernetes horizontal pod autoscaling](https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale/)
 
 ## Bundled Temporal
 

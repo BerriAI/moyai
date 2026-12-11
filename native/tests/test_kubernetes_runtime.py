@@ -82,7 +82,8 @@ def test_prepare_replica_retries_only_the_same_completed_receipt(tmp_path, repli
 
 
 @pytest.mark.asyncio
-async def test_join_tracks_pause_missing_receipt_and_role_restart(monkeypatch, replica_state, install_environment):
+@pytest.mark.parametrize("separate_worker", [False, True])
+async def test_join_tracks_pause_missing_receipt_and_role_restart(monkeypatch, replica_state, install_environment, separate_worker):
     from unittest.mock import AsyncMock
 
     import psycopg
@@ -109,5 +110,6 @@ async def test_join_tracks_pause_missing_receipt_and_role_restart(monkeypatch, r
 
     monkeypatch.setattr(runtime.asyncio, 'sleep', tick)
     with pytest.raises(Finished):
-        await runtime.join_replica()
-    assert observed == [True, False, False, True, False, True]
+        roles = ("api", "broker", "coordinator") if separate_worker else tuple(runtime.PORTS)
+        await runtime.join_replica(roles)
+    assert observed == [True, False, False, True, separate_worker, True]
