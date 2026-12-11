@@ -6,12 +6,13 @@ from test_h1_h2 import EXTERNAL_SQL, failure, objects, render_values
 
 
 def values(*, scaling=True):
+    autoscaling = {'enabled': scaling, 'authenticationRef': 'queue-reader'}
+    if scaling:
+        autoscaling['maxReplicas'] = 250
     return {
         'application': {'mode': 'highAvailability', 'highAvailability': {
             'installationSecret': 'active-receipt',
-            'workerPool': {'enabled': True, 'replicas': 3, 'autoscaling': {
-                'enabled': scaling, 'maxReplicas': 7, 'authenticationRef': 'queue-reader',
-            }},
+            'workerPool': {'enabled': True, 'replicas': 3, 'autoscaling': autoscaling},
         }},
         'installationId': 'team', 'temporal': {'namespace': 'product'},
         'brokerUrl': 'https://broker.example.test', 'config': {'SANDBOX_PROVIDER': 'lambda'},
@@ -43,7 +44,7 @@ def test_fixed_and_autoscaled_pools_are_separate_from_every_ingress(tmp_path, sc
         assert 'replicas' not in workers
         spec = triggers[0]['spec']
         assert spec['scaleTargetRef']['name'] == 'test-moyai-worker'
-        assert (spec['minReplicaCount'], spec['maxReplicaCount']) == (3, 7)
+        assert (spec['minReplicaCount'], spec['maxReplicaCount']) == (3, 250)
         assert {t['metadata']['taskQueue']: t['metadata']['queueTypes'] for t in spec['triggers']} == {
             'team-native-v1': 'workflow,activity',
             **{f'team-native-v1-{q}': 'activity' for q in ('control', 'model', 'tools')},
@@ -61,6 +62,12 @@ def test_worker_pool_rejects_invalid_ownership_and_bounds(tmp_path):
     config['application']['mode'] = 'highAvailability'
     config['application']['highAvailability']['workerPool']['autoscaling']['maxReplicas'] = 2
     failure(render_values(tmp_path, config, example='external'), 'must be at least workerPool.replicas')
+
+
+def test_enabling_autoscaling_requires_a_deployment_ceiling(tmp_path):
+    config = values(scaling=False)
+    config['application']['highAvailability']['workerPool']['autoscaling']['enabled'] = True
+    failure(render_values(tmp_path, config, example='external'), 'maxReplicas')
 
 
 def test_bundled_temporal_and_kubernetes_computers_share_release_scope(tmp_path):

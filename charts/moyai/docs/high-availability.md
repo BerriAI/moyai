@@ -87,13 +87,16 @@ application:
       replicas: 2
       autoscaling:
         enabled: true
-        maxReplicas: 10
+        maxReplicas: 25  # Example ceiling for this deployment.
         targetQueueSize: 5
         authenticationRef: moyai-temporal-scaler
 ```
 
 `workerPool.replicas` sets a fixed count when autoscaling is off and a floor when
-it is on. Install KEDA 2.21 or later in the cluster before enabling autoscaling.
+it is on. When enabling autoscaling, set `workerPool.autoscaling.maxReplicas` in
+your deployment's Helm values to the maximum number of worker pods that installation
+can support. Helm requires a value at least as large as `workerPool.replicas`.
+Install KEDA 2.21 or later in the cluster before enabling autoscaling.
 For external Temporal use an endpoint resolvable from KEDA's namespace. For TLS,
 reference a `TriggerAuthentication` in the Moyai release namespace with a Temporal
 `apiKey` or an mTLS `cert` and `key`. Give that identity access to describe the

@@ -24,7 +24,7 @@ application:
       replicas: 2
       autoscaling:
         enabled: false
-        maxReplicas: 10
+        # Set maxReplicas in the deployment values when enabling autoscaling.
         targetQueueSize: 5
         # Existing namespaced KEDA TriggerAuthentication for the product Temporal service.
         authenticationRef: ""

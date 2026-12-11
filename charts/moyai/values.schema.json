@@ -44,7 +44,9 @@
                 "replicas": {"type": "integer", "minimum": 2},
                 "autoscaling": {
                   "type": "object", "additionalProperties": false,
-                  "required": ["enabled", "maxReplicas", "targetQueueSize", "authenticationRef"],
+                  "required": ["enabled", "targetQueueSize", "authenticationRef"],
+                  "if": {"properties": {"enabled": {"const": true}}},
+                  "then": {"required": ["maxReplicas"]},
                   "properties": {
                     "enabled": {"type": "boolean"},
                     "maxReplicas": {"type": "integer", "minimum": 2},

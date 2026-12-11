@@ -60,7 +60,7 @@ metadata:
 spec:
   scaleTargetRef: {name: {{ $name }}, envSourceContainerName: worker}
   minReplicaCount: {{ $pool.replicas }}
-  maxReplicaCount: {{ $scaling.maxReplicas }}
+  maxReplicaCount: {{ int $scaling.maxReplicas }}
   advanced:
     horizontalPodAutoscalerConfig:
       behavior:
