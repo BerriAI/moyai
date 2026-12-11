@@ -8,7 +8,7 @@ import json
 import re
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -346,7 +346,7 @@ class Database:
                 yield transaction
                 await notify_dispatch(transaction, self.settings)
 
-    async def model_allowed(self, person_id: str, model: str) -> bool:
+    async def model_allowed(self, person_id: str, model: str, *, db: AsyncSession | None = None) -> bool:
         """The one rule every surface asks before work runs as this person.
 
         An enabled model, or any model for someone signed in through the gateway: their model calls
@@ -354,15 +354,15 @@ class Database:
         """
         if model in self.settings.models:
             return True
-        async with self.sessions() as db:
-            person_id = await self._identity().gateway_account(db, person_id) or person_id
-            return len(model) <= 200 and await active_resource_connection(self, db, person_id) is not None
+        async with (nullcontext(db) if db is not None else self.sessions()) as session:
+            person_id = await self._identity().gateway_account(session, person_id) or person_id
+            return len(model) <= 200 and await active_resource_connection(self, session, person_id) is not None
 
     async def create_session(
         self, actor: User, body: NewSession, *, db: AsyncSession | None = None,
     ) -> Session:
         model = body.model or self.settings.default_model
-        if not await self.model_allowed(actor.id, model):
+        if not await self.model_allowed(actor.id, model, db=db):
             raise HTTPException(422, "Choose an enabled model.")
         if body.harness and self.settings.sandbox_provider != "modal":
             raise HTTPException(422, "Coding CLIs need a Modal computer.")

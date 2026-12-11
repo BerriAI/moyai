@@ -522,7 +522,7 @@ class ProductAutomationService:
                     result.append("selected_environment_requires_its_current_repository_connection")
         if len(definition.prompt) > 500_000:
             result.append("prompt_exceeds_native_limit")
-        if not await self.database.model_allowed(row["owner_id"], self.model(definition)):
+        if not await self.database.model_allowed(row["owner_id"], self.model(definition), db=db):
             result.append("model_not_enabled")
         return result
 

@@ -259,7 +259,7 @@ class Goals:
         source = await db.get(Turn, goal.source_turn_id) if goal.source_turn_id else None
         if actor is None or not actor.enabled or actor.auth_version != goal.auth_version or source is None:
             raise HTTPException(403, "The goal's original requester access changed. Clear it and set a new goal.")
-        if not await self.database.model_allowed(actor.id, goal.model):
+        if not await self.database.model_allowed(actor.id, goal.model, db=db):
             raise HTTPException(403, "The goal's original model is no longer enabled.")
         grant = await self.database._saved_product_grant(db, source)
         if grant is not None:

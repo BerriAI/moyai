@@ -185,7 +185,7 @@ class TurnAdmission:
                 return existing
             model = bot_input.model if bot_input is not None else body.model or session.model
             if not await self.database.model_allowed(
-                bot_input.authority.payer_id if bot_input is not None else actor.id, model,
+                bot_input.authority.payer_id if bot_input is not None else actor.id, model, db=transaction,
             ):
                 raise HTTPException(422, "Choose an enabled model.")
             context = delegated_authority.context if delegated_authority else await self.database.execution_context(transaction, session)

@@ -52,10 +52,11 @@ PASSWORD = "synthetic-bootstrap-password"
 
 
 @pytest_asyncio.fixture
-async def product(isolated_postgres):
+async def product(isolated_postgres, request):
     config = configured({
         **isolated_postgres, "MOYAI_PUBLIC_URL": MOYAI, "LITELLM_API_BASE": GATEWAY + "/v1",
         "MOYAI_GATEWAY_LOGIN": "true", "WORKSPACE_PASSWORD": PASSWORD,
+        "MOYAI_DATABASE_POOL_SIZE": str(getattr(request, "param", 8)),
     })
     source = config.legacy_settings()
     with psycopg.connect(config.database_url, autocommit=True) as db:
@@ -516,6 +517,7 @@ async def test_a_gateway_person_is_found_and_shown_by_their_gateway_user_id(prod
             assert {account: profile.locator for account, profile in profiles.items()} == shown
 
 
+@pytest.mark.parametrize("product", [1], indirect=True, ids=["one-database-connection"])
 async def test_a_gateway_sign_in_uses_the_models_litellm_gives_that_person(product, monkeypatch):
     from moyai import gateway_login
 
