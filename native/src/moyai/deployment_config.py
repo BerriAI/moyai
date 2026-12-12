@@ -259,6 +259,18 @@ def configuration(environment: Mapping[str, str], state: dict | None, *, role: s
     }
     digest = hashlib.sha256(json.dumps(scope, sort_keys=True).encode()).hexdigest()
     if state is not None:
+        if state["scope"] != digest and (relocation := values.get("MOYAI_GATEWAY_ORIGIN_MOVE")):
+            from app.gateway_origin_move import GatewayOriginMove
+
+            try:
+                move = GatewayOriginMove.model_validate_json(relocation)
+                move.check(public_url, values["LITELLM_API_BASE"], values.get("MOYAI_GATEWAY_LOGIN") == "true")
+            except ValueError:
+                raise InstallationError("Invalid installation Gateway move.") from None
+            # Reproduce the installed fingerprint using just the old browser address.
+            # Every other destination, including the database, still has to match.
+            scope["public_url"] = move.previous_public_url
+            digest = hashlib.sha256(json.dumps(scope, sort_keys=True).encode()).hexdigest()
         if state["scope"] != digest:
             raise InstallationError("The installation's data destination or topology changed; use an explicit migration.")
         for field in SECRET_NAMES:

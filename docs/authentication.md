@@ -152,6 +152,19 @@ Set it up once:
    After expiry the next sign-in refreshes it. Each login gets a fresh state and
    PKCE challenge, and the gateway checks consent on every flow.
 
+When **the same Gateway and user directory** move to a new HTTPS address, set
+`MOYAI_GATEWAY_ORIGIN_MOVE` on every role at the same time as the URL change.
+For example, an installation with a private API endpoint might use
+`{"previous_public_url":"https://app-old.example","public_url":"https://app.example","previous_issuer":"https://old.example","issuer":"https://login.example","gateway":"https://api.example"}`.
+Pin the original and new Moyai URLs in `previous_public_url` and `public_url`.
+Use the original account issuer for `previous_issuer`, the new discovery issuer for
+`issuer`, and `LITELLM_API_BASE` without `/v1` for `gateway`. Keep this setting
+for the lifetime of the account mapping. Configuring it grants the new issuer
+authority over existing accounts with matching Gateway user IDs. Confirm that
+those IDs still belong to the same people before enabling it. Update the connected
+Moyai URL and client registration as above. Each person signs in again for a new
+grant and retains their existing account, private chats and linked chat identities.
+
 The gateway issues a credential that expires in ten minutes, is limited to its
 inference routes and is bound to a key generated here (DPoP, RFC 9449). Moyai
 stores the credential, its rotating refresh token and the key encrypted, renews

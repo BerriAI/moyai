@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "fingerprint": "3b98db69d34a6c5c66ec840b682aa27d1a646a0d9aef4bfa6bb64af8e3c119c4",
+  "fingerprint": "322042b9cf63cd7cc2bf5fff4af3aec1d13eba461587852b3e759821d4453a6a",
   "fields": [
     {"consumer": "product", "field": "agent_harness", "kind": "public", "names": ["AGENT_HARNESS"]},
     {"consumer": "product", "field": "agent_model", "kind": "public", "names": ["AGENT_MODEL"]},
@@ -112,6 +112,7 @@
     {"consumer": "product", "field": "moyai_database_schema", "kind": "public", "names": ["MOYAI_DATABASE_SCHEMA"]},
     {"consumer": "product", "field": "moyai_database_url", "kind": "credential", "names": ["MOYAI_DATABASE_URL"]},
     {"consumer": "product", "field": "moyai_gateway_login", "kind": "public", "names": ["MOYAI_GATEWAY_LOGIN"]},
+    {"consumer": "product", "field": "moyai_gateway_origin_move", "kind": "public", "names": ["MOYAI_GATEWAY_ORIGIN_MOVE"]},
     {"consumer": "product", "field": "moyai_native_encryption_key", "kind": "credential", "names": ["MOYAI_NATIVE_ENCRYPTION_KEY"]},
     {"consumer": "product", "field": "moyai_native_key_format", "kind": "public", "names": ["MOYAI_NATIVE_KEY_FORMAT"]},
     {"consumer": "product", "field": "moyai_native_object_format", "kind": "public", "names": ["MOYAI_NATIVE_OBJECT_FORMAT"]},
@@ -224,6 +225,7 @@
     {"consumer": "native", "field": "gateway_key", "kind": "credential", "names": ["LITELLM_API_KEY", "GATEWAY_KEY"]},
     {"consumer": "native", "field": "gateway_login", "kind": "public", "names": ["MOYAI_GATEWAY_LOGIN", "GATEWAY_LOGIN"]},
     {"consumer": "native", "field": "gateway_login_registration", "kind": "public", "names": ["MOYAI_GATEWAY_LOGIN_REGISTRATION", "GATEWAY_LOGIN_REGISTRATION"]},
+    {"consumer": "native", "field": "gateway_origin_move", "kind": "public", "names": ["MOYAI_GATEWAY_ORIGIN_MOVE", "GATEWAY_ORIGIN_MOVE"]},
     {"consumer": "native", "field": "gateway_url", "kind": "public", "names": ["LITELLM_API_BASE", "GATEWAY_URL"]},
     {"consumer": "native", "field": "gmail_push_service_account", "kind": "public", "names": ["MOYAI_GMAIL_PUSH_SERVICE_ACCOUNT", "GMAIL_PUSH_SERVICE_ACCOUNT"]},
     {"consumer": "native", "field": "gmail_push_subscription", "kind": "public", "names": ["MOYAI_GMAIL_PUSH_SUBSCRIPTION", "GMAIL_PUSH_SUBSCRIPTION"]},

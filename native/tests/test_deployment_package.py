@@ -245,6 +245,31 @@ def test_restarts_reject_destination_and_key_changes(install_environment, field,
         configuration({**install_environment, field: changed}, state)
 
 
+def test_gateway_move_binds_both_public_urls_and_preserves_installation_scope(install_environment):
+    state, original = prepared(install_environment)
+    move = {
+        "previous_public_url": install_environment["MOYAI_PUBLIC_URL"], "public_url": "https://new.example.test",
+        "previous_issuer": "https://gateway.example.test", "issuer": "https://new-gateway.example.test",
+        "gateway": "https://private.example.test",
+    }
+    relocated = {
+        **install_environment, "MOYAI_PUBLIC_URL": move["public_url"], "MOYAI_GATEWAY_LOGIN": "true",
+        "LITELLM_API_BASE": move["gateway"] + "/v1", "MOYAI_GATEWAY_ORIGIN_MOVE": json.dumps(move),
+    }
+    values = configuration(relocated, state)
+    assert values["MOYAI_INSTALL_SCOPE"] == original["MOYAI_INSTALL_SCOPE"]
+    assert values["MOYAI_PUBLIC_URL"] == move["public_url"]
+    assert load_product_config(values).native_settings().gateway_origin_move.model_dump() == move
+    for change in (
+        {"MOYAI_PUBLIC_URL": "https://other.example.test"}, {"LITELLM_API_BASE": "https://other.example.test"},
+        {"TEMPORAL_NAMESPACE": "another"}, {"OBJECT_STORAGE_BUCKET": "elsewhere"}, {"MOYAI_GATEWAY_LOGIN": "false"},
+        {"MOYAI_GATEWAY_ORIGIN_MOVE": json.dumps({**move, "previous_public_url": "https://wrong.example.test"})},
+        {"MOYAI_GATEWAY_ORIGIN_MOVE": json.dumps({**move, "issuer": "http://insecure.example.test"})},
+    ):
+        with pytest.raises(InstallationError):
+            configuration({**relocated, **change}, state)
+
+
 def test_credential_rotation_preserves_stored_identity(install_environment):
     state, values = prepared(install_environment)
     rotated = configuration({

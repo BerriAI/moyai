@@ -8,6 +8,7 @@ from pydantic import AliasChoices, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from .context_budget import ModelContextLimits
+from .gateway_origin_move import GatewayOriginMove
 from .model_selection import ASTRA, ASTRA_ULTRAFAST
 
 # Keep picker IDs and labels in code so a stale deployment environment cannot
@@ -278,6 +279,7 @@ class Settings(KubernetesSandboxConfig):
     litellm_api_base: str = ""
     litellm_api_key: str = ""
     moyai_gateway_login: bool = False
+    moyai_gateway_origin_move: GatewayOriginMove | None = None
     moyai_customer_org_alias: str = Field(default="", max_length=200, pattern=r"^[\x20-\x7E]*$")
     litellm_spend_recovery_enabled: bool = True
     model_context_limits: dict[str, ModelContextLimits] = Field(default_factory=dict)

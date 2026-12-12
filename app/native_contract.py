@@ -60,6 +60,8 @@ def core_contract(settings):
     if settings.moyai_gateway_login:
         # Every role authorizing these accounts must agree that the gateway signs people in.
         contract["gateway_login"] = True
+        if move := settings.moyai_gateway_origin_move:
+            contract["gateway_origin_move"] = move.model_dump()
     if deployment and not bridge:
         # The fleet identity and handoff protocol must agree across roles.
         # Build IDs intentionally differ during a reviewed release overlap.

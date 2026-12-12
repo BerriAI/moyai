@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
 
+from app.gateway_origin_move import GatewayOriginMove
 from app.kubernetes_sandbox_config import KubernetesSandboxConfig
 from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import SettingsConfigDict
@@ -38,6 +39,7 @@ class Settings(KubernetesSandboxConfig):
     gateway_key: SecretStr = Field(default=SecretStr(""), validation_alias="LITELLM_API_KEY")
     gateway_login: bool = Field(default=False, validation_alias="MOYAI_GATEWAY_LOGIN")
     gateway_login_registration: str = Field(default="", validation_alias="MOYAI_GATEWAY_LOGIN_REGISTRATION")
+    gateway_origin_move: GatewayOriginMove | None = Field(default=None, validation_alias="MOYAI_GATEWAY_ORIGIN_MOVE")
     trace_endpoint: str = Field(default="", validation_alias="LITELLM_TRACE_ENDPOINT")
     trace_api_key: SecretStr = Field(default=SecretStr(""), validation_alias="LITELLM_TRACE_API_KEY")
     trace_include_content: bool = Field(default=False, validation_alias="LITELLM_TRACE_INCLUDE_CONTENT")
@@ -190,6 +192,12 @@ class Settings(KubernetesSandboxConfig):
             _ = parsed.port
             base_path(value)
         return value
+
+    @model_validator(mode="after")
+    def check_gateway_move(self) -> Settings:
+        if self.gateway_origin_move:
+            self.gateway_origin_move.check(self.public_url, self.gateway_url, self.gateway_login)
+        return self
 
     @model_validator(mode="after")
     def calendar_receiver_path(self) -> Settings:

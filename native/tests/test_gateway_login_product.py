@@ -157,6 +157,42 @@ async def test_pointing_the_deployment_at_a_different_gateway_starts_over_with_i
         await runtime.product_identity.current(moved)
 
 
+async def test_gateway_move_requires_new_consent_for_the_original_account(product, monkeypatch):
+    import test_gateway_login
+
+    from moyai.gateway_login import active_resource_connection, sign_in_stands, signed_in
+    from app.gateway_origin_move import GatewayOriginMove
+
+    runtime, gateway, browser = product
+    database = runtime.database
+    issuer = "https://new.example"
+    api = "https://private.example"
+    async with browser() as alice:
+        await sign_in(alice, gateway)
+        before = (await alice.get("/api/connections")).json()[0]["id"]
+        monkeypatch.setattr(test_gateway_login, "GATEWAY", issuer)
+        runtime.settings.gateway_url = api + "/v1"
+        runtime.settings.gateway_origin_move = GatewayOriginMove(
+            previous_public_url=MOYAI, public_url=MOYAI, previous_issuer=GATEWAY, issuer=issuer, gateway=api,
+        )
+        assert not await signed_in(database, ACCOUNT)
+        async with database.sessions.begin() as db:
+            assert not await sign_in_stands(database, db, ACCOUNT)
+            assert await active_resource_connection(database, db, ACCOUNT) is None
+        client = database.gateway_login_client
+        await client.close()
+        gateway.issuer = "https://unexpected.example"
+        with pytest.raises(ValueError, match="configured move"):
+            await client.registration(database, CALLBACK)
+        assert (await alice.get("/api/me")).status_code == 200
+        gateway.issuer = issuer
+        await sign_in(alice, gateway)
+        assert (await alice.get("/api/me")).json()["user"]["id"] == ACCOUNT
+        assert (await alice.get("/api/connections")).json()[0]["id"] != before
+        assert await signed_in(database, ACCOUNT)
+        assert (await saved_credential(runtime))[1]["issuer"] == issuer
+
+
 async def gateway_administrator(client: httpx.AsyncClient, gateway: Gateway) -> None:
     """Sign in a second gateway user, whom the gateway calls a proxy admin."""
     gateway.user_id, gateway.user_role = "root", "proxy_admin"

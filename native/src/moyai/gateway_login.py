@@ -65,6 +65,25 @@ def origin(database: Database) -> str:
     return GatewayConfig(url=database.settings.gateway_url).url
 
 
+def account_issuer(database: Database, issuer: str) -> str:
+    """Keep the original account namespace only for an explicitly pinned relocation."""
+    move = database.settings.gateway_origin_move
+    if not move:
+        return issuer
+    if (origin(database), issuer) != (move.gateway, move.issuer):
+        raise ValueError("The Gateway does not match the configured move.")
+    return move.previous_issuer
+
+
+def current_credential(database: Database, row: GatewayCredential | None) -> dict[str, Any]:
+    """A grant bound to the former callback requires fresh consent, even before it expires."""
+    saved = json.loads(database.security.unseal(row.encrypted)) if row else {}
+    move = database.settings.gateway_origin_move
+    if move and saved.get("issuer") != move.issuer:
+        return {}
+    return saved
+
+
 class _NoCookies(DefaultCookiePolicy):
     def set_ok(self, cookie: Cookie, request: CookieRequest) -> bool:
         return False
@@ -109,10 +128,11 @@ class GatewayLoginClient:
                 value = await register(await self.http(database), gateway, callback)
                 # Old installations discover a fresh registration after a gateway key rotation.
                 self._renew_at = time.monotonic() + 300
+            namespace = account_issuer(database, value.issuer)
             if self.one_gateway:
                 # This process has just learned which gateway the deployment is on, first at startup after its
                 # configuration changed: the accounts of any other gateway stop working now.
-                await self.one_gateway(value.issuer)
+                await self.one_gateway(namespace)
             self._registration = value
             return value
 
@@ -195,7 +215,7 @@ async def authorize_request(request: Any, database: Database, actor_id: str, *, 
             if connection_id is not None or (actor_id.startswith("slack:") and database._identity().settings.gateway_only()):
                 raise PermissionError(SIGN_IN_AGAIN)
             return False
-        saved = json.loads(database.security.unseal(row.encrypted))
+        saved = current_credential(database, row)
         if not saved or (connection_id is not None and (
             saved.get("connection_id") != connection_id or not saved.get("bound")
         )):
@@ -254,7 +274,7 @@ async def sign_in_stands(database: Database, db: AsyncSession, actor_id: str) ->
     earlier gateway made is set aside (one_gateway_in), and its sign-in with it.
     """
     row = await db.get(GatewayCredential, actor_id)
-    return bool(row and json.loads(database.security.unseal(row.encrypted)).get("access_token") and await db.scalar(text(
+    return bool(current_credential(database, row).get("access_token") and await db.scalar(text(
         f"SELECT 1 FROM {database._identity()._table('users')} WHERE id=:id AND kind='litellm'",
     ), {"id": actor_id}))
 
@@ -270,7 +290,7 @@ async def active_resource_connection(database: Database, db: AsyncSession, actor
     if not database.settings.gateway_login:
         return None
     row = await db.get(GatewayCredential, actor_id)
-    return json.loads(database.security.unseal(row.encrypted)).get("connection_id") if row else None
+    return current_credential(database, row).get("connection_id")
 
 
 async def models(database: Database, actor_id: str) -> list[str]:
@@ -284,7 +304,7 @@ async def models(database: Database, actor_id: str) -> list[str]:
     async with database.sessions() as db:
         actor_id = await database._identity().gateway_account(db, actor_id) or actor_id
         row = await db.get(GatewayCredential, actor_id) if database.settings.gateway_login else None
-    saved = json.loads(database.security.unseal(row.encrypted)) if row else {}
+    saved = current_credential(database, row)
     connection_id, listed = saved.get("connection_id"), saved.get("models", [])
     if connection_id is None:
         return enabled
@@ -331,6 +351,8 @@ async def sign_out(runtime: Runtime, user_id: str) -> None:
         await remove_resource_connection(db, saved, user_id)
         row.encrypted, row.revision = database.security.seal({}), row.revision + 1
         user.auth_version += 1
+    if (move := database.settings.gateway_origin_move) and saved.get("issuer") != move.issuer:
+        return
     try:
         client = await database.gateway_login_client.http(database)
         await client.post(origin(database) + "/revoke", data={
@@ -740,6 +762,7 @@ def routes(runtime: Runtime, *, enabled: bool) -> APIRouter:
             serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption(),
         ).decode()
         try:
+            namespace = account_issuer(database, flow["issuer"])
             with _timing("token_exchange"):
                 saved = await _grant(database, {"client_id": flow["client_id"], "issuer": flow["issuer"], "key": key}, {
                     "grant_type": "authorization_code", "code": code, "redirect_uri": callback_uri,
@@ -749,7 +772,7 @@ def routes(runtime: Runtime, *, enabled: bool) -> APIRouter:
             return finished("/?signin=failed")
         if len(saved["user_id"]) > 255:
             return finished("/?signin=failed")  # A product account ID is never shortened.
-        identity = {"issuer": saved["issuer"], "sub": saved["user_id"], "name": saved["name"][:160]}
+        identity = {"issuer": namespace, "sub": saved["user_id"], "name": saved["name"][:160]}
         # A gateway that states the person's role decides it at every sign-in; an older one leaves it to Moyai.
         role = saved["user_role"] and ("admin" if saved["user_role"] == "proxy_admin" else "member")
         try:
