@@ -326,7 +326,10 @@ def connection_tools(security: Security, *, read_only: bool = False) -> Toolset[
                         or (tool.metadata or {}).get("moyai_mcp_turn") != ctx.deps.turn_id
                     ):
                         raise PermissionError("The MCP status does not match its selected connection.")
-                    return unavailable_mcp_tools(connection.grant.id, connection.prefix, ctx.deps.turn_id, authorize)
+                    return unavailable_mcp_tools(
+                        connection.grant.id, connection.prefix, ctx.deps.turn_id, authorize,
+                        reconnect=bool((tool.metadata or {}).get("moyai_mcp_reconnect")),
+                    )
             raise PermissionError("The unavailable MCP connection is no longer selected.")
         if not (tool.metadata or {}).get("moyai_github_provider"):
             return None

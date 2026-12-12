@@ -45,15 +45,23 @@ class PersonalOAuthToolset(AbstractToolset[RunScope]):
         ).get_toolset()
 
     async def get_tools(self, ctx: RunContext[RunScope]) -> dict[str, ToolsetTool[RunScope]]:
+        from app.connector_errors import ConnectorError
+
+        from .personal_oauth import PersonalOAuthReconnectRequired
+
         try:
             async with await self.native() as native:
                 tools = await native.get_tools(ctx)
             await self.authorize()
             return {name: replace(tool, toolset=self) for name, tool in tools.items()}
+        except PersonalOAuthReconnectRequired:
+            raise  # The optional wrapper turns this into an unavailable-connection tool with reconnect guidance.
         except PermissionError:
             raise
         except Exception as error:  # Provider exceptions may contain credentials.
-            if self.grant.kind in ("github", "gitlab") and remote_discovery_failure(error):
+            if self.grant.kind in ("github", "gitlab") and (
+                remote_discovery_failure(error) or isinstance(error, ConnectorError)
+            ):
                 raise  # The optional wrapper turns this into "unavailable" and shows the chat nothing of the error.
             raise ToolFailed("Could not load this personal connection. Reconnect it in Settings if access expired.") from None
 

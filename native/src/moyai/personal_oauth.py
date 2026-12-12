@@ -150,6 +150,10 @@ class PersonalOAuthDisconnected(BaseModel):
     connected: bool = False
 
 
+class PersonalOAuthReconnectRequired(PermissionError):
+    """Saved personal OAuth credentials expired, could not be renewed, or belong to an old app config."""
+
+
 async def credentials(database: Database, scope: RunScope, grant: Grant) -> dict:
     """Resolve and renew secrets on the worker, outside durable turn payloads."""
     await database.authorize_scope(scope)
@@ -180,14 +184,14 @@ async def credentials(database: Database, scope: RunScope, grant: Grant) -> dict
             raise PermissionError("This personal connection changed. Connect it again in Settings.")
         tokens = json.loads(database.security.unseal(saved.encrypted))
         if not tokens.get("client_id") or await client_identity(service, provider) != tokens["client_id"]:
-            raise PermissionError("The app configuration changed. Connect your account again.")
+            raise PersonalOAuthReconnectRequired("The app configuration changed. Connect your account again.")
         if tokens.get("expires_at") and tokens["expires_at"] < time.time() + 90:
             try:
                 tokens = await exchange(service, provider, tokens["client_id"], previous=tokens)
             except ConnectorError as error:
                 if provider in {"gitlab", "gmail", "google_calendar"} and error.retryable:
                     raise
-                raise PermissionError("Your personal connection could not be renewed. Reconnect it in Settings.") from None
+                raise PersonalOAuthReconnectRequired("Your personal connection could not be renewed. Reconnect it in Settings.") from None
             saved.encrypted = database.security.seal(tokens)
             saved.revision += 1
     await database.authorize_scope(scope)
