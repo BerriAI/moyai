@@ -25,6 +25,7 @@ from .connection_policy import ConnectionPolicy
 from .models import Connection, User
 from .oauth_models import OAuthAuthorization, OAuthCredential
 from .oauth_providers import PROVIDERS, OAuthProvider, authorization_url, client_identity, exchange
+from .personal_oauth_tools import probe_github_mcp
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -386,9 +387,11 @@ def routes(runtime: Runtime, actor) -> APIRouter:
                 service(), provider, material.client_id, code=code, verifier=material.verifier,
                 calendar_event_writes=material.calendar_event_writes or material.calendar_existing_changes,
             )
+            if provider == "github":
+                await probe_github_mcp(tokens["access_token"], mcp_url=service().github_mcp_url)
             await current(request, user)
-        except ConnectorError:
-            return result(provider, "failed")
+        except ConnectorError as exc:
+            return result(provider, "mcp_failed" if exc.code == "mcp_unavailable" else "failed")
         google = provider in {"gmail", "google_calendar"}
         proactive = material.use_proactively
         if proactive and runtime.product_automations is not None:

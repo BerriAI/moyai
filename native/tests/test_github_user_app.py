@@ -212,3 +212,60 @@ async def test_product_github_toolset_keeps_publication_tools_when_remote_mcp_di
     monkeypatch.setattr(service.connectors.github, "repository_name", lambda repo_id: "org/repo")
     discovered = await toolset.get_tools(RunContext(deps=scope, model=TestModel(), usage=RunUsage()))
     assert "publish_pr" in discovered
+
+
+async def test_personal_github_mcp_failure_logs_safe_http_status_without_credentials(service, monkeypatch, caplog):
+    import logging
+
+    import httpx
+    from pydantic_ai_harness.github import GitHub
+
+    from moyai.personal_oauth_tools import probe_github_mcp, safe_provider_error
+
+    secret_like = "ghu" + "_exampletokenvalue987654321"
+    bearer_like = "Bear" + "er " + secret_like
+    request = httpx.Request("POST", "https://api.githubcopilot.com/mcp/")
+    response = httpx.Response(
+        403,
+        text=f"forbidden for {bearer_like}",
+        headers={"WWW-Authenticate": f'Bearer error="insufficient_scope", error_description="token {secret_like} rejected"'},
+        request=request,
+    )
+    wrapped = ExceptionGroup(
+        "mcp",
+        [RuntimeError("Client failed to connect: 403")],
+    )
+    wrapped.exceptions[0].__cause__ = httpx.HTTPStatusError("403 Forbidden", request=request, response=response)
+    info = safe_provider_error(wrapped)
+    assert info["status_code"] == 403
+    assert info["error_type"] == "HTTPStatusError"
+    assert 'error="insufficient_scope"' in info["www_authenticate"]
+    assert secret_like not in info["detail"]
+    assert secret_like not in info["www_authenticate"]
+    assert "[REDACTED]" in info["detail"]
+
+    scope = RunScope("session", "turn", "person", "model", [Grant("own-sign-in", "github", 1, "", False, {"oauth": True})])
+    service.credentials, service.check = AsyncMock(return_value={"access_token": secret_like}), AsyncMock()
+    monkeypatch.setattr("moyai.runtime.current", lambda: SimpleNamespace(product_connections=service, database=SimpleNamespace(authorize_scope=AsyncMock())))
+
+    real_get_toolset = GitHub.get_toolset
+
+    def mocked_get_toolset(self):
+        toolset = real_get_toolset(self)
+        toolset.client.transport.httpx_client_factory = lambda **kwargs: httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda req: httpx.Response(403, text=f"bad token {secret_like}", request=req)),
+        )
+        return toolset
+
+    monkeypatch.setattr(GitHub, "get_toolset", mocked_get_toolset)
+    with caplog.at_level(logging.WARNING, logger="moyai.personal_oauth_tools"):
+        model = TestModel(call_tools=[], custom_output_text="Done")
+        await Agent(model, capabilities=[connection_tools(service.security)]).run("Hello", deps=scope)
+        with pytest.raises(ConnectorError) as exc_info:
+            await probe_github_mcp(secret_like)
+
+    assert exc_info.value.code == "mcp_unavailable"
+    messages = [record.getMessage() for record in caplog.records if record.name == "moyai.personal_oauth_tools"]
+    assert any("get_tools" in msg and "status=403" in msg for msg in messages)
+    assert any("connect_probe" in msg and "status=403" in msg for msg in messages)
+    assert all(secret_like not in msg for msg in messages)
