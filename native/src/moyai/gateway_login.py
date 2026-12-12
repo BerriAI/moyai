@@ -19,7 +19,9 @@ import secrets
 import time
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
+from functools import lru_cache
 from http.cookiejar import Cookie, CookieJar, DefaultCookiePolicy
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlencode, urlsplit
 from urllib.request import Request as CookieRequest
@@ -363,152 +365,157 @@ def chat_link(database: Database, sender_id: str, audit: int) -> str:
     })})
 
 
+_STATIC_ASSETS = Path(__file__).resolve().parent / "static" / "assets"
+_WEB_ASSETS = Path(__file__).resolve().parents[2] / "web" / "assets"
+
+
+@lru_cache(maxsize=2)
+def _brand_mark_data_uri(variant: str) -> str:
+    candidates = sorted(_STATIC_ASSETS.glob(f"moyai-mark-{variant}*.svg"))
+    source = candidates[0] if candidates else _WEB_ASSETS / f"moyai-mark-{variant}.svg"
+    if not source.is_file():
+        return ""
+    encoded = base64.b64encode(source.read_bytes()).decode("ascii")
+    return f"data:image/svg+xml;base64,{encoded}"
+
+
 _PAGE_STYLE = """
 :root {
   color-scheme: dark;
-  --backdrop: #0b0b0b;
-  --card: #181818;
-  --subtle: #151515;
-  --fg: #ededed;
-  --muted: #aeb0b5;
-  --border: #2b2b2f;
-  --primary: #b69af7;
-  --primary-hover: #c5aff9;
-  --primary-fg: #17131f;
-  --secondary: #222225;
-  --secondary-hover: #2c2c30;
-  --success: #86efac;
-  --success-bg: #103323;
-  --success-border: #35594e;
-  --warning: #e6c75e;
-  --warning-bg: #3b2d13;
-  --warning-border: #655532;
-  --danger: #e0807a;
-  --danger-bg: #421e2b;
-  --danger-border: #704653;
-  --shadow: 0 16px 48px rgba(0, 0, 0, 0.45);
-  --bg-glow: radial-gradient(ellipse at 4% 0%, #1b1c1f 0%, transparent 52%),
-             radial-gradient(ellipse at 100% 100%, #151619 0%, transparent 58%);
+  --ui-backdrop: #0b0b0b;
+  --ui-background: #181818;
+  --ui-subtle: #151515;
+  --ui-foreground: #ededed;
+  --ui-primary: #b69af7;
+  --ui-primary-foreground: #17131f;
+  --ui-secondary: #222225;
+  --ui-muted: #aeb0b5;
+  --ui-border: #2b2b2f;
+  --ui-glass-elevated: rgb(27 27 30 / 92%);
+  --ui-glass-sheen: linear-gradient(125deg, rgb(255 255 255 / 8%), transparent 45%, rgb(255 255 255 / 2%));
+  --ui-desktop-image: radial-gradient(ellipse at 4% 0%, #1b1c1f 0%, transparent 52%),
+                      radial-gradient(ellipse at 100% 100%, #151619 0%, transparent 58%);
+  --ui-shadow: 0 16px 48px #0000004d;
+  --ui-font: "General Sans", "Geist", ui-sans-serif, system-ui, sans-serif;
+  --ui-font-mono: "Geist Mono", ui-monospace, monospace;
+  --ui-success: #86efac;
+  --ui-success-bg: #103323;
+  --ui-success-border: #35594e;
+  --ui-warning: #e6c75e;
+  --ui-warning-bg: #3b2d13;
+  --ui-warning-border: #655532;
+  --ui-danger: #e0807a;
+  --ui-danger-bg: #421e2b;
+  --ui-danger-border: #704653;
 }
-@media (prefers-color-scheme: light) {
-  :root {
-    color-scheme: light;
-    --backdrop: #ededf0;
-    --card: #ffffff;
-    --subtle: #f8f8f8;
-    --fg: #000000;
-    --muted: #4b4b50;
-    --border: #e2e2e5;
-    --primary: #7145b8;
-    --primary-hover: #6239a3;
-    --primary-fg: #ffffff;
-    --secondary: #f0f0f2;
-    --secondary-hover: #e5e5e9;
-    --success: #23733c;
-    --success-bg: #edf7ef;
-    --success-border: #a0c7aa;
-    --warning: #8b650b;
-    --warning-bg: #fff7df;
-    --warning-border: #d0bb7d;
-    --danger: #b43939;
-    --danger-bg: #fff0f0;
-    --danger-border: #d4a6a6;
-    --shadow: 0 16px 48px rgba(36, 36, 38, 0.12);
-    --bg-glow: radial-gradient(ellipse at 3% 0%, #d9dde6 0%, transparent 56%),
-               radial-gradient(ellipse at 100% 100%, #dfe2ea 0%, transparent 58%);
-  }
+html[data-theme="light"] {
+  color-scheme: light;
+  --ui-backdrop: #ededf0;
+  --ui-background: #ffffff;
+  --ui-subtle: #f8f8f8;
+  --ui-foreground: #000000;
+  --ui-primary: #7145b8;
+  --ui-primary-foreground: #ffffff;
+  --ui-secondary: #f0f0f2;
+  --ui-muted: #4b4b50;
+  --ui-border: #e2e2e5;
+  --ui-glass-elevated: rgb(255 255 255 / 92%);
+  --ui-glass-sheen: linear-gradient(125deg, rgb(255 255 255 / 24%), transparent 45%, rgb(255 255 255 / 4%));
+  --ui-desktop-image: radial-gradient(ellipse at 3% 0%, #b3bac6 0%, transparent 56%),
+                      radial-gradient(ellipse at 100% 100%, #c5cad4 0%, transparent 58%);
+  --ui-shadow: 0 16px 48px #2424261f;
+  --ui-success: #23733c;
+  --ui-success-bg: #edf7ef;
+  --ui-success-border: #a0c7aa;
+  --ui-warning: #8b650b;
+  --ui-warning-bg: #fff7df;
+  --ui-warning-border: #d0bb7d;
+  --ui-danger: #b43939;
+  --ui-danger-bg: #fff0f0;
+  --ui-danger-border: #d4a6a6;
 }
 * { box-sizing: border-box; }
 body {
   margin: 0;
   min-height: 100dvh;
   display: grid;
-  place-items: center;
+  place-content: center;
   padding: 24px;
-  background: var(--backdrop);
-  background-image: var(--bg-glow);
-  color: var(--fg);
-  font-family: "General Sans", ui-sans-serif, system-ui, -apple-system, sans-serif;
-  font-size: 14px;
-  line-height: 1.55;
+  background: var(--ui-backdrop);
+  background-image: var(--ui-desktop-image);
+  background-attachment: fixed;
+  color: var(--ui-foreground);
+  font-family: var(--ui-font);
+  font-size: 13px;
+  line-height: 1.6;
   -webkit-font-smoothing: antialiased;
 }
-.card {
-  width: min(440px, 100%);
-  background: var(--card);
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  padding: 28px;
-  box-shadow: var(--shadow);
+.login {
+  width: min(400px, calc(100vw - 48px));
+  background: var(--ui-glass-elevated);
+  background-image: var(--ui-glass-sheen);
+  border: 1px solid var(--ui-border);
+  border-radius: 10px;
+  padding: 24px;
+  box-shadow: var(--ui-shadow);
   display: flex;
   flex-direction: column;
-  gap: 18px;
+  gap: 16px;
 }
-.brand {
+.moyai-brand {
   display: flex;
   align-items: center;
-  gap: 10px;
-}
-.brand-mark {
-  width: 24px;
-  height: 24px;
-  border-radius: 6px;
-  background: var(--primary);
-  color: var(--primary-fg);
-  display: grid;
-  place-items: center;
-  font-size: 13px;
-  font-weight: 700;
-  flex: none;
-}
-.brand-name {
+  gap: 8px;
+  min-height: 24px;
+  font-family: var(--ui-font);
   font-size: 15px;
-  font-weight: 600;
+  line-height: 1.25;
+  font-weight: 550;
   letter-spacing: -0.02em;
+  color: var(--ui-foreground);
 }
-.brand-name small {
-  font-size: 11px;
-  font-weight: 400;
-  color: var(--muted);
-  margin-left: 6px;
-}
+.moyai-brand-mark { display: block; width: 20px; height: 20px; flex: none; }
+.moyai-brand-mark-light { display: none; }
+html[data-theme="light"] .moyai-brand-mark-dark { display: none; }
+html[data-theme="light"] .moyai-brand-mark-light { display: block; }
+.moyai-brand-name { display: inline-flex; align-items: baseline; gap: 8px; white-space: nowrap; }
+.moyai-brand small { font: 400 10px/1.25 var(--ui-font); letter-spacing: 0; color: var(--ui-muted); }
 .badge {
   display: inline-flex;
   align-items: center;
   align-self: flex-start;
-  gap: 6px;
-  padding: 3px 10px;
+  padding: 2px 9px;
   border-radius: 999px;
-  font-size: 12px;
+  font-size: 11px;
   font-weight: 500;
-  border: 1px solid var(--border);
-  background: var(--subtle);
-  color: var(--muted);
+  border: 1px solid var(--ui-border);
+  background: var(--ui-subtle);
+  color: var(--ui-muted);
 }
-.badge.success { color: var(--success); background: var(--success-bg); border-color: var(--success-border); }
-.badge.warning { color: var(--warning); background: var(--warning-bg); border-color: var(--warning-border); }
-.badge.danger { color: var(--danger); background: var(--danger-bg); border-color: var(--danger-border); }
+.badge.success { color: var(--ui-success); background: var(--ui-success-bg); border-color: var(--ui-success-border); }
+.badge.warning { color: var(--ui-warning); background: var(--ui-warning-bg); border-color: var(--ui-warning-border); }
+.badge.danger { color: var(--ui-danger); background: var(--ui-danger-bg); border-color: var(--ui-danger-border); }
 h1 {
   margin: 0;
-  font-size: 20px;
-  font-weight: 600;
-  line-height: 1.3;
+  font-size: 22px;
+  font-weight: 500;
+  line-height: 1.25;
   letter-spacing: -0.02em;
 }
 .account {
-  padding: 10px 12px;
-  border-radius: 8px;
-  background: var(--subtle);
-  border: 1px solid var(--border);
-  font-size: 13px;
-  font-weight: 500;
-  color: var(--fg);
+  padding: 9px 12px;
+  border-radius: 6px;
+  background: var(--ui-subtle);
+  border: 1px solid var(--ui-border);
+  font-family: var(--ui-font-mono);
+  font-size: 12px;
+  color: var(--ui-foreground);
   overflow-wrap: anywhere;
 }
 p {
   margin: 0;
-  color: var(--muted);
-  font-size: 13.5px;
+  color: var(--ui-muted);
+  font-size: 13px;
   line-height: 1.6;
 }
 form { margin: 4px 0 0; }
@@ -517,33 +524,37 @@ button, .btn {
   align-items: center;
   justify-content: center;
   width: 100%;
-  min-height: 40px;
-  padding: 0 16px;
-  border-radius: 8px;
-  border: 0;
-  background: var(--primary);
-  color: var(--primary-fg);
-  font: 500 14px/1 inherit;
+  min-height: 36px;
+  padding: 0 14px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: var(--ui-primary);
+  color: var(--ui-primary-foreground);
+  font-family: var(--ui-font);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1;
   text-decoration: none;
   cursor: pointer;
-  transition: background 0.12s ease;
+  transition: opacity 0.12s ease, background 0.12s ease;
 }
-button:hover, .btn:hover { background: var(--primary-hover); }
+button:hover, .btn:hover { opacity: 0.92; }
 .btn.secondary {
-  background: var(--secondary);
-  color: var(--fg);
-  border: 1px solid var(--border);
+  background: var(--ui-secondary);
+  color: var(--ui-foreground);
+  border-color: var(--ui-border);
 }
-.btn.secondary:hover { background: var(--secondary-hover); }
+.btn.secondary:hover { opacity: 1; background: var(--ui-subtle); }
 button:focus-visible, .btn:focus-visible {
-  outline: 2px solid var(--primary);
+  outline: 2px solid var(--ui-primary);
   outline-offset: 2px;
 }
 .meta {
-  padding-top: 14px;
-  border-top: 1px solid var(--border);
-  font-size: 12px;
-  color: var(--muted);
+  padding-top: 12px;
+  border-top: 1px solid var(--ui-border);
+  font-family: var(--ui-font-mono);
+  font-size: 11px;
+  color: var(--ui-muted);
   overflow-wrap: anywhere;
 }
 """.strip()
@@ -559,13 +570,21 @@ def _page(
     account: str = "",
     href: tuple[str, str] | None = None,
     host: str = "",
+    appearance_script: str = "",
     status_code: int = 200,
 ) -> HTMLResponse:
+    mark_dark = _brand_mark_data_uri("white")
+    mark_light = _brand_mark_data_uri("blue")
+    marks = ""
+    if mark_dark:
+        marks += f'<img class="moyai-brand-mark moyai-brand-mark-dark" src="{mark_dark}" width="20" height="20" alt="">'
+    if mark_light:
+        marks += f'<img class="moyai-brand-mark moyai-brand-mark-light" src="{mark_light}" width="20" height="20" alt="">'
     parts = [
         (
-            '<div class="brand">'
-            '<span class="brand-mark" aria-hidden="true">M</span>'
-            '<span class="brand-name">Moyai<small>by LiteLLM</small></span>'
+            '<div class="moyai-brand">'
+            f"{marks}"
+            '<span class="moyai-brand-name">Moyai <small>by LiteLLM</small></span>'
             "</div>"
         )
     ]
@@ -588,13 +607,21 @@ def _page(
         )
     if host:
         parts.append(f'<div class="meta">{html.escape(host)}</div>')
+    script_tag = (
+        f'<script src="{html.escape(appearance_script, quote=True)}"></script>'
+        if appearance_script
+        else ""
+    )
     return HTMLResponse(
-        '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+        '<!doctype html><html lang="en" class="dark" data-theme="dark"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        '<meta name="color-scheme" content="dark">'
+        '<meta name="theme-color" content="#111111">'
+        f"{script_tag}"
         '<link rel="stylesheet" href="https://api.fontshare.com/v2/css?f[]=general-sans@1&amp;display=swap">'
         f"<title>{html.escape(heading)} · Moyai</title>"
         f"<style>{_PAGE_STYLE}</style></head>"
-        f'<body><main class="card">{"".join(parts)}</main></body></html>',
+        f'<body><main class="login">{"".join(parts)}</main></body></html>',
         status_code=status_code,
     )
 
@@ -644,12 +671,16 @@ def routes(runtime: Runtime, *, enabled: bool) -> APIRouter:
     def page_host() -> str:
         return urlsplit(settings.public_url).netloc if settings.public_url else ""
 
+    def appearance_url() -> str:
+        return app_path(settings.public_url, "/assets/appearance.js")
+
     def link_ended_page() -> HTMLResponse:
         return _page(
             LINK_ENDED,
             heading="Sign-in link expired",
             badge=("warning", "Link expired"),
             host=page_host(),
+            appearance_script=appearance_url(),
         )
 
     @router.get("/auth/litellm/chat", include_in_schema=False)
@@ -665,6 +696,7 @@ def routes(runtime: Runtime, *, enabled: bool) -> APIRouter:
             app_path(settings.public_url, "/auth/litellm/chat") + "?" + urlencode({"link": link}),
             account=sender["name"],
             host=page_host(),
+            appearance_script=appearance_url(),
         )
 
     @router.post("/auth/litellm/chat", include_in_schema=False)
@@ -689,6 +721,7 @@ def routes(runtime: Runtime, *, enabled: bool) -> APIRouter:
                 badge=("danger", "Temporarily unavailable" if exc.status_code == 503 else "Sign-in error"),
                 account=sender["name"],
                 host=page_host(),
+                appearance_script=appearance_url(),
                 status_code=exc.status_code,
             )
         return response
@@ -773,6 +806,7 @@ def routes(runtime: Runtime, *, enabled: bool) -> APIRouter:
                     account=chat["name"],
                     href=(app_path(settings.public_url, "/"), "Open Moyai"),
                     host=page_host(),
+                    appearance_script=appearance_url(),
                 )
             )
         # Signing out raises the version, which ends every product session of this person.

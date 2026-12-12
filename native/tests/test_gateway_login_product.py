@@ -1441,7 +1441,9 @@ async def test_chat_signin_page_renders_branded_html_and_retryable_error_on_gate
         page = await client.get(link)
         assert page.status_code == 200
         assert "text/html" in page.headers["content-type"]
-        assert "Moyai<small>by LiteLLM</small>" in page.text
+        assert "Moyai <small>by LiteLLM</small>" in page.text
+        assert "data:image/svg+xml;base64," in page.text
+        assert "/assets/appearance.js" in page.text
         assert "Slack account UALICE001" in page.text
         assert "moyai.example" in page.text
         assert "Continue with LiteLLM Gateway" in page.text
