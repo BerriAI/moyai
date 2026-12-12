@@ -19,7 +19,9 @@ import secrets
 import time
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
+from functools import lru_cache
 from http.cookiejar import Cookie, CookieJar, DefaultCookiePolicy
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlencode, urlsplit
 from urllib.request import Request as CookieRequest
@@ -363,12 +365,264 @@ def chat_link(database: Database, sender_id: str, audit: int) -> str:
     })})
 
 
-def _page(text: str, action: str = "") -> HTMLResponse:
+_STATIC_ASSETS = Path(__file__).resolve().parent / "static" / "assets"
+_WEB_ASSETS = Path(__file__).resolve().parents[2] / "web" / "assets"
+
+
+@lru_cache(maxsize=2)
+def _brand_mark_data_uri(variant: str) -> str:
+    candidates = sorted(_STATIC_ASSETS.glob(f"moyai-mark-{variant}*.svg"))
+    source = candidates[0] if candidates else _WEB_ASSETS / f"moyai-mark-{variant}.svg"
+    if not source.is_file():
+        return ""
+    encoded = base64.b64encode(source.read_bytes()).decode("ascii")
+    return f"data:image/svg+xml;base64,{encoded}"
+
+
+_PAGE_STYLE = """
+:root {
+  color-scheme: dark;
+  --ui-backdrop: #0b0b0b;
+  --ui-background: #181818;
+  --ui-subtle: #151515;
+  --ui-foreground: #ededed;
+  --ui-primary: #b69af7;
+  --ui-primary-foreground: #17131f;
+  --ui-secondary: #222225;
+  --ui-muted: #aeb0b5;
+  --ui-border: #2b2b2f;
+  --ui-glass-elevated: rgb(27 27 30 / 92%);
+  --ui-glass-sheen: linear-gradient(125deg, rgb(255 255 255 / 8%), transparent 45%, rgb(255 255 255 / 2%));
+  --ui-desktop-image: radial-gradient(ellipse at 4% 0%, #1b1c1f 0%, transparent 52%),
+                      radial-gradient(ellipse at 100% 100%, #151619 0%, transparent 58%);
+  --ui-shadow: 0 16px 48px #0000004d;
+  --ui-font: "General Sans", "Geist", ui-sans-serif, system-ui, sans-serif;
+  --ui-font-mono: "Geist Mono", ui-monospace, monospace;
+  --ui-success: #86efac;
+  --ui-success-bg: #103323;
+  --ui-success-border: #35594e;
+  --ui-warning: #e6c75e;
+  --ui-warning-bg: #3b2d13;
+  --ui-warning-border: #655532;
+  --ui-danger: #e0807a;
+  --ui-danger-bg: #421e2b;
+  --ui-danger-border: #704653;
+}
+html[data-theme="light"] {
+  color-scheme: light;
+  --ui-backdrop: #ededf0;
+  --ui-background: #ffffff;
+  --ui-subtle: #f8f8f8;
+  --ui-foreground: #000000;
+  --ui-primary: #7145b8;
+  --ui-primary-foreground: #ffffff;
+  --ui-secondary: #f0f0f2;
+  --ui-muted: #4b4b50;
+  --ui-border: #e2e2e5;
+  --ui-glass-elevated: rgb(255 255 255 / 92%);
+  --ui-glass-sheen: linear-gradient(125deg, rgb(255 255 255 / 24%), transparent 45%, rgb(255 255 255 / 4%));
+  --ui-desktop-image: radial-gradient(ellipse at 3% 0%, #b3bac6 0%, transparent 56%),
+                      radial-gradient(ellipse at 100% 100%, #c5cad4 0%, transparent 58%);
+  --ui-shadow: 0 16px 48px #2424261f;
+  --ui-success: #23733c;
+  --ui-success-bg: #edf7ef;
+  --ui-success-border: #a0c7aa;
+  --ui-warning: #8b650b;
+  --ui-warning-bg: #fff7df;
+  --ui-warning-border: #d0bb7d;
+  --ui-danger: #b43939;
+  --ui-danger-bg: #fff0f0;
+  --ui-danger-border: #d4a6a6;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  min-height: 100dvh;
+  display: grid;
+  place-content: center;
+  padding: 24px;
+  background: var(--ui-backdrop);
+  background-image: var(--ui-desktop-image);
+  background-attachment: fixed;
+  color: var(--ui-foreground);
+  font-family: var(--ui-font);
+  font-size: 13px;
+  line-height: 1.6;
+  -webkit-font-smoothing: antialiased;
+}
+.login {
+  width: min(400px, calc(100vw - 48px));
+  background: var(--ui-glass-elevated);
+  background-image: var(--ui-glass-sheen);
+  border: 1px solid var(--ui-border);
+  border-radius: 10px;
+  padding: 24px;
+  box-shadow: var(--ui-shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.moyai-brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 24px;
+  font-family: var(--ui-font);
+  font-size: 15px;
+  line-height: 1.25;
+  font-weight: 550;
+  letter-spacing: -0.02em;
+  color: var(--ui-foreground);
+}
+.moyai-brand-mark { display: block; width: 20px; height: 20px; flex: none; }
+.moyai-brand-mark-light { display: none; }
+html[data-theme="light"] .moyai-brand-mark-dark { display: none; }
+html[data-theme="light"] .moyai-brand-mark-light { display: block; }
+.moyai-brand-name { display: inline-flex; align-items: baseline; gap: 8px; white-space: nowrap; }
+.moyai-brand small { font: 400 10px/1.25 var(--ui-font); letter-spacing: 0; color: var(--ui-muted); }
+.badge {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  border: 1px solid var(--ui-border);
+  background: var(--ui-subtle);
+  color: var(--ui-muted);
+}
+.badge.success { color: var(--ui-success); background: var(--ui-success-bg); border-color: var(--ui-success-border); }
+.badge.warning { color: var(--ui-warning); background: var(--ui-warning-bg); border-color: var(--ui-warning-border); }
+.badge.danger { color: var(--ui-danger); background: var(--ui-danger-bg); border-color: var(--ui-danger-border); }
+h1 {
+  margin: 0;
+  font-size: 22px;
+  font-weight: 500;
+  line-height: 1.25;
+  letter-spacing: -0.02em;
+}
+.account {
+  padding: 9px 12px;
+  border-radius: 6px;
+  background: var(--ui-subtle);
+  border: 1px solid var(--ui-border);
+  font-family: var(--ui-font-mono);
+  font-size: 12px;
+  color: var(--ui-foreground);
+  overflow-wrap: anywhere;
+}
+p {
+  margin: 0;
+  color: var(--ui-muted);
+  font-size: 13px;
+  line-height: 1.6;
+}
+form { margin: 4px 0 0; }
+button, .btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  min-height: 36px;
+  padding: 0 14px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: var(--ui-primary);
+  color: var(--ui-primary-foreground);
+  font-family: var(--ui-font);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1;
+  text-decoration: none;
+  cursor: pointer;
+  transition: opacity 0.12s ease, background 0.12s ease;
+}
+button:hover, .btn:hover { opacity: 0.92; }
+.btn.secondary {
+  background: var(--ui-secondary);
+  color: var(--ui-foreground);
+  border-color: var(--ui-border);
+}
+.btn.secondary:hover { opacity: 1; background: var(--ui-subtle); }
+button:focus-visible, .btn:focus-visible {
+  outline: 2px solid var(--ui-primary);
+  outline-offset: 2px;
+}
+.meta {
+  padding-top: 12px;
+  border-top: 1px solid var(--ui-border);
+  font-family: var(--ui-font-mono);
+  font-size: 11px;
+  color: var(--ui-muted);
+  overflow-wrap: anywhere;
+}
+""".strip()
+
+
+def _page(
+    text: str,
+    action: str = "",
+    *,
+    heading: str = "Sign in with LiteLLM Gateway",
+    button: str = "Continue with LiteLLM Gateway",
+    badge: tuple[str, str] | None = None,
+    account: str = "",
+    href: tuple[str, str] | None = None,
+    host: str = "",
+    appearance_script: str = "",
+    status_code: int = 200,
+) -> HTMLResponse:
+    mark_dark = _brand_mark_data_uri("white")
+    mark_light = _brand_mark_data_uri("blue")
+    marks = ""
+    if mark_dark:
+        marks += f'<img class="moyai-brand-mark moyai-brand-mark-dark" src="{mark_dark}" width="20" height="20" alt="">'
+    if mark_light:
+        marks += f'<img class="moyai-brand-mark moyai-brand-mark-light" src="{mark_light}" width="20" height="20" alt="">'
+    parts = [
+        (
+            '<div class="moyai-brand">'
+            f"{marks}"
+            '<span class="moyai-brand-name">Moyai <small>by LiteLLM</small></span>'
+            "</div>"
+        )
+    ]
+    if badge is not None:
+        tone, label = badge
+        parts.append(f'<span class="badge {html.escape(tone, quote=True)}">{html.escape(label)}</span>')
+    parts.append(f"<h1>{html.escape(heading)}</h1>")
+    if account:
+        parts.append(f'<div class="account">{html.escape(account)}</div>')
+    parts.append(f"<p>{html.escape(text)}</p>")
+    if action:
+        parts.append(
+            f'<form method="post" action="{html.escape(action, quote=True)}">'
+            f'<button type="submit">{html.escape(button)}</button></form>'
+        )
+    if href is not None:
+        link_url, link_label = href
+        parts.append(
+            f'<a class="btn secondary" href="{html.escape(link_url, quote=True)}">{html.escape(link_label)}</a>'
+        )
+    if host:
+        parts.append(f'<div class="meta">{html.escape(host)}</div>')
+    script_tag = (
+        f'<script src="{html.escape(appearance_script, quote=True)}"></script>'
+        if appearance_script
+        else ""
+    )
     return HTMLResponse(
-        '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">'
-        f"<title>Sign in · Moyai</title></head><body><p>{html.escape(text)}</p>"
-        + (f'<form method="post" action="{html.escape(action)}"><button>Continue</button></form>' if action else "")
-        + "</body></html>"
+        '<!doctype html><html lang="en" class="dark" data-theme="dark"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        '<meta name="color-scheme" content="dark">'
+        '<meta name="theme-color" content="#111111">'
+        f"{script_tag}"
+        '<link rel="stylesheet" href="https://api.fontshare.com/v2/css?f[]=general-sans@1&amp;display=swap">'
+        f"<title>{html.escape(heading)} · Moyai</title>"
+        f"<style>{_PAGE_STYLE}</style></head>"
+        f'<body><main class="login">{"".join(parts)}</main></body></html>',
+        status_code=status_code,
     )
 
 
@@ -414,26 +668,62 @@ def routes(runtime: Runtime, *, enabled: bool) -> APIRouter:
     async def start(request: Request, response: Response) -> SignInRedirect:
         return SignInRedirect(url=await begin(request, response))
 
+    def page_host() -> str:
+        return urlsplit(settings.public_url).netloc if settings.public_url else ""
+
+    def appearance_url() -> str:
+        return app_path(settings.public_url, "/assets/appearance.js")
+
+    def link_ended_page() -> HTMLResponse:
+        return _page(
+            LINK_ENDED,
+            heading="Sign-in link expired",
+            badge=("warning", "Link expired"),
+            host=page_host(),
+            appearance_script=appearance_url(),
+        )
+
     @router.get("/auth/litellm/chat", include_in_schema=False)
     async def chat(link: str = "") -> HTMLResponse:
         sender = chat_sender(link)
         if sender is None:
-            return _page(LINK_ENDED)
+            return link_ended_page()
         # Whoever signs in reads whose chat account they are taking on: a link someone else sent is that person's.
         return _page(
             f"Sign in with LiteLLM Gateway to make the {sender['name']} you in Moyai. Whoever uses that account can "
             "then message Moyai as you: it is charged to you and can use your memory and your connected accounts. "
             "Continue only if you asked Moyai for this link yourself. If someone sent it to you, close this page.",
             app_path(settings.public_url, "/auth/litellm/chat") + "?" + urlencode({"link": link}),
+            account=sender["name"],
+            host=page_host(),
+            appearance_script=appearance_url(),
         )
 
     @router.post("/auth/litellm/chat", include_in_schema=False)
     async def chat_start(request: Request, link: str = "") -> Response:
         sender = chat_sender(link)
         if sender is None:
-            return _page(LINK_ENDED)
+            return link_ended_page()
         response = Response(status_code=303)
-        response.headers["Location"] = await begin(request, response, chat=sender)
+        try:
+            response.headers["Location"] = await begin(request, response, chat=sender)
+        except HTTPException as exc:
+            retry_action = (
+                app_path(settings.public_url, "/auth/litellm/chat") + "?" + urlencode({"link": link})
+                if exc.status_code == 503
+                else ""
+            )
+            return _page(
+                str(exc.detail),
+                retry_action,
+                heading="Sign-in temporarily unavailable" if exc.status_code == 503 else "Unable to sign in",
+                button="Try again",
+                badge=("danger", "Temporarily unavailable" if exc.status_code == 503 else "Sign-in error"),
+                account=sender["name"],
+                host=page_host(),
+                appearance_script=appearance_url(),
+                status_code=exc.status_code,
+            )
         return response
 
     @router.get("/auth/litellm/callback", include_in_schema=False)
@@ -504,11 +794,21 @@ def routes(runtime: Runtime, *, enabled: bool) -> APIRouter:
             waiting = await source_io(product.store_proxy.link_sender_to_gateway, chat["id"], chat["audit"], account, chat["name"])
             if waiting is not None:
                 waiting += await database.bot_teams.release(chat["id"]) + await runtime.bot_slack.profiles.release(chat["id"])
-            response = finished(_page(LINK_ENDED if waiting is None else (
-                f"The {chat['name']} is now you in Moyai. "
-                + ("Moyai is answering the message you sent." if waiting else "Send Moyai your message again.")
-                + " To undo this, sign out of Moyai."
-            )))
+            response = finished(
+                link_ended_page()
+                if waiting is None
+                else _page(
+                    f"The {chat['name']} is now you in Moyai. "
+                    + ("Moyai is answering the message you sent." if waiting else "Send Moyai your message again.")
+                    + " To undo this, sign out of Moyai.",
+                    heading="Account linked",
+                    badge=("success", "Connected"),
+                    account=chat["name"],
+                    href=(app_path(settings.public_url, "/"), "Open Moyai"),
+                    host=page_host(),
+                    appearance_script=appearance_url(),
+                )
+            )
         # Signing out raises the version, which ends every product session of this person.
         with _timing("session_cookie"):
             product.security.new_session(
