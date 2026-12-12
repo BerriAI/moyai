@@ -96,9 +96,9 @@ A person's own automations use their GitHub and GitLab sign-ins whether or not
 Flipping it changes nothing for the person's chats. Gmail and Calendar are the
 exception: there a flip still counts as a change to the account, so a run in
 flight stops and the next message starts from the visible conversation.
-Where a GitLab does not offer its tool server, or does not allow it for the
-person, the built-in agent goes on without GitLab tools and says the connection
-is unavailable; `git` in a CLI chat is not affected.
+Where GitHub's or GitLab's hosted tool server is unavailable or does not allow
+it for the person, the built-in agent goes on without those tools and says the
+connection is unavailable; `git` and `gh` in a CLI chat are not affected.
 
 Setting either GitHub App user field selects that registration, even when a
 classic OAuth pair is also configured. Both fields must be present to connect.

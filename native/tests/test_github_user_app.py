@@ -145,3 +145,34 @@ async def test_built_in_agent_gets_gitlabs_own_tools_with_the_persons_sign_in_an
     monkeypatch.setattr("moyai.personal_oauth_tools.remote_mcp_toolset", Mock(side_effect=TimeoutError))
     await Agent(model, capabilities=[connection_tools(service.security)]).run("Hello", deps=scope)
     assert [tool.name for tool in model.last_model_request_parameters.function_tools] == ["gitlab_own-sign_connection_unavailable"]
+
+
+async def test_personal_github_remote_mcp_discovery_failure_marks_connection_unavailable(service, monkeypatch):
+    import httpx
+    from pydantic_ai_harness.github import GitHub
+
+    scope = RunScope("session", "turn", "person", "model", [Grant("own-sign-in", "github", 1, "", False, {"oauth": True})])
+    service.credentials, service.check = AsyncMock(return_value={"access_token": "the-persons-own-token"}), AsyncMock()
+    monkeypatch.setattr("moyai.runtime.current", lambda: SimpleNamespace(product_connections=service, database=SimpleNamespace(authorize_scope=AsyncMock())))
+
+    def rejected(request):
+        return httpx.Response(403, text="forbidden", request=request)
+
+    real_get_toolset = GitHub.get_toolset
+
+    def mocked_get_toolset(self):
+        toolset = real_get_toolset(self)
+        toolset.client.transport.httpx_client_factory = lambda **kwargs: httpx.AsyncClient(
+            transport=httpx.MockTransport(rejected),
+        )
+        return toolset
+
+    monkeypatch.setattr(GitHub, "get_toolset", mocked_get_toolset)
+    model = TestModel(call_tools=[], custom_output_text="Done")
+    result = await Agent(model, capabilities=[connection_tools(service.security)]).run("Hello", deps=scope)
+    assert result.output == "Done"
+    assert [tool.name for tool in model.last_model_request_parameters.function_tools] == ["github_own-sign_connection_unavailable"]
+
+    service.credentials.side_effect = PermissionError("Your personal connection could not be renewed.")
+    with pytest.raises(PermissionError, match="could not be renewed"):
+        await Agent(model, capabilities=[connection_tools(service.security)]).run("Hello", deps=scope)

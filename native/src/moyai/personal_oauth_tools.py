@@ -53,7 +53,7 @@ class PersonalOAuthToolset(AbstractToolset[RunScope]):
         except PermissionError:
             raise
         except Exception as error:  # Provider exceptions may contain credentials.
-            if self.grant.kind == "gitlab" and remote_discovery_failure(error):
+            if self.grant.kind in ("github", "gitlab") and remote_discovery_failure(error):
                 raise  # The optional wrapper turns this into "unavailable" and shows the chat nothing of the error.
             raise ToolFailed("Could not load this personal connection. Reconnect it in Settings if access expired.") from None
 
