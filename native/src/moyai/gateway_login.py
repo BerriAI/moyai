@@ -363,12 +363,239 @@ def chat_link(database: Database, sender_id: str, audit: int) -> str:
     })})
 
 
-def _page(text: str, action: str = "") -> HTMLResponse:
+_PAGE_STYLE = """
+:root {
+  color-scheme: dark;
+  --backdrop: #0b0b0b;
+  --card: #181818;
+  --subtle: #151515;
+  --fg: #ededed;
+  --muted: #aeb0b5;
+  --border: #2b2b2f;
+  --primary: #b69af7;
+  --primary-hover: #c5aff9;
+  --primary-fg: #17131f;
+  --secondary: #222225;
+  --secondary-hover: #2c2c30;
+  --success: #86efac;
+  --success-bg: #103323;
+  --success-border: #35594e;
+  --warning: #e6c75e;
+  --warning-bg: #3b2d13;
+  --warning-border: #655532;
+  --danger: #e0807a;
+  --danger-bg: #421e2b;
+  --danger-border: #704653;
+  --shadow: 0 16px 48px rgba(0, 0, 0, 0.45);
+  --bg-glow: radial-gradient(ellipse at 4% 0%, #1b1c1f 0%, transparent 52%),
+             radial-gradient(ellipse at 100% 100%, #151619 0%, transparent 58%);
+}
+@media (prefers-color-scheme: light) {
+  :root {
+    color-scheme: light;
+    --backdrop: #ededf0;
+    --card: #ffffff;
+    --subtle: #f8f8f8;
+    --fg: #000000;
+    --muted: #4b4b50;
+    --border: #e2e2e5;
+    --primary: #7145b8;
+    --primary-hover: #6239a3;
+    --primary-fg: #ffffff;
+    --secondary: #f0f0f2;
+    --secondary-hover: #e5e5e9;
+    --success: #23733c;
+    --success-bg: #edf7ef;
+    --success-border: #a0c7aa;
+    --warning: #8b650b;
+    --warning-bg: #fff7df;
+    --warning-border: #d0bb7d;
+    --danger: #b43939;
+    --danger-bg: #fff0f0;
+    --danger-border: #d4a6a6;
+    --shadow: 0 16px 48px rgba(36, 36, 38, 0.12);
+    --bg-glow: radial-gradient(ellipse at 3% 0%, #d9dde6 0%, transparent 56%),
+               radial-gradient(ellipse at 100% 100%, #dfe2ea 0%, transparent 58%);
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  min-height: 100dvh;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: var(--backdrop);
+  background-image: var(--bg-glow);
+  color: var(--fg);
+  font-family: "General Sans", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  font-size: 14px;
+  line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+}
+.card {
+  width: min(440px, 100%);
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 28px;
+  box-shadow: var(--shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.brand-mark {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  background: var(--primary);
+  color: var(--primary-fg);
+  display: grid;
+  place-items: center;
+  font-size: 13px;
+  font-weight: 700;
+  flex: none;
+}
+.brand-name {
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+}
+.brand-name small {
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--muted);
+  margin-left: 6px;
+}
+.badge {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  gap: 6px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  border: 1px solid var(--border);
+  background: var(--subtle);
+  color: var(--muted);
+}
+.badge.success { color: var(--success); background: var(--success-bg); border-color: var(--success-border); }
+.badge.warning { color: var(--warning); background: var(--warning-bg); border-color: var(--warning-border); }
+.badge.danger { color: var(--danger); background: var(--danger-bg); border-color: var(--danger-border); }
+h1 {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: -0.02em;
+}
+.account {
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--subtle);
+  border: 1px solid var(--border);
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+p {
+  margin: 0;
+  color: var(--muted);
+  font-size: 13.5px;
+  line-height: 1.6;
+}
+form { margin: 4px 0 0; }
+button, .btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  min-height: 40px;
+  padding: 0 16px;
+  border-radius: 8px;
+  border: 0;
+  background: var(--primary);
+  color: var(--primary-fg);
+  font: 500 14px/1 inherit;
+  text-decoration: none;
+  cursor: pointer;
+  transition: background 0.12s ease;
+}
+button:hover, .btn:hover { background: var(--primary-hover); }
+.btn.secondary {
+  background: var(--secondary);
+  color: var(--fg);
+  border: 1px solid var(--border);
+}
+.btn.secondary:hover { background: var(--secondary-hover); }
+button:focus-visible, .btn:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+.meta {
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+""".strip()
+
+
+def _page(
+    text: str,
+    action: str = "",
+    *,
+    heading: str = "Sign in with LiteLLM Gateway",
+    button: str = "Continue with LiteLLM Gateway",
+    badge: tuple[str, str] | None = None,
+    account: str = "",
+    href: tuple[str, str] | None = None,
+    host: str = "",
+    status_code: int = 200,
+) -> HTMLResponse:
+    parts = [
+        (
+            '<div class="brand">'
+            '<span class="brand-mark" aria-hidden="true">M</span>'
+            '<span class="brand-name">Moyai<small>by LiteLLM</small></span>'
+            "</div>"
+        )
+    ]
+    if badge is not None:
+        tone, label = badge
+        parts.append(f'<span class="badge {html.escape(tone, quote=True)}">{html.escape(label)}</span>')
+    parts.append(f"<h1>{html.escape(heading)}</h1>")
+    if account:
+        parts.append(f'<div class="account">{html.escape(account)}</div>')
+    parts.append(f"<p>{html.escape(text)}</p>")
+    if action:
+        parts.append(
+            f'<form method="post" action="{html.escape(action, quote=True)}">'
+            f'<button type="submit">{html.escape(button)}</button></form>'
+        )
+    if href is not None:
+        link_url, link_label = href
+        parts.append(
+            f'<a class="btn secondary" href="{html.escape(link_url, quote=True)}">{html.escape(link_label)}</a>'
+        )
+    if host:
+        parts.append(f'<div class="meta">{html.escape(host)}</div>')
     return HTMLResponse(
-        '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">'
-        f"<title>Sign in · Moyai</title></head><body><p>{html.escape(text)}</p>"
-        + (f'<form method="post" action="{html.escape(action)}"><button>Continue</button></form>' if action else "")
-        + "</body></html>"
+        '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        '<link rel="stylesheet" href="https://api.fontshare.com/v2/css?f[]=general-sans@1&amp;display=swap">'
+        f"<title>{html.escape(heading)} · Moyai</title>"
+        f"<style>{_PAGE_STYLE}</style></head>"
+        f'<body><main class="card">{"".join(parts)}</main></body></html>',
+        status_code=status_code,
     )
 
 
@@ -414,26 +641,56 @@ def routes(runtime: Runtime, *, enabled: bool) -> APIRouter:
     async def start(request: Request, response: Response) -> SignInRedirect:
         return SignInRedirect(url=await begin(request, response))
 
+    def page_host() -> str:
+        return urlsplit(settings.public_url).netloc if settings.public_url else ""
+
+    def link_ended_page() -> HTMLResponse:
+        return _page(
+            LINK_ENDED,
+            heading="Sign-in link expired",
+            badge=("warning", "Link expired"),
+            host=page_host(),
+        )
+
     @router.get("/auth/litellm/chat", include_in_schema=False)
     async def chat(link: str = "") -> HTMLResponse:
         sender = chat_sender(link)
         if sender is None:
-            return _page(LINK_ENDED)
+            return link_ended_page()
         # Whoever signs in reads whose chat account they are taking on: a link someone else sent is that person's.
         return _page(
             f"Sign in with LiteLLM Gateway to make the {sender['name']} you in Moyai. Whoever uses that account can "
             "then message Moyai as you: it is charged to you and can use your memory and your connected accounts. "
             "Continue only if you asked Moyai for this link yourself. If someone sent it to you, close this page.",
             app_path(settings.public_url, "/auth/litellm/chat") + "?" + urlencode({"link": link}),
+            account=sender["name"],
+            host=page_host(),
         )
 
     @router.post("/auth/litellm/chat", include_in_schema=False)
     async def chat_start(request: Request, link: str = "") -> Response:
         sender = chat_sender(link)
         if sender is None:
-            return _page(LINK_ENDED)
+            return link_ended_page()
         response = Response(status_code=303)
-        response.headers["Location"] = await begin(request, response, chat=sender)
+        try:
+            response.headers["Location"] = await begin(request, response, chat=sender)
+        except HTTPException as exc:
+            retry_action = (
+                app_path(settings.public_url, "/auth/litellm/chat") + "?" + urlencode({"link": link})
+                if exc.status_code == 503
+                else ""
+            )
+            return _page(
+                str(exc.detail),
+                retry_action,
+                heading="Sign-in temporarily unavailable" if exc.status_code == 503 else "Unable to sign in",
+                button="Try again",
+                badge=("danger", "Temporarily unavailable" if exc.status_code == 503 else "Sign-in error"),
+                account=sender["name"],
+                host=page_host(),
+                status_code=exc.status_code,
+            )
         return response
 
     @router.get("/auth/litellm/callback", include_in_schema=False)
@@ -504,11 +761,20 @@ def routes(runtime: Runtime, *, enabled: bool) -> APIRouter:
             waiting = await source_io(product.store_proxy.link_sender_to_gateway, chat["id"], chat["audit"], account, chat["name"])
             if waiting is not None:
                 waiting += await database.bot_teams.release(chat["id"]) + await runtime.bot_slack.profiles.release(chat["id"])
-            response = finished(_page(LINK_ENDED if waiting is None else (
-                f"The {chat['name']} is now you in Moyai. "
-                + ("Moyai is answering the message you sent." if waiting else "Send Moyai your message again.")
-                + " To undo this, sign out of Moyai."
-            )))
+            response = finished(
+                link_ended_page()
+                if waiting is None
+                else _page(
+                    f"The {chat['name']} is now you in Moyai. "
+                    + ("Moyai is answering the message you sent." if waiting else "Send Moyai your message again.")
+                    + " To undo this, sign out of Moyai.",
+                    heading="Account linked",
+                    badge=("success", "Connected"),
+                    account=chat["name"],
+                    href=(app_path(settings.public_url, "/"), "Open Moyai"),
+                    host=page_host(),
+                )
+            )
         # Signing out raises the version, which ends every product session of this person.
         with _timing("session_cookie"):
             product.security.new_session(

@@ -1420,3 +1420,40 @@ async def test_a_bots_own_slack_app_sends_the_sign_in_link_and_then_answers_that
             taken, sent = await db.scalar(select(SlackInbox.id).where(SlackInbox.status == "bot_admitted").order_by(SlackInbox.created_at)), len(slack_sdk.calls)
         await slack.profiles.refresh(taken)  # A message that was already taken up is shown no link.
         assert len(await slack_message()) == 1 and len(slack_sdk.calls) == sent + 1
+
+
+async def test_chat_signin_page_renders_branded_html_and_retryable_error_on_gateway_503(product):
+    from moyai import gateway_login
+
+    runtime, gateway, browser = product
+    link = gateway_login.chat_link(runtime, "slack:TTEST0001:UALICE001", "Slack account UALICE001")
+    fail_once = True
+
+    def upstream(request):
+        nonlocal fail_once
+        if fail_once:
+            fail_once = False
+            return httpx.Response(503)
+        return gateway(request)
+
+    runtime.database.gateway_login_transport = httpx.MockTransport(upstream)
+    async with browser() as client:
+        page = await client.get(link)
+        assert page.status_code == 200
+        assert "text/html" in page.headers["content-type"]
+        assert "Moyai<small>by LiteLLM</small>" in page.text
+        assert "Slack account UALICE001" in page.text
+        assert "moyai.example" in page.text
+        assert "Continue with LiteLLM Gateway" in page.text
+
+        failed = await client.post(link)
+        assert failed.status_code == 503
+        assert "text/html" in failed.headers["content-type"]
+        assert "Sign-in temporarily unavailable" in failed.text
+        assert "LiteLLM Gateway sign-in is temporarily unavailable." in failed.text
+        assert "Try again" in failed.text
+
+        retried = await client.post(link)
+        assert retried.status_code == 303
+        assert retried.headers["location"].startswith(GATEWAY + "/authorize?")
+
