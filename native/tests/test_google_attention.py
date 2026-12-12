@@ -91,11 +91,15 @@ async def google(automations, canonical_connections, monkeypatch):
             "label": "owner@example.test",
         }
 
+    async def probe_ok(token, *, mcp_url=None):
+        return None
+
     # Only provider I/O is replaced. Identity, consent state, transactions,
     # enrollment, context capture, schedule reconciliation and fencing are real.
     monkeypatch.setattr(personal_oauth, "client_identity", client_identity)
     monkeypatch.setattr(personal_oauth, "authorization_url", authorization_url)
     monkeypatch.setattr(personal_oauth, "exchange", exchange)
+    monkeypatch.setattr(personal_oauth, "probe_github_mcp", probe_ok)
     app = FastAPI()
     app.include_router(personal_oauth.routes(cast(Runtime, runtime), actor))
     app.include_router(connection_attention_api.routes(cast(Runtime, runtime), actor))

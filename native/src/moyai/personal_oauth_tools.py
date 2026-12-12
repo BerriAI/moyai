@@ -61,7 +61,7 @@ def _iter_exception_leaves(error: BaseException, seen: set[int] | None = None) -
         leaves: list[BaseException] = []
         for item in error.exceptions:
             leaves.extend(_iter_exception_leaves(item, visited))
-        return leaves or [error]
+        return leaves
     chained = error.__cause__ or error.__context__
     if chained is not None:
         nested = _iter_exception_leaves(chained, visited)
@@ -93,7 +93,7 @@ def safe_provider_error(error: BaseException) -> dict[str, Any]:
                 "www_authenticate": "",
                 "detail": redact_provider_text(f"code={item.error.code} {item.error.message}"),
             }
-    leaf = chain[-1]
+    leaf = chain[-1] if chain else error
     return {
         "error_type": type(leaf).__name__,
         "status_code": None,
