@@ -269,3 +269,16 @@ async def test_personal_github_mcp_failure_logs_safe_http_status_without_credent
     assert any("get_tools" in msg and "status=403" in msg for msg in messages)
     assert any("connect_probe" in msg and "status=403" in msg for msg in messages)
     assert all(secret_like not in msg for msg in messages)
+
+
+def test_safe_provider_error_unwraps_cyclic_exception_group_context():
+    from moyai.personal_oauth_tools import safe_provider_error
+
+    leaf = RuntimeError("connection refused")
+    inner_group = ExceptionGroup("inner", [leaf])
+    leaf.__context__ = inner_group
+    outer_group = ExceptionGroup("outer", [leaf])
+
+    info = safe_provider_error(outer_group)
+    assert info["error_type"] == "RuntimeError"
+    assert info["detail"] == "connection refused"
