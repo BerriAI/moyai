@@ -174,26 +174,35 @@ def remote_discovery_failure(error: BaseException) -> bool:
 
 
 def unavailable_mcp_tools(
-    identity: str, prefix: str, turn_id: str, authorize: Callable[[], Awaitable[None]],
+    identity: str, prefix: str, turn_id: str, authorize: Callable[[], Awaitable[None]], *, reconnect: bool = False,
 ) -> FunctionToolset[RunScope]:
     """A host-owned status that can be reconstructed without contacting MCP."""
     tools: FunctionToolset[RunScope] = FunctionToolset()
+    metadata: dict[str, Any] = {
+        "moyai_mcp_unavailable": identity, "moyai_mcp_turn": turn_id,
+        "annotations": {"readOnlyHint": True},
+    }
+    if reconnect:
+        metadata["moyai_mcp_reconnect"] = True
 
     @tools.tool_plain(
         name=f"{prefix}_connection_unavailable",
-        metadata={
-            "moyai_mcp_unavailable": identity, "moyai_mcp_turn": turn_id,
-            "annotations": {"readOnlyHint": True},
-        },
+        metadata=metadata,
     )
     async def connection_unavailable() -> str:
-        """This MCP source could not connect or finish tool discovery.
+        """This connection could not connect, renew credentials, or finish tool discovery.
 
         Report the limitation; no fresh result or successful empty read was
         obtained. Permitted saved evidence is historical context only.
         Reading this status does not retry the connection.
         """
         await authorize()
+        if reconnect:
+            return (
+                "Connection unavailable: this personal sign-in expired or could not be renewed. "
+                "Ask the user to reconnect it in Settings > Connections. "
+                "No fresh source result was obtained. This status did not retry the connection."
+            )
         return (
             "MCP source unavailable: connection or tool discovery failed. "
             "No fresh source result was obtained. Disclose this limitation and use "
@@ -220,11 +229,20 @@ class OptionalMCPToolset(WrapperToolset[RunScope]):
         return None
 
     async def get_tools(self, ctx: RunContext[RunScope]) -> dict[str, ToolsetTool[RunScope]]:
+        from app.connector_errors import ConnectorError
+
+        from .personal_oauth import PersonalOAuthReconnectRequired
+
         await self.authorize()
         try:
             tools = await super().get_tools(ctx)
+        except PersonalOAuthReconnectRequired:
+            self.wrapped = unavailable_mcp_tools(
+                self.source_id, self.prefix, ctx.deps.turn_id, self.authorize, reconnect=True,
+            )
+            tools = await super().get_tools(ctx)
         except Exception as error:
-            if not remote_discovery_failure(error):
+            if not (remote_discovery_failure(error) or isinstance(error, ConnectorError)):
                 raise
             self.wrapped = unavailable_mcp_tools(self.source_id, self.prefix, ctx.deps.turn_id, self.authorize)
             tools = await super().get_tools(ctx)

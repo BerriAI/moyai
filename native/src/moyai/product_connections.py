@@ -767,11 +767,19 @@ class ProductGitHubToolset(AbstractToolset[RunScope]):
         return github.get_toolset()
 
     async def get_tools(self, ctx: RunContext[RunScope]) -> dict[str, ToolsetTool[RunScope]]:
-        from .connection_policy import PROHIBITED_TOOLS, read_only_tool
+        from app.connector_errors import ConnectorError
 
-        native = await self._native()
-        async with native:
-            tools = await native.get_tools(ctx)
+        from .connection_policy import PROHIBITED_TOOLS, read_only_tool
+        from .mcp_remote import remote_discovery_failure
+
+        try:
+            native = await self._native()
+            async with native:
+                tools = await native.get_tools(ctx)
+        except Exception as error:
+            if not (remote_discovery_failure(error) or isinstance(error, ConnectorError)):
+                raise
+            tools = {}
         # Unknown writes/global searches are never inherited from a catalog change.
         selected = {
             name: tool for name, tool in tools.items()

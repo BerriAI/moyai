@@ -129,10 +129,26 @@ def gateway_toolset(database: Database, scope: RunScope, grant: Grant) -> Abstra
 
         parts.append(DynamicToolset(mcp_tools, id=f"gateway_mcp_catalog_{grant.id}"))
     elif config.mcp and discovery and discovery.mcp.status == "ready":
-        parts.append(remote_mcp_toolset(
+        from pydantic_ai.toolsets.abstract import ToolsetTool
+        from pydantic_ai.toolsets.wrapper import WrapperToolset
+
+        from .mcp_remote import remote_discovery_failure
+
+        remote = remote_mcp_toolset(
             config.endpoint_config("/mcp"), client.credential, client.allowed_origins,
             identity=f"gateway_mcp_{grant.id}", authorize=authorize,
-        ))
+        )
+
+        class _OptionalGatewayMCP(WrapperToolset[RunScope]):
+            async def get_tools(self, ctx: RunContext[RunScope]) -> dict[str, ToolsetTool[RunScope]]:
+                try:
+                    return await super().get_tools(ctx)
+                except Exception as error:
+                    if not remote_discovery_failure(error):
+                        raise
+                    return {}
+
+        parts.append(_OptionalGatewayMCP(remote))
     if config.skills:
         skills: FunctionToolset[RunScope] = FunctionToolset(id=f"gateway_skills_{grant.id}", max_retries=0)
 

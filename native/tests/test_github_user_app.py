@@ -173,6 +173,42 @@ async def test_personal_github_remote_mcp_discovery_failure_marks_connection_una
     assert result.output == "Done"
     assert [tool.name for tool in model.last_model_request_parameters.function_tools] == ["github_own-sign_connection_unavailable"]
 
-    service.credentials.side_effect = PermissionError("Your personal connection could not be renewed.")
-    with pytest.raises(PermissionError, match="could not be renewed"):
+    from moyai.personal_oauth import PersonalOAuthReconnectRequired
+
+    service.credentials.side_effect = PersonalOAuthReconnectRequired("Your personal connection could not be renewed.")
+    model = TestModel(call_tools=["github_own-sign_connection_unavailable"], custom_output_text="Reconnect needed")
+    result = await Agent(model, capabilities=[connection_tools(service.security)]).run("Hello", deps=scope)
+    assert result.output == "Reconnect needed"
+    assert [tool.name for tool in model.last_model_request_parameters.function_tools] == ["github_own-sign_connection_unavailable"]
+    tool_returns = [
+        part.content for message in result.all_messages() for part in message.parts
+        if getattr(part, "part_kind", None) == "tool-return"
+    ]
+    assert any("Settings > Connections" in str(content) for content in tool_returns)
+
+    service.credentials.side_effect = ConnectorError("Provider refresh temporarily unavailable.", retryable=True)
+    model = TestModel(call_tools=[], custom_output_text="Done")
+    result = await Agent(model, capabilities=[connection_tools(service.security)]).run("Hello", deps=scope)
+    assert result.output == "Done"
+    assert [tool.name for tool in model.last_model_request_parameters.function_tools] == ["github_own-sign_connection_unavailable"]
+
+    service.credentials.side_effect = PermissionError("This personal connection changed.")
+    with pytest.raises(PermissionError, match="personal connection changed"):
         await Agent(model, capabilities=[connection_tools(service.security)]).run("Hello", deps=scope)
+
+
+async def test_product_github_toolset_keeps_publication_tools_when_remote_mcp_discovery_fails(service, monkeypatch):
+    from pydantic_ai import RunContext
+    from pydantic_ai.usage import RunUsage
+
+    from moyai.product_connections import ProductGitHubToolset
+
+    grant = Grant("repo-grant", "github", 1, "", False, {"product": {"repository_id": 42}})
+    scope = RunScope("session", "turn", "person", "model", [grant])
+    toolset = ProductGitHubToolset(service, scope, grant)
+    toolset._native = AsyncMock(side_effect=TimeoutError("mcp timed out"))
+    pub_tool = FunctionToolset([Tool(lambda: "ok", name="publish_pr")], id="pubs", max_retries=0)
+    toolset.publications = pub_tool
+    monkeypatch.setattr(service.connectors.github, "repository_name", lambda repo_id: "org/repo")
+    discovered = await toolset.get_tools(RunContext(deps=scope, model=TestModel(), usage=RunUsage()))
+    assert "publish_pr" in discovered
