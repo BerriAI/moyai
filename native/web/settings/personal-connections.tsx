@@ -139,7 +139,8 @@ export function PersonalConnections({ userId, individual, children }: { userId: 
   const callbackNotice = outcome === "success" && connected ? connectedNotice(connected)
     : outcome === "cancelled" ? "Authorization cancelled. Your existing connections are unchanged."
       : outcome === "expired" ? "This authorization request expired or was replaced. Click Connect to try again."
-        : outcome === "failed" ? "The provider did not confirm authorization. Click Connect to try again." : ""
+        : outcome === "mcp_failed" ? "GitHub signed you in, but GitHub's tool server rejected the connection. Ask your administrator to check the GitHub app setup, or try again."
+          : outcome === "failed" ? "The provider did not confirm authorization. Click Connect to try again." : ""
   return <section className="ns-personal-connections" aria-label="Your apps">
     <h2>Your apps</h2>
     <p className="ns-help">Connect your own account and approve access.{automations && " With “Use proactively” enabled, your Dot checks for useful updates automatically. Background checks only read; changes you request in chat still require approval."}</p>

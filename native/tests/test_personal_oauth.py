@@ -43,6 +43,11 @@ async def oauth(runtime, monkeypatch, tmp_path):
         return await real_exchange(service, provider, identity, **kwargs)
 
     monkeypatch.setattr(personal_oauth, "exchange", exchange)
+
+    async def probe_ok(token, *, mcp_url=None):
+        return None
+
+    monkeypatch.setattr(personal_oauth, "probe_github_mcp", probe_ok)
     app = create_app(runtime, run_dispatcher=False)
     # The full canonical service is reused; this fixture substitutes provider I/O
     # and login only. Existing-product deployment proof is recorded separately.
