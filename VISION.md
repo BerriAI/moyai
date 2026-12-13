@@ -1,0 +1,7 @@
+# Vision
+
+Models are powerful. This project is a thin layer that lets you run coding agents in the cloud.
+
+We let the model and its harness do the heavy lifting. We add only what they cannot do for themselves: an isolated sandbox, credentials and permissions, and recovery when something dies.
+
+When in doubt, do less. Prefer a tool the agent can call over a workflow we have to maintain.
