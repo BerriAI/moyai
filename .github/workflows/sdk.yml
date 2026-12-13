@@ -1,0 +1,35 @@
+name: SDK
+
+on:
+  pull_request:
+    paths: ['sdk/**', '.github/workflows/sdk.yml']
+  push:
+    branches: [main]
+    paths: ['sdk/**', '.github/workflows/sdk.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  sdk:
+    name: SDK lint, types and tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: sdk
+    steps:
+      - uses: actions/checkout@v4.4.0
+      - uses: astral-sh/setup-uv@v6.8.0
+        with:
+          python-version: '3.12'
+      - run: uv venv
+      - run: uv pip install -e '.[dev]'
+      - run: uv run --no-project ruff check .
+      - run: uv run --no-project ruff format --check .
+      - run: uv run --no-project pyright
+      - run: uv run --no-project pytest -q
