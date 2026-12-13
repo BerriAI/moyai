@@ -159,9 +159,9 @@ async def test_pointing_the_deployment_at_a_different_gateway_starts_over_with_i
 
 async def test_gateway_move_requires_new_consent_for_the_original_account(product, monkeypatch):
     import test_gateway_login
+    from app.gateway_origin_move import GatewayOriginMove
 
     from moyai.gateway_login import active_resource_connection, sign_in_stands, signed_in
-    from app.gateway_origin_move import GatewayOriginMove
 
     runtime, gateway, browser = product
     database = runtime.database
