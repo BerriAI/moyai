@@ -73,13 +73,31 @@ export class AcpBridge {
     signal: AbortSignal,
     emit: (event: RunnerStreamEvent) => void,
   ): Promise<void> {
+    let isOpenAiDirect = false
+    try {
+      isOpenAiDirect = new URL(req.gatewayBaseUrl).hostname === "api.openai.com"
+    } catch {
+      isOpenAiDirect = false
+    }
+    const anthropicBaseUrl =
+      isOpenAiDirect && req.env.ANTHROPIC_API_KEY
+        ? "https://api.anthropic.com"
+        : req.gatewayBaseUrl.replace(/\/v1\/?$/, "")
+    const anthropicApiKey =
+      isOpenAiDirect && req.env.ANTHROPIC_API_KEY
+        ? req.env.ANTHROPIC_API_KEY
+        : req.gatewayApiKey
+
     const env = withGitHubCredentials({
       ...process.env,
       ...req.env,
       OPENAI_BASE_URL: req.gatewayBaseUrl,
       OPENAI_API_KEY: req.gatewayApiKey,
-      ANTHROPIC_BASE_URL: req.gatewayBaseUrl.replace(/\/v1\/?$/, ""),
-      ANTHROPIC_API_KEY: req.gatewayApiKey,
+      CODEX_API_KEY: req.gatewayApiKey,
+      OPENAI_MODEL: req.modelId,
+      ANTHROPIC_BASE_URL: anthropicBaseUrl,
+      ANTHROPIC_API_KEY: anthropicApiKey,
+      ANTHROPIC_MODEL: req.modelId,
       MOYAI_SESSION_ID: req.sessionId,
       MOYAI_RUN_ID: req.runId,
       MOYAI_MODEL_ID: req.modelId,
@@ -96,6 +114,11 @@ export class AcpBridge {
       stdio: ["pipe", "pipe", "pipe"],
     })
 
+    let stderrTail = ""
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderrTail = (stderrTail + chunk.toString("utf8")).slice(-2000)
+    })
+
     let rpcId = 1
     const pendingRpc = new Map<
       number,
@@ -103,6 +126,9 @@ export class AcpBridge {
     >()
 
     const sendRpc = (method: string, params: Record<string, unknown>): Promise<unknown> => {
+      if (child.exitCode !== null || child.signalCode !== null || child.stdin.destroyed) {
+        return Promise.reject(new Error(`ACP adapter '${req.harness.command}' is not running`))
+      }
       const id = rpcId++
       const payload = JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n"
       child.stdin.write(payload)
@@ -116,6 +142,7 @@ export class AcpBridge {
     }
 
     let accumulatedText = ""
+    let streamingPrompt = false
     let activeNativeSessionId = req.nativeSessionId
 
     const onAbort = () => {
@@ -161,6 +188,7 @@ export class AcpBridge {
       const params = (msg.params ?? {}) as Record<string, unknown>
 
       if (method === CLIENT_METHODS.session_update) {
+        if (!streamingPrompt) return
         const update = (params.update ?? params) as Record<string, unknown>
         const kind = String(update.sessionUpdate ?? update.type ?? "")
         if (kind === "agent_message_chunk" || kind === "text_delta") {
@@ -188,6 +216,14 @@ export class AcpBridge {
       } else if (method === CLIENT_METHODS.session_request_permission && "id" in msg) {
         const approvalId = randomUUID()
         const toolCall = (params.toolCall ?? {}) as Record<string, unknown>
+        const options = Array.isArray(params.options)
+          ? (params.options as Array<{ optionId?: string; kind?: string }>)
+          : []
+        const allowOptionId =
+          options.find((o) => o.kind === "allow_once")?.optionId ??
+          options.find((o) => o.kind === "allow_always")?.optionId ??
+          options[0]?.optionId ??
+          "allow_once"
         emit({
           type: "approval_request",
           approvalId,
@@ -200,7 +236,7 @@ export class AcpBridge {
         })
         sendResponse(msg.id as number | string, {
           outcome: decision.approved
-            ? { outcome: "selected", optionId: "allow_once" }
+            ? { outcome: "selected", optionId: allowOptionId }
             : { outcome: "cancelled" },
         })
       }
@@ -208,25 +244,54 @@ export class AcpBridge {
 
     const exitPromise = new Promise<void>((resolve, reject) => {
       child.on("error", reject)
-      child.on("exit", () => resolve())
+      child.on("exit", (code) => {
+        for (const [, entry] of pendingRpc) {
+          entry.reject(
+            new Error(
+              `ACP adapter '${req.harness.command}' exited (code ${code ?? "unknown"})${stderrTail ? `: ${stderrTail.trim()}` : ""}`,
+            ),
+          )
+        }
+        pendingRpc.clear()
+        resolve()
+      })
     })
 
     try {
       const initResult = (await sendRpc(AGENT_METHODS.initialize, {
         protocolVersion: PROTOCOL_VERSION,
-        clientCapabilities: { fs: { readTextFile: true, writeTextFile: true }, terminal: true },
+        // Leave fs/terminal delegation off so the harness uses its own native tools inside the sandbox
+        clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
         clientInfo: { name: "moyai-runner", version: "2.0.0" },
-      })) as { agentCapabilities?: { loadSession?: boolean } }
+      })) as {
+        agentCapabilities?: { loadSession?: boolean }
+        authMethods?: Array<{ id?: string }>
+      }
+
+      // Authenticate via API-key method when advertised by the ACP adapter (e.g. codex-acp)
+      const apiKeyAuth = (initResult?.authMethods ?? []).find(
+        (m) => m.id === "openai-api-key" || m.id === "codex-api-key",
+      )
+      if (apiKeyAuth?.id && req.gatewayApiKey) {
+        await sendRpc(AGENT_METHODS.authenticate, { methodId: apiKeyAuth.id })
+      }
 
       const canLoad = Boolean(initResult?.agentCapabilities?.loadSession)
+      let loaded = false
       if (req.nativeSessionId && canLoad) {
-        await sendRpc(AGENT_METHODS.session_load, {
-          sessionId: req.nativeSessionId,
-          cwd: workspaceDir,
-          mcpServers: [],
-        })
-        activeNativeSessionId = req.nativeSessionId
-      } else {
+        try {
+          await sendRpc(AGENT_METHODS.session_load, {
+            sessionId: req.nativeSessionId,
+            cwd: workspaceDir,
+            mcpServers: [],
+          })
+          activeNativeSessionId = req.nativeSessionId
+          loaded = true
+        } catch {
+          loaded = false
+        }
+      }
+      if (!loaded) {
         const created = (await sendRpc(AGENT_METHODS.session_new, {
           cwd: workspaceDir,
           mcpServers: [],
@@ -235,6 +300,18 @@ export class AcpBridge {
         emit({ type: "native_session", nativeSessionId: activeNativeSessionId })
       }
 
+      if (req.modelId && activeNativeSessionId) {
+        try {
+          await sendRpc("session/set_model", {
+            sessionId: activeNativeSessionId,
+            modelId: req.modelId,
+          })
+        } catch {
+          // Adapter may not support session/set_model or may use env/default model
+        }
+      }
+
+      streamingPrompt = true
       await sendRpc(AGENT_METHODS.session_prompt, {
         sessionId: activeNativeSessionId,
         prompt: [{ type: "text", text: req.prompt }],
@@ -279,6 +356,7 @@ export class AcpBridge {
             role: "system",
             content: systemPrompt,
           },
+          ...req.history.map((m) => ({ role: m.role, content: m.content })),
           { role: "user", content: req.prompt },
         ],
         user: req.attribution["x-moyai-user-id"],

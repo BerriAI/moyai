@@ -45,18 +45,45 @@ describe("GitHub credentials for a harness turn", () => {
 const { createInterface } = require("node:readline")
 const { execFileSync } = require("node:child_process")
 const send = (payload) => process.stdout.write(JSON.stringify(payload) + "\\n")
+let authenticated = false
+let selectedModel = null
+let promptRequestId = null
+const finish = (id) => {
+  send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "native-test", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Git authentication is available." } } } })
+  send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } })
+}
 createInterface({ input: process.stdin }).on("line", (line) => {
   const request = JSON.parse(line)
-  if (request.method === "initialize") send({ jsonrpc: "2.0", id: request.id, result: { agentCapabilities: { loadSession: true } } })
+  if (request.id === "permission-probe" && request.result) {
+    if (request.result.outcome.optionId !== "once-option") send({ jsonrpc: "2.0", id: promptRequestId, error: { message: "Permission was broader than one-time approval" } })
+    else finish(promptRequestId)
+  }
+  else if (request.method === "initialize") send({ jsonrpc: "2.0", id: request.id, result: { agentCapabilities: { loadSession: true }, authMethods: [{ id: "openai-api-key" }] } })
+  else if (request.method === "authenticate") {
+    authenticated = request.params.methodId === "openai-api-key" && process.env.OPENAI_API_KEY === "test-gateway-key" && process.env.CODEX_API_KEY === process.env.OPENAI_API_KEY
+    send({ jsonrpc: "2.0", id: request.id, result: {} })
+  }
   else if (request.method === "session/new") send({ jsonrpc: "2.0", id: request.id, result: { sessionId: "native-test" } })
-  else if (request.method === "session/load") send({ jsonrpc: "2.0", id: request.id, result: {} })
+  else if (request.method === "session/load") {
+    if (process.env.MOYAI_RUN_ID === "exit-on-load") return process.exit(1)
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "native-test", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Prior replay must not stream." } } } })
+    send({ jsonrpc: "2.0", id: request.id, result: {} })
+  }
+  else if (request.method === "session/set_model") {
+    if (process.env.MOYAI_RUN_ID === "exit-on-model") return process.exit(1)
+    selectedModel = request.params.modelId
+    send({ jsonrpc: "2.0", id: request.id, result: {} })
+  }
   else if (request.method === "session/prompt") {
     try {
+      if (!authenticated || selectedModel !== process.env.MOYAI_MODEL_ID || selectedModel !== process.env.OPENAI_MODEL || selectedModel !== process.env.ANTHROPIC_MODEL) throw new Error("Missing ACP authentication or model selection")
       const credentials = execFileSync("git", ["credential", "fill"], { input: "protocol=https\\nhost=github.com\\n\\n", encoding: "utf8" })
       if (!process.env.GITHUB_TOKEN || process.env.GH_TOKEN !== process.env.GITHUB_TOKEN || !credentials.includes("password=" + process.env.GITHUB_TOKEN)) throw new Error("Missing GitHub credential")
       if (process.env.MOYAI_RUN_ID === "run-github-resume" && !process.env.GITHUB_TOKEN.endsWith("-refreshed")) throw new Error("Stale GitHub credential")
-      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "native-test", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Git authentication is available." } } } })
-      send({ jsonrpc: "2.0", id: request.id, result: { stopReason: "end_turn" } })
+      if (process.env.MOYAI_RUN_ID === "permission-once") {
+        promptRequestId = request.id
+        send({ jsonrpc: "2.0", id: "permission-probe", method: "session/request_permission", params: { sessionId: "native-test", toolCall: { title: "Clone repository" }, options: [{ optionId: "always-option", kind: "allow_always" }, { optionId: "once-option", kind: "allow_once" }] } })
+      } else finish(request.id)
     } catch { send({ jsonrpc: "2.0", id: request.id, error: { message: "Harness Git authentication failed" } }) }
   }
 })
@@ -74,10 +101,31 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       assert.ok(events.some((event) => event.type === "complete" && event.text === "Git authentication is available."))
       assert.ok(!JSON.stringify(events).includes(token))
       const resumedEvents: RunnerStreamEvent[] = []
-      await new AcpBridge().runTurn({ ...request, runId: "run-github-resume", nativeSessionId: "native-test", env: { ...request.env, GITHUB_TOKEN: `${token}-refreshed` } }, root, new AbortController().signal, (event) => resumedEvents.push(event))
+      await new AcpBridge().runTurn({ ...request, runId: "run-github-resume", modelId: "resumed-model", nativeSessionId: "native-test", env: { ...request.env, GITHUB_TOKEN: `${token}-refreshed` } }, root, new AbortController().signal, (event) => resumedEvents.push(event))
       assert.ok(resumedEvents.some((event) => event.type === "complete" && event.text === "Git authentication is available."))
       assert.ok(!resumedEvents.some((event) => event.type === "native_session"), "resuming loads the existing native session")
       assert.ok(!JSON.stringify(resumedEvents).includes(token))
+      assert.ok(!JSON.stringify(resumedEvents).includes("Prior replay"))
+
+      const permissionBridge = new AcpBridge()
+      let approvals = 0
+      await permissionBridge.runTurn({ ...request, runId: "permission-once" }, root, new AbortController().signal, (event) => {
+        if (event.type === "approval_request") {
+          approvals++
+          queueMicrotask(() => permissionBridge.resolveApproval(event.approvalId, true))
+        }
+      })
+      assert.equal(approvals, 1)
+
+      for (const runId of ["exit-on-load", "exit-on-model"]) {
+        let timer: NodeJS.Timeout | undefined
+        try {
+          await assert.rejects(Promise.race([
+            new AcpBridge().runTurn({ ...request, runId, nativeSessionId: "native-test" }, root, new AbortController().signal, () => {}),
+            new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("Adapter exit handling timed out")), 2000) }),
+          ]), /is not running/)
+        } finally { clearTimeout(timer) }
+      }
     } finally {
       if (originalPath === undefined) delete process.env.PATH
       else process.env.PATH = originalPath
