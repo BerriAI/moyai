@@ -241,7 +241,18 @@ export class AcpBridge {
         // Leave fs/terminal delegation off so the harness uses its own native tools inside the sandbox
         clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
         clientInfo: { name: "moyai-runner", version: "2.0.0" },
-      })) as { agentCapabilities?: { loadSession?: boolean } }
+      })) as {
+        agentCapabilities?: { loadSession?: boolean }
+        authMethods?: Array<{ id?: string }>
+      }
+
+      // Authenticate via API-key method when advertised by the ACP adapter (e.g. codex-acp)
+      const apiKeyAuth = (initResult?.authMethods ?? []).find(
+        (m) => m.id === "openai-api-key" || m.id === "codex-api-key",
+      )
+      if (apiKeyAuth?.id && req.gatewayApiKey) {
+        await sendRpc(AGENT_METHODS.authenticate, { methodId: apiKeyAuth.id })
+      }
 
       const canLoad = Boolean(initResult?.agentCapabilities?.loadSession)
       let loaded = false
