@@ -1,20 +1,18 @@
 import React from "react"
 import { createRoot } from "react-dom/client"
-import type { Approval, Blueprint, HarnessEntry, Session, SessionEvent } from "@moyai/shared"
+import type { Approval, HarnessEntry, Session, SessionEvent } from "@moyai/shared"
 import "@/theme.css"
 import "./style.css"
 import "./product-shell.css"
 import { initializeAppearance } from "./appearance"
-import { SpaceBackdrop } from "./space-backdrop"
 import { Sidebar, type NavTab } from "./components/Sidebar"
 import { SessionView } from "./components/SessionView"
 import {
   AutomationsPanel,
   BotsPanel,
   IntegrationsPanel,
-  RuntimePanel,
 } from "./components/Panels"
-import { api, subscribeSessionEvents, type ModelItem, type PoolStatus } from "./v2-api"
+import { api, subscribeSessionEvents, type ModelItem } from "./v2-api"
 
 initializeAppearance()
 
@@ -27,34 +25,19 @@ function App() {
   const [events, setEvents] = React.useState<SessionEvent[]>([])
   const [approvals, setApprovals] = React.useState<Approval[]>([])
   const [harnesses, setHarnesses] = React.useState<HarnessEntry[]>([])
-  const [blueprints, setBlueprints] = React.useState<Blueprint[]>([])
   const [models, setModels] = React.useState<ModelItem[]>([])
-  const [pool, setPool] = React.useState<PoolStatus | null>(null)
 
   const [selectedHarness, setSelectedHarness] = React.useState("claude-code")
-  const [selectedBlueprint, setSelectedBlueprint] = React.useState("portable-default")
   const [selectedModel, setSelectedModel] = React.useState("gpt-4o-mini")
 
-  const refreshPool = React.useCallback(async () => {
-    const res = await api.runtimeStatus()
-    setPool(res.pool)
-  }, [])
-
   const refreshSessions = React.useCallback(async () => {
-    const [res] = await Promise.all([api.listSessions(), refreshPool()])
+    const res = await api.listSessions()
     setSessions(res.sessions)
-  }, [refreshPool])
-
-  React.useEffect(() => {
-    if (activeTab === "runtime") {
-      void refreshPool()
-    }
-  }, [activeTab, refreshPool])
+  }, [])
 
   React.useEffect(() => {
     void Promise.all([
       api.harnesses().then((r) => setHarnesses(r.harnesses)),
-      api.blueprints().then((r) => setBlueprints(r.blueprints)),
       api.models().then((r) => {
         setModels(r.models)
         const preferred =
@@ -113,7 +96,6 @@ function App() {
       const res = await api.createSession({
         prompt,
         harnessId: selectedHarness,
-        blueprintId: selectedBlueprint,
         modelId: selectedModel,
         operationKey: `op-${crypto.randomUUID()}`,
       })
@@ -125,36 +107,34 @@ function App() {
   }
 
   return (
-    <div className="relative flex h-screen w-screen overflow-hidden bg-background text-foreground">
-      <SpaceBackdrop />
-      <div className="relative z-10 flex h-full w-full">
-        <Sidebar
-          collapsed={collapsed}
-          onToggle={() => setCollapsed((c) => !c)}
-          activeTab={activeTab}
-          onSelectTab={setActiveTab}
-          sessions={sessions}
-          activeSessionId={activeSessionId}
-          onSelectSession={setActiveSessionId}
-          onDeleteSession={async (id) => {
-            await api.deleteSession(id)
-            if (activeSessionId === id) setActiveSessionId(null)
-            await refreshSessions()
-          }}
-        />
+    <div className={`app ${collapsed ? "settings-open" : ""}`}>
+      <Sidebar
+        collapsed={collapsed}
+        onToggle={() => setCollapsed((c) => !c)}
+        activeTab={activeTab}
+        onSelectTab={setActiveTab}
+        sessions={sessions}
+        activeSessionId={activeSessionId}
+        onSelectSession={setActiveSessionId}
+        onDeleteSession={async (id) => {
+          await api.deleteSession(id)
+          if (activeSessionId === id) setActiveSessionId(null)
+          await refreshSessions()
+        }}
+      />
+      <main className="main">
         {activeTab === "sessions" && (
           <SessionView
             session={activeSession}
+            sessions={sessions}
             events={events}
             approvals={approvals}
             harnesses={harnesses}
-            blueprints={blueprints}
             models={models}
             selectedHarness={selectedHarness}
-            selectedBlueprint={selectedBlueprint}
             selectedModel={selectedModel}
+            onSelectSession={setActiveSessionId}
             onChangeHarness={setSelectedHarness}
-            onChangeBlueprint={setSelectedBlueprint}
             onChangeModel={setSelectedModel}
             onSubmitPrompt={handleSubmitPrompt}
             onInterrupt={async () => {
@@ -201,10 +181,7 @@ function App() {
           />
         )}
         {activeTab === "integrations" && <IntegrationsPanel />}
-        {activeTab === "runtime" && (
-          <RuntimePanel harnesses={harnesses} blueprints={blueprints} pool={pool} />
-        )}
-      </div>
+      </main>
     </div>
   )
 }

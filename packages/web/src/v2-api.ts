@@ -54,7 +54,7 @@ export const api = {
     title?: string
     prompt?: string
     harnessId: string
-    blueprintId: string
+    blueprintId?: string
     modelId: string
     operationKey?: string
   }) => req<{ session: Session; run: Run | null }>("/api/sessions", { method: "POST", body: JSON.stringify(body) }),

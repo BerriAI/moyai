@@ -3,33 +3,56 @@ import ReactMarkdown from "react-markdown"
 import remarkGfm from "remark-gfm"
 import {
   ArrowRightLeft,
+  ArrowUpRight,
+  Bug,
   Check,
+  Clock3,
+  Code2,
+  ListChecks,
   PauseCircle,
   Send,
   ShieldAlert,
   Square,
   X,
 } from "lucide-react"
-import type { Approval, Blueprint, HarnessEntry, Session, SessionEvent } from "@moyai/shared"
+import type { Approval, HarnessEntry, Session, SessionEvent } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
-import { Badge } from "@/components/ui/badge"
-import { Card } from "@/components/ui/card"
-import markWhite from "../assets/moyai-mark-white.svg"
-import markBlue from "../assets/moyai-mark-blue.svg"
+import { SpaceBackdrop } from "../space-backdrop"
+import "../home.css"
 import type { ModelItem } from "../v2-api"
+
+const STARTERS = [
+  {
+    label: "Review code",
+    detail: "Find the edge cases",
+    prompt: "Review my changes for bugs and improvements.",
+    Icon: Code2,
+  },
+  {
+    label: "Fix a bug",
+    detail: "Trace it to the source",
+    prompt: "Help me investigate and fix this bug: ",
+    Icon: Bug,
+  },
+  {
+    label: "Plan a feature",
+    detail: "Make the next change clear",
+    prompt: "Help me plan and implement this feature: ",
+    Icon: ListChecks,
+  },
+] as const
 
 interface SessionViewProps {
   session: Session | null
+  sessions: Session[]
   events: SessionEvent[]
   approvals: Approval[]
   harnesses: HarnessEntry[]
-  blueprints: Blueprint[]
   models: ModelItem[]
   selectedHarness: string
-  selectedBlueprint: string
   selectedModel: string
+  onSelectSession: (id: string) => void
   onChangeHarness: (id: string) => void
-  onChangeBlueprint: (id: string) => void
   onChangeModel: (id: string) => void
   onSubmitPrompt: (prompt: string) => Promise<void>
   onInterrupt: () => Promise<void>
@@ -40,16 +63,15 @@ interface SessionViewProps {
 
 export function SessionView({
   session,
+  sessions,
   events,
   approvals,
   harnesses,
-  blueprints,
   models,
   selectedHarness,
-  selectedBlueprint,
   selectedModel,
+  onSelectSession,
   onChangeHarness,
-  onChangeBlueprint,
   onChangeModel,
   onSubmitPrompt,
   onInterrupt,
@@ -65,6 +87,10 @@ export function SessionView({
   React.useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: "smooth" })
   }, [events.length])
+
+  React.useEffect(() => {
+    document.title = session ? `${session.title} · Moyai` : "New session · Moyai"
+  }, [session])
 
   const submit = async (e?: React.FormEvent) => {
     e?.preventDefault()
@@ -101,7 +127,12 @@ export function SessionView({
         items.push({ id: evt.id, kind: evt.kind, text: String(evt.payload.text ?? ""), payload: evt.payload })
       } else {
         flushStream()
-        items.push({ id: evt.id, kind: evt.kind, text: String(evt.payload.text ?? evt.payload.message ?? ""), payload: evt.payload })
+        items.push({
+          id: evt.id,
+          kind: evt.kind,
+          text: String(evt.payload.text ?? evt.payload.message ?? ""),
+          payload: evt.payload,
+        })
       }
     }
     flushStream()
@@ -109,236 +140,308 @@ export function SessionView({
   }, [events])
 
   if (!session) {
+    const recent = sessions.slice(0, 5)
     return (
-      <div className="flex min-w-0 flex-1 flex-col items-center justify-center overflow-y-auto px-4 py-8">
-        <div className="mb-4 flex h-16 w-16 items-center justify-center rounded-2xl border border-border bg-card/80 shadow-md">
-          <img className="moyai-brand-mark moyai-brand-mark-dark" src={markWhite} width={38} height={38} alt="Moyai" />
-          <img className="moyai-brand-mark moyai-brand-mark-light" src={markBlue} width={38} height={38} alt="Moyai" />
-        </div>
-        <h1 className="mb-1 text-2xl font-semibold tracking-tight">Moyai v2</h1>
-        <p className="mb-5 max-w-md text-center text-sm text-muted-foreground">
-          Self-hosted orchestration for Claude Code, Codex, Hermes, and custom ACP coding harnesses on OpenSandbox.
-        </p>
+      <section className="home">
+        <SpaceBackdrop />
+        <div className="home-content">
+          <header className="home-header">
+            <h1>
+              What are we <span>building?</span>
+            </h1>
+          </header>
 
-        <form onSubmit={submit} className="w-full max-w-2xl space-y-3">
-          <div className="rounded-xl border border-border bg-card/90 p-3 shadow-lg backdrop-blur">
-            <textarea
-              value={prompt}
-              onChange={(e) => setPrompt(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.shiftKey) {
-                  e.preventDefault()
-                  void submit()
-                }
-              }}
-              placeholder="Ask your coding harness to build, debug, or inspect a repository..."
-              rows={3}
-              className="w-full resize-none bg-transparent text-sm outline-none placeholder:text-muted-foreground"
-            />
-            <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2">
-              <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs">
-                <select
-                  aria-label="Harness"
-                  value={selectedHarness}
-                  onChange={(e) => onChangeHarness(e.target.value)}
-                  className="max-w-[165px] truncate rounded-md border border-border bg-background px-2 py-1 text-xs"
-                >
-                  {harnesses.map((h) => (
-                    <option key={h.id} value={h.id}>
-                      {h.name} (ACP v{h.capabilities.acpVersion})
-                    </option>
-                  ))}
-                </select>
-                <select
-                  aria-label="Blueprint"
-                  value={selectedBlueprint}
-                  onChange={(e) => onChangeBlueprint(e.target.value)}
-                  className="max-w-[175px] truncate rounded-md border border-border bg-background px-2 py-1 text-xs"
-                >
-                  {blueprints.map((b) => (
-                    <option key={b.id} value={b.id}>
-                      {b.name}
-                    </option>
-                  ))}
-                </select>
-                <select
-                  aria-label="Model"
-                  value={selectedModel}
-                  onChange={(e) => onChangeModel(e.target.value)}
-                  className="max-w-[155px] truncate rounded-md border border-border bg-background px-2 py-1 text-xs"
-                >
-                  {models.map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {m.id}
-                    </option>
-                  ))}
-                </select>
+          <form className="home-form" onSubmit={submit}>
+            <div className="composer home-composer">
+              <div className="home-editor-input">
+                <textarea
+                  value={prompt}
+                  onChange={(e) => setPrompt(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !e.shiftKey) {
+                      e.preventDefault()
+                      void submit()
+                    }
+                  }}
+                  placeholder="Describe a change, paste an error, or ask a question…"
+                  rows={4}
+                />
               </div>
-              <Button type="submit" size="sm" disabled={submitting || !prompt.trim()}>
-                <Send size={14} className="mr-1" /> Start Session
-              </Button>
+              <div className="composer-actions">
+                <div className="home-composer-tools" />
+                <div className="send-actions">
+                  {harnesses.length > 0 && (
+                    <select
+                      aria-label="Agent"
+                      value={selectedHarness}
+                      onChange={(e) => onChangeHarness(e.target.value)}
+                      className="max-w-[160px] truncate rounded-md bg-transparent px-2 py-1 text-xs outline-none"
+                    >
+                      {harnesses.map((h) => (
+                        <option key={h.id} value={h.id} className="bg-background text-foreground">
+                          {h.name}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                  <select
+                    aria-label="Model"
+                    value={selectedModel}
+                    onChange={(e) => onChangeModel(e.target.value)}
+                    className="max-w-[180px] truncate rounded-md bg-transparent px-2 py-1 font-mono text-[11px] outline-none"
+                  >
+                    {models.map((m) => (
+                      <option key={m.id} value={m.id} className="bg-background text-foreground">
+                        {m.id}
+                      </option>
+                    ))}
+                  </select>
+                  <Button
+                    type="submit"
+                    size="icon"
+                    aria-label="Send message"
+                    disabled={submitting || !prompt.trim()}
+                  >
+                    <Send size={15} />
+                  </Button>
+                </div>
+              </div>
             </div>
+            <div className="home-composer-hint">
+              {submitting && <span role="status">Sending…</span>}
+              <span>Enter to send · Shift+Enter for new line</span>
+            </div>
+          </form>
+
+          {recent.length > 0 && (
+            <section className="home-recent" aria-labelledby="home-recent-heading">
+              <div className="home-recent-header">
+                <h2 id="home-recent-heading">Recent sessions</h2>
+              </div>
+              <ul>
+                {recent.map((s) => (
+                  <li key={s.id}>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      className="home-recent-link"
+                      onClick={() => onSelectSession(s.id)}
+                    >
+                      <Clock3 size={13} />
+                      <span>{s.title}</span>
+                      <ArrowUpRight size={13} />
+                    </Button>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
+
+          <div className="home-starters">
+            <p className="home-starters-heading">Start with</p>
+            {STARTERS.map(({ label, detail, prompt: starterPrompt, Icon }) => (
+              <button
+                key={label}
+                type="button"
+                onClick={() => setPrompt(starterPrompt)}
+              >
+                <Icon size={14} />
+                <span className="home-starter-label">{label}</span>
+                <span className="home-starter-detail muted">{detail}</span>
+                <ArrowUpRight size={12} className="home-starter-arrow" />
+              </button>
+            ))}
           </div>
-        </form>
-      </div>
+        </div>
+      </section>
     )
   }
 
   const isRunning = session.status === "running" || session.status === "allocating"
   const pendingApprovals = approvals.filter((a) => a.status === "pending")
+  const harnessLabel = harnesses.find((h) => h.id === session.harnessId)?.name ?? session.harnessId
 
   return (
-    <div className="flex flex-1 flex-col overflow-hidden">
-      {/* Header */}
-      <header className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-card/70 px-5 py-3 backdrop-blur">
-        <div className="flex min-w-0 items-center gap-2">
-          <h2 className="truncate text-sm font-semibold">{session.title}</h2>
-          <Badge variant="secondary">{session.harnessId}</Badge>
-          <Badge variant="outline">{session.runtimeProfile}</Badge>
-          <Badge variant="outline">{session.status}</Badge>
-          {session.sandboxId && (
-            <span className="hidden text-xs text-muted-foreground md:inline">
-              sandbox: {session.sandboxId} (epoch {session.writerEpoch})
+    <div className="conversation">
+      <header className="topbar">
+        <div>
+          <h1>{session.title}</h1>
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <span className={`status ${isRunning ? "running" : session.status === "waiting_approval" ? "waiting" : ""}`}>
+              {session.status}
             </span>
-          )}
-        </div>
-
-        <div className="flex items-center gap-2">
-          {session.sandboxId && session.status === "idle" && (
-            <Button variant="outline" size="sm" onClick={() => void onCheckpoint()}>
-              <PauseCircle size={14} className="mr-1" /> Checkpoint & Pause
-            </Button>
-          )}
-          <div className="flex items-center gap-1">
-            <select
-              aria-label="Switch harness"
-              value={switchTarget}
-              onChange={(e) => setSwitchTarget(e.target.value)}
-              className="rounded-md border border-border bg-background px-2 py-1 text-xs"
-            >
-              <option value="">Switch harness...</option>
-              {harnesses
-                .filter((h) => h.id !== session.harnessId)
-                .map((h) => (
-                  <option key={h.id} value={h.id}>
-                    {h.name}
-                  </option>
-                ))}
-            </select>
-            {switchTarget && (
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => {
-                  const target = switchTarget
-                  setSwitchTarget("")
-                  void onSwitchHarness(target)
-                }}
-              >
-                <ArrowRightLeft size={13} className="mr-1" /> Fork Linked
-              </Button>
+            <span className="muted">{harnessLabel}</span>
+            {session.sandboxId && (
+              <span className="hidden font-mono text-[11px] muted md:inline">
+                epoch {session.writerEpoch}
+              </span>
             )}
           </div>
         </div>
-      </header>
 
-      {/* Timeline */}
-      <div className="flex-1 overflow-y-auto px-5 py-4">
-        <div className="mx-auto flex max-w-3xl flex-col gap-3">
-          {timeline.map((item) => {
-            if (item.kind === "user_message") {
-              return (
-                <div key={item.id} className="self-end rounded-xl bg-primary px-4 py-2.5 text-sm text-primary-foreground">
-                  {item.text}
-                </div>
-              )
-            }
-            if (item.kind === "assistant_message" || item.kind === "assistant_stream") {
-              return (
-                <Card key={item.id} className="prose prose-sm dark:prose-invert max-w-none p-4">
-                  <ReactMarkdown remarkPlugins={[remarkGfm]}>{item.text ?? ""}</ReactMarkdown>
-                </Card>
-              )
-            }
-            if (item.kind === "tool_call" || item.kind === "tool_result") {
-              return (
-                <div key={item.id} className="rounded-md border border-border/70 bg-muted/40 px-3 py-2 font-mono text-xs">
-                  <span className="font-semibold">{item.kind === "tool_call" ? `Tool: ${String(item.payload.name ?? "")}` : "Tool result"}</span>
-                  <pre className="mt-1 max-h-40 overflow-auto whitespace-pre-wrap text-[11px] opacity-80">
-                    {JSON.stringify(item.payload.input ?? item.payload.output ?? item.payload, null, 2)}
-                  </pre>
-                </div>
-              )
-            }
-            if (item.kind === "error") {
-              return (
-                <div key={item.id} className="rounded-md border border-destructive/50 bg-destructive/10 px-3 py-2 text-xs text-destructive">
-                  {item.text}
-                </div>
-              )
-            }
-            return (
-              <div key={item.id} className="text-center text-[11px] text-muted-foreground">
-                {item.kind.replace(/_/g, " ")}
-                {item.text ? ` — ${item.text}` : ""}
-              </div>
-            )
-          })}
-
-          {pendingApprovals.map((a) => (
-            <Card key={a.id} className="flex items-center justify-between border-amber-500/50 bg-amber-500/10 p-3">
-              <div className="flex items-center gap-2 text-xs">
-                <ShieldAlert size={16} className="text-amber-500" />
-                <div>
-                  <div className="font-semibold">Approval required: {a.toolName}</div>
-                  <div className="text-muted-foreground">{a.summary}</div>
-                </div>
-              </div>
-              <div className="flex gap-2">
-                <Button size="sm" variant="default" onClick={() => void onDecideApproval(a.id, true)}>
-                  <Check size={14} className="mr-1" /> Approve
-                </Button>
-                <Button size="sm" variant="outline" onClick={() => void onDecideApproval(a.id, false)}>
-                  <X size={14} className="mr-1" /> Deny
-                </Button>
-              </div>
-            </Card>
-          ))}
-          <div ref={endRef} />
-        </div>
-      </div>
-
-      {/* Composer */}
-      <form onSubmit={submit} className="border-t border-border bg-card/80 px-5 py-3 backdrop-blur">
-        <div className="mx-auto flex max-w-3xl items-end gap-2">
-          <textarea
-            value={prompt}
-            onChange={(e) => setPrompt(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey) {
-                e.preventDefault()
-                void submit()
-              }
-            }}
-            rows={2}
-            placeholder={
-              session.status === "paused"
-                ? "Send a follow-up to resume from checkpoint on a fresh warm sandbox..."
-                : "Send a follow-up turn..."
-            }
-            className="flex-1 resize-none rounded-lg border border-border bg-background px-3 py-2 text-sm outline-none"
-          />
-          {isRunning ? (
-            <Button type="button" variant="destructive" size="sm" onClick={() => void onInterrupt()}>
-              <Square size={14} className="mr-1" /> Stop
+        <div className="header-controls">
+          {session.sandboxId && session.status === "idle" && (
+            <Button variant="outline" size="sm" onClick={() => void onCheckpoint()}>
+              <PauseCircle size={14} className="mr-1.5" /> Pause
             </Button>
-          ) : (
-            <Button type="submit" size="sm" disabled={submitting || !prompt.trim()}>
-              <Send size={14} className="mr-1" /> Send
+          )}
+          <select
+            aria-label="Switch agent"
+            value={switchTarget}
+            onChange={(e) => setSwitchTarget(e.target.value)}
+            className="rounded-md border border-border bg-background px-2 py-1 text-xs"
+          >
+            <option value="">Switch agent…</option>
+            {harnesses
+              .filter((h) => h.id !== session.harnessId)
+              .map((h) => (
+                <option key={h.id} value={h.id}>
+                  {h.name}
+                </option>
+              ))}
+          </select>
+          {switchTarget && (
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                const target = switchTarget
+                setSwitchTarget("")
+                void onSwitchHarness(target)
+              }}
+            >
+              <ArrowRightLeft size={13} className="mr-1" /> Fork
             </Button>
           )}
         </div>
-      </form>
+      </header>
+
+      <div className="workspace panel-closed">
+        <div className="chat">
+          <div className="transcript">
+            {timeline.map((item) => {
+              if (item.kind === "user_message") {
+                return (
+                  <article key={item.id} className="message user">
+                    <div className="message-author">You</div>
+                    <div className="user-bubble">
+                      <div className="message-content">{item.text}</div>
+                    </div>
+                  </article>
+                )
+              }
+              if (item.kind === "assistant_message" || item.kind === "assistant_stream") {
+                return (
+                  <article key={item.id} className="message assistant">
+                    <div className="message-author">{harnessLabel}</div>
+                    <div className="message-content">
+                      <ReactMarkdown remarkPlugins={[remarkGfm]}>{item.text ?? ""}</ReactMarkdown>
+                    </div>
+                  </article>
+                )
+              }
+              if (item.kind === "tool_call" || item.kind === "tool_result") {
+                return (
+                  <div key={item.id} className="activity-row font-mono text-xs muted">
+                    <span className="font-semibold">{item.kind}:</span>{" "}
+                    {JSON.stringify(item.payload)}
+                  </div>
+                )
+              }
+              if (item.kind === "error") {
+                return (
+                  <div
+                    key={item.id}
+                    className="mb-4 rounded-lg border border-destructive/40 bg-destructive/10 px-3.5 py-2.5 text-xs text-destructive"
+                  >
+                    {item.text || JSON.stringify(item.payload)}
+                  </div>
+                )
+              }
+              return (
+                <div key={item.id} className="mb-3 text-center text-[11px] muted">
+                  {item.kind.replace(/_/g, " ")}
+                  {item.text ? ` · ${item.text}` : ""}
+                </div>
+              )
+            })}
+
+            {isRunning && (
+              <div className="working">
+                <span className="running-dot animate-pulse" />
+                <span>Working…</span>
+              </div>
+            )}
+
+            {pendingApprovals.map((a) => (
+              <div
+                key={a.id}
+                className="mb-4 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3.5"
+              >
+                <div className="mb-2 flex items-center gap-2 text-xs font-semibold text-amber-500">
+                  <ShieldAlert size={14} /> Approval Required: {a.toolName} — {a.summary}
+                </div>
+                <pre className="mb-3 rounded bg-background/60 p-2 text-[11px]">
+                  {JSON.stringify(a.input, null, 2)}
+                </pre>
+                <div className="flex gap-2">
+                  <Button size="sm" onClick={() => void onDecideApproval(a.id, true)}>
+                    <Check size={13} className="mr-1" /> Approve
+                  </Button>
+                  <Button size="sm" variant="outline" onClick={() => void onDecideApproval(a.id, false)}>
+                    <X size={13} className="mr-1" /> Deny
+                  </Button>
+                </div>
+              </div>
+            ))}
+
+            <div ref={endRef} />
+          </div>
+
+          <div className="composer-wrap">
+            <form onSubmit={submit} className="composer">
+              <textarea
+                value={prompt}
+                onChange={(e) => setPrompt(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.shiftKey) {
+                    e.preventDefault()
+                    void submit()
+                  }
+                }}
+                placeholder="Send a follow-up message…"
+                rows={2}
+              />
+              <div className="composer-actions">
+                <div className="send-actions">
+                  <select
+                    aria-label="Model"
+                    value={selectedModel}
+                    onChange={(e) => onChangeModel(e.target.value)}
+                    className="max-w-[180px] truncate rounded-md bg-transparent px-2 py-1 font-mono text-[11px] outline-none"
+                  >
+                    {models.map((m) => (
+                      <option key={m.id} value={m.id} className="bg-background text-foreground">
+                        {m.id}
+                      </option>
+                    ))}
+                  </select>
+                  {isRunning ? (
+                    <Button type="button" variant="destructive" size="sm" onClick={() => void onInterrupt()}>
+                      <Square size={12} className="mr-1" /> Stop
+                    </Button>
+                  ) : (
+                    <Button type="submit" size="icon" aria-label="Send message" disabled={submitting || !prompt.trim()}>
+                      <Send size={14} />
+                    </Button>
+                  )}
+                </div>
+              </div>
+            </form>
+            <div className="composer-hint">Enter to send · Shift+Enter for new line</div>
+          </div>
+        </div>
+      </div>
     </div>
   )
 }
