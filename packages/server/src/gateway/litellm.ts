@@ -54,7 +54,13 @@ export class LiteLLMGateway {
         provider: m.owned_by ?? "litellm",
         ownedBy: m.owned_by,
       }))
-      if (this.config.anthropicApiKey && this.config.litellmApiBase.includes("api.openai.com")) {
+      let isOpenAiDirect = false
+      try {
+        isOpenAiDirect = new URL(this.config.litellmApiBase).hostname === "api.openai.com"
+      } catch {
+        isOpenAiDirect = false
+      }
+      if (this.config.anthropicApiKey && isOpenAiDirect) {
         const extras: ModelEntry[] = [
           { id: "claude-opus-4-6", provider: "anthropic" },
           { id: "claude-sonnet-4-6", provider: "anthropic" },

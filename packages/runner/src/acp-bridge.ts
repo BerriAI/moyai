@@ -72,7 +72,12 @@ export class AcpBridge {
     signal: AbortSignal,
     emit: (event: RunnerStreamEvent) => void,
   ): Promise<void> {
-    const isOpenAiDirect = req.gatewayBaseUrl.includes("api.openai.com")
+    let isOpenAiDirect = false
+    try {
+      isOpenAiDirect = new URL(req.gatewayBaseUrl).hostname === "api.openai.com"
+    } catch {
+      isOpenAiDirect = false
+    }
     const anthropicBaseUrl =
       isOpenAiDirect && req.env.ANTHROPIC_API_KEY
         ? "https://api.anthropic.com"
