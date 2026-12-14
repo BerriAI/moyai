@@ -108,7 +108,28 @@ export class AcpBridge {
       throw new Error(`Harness command '${req.harness.command}' is not in the certified allowlist`)
     }
 
-    const child: ChildProcessWithoutNullStreams = spawn(req.harness.command, req.harness.args, {
+    const args = [...req.harness.args]
+    if (req.harness.command === "codex-acp") {
+      if (req.modelId) {
+        args.push("-c", `model=${JSON.stringify(req.modelId)}`)
+      }
+      if (!isOpenAiDirect && req.gatewayBaseUrl) {
+        args.push(
+          "-c",
+          `model_provider="litellm"`,
+          "-c",
+          `model_providers.litellm.name="LiteLLM"`,
+          "-c",
+          `model_providers.litellm.base_url=${JSON.stringify(req.gatewayBaseUrl)}`,
+          "-c",
+          `model_providers.litellm.env_key="OPENAI_API_KEY"`,
+          "-c",
+          `model_providers.litellm.wire_api="responses"`,
+        )
+      }
+    }
+
+    const child: ChildProcessWithoutNullStreams = spawn(req.harness.command, args, {
       cwd: workspaceDir,
       env,
       stdio: ["pipe", "pipe", "pipe"],

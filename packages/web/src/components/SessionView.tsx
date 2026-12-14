@@ -2,7 +2,6 @@ import React from "react"
 import ReactMarkdown from "react-markdown"
 import remarkGfm from "remark-gfm"
 import {
-  ArrowRightLeft,
   ArrowUpRight,
   Check,
   ChevronDown,
@@ -74,7 +73,6 @@ export function SessionView({
   const [prompt, setPrompt] = React.useState("")
   const [submitting, setSubmitting] = React.useState(false)
   const [submissionError, setSubmissionError] = React.useState("")
-  const [switchTarget, setSwitchTarget] = React.useState("")
   const endRef = React.useRef<HTMLDivElement>(null)
   const promptRef = React.useRef<HTMLTextAreaElement>(null)
 
@@ -254,34 +252,6 @@ export function SessionView({
               <PauseCircle size={14} className="mr-1.5" /> Pause
             </Button>
           )}
-          <SessionSelect
-            aria-label="Switch agent"
-            value={switchTarget}
-            onChange={(e) => setSwitchTarget(e.target.value)}
-            className="session-select-switch"
-          >
-            <option value="">Switch agent…</option>
-            {harnesses
-              .filter((h) => h.id !== session.harnessId)
-              .map((h) => (
-                <option key={h.id} value={h.id}>
-                  {h.name}
-                </option>
-              ))}
-          </SessionSelect>
-          {switchTarget && (
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => {
-                const target = switchTarget
-                setSwitchTarget("")
-                void onSwitchHarness(target)
-              }}
-            >
-              <ArrowRightLeft size={13} className="mr-1" /> Fork
-            </Button>
-          )}
         </div>
       </header>
 
@@ -399,6 +369,25 @@ export function SessionView({
                 </div>
               </div>
               <div className="composer-actions">
+                {harnesses.length > 0 && (
+                  <SessionSelect
+                    aria-label="Agent"
+                    value={session.harnessId}
+                    onChange={(e) => {
+                      const next = e.target.value
+                      if (next && next !== session.harnessId) {
+                        void onSwitchHarness(next)
+                      }
+                    }}
+                    className="session-select-agent"
+                  >
+                    {harnesses.map((h) => (
+                      <option key={h.id} value={h.id} className="bg-background text-foreground">
+                        {h.name}
+                      </option>
+                    ))}
+                  </SessionSelect>
+                )}
                 <SessionSelect
                   aria-label="Model"
                   value={selectedModel}

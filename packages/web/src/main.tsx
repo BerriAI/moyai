@@ -215,6 +215,7 @@ function App() {
             }}
             onSwitchHarness={async (harnessId) => {
               if (!activeSessionId) return
+              setSelectedHarness(harnessId)
               const res = await api.switchHarness(activeSessionId, harnessId)
               await refreshSessions()
               setActiveSessionId(res.session.id)
