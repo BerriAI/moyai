@@ -49,11 +49,20 @@ export class LiteLLMGateway {
       })
       if (!res.ok) return this.fallbackModels()
       const data = (await res.json()) as { data?: Array<{ id: string; owned_by?: string }> }
-      const models = (data.data ?? []).map((m) => ({
+      const models: ModelEntry[] = (data.data ?? []).map((m) => ({
         id: m.id,
         provider: m.owned_by ?? "litellm",
         ownedBy: m.owned_by,
       }))
+      if (this.config.anthropicApiKey && this.config.litellmApiBase.includes("api.openai.com")) {
+        const extras: ModelEntry[] = [
+          { id: "claude-opus-4-6", provider: "anthropic" },
+          { id: "claude-sonnet-4-6", provider: "anthropic" },
+        ]
+        for (const extra of extras) {
+          if (!models.some((m) => m.id === extra.id)) models.unshift(extra)
+        }
+      }
       return models.length > 0 ? models : this.fallbackModels()
     } catch {
       return this.fallbackModels()

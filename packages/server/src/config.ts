@@ -21,6 +21,7 @@ const ConfigSchema = z.object({
   // AI Gateway (LiteLLM default)
   litellmApiBase: z.string().default("http://litellm-gateway.litellm.svc.cluster.local:4000/v1"),
   litellmApiKey: z.string().default(""),
+  anthropicApiKey: z.string().optional(),
   defaultModel: z.string().default("gpt-6.2-sol"),
 
   // Durable object storage (S3-compatible)
@@ -62,6 +63,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     sandboxIdleTimeoutSeconds: env.MOYAI_SANDBOX_IDLE_TIMEOUT_SECONDS,
     litellmApiBase: env.LITELLM_API_BASE,
     litellmApiKey: env.LITELLM_API_KEY,
+    anthropicApiKey: env.ANTHROPIC_API_KEY,
     defaultModel: env.MOYAI_DEFAULT_MODEL,
     s3Bucket: env.MOYAI_S3_BUCKET,
     s3Region: env.AWS_REGION ?? env.MOYAI_S3_REGION,

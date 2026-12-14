@@ -29,8 +29,22 @@ function App() {
   const [harnesses, setHarnesses] = React.useState<HarnessEntry[]>([])
   const [models, setModels] = React.useState<ModelItem[]>([])
 
-  const [selectedHarness, setSelectedHarness] = React.useState("claude-code")
-  const [selectedModel, setSelectedModel] = React.useState("gpt-6.2-sol")
+  const [selectedHarness, setSelectedHarnessState] = React.useState("claude-code")
+  const [selectedModel, setSelectedModel] = React.useState("claude-opus-4-6")
+  const setSelectedHarness = React.useCallback(
+    (harnessId: string) => {
+      setSelectedHarnessState(harnessId)
+      if (models.length === 0) return
+      if (harnessId === "claude-code") {
+        const anthropic = models.find((m) => /claude|fable|opus|sonnet/i.test(m.id))
+        if (anthropic) setSelectedModel(anthropic.id)
+      } else if (harnessId === "codex") {
+        const openai = models.find((m) => /sol|astra|gpt-|codex/i.test(m.id))
+        if (openai) setSelectedModel(openai.id)
+      }
+    },
+    [models],
+  )
   const closeMobileSidebar = React.useCallback(() => setMobileOpen(false), [])
 
   React.useEffect(() => {
@@ -79,7 +93,12 @@ function App() {
         })
         setModels(sorted)
         const preferred = sorted[0]
-        if (preferred) setSelectedModel(preferred.id)
+        if (preferred) {
+          setSelectedModel(preferred.id)
+          if (!/claude|fable|opus|sonnet/i.test(preferred.id)) {
+            setSelectedHarnessState("codex")
+          }
+        }
       }),
       refreshSessions(),
     ])

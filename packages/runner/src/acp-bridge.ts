@@ -72,6 +72,16 @@ export class AcpBridge {
     signal: AbortSignal,
     emit: (event: RunnerStreamEvent) => void,
   ): Promise<void> {
+    const isOpenAiDirect = req.gatewayBaseUrl.includes("api.openai.com")
+    const anthropicBaseUrl =
+      isOpenAiDirect && req.env.ANTHROPIC_API_KEY
+        ? "https://api.anthropic.com"
+        : req.gatewayBaseUrl.replace(/\/v1\/?$/, "")
+    const anthropicApiKey =
+      isOpenAiDirect && req.env.ANTHROPIC_API_KEY
+        ? req.env.ANTHROPIC_API_KEY
+        : req.gatewayApiKey
+
     const env: NodeJS.ProcessEnv = {
       ...process.env,
       ...req.env,
@@ -79,8 +89,8 @@ export class AcpBridge {
       OPENAI_API_KEY: req.gatewayApiKey,
       CODEX_API_KEY: req.gatewayApiKey,
       OPENAI_MODEL: req.modelId,
-      ANTHROPIC_BASE_URL: req.gatewayBaseUrl.replace(/\/v1\/?$/, ""),
-      ANTHROPIC_API_KEY: req.gatewayApiKey,
+      ANTHROPIC_BASE_URL: anthropicBaseUrl,
+      ANTHROPIC_API_KEY: anthropicApiKey,
       ANTHROPIC_MODEL: req.modelId,
       MOYAI_SESSION_ID: req.sessionId,
       MOYAI_RUN_ID: req.runId,
@@ -278,6 +288,17 @@ export class AcpBridge {
         })) as { sessionId: string }
         activeNativeSessionId = created.sessionId
         emit({ type: "native_session", nativeSessionId: activeNativeSessionId })
+      }
+
+      if (req.modelId && activeNativeSessionId) {
+        try {
+          await sendRpc("session/set_model", {
+            sessionId: activeNativeSessionId,
+            modelId: req.modelId,
+          })
+        } catch {
+          // Adapter may not support session/set_model or may use env/default model
+        }
       }
 
       streamingPrompt = true

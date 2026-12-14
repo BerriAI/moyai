@@ -276,7 +276,12 @@ export class SessionOrchestrator {
               attribution,
               restoreUrl,
               workspaceFiles: handoff.workspaceFiles,
-              env: blueprint.env,
+              env: {
+                ...blueprint.env,
+                ...(this.config.anthropicApiKey
+                  ? { ANTHROPIC_API_KEY: this.config.anthropicApiKey }
+                  : {}),
+              },
             }),
           })
 
