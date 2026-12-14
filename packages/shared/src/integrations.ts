@@ -1,15 +1,16 @@
 import { z } from "zod"
 
-export const IntegrationProviderSchema = z.enum([
-  "slack",
-  "github",
-  "linear",
-  "notion",
-  "google",
-  "pylon",
-  "granola",
-])
+export const IntegrationProviderSchema = z.enum(["slack", "webhook"])
 export type IntegrationProvider = z.infer<typeof IntegrationProviderSchema>
+
+export const GatewayMcpServerSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  url: z.string().optional(),
+  transport: z.string().optional(),
+  description: z.string().optional(),
+})
+export type GatewayMcpServer = z.infer<typeof GatewayMcpServerSchema>
 
 export const CredentialScopeSchema = z.enum(["org", "user", "session"])
 export type CredentialScope = z.infer<typeof CredentialScopeSchema>

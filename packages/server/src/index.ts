@@ -70,7 +70,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerCatalogRoutes(app, orchestrator, sandboxes, gateway)
   registerBotRoutes(app, config, store, orchestrator)
   registerAutomationRoutes(app, config, store, scheduler)
-  registerIntegrationRoutes(app, config, store, scheduler)
+  registerIntegrationRoutes(app, config, store, scheduler, gateway)
 
   // Internal checkpoint blob relay for remote sandbox Pods when S3 is not configured
   const checkpointRoot = resolve(config.localCheckpointDir)

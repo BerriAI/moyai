@@ -233,30 +233,6 @@ export function SessionView({
             </div>
           </form>
 
-          {recent.length > 0 && (
-            <section className="home-recent" aria-labelledby="home-recent-heading">
-              <div className="home-recent-header">
-                <h2 id="home-recent-heading">Recent sessions</h2>
-              </div>
-              <ul>
-                {recent.map((s) => (
-                  <li key={s.id}>
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      className="home-recent-link"
-                      onClick={() => onSelectSession(s.id)}
-                    >
-                      <Clock3 size={13} />
-                      <span>{s.title}</span>
-                      <ArrowUpRight size={13} />
-                    </Button>
-                  </li>
-                ))}
-              </ul>
-            </section>
-          )}
-
           <div className="home-starters" role="group" aria-label="Start with a prompt" aria-hidden={Boolean(prompt.trim())}>
             <p className="home-starters-heading">Start with</p>
             {STARTERS.map(({ label, detail, prompt: starterPrompt, Icon }) => (

@@ -22,6 +22,11 @@ describe("@moyai/server end-to-end lifecycle", () => {
         res.end(JSON.stringify({ data: [{ id: "claude-sonnet-4", owned_by: "anthropic" }] }))
         return
       }
+      if (req.url?.endsWith("/mcp/server")) {
+        res.writeHead(200, { "content-type": "application/json" })
+        res.end(JSON.stringify([{ server_id: "mcp-linear", alias: "linear", transport: "sse" }]))
+        return
+      }
       assert.ok(req.headers["x-moyai-user-id"], "must attach user attribution header")
       assert.ok(req.headers["x-moyai-session-id"], "must attach session attribution header")
       assert.ok(req.headers["x-moyai-run-id"], "must attach run attribution header")
@@ -164,19 +169,32 @@ describe("@moyai/server end-to-end lifecycle", () => {
       }
       assert.equal(capturedPrompts.at(-1)!.user, "Second turn without handoff")
 
-      // 7. Webhook deduplication
+      // 7. Trigger hooks (Slack mention + generic webhook deduplication) & Gateway MCP listing
+      const mcpsRes = await server.app.inject({ method: "GET", url: "/api/integrations/mcps" })
+      assert.equal(mcpsRes.statusCode, 200)
+      assert.equal(mcpsRes.json().mcps.length, 1)
+      assert.equal(mcpsRes.json().mcps[0].name, "linear")
+
+      const slackChallenge = await server.app.inject({
+        method: "POST",
+        url: "/hooks/slack",
+        payload: { type: "url_verification", challenge: "chal-123" },
+      })
+      assert.equal(slackChallenge.statusCode, 200)
+      assert.equal(slackChallenge.json().challenge, "chal-123")
+
       const hook1 = await server.app.inject({
         method: "POST",
-        url: "/hooks/github",
-        headers: { "x-github-delivery": "deliv-123" },
-        payload: { action: "opened" },
+        url: "/hooks/webhook",
+        headers: { "x-webhook-id": "deliv-123" },
+        payload: { event: "deploy" },
       })
       assert.equal(hook1.json().deduplicated, false)
       const hook2 = await server.app.inject({
         method: "POST",
-        url: "/hooks/github",
-        headers: { "x-github-delivery": "deliv-123" },
-        payload: { action: "opened" },
+        url: "/hooks/webhook",
+        headers: { "x-webhook-id": "deliv-123" },
+        payload: { event: "deploy" },
       })
       assert.equal(hook2.json().deduplicated, true)
     } finally {

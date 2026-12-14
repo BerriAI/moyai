@@ -1,5 +1,6 @@
 import React from "react"
-import type { Automation, Bot, Connection } from "@moyai/shared"
+import type { Automation, Bot, Connection, GatewayMcpServer } from "@moyai/shared"
+import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
@@ -126,62 +127,127 @@ export function AutomationsPanel({ onOpenSession }: { onOpenSession: (id: string
   )
 }
 
-const PROVIDERS: Connection["provider"][] = [
-  "slack",
-  "github",
-  "linear",
-  "notion",
-  "google",
-  "pylon",
-  "granola",
+const HOOKS: Array<{
+  provider: Connection["provider"]
+  title: string
+  path: string
+  detail: string
+}> = [
+  {
+    provider: "slack",
+    title: "Slack Mention",
+    path: "/hooks/slack",
+    detail: "Triggers an agent on Slack app_mention events (supports URL verification).",
+  },
+  {
+    provider: "webhook",
+    title: "Webhook Endpoint",
+    path: "/hooks/webhook",
+    detail: "Generic HTTP POST hook with x-webhook-id deduplication.",
+  },
 ]
 
 export function IntegrationsPanel() {
+  const [mcps, setMcps] = React.useState<GatewayMcpServer[]>([])
+  const [gatewayBaseUrl, setGatewayBaseUrl] = React.useState("")
   const [conns, setConns] = React.useState<Connection[]>([])
-  const load = () => void api.listConnections().then((r) => setConns(r.connections))
-  React.useEffect(load, [])
+
+  const load = React.useCallback(() => {
+    void api.listGatewayMcps().then((r) => {
+      setMcps(r.mcps)
+      setGatewayBaseUrl(r.gatewayBaseUrl)
+    })
+    void api.listConnections().then((r) => setConns(r.connections))
+  }, [])
+
+  React.useEffect(() => {
+    load()
+  }, [load])
+
+  const origin = typeof window !== "undefined" ? window.location.origin : ""
 
   return (
     <div className="management-panel">
       <div className="panel-content">
         <h2 className="text-lg font-semibold">Integrations</h2>
-        <div className="panel-list panel-integrations">
-          {PROVIDERS.map((provider) => {
-            const existing = conns.find((c) => c.provider === provider)
-            return (
-              <Card key={provider} className="panel-record">
-                <div className="panel-record-copy">
-                  <div className="font-medium capitalize">{provider}</div>
-                  <div className="text-xs text-muted-foreground">
-                    {existing ? `Connected (${existing.scope})` : "Not connected"}
+
+        <section className="space-y-2.5">
+          <div>
+            <h3 className="text-sm font-medium">Agent Tools (AI Gateway MCPs)</h3>
+            <p className="text-xs text-muted-foreground">
+              MCP servers registered on the connected LiteLLM / AI Gateway
+              {gatewayBaseUrl ? ` (${gatewayBaseUrl})` : ""}.
+            </p>
+          </div>
+          {mcps.length === 0 ? (
+            <Card className="panel-record">
+              <div className="panel-record-copy text-xs text-muted-foreground">
+                No MCP servers registered on the AI Gateway yet. Configure MCP servers in LiteLLM to expose tools to agents.
+              </div>
+            </Card>
+          ) : (
+            <div className="panel-list panel-integrations">
+              {mcps.map((mcp) => (
+                <Card key={mcp.id} className="panel-record">
+                  <div className="panel-record-copy">
+                    <div className="font-medium">{mcp.name}</div>
+                    <div className="text-xs text-muted-foreground">
+                      {mcp.description || mcp.url || mcp.transport || "LiteLLM MCP server"}
+                    </div>
                   </div>
-                </div>
-                {existing ? (
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    onClick={async () => {
-                      await api.deleteConnection(existing.id)
-                      load()
-                    }}
-                  >
-                    Disconnect
-                  </Button>
-                ) : (
-                  <Button
-                    size="sm"
-                    onClick={async () => {
-                      await api.createConnection({ provider, displayName: provider })
-                      load()
-                    }}
-                  >
-                    Connect
-                  </Button>
-                )}
-              </Card>
-            )
-          })}
-        </div>
+                  <Badge variant="secondary">{mcp.transport ?? "mcp"}</Badge>
+                </Card>
+              ))}
+            </div>
+          )}
+        </section>
+
+        <section className="space-y-2.5">
+          <div>
+            <h3 className="text-sm font-medium">Trigger Hooks</h3>
+            <p className="text-xs text-muted-foreground">
+              Inbound hooks that start agent sessions or automations.
+            </p>
+          </div>
+          <div className="panel-list panel-integrations">
+            {HOOKS.map((hook) => {
+              const existing = conns.find((c) => c.provider === hook.provider)
+              return (
+                <Card key={hook.provider} className="panel-record">
+                  <div className="panel-record-copy">
+                    <div className="font-medium">{hook.title}</div>
+                    <div className="text-xs text-muted-foreground">{hook.detail}</div>
+                    <code className="mt-1 block font-mono text-[11px] text-muted-foreground">
+                      POST {origin}{hook.path}
+                    </code>
+                  </div>
+                  {existing ? (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={async () => {
+                        await api.deleteConnection(existing.id)
+                        load()
+                      }}
+                    >
+                      Disable
+                    </Button>
+                  ) : (
+                    <Button
+                      size="sm"
+                      onClick={async () => {
+                        await api.createConnection({ provider: hook.provider, displayName: hook.title })
+                        load()
+                      }}
+                    >
+                      Enable
+                    </Button>
+                  )}
+                </Card>
+              )
+            })}
+          </div>
+        </section>
       </div>
     </div>
   )

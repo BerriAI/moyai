@@ -1,4 +1,4 @@
-import type { AttributionHeaders } from "@moyai/shared"
+import type { AttributionHeaders, GatewayMcpServer } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 
 export interface ModelEntry {
@@ -58,6 +58,53 @@ export class LiteLLMGateway {
     } catch {
       return this.fallbackModels()
     }
+  }
+
+  /**
+   * Lists MCP servers registered on the LiteLLM / AI Gateway so agents can use
+   * gateway-managed MCP tools without per-provider integration boilerplate.
+   */
+  async listMcpServers(): Promise<GatewayMcpServer[]> {
+    let base = this.config.litellmApiBase.trim()
+    while (base.endsWith("/")) base = base.slice(0, -1)
+    const root = base.replace(/\/v1$/, "")
+    const headers: Record<string, string> = this.config.litellmApiKey
+      ? { authorization: `Bearer ${this.config.litellmApiKey}` }
+      : {}
+
+    for (const path of ["/v1/mcp/server", "/mcp/server"]) {
+      try {
+        const res = await fetch(`${root}${path}`, {
+          headers,
+          signal: AbortSignal.timeout(4000),
+        })
+        if (!res.ok) continue
+        const raw = (await res.json()) as unknown
+        const items = Array.isArray(raw)
+          ? raw
+          : Array.isArray((raw as { data?: unknown[] })?.data)
+            ? (raw as { data: unknown[] }).data
+            : []
+        return items
+          .map((item) => {
+            const rec = item as Record<string, unknown>
+            const id = String(rec.server_id ?? rec.id ?? rec.alias ?? rec.server_name ?? "")
+            const name = String(rec.alias ?? rec.server_name ?? rec.name ?? id)
+            if (!id) return null
+            return {
+              id,
+              name,
+              ...(rec.url ? { url: String(rec.url) } : {}),
+              ...(rec.transport ? { transport: String(rec.transport) } : {}),
+              ...(rec.description ? { description: String(rec.description) } : {}),
+            } satisfies GatewayMcpServer
+          })
+          .filter((x): x is GatewayMcpServer => x !== null)
+      } catch {
+        // try next path or return empty list
+      }
+    }
+    return []
   }
 
   private fallbackModels(): ModelEntry[] {

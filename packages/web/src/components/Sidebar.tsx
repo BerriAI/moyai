@@ -4,10 +4,8 @@ import {
   Clock,
   Link2,
   Moon,
-  Plus,
   Plug,
   Sun,
-  Terminal,
   Trash2,
 } from "lucide-react"
 import type { Session } from "@moyai/shared"
@@ -123,22 +121,9 @@ export function Sidebar({
           </div>
         </div>
 
-        <Button
-          variant="ghost"
-          className="new-chat"
-          onClick={() => {
-            onSelectTab("sessions")
-            onSelectSession(null)
-          }}
-        >
-          <Plus size={15} />
-          New session
-        </Button>
-
         <nav className="rail-destinations" aria-label="Main navigation">
           {(
             [
-              ["sessions", "Sessions", Terminal],
               ["bots", "Bots", BotIcon],
               ["automations", "Automations", Clock],
               ["integrations", "Integrations", Plug],
