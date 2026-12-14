@@ -32,6 +32,19 @@ export function createCheckpointStorage(config: AppConfig): CheckpointStorage {
     }
   }
 
+  if (config.openSandboxDomain || (config.sandboxEndpoints && config.publicUrl !== "http://localhost:8787")) {
+    let baseUrl = config.publicUrl
+    while (baseUrl.endsWith("/")) baseUrl = baseUrl.slice(0, -1)
+    return {
+      async getUploadUrl(key: string): Promise<string> {
+        return `${baseUrl}/api/internal/checkpoints/${encodeURIComponent(key)}`
+      },
+      async getDownloadUrl(key: string): Promise<string> {
+        return `${baseUrl}/api/internal/checkpoints/${encodeURIComponent(key)}`
+      },
+    }
+  }
+
   const baseDir = config.localCheckpointDir
   return {
     async getUploadUrl(key: string): Promise<string> {

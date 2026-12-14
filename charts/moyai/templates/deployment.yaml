@@ -37,6 +37,8 @@ spec:
           env:
             - name: PORT
               value: "8787"
+            - name: MOYAI_PUBLIC_URL
+              value: "http://{{ include "moyai.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.port }}"
             - name: MOYAI_RUNTIME_PROFILE
               value: {{ .Values.runtimeProfile | quote }}
             - name: LITELLM_API_BASE

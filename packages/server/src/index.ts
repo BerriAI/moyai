@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs"
-import { resolve, dirname } from "node:path"
+import { mkdir, readFile, writeFile } from "node:fs/promises"
+import { resolve, dirname, sep } from "node:path"
 import { fileURLToPath } from "node:url"
 import Fastify, { type FastifyInstance } from "fastify"
 import fastifyCookie from "@fastify/cookie"
@@ -70,6 +71,35 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerBotRoutes(app, config, store, orchestrator)
   registerAutomationRoutes(app, config, store, scheduler)
   registerIntegrationRoutes(app, config, store, scheduler)
+
+  // Internal checkpoint blob relay for remote sandbox Pods when S3 is not configured
+  const checkpointRoot = resolve(config.localCheckpointDir)
+  const safeCheckpointPath = (rawKey: string): string => {
+    const decoded = decodeURIComponent(rawKey)
+    const full = resolve(checkpointRoot, decoded)
+    if (!full.startsWith(checkpointRoot + sep)) {
+      throw Object.assign(new Error("Invalid checkpoint key"), { statusCode: 400 })
+    }
+    return full
+  }
+  app.addContentTypeParser(
+    ["application/gzip", "application/octet-stream"],
+    { parseAs: "buffer" },
+    (_req, body, done) => done(null, body),
+  )
+  app.put<{ Params: { key: string } }>("/api/internal/checkpoints/:key", async (req, reply) => {
+    const full = safeCheckpointPath(req.params.key)
+    await mkdir(dirname(full), { recursive: true })
+    const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.from(String(req.body ?? ""))
+    await writeFile(full, buf)
+    return reply.status(200).send({ ok: true, bytes: buf.length })
+  })
+  app.get<{ Params: { key: string } }>("/api/internal/checkpoints/:key", async (req, reply) => {
+    const full = safeCheckpointPath(req.params.key)
+    if (!existsSync(full)) return reply.status(404).send({ error: "Checkpoint not found" })
+    const buf = await readFile(full)
+    return reply.type("application/gzip").send(buf)
+  })
 
   // Serve built React UI if present
   const __dirname = dirname(fileURLToPath(import.meta.url))
