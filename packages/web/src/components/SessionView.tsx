@@ -110,13 +110,13 @@ export function SessionView({
 
   if (!session) {
     return (
-      <div className="flex flex-1 flex-col items-center justify-center px-6 py-12">
-        <div className="mb-4 flex h-20 w-20 items-center justify-center rounded-2xl border border-border bg-card/80 shadow-md">
-          <img className="moyai-brand-mark moyai-brand-mark-dark" src={markWhite} width={44} height={44} alt="Moyai" />
-          <img className="moyai-brand-mark moyai-brand-mark-light" src={markBlue} width={44} height={44} alt="Moyai" />
+      <div className="flex min-w-0 flex-1 flex-col items-center justify-center overflow-y-auto px-4 py-8">
+        <div className="mb-4 flex h-16 w-16 items-center justify-center rounded-2xl border border-border bg-card/80 shadow-md">
+          <img className="moyai-brand-mark moyai-brand-mark-dark" src={markWhite} width={38} height={38} alt="Moyai" />
+          <img className="moyai-brand-mark moyai-brand-mark-light" src={markBlue} width={38} height={38} alt="Moyai" />
         </div>
         <h1 className="mb-1 text-2xl font-semibold tracking-tight">Moyai v2</h1>
-        <p className="mb-6 max-w-md text-center text-sm text-muted-foreground">
+        <p className="mb-5 max-w-md text-center text-sm text-muted-foreground">
           Self-hosted orchestration for Claude Code, Codex, Hermes, and custom ACP coding harnesses on OpenSandbox.
         </p>
 
@@ -136,12 +136,12 @@ export function SessionView({
               className="w-full resize-none bg-transparent text-sm outline-none placeholder:text-muted-foreground"
             />
             <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2">
-              <div className="flex flex-wrap items-center gap-2 text-xs">
+              <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs">
                 <select
                   aria-label="Harness"
                   value={selectedHarness}
                   onChange={(e) => onChangeHarness(e.target.value)}
-                  className="rounded-md border border-border bg-background px-2 py-1 text-xs"
+                  className="max-w-[165px] truncate rounded-md border border-border bg-background px-2 py-1 text-xs"
                 >
                   {harnesses.map((h) => (
                     <option key={h.id} value={h.id}>
@@ -153,7 +153,7 @@ export function SessionView({
                   aria-label="Blueprint"
                   value={selectedBlueprint}
                   onChange={(e) => onChangeBlueprint(e.target.value)}
-                  className="rounded-md border border-border bg-background px-2 py-1 text-xs"
+                  className="max-w-[175px] truncate rounded-md border border-border bg-background px-2 py-1 text-xs"
                 >
                   {blueprints.map((b) => (
                     <option key={b.id} value={b.id}>
@@ -165,7 +165,7 @@ export function SessionView({
                   aria-label="Model"
                   value={selectedModel}
                   onChange={(e) => onChangeModel(e.target.value)}
-                  className="rounded-md border border-border bg-background px-2 py-1 text-xs"
+                  className="max-w-[155px] truncate rounded-md border border-border bg-background px-2 py-1 text-xs"
                 >
                   {models.map((m) => (
                     <option key={m.id} value={m.id}>

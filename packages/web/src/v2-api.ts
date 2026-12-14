@@ -27,7 +27,7 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
     ...init,
     headers: {
-      "content-type": "application/json",
+      ...(init?.body !== undefined ? { "content-type": "application/json" } : {}),
       ...(init?.headers ?? {}),
     },
   })
