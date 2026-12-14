@@ -270,8 +270,13 @@ export class AcpBridge {
         authMethods?: Array<{ id?: string }>
       }
 
-      // Configure custom AI gateway routing via ACP providers/set when supported (e.g. codex-acp v2+)
-      if (initResult?.agentCapabilities?.providers && !isOpenAiDirect && req.gatewayBaseUrl) {
+      // Configure custom AI gateway routing via ACP providers/set for codex-acp v2+
+      if (
+        req.harness.command === "codex-acp" &&
+        initResult?.agentCapabilities?.providers &&
+        !isOpenAiDirect &&
+        req.gatewayBaseUrl
+      ) {
         await sendRpc("providers/set", {
           providerId: "openai",
           apiType: "openai",
