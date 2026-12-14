@@ -8,6 +8,7 @@ import type { RunnerStreamEvent, RunnerTurnRequest } from "@moyai/shared"
 import { withGitHubCredentials } from "./github-credentials.js"
 
 const ALLOWED_HARNESS_COMMANDS = new Set([
+  "claude-agent-acp",
   "claude-code-acp",
   "codex-acp",
   "hermes",

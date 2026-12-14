@@ -251,7 +251,7 @@ export class SessionOrchestrator {
           })
 
           const handoff = await this.buildHarnessHandoff(session, run)
-          const repositories = await this.github.workspaceContext()
+          const repositories = await this.github.workspaceContext(session.userId)
           repositoryToken = repositories.env.GH_TOKEN ?? ""
           const priorEvents = await this.store.listEvents(sessionId)
           const history: Array<{ role: "user" | "assistant"; content: string }> = []

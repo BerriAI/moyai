@@ -24,11 +24,13 @@ const ConfigSchema = z.object({
   anthropicApiKey: z.string().optional(),
   defaultModel: z.string().default("gpt-6.2-sol"),
 
-  // One organization authorizes repository access for this deployment.
+  // GitHub repository access (per-user OAuth App or single org GitHub App installation).
   githubOrganization: z.string().optional(),
   githubAppId: z.string().optional(),
   githubAppSlug: z.string().optional(),
   githubAppPrivateKey: z.string().optional(),
+  githubUserAppClientId: z.string().optional(),
+  githubUserAppClientSecret: z.string().optional(),
 
   // Inbound automation verification (required outside isolated dev deployments).
   slackSigningSecret: z.string().min(1).optional(),
@@ -80,6 +82,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     githubAppId: env.GITHUB_APP_ID,
     githubAppSlug: env.GITHUB_APP_SLUG,
     githubAppPrivateKey: env.GITHUB_APP_PRIVATE_KEY,
+    githubUserAppClientId: env.GITHUB_USER_APP_CLIENT_ID,
+    githubUserAppClientSecret: env.GITHUB_USER_APP_CLIENT_SECRET,
     slackSigningSecret: env.SLACK_SIGNING_SECRET || undefined,
     webhookSecret: env.MOYAI_WEBHOOK_SECRET || undefined,
     s3Bucket: env.MOYAI_S3_BUCKET,
