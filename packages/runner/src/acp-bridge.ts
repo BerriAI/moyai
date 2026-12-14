@@ -123,6 +123,7 @@ export class AcpBridge {
     }
 
     let accumulatedText = ""
+    let streamingPrompt = false
     let activeNativeSessionId = req.nativeSessionId
 
     const onAbort = () => {
@@ -168,6 +169,7 @@ export class AcpBridge {
       const params = (msg.params ?? {}) as Record<string, unknown>
 
       if (method === CLIENT_METHODS.session_update) {
+        if (!streamingPrompt) return
         const update = (params.update ?? params) as Record<string, unknown>
         const kind = String(update.sessionUpdate ?? update.type ?? "")
         if (kind === "agent_message_chunk" || kind === "text_delta") {
@@ -278,6 +280,7 @@ export class AcpBridge {
         emit({ type: "native_session", nativeSessionId: activeNativeSessionId })
       }
 
+      streamingPrompt = true
       await sendRpc(AGENT_METHODS.session_prompt, {
         sessionId: activeNativeSessionId,
         prompt: [{ type: "text", text: req.prompt }],
