@@ -69,10 +69,12 @@ describe("inbound trigger verification", () => {
     } finally { await app.close() }
   })
 
-  it("verifies the exact Slack bytes and rejects missing, tampered, wrong, stale, and future signatures", async () => {
+  it("verifies the exact Slack bytes and rejects missing, tampered, wrong, stale, and future signatures", async (t) => {
     const { app, triggered } = await fixture({ SLACK_SIGNING_SECRET: slackSecret })
     try {
       const now = Math.floor(Date.now() / 1000)
+      // Keep the future timestamp outside the five-minute window even in a slow suite.
+      t.mock.method(Date, "now", () => now * 1000)
       const invalid = [
         { headers: { "content-type": "application/json" }, payload: mention },
         { headers: { "content-type": "application/json", "x-slack-signature": slackHeaders(mention)["x-slack-signature"] }, payload: mention },

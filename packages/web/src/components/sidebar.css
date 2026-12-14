@@ -42,7 +42,8 @@
   .app.sidebar-collapsed .rail-expand { display: block; }
 }
 @media (max-width: 600px) {
-  .app > .sidebar { width: min(340px, calc(100vw - 32px)); max-width: none; }
+  .app > .sidebar { display: none; width: min(340px, calc(100vw - 32px)); max-width: none; }
+  .app > .sidebar.open { display: flex; position: fixed; inset: 0 auto 0 0; height: 100dvh; z-index: 50; }
   .sidebar-rail { flex-basis: 52px; padding-inline: 4px; }
   .sidebar .rail-destinations .rail-button, .sidebar-rail-footer > button { width: 44px; height: 44px; min-height: 44px; }
   .sidebar-pane-header { padding: 0 0 8px 8px; }
