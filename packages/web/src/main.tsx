@@ -35,10 +35,21 @@ function App() {
   const [selectedBlueprint, setSelectedBlueprint] = React.useState("portable-default")
   const [selectedModel, setSelectedModel] = React.useState("gpt-4o-mini")
 
-  const refreshSessions = React.useCallback(async () => {
-    const res = await api.listSessions()
-    setSessions(res.sessions)
+  const refreshPool = React.useCallback(async () => {
+    const res = await api.runtimeStatus()
+    setPool(res.pool)
   }, [])
+
+  const refreshSessions = React.useCallback(async () => {
+    const [res] = await Promise.all([api.listSessions(), refreshPool()])
+    setSessions(res.sessions)
+  }, [refreshPool])
+
+  React.useEffect(() => {
+    if (activeTab === "runtime") {
+      void refreshPool()
+    }
+  }, [activeTab, refreshPool])
 
   React.useEffect(() => {
     void Promise.all([
@@ -46,9 +57,12 @@ function App() {
       api.blueprints().then((r) => setBlueprints(r.blueprints)),
       api.models().then((r) => {
         setModels(r.models)
-        if (r.models[0]) setSelectedModel(r.models[0].id)
+        const preferred =
+          r.models.find((m) => /^(claude-sonnet|gpt-5-mini|gpt-4o-mini|gpt-4o)/i.test(m.id)) ??
+          r.models.find((m) => !/^(tts-|whisper|text-embedding|dall-e)/i.test(m.id)) ??
+          r.models[0]
+        if (preferred) setSelectedModel(preferred.id)
       }),
-      api.runtimeStatus().then((r) => setPool(r.pool)),
       refreshSessions(),
     ])
   }, [refreshSessions])
