@@ -110,26 +110,6 @@ export class AcpBridge {
     }
 
     const args = [...req.harness.args]
-    if (req.harness.command === "codex-acp") {
-      if (req.modelId) {
-        args.push("-c", `model=${JSON.stringify(req.modelId)}`)
-      }
-      if (!isOpenAiDirect && req.gatewayBaseUrl) {
-        args.push(
-          "-c",
-          `model_provider="litellm"`,
-          "-c",
-          `model_providers.litellm.name="LiteLLM"`,
-          "-c",
-          `model_providers.litellm.base_url=${JSON.stringify(req.gatewayBaseUrl)}`,
-          "-c",
-          `model_providers.litellm.env_key="OPENAI_API_KEY"`,
-          "-c",
-          `model_providers.litellm.wire_api="responses"`,
-        )
-      }
-    }
-
     const child: ChildProcessWithoutNullStreams = spawn(req.harness.command, args, {
       cwd: workspaceDir,
       env,
@@ -286,21 +266,33 @@ export class AcpBridge {
         clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
         clientInfo: { name: "moyai-runner", version: "2.0.0" },
       })) as {
-        agentCapabilities?: { loadSession?: boolean }
+        agentCapabilities?: { loadSession?: boolean; providers?: Record<string, unknown> }
         authMethods?: Array<{ id?: string }>
       }
 
-      // Authenticate via API-key method when advertised by the ACP adapter (e.g. codex-acp)
-      const apiKeyAuth = (initResult?.authMethods ?? []).find(
-        (m) => m.id === "api-key" || m.id === "openai-api-key" || m.id === "codex-api-key",
-      )
-      if (apiKeyAuth?.id && req.gatewayApiKey) {
-        await sendRpc(
-          AGENT_METHODS.authenticate,
-          apiKeyAuth.id === "api-key"
-            ? { methodId: apiKeyAuth.id, _meta: { "api-key": { apiKey: req.gatewayApiKey } } }
-            : { methodId: apiKeyAuth.id },
+      // Configure custom AI gateway routing via ACP providers/set when supported (e.g. codex-acp v2+)
+      if (initResult?.agentCapabilities?.providers && !isOpenAiDirect && req.gatewayBaseUrl) {
+        await sendRpc("providers/set", {
+          providerId: "openai",
+          apiType: "openai",
+          baseUrl: stripTrailingSlashes(req.gatewayBaseUrl),
+          ...(req.gatewayApiKey
+            ? { headers: { Authorization: `Bearer ${req.gatewayApiKey}` } }
+            : {}),
+        })
+      } else {
+        // Authenticate via API-key method when advertised by the ACP adapter (e.g. direct OpenAI)
+        const apiKeyAuth = (initResult?.authMethods ?? []).find(
+          (m) => m.id === "api-key" || m.id === "openai-api-key" || m.id === "codex-api-key",
         )
+        if (apiKeyAuth?.id && req.gatewayApiKey) {
+          await sendRpc(
+            AGENT_METHODS.authenticate,
+            apiKeyAuth.id === "api-key"
+              ? { methodId: apiKeyAuth.id, _meta: { "api-key": { apiKey: req.gatewayApiKey } } }
+              : { methodId: apiKeyAuth.id },
+          )
+        }
       }
 
       const canLoad = Boolean(initResult?.agentCapabilities?.loadSession)
