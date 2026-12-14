@@ -542,6 +542,32 @@ export class SessionOrchestrator {
       await this.store.updateSession(linked.id, { latestCheckpointKey: checkpointKey })
     }
 
+    const sourceHarnessName = this.harnesses.get(source.harnessId)?.name ?? source.harnessId
+    const targetHarnessName = this.harnesses.get(params.harnessId)?.name ?? params.harnessId
+    const priorEvents = await this.store.listEvents(source.id)
+    for (const ev of priorEvents) {
+      if (
+        ev.kind === "user_message" ||
+        ev.kind === "assistant_message" ||
+        ev.kind === "tool_call" ||
+        ev.kind === "tool_result" ||
+        ev.kind === "error"
+      ) {
+        const payload =
+          ev.kind === "assistant_message"
+            ? {
+                ...ev.payload,
+                harnessId: ev.payload.harnessId ?? source.harnessId,
+                harnessName: ev.payload.harnessName ?? sourceHarnessName,
+              }
+            : ev.payload
+        await this.emitEvent(linked.id, null, ev.kind, payload)
+      }
+    }
+    await this.emitEvent(linked.id, null, "status", {
+      message: `Switched agent from ${sourceHarnessName} to ${targetHarnessName}`,
+    })
+
     await this.emitEvent(source.id, null, "harness_switched", {
       linkedSessionId: linked.id,
       targetHarnessId: params.harnessId,

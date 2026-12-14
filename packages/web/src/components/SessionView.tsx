@@ -271,9 +271,15 @@ export function SessionView({
                 )
               }
               if (item.kind === "assistant_message" || item.kind === "assistant_stream") {
+                const msgHarnessLabel =
+                  typeof item.payload.harnessName === "string"
+                    ? item.payload.harnessName
+                    : typeof item.payload.harnessId === "string"
+                      ? (harnesses.find((h) => h.id === item.payload.harnessId)?.name ?? item.payload.harnessId)
+                      : harnessLabel
                 return (
                   <article key={item.id} className="message assistant">
-                    <div className="message-author">{harnessLabel}</div>
+                    <div className="message-author">{msgHarnessLabel}</div>
                     <div className="message-content">
                       <ReactMarkdown remarkPlugins={[remarkGfm]}>{item.text ?? ""}</ReactMarkdown>
                     </div>
