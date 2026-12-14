@@ -15,9 +15,13 @@
 {{- end -}}
 {{- end -}}
 
-{{- define "moyai.labels" -}}
+{{- define "moyai.selectorLabels" -}}
 app.kubernetes.io/name: {{ include "moyai.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
+{{- end -}}
+
+{{- define "moyai.labels" -}}
+{{ include "moyai.selectorLabels" . }}
 app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- end -}}

@@ -1,12 +1,7 @@
 replicaCount: 1
 
 image:
-  repository: moyai-server
-  tag: "2.0.0"
-  pullPolicy: IfNotPresent
-
-sandboxImage:
-  repository: moyai-sandbox
+  repository: ghcr.io/berriai/moyai
   tag: "2.0.0"
   pullPolicy: IfNotPresent
 
@@ -14,66 +9,63 @@ service:
   type: ClusterIP
   port: 8787
 
-runtimeProfile: portable # portable | fast-sandbox
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
 
-# Separate OpenSandbox deployment (recommended for production)
-openSandbox:
+# Runtime profile: "portable" (default warm K8s Pod pool) or "fast-sandbox" (Firecracker KVM)
+runtimeProfile: portable
+
+# External OpenSandbox service parameters (installed separately by the cluster operator)
+opensandbox:
+  # OpenSandbox server domain/host, e.g. "opensandbox-server.opensandbox.svc.cluster.local:8080"
   domain: ""
   protocol: http
+  # Existing Kubernetes Secret with key OPENSANDBOX_API_KEY
+  apiKeyExistingSecret: ""
+  # Sandbox image ref passed to OpenSandbox when creating/warming sandboxes
+  sandboxImage: "ghcr.io/berriai/moyai-runner:2.0.0"
+  # Optional comma-separated runner endpoints for static/local dev pools when OpenSandbox is not used
+  staticEndpoints: ""
+
+# External PostgreSQL / Aurora database (users bring their own DB)
+database:
+  # Existing Kubernetes Secret with key DATABASE_URL (recommended for production / Aurora)
   existingSecret: ""
+  secretKey: "DATABASE_URL"
+  # Non-secret URL override for local/dev only (leave empty when using existingSecret)
+  url: ""
 
-# Optional namespace-local warm Pod pool when OpenSandbox CRDs are not installed
-warmPool:
-  enabled: true
-  replicas: 2
-  runnerPort: 8788
-  resources:
-    requests:
-      cpu: 250m
-      memory: 512Mi
-    limits:
-      cpu: "2"
-      memory: 2Gi
-
+# LiteLLM AI Gateway
 gateway:
   apiBase: "http://litellm-gateway.litellm.svc.cluster.local:4000/v1"
-  defaultModel: "gpt-4o-mini"
+  defaultModel: "claude-sonnet-4-5"
+  # Existing Kubernetes Secret with key LITELLM_API_KEY
   existingSecret: ""
-  apiKeySecretKey: "LITELLM_API_KEY"
 
+# Customer-owned object storage for workspace bundles & checkpoints
 storage:
   s3Bucket: ""
   s3Region: "us-west-1"
   s3Endpoint: ""
 
+# Auth / SSO
 auth:
-  mode: "dev" # oidc | local | dev
   oidcIssuer: ""
   oidcClientId: ""
-  existingSecret: ""
+  # Existing Kubernetes Secret with key MOYAI_SESSION_SECRET
+  sessionSecretExistingSecret: ""
 
-telemetry:
-  otlpEndpoint: "http://grafana-alloy-alloy-receiver.grafana-alloy.svc.cluster.local:4318"
+# OpenTelemetry OTLP export
+otel:
+  endpoint: "http://grafana-alloy.grafana-alloy.svc.cluster.local:4318"
   serviceName: "moyai-server"
-
-postgres:
-  bundled: true
-  image: postgres:16-alpine
-  database: moyai
-  username: moyai
-  existingSecret: ""
-
-networkPolicy:
-  enabled: true
-
-serviceAccount:
-  create: true
-  name: ""
 
 resources:
   requests:
-    cpu: 200m
-    memory: 256Mi
+    cpu: 250m
+    memory: 512Mi
   limits:
     cpu: "1"
     memory: 1Gi
