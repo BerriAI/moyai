@@ -77,8 +77,11 @@ export class AcpBridge {
       ...req.env,
       OPENAI_BASE_URL: req.gatewayBaseUrl,
       OPENAI_API_KEY: req.gatewayApiKey,
+      CODEX_API_KEY: req.gatewayApiKey,
+      OPENAI_MODEL: req.modelId,
       ANTHROPIC_BASE_URL: req.gatewayBaseUrl.replace(/\/v1\/?$/, ""),
       ANTHROPIC_API_KEY: req.gatewayApiKey,
+      ANTHROPIC_MODEL: req.modelId,
       MOYAI_SESSION_ID: req.sessionId,
       MOYAI_RUN_ID: req.runId,
       MOYAI_MODEL_ID: req.modelId,
@@ -93,6 +96,11 @@ export class AcpBridge {
       cwd: workspaceDir,
       env,
       stdio: ["pipe", "pipe", "pipe"],
+    })
+
+    let stderrTail = ""
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderrTail = (stderrTail + chunk.toString("utf8")).slice(-2000)
     })
 
     let rpcId = 1
@@ -187,6 +195,13 @@ export class AcpBridge {
       } else if (method === CLIENT_METHODS.session_request_permission && "id" in msg) {
         const approvalId = randomUUID()
         const toolCall = (params.toolCall ?? {}) as Record<string, unknown>
+        const options = Array.isArray(params.options)
+          ? (params.options as Array<{ optionId?: string; kind?: string }>)
+          : []
+        const allowOptionId =
+          options.find((o) => o.kind === "allow_once" || o.kind === "allow_always")?.optionId ??
+          options[0]?.optionId ??
+          "allow_once"
         emit({
           type: "approval_request",
           approvalId,
@@ -199,7 +214,7 @@ export class AcpBridge {
         })
         sendResponse(msg.id as number | string, {
           outcome: decision.approved
-            ? { outcome: "selected", optionId: "allow_once" }
+            ? { outcome: "selected", optionId: allowOptionId }
             : { outcome: "cancelled" },
         })
       }
@@ -207,25 +222,43 @@ export class AcpBridge {
 
     const exitPromise = new Promise<void>((resolve, reject) => {
       child.on("error", reject)
-      child.on("exit", () => resolve())
+      child.on("exit", (code) => {
+        for (const [, entry] of pendingRpc) {
+          entry.reject(
+            new Error(
+              `ACP adapter '${req.harness.command}' exited (code ${code ?? "unknown"})${stderrTail ? `: ${stderrTail.trim()}` : ""}`,
+            ),
+          )
+        }
+        pendingRpc.clear()
+        resolve()
+      })
     })
 
     try {
       const initResult = (await sendRpc(AGENT_METHODS.initialize, {
         protocolVersion: PROTOCOL_VERSION,
-        clientCapabilities: { fs: { readTextFile: true, writeTextFile: true }, terminal: true },
+        // Leave fs/terminal delegation off so the harness uses its own native tools inside the sandbox
+        clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
         clientInfo: { name: "moyai-runner", version: "2.0.0" },
       })) as { agentCapabilities?: { loadSession?: boolean } }
 
       const canLoad = Boolean(initResult?.agentCapabilities?.loadSession)
+      let loaded = false
       if (req.nativeSessionId && canLoad) {
-        await sendRpc(AGENT_METHODS.session_load, {
-          sessionId: req.nativeSessionId,
-          cwd: workspaceDir,
-          mcpServers: [],
-        })
-        activeNativeSessionId = req.nativeSessionId
-      } else {
+        try {
+          await sendRpc(AGENT_METHODS.session_load, {
+            sessionId: req.nativeSessionId,
+            cwd: workspaceDir,
+            mcpServers: [],
+          })
+          activeNativeSessionId = req.nativeSessionId
+          loaded = true
+        } catch {
+          loaded = false
+        }
+      }
+      if (!loaded) {
         const created = (await sendRpc(AGENT_METHODS.session_new, {
           cwd: workspaceDir,
           mcpServers: [],
@@ -278,6 +311,7 @@ export class AcpBridge {
             role: "system",
             content: systemPrompt,
           },
+          ...req.history.map((m) => ({ role: m.role, content: m.content })),
           { role: "user", content: req.prompt },
         ],
         user: req.attribution["x-moyai-user-id"],

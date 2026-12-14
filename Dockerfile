@@ -10,10 +10,11 @@ COPY packages ./packages
 RUN npm run build
 
 FROM mirror.gcr.io/library/node:22-slim AS runner
-RUN apt-get update && apt-get install -y --no-install-recommends git curl ca-certificates tar gzip && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends git curl ca-certificates tar gzip ripgrep && rm -rf /var/lib/apt/lists/*
+RUN npm install -g @zed-industries/claude-code-acp @zed-industries/codex-acp @anthropic-ai/claude-code @openai/codex && npm cache clean --force
 WORKDIR /app
 RUN mkdir -p /workspace && chown 1000:1000 /workspace
-ENV NODE_ENV=production PORT=8788 WORKSPACE_DIR=/workspace
+ENV NODE_ENV=production PORT=8788 WORKSPACE_DIR=/workspace HOME=/workspace
 COPY --from=builder /app/package.json ./
 COPY --from=builder /app/packages/shared/package.json ./packages/shared/
 COPY --from=builder /app/packages/shared/dist ./packages/shared/dist

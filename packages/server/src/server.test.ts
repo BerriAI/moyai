@@ -15,7 +15,11 @@ describe("@moyai/server end-to-end lifecycle", () => {
     const cpDir = join(tmpDir, "checkpoints")
 
     // Minimal OpenAI-compatible SSE gateway double
-    const capturedPrompts: Array<{ system: string; user: string }> = []
+    const capturedPrompts: Array<{
+      system: string
+      user: string
+      messages: Array<{ role: string; content: string }>
+    }> = []
     const gatewayServer = createHttpServer(async (req, res) => {
       if (req.url?.endsWith("/models")) {
         res.writeHead(200, { "content-type": "application/json" })
@@ -37,7 +41,8 @@ describe("@moyai/server end-to-end lifecycle", () => {
       }
       capturedPrompts.push({
         system: body.messages?.find((m) => m.role === "system")?.content ?? "",
-        user: body.messages?.find((m) => m.role === "user")?.content ?? "",
+        user: body.messages?.filter((m) => m.role === "user").at(-1)?.content ?? "",
+        messages: body.messages ?? [],
       })
       res.writeHead(200, { "content-type": "text/event-stream" })
       res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "Hello " } }] })}\n\n`)
@@ -168,6 +173,10 @@ describe("@moyai/server end-to-end lifecycle", () => {
         await new Promise((r) => setTimeout(r, 50))
       }
       assert.equal(capturedPrompts.at(-1)!.user, "Second turn without handoff")
+      assert.ok(
+        capturedPrompts.at(-1)!.messages.some((m) => m.role === "assistant" && m.content.includes("Hello from Moyai v2!")),
+        "turn 2 must receive prior assistant message for continuity",
+      )
 
       // 7. Trigger hooks (Slack mention + generic webhook deduplication) & Gateway MCP listing
       const mcpsRes = await server.app.inject({ method: "GET", url: "/api/integrations/mcps" })

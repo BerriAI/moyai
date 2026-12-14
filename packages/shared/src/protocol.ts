@@ -11,11 +11,18 @@ export const AttributionHeadersSchema = z.object({
 })
 export type AttributionHeaders = z.infer<typeof AttributionHeadersSchema>
 
+export const ConversationMessageSchema = z.object({
+  role: z.enum(["user", "assistant"]),
+  content: z.string(),
+})
+export type ConversationMessage = z.infer<typeof ConversationMessageSchema>
+
 export const RunnerTurnRequestSchema = z.object({
   sessionId: z.string(),
   runId: z.string(),
   writerEpoch: z.number().int().min(1),
   prompt: z.string().min(1),
+  history: z.array(ConversationMessageSchema).default([]),
   harness: HarnessEntrySchema,
   modelId: z.string(),
   nativeSessionId: z.string().nullable().default(null),

@@ -248,6 +248,16 @@ export class SessionOrchestrator {
           })
 
           const handoff = await this.buildHarnessHandoff(session, run)
+          const priorEvents = await this.store.listEvents(sessionId)
+          const history: Array<{ role: "user" | "assistant"; content: string }> = []
+          for (const ev of priorEvents) {
+            if (ev.runId === run.id) continue
+            if (ev.kind === "user_message" && typeof ev.payload.text === "string") {
+              history.push({ role: "user", content: ev.payload.text })
+            } else if (ev.kind === "assistant_message" && typeof ev.payload.text === "string") {
+              history.push({ role: "assistant", content: ev.payload.text })
+            }
+          }
 
           const res = await fetch(`${session.sandboxEndpoint}/turns`, {
             method: "POST",
@@ -257,6 +267,7 @@ export class SessionOrchestrator {
               runId: run.id,
               writerEpoch: session.writerEpoch,
               prompt: handoff.prompt,
+              history,
               harness,
               modelId: run.modelId,
               nativeSessionId: session.nativeSessionId,
