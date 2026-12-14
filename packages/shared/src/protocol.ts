@@ -23,6 +23,7 @@ export const RunnerTurnRequestSchema = z.object({
   gatewayApiKey: z.string(),
   attribution: AttributionHeadersSchema,
   restoreUrl: z.string().nullable().default(null),
+  workspaceFiles: z.record(z.string()).default({}),
   env: z.record(z.string()).default({}),
   callbackUrl: z.string().optional(),
 })

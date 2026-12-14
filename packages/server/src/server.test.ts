@@ -1,7 +1,7 @@
 import { describe, it } from "node:test"
 import assert from "node:assert/strict"
 import { createServer as createHttpServer } from "node:http"
-import { mkdtemp, rm } from "node:fs/promises"
+import { mkdtemp, readFile, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { createRunnerApp } from "@moyai/runner"
@@ -15,7 +15,8 @@ describe("@moyai/server end-to-end lifecycle", () => {
     const cpDir = join(tmpDir, "checkpoints")
 
     // Minimal OpenAI-compatible SSE gateway double
-    const gatewayServer = createHttpServer((req, res) => {
+    const capturedPrompts: Array<{ system: string; user: string }> = []
+    const gatewayServer = createHttpServer(async (req, res) => {
       if (req.url?.endsWith("/models")) {
         res.writeHead(200, { "content-type": "application/json" })
         res.end(JSON.stringify({ data: [{ id: "claude-sonnet-4", owned_by: "anthropic" }] }))
@@ -24,6 +25,15 @@ describe("@moyai/server end-to-end lifecycle", () => {
       assert.ok(req.headers["x-moyai-user-id"], "must attach user attribution header")
       assert.ok(req.headers["x-moyai-session-id"], "must attach session attribution header")
       assert.ok(req.headers["x-moyai-run-id"], "must attach run attribution header")
+      const chunks: Buffer[] = []
+      for await (const chunk of req) chunks.push(Buffer.from(chunk))
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+        messages?: Array<{ role: string; content: string }>
+      }
+      capturedPrompts.push({
+        system: body.messages?.find((m) => m.role === "system")?.content ?? "",
+        user: body.messages?.find((m) => m.role === "user")?.content ?? "",
+      })
       res.writeHead(200, { "content-type": "text/event-stream" })
       res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "Hello " } }] })}\n\n`)
       res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "from Moyai v2!" } }] })}\n\n`)
@@ -118,6 +128,41 @@ describe("@moyai/server end-to-end lifecycle", () => {
       assert.equal(linked.harnessId, "codex")
       assert.equal(linked.linkedFromSessionId, session.id)
       assert.equal(linked.latestCheckpointKey, paused?.latestCheckpointKey)
+
+      // 6b. Turn 1 on linked session writes .moyai/handoff-context.md and injects handoff prompt
+      const linkedTurn1 = await server.app.inject({
+        method: "POST",
+        url: `/api/sessions/${linked.id}/messages`,
+        payload: { content: "Continue from where Claude Code left off" },
+      })
+      assert.equal(linkedTurn1.statusCode, 202)
+      for (let i = 0; i < 40; i++) {
+        const cur = await server.store.getSession(linked.id)
+        if (cur?.status === "idle" && cur.latestEventSeq >= 4) break
+        await new Promise((r) => setTimeout(r, 50))
+      }
+      const handoffFile = await readFile(join(wsDir, ".moyai/handoff-context.md"), "utf8")
+      assert.match(handoffFile, /Say hello/)
+      assert.match(handoffFile, /Hello from Moyai v2!/)
+      assert.match(handoffFile, /\.claude/)
+      const turn1Prompt = capturedPrompts.at(-1)!
+      assert.match(turn1Prompt.user, /\[Moyai Harness Handoff\]/)
+      assert.match(turn1Prompt.user, /\.moyai\/handoff-context\.md/)
+      assert.match(turn1Prompt.user, /Continue from where Claude Code left off/)
+
+      // 6c. Turn 2 on linked session does NOT re-inject the turn-1 handoff prompt
+      const linkedTurn2 = await server.app.inject({
+        method: "POST",
+        url: `/api/sessions/${linked.id}/messages`,
+        payload: { content: "Second turn without handoff" },
+      })
+      assert.equal(linkedTurn2.statusCode, 202)
+      for (let i = 0; i < 40; i++) {
+        const cur = await server.store.getSession(linked.id)
+        if (cur?.status === "idle" && capturedPrompts.length >= 3) break
+        await new Promise((r) => setTimeout(r, 50))
+      }
+      assert.equal(capturedPrompts.at(-1)!.user, "Second turn without handoff")
 
       // 7. Webhook deduplication
       const hook1 = await server.app.inject({

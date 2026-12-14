@@ -261,6 +261,11 @@ export class AcpBridge {
       ...req.attribution,
     }
 
+    const handoffContext = req.workspaceFiles?.[".moyai/handoff-context.md"]
+    const systemPrompt = handoffContext
+      ? `You are running inside a Moyai sandbox using the ${req.harness.name} harness.\n\nPrior session handoff context:\n${handoffContext}`
+      : `You are running inside a Moyai sandbox using the ${req.harness.name} harness.`
+
     const res = await fetch(url, {
       method: "POST",
       headers,
@@ -271,7 +276,7 @@ export class AcpBridge {
         messages: [
           {
             role: "system",
-            content: `You are running inside a Moyai v2 sandbox using the ${req.harness.name} harness.`,
+            content: systemPrompt,
           },
           { role: "user", content: req.prompt },
         ],

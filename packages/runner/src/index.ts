@@ -1,5 +1,5 @@
-import { mkdir, readdir, rm } from "node:fs/promises"
-import { join } from "node:path"
+import { mkdir, readdir, rm, writeFile } from "node:fs/promises"
+import { dirname, join, resolve, sep } from "node:path"
 import Fastify, { type FastifyInstance } from "fastify"
 import {
   RunnerApprovalDecisionSchema,
@@ -95,6 +95,16 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     if (parsed.restoreUrl) {
       const bundle = await downloadBundle(parsed.restoreUrl)
       await extractWorkspaceBundle(workspaceDir, bundle)
+    }
+
+    const wsRoot = resolve(workspaceDir)
+    for (const [relPath, content] of Object.entries(parsed.workspaceFiles)) {
+      const fullPath = resolve(wsRoot, relPath)
+      if (!fullPath.startsWith(wsRoot + sep)) {
+        return reply.status(400).send({ error: `Invalid workspace file path: ${relPath}` })
+      }
+      await mkdir(dirname(fullPath), { recursive: true })
+      await writeFile(fullPath, content, "utf8")
     }
 
     reply.raw.writeHead(200, {

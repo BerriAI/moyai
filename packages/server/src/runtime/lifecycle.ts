@@ -247,6 +247,8 @@ export class SessionOrchestrator {
             traceparent,
           })
 
+          const handoff = await this.buildHarnessHandoff(session, run)
+
           const res = await fetch(`${session.sandboxEndpoint}/turns`, {
             method: "POST",
             headers: { "content-type": "application/json" },
@@ -254,7 +256,7 @@ export class SessionOrchestrator {
               sessionId,
               runId: run.id,
               writerEpoch: session.writerEpoch,
-              prompt: run.prompt,
+              prompt: handoff.prompt,
               harness,
               modelId: run.modelId,
               nativeSessionId: session.nativeSessionId,
@@ -262,6 +264,7 @@ export class SessionOrchestrator {
               gatewayApiKey: this.gateway.apiKey,
               attribution,
               restoreUrl,
+              workspaceFiles: handoff.workspaceFiles,
               env: blueprint.env,
             }),
           })
@@ -521,6 +524,92 @@ export class SessionOrchestrator {
       targetHarnessId: params.harnessId,
     })
     return (await this.store.getSession(linked.id))!
+  }
+
+  /**
+   * On turn 1 of a session forked via switchHarness, writes the prior session's
+   * transcript into `.moyai/handoff-context.md` in the workspace (alongside the
+   * prior harness's native state directory already restored from the checkpoint)
+   * and wraps the prompt so the new harness reads that context before answering.
+   */
+  private async buildHarnessHandoff(
+    session: Session,
+    run: Run,
+  ): Promise<{ prompt: string; workspaceFiles: Record<string, string> }> {
+    if (!session.linkedFromSessionId) {
+      return { prompt: run.prompt, workspaceFiles: {} }
+    }
+    const runs = await this.store.listRuns(session.id)
+    if (runs.length > 1) {
+      return { prompt: run.prompt, workspaceFiles: {} }
+    }
+
+    const source = await this.store.getSession(session.linkedFromSessionId)
+    if (!source) {
+      return { prompt: run.prompt, workspaceFiles: {} }
+    }
+
+    const sourceHarness = this.harnesses.get(source.harnessId)
+    const sourceHarnessName = sourceHarness?.name ?? source.harnessId
+    const statePaths = sourceHarness?.nativeStatePaths ?? []
+    const sourceEvents = await this.store.listEvents(source.id)
+
+    const transcriptLines: string[] = [
+      `# Prior Session Handoff`,
+      ``,
+      `- **Source Session:** ${source.title} (\`${source.id}\`)`,
+      `- **Previous Harness:** ${sourceHarnessName} (\`${source.harnessId}\`)`,
+      ...(statePaths.length > 0
+        ? [`- **Previous Harness State Paths in Workspace:** ${statePaths.map((p) => `\`${p}\``).join(", ")}`]
+        : []),
+      ``,
+      `## Conversation Transcript`,
+      ``,
+    ]
+
+    let hasMessages = false
+    for (const evt of sourceEvents) {
+      if (evt.kind === "user_message") {
+        hasMessages = true
+        transcriptLines.push(`### User`, ``, String(evt.payload.text ?? ""), ``)
+      } else if (evt.kind === "assistant_message") {
+        hasMessages = true
+        transcriptLines.push(`### Assistant (${sourceHarnessName})`, ``, String(evt.payload.text ?? ""), ``)
+      } else if (evt.kind === "tool_call") {
+        hasMessages = true
+        transcriptLines.push(
+          `> Tool call \`${String(evt.payload.name ?? "tool")}\`: \`${JSON.stringify(evt.payload.input ?? {})}\``,
+          ``,
+        )
+      }
+    }
+
+    if (!hasMessages) {
+      transcriptLines.push(`(No prior conversation messages recorded.)`, ``)
+    }
+
+    const handoffPath = ".moyai/handoff-context.md"
+    const stateNote =
+      statePaths.length > 0
+        ? ` and the previous harness's state directory (${statePaths.map((p) => `\`${p}\``).join(", ")}) is preserved in the workspace`
+        : ""
+
+    const injectedPrompt = [
+      `[Moyai Harness Handoff]`,
+      `This session was switched from a previous ${sourceHarnessName} session ("${source.title}", id: ${source.id}).`,
+      `The prior conversation transcript has been written to \`${handoffPath}\` in your workspace${stateNote}.`,
+      `Read \`${handoffPath}\` (and inspect the previous harness state directory if needed) to carry over context before answering the user's request below.`,
+      ``,
+      `User request:`,
+      run.prompt,
+    ].join("\n")
+
+    return {
+      prompt: injectedPrompt,
+      workspaceFiles: {
+        [handoffPath]: transcriptLines.join("\n"),
+      },
+    }
   }
 
   startIdleReaper(intervalMs = 30_000): void {
