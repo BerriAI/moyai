@@ -172,6 +172,13 @@ export class WarmEndpointPoolProvider implements SandboxProvider {
         "No warm sandbox endpoints configured. Set OPENSANDBOX_DOMAIN or MOYAI_SANDBOX_ENDPOINTS.",
       )
     }
+    // Ensure recycled or post-restart warm runner pods start unbound and clean
+    if (free) {
+      await fetch(`${endpoint}/reset`, {
+        method: "POST",
+        signal: AbortSignal.timeout(5000),
+      }).catch(() => {})
+    }
     const sandboxId = `sbx-${sessionId.slice(0, 8)}-${Date.now().toString(36)}`
     this.bound.set(sandboxId, endpoint)
     this.endpointToSandbox.set(endpoint, sandboxId)
@@ -187,6 +194,10 @@ export class WarmEndpointPoolProvider implements SandboxProvider {
   async release(sandboxId: string): Promise<void> {
     const endpoint = this.bound.get(sandboxId)
     if (!endpoint) return
+    await fetch(`${endpoint}/reset`, {
+      method: "POST",
+      signal: AbortSignal.timeout(5000),
+    }).catch(() => {})
     this.bound.delete(sandboxId)
     if (this.endpointToSandbox.get(endpoint) === sandboxId) {
       this.endpointToSandbox.delete(endpoint)

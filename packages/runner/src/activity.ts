@@ -57,6 +57,15 @@ export class ActivityTracker {
     this.backgroundProcesses.delete(pid)
   }
 
+  reset(): void {
+    const state = this.getActivity()
+    if (!state.canRelease) {
+      throw new StaleWriterError(state.reason ?? "Cannot reset sandbox while work is active")
+    }
+    this.sessionId = null
+    this.writerEpoch = 0
+  }
+
   getActivity(): RunnerActivity {
     const activeTurns = this.activeRuns.size
     const bgCount = this.backgroundProcesses.size

@@ -1,3 +1,5 @@
+import { mkdir, readdir, rm } from "node:fs/promises"
+import { join } from "node:path"
 import Fastify, { type FastifyInstance } from "fastify"
 import {
   RunnerApprovalDecisionSchema,
@@ -43,6 +45,16 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   }))
 
   app.get("/activity", async () => activity.getActivity())
+
+  app.post("/reset", async (_request, reply) => {
+    activity.reset()
+    await mkdir(workspaceDir, { recursive: true })
+    const entries = await readdir(workspaceDir)
+    await Promise.all(
+      entries.map((entry) => rm(join(workspaceDir, entry), { recursive: true, force: true })),
+    )
+    return reply.send({ ok: true })
+  })
 
   app.post("/restore", async (request, reply) => {
     const parsed = RunnerRestoreRequestSchema.parse(request.body)
