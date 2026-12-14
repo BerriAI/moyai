@@ -154,7 +154,13 @@ export class WarmEndpointPoolProvider implements SandboxProvider {
     endpoints: string[],
     private readonly profile: RuntimeProfile = "portable",
   ) {
-    this.allEndpoints = endpoints.map((e) => e.replace(/\/+$/, "")).filter(Boolean)
+    this.allEndpoints = endpoints
+      .map((e) => {
+        let s = e.trim()
+        while (s.endsWith("/")) s = s.slice(0, -1)
+        return s
+      })
+      .filter(Boolean)
   }
 
   async allocate(sessionId: string, blueprint: Blueprint): Promise<AllocatedSandbox> {

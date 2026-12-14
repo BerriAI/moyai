@@ -1,8 +1,31 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process"
+import { access, constants } from "node:fs/promises"
+import { delimiter, join } from "node:path"
 import { createInterface } from "node:readline"
 import { randomUUID } from "node:crypto"
 import { PROTOCOL_VERSION, AGENT_METHODS, CLIENT_METHODS } from "@agentclientprotocol/sdk"
 import type { RunnerStreamEvent, RunnerTurnRequest } from "@moyai/shared"
+
+const ALLOWED_HARNESS_COMMANDS = new Set([
+  "claude-code-acp",
+  "codex-acp",
+  "hermes",
+  "moyai-custom-acp",
+])
+
+function stripTrailingSlashes(value: string): string {
+  let out = value.trim()
+  while (out.endsWith("/")) out = out.slice(0, -1)
+  return out
+}
+
+function assertHttpUrl(raw: string): URL {
+  const parsed = new URL(raw)
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`Unsupported URL protocol: ${parsed.protocol}`)
+  }
+  return parsed
+}
 
 export type ApprovalResolver = (decision: { approved: boolean; reason?: string }) => void
 
@@ -19,7 +42,7 @@ export class AcpBridge {
 
   resolveApproval(approvalId: string, approved: boolean, reason?: string): boolean {
     const resolve = this.pendingApprovals.get(approvalId)
-    if (!resolve) return false
+    if (typeof resolve !== "function") return false
     this.pendingApprovals.delete(approvalId)
     resolve({ approved, reason })
     return true
@@ -60,6 +83,10 @@ export class AcpBridge {
       MOYAI_RUN_ID: req.runId,
       MOYAI_MODEL_ID: req.modelId,
       ...(req.attribution.traceparent ? { TRACEPARENT: req.attribution.traceparent } : {}),
+    }
+
+    if (!ALLOWED_HARNESS_COMMANDS.has(req.harness.command)) {
+      throw new Error(`Harness command '${req.harness.command}' is not in the certified allowlist`)
     }
 
     const child: ChildProcessWithoutNullStreams = spawn(req.harness.command, req.harness.args, {
@@ -226,7 +253,8 @@ export class AcpBridge {
     signal: AbortSignal,
     emit: (event: RunnerStreamEvent) => void,
   ): Promise<void> {
-    const url = `${req.gatewayBaseUrl.replace(/\/+$/, "")}/chat/completions`
+    const base = assertHttpUrl(stripTrailingSlashes(req.gatewayBaseUrl))
+    const url = `${stripTrailingSlashes(base.toString())}/chat/completions`
     const headers: Record<string, string> = {
       "content-type": "application/json",
       authorization: `Bearer ${req.gatewayApiKey}`,
@@ -296,11 +324,15 @@ export class AcpBridge {
 }
 
 async function isCommandAvailable(cmd: string): Promise<boolean> {
-  return new Promise((resolve) => {
-    const child = spawn("sh", ["-c", `command -v ${cmd.replace(/[^a-zA-Z0-9._/-]/g, "")}`], {
-      stdio: "ignore",
-    })
-    child.on("exit", (code) => resolve(code === 0))
-    child.on("error", () => resolve(false))
-  })
+  if (!ALLOWED_HARNESS_COMMANDS.has(cmd)) return false
+  const pathDirs = (process.env.PATH ?? "").split(delimiter).filter(Boolean)
+  for (const dir of pathDirs) {
+    try {
+      await access(join(dir, cmd), constants.X_OK)
+      return true
+    } catch {
+      // continue checking PATH
+    }
+  }
+  return false
 }

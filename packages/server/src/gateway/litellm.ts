@@ -37,7 +37,9 @@ export class LiteLLMGateway {
   }
 
   async listModels(): Promise<ModelEntry[]> {
-    const url = `${this.config.litellmApiBase.replace(/\/+$/, "")}/models`
+    let base = this.config.litellmApiBase.trim()
+    while (base.endsWith("/")) base = base.slice(0, -1)
+    const url = `${base}/models`
     try {
       const res = await fetch(url, {
         headers: this.config.litellmApiKey

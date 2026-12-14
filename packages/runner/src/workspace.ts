@@ -63,14 +63,23 @@ export async function extractWorkspaceBundle(
   }
 }
 
+function parseBundleUrl(raw: string): URL {
+  const parsed = new URL(raw)
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:" && parsed.protocol !== "file:") {
+    throw new Error(`Unsupported checkpoint URL protocol: ${parsed.protocol}`)
+  }
+  return parsed
+}
+
 export async function uploadBundle(url: string, data: Buffer): Promise<void> {
-  if (url.startsWith("file://")) {
-    const filePath = new URL(url).pathname
+  const parsed = parseBundleUrl(url)
+  if (parsed.protocol === "file:") {
+    const filePath = parsed.pathname
     await mkdir(join(filePath, ".."), { recursive: true })
     await writeFile(filePath, data)
     return
   }
-  const res = await fetch(url, {
+  const res = await fetch(parsed, {
     method: "PUT",
     headers: { "content-type": "application/gzip" },
     body: new Uint8Array(data),
@@ -81,10 +90,11 @@ export async function uploadBundle(url: string, data: Buffer): Promise<void> {
 }
 
 export async function downloadBundle(url: string): Promise<Buffer> {
-  if (url.startsWith("file://")) {
-    return await readFile(new URL(url).pathname)
+  const parsed = parseBundleUrl(url)
+  if (parsed.protocol === "file:") {
+    return await readFile(parsed.pathname)
   }
-  const res = await fetch(url)
+  const res = await fetch(parsed)
   if (!res.ok) {
     throw new Error(`Checkpoint download failed (${res.status}): ${await res.text()}`)
   }

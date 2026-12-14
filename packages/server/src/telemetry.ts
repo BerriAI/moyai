@@ -11,7 +11,8 @@ let sdk: NodeSDK | null = null
 
 export function initTelemetry(config: AppConfig): void {
   if (sdk || !config.otelEndpoint) return
-  const base = config.otelEndpoint.replace(/\/+$/, "")
+  let base = config.otelEndpoint.trim()
+  while (base.endsWith("/")) base = base.slice(0, -1)
   sdk = new NodeSDK({
     resource: new Resource({
       [ATTR_SERVICE_NAME]: config.otelServiceName,

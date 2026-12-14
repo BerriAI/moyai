@@ -389,7 +389,9 @@ export class SessionOrchestrator {
     const session = await this.store.getSession(approval.sessionId)
     if (!session?.sandboxEndpoint) throw new Error("Session sandbox is not active")
 
-    const res = await fetch(`${session.sandboxEndpoint}/approvals/${approvalId}/decide`, {
+    const endpoint = new URL(session.sandboxEndpoint)
+    const approveUrl = new URL(`/approvals/${encodeURIComponent(approvalId)}/decide`, endpoint)
+    const res = await fetch(approveUrl, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ approvalId, approved, reason }),
