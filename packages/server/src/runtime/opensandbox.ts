@@ -46,18 +46,34 @@ export class OpenSandboxProvider implements SandboxProvider {
       domain: config.openSandboxDomain,
       apiKey: config.openSandboxApiKey,
       protocol: config.openSandboxProtocol,
+      requestTimeoutSeconds: 90,
     })
+  }
+
+  private async waitForRunnerReady(endpoint: string, timeoutMs = 20_000): Promise<void> {
+    const deadline = Date.now() + timeoutMs
+    while (Date.now() < deadline) {
+      try {
+        const res = await fetch(`${endpoint}/health`, { signal: AbortSignal.timeout(2000) })
+        if (res.ok) return
+      } catch {
+        // runner still booting behind execd
+      }
+      await new Promise((r) => setTimeout(r, 400))
+    }
+    throw new Error(`Sandbox runner at ${endpoint} did not become healthy within ${timeoutMs}ms`)
   }
 
   private async getOrStartPool(blueprint: Blueprint): Promise<SandboxPool> {
     const existing = this.pools.get(blueprint.id)
     if (existing) return existing
 
+    const maxIdle = Math.max(1, Math.min(blueprint.warmPoolMax, 2))
     const pool = SandboxPool.create({
       poolName: `moyai-${blueprint.id}`,
       ownerId: `moyai-server-${process.pid}`,
-      maxIdle: blueprint.warmPoolMax,
-      warmupConcurrency: Math.max(1, blueprint.warmPoolMin),
+      maxIdle,
+      warmupConcurrency: Math.min(Math.max(1, blueprint.warmPoolMin), maxIdle),
       idleTimeoutSeconds: blueprint.idleTimeoutSeconds,
       stateStore: new InMemoryPoolStateStore(),
       connectionConfig: this.connectionConfig,
@@ -92,6 +108,8 @@ export class OpenSandboxProvider implements SandboxProvider {
     const endpoint = ep.endpoint.startsWith("http")
       ? ep.endpoint
       : `${this.config.openSandboxProtocol}://${ep.endpoint}`
+
+    await this.waitForRunnerReady(endpoint)
 
     const fromWarmPool = true
     moyaiMetrics.warmPoolHits.add(1, { blueprint: blueprint.id, profile: blueprint.runtimeProfile })
