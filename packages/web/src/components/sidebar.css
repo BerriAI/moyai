@@ -1,0 +1,54 @@
+/* Match main's compact navigation without the legacy .session-row cascade. */
+.app > .sidebar { gap: 2px; padding: 8px 10px; min-width: 0; }
+.sidebar > .sidebar-brand-row, .sidebar > .rail-destinations, .sidebar > .rail-caption, .sidebar > .account { flex: none; }
+.sidebar > .new-chat,
+.sidebar .rail-destinations .rail-button {
+  width: 100%; height: 32px; min-height: 32px; justify-content: flex-start;
+  gap: 9px; padding: 0 10px; border: 0; border-radius: 6px;
+  background: transparent; color: var(--ui-foreground); font: 400 13px/20px var(--ui-font);
+}
+.sidebar > .new-chat:hover, .sidebar .rail-button:hover { background: var(--ui-secondary); }
+.sidebar .rail-button[aria-current="page"] { background: var(--ui-selection); }
+.sidebar > .new-chat svg, .sidebar .rail-button svg { width: 15px; height: 15px; }
+.sidebar .rail-destinations { display: grid; gap: 2px; margin-bottom: 6px; }
+.sidebar > .rail-caption { min-height: 36px; padding: 4px 10px 0; margin: 0; font-size: 12px; }
+.sidebar .session-list {
+  flex: 1; min-height: 0; margin-inline: -10px; padding: 0 6px 8px;
+  overflow-x: hidden; overflow-y: auto; scrollbar-gutter: stable both-edges;
+  scrollbar-width: thin; scrollbar-color: var(--ui-control-border) transparent;
+}
+.sidebar .session-list::-webkit-scrollbar { width: 8px; }
+.sidebar .session-list::-webkit-scrollbar-thumb { background: var(--ui-control-border); background-clip: padding-box; border: 2px solid transparent; border-radius: 8px; }
+.sidebar-session { position: relative; display: flex; align-items: center; min-width: 0; min-height: 48px; margin-block: 2px; padding: 2px 4px; border-radius: 6px; }
+.sidebar-session:is(:hover, :focus-within) { background: var(--ui-secondary); }
+.sidebar-session.selected { background: var(--ui-selection); }
+.sidebar-session-link { display: flex; flex: 1; align-items: center; gap: 8px; min-width: 0; padding: 0 6px; text-align: left; border-radius: 4px; }
+.sidebar-session-link::after { content: ""; position: absolute; inset: 0; border-radius: 6px; }
+.sidebar-session-link > svg { flex: none; color: var(--ui-muted); }
+.sidebar-status-dot { width: 6px; height: 6px; flex: none; border-radius: 50%; }
+.sidebar-session-copy { flex: 1; min-width: 0; }
+.sidebar-session .session-title { font-size: 13px; line-height: 20px; }
+.sidebar-session-status { display: block; color: var(--ui-muted); font-size: 12px; line-height: 18px; }
+.sidebar-session-delete { position: relative; z-index: 1; width: 0; height: 26px; flex: none; display: grid; place-items: center; padding: 0; border-radius: 4px; color: var(--ui-muted); opacity: 0; overflow: hidden; }
+.sidebar-session:is(:hover, :focus-within) .sidebar-session-delete { width: 26px; opacity: 1; overflow: visible; }
+.sidebar-session-delete:hover { color: var(--ui-danger); background: var(--ui-danger-bg); }
+.sidebar > .account { gap: 4px; padding: 8px 4px 0; }
+.sidebar > .account > button { width: 32px; height: 32px; min-height: 32px; padding: 0; }
+.sidebar :is(a, button):focus-visible { outline: 2px solid var(--ui-primary); outline-offset: -2px; }
+.sidebar-scrim, .mobile-sidebar-close { display: none; }
+@media (min-width: 601px) {
+  .app:not(.sidebar-collapsed) { grid-template-columns: 240px minmax(0, 1fr); }
+}
+@media (hover: none), (pointer: coarse), (max-width: 600px) {
+  .sidebar > .new-chat, .sidebar .rail-destinations .rail-button { height: 44px; min-height: 44px; }
+  .sidebar-session-link { min-height: 44px; }
+  .sidebar-session .sidebar-session-delete, .sidebar > .account > button { width: 44px; height: 44px; min-height: 44px; }
+  .sidebar-session-delete { opacity: 1; }
+}
+@media (max-width: 600px) {
+  .sidebar.open { max-width: 320px; }
+  .mobile-sidebar-close { display: block; }
+  .mobile-sidebar-close .sidebar-toggle, .mobile-menu .sidebar-toggle { width: 44px; height: 44px; }
+  .sidebar.open + .main .mobile-menu { visibility: hidden; }
+  .sidebar-scrim { display: block; position: fixed; inset: 0; z-index: 45; background: var(--ui-overlay); }
+}

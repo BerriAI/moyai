@@ -1,10 +1,10 @@
 import React from "react"
 import type { Automation, Bot, Connection } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
-import { Badge } from "@/components/ui/badge"
 import { Card } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
 import { api } from "../v2-api"
+import "./panels.css"
 
 export function BotsPanel({ onOpenSession }: { onOpenSession: (id: string) => void }) {
   const [bots, setBots] = React.useState<Bot[]>([])
@@ -15,12 +15,13 @@ export function BotsPanel({ onOpenSession }: { onOpenSession: (id: string) => vo
   React.useEffect(load, [])
 
   return (
-    <div className="flex-1 overflow-y-auto p-6">
-      <div className="mx-auto max-w-3xl space-y-4">
+    <div className="management-panel">
+      <div className="panel-content">
         <h2 className="text-lg font-semibold">Reusable Bots</h2>
-        <Card className="flex gap-2 p-4">
-          <Input placeholder="Bot name" value={name} onChange={(e) => setName(e.target.value)} />
+        <Card className="panel-form panel-bot-form">
+          <Input aria-label="Bot name" placeholder="Bot name" value={name} onChange={(e) => setName(e.target.value)} />
           <Input
+            aria-label="System instructions"
             placeholder="System instructions"
             value={prompt}
             onChange={(e) => setPrompt(e.target.value)}
@@ -37,10 +38,10 @@ export function BotsPanel({ onOpenSession }: { onOpenSession: (id: string) => vo
             Create Bot
           </Button>
         </Card>
-        <div className="grid gap-3">
+        <div className="panel-list">
           {bots.map((b) => (
-            <Card key={b.id} className="flex items-center justify-between p-4">
-              <div>
+            <Card key={b.id} className="panel-record">
+              <div className="panel-record-copy">
                 <div className="font-medium">{b.name}</div>
                 <div className="text-xs text-muted-foreground">
                   {b.harnessId} · {b.modelId} · max {b.maxChildSessions} child sessions
@@ -74,13 +75,13 @@ export function AutomationsPanel({ onOpenSession }: { onOpenSession: (id: string
   React.useEffect(load, [])
 
   return (
-    <div className="flex-1 overflow-y-auto p-6">
-      <div className="mx-auto max-w-3xl space-y-4">
+    <div className="management-panel">
+      <div className="panel-content">
         <h2 className="text-lg font-semibold">Automations & Schedules</h2>
-        <Card className="grid gap-2 p-4 md:grid-cols-4">
-          <Input placeholder="Name" value={name} onChange={(e) => setName(e.target.value)} />
-          <Input placeholder="Cron" value={cron} onChange={(e) => setCron(e.target.value)} />
-          <Input placeholder="Prompt" value={prompt} onChange={(e) => setPrompt(e.target.value)} />
+        <Card className="panel-form panel-automation-form">
+          <Input aria-label="Schedule name" placeholder="Name" value={name} onChange={(e) => setName(e.target.value)} />
+          <Input aria-label="Cron expression" placeholder="Cron" value={cron} onChange={(e) => setCron(e.target.value)} />
+          <Input aria-label="Scheduled prompt" placeholder="Prompt" value={prompt} onChange={(e) => setPrompt(e.target.value)} />
           <Button
             onClick={async () => {
               if (!name.trim() || !prompt.trim()) return
@@ -98,10 +99,10 @@ export function AutomationsPanel({ onOpenSession }: { onOpenSession: (id: string
             Add Schedule
           </Button>
         </Card>
-        <div className="grid gap-3">
+        <div className="panel-list">
           {items.map((a) => (
-            <Card key={a.id} className="flex items-center justify-between p-4">
-              <div>
+            <Card key={a.id} className="panel-record">
+              <div className="panel-record-copy">
                 <div className="font-medium">{a.name}</div>
                 <div className="text-xs text-muted-foreground">
                   {a.triggerType} {a.cronExpression ?? a.webhookProvider ?? ""} · {a.harnessId}
@@ -141,15 +142,15 @@ export function IntegrationsPanel() {
   React.useEffect(load, [])
 
   return (
-    <div className="flex-1 overflow-y-auto p-6">
-      <div className="mx-auto max-w-3xl space-y-4">
+    <div className="management-panel">
+      <div className="panel-content">
         <h2 className="text-lg font-semibold">Integrations</h2>
-        <div className="grid gap-3 sm:grid-cols-2">
+        <div className="panel-list panel-integrations">
           {PROVIDERS.map((provider) => {
             const existing = conns.find((c) => c.provider === provider)
             return (
-              <Card key={provider} className="flex items-center justify-between p-4">
-                <div>
+              <Card key={provider} className="panel-record">
+                <div className="panel-record-copy">
                   <div className="font-medium capitalize">{provider}</div>
                   <div className="text-xs text-muted-foreground">
                     {existing ? `Connected (${existing.scope})` : "Not connected"}

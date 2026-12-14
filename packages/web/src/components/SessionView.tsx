@@ -6,6 +6,7 @@ import {
   ArrowUpRight,
   Bug,
   Check,
+  ChevronDown,
   Clock3,
   Code2,
   ListChecks,
@@ -20,6 +21,15 @@ import { Button } from "@/components/ui/button"
 import { SpaceBackdrop } from "../space-backdrop"
 import "../home.css"
 import type { ModelItem } from "../v2-api"
+
+function SessionSelect({ className = "", children, ...props }: React.ComponentProps<"select">) {
+  return (
+    <span className={`session-select ${className}`}>
+      <select {...props}>{children}</select>
+      <ChevronDown size={12} aria-hidden="true" />
+    </span>
+  )
+}
 
 const STARTERS = [
   {
@@ -83,6 +93,7 @@ export function SessionView({
   const [submitting, setSubmitting] = React.useState(false)
   const [switchTarget, setSwitchTarget] = React.useState("")
   const endRef = React.useRef<HTMLDivElement>(null)
+  const promptRef = React.useRef<HTMLTextAreaElement>(null)
 
   React.useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: "smooth" })
@@ -91,6 +102,13 @@ export function SessionView({
   React.useEffect(() => {
     document.title = session ? `${session.title} · Moyai` : "New session · Moyai"
   }, [session])
+
+  React.useLayoutEffect(() => {
+    const input = promptRef.current
+    if (!session || !input) return
+    input.style.height = "auto"
+    input.style.height = `${Math.min(input.scrollHeight, 240)}px`
+  }, [prompt, session?.id])
 
   const submit = async (e?: React.FormEvent) => {
     e?.preventDefault()
@@ -155,6 +173,8 @@ export function SessionView({
             <div className="composer home-composer">
               <div className="home-editor-input">
                 <textarea
+                  ref={promptRef}
+                  aria-label="Message"
                   value={prompt}
                   onChange={(e) => setPrompt(e.target.value)}
                   onKeyDown={(e) => {
@@ -171,31 +191,31 @@ export function SessionView({
                 <div className="home-composer-tools" />
                 <div className="send-actions">
                   {harnesses.length > 0 && (
-                    <select
+                    <SessionSelect
                       aria-label="Agent"
                       value={selectedHarness}
                       onChange={(e) => onChangeHarness(e.target.value)}
-                      className="max-w-[160px] truncate rounded-md bg-transparent px-2 py-1 text-xs outline-none"
+                      className="session-select-agent"
                     >
                       {harnesses.map((h) => (
                         <option key={h.id} value={h.id} className="bg-background text-foreground">
                           {h.name}
                         </option>
                       ))}
-                    </select>
+                    </SessionSelect>
                   )}
-                  <select
+                  <SessionSelect
                     aria-label="Model"
                     value={selectedModel}
                     onChange={(e) => onChangeModel(e.target.value)}
-                    className="max-w-[180px] truncate rounded-md bg-transparent px-2 py-1 font-mono text-[11px] outline-none"
+                    className="session-select-model"
                   >
                     {models.map((m) => (
                       <option key={m.id} value={m.id} className="bg-background text-foreground">
                         {m.id}
                       </option>
                     ))}
-                  </select>
+                  </SessionSelect>
                   <Button
                     type="submit"
                     size="icon"
@@ -237,13 +257,17 @@ export function SessionView({
             </section>
           )}
 
-          <div className="home-starters">
+          <div className="home-starters" role="group" aria-label="Start with a prompt" aria-hidden={Boolean(prompt.trim())}>
             <p className="home-starters-heading">Start with</p>
             {STARTERS.map(({ label, detail, prompt: starterPrompt, Icon }) => (
               <button
                 key={label}
                 type="button"
-                onClick={() => setPrompt(starterPrompt)}
+                disabled={submitting || Boolean(prompt.trim())}
+                onClick={() => {
+                  setPrompt(starterPrompt)
+                  promptRef.current?.focus()
+                }}
               >
                 <Icon size={14} />
                 <span className="home-starter-label">{label}</span>
@@ -285,11 +309,11 @@ export function SessionView({
               <PauseCircle size={14} className="mr-1.5" /> Pause
             </Button>
           )}
-          <select
+          <SessionSelect
             aria-label="Switch agent"
             value={switchTarget}
             onChange={(e) => setSwitchTarget(e.target.value)}
-            className="rounded-md border border-border bg-background px-2 py-1 text-xs"
+            className="session-select-switch"
           >
             <option value="">Switch agent…</option>
             {harnesses
@@ -299,7 +323,7 @@ export function SessionView({
                   {h.name}
                 </option>
               ))}
-          </select>
+          </SessionSelect>
           {switchTarget && (
             <Button
               variant="outline"
@@ -318,6 +342,7 @@ export function SessionView({
 
       <div className="workspace panel-closed">
         <div className="chat">
+          <SpaceBackdrop variant="chat" />
           <div className="transcript">
             {timeline.map((item) => {
               if (item.kind === "user_message") {
@@ -400,35 +425,25 @@ export function SessionView({
 
           <div className="composer-wrap">
             <form onSubmit={submit} className="composer">
-              <textarea
-                value={prompt}
-                onChange={(e) => setPrompt(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && !e.shiftKey) {
-                    e.preventDefault()
-                    void submit()
-                  }
-                }}
-                placeholder="Send a follow-up message…"
-                rows={2}
-              />
-              <div className="composer-actions">
+              <div className="composer-entry">
+                <textarea
+                  ref={promptRef}
+                  aria-label="Follow-up message"
+                  value={prompt}
+                  onChange={(e) => setPrompt(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !e.shiftKey) {
+                      e.preventDefault()
+                      void submit()
+                    }
+                  }}
+                  placeholder="Send a follow-up message…"
+                  rows={1}
+                />
                 <div className="send-actions">
-                  <select
-                    aria-label="Model"
-                    value={selectedModel}
-                    onChange={(e) => onChangeModel(e.target.value)}
-                    className="max-w-[180px] truncate rounded-md bg-transparent px-2 py-1 font-mono text-[11px] outline-none"
-                  >
-                    {models.map((m) => (
-                      <option key={m.id} value={m.id} className="bg-background text-foreground">
-                        {m.id}
-                      </option>
-                    ))}
-                  </select>
                   {isRunning ? (
-                    <Button type="button" variant="destructive" size="sm" onClick={() => void onInterrupt()}>
-                      <Square size={12} className="mr-1" /> Stop
+                    <Button type="button" variant="ghost" size="icon" aria-label="Stop task" title="Stop task" onClick={() => void onInterrupt()}>
+                      <Square size={14} />
                     </Button>
                   ) : (
                     <Button type="submit" size="icon" aria-label="Send message" disabled={submitting || !prompt.trim()}>
@@ -436,6 +451,20 @@ export function SessionView({
                     </Button>
                   )}
                 </div>
+              </div>
+              <div className="composer-actions">
+                <SessionSelect
+                  aria-label="Model"
+                  value={selectedModel}
+                  onChange={(e) => onChangeModel(e.target.value)}
+                  className="session-select-model"
+                >
+                  {models.map((m) => (
+                    <option key={m.id} value={m.id} className="bg-background text-foreground">
+                      {m.id}
+                    </option>
+                  ))}
+                </SessionSelect>
               </div>
             </form>
             <div className="composer-hint">Enter to send · Shift+Enter for new line</div>

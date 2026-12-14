@@ -6,6 +6,7 @@ import "./style.css"
 import "./product-shell.css"
 import { initializeAppearance } from "./appearance"
 import { Sidebar, type NavTab } from "./components/Sidebar"
+import { SidebarToggle } from "./brand"
 import { SessionView } from "./components/SessionView"
 import {
   AutomationsPanel,
@@ -18,6 +19,7 @@ initializeAppearance()
 
 function App() {
   const [collapsed, setCollapsed] = React.useState(false)
+  const [mobileOpen, setMobileOpen] = React.useState(false)
   const [activeTab, setActiveTab] = React.useState<NavTab>("sessions")
   const [sessions, setSessions] = React.useState<Session[]>([])
   const [activeSessionId, setActiveSessionId] = React.useState<string | null>(null)
@@ -29,6 +31,24 @@ function App() {
 
   const [selectedHarness, setSelectedHarness] = React.useState("claude-code")
   const [selectedModel, setSelectedModel] = React.useState("gpt-4o-mini")
+  const closeMobileSidebar = React.useCallback(() => setMobileOpen(false), [])
+
+  React.useEffect(() => {
+    const desktop = window.matchMedia("(min-width: 601px)")
+    const handleResize = () => { if (desktop.matches) setMobileOpen(false) }
+    desktop.addEventListener("change", handleResize)
+    return () => desktop.removeEventListener("change", handleResize)
+  }, [])
+
+  const selectTab = (tab: NavTab) => {
+    setActiveTab(tab)
+    setMobileOpen(false)
+  }
+
+  const selectSession = (id: string | null) => {
+    setActiveSessionId(id)
+    setMobileOpen(false)
+  }
 
   const refreshSessions = React.useCallback(async () => {
     const res = await api.listSessions()
@@ -107,22 +127,27 @@ function App() {
   }
 
   return (
-    <div className={`app ${collapsed ? "settings-open" : ""}`}>
+    <div className={`app ${collapsed ? "sidebar-collapsed" : ""}`}>
       <Sidebar
         collapsed={collapsed}
         onToggle={() => setCollapsed((c) => !c)}
+        mobileOpen={mobileOpen}
+        onCloseMobile={closeMobileSidebar}
         activeTab={activeTab}
-        onSelectTab={setActiveTab}
+        onSelectTab={selectTab}
         sessions={sessions}
         activeSessionId={activeSessionId}
-        onSelectSession={setActiveSessionId}
+        onSelectSession={selectSession}
         onDeleteSession={async (id) => {
           await api.deleteSession(id)
           if (activeSessionId === id) setActiveSessionId(null)
           await refreshSessions()
         }}
       />
-      <main className="main">
+      <main className="main" inert={mobileOpen}>
+        <div className="mobile-menu">
+          <SidebarToggle collapsed={!mobileOpen} onToggle={() => setMobileOpen((open) => !open)} />
+        </div>
         {activeTab === "sessions" && (
           <SessionView
             session={activeSession}

@@ -9,7 +9,8 @@
 .home-editor-input { position: relative; }
 .home .home-composer .skill-editor { min-height: 132px; padding: 21px 22px; font: 14px/1.8 var(--ui-font); }
 .home .home-composer .skill-editor-placeholder { top: 21px; left: 22px; right: 22px; font: 14px/1.8 var(--ui-font); color: var(--ui-prompt-muted); }
-.home-composer textarea { min-height: 132px; padding: 22px; font-size: 15px; resize: none; }
+.home-composer textarea { display: block; min-height: 132px; padding: 21px 22px; font: 14px/1.8 var(--ui-font); resize: none; }
+.home-composer textarea::placeholder { color: var(--ui-prompt-muted); opacity: 1; }
 .home-composer .composer-actions { padding: 8px 12px; border-top: 1px solid var(--ui-border); background: var(--ui-glass-chrome); }
 .home-composer-tools { display: flex; align-items: center; gap: 6px; }
 .home-privacy-toggle { color: var(--ui-foreground); font-size: 11px; }
@@ -49,6 +50,7 @@
   .home-header h1 { font-size: 36px; }
   .home .home-composer .skill-editor { min-height: 148px; padding: 18px; font-size: 16px; }
   .home .home-composer .skill-editor-placeholder { top: 18px; left: 18px; right: 18px; font-size: 16px; }
+  .home-composer textarea { min-height: 148px; padding: 18px; font-size: 16px; }
   .home-composer .send-actions { width: auto; max-width: 100%; }
   .home-composer .send-actions > button { width: 44px; height: 44px; }
   .home-composer .send-actions [data-slot="select-trigger"] { max-width: 160px; font-size: 12px !important; }
@@ -58,4 +60,31 @@
   .home-starters > button { min-height: 44px; gap: 8px; }
   .home-starter-detail { display: none; }
   .home-starter-arrow { margin-left: auto; }
+}
+
+/* Native controls retain keyboard support without platform-specific bevels. */
+.session-select { position: relative; display: inline-flex; min-width: 0; max-width: 230px; }
+.session-select > select { appearance: none; -webkit-appearance: none; width: 100%; min-width: 0; height: 30px; border: 0; border-radius: 6px; padding: 4px 26px 4px 8px; background: transparent; color: var(--ui-foreground); font: 12px/1.5 var(--ui-font); text-overflow: ellipsis; cursor: pointer; }
+.session-select > select:hover { background: var(--ui-secondary); }
+.session-select > select:focus-visible { outline: 2px solid var(--ui-primary); outline-offset: 2px; }
+.session-select > svg { position: absolute; top: 50%; right: 8px; transform: translateY(-50%); pointer-events: none; color: var(--ui-muted); }
+.session-select option { background: var(--ui-background); color: var(--ui-foreground); }
+.session-select-model > select { font: 10px/1.5 var(--ui-font-mono); }
+.session-select-switch > select { border: 1px solid var(--ui-border); background: var(--ui-background); }
+.home-composer .send-actions { min-width: 0; }
+.home-composer .session-select { flex: 1 1 100px; }
+.home-composer .session-select-agent { max-width: 160px; }
+.home-composer .send-actions > button { flex: none; }
+.chat .composer-entry textarea { display: block; min-height: 52px; max-height: 240px; padding: 14px 52px 14px 16px; font: 13px/1.7 var(--ui-font); resize: none; }
+.chat .composer-entry textarea::placeholder { color: var(--ui-prompt-muted); opacity: 1; }
+.chat .composer-actions > .session-select { margin-left: auto; max-width: min(260px, 65%); }
+@media (max-width: 600px) {
+  .session-select > select { min-height: 44px; font-size: 16px; }
+  .home-composer .send-actions { width: 100%; }
+  .home-composer .session-select { flex-basis: 80px; }
+  .home-composer .session-select > select, .chat .session-select-model > select { font-size: 12px; }
+  .chat .composer-entry textarea { min-height: 58px; padding-block: 15px; font-size: 16px; }
+}
+@media (max-width: 400px) {
+  .home-composer .session-select-agent { flex-basis: 100%; max-width: none; }
 }
