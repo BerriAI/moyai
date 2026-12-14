@@ -1,8 +1,0 @@
-.terraform/
-*.tfstate*
-*.tfplan
-*.tfvars
-*.tfvars.json
-!terraform.tfvars.example
-.quickstart/
-crash.log

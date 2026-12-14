@@ -1,0 +1,121 @@
+import { existsSync } from "node:fs"
+import { resolve, dirname } from "node:path"
+import { fileURLToPath } from "node:url"
+import Fastify, { type FastifyInstance } from "fastify"
+import fastifyCookie from "@fastify/cookie"
+import fastifyCors from "@fastify/cors"
+import fastifyStatic from "@fastify/static"
+import { ZodError } from "zod"
+import { loadConfig, type AppConfig } from "./config.js"
+import { initTelemetry, shutdownTelemetry } from "./telemetry.js"
+import { MemoryStore, PostgresStore, type Store } from "./db/store.js"
+import { createCheckpointStorage, type CheckpointStorage } from "./runtime/storage.js"
+import { createSandboxProvider, type SandboxProvider } from "./runtime/opensandbox.js"
+import { SessionOrchestrator } from "./runtime/lifecycle.js"
+import { LiteLLMGateway } from "./gateway/litellm.js"
+import { registerAuthRoutes } from "./routes/auth.js"
+import { registerSessionRoutes } from "./routes/sessions.js"
+import { registerCatalogRoutes } from "./routes/catalog.js"
+import { registerBotRoutes } from "./routes/bots.js"
+import { AutomationScheduler, registerAutomationRoutes } from "./routes/automations.js"
+import { registerIntegrationRoutes } from "./routes/integrations.js"
+
+export interface ServerDeps {
+  config?: AppConfig
+  store?: Store
+  sandboxes?: SandboxProvider
+  storage?: CheckpointStorage
+}
+
+export interface MoyaiServer {
+  app: FastifyInstance
+  config: AppConfig
+  store: Store
+  sandboxes: SandboxProvider
+  orchestrator: SessionOrchestrator
+  scheduler: AutomationScheduler
+  close(): Promise<void>
+}
+
+export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> {
+  const config = deps.config ?? loadConfig()
+  initTelemetry(config)
+
+  const store =
+    deps.store ?? (config.databaseUrl ? new PostgresStore(config.databaseUrl) : new MemoryStore())
+  await store.init()
+
+  const storage = deps.storage ?? createCheckpointStorage(config)
+  const sandboxes = deps.sandboxes ?? createSandboxProvider(config)
+  const gateway = new LiteLLMGateway(config)
+  const orchestrator = new SessionOrchestrator(config, store, sandboxes, storage, gateway)
+  const scheduler = new AutomationScheduler(store, orchestrator)
+
+  const app = Fastify({ logger: false })
+  await app.register(fastifyCookie)
+  await app.register(fastifyCors, { origin: true, credentials: true })
+
+  app.setErrorHandler((err, _req, reply) => {
+    if (err instanceof ZodError) {
+      return reply.status(400).send({ error: "Validation error", issues: err.issues })
+    }
+    const status = (err as { statusCode?: number }).statusCode ?? 500
+    const message = err instanceof Error ? err.message : String(err)
+    return reply.status(status).send({ error: message })
+  })
+
+  registerAuthRoutes(app, config)
+  registerSessionRoutes(app, config, store, orchestrator)
+  registerCatalogRoutes(app, orchestrator, sandboxes, gateway)
+  registerBotRoutes(app, config, store, orchestrator)
+  registerAutomationRoutes(app, config, store, scheduler)
+  registerIntegrationRoutes(app, config, store, scheduler)
+
+  // Serve built React UI if present
+  const __dirname = dirname(fileURLToPath(import.meta.url))
+  const staticDir = config.staticDir ?? resolve(__dirname, "../../web/dist")
+  if (existsSync(staticDir)) {
+    await app.register(fastifyStatic, { root: staticDir, prefix: "/" })
+    app.setNotFoundHandler((req, reply) => {
+      if (req.url.startsWith("/api/") || req.url.startsWith("/hooks/")) {
+        return reply.status(404).send({ error: "Not found" })
+      }
+      return reply.sendFile("index.html")
+    })
+  }
+
+  return {
+    app,
+    config,
+    store,
+    sandboxes,
+    orchestrator,
+    scheduler,
+    async close() {
+      orchestrator.stopIdleReaper()
+      scheduler.stopAll()
+      await app.close()
+      await sandboxes.close()
+      await store.close()
+      await shutdownTelemetry()
+    },
+  }
+}
+
+const isMain = import.meta.url === `file://${process.argv[1]}`
+if (isMain) {
+  createServer().then(async (server) => {
+    server.orchestrator.startIdleReaper()
+    await server.scheduler.syncAll()
+    await server.app.listen({ port: server.config.port, host: server.config.host })
+    console.log(
+      `[moyai-server] v2 listening on http://${server.config.host}:${server.config.port} (profile=${server.config.runtimeProfile})`,
+    )
+    const stop = async () => {
+      await server.close()
+      process.exit(0)
+    }
+    process.on("SIGINT", stop)
+    process.on("SIGTERM", stop)
+  })
+}

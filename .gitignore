@@ -1,11 +1,7 @@
-.venv/
-.env
-.env.*
-!.env.example
-moyai.env
-.data/
-__pycache__/
-.pytest_cache/
-*.pyc
 node_modules/
-test-results/
+**/dist/
+*.tsbuildinfo
+*.log
+.env
+.env.local
+coverage/

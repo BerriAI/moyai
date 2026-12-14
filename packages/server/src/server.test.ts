@@ -1,0 +1,144 @@
+import { describe, it } from "node:test"
+import assert from "node:assert/strict"
+import { createServer as createHttpServer } from "node:http"
+import { mkdtemp, rm } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { createRunnerApp } from "@moyai/runner"
+import { loadConfig } from "./config.js"
+import { createServer } from "./index.js"
+
+describe("@moyai/server end-to-end lifecycle", () => {
+  it("runs a turn on a warm sandbox, deduplicates by operationKey, checkpoints/releases, resumes, and switches harness", async () => {
+    const tmpDir = await mkdtemp(join(tmpdir(), "moyai-e2e-"))
+    const wsDir = join(tmpDir, "workspace")
+    const cpDir = join(tmpDir, "checkpoints")
+
+    // Minimal OpenAI-compatible SSE gateway double
+    const gatewayServer = createHttpServer((req, res) => {
+      if (req.url?.endsWith("/models")) {
+        res.writeHead(200, { "content-type": "application/json" })
+        res.end(JSON.stringify({ data: [{ id: "claude-sonnet-4", owned_by: "anthropic" }] }))
+        return
+      }
+      assert.ok(req.headers["x-moyai-user-id"], "must attach user attribution header")
+      assert.ok(req.headers["x-moyai-session-id"], "must attach session attribution header")
+      assert.ok(req.headers["x-moyai-run-id"], "must attach run attribution header")
+      res.writeHead(200, { "content-type": "text/event-stream" })
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "Hello " } }] })}\n\n`)
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "from Moyai v2!" } }] })}\n\n`)
+      res.write("data: [DONE]\n\n")
+      res.end()
+    })
+    await new Promise<void>((r) => gatewayServer.listen(0, "127.0.0.1", r))
+    const gwPort = (gatewayServer.address() as { port: number }).port
+
+    const runner = createRunnerApp({ workspaceDir: wsDir })
+    await runner.listen({ port: 0, host: "127.0.0.1" })
+    const runnerPort = (runner.server.address() as { port: number }).port
+
+    const config = loadConfig({
+      MOYAI_AUTH_MODE: "dev",
+      MOYAI_SANDBOX_ENDPOINTS: `http://127.0.0.1:${runnerPort}`,
+      LITELLM_API_BASE: `http://127.0.0.1:${gwPort}/v1`,
+      LITELLM_API_KEY: "test-gateway-key",
+      MOYAI_LOCAL_CHECKPOINT_DIR: cpDir,
+    })
+    const server = await createServer({ config })
+
+    try {
+      // 1. Catalog endpoints
+      const harnessesRes = await server.app.inject({ method: "GET", url: "/api/harnesses" })
+      assert.equal(harnessesRes.statusCode, 200)
+      assert.equal(harnessesRes.json().harnesses.length, 4)
+
+      // 2. Create session with initial prompt + operationKey
+      const createRes = await server.app.inject({
+        method: "POST",
+        url: "/api/sessions",
+        payload: {
+          title: "Test v2 session",
+          harnessId: "claude-code",
+          blueprintId: "portable-default",
+          modelId: "claude-sonnet-4",
+          prompt: "Say hello",
+          operationKey: "op-first",
+        },
+      })
+      assert.equal(createRes.statusCode, 201)
+      const { session, run } = createRes.json()
+      assert.ok(session.id)
+      assert.ok(run.id)
+
+      // 3. Deduplicate same operationKey
+      const dupRes = await server.app.inject({
+        method: "POST",
+        url: `/api/sessions/${session.id}/messages`,
+        payload: { content: "Say hello", operationKey: "op-first" },
+      })
+      assert.equal(dupRes.statusCode, 202)
+      assert.equal(dupRes.json().deduplicated, true)
+      assert.equal(dupRes.json().run.id, run.id)
+
+      // 4. Wait for background run to finish & verify persisted event cursor
+      for (let i = 0; i < 40; i++) {
+        const cur = await server.store.getSession(session.id)
+        if (cur?.status === "idle" && cur.latestEventSeq >= 4) break
+        await new Promise((r) => setTimeout(r, 50))
+      }
+      const detail = (
+        await server.app.inject({ method: "GET", url: `/api/sessions/${session.id}` })
+      ).json()
+      assert.equal(detail.session.status, "idle")
+      assert.ok(detail.session.sandboxId, "sandbox should stay warm and bound for follow-up turns")
+      const assistantMsg = detail.events.find(
+        (e: { kind: string }) => e.kind === "assistant_message",
+      )
+      assert.equal(assistantMsg.payload.text, "Hello from Moyai v2!")
+
+      // 5. Checkpoint & release sandbox
+      const cpRes = await server.app.inject({
+        method: "POST",
+        url: `/api/sessions/${session.id}/checkpoint`,
+      })
+      assert.equal(cpRes.statusCode, 200)
+      assert.ok(cpRes.json().checkpointKey)
+      const paused = await server.store.getSession(session.id)
+      assert.equal(paused?.status, "paused")
+      assert.equal(paused?.sandboxId, null)
+
+      // 6. Switch harness -> creates linked session inheriting checkpoint
+      const switchRes = await server.app.inject({
+        method: "POST",
+        url: `/api/sessions/${session.id}/switch-harness`,
+        payload: { harnessId: "codex" },
+      })
+      assert.equal(switchRes.statusCode, 201)
+      const linked = switchRes.json().session
+      assert.equal(linked.harnessId, "codex")
+      assert.equal(linked.linkedFromSessionId, session.id)
+      assert.equal(linked.latestCheckpointKey, paused?.latestCheckpointKey)
+
+      // 7. Webhook deduplication
+      const hook1 = await server.app.inject({
+        method: "POST",
+        url: "/hooks/github",
+        headers: { "x-github-delivery": "deliv-123" },
+        payload: { action: "opened" },
+      })
+      assert.equal(hook1.json().deduplicated, false)
+      const hook2 = await server.app.inject({
+        method: "POST",
+        url: "/hooks/github",
+        headers: { "x-github-delivery": "deliv-123" },
+        payload: { action: "opened" },
+      })
+      assert.equal(hook2.json().deduplicated, true)
+    } finally {
+      await server.close()
+      await runner.close()
+      gatewayServer.close()
+      await rm(tmpDir, { recursive: true, force: true })
+    }
+  })
+})

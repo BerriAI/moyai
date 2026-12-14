@@ -1,0 +1,558 @@
+import { randomUUID } from "node:crypto"
+import { EventEmitter } from "node:events"
+import {
+  DEFAULT_BLUEPRINTS,
+  DEFAULT_HARNESSES,
+  type Blueprint,
+  type HarnessEntry,
+  type RunnerStreamEvent,
+  type Run,
+  type Session,
+  type SessionEvent,
+  type SessionEventKind,
+} from "@moyai/shared"
+import type { AppConfig } from "../config.js"
+import type { Store } from "../db/store.js"
+import type { LiteLLMGateway } from "../gateway/litellm.js"
+import { moyaiMetrics, withSpan } from "../telemetry.js"
+import type { SandboxProvider } from "./opensandbox.js"
+import type { CheckpointStorage } from "./storage.js"
+
+export class SessionOrchestrator {
+  private readonly bus = new EventEmitter()
+  private readonly harnesses = new Map<string, HarnessEntry>(
+    DEFAULT_HARNESSES.map((h) => [h.id, h]),
+  )
+  private readonly blueprints = new Map<string, Blueprint>(
+    DEFAULT_BLUEPRINTS.map((b) => [b.id, b]),
+  )
+  private reaperTimer: NodeJS.Timeout | null = null
+
+  constructor(
+    private readonly config: AppConfig,
+    private readonly store: Store,
+    private readonly sandboxes: SandboxProvider,
+    private readonly storage: CheckpointStorage,
+    private readonly gateway: LiteLLMGateway,
+  ) {
+    this.bus.setMaxListeners(500)
+  }
+
+  listHarnesses(): HarnessEntry[] {
+    return [...this.harnesses.values()]
+  }
+
+  getHarness(id: string): HarnessEntry {
+    const h = this.harnesses.get(id)
+    if (!h) throw new Error(`Unknown harness '${id}'`)
+    return h
+  }
+
+  listBlueprints(): Blueprint[] {
+    return [...this.blueprints.values()]
+  }
+
+  getBlueprint(id: string): Blueprint {
+    const b = this.blueprints.get(id)
+    if (!b) throw new Error(`Unknown blueprint '${id}'`)
+    return b
+  }
+
+  subscribe(sessionId: string, listener: (event: SessionEvent) => void): () => void {
+    const channel = `session:${sessionId}`
+    this.bus.on(channel, listener)
+    return () => this.bus.off(channel, listener)
+  }
+
+  private async emitEvent(
+    sessionId: string,
+    runId: string | null,
+    kind: SessionEventKind,
+    payload: Record<string, unknown>,
+  ): Promise<SessionEvent> {
+    const evt = await this.store.appendEvent(sessionId, runId, kind, payload)
+    this.bus.emit(`session:${sessionId}`, evt)
+    return evt
+  }
+
+  async createSession(params: {
+    userId: string
+    teamId?: string | null
+    title?: string
+    harnessId?: string
+    blueprintId?: string
+    modelId?: string
+    folderId?: string | null
+    parentSessionId?: string | null
+    linkedFromSessionId?: string | null
+    botId?: string | null
+  }): Promise<Session> {
+    const harness = this.getHarness(params.harnessId ?? "claude-code")
+    const blueprint = this.getBlueprint(params.blueprintId ?? "portable-default")
+    const now = new Date().toISOString()
+    const session: Session = {
+      id: `sess-${randomUUID()}`,
+      title: params.title?.trim() || "New session",
+      userId: params.userId,
+      teamId: params.teamId ?? null,
+      folderId: params.folderId ?? null,
+      parentSessionId: params.parentSessionId ?? null,
+      linkedFromSessionId: params.linkedFromSessionId ?? null,
+      botId: params.botId ?? null,
+      harnessId: harness.id,
+      blueprintId: blueprint.id,
+      modelId: params.modelId ?? this.config.defaultModel,
+      runtimeProfile: blueprint.runtimeProfile,
+      status: "idle",
+      nativeSessionId: null,
+      sandboxId: null,
+      sandboxEndpoint: null,
+      writerEpoch: 0,
+      latestCheckpointKey: null,
+      latestEventSeq: 0,
+      lastActiveAt: now,
+      createdAt: now,
+      updatedAt: now,
+    }
+    return this.store.createSession(session)
+  }
+
+  /**
+   * Starts a turn in the background, independent of client HTTP/SSE connection.
+   * Deduplicates on operationKey so retries never duplicate runs.
+   */
+  async startTurn(params: {
+    sessionId: string
+    prompt: string
+    modelId?: string
+    operationKey?: string
+    userId: string
+    teamId?: string | null
+  }): Promise<{ run: Run; deduplicated: boolean }> {
+    const session = await this.store.getSession(params.sessionId)
+    if (!session) throw new Error(`Session ${params.sessionId} not found`)
+
+    const operationKey = params.operationKey ?? `op-${randomUUID()}`
+    const existing = await this.store.findRunByOperationKey(session.id, operationKey)
+    if (existing) {
+      return { run: existing, deduplicated: true }
+    }
+
+    const modelId = params.modelId ?? session.modelId
+    if (modelId !== session.modelId) {
+      await this.store.updateSession(session.id, { modelId })
+    }
+
+    const run: Run = {
+      id: `run-${randomUUID()}`,
+      sessionId: session.id,
+      operationKey,
+      status: "queued",
+      prompt: params.prompt,
+      harnessId: session.harnessId,
+      modelId,
+      sandboxId: session.sandboxId,
+      writerEpoch: session.writerEpoch,
+      traceId: null,
+      error: null,
+      startedAt: new Date().toISOString(),
+      finishedAt: null,
+    }
+    await this.store.createRun(run)
+    await this.emitEvent(session.id, run.id, "user_message", {
+      text: params.prompt,
+      userId: params.userId,
+    })
+
+    // Fire-and-forget: execution is independent of client connection
+    void this.executeRun(session.id, run, params.userId, params.teamId ?? session.teamId)
+    return { run, deduplicated: false }
+  }
+
+  private async executeRun(
+    sessionId: string,
+    run: Run,
+    userId: string,
+    teamId: string | null,
+  ): Promise<void> {
+    await withSpan(
+      "moyai.session.run",
+      {
+        "moyai.session_id": sessionId,
+        "moyai.run_id": run.id,
+        "moyai.harness_id": run.harnessId,
+        "moyai.model_id": run.modelId,
+      },
+      async (span, traceparent) => {
+        const traceId = span.spanContext().traceId
+        await this.store.updateRun(run.id, { traceId, status: "running" })
+        const startedAt = Date.now()
+        let firstTokenRecorded = false
+
+        try {
+          let session = await this.store.getSession(sessionId)
+          if (!session) throw new Error(`Session ${sessionId} not found`)
+
+          const harness = this.getHarness(session.harnessId)
+          const blueprint = this.getBlueprint(session.blueprintId)
+
+          // Allocate warm sandbox if not currently bound
+          let restoreUrl: string | null = null
+          if (!session.sandboxId || !session.sandboxEndpoint) {
+            await this.store.updateSession(sessionId, { status: "allocating" })
+            const epoch = await this.store.incrementWriterEpoch(sessionId)
+            const allocated = await this.sandboxes.allocate(sessionId, blueprint)
+
+            if (session.latestCheckpointKey) {
+              restoreUrl = await this.storage.getDownloadUrl(session.latestCheckpointKey)
+            }
+
+            session = (await this.store.updateSession(sessionId, {
+              sandboxId: allocated.sandboxId,
+              sandboxEndpoint: allocated.endpoint,
+              writerEpoch: epoch,
+              status: "running",
+            }))!
+
+            await this.store.updateRun(run.id, {
+              sandboxId: allocated.sandboxId,
+              writerEpoch: epoch,
+            })
+
+            await this.emitEvent(
+              sessionId,
+              run.id,
+              restoreUrl ? "sandbox_resumed" : "sandbox_allocated",
+              {
+                sandboxId: allocated.sandboxId,
+                fromWarmPool: allocated.fromWarmPool,
+                profile: allocated.profile,
+                writerEpoch: epoch,
+              },
+            )
+          } else {
+            await this.store.updateSession(sessionId, { status: "running" })
+            await this.store.updateRun(run.id, {
+              sandboxId: session.sandboxId,
+              writerEpoch: session.writerEpoch,
+            })
+          }
+
+          const attribution = this.gateway.buildAttributionHeaders({
+            userId,
+            teamId,
+            sessionId,
+            runId: run.id,
+            harnessId: harness.id,
+            traceparent,
+          })
+
+          const res = await fetch(`${session.sandboxEndpoint}/turns`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              sessionId,
+              runId: run.id,
+              writerEpoch: session.writerEpoch,
+              prompt: run.prompt,
+              harness,
+              modelId: run.modelId,
+              nativeSessionId: session.nativeSessionId,
+              gatewayBaseUrl: this.gateway.baseUrl,
+              gatewayApiKey: this.gateway.apiKey,
+              attribution,
+              restoreUrl,
+              env: blueprint.env,
+            }),
+          })
+
+          if (!res.ok || !res.body) {
+            throw new Error(`Runner error (${res.status}): ${await res.text().catch(() => "")}`)
+          }
+
+          const reader = res.body.getReader()
+          const decoder = new TextDecoder()
+          let buffer = ""
+          let finalText = ""
+
+          while (true) {
+            const { value, done } = await reader.read()
+            if (done) break
+            buffer += decoder.decode(value, { stream: true })
+            const lines = buffer.split("\n")
+            buffer = lines.pop() ?? ""
+            for (const line of lines) {
+              if (!line.trim()) continue
+              const ev = JSON.parse(line) as RunnerStreamEvent
+              if (ev.type === "native_session") {
+                await this.store.updateSession(sessionId, {
+                  nativeSessionId: ev.nativeSessionId,
+                })
+              } else if (ev.type === "delta") {
+                if (!firstTokenRecorded) {
+                  firstTokenRecorded = true
+                  moyaiMetrics.timeToFirstOutputMs.record(Date.now() - startedAt, {
+                    harness: harness.id,
+                    profile: session.runtimeProfile,
+                  })
+                }
+                finalText += ev.text
+                await this.emitEvent(sessionId, run.id, "assistant_delta", { text: ev.text })
+              } else if (ev.type === "tool_call") {
+                await this.emitEvent(sessionId, run.id, "tool_call", {
+                  callId: ev.callId,
+                  name: ev.name,
+                  input: ev.input,
+                })
+              } else if (ev.type === "tool_result") {
+                await this.emitEvent(sessionId, run.id, "tool_result", {
+                  callId: ev.callId,
+                  output: ev.output,
+                  isError: ev.isError,
+                })
+              } else if (ev.type === "approval_request") {
+                await this.store.createApproval({
+                  id: ev.approvalId,
+                  sessionId,
+                  runId: run.id,
+                  toolName: ev.toolName,
+                  summary: ev.summary,
+                  input: ev.input,
+                  status: "pending",
+                  decidedBy: null,
+                  decidedAt: null,
+                  createdAt: new Date().toISOString(),
+                })
+                await this.store.updateSession(sessionId, { status: "waiting_approval" })
+                await this.store.updateRun(run.id, { status: "waiting_approval" })
+                await this.emitEvent(sessionId, run.id, "approval_request", {
+                  approvalId: ev.approvalId,
+                  toolName: ev.toolName,
+                  summary: ev.summary,
+                  input: ev.input,
+                })
+              } else if (ev.type === "status") {
+                await this.emitEvent(sessionId, run.id, "status", { message: ev.message })
+              } else if (ev.type === "complete") {
+                finalText = ev.text || finalText
+              } else if (ev.type === "error") {
+                throw new Error(ev.message)
+              }
+            }
+          }
+
+          await this.emitEvent(sessionId, run.id, "assistant_message", { text: finalText })
+          await this.store.updateRun(run.id, {
+            status: "completed",
+            finishedAt: new Date().toISOString(),
+          })
+          await this.store.updateSession(sessionId, { status: "idle" })
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err)
+          moyaiMetrics.runFailures.add(1, { harness: run.harnessId })
+          await this.store.updateRun(run.id, {
+            status: "failed",
+            error: message,
+            finishedAt: new Date().toISOString(),
+          })
+          await this.store.updateSession(sessionId, { status: "failed" })
+          await this.emitEvent(sessionId, run.id, "error", { message })
+        }
+      },
+    )
+  }
+
+  async interruptSession(sessionId: string): Promise<boolean> {
+    const session = await this.store.getSession(sessionId)
+    if (!session?.sandboxEndpoint) return false
+    const runs = await this.store.listRuns(sessionId)
+    const active = runs.find((r) => r.status === "running" || r.status === "waiting_approval")
+    if (!active) return false
+    const res = await fetch(`${session.sandboxEndpoint}/turns/${active.id}/interrupt`, {
+      method: "POST",
+    })
+    if (res.ok) {
+      await this.store.updateRun(active.id, {
+        status: "interrupted",
+        finishedAt: new Date().toISOString(),
+      })
+      await this.store.updateSession(sessionId, { status: "idle" })
+      await this.emitEvent(sessionId, active.id, "status", { message: "Run interrupted by user" })
+      return true
+    }
+    return false
+  }
+
+  async decideApproval(approvalId: string, approved: boolean, userId: string, reason?: string) {
+    const approval = await this.store.getApproval(approvalId)
+    if (!approval) throw new Error(`Approval ${approvalId} not found`)
+    const session = await this.store.getSession(approval.sessionId)
+    if (!session?.sandboxEndpoint) throw new Error("Session sandbox is not active")
+
+    const res = await fetch(`${session.sandboxEndpoint}/approvals/${approvalId}/decide`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ approvalId, approved, reason }),
+    })
+    if (!res.ok) throw new Error(`Runner rejected approval decision (${res.status})`)
+
+    const updated = await this.store.updateApproval(approvalId, {
+      status: approved ? "approved" : "denied",
+      decidedBy: userId,
+      decidedAt: new Date().toISOString(),
+    })
+    await this.store.updateSession(session.id, { status: "running" })
+    await this.store.updateRun(approval.runId, { status: "running" })
+    await this.emitEvent(session.id, approval.runId, "approval_decision", {
+      approvalId,
+      approved,
+      decidedBy: userId,
+      reason,
+    })
+    return updated
+  }
+
+  /**
+   * Checkpoints workspace + native harness state to durable storage and releases the sandbox.
+   * Per spec: checks active-work probe first; retains sandbox if checkpoint fails.
+   */
+  async checkpointAndRelease(sessionId: string): Promise<{ checkpointKey: string }> {
+    return withSpan("moyai.sandbox.checkpoint", { "moyai.session_id": sessionId }, async () => {
+      const session = await this.store.getSession(sessionId)
+      if (!session || !session.sandboxId || !session.sandboxEndpoint) {
+        throw new Error(`Session ${sessionId} has no active sandbox to checkpoint`)
+      }
+
+      const activity = await this.sandboxes.checkActivity(session.sandboxEndpoint)
+      if (!activity.canRelease) {
+        throw new Error(activity.reason ?? "Cannot release sandbox while work is active")
+      }
+
+      const harness = this.getHarness(session.harnessId)
+      const checkpointKey = `checkpoints/${session.id}/epoch-${session.writerEpoch}-${Date.now()}.tar.gz`
+      const uploadUrl = await this.storage.getUploadUrl(checkpointKey)
+      const started = Date.now()
+
+      await this.store.updateSession(sessionId, { status: "checkpointing" })
+      try {
+        const res = await fetch(`${session.sandboxEndpoint}/checkpoint`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            sessionId: session.id,
+            writerEpoch: session.writerEpoch,
+            uploadUrl,
+            nativeStatePaths: harness.nativeStatePaths,
+          }),
+        })
+        if (!res.ok) {
+          throw new Error(`Checkpoint failed (${res.status}): ${await res.text()}`)
+        }
+      } catch (err) {
+        // Persistence-failure retention: keep sandbox bound so work is never lost!
+        await this.store.updateSession(sessionId, { status: "idle" })
+        throw err
+      }
+
+      moyaiMetrics.checkpointLatencyMs.record(Date.now() - started, {
+        harness: harness.id,
+        profile: session.runtimeProfile,
+      })
+
+      const sandboxId = session.sandboxId
+      await this.store.updateSession(sessionId, {
+        latestCheckpointKey: checkpointKey,
+        sandboxId: null,
+        sandboxEndpoint: null,
+        status: "paused",
+      })
+      await this.sandboxes.release(sandboxId)
+
+      await this.emitEvent(sessionId, null, "sandbox_checkpointed", { checkpointKey })
+      await this.emitEvent(sessionId, null, "sandbox_released", { sandboxId })
+      return { checkpointKey }
+    })
+  }
+
+  /**
+   * Switching harnesses creates a linked session rather than pretending mid-session
+   * compatibility across different native harness runtimes (per Notion spec).
+   */
+  async switchHarness(params: {
+    sessionId: string
+    harnessId: string
+    modelId?: string
+    blueprintId?: string
+    userId: string
+  }): Promise<Session> {
+    const source = await this.store.getSession(params.sessionId)
+    if (!source) throw new Error(`Session ${params.sessionId} not found`)
+
+    // Checkpoint source workspace if active so linked session inherits files
+    let checkpointKey = source.latestCheckpointKey
+    if (source.sandboxId && source.sandboxEndpoint && source.status === "idle") {
+      try {
+        const result = await this.checkpointAndRelease(source.id)
+        checkpointKey = result.checkpointKey
+      } catch {
+        // continue with previous checkpoint if active
+      }
+    }
+
+    const linked = await this.createSession({
+      userId: params.userId,
+      teamId: source.teamId,
+      title: `${source.title} (${params.harnessId})`,
+      harnessId: params.harnessId,
+      blueprintId: params.blueprintId ?? source.blueprintId,
+      modelId: params.modelId ?? source.modelId,
+      folderId: source.folderId,
+      linkedFromSessionId: source.id,
+    })
+
+    if (checkpointKey) {
+      await this.store.updateSession(linked.id, { latestCheckpointKey: checkpointKey })
+    }
+
+    await this.emitEvent(source.id, null, "harness_switched", {
+      linkedSessionId: linked.id,
+      targetHarnessId: params.harnessId,
+    })
+    return (await this.store.getSession(linked.id))!
+  }
+
+  startIdleReaper(intervalMs = 30_000): void {
+    if (this.reaperTimer) return
+    this.reaperTimer = setInterval(() => {
+      void this.reapIdleSessions()
+    }, intervalMs)
+    this.reaperTimer.unref()
+  }
+
+  stopIdleReaper(): void {
+    if (this.reaperTimer) {
+      clearInterval(this.reaperTimer)
+      this.reaperTimer = null
+    }
+  }
+
+  async reapIdleSessions(): Promise<number> {
+    const sessions = await this.store.listSessions()
+    const now = Date.now()
+    let released = 0
+    for (const s of sessions) {
+      if (s.status !== "idle" || !s.sandboxId || !s.sandboxEndpoint) continue
+      const blueprint = this.blueprints.get(s.blueprintId)
+      const timeoutMs =
+        (blueprint?.idleTimeoutSeconds ?? this.config.sandboxIdleTimeoutSeconds) * 1000
+      if (now - new Date(s.lastActiveAt).getTime() < timeoutMs) continue
+      try {
+        await this.checkpointAndRelease(s.id)
+        released += 1
+      } catch {
+        // Active work vetoed release or checkpoint failed -> retain sandbox
+      }
+    }
+    return released
+  }
+}

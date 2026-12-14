@@ -1,0 +1,74 @@
+{{- if .Values.warmPool.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "moyai.fullname" . }}-sandbox
+  labels:
+    {{- include "moyai.labels" . | nindent 4 }}
+    app.kubernetes.io/component: sandbox
+spec:
+  clusterIP: None
+  ports:
+    - port: {{ .Values.warmPool.runnerPort }}
+      targetPort: runner
+      name: runner
+  selector:
+    app.kubernetes.io/name: {{ include "moyai.name" . }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: sandbox
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "moyai.fullname" . }}-sandbox
+  labels:
+    {{- include "moyai.labels" . | nindent 4 }}
+    app.kubernetes.io/component: sandbox
+spec:
+  serviceName: {{ include "moyai.fullname" . }}-sandbox
+  replicas: {{ .Values.warmPool.replicas }}
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "moyai.name" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: sandbox
+  template:
+    metadata:
+      labels:
+        {{- include "moyai.labels" . | nindent 8 }}
+        app.kubernetes.io/component: sandbox
+    spec:
+      serviceAccountName: {{ include "moyai.fullname" . }}-sandbox
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: runner
+          image: "{{ .Values.sandboxImage.repository }}:{{ .Values.sandboxImage.tag }}"
+          imagePullPolicy: {{ .Values.sandboxImage.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - name: runner
+              containerPort: {{ .Values.warmPool.runnerPort }}
+          env:
+            - name: PORT
+              value: {{ .Values.warmPool.runnerPort | quote }}
+            - name: MOYAI_WORKSPACE_DIR
+              value: /workspace
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: runner
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          resources:
+            {{- toYaml .Values.warmPool.resources | nindent 12 }}
+{{- end }}

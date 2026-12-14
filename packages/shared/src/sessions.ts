@@ -1,0 +1,140 @@
+import { z } from "zod"
+import { RuntimeProfileSchema } from "./catalog.js"
+
+export const SessionStatusSchema = z.enum([
+  "idle",
+  "allocating",
+  "running",
+  "waiting_approval",
+  "checkpointing",
+  "paused",
+  "failed",
+  "archived",
+])
+export type SessionStatus = z.infer<typeof SessionStatusSchema>
+
+export const RunStatusSchema = z.enum([
+  "queued",
+  "running",
+  "waiting_approval",
+  "completed",
+  "interrupted",
+  "failed",
+])
+export type RunStatus = z.infer<typeof RunStatusSchema>
+
+export const ApprovalStatusSchema = z.enum(["pending", "approved", "denied"])
+export type ApprovalStatus = z.infer<typeof ApprovalStatusSchema>
+
+export const SessionSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  userId: z.string(),
+  teamId: z.string().nullable().default(null),
+  folderId: z.string().nullable().default(null),
+  parentSessionId: z.string().nullable().default(null),
+  linkedFromSessionId: z.string().nullable().default(null),
+  botId: z.string().nullable().default(null),
+  harnessId: z.string(),
+  blueprintId: z.string(),
+  modelId: z.string(),
+  runtimeProfile: RuntimeProfileSchema.default("portable"),
+  status: SessionStatusSchema.default("idle"),
+  nativeSessionId: z.string().nullable().default(null),
+  sandboxId: z.string().nullable().default(null),
+  sandboxEndpoint: z.string().nullable().default(null),
+  writerEpoch: z.number().int().min(0).default(0),
+  latestCheckpointKey: z.string().nullable().default(null),
+  latestEventSeq: z.number().int().min(0).default(0),
+  lastActiveAt: z.string(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+})
+export type Session = z.infer<typeof SessionSchema>
+
+export const RunSchema = z.object({
+  id: z.string(),
+  sessionId: z.string(),
+  operationKey: z.string(),
+  status: RunStatusSchema,
+  prompt: z.string(),
+  harnessId: z.string(),
+  modelId: z.string(),
+  sandboxId: z.string().nullable().default(null),
+  writerEpoch: z.number().int().min(0),
+  traceId: z.string().nullable().default(null),
+  error: z.string().nullable().default(null),
+  startedAt: z.string(),
+  finishedAt: z.string().nullable().default(null),
+})
+export type Run = z.infer<typeof RunSchema>
+
+export const SessionEventKindSchema = z.enum([
+  "user_message",
+  "assistant_delta",
+  "assistant_message",
+  "tool_call",
+  "tool_result",
+  "approval_request",
+  "approval_decision",
+  "sandbox_allocated",
+  "sandbox_checkpointed",
+  "sandbox_released",
+  "sandbox_resumed",
+  "harness_switched",
+  "status",
+  "error",
+])
+export type SessionEventKind = z.infer<typeof SessionEventKindSchema>
+
+export const SessionEventSchema = z.object({
+  id: z.string(),
+  sessionId: z.string(),
+  runId: z.string().nullable().default(null),
+  seq: z.number().int().min(1),
+  kind: SessionEventKindSchema,
+  payload: z.record(z.unknown()),
+  createdAt: z.string(),
+})
+export type SessionEvent = z.infer<typeof SessionEventSchema>
+
+export const ApprovalSchema = z.object({
+  id: z.string(),
+  sessionId: z.string(),
+  runId: z.string(),
+  toolName: z.string(),
+  summary: z.string(),
+  input: z.record(z.unknown()).default({}),
+  status: ApprovalStatusSchema.default("pending"),
+  decidedBy: z.string().nullable().default(null),
+  decidedAt: z.string().nullable().default(null),
+  createdAt: z.string(),
+})
+export type Approval = z.infer<typeof ApprovalSchema>
+
+export const CreateSessionInputSchema = z.object({
+  title: z.string().min(1).max(200).optional(),
+  prompt: z.string().optional(),
+  harnessId: z.string().default("claude-code"),
+  blueprintId: z.string().default("portable-default"),
+  modelId: z.string().optional(),
+  folderId: z.string().nullable().optional(),
+  parentSessionId: z.string().nullable().optional(),
+  botId: z.string().nullable().optional(),
+  operationKey: z.string().optional(),
+})
+export type CreateSessionInput = z.infer<typeof CreateSessionInputSchema>
+
+export const SendMessageInputSchema = z.object({
+  content: z.string().min(1),
+  modelId: z.string().optional(),
+  operationKey: z.string().optional(),
+})
+export type SendMessageInput = z.infer<typeof SendMessageInputSchema>
+
+export const SwitchHarnessInputSchema = z.object({
+  harnessId: z.string().min(1),
+  modelId: z.string().optional(),
+  blueprintId: z.string().optional(),
+})
+export type SwitchHarnessInput = z.infer<typeof SwitchHarnessInputSchema>

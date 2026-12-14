@@ -1,8 +1,0 @@
-{
-  "name": "moyai-workspace-tools",
-  "private": true,
-  "dependencies": {
-    "open-computer-use": "1.1.2",
-    "opencode-ai": "1.19.6"
-  }
-}

@@ -1,0 +1,96 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "moyai.fullname" . }}
+  labels:
+    {{- include "moyai.labels" . | nindent 4 }}
+    app.kubernetes.io/component: server
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "moyai.name" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: server
+  template:
+    metadata:
+      labels:
+        {{- include "moyai.labels" . | nindent 8 }}
+        app.kubernetes.io/component: server
+    spec:
+      serviceAccountName: {{ default (include "moyai.fullname" .) .Values.serviceAccount.name }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: moyai
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - name: http
+              containerPort: 8787
+          env:
+            - name: PORT
+              value: "8787"
+            - name: MOYAI_RUNTIME_PROFILE
+              value: {{ .Values.runtimeProfile | quote }}
+            - name: MOYAI_AUTH_MODE
+              value: {{ .Values.auth.mode | quote }}
+            - name: LITELLM_API_BASE
+              value: {{ .Values.gateway.apiBase | quote }}
+            - name: MOYAI_DEFAULT_MODEL
+              value: {{ .Values.gateway.defaultModel | quote }}
+            {{- if .Values.telemetry.otlpEndpoint }}
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: {{ .Values.telemetry.otlpEndpoint | quote }}
+            - name: OTEL_SERVICE_NAME
+              value: {{ .Values.telemetry.serviceName | quote }}
+            {{- end }}
+            {{- if .Values.storage.s3Bucket }}
+            - name: MOYAI_S3_BUCKET
+              value: {{ .Values.storage.s3Bucket | quote }}
+            - name: MOYAI_S3_REGION
+              value: {{ .Values.storage.s3Region | quote }}
+            {{- end }}
+            {{- if .Values.openSandbox.domain }}
+            - name: OPENSANDBOX_DOMAIN
+              value: {{ .Values.openSandbox.domain | quote }}
+            - name: OPENSANDBOX_PROTOCOL
+              value: {{ .Values.openSandbox.protocol | quote }}
+            {{- end }}
+            {{- if .Values.warmPool.enabled }}
+            - name: MOYAI_SANDBOX_ENDPOINTS
+              value: "{{ $fullname := include "moyai.fullname" . }}{{ $port := .Values.warmPool.runnerPort }}{{ range $i, $_ := until (int .Values.warmPool.replicas) }}{{ if $i }},{{ end }}http://{{ $fullname }}-sandbox-{{ $i }}.{{ $fullname }}-sandbox:{{ $port }}{{ end }}"
+            {{- end }}
+            {{- if .Values.postgres.bundled }}
+            - name: DATABASE_URL
+              value: "postgresql://{{ .Values.postgres.username }}@{{ include "moyai.fullname" . }}-postgres:5432/{{ .Values.postgres.database }}"
+            {{- end }}
+            {{- if .Values.gateway.existingSecret }}
+            - name: LITELLM_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.gateway.existingSecret }}
+                  key: {{ .Values.gateway.apiKeySecretKey }}
+            {{- end }}
+          readinessProbe:
+            httpGet:
+              path: /api/health
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /api/health
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
