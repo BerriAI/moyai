@@ -40,7 +40,7 @@ database:
 # LiteLLM AI Gateway
 gateway:
   apiBase: "http://litellm-gateway.litellm.svc.cluster.local:4000/v1"
-  defaultModel: "claude-sonnet-4-5"
+  defaultModel: "gpt-6.2-sol"
   # Existing Kubernetes Secret with key LITELLM_API_KEY
   existingSecret: ""
 

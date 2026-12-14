@@ -21,7 +21,7 @@ const ConfigSchema = z.object({
   // AI Gateway (LiteLLM default)
   litellmApiBase: z.string().default("http://litellm-gateway.litellm.svc.cluster.local:4000/v1"),
   litellmApiKey: z.string().default(""),
-  defaultModel: z.string().default("gpt-4o-mini"),
+  defaultModel: z.string().default("gpt-6.2-sol"),
 
   // Durable object storage (S3-compatible)
   s3Bucket: z.string().optional(),

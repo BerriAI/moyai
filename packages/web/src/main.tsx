@@ -30,7 +30,7 @@ function App() {
   const [models, setModels] = React.useState<ModelItem[]>([])
 
   const [selectedHarness, setSelectedHarness] = React.useState("claude-code")
-  const [selectedModel, setSelectedModel] = React.useState("gpt-4o-mini")
+  const [selectedModel, setSelectedModel] = React.useState("gpt-6.2-sol")
   const closeMobileSidebar = React.useCallback(() => setMobileOpen(false), [])
 
   React.useEffect(() => {
@@ -59,11 +59,26 @@ function App() {
     void Promise.all([
       api.harnesses().then((r) => setHarnesses(r.harnesses)),
       api.models().then((r) => {
-        setModels(r.models)
-        const preferred =
-          r.models.find((m) => /^(claude-sonnet|gpt-5-mini|gpt-4o-mini|gpt-4o)/i.test(m.id)) ??
-          r.models.find((m) => !/^(tts-|whisper|text-embedding|dall-e)/i.test(m.id)) ??
-          r.models[0]
+        const rankModel = (id: string): number => {
+          const lower = id.toLowerCase()
+          if (lower.includes("healthcare")) return 50
+          if (/fable/.test(lower)) return 0
+          if (/opus/.test(lower)) return 1
+          if (/^gpt-6\.2-sol$/.test(lower)) return 2
+          if (/sol/.test(lower)) return 3
+          if (/^gpt-6\.3-astra$/.test(lower)) return 4
+          if (/astra/.test(lower)) return 5
+          if (/sonnet/.test(lower)) return 6
+          if (/^(tts-|whisper|text-embedding|dall-e|gpt-image|gpt-audio|gpt-realtime|gpt-live|gpt-transcribe|omni-moderation|ft:)/.test(lower)) return 99
+          return 20
+        }
+        const sorted = [...r.models].sort((a, b) => {
+          const diff = rankModel(a.id) - rankModel(b.id)
+          if (diff !== 0) return diff
+          return b.id.localeCompare(a.id)
+        })
+        setModels(sorted)
+        const preferred = sorted[0]
         if (preferred) setSelectedModel(preferred.id)
       }),
       refreshSessions(),
