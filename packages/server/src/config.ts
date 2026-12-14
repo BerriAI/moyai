@@ -12,6 +12,7 @@ const ConfigSchema = z.object({
   openSandboxDomain: z.string().optional(),
   openSandboxApiKey: z.string().optional(),
   openSandboxProtocol: z.enum(["http", "https"]).default("http"),
+  sandboxImage: z.string().optional(),
   // Optional comma-separated runner endpoints for warm K8s Pod pool without CRDs
   sandboxEndpoints: z.string().optional(),
   sandboxRunnerPort: z.coerce.number().int().default(8788),
@@ -55,6 +56,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     openSandboxDomain: env.OPENSANDBOX_DOMAIN,
     openSandboxApiKey: env.OPENSANDBOX_API_KEY,
     openSandboxProtocol: env.OPENSANDBOX_PROTOCOL,
+    sandboxImage: env.MOYAI_SANDBOX_IMAGE,
     sandboxEndpoints: env.MOYAI_SANDBOX_ENDPOINTS,
     sandboxRunnerPort: env.MOYAI_SANDBOX_RUNNER_PORT,
     sandboxIdleTimeoutSeconds: env.MOYAI_SANDBOX_IDLE_TIMEOUT_SECONDS,

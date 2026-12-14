@@ -62,7 +62,8 @@ export class OpenSandboxProvider implements SandboxProvider {
       stateStore: new InMemoryPoolStateStore(),
       connectionConfig: this.connectionConfig,
       creationSpec: {
-        image: blueprint.imageRef,
+        image: this.config.sandboxImage || blueprint.imageRef,
+        entrypoint: ["node", "/app/packages/runner/dist/index.js"],
         resource: { cpu: blueprint.cpuLimit, memory: blueprint.memoryLimit },
         metadata: {
           "moyai.blueprint": blueprint.id,

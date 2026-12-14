@@ -3,6 +3,7 @@
 @import "tailwindcss/utilities.css" layer(utilities) source(none);
 @import "tw-animate-css";
 @source "./";
+@source "../src";
 @custom-variant dark (&:where(.dark, .dark *));
 
 @theme inline {

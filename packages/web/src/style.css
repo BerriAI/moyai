@@ -1,26 +1,25 @@
 @font-face { font-family: "Geist"; src: url("./assets/fonts/geist-variable.woff2") format("woff2"); font-weight: 100 900; font-style: normal; font-display: swap; }
 @font-face { font-family: "Geist Mono"; src: url("./assets/fonts/geist-mono-variable.woff2") format("woff2"); font-weight: 100 900; font-style: normal; font-display: swap; }
 @layer base {
-  *, ::before, ::after { border: 0 solid var(--ui-border); }
+  *, ::before, ::after { box-sizing: border-box; border: 0 solid var(--ui-border); }
   button { appearance: none; background: transparent; color: inherit; cursor: pointer; }
   button:disabled { cursor: default; }
+  body { margin: 0; background: var(--ui-backdrop); background-image: var(--ui-desktop-image); background-attachment: fixed; color: var(--ui-foreground); font-family: var(--ui-font); font-size: 13px; line-height: 1.6; -webkit-font-smoothing: antialiased; }
+  button, input, textarea { font: inherit; }
+  button, summary, a { -webkit-tap-highlight-color: transparent; }
+  a { color: inherit; text-decoration: none; }
+  h1, h2, h3, p { margin: 0; }
+  h1 { font-size: 24px; font-weight: 500; line-height: 1.25; }
+  h2 { font-size: 22px; font-weight: 500; }
+  h3 { font-size: 16px; font-weight: 550; }
+  input, textarea { color: var(--ui-foreground); }
+  label { display: grid; gap: 8px; }
+  pre, code { font-family: var(--ui-font-mono); font-size: 12px; }
+  pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 12px 0; }
+  small { display: block; color: var(--ui-muted); font-size: 12px; font-weight: 400; }
+  fieldset { border: 0; padding: 0; margin: 20px 0; min-width: 0; }
+  legend { margin-bottom: 12px; font-weight: 500; }
 }
-* { box-sizing: border-box; }
-body { margin: 0; background: var(--ui-backdrop); background-image: var(--ui-desktop-image); background-attachment: fixed; color: var(--ui-foreground); font-family: var(--ui-font); font-size: 13px; line-height: 1.6; -webkit-font-smoothing: antialiased; }
-button, input, textarea { font: inherit; }
-button, summary, a { -webkit-tap-highlight-color: transparent; }
-a { color: inherit; text-decoration: none; }
-h1, h2, h3, p { margin: 0; }
-h1 { font-size: 24px; font-weight: 500; line-height: 1.25; }
-h2 { font-size: 22px; font-weight: 500; }
-h3 { font-size: 16px; font-weight: 550; }
-input, textarea { color: var(--ui-foreground); }
-label { display: grid; gap: 8px; }
-pre, code { font-family: var(--ui-font-mono); font-size: 12px; }
-pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 12px 0; }
-small { display: block; color: var(--ui-muted); font-size: 12px; font-weight: 400; }
-fieldset { border: 0; padding: 0; margin: 20px 0; min-width: 0; }
-legend { margin-bottom: 12px; font-weight: 500; }
 .muted { color: var(--ui-muted); }
 .center { min-height: 100dvh; display: grid; place-content: center; padding: 24px; }
 .app { height: 100dvh; display: grid; grid-template-columns: 240px minmax(0, 1fr); overflow: hidden; background: var(--ui-shell); }
