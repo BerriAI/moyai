@@ -287,12 +287,7 @@ export function SessionView({
                 )
               }
               if (item.kind === "tool_call" || item.kind === "tool_result") {
-                return (
-                  <div key={item.id} className="activity-row font-mono text-xs muted">
-                    <span className="font-semibold">{item.kind}:</span>{" "}
-                    {JSON.stringify(item.payload)}
-                  </div>
-                )
+                return null
               }
               if (item.kind === "error") {
                 return (

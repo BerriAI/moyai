@@ -292,10 +292,15 @@ export class AcpBridge {
 
       // Authenticate via API-key method when advertised by the ACP adapter (e.g. codex-acp)
       const apiKeyAuth = (initResult?.authMethods ?? []).find(
-        (m) => m.id === "openai-api-key" || m.id === "codex-api-key",
+        (m) => m.id === "api-key" || m.id === "openai-api-key" || m.id === "codex-api-key",
       )
       if (apiKeyAuth?.id && req.gatewayApiKey) {
-        await sendRpc(AGENT_METHODS.authenticate, { methodId: apiKeyAuth.id })
+        await sendRpc(
+          AGENT_METHODS.authenticate,
+          apiKeyAuth.id === "api-key"
+            ? { methodId: apiKeyAuth.id, _meta: { "api-key": { apiKey: req.gatewayApiKey } } }
+            : { methodId: apiKeyAuth.id },
+        )
       }
 
       const canLoad = Boolean(initResult?.agentCapabilities?.loadSession)
