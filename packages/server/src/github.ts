@@ -99,7 +99,7 @@ export class GitHubAccess {
       throw new GitHubAccessError("GitHub OAuth is not configured.", 400)
     }
     const state = this.signOAuthState(userId)
-    const redirectUri = `${origin.replace(/\/+$/, "")}/api/github/oauth/callback`
+    const redirectUri = new URL("/api/github/oauth/callback", origin).toString()
     const params = new URLSearchParams({
       client_id: this.config.githubUserAppClientId!.trim(),
       redirect_uri: redirectUri,
@@ -113,7 +113,7 @@ export class GitHubAccess {
       throw new GitHubAccessError("GitHub OAuth is not configured.", 400)
     }
     const userId = this.verifyOAuthState(state)
-    const redirectUri = `${origin.replace(/\/+$/, "")}/api/github/oauth/callback`
+    const redirectUri = new URL("/api/github/oauth/callback", origin).toString()
     let tokenRes: Response
     try {
       tokenRes = await this.fetcher("https://github.com/login/oauth/access_token", {
