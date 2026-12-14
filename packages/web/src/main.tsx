@@ -18,6 +18,7 @@ import { api, subscribeSessionEvents, type ModelItem } from "./v2-api"
 initializeAppearance()
 
 function App() {
+  const [automationTrigger, setAutomationTrigger] = React.useState<"slack" | "webhook" | undefined>()
   const [collapsed, setCollapsed] = React.useState(false)
   const [mobileOpen, setMobileOpen] = React.useState(false)
   const [activeTab, setActiveTab] = React.useState<NavTab>("sessions")
@@ -39,6 +40,10 @@ function App() {
     desktop.addEventListener("change", handleResize)
     return () => desktop.removeEventListener("change", handleResize)
   }, [])
+
+  React.useEffect(() => {
+    if (activeTab !== "sessions") document.title = `${activeTab[0].toUpperCase()}${activeTab.slice(1)} · Moyai`
+  }, [activeTab])
 
   const selectTab = (tab: NavTab) => {
     setActiveTab(tab)
@@ -142,7 +147,7 @@ function App() {
   }
 
   return (
-    <div className={`app ${collapsed ? "sidebar-collapsed" : ""}`}>
+    <div className={`app ${collapsed || activeTab !== "sessions" ? "sidebar-collapsed" : ""}`}>
       <Sidebar
         collapsed={collapsed}
         onToggle={() => setCollapsed((c) => !c)}
@@ -174,6 +179,8 @@ function App() {
             selectedHarness={selectedHarness}
             selectedModel={selectedModel}
             onSelectSession={setActiveSessionId}
+            onViewBots={() => setActiveTab("bots")}
+            onManageRepositories={() => setActiveTab("integrations")}
             onChangeHarness={setSelectedHarness}
             onChangeModel={setSelectedModel}
             onSubmitPrompt={handleSubmitPrompt}
@@ -213,6 +220,9 @@ function App() {
         )}
         {activeTab === "automations" && (
           <AutomationsPanel
+            initialTrigger={automationTrigger}
+            onInitialTriggerConsumed={() => setAutomationTrigger(undefined)}
+            onNavigateIntegrations={() => setActiveTab("integrations")}
             onOpenSession={(id) => {
               setActiveTab("sessions")
               setActiveSessionId(id)
@@ -220,7 +230,7 @@ function App() {
             }}
           />
         )}
-        {activeTab === "integrations" && <IntegrationsPanel />}
+        {activeTab === "integrations" && <IntegrationsPanel onCreateAutomation={(provider) => { setAutomationTrigger(provider); setActiveTab("automations") }} />}
       </main>
     </div>
   )

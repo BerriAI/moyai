@@ -85,6 +85,9 @@
   .home-composer .session-select > select, .chat .session-select-model > select { font-size: 12px; }
   .chat .composer-entry textarea { min-height: 58px; padding-block: 15px; font-size: 16px; }
 }
-@media (max-width: 400px) {
-  .home-composer .session-select-agent { flex-basis: 100%; max-width: none; }
+@media (max-width: 600px) {
+  .home-composer .send-actions { flex-wrap: nowrap; }
+  .home-composer .session-select-agent { flex: 1 1 90px; max-width: 160px; }
+  .home-composer .session-select-model { flex: 1 1 100px; }
+  .home-composer .composer-actions { gap: 4px; }
 }

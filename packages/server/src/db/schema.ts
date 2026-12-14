@@ -1,4 +1,5 @@
 import { pgTable, text, integer, boolean, jsonb, timestamp, uniqueIndex } from "drizzle-orm/pg-core"
+import type { Bot } from "@moyai/shared"
 
 export const sessionsTable = pgTable("sessions", {
   id: text("id").primaryKey(),
@@ -76,6 +77,8 @@ export const botsTable = pgTable("bots", {
   id: text("id").primaryKey(),
   name: text("name").notNull(),
   description: text("description").notNull().default(""),
+  avatarIcon: text("avatar_icon").$type<Bot["avatarIcon"]>().notNull().default("bot"),
+  avatarColor: text("avatar_color").$type<Bot["avatarColor"]>().notNull().default("violet"),
   ownerId: text("owner_id").notNull(),
   harnessId: text("harness_id").notNull().default("claude-code"),
   blueprintId: text("blueprint_id").notNull().default("portable-default"),
@@ -190,6 +193,8 @@ CREATE TABLE IF NOT EXISTS bots (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
   description TEXT NOT NULL DEFAULT '',
+  avatar_icon TEXT NOT NULL DEFAULT 'bot',
+  avatar_color TEXT NOT NULL DEFAULT 'violet',
   owner_id TEXT NOT NULL,
   harness_id TEXT NOT NULL DEFAULT 'claude-code',
   blueprint_id TEXT NOT NULL DEFAULT 'portable-default',
@@ -200,6 +205,8 @@ CREATE TABLE IF NOT EXISTS bots (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+ALTER TABLE bots ADD COLUMN IF NOT EXISTS avatar_icon TEXT NOT NULL DEFAULT 'bot';
+ALTER TABLE bots ADD COLUMN IF NOT EXISTS avatar_color TEXT NOT NULL DEFAULT 'violet';
 CREATE TABLE IF NOT EXISTS automations (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,

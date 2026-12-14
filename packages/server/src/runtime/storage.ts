@@ -3,6 +3,7 @@ import { join } from "node:path"
 import { S3Client, PutObjectCommand, GetObjectCommand } from "@aws-sdk/client-s3"
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner"
 import type { AppConfig } from "../config.js"
+import { signCheckpointUrl } from "./checkpoint-auth.js"
 
 export interface CheckpointStorage {
   getUploadUrl(key: string): Promise<string>
@@ -37,9 +38,11 @@ export function createCheckpointStorage(config: AppConfig): CheckpointStorage {
     while (baseUrl.endsWith("/")) baseUrl = baseUrl.slice(0, -1)
     return {
       async getUploadUrl(key: string): Promise<string> {
+        if (config.authMode === "proxy") return signCheckpointUrl(baseUrl, key, "PUT", config.authProxySecret)
         return `${baseUrl}/api/internal/checkpoints/${encodeURIComponent(key)}`
       },
       async getDownloadUrl(key: string): Promise<string> {
+        if (config.authMode === "proxy") return signCheckpointUrl(baseUrl, key, "GET", config.authProxySecret)
         return `${baseUrl}/api/internal/checkpoints/${encodeURIComponent(key)}`
       },
     }

@@ -1,5 +1,8 @@
 replicaCount: 1
 
+# External browser URL. Empty preserves the internal service URL for local/dev.
+publicUrl: ""
+
 image:
   repository: ghcr.io/berriai/moyai
   tag: "2.0.0"
@@ -44,6 +47,21 @@ gateway:
   # Existing Kubernetes Secret with key LITELLM_API_KEY
   existingSecret: ""
 
+# One organization authorizes repositories through this GitHub App.
+github:
+  organization: ""
+  appId: ""
+  appSlug: ""
+  existingSecret: ""
+  privateKeySecretKey: "GITHUB_APP_PRIVATE_KEY"
+
+# Optional inbound trigger secrets. Required for the corresponding hook outside dev.
+hooks:
+  # Existing Secret with key SLACK_SIGNING_SECRET
+  slackSigningSecretExistingSecret: ""
+  # Existing Secret with key MOYAI_WEBHOOK_SECRET
+  webhookSecretExistingSecret: ""
+
 # Customer-owned object storage for workspace bundles & checkpoints
 storage:
   s3Bucket: ""
@@ -52,6 +70,12 @@ storage:
 
 # Auth / SSO
 auth:
+  # GitHub access requires proxy mode, an organization-restricted access proxy,
+  # and publicUrl set to the external browser URL.
+  mode: dev
+  proxy:
+    existingSecret: ""
+    secretKey: "MOYAI_AUTH_PROXY_SECRET"
   oidcIssuer: ""
   oidcClientId: ""
   # Existing Kubernetes Secret with key MOYAI_SESSION_SECRET

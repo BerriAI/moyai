@@ -4,12 +4,9 @@ import remarkGfm from "remark-gfm"
 import {
   ArrowRightLeft,
   ArrowUpRight,
-  Bug,
   Check,
   ChevronDown,
   Clock3,
-  Code2,
-  ListChecks,
   PauseCircle,
   Send,
   ShieldAlert,
@@ -21,6 +18,8 @@ import { Button } from "@/components/ui/button"
 import { SpaceBackdrop } from "../space-backdrop"
 import "../home.css"
 import type { ModelItem } from "../v2-api"
+import { HomeBots } from "./BotsPanel"
+import { GitHubSessionAccess } from "./GitHubAccess"
 
 function SessionSelect({ className = "", children, ...props }: React.ComponentProps<"select">) {
   return (
@@ -30,27 +29,6 @@ function SessionSelect({ className = "", children, ...props }: React.ComponentPr
     </span>
   )
 }
-
-const STARTERS = [
-  {
-    label: "Review code",
-    detail: "Find the edge cases",
-    prompt: "Review my changes for bugs and improvements.",
-    Icon: Code2,
-  },
-  {
-    label: "Fix a bug",
-    detail: "Trace it to the source",
-    prompt: "Help me investigate and fix this bug: ",
-    Icon: Bug,
-  },
-  {
-    label: "Plan a feature",
-    detail: "Make the next change clear",
-    prompt: "Help me plan and implement this feature: ",
-    Icon: ListChecks,
-  },
-] as const
 
 interface SessionViewProps {
   session: Session | null
@@ -62,6 +40,8 @@ interface SessionViewProps {
   selectedHarness: string
   selectedModel: string
   onSelectSession: (id: string) => void
+  onViewBots: () => void
+  onManageRepositories: () => void
   onChangeHarness: (id: string) => void
   onChangeModel: (id: string) => void
   onSubmitPrompt: (prompt: string) => Promise<void>
@@ -81,6 +61,8 @@ export function SessionView({
   selectedHarness,
   selectedModel,
   onSelectSession,
+  onViewBots,
+  onManageRepositories,
   onChangeHarness,
   onChangeModel,
   onSubmitPrompt,
@@ -91,6 +73,7 @@ export function SessionView({
 }: SessionViewProps) {
   const [prompt, setPrompt] = React.useState("")
   const [submitting, setSubmitting] = React.useState(false)
+  const [submissionError, setSubmissionError] = React.useState("")
   const [switchTarget, setSwitchTarget] = React.useState("")
   const endRef = React.useRef<HTMLDivElement>(null)
   const promptRef = React.useRef<HTMLTextAreaElement>(null)
@@ -115,9 +98,12 @@ export function SessionView({
     const trimmed = prompt.trim()
     if (!trimmed || submitting) return
     setSubmitting(true)
-    setPrompt("")
+    setSubmissionError("")
     try {
       await onSubmitPrompt(trimmed)
+      setPrompt((current) => current.trim() === trimmed ? "" : current)
+    } catch (error) {
+      setSubmissionError(error instanceof Error ? error.message : "Could not send your message. Please try again.")
     } finally {
       setSubmitting(false)
     }
@@ -169,6 +155,7 @@ export function SessionView({
             </h1>
           </header>
 
+          {submissionError && <p className="home-connection-error" role="alert">{submissionError}</p>}
           <form className="home-form" onSubmit={submit}>
             <div className="composer home-composer">
               <div className="home-editor-input">
@@ -188,7 +175,7 @@ export function SessionView({
                 />
               </div>
               <div className="composer-actions">
-                <div className="home-composer-tools" />
+                <div className="home-composer-tools"><GitHubSessionAccess onManage={onManageRepositories} /></div>
                 <div className="send-actions">
                   {harnesses.length > 0 && (
                     <SessionSelect
@@ -233,25 +220,7 @@ export function SessionView({
             </div>
           </form>
 
-          <div className="home-starters" role="group" aria-label="Start with a prompt" aria-hidden={Boolean(prompt.trim())}>
-            <p className="home-starters-heading">Start with</p>
-            {STARTERS.map(({ label, detail, prompt: starterPrompt, Icon }) => (
-              <button
-                key={label}
-                type="button"
-                disabled={submitting || Boolean(prompt.trim())}
-                onClick={() => {
-                  setPrompt(starterPrompt)
-                  promptRef.current?.focus()
-                }}
-              >
-                <Icon size={14} />
-                <span className="home-starter-label">{label}</span>
-                <span className="home-starter-detail muted">{detail}</span>
-                <ArrowUpRight size={12} className="home-starter-arrow" />
-              </button>
-            ))}
-          </div>
+          <HomeBots sessions={sessions} onViewAll={onViewBots} onOpenSession={onSelectSession} />
         </div>
       </section>
     )
@@ -400,6 +369,7 @@ export function SessionView({
           </div>
 
           <div className="composer-wrap">
+            {submissionError && <p className="home-connection-error" role="alert">{submissionError}</p>}
             <form onSubmit={submit} className="composer">
               <div className="composer-entry">
                 <textarea

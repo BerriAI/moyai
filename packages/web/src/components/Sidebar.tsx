@@ -3,6 +3,8 @@ import {
   Bot as BotIcon,
   Clock,
   Link2,
+  Home,
+  Plus,
   Moon,
   Plug,
   Sun,
@@ -107,23 +109,22 @@ export function Sidebar({
     <>
       {mobileOpen && <button className="sidebar-scrim" aria-label="Close navigation" onClick={onCloseMobile} tabIndex={-1} />}
       <aside ref={sidebarRef} className={`sidebar${mobileOpen ? " open" : ""}`} aria-label="Sidebar" role={mobileOpen ? "dialog" : undefined} aria-modal={mobileOpen || undefined}>
+        <div className="sidebar-rail">
         <div className="sidebar-brand-row">
-          <MoyaiBrand
+          <MoyaiBrand compact
             onClick={(e) => {
               e.preventDefault()
               onSelectTab("sessions")
               onSelectSession(null)
             }}
           />
-          <SidebarToggle collapsed={collapsed} onToggle={onToggle} />
-          <div className="mobile-sidebar-close">
-            <SidebarToggle collapsed={false} onToggle={onCloseMobile} />
-          </div>
+
         </div>
 
         <nav className="rail-destinations" aria-label="Main navigation">
           {(
             [
+              ["sessions", "Home", Home],
               ["bots", "Bots", BotIcon],
               ["automations", "Automations", Clock],
               ["integrations", "Integrations", Plug],
@@ -133,17 +134,30 @@ export function Sidebar({
               key={id}
               variant="ghost"
               type="button"
-              onClick={() => onSelectTab(id)}
+              onClick={() => { onSelectTab(id); if (id === "sessions") onSelectSession(null) }}
+              aria-label={label}
+              title={label}
               className="rail-button"
               aria-current={activeTab === id ? "page" : undefined}
             >
-              <Icon size={14} />
-              <span>{label}</span>
+              <Icon size={18} />
             </Button>
           ))}
         </nav>
 
-        <div className="rail-caption" id="recent-sessions-heading">Recent sessions</div>
+        <div className="sidebar-rail-footer">
+          <div className="rail-expand"><SidebarToggle collapsed onToggle={() => { onSelectTab("sessions"); if (collapsed) onToggle() }} /></div>
+          <Button variant="ghost" size="icon" onClick={toggleTheme} aria-label="Toggle theme" title="Toggle theme">
+            {theme === "dark" ? <Sun size={18} /> : <Moon size={18} />}
+          </Button>
+        </div>
+        </div>
+        <div className="sidebar-pane">
+          <header className="sidebar-pane-header"><h2 id="recent-sessions-heading">Sessions</h2>
+            <div className="desktop-sidebar-close"><SidebarToggle collapsed={false} onToggle={onToggle} /></div>
+            <div className="mobile-sidebar-close"><SidebarToggle collapsed={false} onToggle={onCloseMobile} /></div>
+          </header>
+          <Button className="sidebar-new-session" variant="ghost" onClick={() => { onSelectTab("sessions"); onSelectSession(null) }}><Plus size={16} />New session</Button>
         <div className="session-list" aria-labelledby="recent-sessions-heading">
           {sessions.length === 0 ? (
             <div className="empty-rail muted">No sessions yet</div>
@@ -190,11 +204,6 @@ export function Sidebar({
           )}
         </div>
 
-        <div className="account">
-          <span className="muted">Moyai</span>
-          <Button variant="ghost" size="icon-sm" onClick={toggleTheme} aria-label="Toggle theme">
-            {theme === "dark" ? <Sun size={14} /> : <Moon size={14} />}
-          </Button>
         </div>
       </aside>
     </>

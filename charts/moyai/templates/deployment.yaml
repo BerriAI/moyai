@@ -38,7 +38,11 @@ spec:
             - name: PORT
               value: "8787"
             - name: MOYAI_PUBLIC_URL
+              {{- if .Values.publicUrl }}
+              value: {{ .Values.publicUrl | quote }}
+              {{- else }}
               value: "http://{{ include "moyai.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.port }}"
+              {{- end }}
             - name: MOYAI_RUNTIME_PROFILE
               value: {{ .Values.runtimeProfile | quote }}
             - name: LITELLM_API_BASE
@@ -87,6 +91,39 @@ spec:
                   name: {{ .Values.gateway.existingSecret }}
                   key: LITELLM_API_KEY
             {{- end }}
+            {{- if .Values.github.organization }}
+            - name: GITHUB_ORGANIZATION
+              value: {{ .Values.github.organization | quote }}
+            {{- end }}
+            {{- if .Values.github.appId }}
+            - name: GITHUB_APP_ID
+              value: {{ .Values.github.appId | quote }}
+            {{- end }}
+            {{- if .Values.github.appSlug }}
+            - name: GITHUB_APP_SLUG
+              value: {{ .Values.github.appSlug | quote }}
+            {{- end }}
+            {{- if .Values.github.existingSecret }}
+            - name: GITHUB_APP_PRIVATE_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.github.existingSecret | quote }}
+                  key: {{ .Values.github.privateKeySecretKey | quote }}
+            {{- end }}
+            {{- if .Values.hooks.slackSigningSecretExistingSecret }}
+            - name: SLACK_SIGNING_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.hooks.slackSigningSecretExistingSecret | quote }}
+                  key: SLACK_SIGNING_SECRET
+            {{- end }}
+            {{- if .Values.hooks.webhookSecretExistingSecret }}
+            - name: MOYAI_WEBHOOK_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.hooks.webhookSecretExistingSecret | quote }}
+                  key: MOYAI_WEBHOOK_SECRET
+            {{- end }}
             {{- if .Values.storage.s3Bucket }}
             - name: MOYAI_S3_BUCKET
               value: {{ .Values.storage.s3Bucket | quote }}
@@ -96,6 +133,15 @@ spec:
             {{- if .Values.storage.s3Endpoint }}
             - name: MOYAI_S3_ENDPOINT
               value: {{ .Values.storage.s3Endpoint | quote }}
+            {{- end }}
+            - name: MOYAI_AUTH_MODE
+              value: {{ .Values.auth.mode | quote }}
+            {{- if .Values.auth.proxy.existingSecret }}
+            - name: MOYAI_AUTH_PROXY_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.auth.proxy.existingSecret | quote }}
+                  key: {{ .Values.auth.proxy.secretKey | quote }}
             {{- end }}
             {{- if .Values.auth.oidcIssuer }}
             - name: MOYAI_OIDC_ISSUER

@@ -5,6 +5,7 @@ import { createInterface } from "node:readline"
 import { randomUUID } from "node:crypto"
 import { PROTOCOL_VERSION, AGENT_METHODS, CLIENT_METHODS } from "@agentclientprotocol/sdk"
 import type { RunnerStreamEvent, RunnerTurnRequest } from "@moyai/shared"
+import { withGitHubCredentials } from "./github-credentials.js"
 
 const ALLOWED_HARNESS_COMMANDS = new Set([
   "claude-code-acp",
@@ -72,7 +73,7 @@ export class AcpBridge {
     signal: AbortSignal,
     emit: (event: RunnerStreamEvent) => void,
   ): Promise<void> {
-    const env: NodeJS.ProcessEnv = {
+    const env = withGitHubCredentials({
       ...process.env,
       ...req.env,
       OPENAI_BASE_URL: req.gatewayBaseUrl,
@@ -83,7 +84,7 @@ export class AcpBridge {
       MOYAI_RUN_ID: req.runId,
       MOYAI_MODEL_ID: req.modelId,
       ...(req.attribution.traceparent ? { TRACEPARENT: req.attribution.traceparent } : {}),
-    }
+    }, req.env)
 
     if (!ALLOWED_HARNESS_COMMANDS.has(req.harness.command)) {
       throw new Error(`Harness command '${req.harness.command}' is not in the certified allowlist`)

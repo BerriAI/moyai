@@ -17,6 +17,7 @@ import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { moyaiMetrics, withSpan } from "../telemetry.js"
 import type { SandboxProvider } from "./opensandbox.js"
 import type { CheckpointStorage } from "./storage.js"
+import { GitHubAccess } from "../github.js"
 
 export class SessionOrchestrator {
   private readonly bus = new EventEmitter()
@@ -34,6 +35,7 @@ export class SessionOrchestrator {
     private readonly sandboxes: SandboxProvider,
     private readonly storage: CheckpointStorage,
     private readonly gateway: LiteLLMGateway,
+    private readonly github: GitHubAccess = new GitHubAccess(config),
   ) {
     this.bus.setMaxListeners(500)
   }
@@ -188,6 +190,7 @@ export class SessionOrchestrator {
         await this.store.updateRun(run.id, { traceId, status: "running" })
         const startedAt = Date.now()
         let firstTokenRecorded = false
+        let repositoryToken = ""
 
         try {
           let session = await this.store.getSession(sessionId)
@@ -248,6 +251,8 @@ export class SessionOrchestrator {
           })
 
           const handoff = await this.buildHarnessHandoff(session, run)
+          const repositories = await this.github.workspaceContext()
+          repositoryToken = repositories.env.GH_TOKEN ?? ""
 
           const res = await fetch(`${session.sandboxEndpoint}/turns`, {
             method: "POST",
@@ -256,7 +261,7 @@ export class SessionOrchestrator {
               sessionId,
               runId: run.id,
               writerEpoch: session.writerEpoch,
-              prompt: handoff.prompt,
+              prompt: [repositories.promptPrefix, handoff.prompt].filter(Boolean).join("\n\n"),
               harness,
               modelId: run.modelId,
               nativeSessionId: session.nativeSessionId,
@@ -264,8 +269,8 @@ export class SessionOrchestrator {
               gatewayApiKey: this.gateway.apiKey,
               attribution,
               restoreUrl,
-              workspaceFiles: handoff.workspaceFiles,
-              env: blueprint.env,
+              workspaceFiles: { ...handoff.workspaceFiles, ...repositories.workspaceFiles },
+              env: { ...blueprint.env, ...repositories.env },
             }),
           })
 
@@ -286,7 +291,8 @@ export class SessionOrchestrator {
             buffer = lines.pop() ?? ""
             for (const line of lines) {
               if (!line.trim()) continue
-              const ev = JSON.parse(line) as RunnerStreamEvent
+              // Redact accidental complete-token echoes before persisting events.
+              const ev = JSON.parse(redactRepositoryToken(line, repositoryToken)) as RunnerStreamEvent
               if (ev.type === "native_session") {
                 await this.store.updateSession(sessionId, {
                   nativeSessionId: ev.nativeSessionId,
@@ -351,7 +357,7 @@ export class SessionOrchestrator {
           })
           await this.store.updateSession(sessionId, { status: "idle" })
         } catch (err) {
-          const message = err instanceof Error ? err.message : String(err)
+          const message = redactRepositoryToken(err instanceof Error ? err.message : String(err), repositoryToken)
           moyaiMetrics.runFailures.add(1, { harness: run.harnessId })
           await this.store.updateRun(run.id, {
             status: "failed",
@@ -646,4 +652,8 @@ export class SessionOrchestrator {
     }
     return released
   }
+}
+
+function redactRepositoryToken(value: string, token: string): string {
+  return token ? value.replaceAll(token, "[REDACTED]") : value
 }

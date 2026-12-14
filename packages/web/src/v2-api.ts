@@ -5,11 +5,15 @@ import type {
   Bot,
   Connection,
   GatewayMcpServer,
+  GitHubRepository,
+  GitHubStatus,
   HarnessEntry,
   Run,
   Session,
   SessionEvent,
 } from "@moyai/shared"
+
+export type { GitHubRepository, GitHubStatus } from "@moyai/shared"
 
 export interface ModelItem {
   id: string
@@ -22,6 +26,17 @@ export interface PoolStatus {
   warmAvailable: number
   boundActive: number
   totalCapacity: number
+}
+
+export interface TriggerStatus {
+  verificationRequired: boolean
+  triggers: Array<{
+    provider: "slack" | "webhook"
+    configured: boolean
+    verification: "slack-signature" | "bearer-token"
+    endpoint: string
+    accepting: boolean
+  }>
 }
 
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
@@ -40,6 +55,8 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  githubStatus: () => req<GitHubStatus>("/api/github/status"),
+  githubRepositories: () => req<{ repositories: GitHubRepository[]; organization: string }>("/api/github/repositories"),
   health: () => req<{ status: string; version: string; runtimeProfile: string }>("/api/health"),
   harnesses: () => req<{ harnesses: HarnessEntry[] }>("/api/harnesses"),
   blueprints: () => req<{ blueprints: Blueprint[] }>("/api/blueprints"),
@@ -85,19 +102,24 @@ export const api = {
   listBots: () => req<{ bots: Bot[] }>("/api/bots"),
   createBot: (body: Partial<Bot> & { name: string }) =>
     req<{ bot: Bot }>("/api/bots", { method: "POST", body: JSON.stringify(body) }),
+  updateBot: (id: string, body: Partial<Bot>) =>
+    req<{ bot: Bot }>(`/api/bots/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
   delegateBot: (botId: string, prompt: string) =>
     req<{ session: Session; run: Run }>(`/api/bots/${botId}/delegate`, {
       method: "POST",
       body: JSON.stringify({ prompt }),
     }),
 
-  listAutomations: () => req<{ automations: Automation[] }>("/api/automations"),
+  listAutomations: () => req<{ automations: Automation[]; schedulerTimezone?: string; nextRuns?: Record<string, string | null> }>("/api/automations"),
   createAutomation: (body: Partial<Automation> & { name: string; prompt: string }) =>
     req<{ automation: Automation }>("/api/automations", { method: "POST", body: JSON.stringify(body) }),
+  updateAutomation: (id: string, body: Partial<Automation>) =>
+    req<{ automation: Automation }>(`/api/automations/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
   runAutomation: (id: string) =>
     req<{ ok: boolean; sessionId: string | null }>(`/api/automations/${id}/run`, { method: "POST" }),
 
   listGatewayMcps: () => req<{ mcps: GatewayMcpServer[]; gatewayBaseUrl: string }>("/api/integrations/mcps"),
+  triggerStatus: () => req<TriggerStatus>("/api/integrations/triggers/status"),
   listConnections: () => req<{ connections: Connection[] }>("/api/connections"),
   createConnection: (body: { provider: Connection["provider"]; displayName: string; scope?: Connection["scope"] }) =>
     req<{ connection: Connection }>("/api/connections", { method: "POST", body: JSON.stringify(body) }),

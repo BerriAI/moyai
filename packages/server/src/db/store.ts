@@ -303,6 +303,8 @@ export class PostgresStore implements Store {
         set: {
           name: b.name,
           description: b.description,
+          avatarIcon: b.avatarIcon,
+          avatarColor: b.avatarColor,
           harnessId: b.harnessId,
           blueprintId: b.blueprintId,
           modelId: b.modelId,

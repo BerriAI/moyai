@@ -84,9 +84,11 @@ export class LiteLLMGateway {
           ? raw
           : Array.isArray((raw as { data?: unknown[] })?.data)
             ? (raw as { data: unknown[] }).data
-            : []
-        return items
+            : null
+        if (!items) continue
+        const servers = items
           .map((item) => {
+            if (!item || typeof item !== "object" || Array.isArray(item)) return null
             const rec = item as Record<string, unknown>
             const id = String(rec.server_id ?? rec.id ?? rec.alias ?? rec.server_name ?? "")
             const name = String(rec.alias ?? rec.server_name ?? rec.name ?? id)
@@ -100,11 +102,13 @@ export class LiteLLMGateway {
             } satisfies GatewayMcpServer
           })
           .filter((x): x is GatewayMcpServer => x !== null)
+        if (items.length > 0 && servers.length === 0) continue
+        return servers
       } catch {
-        // try next path or return empty list
+        // Try the alternate endpoint without exposing gateway response details.
       }
     }
-    return []
+    throw new Error("AI gateway MCP registry unavailable")
   }
 
   private fallbackModels(): ModelEntry[] {

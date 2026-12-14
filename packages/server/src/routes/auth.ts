@@ -22,6 +22,9 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig): voi
   })
 
   app.post("/api/auth/login", async (request, reply) => {
+    if (config.authMode !== "dev") {
+      return reply.status(403).send({ error: "Development login is disabled. Sign in through your organization's access provider." })
+    }
     const body = (request.body ?? {}) as { email?: string; name?: string }
     const email = body.email?.trim() || "dev@moyai.local"
     const user = {

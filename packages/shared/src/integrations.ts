@@ -12,6 +12,34 @@ export const GatewayMcpServerSchema = z.object({
 })
 export type GatewayMcpServer = z.infer<typeof GatewayMcpServerSchema>
 
+export const GitHubRepositorySchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  fullName: z.string(),
+  description: z.string(),
+  htmlUrl: z.string().url(),
+  cloneUrl: z.string().url(),
+  defaultBranch: z.string(),
+  private: z.boolean(),
+  archived: z.boolean(),
+})
+export type GitHubRepository = z.infer<typeof GitHubRepositorySchema>
+
+export const GitHubStatusSchema = z.object({
+  configured: z.boolean(),
+  organization: z.string().nullable(),
+  installed: z.boolean(),
+  suspended: z.boolean(),
+  installUrl: z.string().url().nullable(),
+  manageUrl: z.string().url().nullable(),
+  repositorySelection: z.enum(["all", "selected"]).nullable(),
+  permissions: z.object({
+    contents: z.enum(["none", "read", "write"]),
+    pullRequests: z.enum(["none", "read", "write"]),
+  }).nullable(),
+})
+export type GitHubStatus = z.infer<typeof GitHubStatusSchema>
+
 export const CredentialScopeSchema = z.enum(["org", "user", "session"])
 export type CredentialScope = z.infer<typeof CredentialScopeSchema>
 
@@ -30,8 +58,10 @@ export type Connection = z.infer<typeof ConnectionSchema>
 
 export const BotSchema = z.object({
   id: z.string(),
-  name: z.string(),
+  name: z.string().trim().min(1, "Enter a bot name."),
   description: z.string().default(""),
+  avatarIcon: z.enum(["bot", "code", "terminal", "shield", "sparkles", "workflow"]).default("bot"),
+  avatarColor: z.enum(["violet", "blue", "teal", "amber", "rose", "slate"]).default("violet"),
   ownerId: z.string(),
   harnessId: z.string().default("claude-code"),
   blueprintId: z.string().default("portable-default"),

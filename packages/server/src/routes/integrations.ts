@@ -1,11 +1,35 @@
-import { randomUUID } from "node:crypto"
-import type { FastifyInstance } from "fastify"
+import { createHmac, randomUUID, timingSafeEqual } from "node:crypto"
+import type { FastifyInstance, FastifyRequest } from "fastify"
 import { ConnectionSchema, IntegrationProviderSchema } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import type { AutomationScheduler } from "./automations.js"
 import { getRequestUser } from "../auth/auth.js"
+
+function hookVerificationRequired(config: AppConfig): boolean {
+  return config.authMode !== "dev" || [config.githubOrganization, config.githubAppId, config.githubAppSlug, config.githubAppPrivateKey].some(Boolean)
+}
+
+function equalSecret(actual: string, expected: string): boolean {
+  const actualBytes = Buffer.from(actual)
+  const expectedBytes = Buffer.from(expected)
+  return actualBytes.length === expectedBytes.length && timingSafeEqual(actualBytes, expectedBytes)
+}
+
+function verifySlackRequest(request: FastifyRequest, rawBody: Buffer | undefined, secret: string): boolean {
+  const timestamp = request.headers["x-slack-request-timestamp"]
+  const signature = request.headers["x-slack-signature"]
+  if (!rawBody || typeof timestamp !== "string" || !/^\d+$/.test(timestamp) || typeof signature !== "string" || !/^v0=[a-f0-9]{64}$/.test(signature)) return false
+  const seconds = Number(timestamp)
+  if (!Number.isSafeInteger(seconds) || Math.abs(Date.now() / 1000 - seconds) > 300) return false
+  const expected = `v0=${createHmac("sha256", secret).update(`v0:${timestamp}:`).update(rawBody).digest("hex")}`
+  return equalSecret(signature, expected)
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+}
 
 export function registerIntegrationRoutes(
   app: FastifyInstance,
@@ -18,8 +42,32 @@ export function registerIntegrationRoutes(
   app.get("/api/integrations/mcps", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
-    const mcps = await gateway.listMcpServers()
-    return { mcps, gatewayBaseUrl: gateway.baseUrl }
+    try {
+      const mcps = await gateway.listMcpServers()
+      return { mcps, gatewayBaseUrl: gateway.baseUrl }
+    } catch {
+      return reply.status(502).send({
+        error: "Could not load MCP servers from the AI gateway. Check its URL, availability, and MCP access permissions, then retry.",
+      })
+    }
+  })
+
+  app.get("/api/integrations/triggers/status", async (request, reply) => {
+    if (!getRequestUser(request, config)) return reply.status(401).send({ error: "Not authenticated" })
+    const verificationRequired = hookVerificationRequired(config)
+    return {
+      verificationRequired,
+      triggers: (["slack", "webhook"] as const).map((provider) => {
+        const configured = Boolean(provider === "slack" ? config.slackSigningSecret : config.webhookSecret)
+        return {
+          provider,
+          configured,
+          verification: provider === "slack" ? "slack-signature" : "bearer-token",
+          endpoint: `${config.publicUrl.replace(/\/+$/, "")}/hooks/${provider}`,
+          accepting: configured || !verificationRequired,
+        }
+      }),
+    }
   })
 
   // 2. Trigger hook connections (Slack mention + Webhook)
@@ -62,58 +110,78 @@ export function registerIntegrationRoutes(
    * - POST /hooks/slack   (Slack URL verification + app_mention events)
    * - POST /hooks/webhook (generic webhook trigger)
    */
-  app.post("/hooks/:provider", async (request, reply) => {
-    const { provider } = request.params as { provider: string }
-    const parsedProvider = IntegrationProviderSchema.safeParse(provider)
-    if (!parsedProvider.success) {
-      return reply
-        .status(400)
-        .send({ error: `Unsupported hook '${provider}'. Supported hooks: slack, webhook` })
-    }
+  // Keep raw-body parsing local to hooks; all other API routes retain Fastify's parser.
+  app.register(async (hooks) => {
+    const rawBodies = new WeakMap<FastifyRequest, Buffer>()
+    const parseJson = hooks.getDefaultJsonParser("error", "error")
+    hooks.removeContentTypeParser("application/json")
+    hooks.addContentTypeParser<Buffer>("application/json", { parseAs: "buffer" }, (request, body, done) => {
+      rawBodies.set(request, body)
+      parseJson(request, body.toString("utf8"), done)
+    })
 
-    const body = (request.body ?? {}) as Record<string, unknown>
-
-    // Slack Events API URL verification handshake
-    if (parsedProvider.data === "slack" && body.type === "url_verification" && body.challenge) {
-      return reply.status(200).send({ challenge: body.challenge })
-    }
-
-    // For Slack, only trigger on app_mention events when an event envelope is present
-    if (
-      parsedProvider.data === "slack" &&
-      body.event &&
-      typeof body.event === "object" &&
-      (body.event as Record<string, unknown>).type &&
-      (body.event as Record<string, unknown>).type !== "app_mention"
-    ) {
-      return reply.status(200).send({ ok: true, ignored: true })
-    }
-
-    const deliveryId = String(
-      request.headers["x-webhook-id"] ??
-        request.headers["x-delivery-id"] ??
-        request.headers["x-slack-request-id"] ??
-        body.event_id ??
-        randomUUID(),
-    )
-
-    const isNew = await store.recordWebhookDelivery(deliveryId, parsedProvider.data)
-    if (!isNew) {
-      return reply.status(200).send({ ok: true, deduplicated: true, deliveryId })
-    }
-
-    const automations = await store.listAutomations()
-    const triggered: string[] = []
-    for (const auto of automations) {
-      if (
-        auto.enabled &&
-        auto.triggerType === "webhook" &&
-        auto.webhookProvider === parsedProvider.data
-      ) {
-        const sessionId = await scheduler.trigger(auto, JSON.stringify(body))
-        if (sessionId) triggered.push(sessionId)
+    hooks.post("/hooks/:provider", async (request, reply) => {
+      const { provider } = request.params as { provider: string }
+      const parsedProvider = IntegrationProviderSchema.safeParse(provider)
+      if (!parsedProvider.success) {
+        return reply
+          .status(400)
+          .send({ error: `Unsupported hook '${provider}'. Supported hooks: slack, webhook` })
       }
-    }
-    return { ok: true, deduplicated: false, deliveryId, triggeredSessions: triggered }
+
+      const secret = parsedProvider.data === "slack" ? config.slackSigningSecret : config.webhookSecret
+      if (!secret && hookVerificationRequired(config)) {
+        return reply.status(503).send({ error: "This trigger's request verification is not configured." })
+      }
+      if (secret) {
+        const authorized = parsedProvider.data === "slack"
+          ? verifySlackRequest(request, rawBodies.get(request), secret)
+          : typeof request.headers.authorization === "string" && equalSecret(request.headers.authorization, `Bearer ${secret}`)
+        if (!authorized) return reply.status(401).send({ error: "Invalid trigger credentials or signature." })
+      }
+
+      if (!isRecord(request.body)) return reply.status(400).send({ error: "Expected a JSON object." })
+      const body = request.body
+
+      // Slack signs URL verification requests, too.
+      if (parsedProvider.data === "slack" && body.type === "url_verification") {
+        if (typeof body.challenge !== "string" || !body.challenge) return reply.status(400).send({ error: "Invalid Slack verification challenge." })
+        return reply.status(200).send({ challenge: body.challenge })
+      }
+
+      // Only a complete Events API app_mention envelope can start an automation.
+      if (
+        parsedProvider.data === "slack" &&
+        (body.type !== "event_callback" || !isRecord(body.event) || body.event.type !== "app_mention" || typeof body.event_id !== "string" || !body.event_id)
+      ) {
+        return reply.status(200).send({ ok: true, ignored: true })
+      }
+
+      // Slack's event ID is signed inside the body; unsigned headers must not bypass deduplication.
+      const deliveryId = parsedProvider.data === "slack" ? String(body.event_id) : String(
+        request.headers["x-webhook-id"] ??
+          request.headers["x-delivery-id"] ??
+          randomUUID(),
+      )
+
+      const isNew = await store.recordWebhookDelivery(deliveryId, parsedProvider.data)
+      if (!isNew) {
+        return reply.status(200).send({ ok: true, deduplicated: true, deliveryId })
+      }
+
+      const automations = await store.listAutomations()
+      const triggered: string[] = []
+      for (const auto of automations) {
+        if (
+          auto.enabled &&
+          auto.triggerType === "webhook" &&
+          auto.webhookProvider === parsedProvider.data
+        ) {
+          const sessionId = await scheduler.trigger(auto, JSON.stringify(body))
+          if (sessionId) triggered.push(sessionId)
+        }
+      }
+      return { ok: true, deduplicated: false, deliveryId, triggeredSessions: triggered }
+    })
   })
 }

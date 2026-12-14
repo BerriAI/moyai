@@ -7,6 +7,28 @@ import type { Store } from "../db/store.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { getRequestUser } from "../auth/auth.js"
 
+const EditableAutomationSchema = AutomationSchema.pick({
+  name: true, botId: true, triggerType: true, cronExpression: true, webhookProvider: true,
+  prompt: true, harnessId: true, blueprintId: true, maxConcurrency: true, enabled: true,
+}).partial()
+
+function validateSchedule(auto: Automation): string | null {
+  if (!auto.name.trim()) return "Give this automation a name."
+  if (!auto.prompt.trim()) return "Add instructions for each run."
+  if (auto.triggerType === "webhook") {
+    return auto.webhookProvider ? null : "Choose a trigger: Slack mention or webhook."
+  }
+  if (!auto.cronExpression?.trim()) return "Choose when this automation should run."
+  try {
+    const check = new Cron(auto.cronExpression, { paused: true })
+    const next = check.nextRun()
+    check.stop()
+    return next ? null : "This schedule has no future runs."
+  } catch {
+    return "Enter a valid cron expression, for example 0 9 * * 1-5."
+  }
+}
+
 export class AutomationScheduler {
   private jobs = new Map<string, Cron>()
   private running = new Map<string, number>()
@@ -28,11 +50,16 @@ export class AutomationScheduler {
 
   schedule(auto: Automation): void {
     this.jobs.get(auto.id)?.stop()
-    if (!auto.enabled || !auto.cronExpression) return
-    const job = new Cron(auto.cronExpression, () => {
-      void this.trigger(auto)
-    })
+    this.jobs.delete(auto.id)
+    if (!auto.enabled || auto.triggerType !== "cron" || !auto.cronExpression) return
+    const job = new Cron(auto.cronExpression, {
+      catch: (error) => console.error(`Automation ${auto.id} could not start:`, error),
+    }, async () => { await this.trigger(auto) })
     this.jobs.set(auto.id, job)
+  }
+
+  nextRun(id: string): string | null {
+    return this.jobs.get(id)?.nextRun()?.toISOString() ?? null
   }
 
   async trigger(auto: Automation, extraContext?: string): Promise<string | null> {
@@ -40,24 +67,34 @@ export class AutomationScheduler {
     if (active >= auto.maxConcurrency) return null
     this.running.set(auto.id, active + 1)
     try {
+      const bot = auto.botId ? await this.store.getBot(auto.botId) : null
+      if (auto.botId && (!bot || !bot.enabled)) {
+        throw new Error("The selected bot is unavailable. Edit this automation to choose another bot.")
+      }
       const session = await this.orchestrator.createSession({
         userId: auto.ownerId,
         title: `[Auto] ${auto.name}`,
-        harnessId: auto.harnessId,
-        blueprintId: auto.blueprintId,
+        harnessId: bot?.harnessId ?? auto.harnessId,
+        blueprintId: bot?.blueprintId ?? auto.blueprintId,
+        ...(bot ? { modelId: bot.modelId } : {}),
         botId: auto.botId,
       })
-      const prompt = extraContext ? `${auto.prompt}\n\nEvent:\n${extraContext}` : auto.prompt
+      const instructions = bot?.systemPrompt ? `${bot.systemPrompt}\n\n${auto.prompt}` : auto.prompt
+      const prompt = extraContext ? `${instructions}\n\nEvent:\n${extraContext}` : instructions
       await this.orchestrator.startTurn({
         sessionId: session.id,
         prompt,
         userId: auto.ownerId,
       })
-      await this.store.upsertAutomation({
-        ...auto,
-        lastRunAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-      })
+      // A run may finish starting after the user edits, pauses, or deletes its schedule.
+      const current = await this.store.getAutomation(auto.id)
+      if (current) {
+        await this.store.upsertAutomation({
+          ...current,
+          lastRunAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        })
+      }
       return session.id
     } finally {
       this.running.set(auto.id, Math.max(0, (this.running.get(auto.id) ?? 1) - 1))
@@ -79,7 +116,12 @@ export function registerAutomationRoutes(
   app.get("/api/automations", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
-    return { automations: await store.listAutomations() }
+    const automations = await store.listAutomations()
+    return {
+      automations,
+      schedulerTimezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+      nextRuns: Object.fromEntries(automations.map((auto) => [auto.id, scheduler.nextRun(auto.id)])),
+    }
   })
 
   app.post("/api/automations", async (request, reply) => {
@@ -87,8 +129,8 @@ export function registerAutomationRoutes(
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const now = new Date().toISOString()
     const body = (request.body ?? {}) as Record<string, unknown>
-    const auto = AutomationSchema.parse({
-      id: body.id ?? `auto-${randomUUID()}`,
+    const parsed = AutomationSchema.safeParse({
+      id: `auto-${randomUUID()}`,
       name: body.name,
       ownerId: user.id,
       botId: body.botId ?? null,
@@ -104,9 +146,35 @@ export function registerAutomationRoutes(
       createdAt: now,
       updatedAt: now,
     })
+    if (!parsed.success) return reply.status(400).send({ error: "Check the automation name, instructions, and trigger settings." })
+    const auto = parsed.data
+    const error = validateSchedule(auto)
+    if (error) return reply.status(400).send({ error })
+    if (auto.enabled && auto.botId && !(await store.getBot(auto.botId))?.enabled) {
+      return reply.status(400).send({ error: "Choose an available bot." })
+    }
     await store.upsertAutomation(auto)
     if (auto.triggerType === "cron") scheduler.schedule(auto)
     return reply.status(201).send({ automation: auto })
+  })
+
+  app.patch("/api/automations/:id", async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    const { id } = request.params as { id: string }
+    const current = await store.getAutomation(id)
+    if (!current) return reply.status(404).send({ error: "Automation not found" })
+    const parsed = EditableAutomationSchema.safeParse(request.body ?? {})
+    if (!parsed.success) return reply.status(400).send({ error: "Check the automation name, instructions, and trigger settings." })
+    const auto = { ...current, ...parsed.data, updatedAt: new Date().toISOString() }
+    const error = validateSchedule(auto)
+    if (error) return reply.status(400).send({ error })
+    if (auto.enabled && auto.botId && !(await store.getBot(auto.botId))?.enabled) {
+      return reply.status(400).send({ error: "Choose an available bot." })
+    }
+    await store.upsertAutomation(auto)
+    scheduler.schedule(auto)
+    return { automation: auto }
   })
 
   app.post("/api/automations/:id/run", async (request, reply) => {
@@ -115,6 +183,9 @@ export function registerAutomationRoutes(
     const { id } = request.params as { id: string }
     const auto = await store.getAutomation(id)
     if (!auto) return reply.status(404).send({ error: "Automation not found" })
+    if (auto.botId && !(await store.getBot(auto.botId))?.enabled) {
+      return reply.status(400).send({ error: "The selected bot is unavailable. Edit this automation to choose another bot." })
+    }
     const sessionId = await scheduler.trigger(auto)
     return { ok: Boolean(sessionId), sessionId }
   })

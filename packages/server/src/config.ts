@@ -23,14 +23,25 @@ const ConfigSchema = z.object({
   litellmApiKey: z.string().default(""),
   defaultModel: z.string().default("gpt-6.2-sol"),
 
+  // One organization authorizes repository access for this deployment.
+  githubOrganization: z.string().optional(),
+  githubAppId: z.string().optional(),
+  githubAppSlug: z.string().optional(),
+  githubAppPrivateKey: z.string().optional(),
+
+  // Inbound automation verification (required outside isolated dev deployments).
+  slackSigningSecret: z.string().min(1).optional(),
+  webhookSecret: z.string().min(1).optional(),
+
   // Durable object storage (S3-compatible)
   s3Bucket: z.string().optional(),
   s3Region: z.string().default("us-west-1"),
   s3Endpoint: z.string().optional(),
   localCheckpointDir: z.string().default("/tmp/moyai-checkpoints"),
 
-  // Auth (OIDC default, dev/local for self-hosted quickstart)
-  authMode: z.enum(["oidc", "local", "dev"]).default("dev"),
+  // Proxy mode verifies a shared secret from the deployment's identity-aware access proxy.
+  authMode: z.enum(["proxy", "oidc", "local", "dev"]).default("dev"),
+  authProxySecret: z.string().min(32).optional(),
   oidcIssuer: z.string().optional(),
   oidcClientId: z.string().optional(),
   oidcClientSecret: z.string().optional(),
@@ -63,11 +74,18 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     litellmApiBase: env.LITELLM_API_BASE,
     litellmApiKey: env.LITELLM_API_KEY,
     defaultModel: env.MOYAI_DEFAULT_MODEL,
+    githubOrganization: env.GITHUB_ORGANIZATION,
+    githubAppId: env.GITHUB_APP_ID,
+    githubAppSlug: env.GITHUB_APP_SLUG,
+    githubAppPrivateKey: env.GITHUB_APP_PRIVATE_KEY,
+    slackSigningSecret: env.SLACK_SIGNING_SECRET || undefined,
+    webhookSecret: env.MOYAI_WEBHOOK_SECRET || undefined,
     s3Bucket: env.MOYAI_S3_BUCKET,
     s3Region: env.AWS_REGION ?? env.MOYAI_S3_REGION,
     s3Endpoint: env.MOYAI_S3_ENDPOINT,
     localCheckpointDir: env.MOYAI_LOCAL_CHECKPOINT_DIR,
     authMode: env.MOYAI_AUTH_MODE,
+    authProxySecret: env.MOYAI_AUTH_PROXY_SECRET,
     oidcIssuer: env.MOYAI_OIDC_ISSUER,
     oidcClientId: env.MOYAI_OIDC_CLIENT_ID,
     oidcClientSecret: env.MOYAI_OIDC_CLIENT_SECRET,

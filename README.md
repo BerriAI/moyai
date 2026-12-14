@@ -48,3 +48,7 @@ Deploy to Kubernetes with Helm:
 ```bash
 helm upgrade --install moyai charts/moyai --namespace moyai --create-namespace
 ```
+
+## GitHub organization access
+
+An organization owner can grant Moyai access to selected GitHub repositories through a GitHub App. Agents discover the approved repositories automatically. See [GitHub organization setup](docs/github-access.md) for permissions, deployment configuration, and verification.

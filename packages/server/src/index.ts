@@ -11,6 +11,7 @@ import { loadConfig, type AppConfig } from "./config.js"
 import { initTelemetry, shutdownTelemetry } from "./telemetry.js"
 import { MemoryStore, PostgresStore, type Store } from "./db/store.js"
 import { createCheckpointStorage, type CheckpointStorage } from "./runtime/storage.js"
+import { verifyCheckpointSignature } from "./runtime/checkpoint-auth.js"
 import { createSandboxProvider, type SandboxProvider } from "./runtime/opensandbox.js"
 import { SessionOrchestrator } from "./runtime/lifecycle.js"
 import { LiteLLMGateway } from "./gateway/litellm.js"
@@ -20,12 +21,16 @@ import { registerCatalogRoutes } from "./routes/catalog.js"
 import { registerBotRoutes } from "./routes/bots.js"
 import { AutomationScheduler, registerAutomationRoutes } from "./routes/automations.js"
 import { registerIntegrationRoutes } from "./routes/integrations.js"
+import { GitHubAccess } from "./github.js"
+import { registerGitHubRoutes } from "./routes/github.js"
+import { applicationOrigin, registerProxyApiAuthentication, registerProxyOriginProtection, validateDeploymentAuth } from "./auth/auth.js"
 
 export interface ServerDeps {
   config?: AppConfig
   store?: Store
   sandboxes?: SandboxProvider
   storage?: CheckpointStorage
+  github?: GitHubAccess
 }
 
 export interface MoyaiServer {
@@ -40,6 +45,7 @@ export interface MoyaiServer {
 
 export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> {
   const config = deps.config ?? loadConfig()
+  validateDeploymentAuth(config)
   initTelemetry(config)
 
   const store =
@@ -49,12 +55,15 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   const storage = deps.storage ?? createCheckpointStorage(config)
   const sandboxes = deps.sandboxes ?? createSandboxProvider(config)
   const gateway = new LiteLLMGateway(config)
-  const orchestrator = new SessionOrchestrator(config, store, sandboxes, storage, gateway)
+  const github = deps.github ?? new GitHubAccess(config)
+  const orchestrator = new SessionOrchestrator(config, store, sandboxes, storage, gateway, github)
   const scheduler = new AutomationScheduler(store, orchestrator)
 
   const app = Fastify({ logger: false })
   await app.register(fastifyCookie)
-  await app.register(fastifyCors, { origin: true, credentials: true })
+  await app.register(fastifyCors, { origin: config.authMode === "proxy" ? applicationOrigin(config) : true, credentials: true })
+  registerProxyOriginProtection(app, config)
+  registerProxyApiAuthentication(app, config)
 
   app.setErrorHandler((err, _req, reply) => {
     if (err instanceof ZodError) {
@@ -71,12 +80,13 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerBotRoutes(app, config, store, orchestrator)
   registerAutomationRoutes(app, config, store, scheduler)
   registerIntegrationRoutes(app, config, store, scheduler, gateway)
+  registerGitHubRoutes(app, config, github)
 
   // Internal checkpoint blob relay for remote sandbox Pods when S3 is not configured
   const checkpointRoot = resolve(config.localCheckpointDir)
   const safeCheckpointPath = (rawKey: string): string => {
-    const decoded = decodeURIComponent(rawKey)
-    const full = resolve(checkpointRoot, decoded)
+    // Fastify has already decoded the route parameter once.
+    const full = resolve(checkpointRoot, rawKey)
     if (!full.startsWith(checkpointRoot + sep)) {
       throw Object.assign(new Error("Invalid checkpoint key"), { statusCode: 400 })
     }
@@ -88,6 +98,9 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     (_req, body, done) => done(null, body),
   )
   app.put<{ Params: { key: string } }>("/api/internal/checkpoints/:key", async (req, reply) => {
+    if (config.authMode === "proxy" && !verifyCheckpointSignature(req.params.key, req.method, req.query, config.authProxySecret)) {
+      return reply.status(401).send({ error: "A valid, unexpired checkpoint transfer signature is required." })
+    }
     const full = safeCheckpointPath(req.params.key)
     await mkdir(dirname(full), { recursive: true })
     const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.from(String(req.body ?? ""))
@@ -95,6 +108,9 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     return reply.status(200).send({ ok: true, bytes: buf.length })
   })
   app.get<{ Params: { key: string } }>("/api/internal/checkpoints/:key", async (req, reply) => {
+    if (config.authMode === "proxy" && !verifyCheckpointSignature(req.params.key, req.method, req.query, config.authProxySecret)) {
+      return reply.status(401).send({ error: "A valid, unexpired checkpoint transfer signature is required." })
+    }
     const full = safeCheckpointPath(req.params.key)
     if (!existsSync(full)) return reply.status(404).send({ error: "Checkpoint not found" })
     const buf = await readFile(full)
