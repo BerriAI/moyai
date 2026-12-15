@@ -15,7 +15,8 @@ import type { AppConfig } from "../config.js"
 import { PostgresStore, type SessionCommand, type Store } from "../db/store.js"
 import { SignInRequired } from "../gateway/login.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
-import { moyaiMetrics, withSpan } from "../telemetry.js"
+import { context, SpanKind } from "@opentelemetry/api"
+import { currentTracestate, injectTraceHeaders, moyaiMetrics, withSpan } from "../telemetry.js"
 import { leaseSeconds, type RunnerEndpoint, type SandboxProvider } from "./opensandbox.js"
 import type { CheckpointStorage } from "./storage.js"
 import { GitHubAccess } from "../github.js"
@@ -187,27 +188,39 @@ export class SessionOrchestrator {
   }
 
   async createSession(params: NewSession): Promise<Session> {
-    const { conversation } = params
-    const login = this.gateway.login
-    const account = await login?.account(params.userId, conversation?.loginRevision)
-    let session = this.newSession({ ...params, teamId: account ? account.user.teamId : params.teamId })
-    if (!conversation) return this.store.createSession(session)
+    return withSpan(
+      "moyai.session.create",
+      {
+        "moyai.user_id": params.userId,
+        "moyai.harness_id": params.harnessId ?? "claude-code",
+        "moyai.blueprint_id": params.blueprintId ?? "portable-default",
+      },
+      async (span) => {
+        const { conversation } = params
+        const login = this.gateway.login
+        const account = await login?.account(params.userId, conversation?.loginRevision)
+        let session = this.newSession({ ...params, teamId: account ? account.user.teamId : params.teamId })
+        span.setAttribute("moyai.session_id", session.id)
+        if (!conversation) return this.store.createSession(session)
 
-    // Commit the session and its encrypted conversation mapping under one lock.
-    const { key } = conversation
-    await this.store.updateGatewayGrant(key, async (raw, tx) => {
-      const saved = this.box.open<{ id: string }>(key, raw)
-      const existing = saved && await tx.getSession(saved.id)
-      if (existing) {
-        if (existing.userId !== session.userId || existing.teamId !== session.teamId) throw new SignInRequired()
-        session = existing
-        return raw
-      }
-      const reference = this.box.seal(key, { id: session.id })
-      await tx.createSession(session)
-      return reference
-    })
-    return session
+        // Commit the session and its encrypted conversation mapping under one lock.
+        const { key } = conversation
+        await this.store.updateGatewayGrant(key, async (raw, tx) => {
+          const saved = this.box.open<{ id: string }>(key, raw)
+          const existing = saved && await tx.getSession(saved.id)
+          if (existing) {
+            if (existing.userId !== session.userId || existing.teamId !== session.teamId) throw new SignInRequired()
+            session = existing
+            return raw
+          }
+          const reference = this.box.seal(key, { id: session.id })
+          await tx.createSession(session)
+          return reference
+        })
+        span.setAttribute("moyai.session_id", session.id)
+        return session
+      },
+    )
   }
 
   private newSession(params: NewSession): Session {
@@ -283,7 +296,8 @@ export class SessionOrchestrator {
     })
     if (task && !task.deduplicated && !this.durable) {
       if (notification) this.bus.emit(`session:${notification.sessionId}`, notification)
-      void this.executeRun(task.run, { userId, teamId, interactive: false })
+      const parentCtx = context.active()
+      void context.with(parentCtx, () => this.executeRun(task.run, { userId, teamId, interactive: false }))
     }
     return task
   }
@@ -337,7 +351,10 @@ export class SessionOrchestrator {
       : await enqueue(this.store, await this.store.getSession(params.sessionId))
     if (!result.deduplicated && !this.durable) {
       if (result.event) this.bus.emit(`session:${result.run.sessionId}`, result.event)
-      if (result.actor) void this.executeRun(result.run, result.actor)
+      if (result.actor) {
+        const parentCtx = context.active()
+        void context.with(parentCtx, () => this.executeRun(result.run, result.actor!))
+      }
     }
     return { run: result.run, deduplicated: result.deduplicated }
   }
@@ -455,7 +472,7 @@ export class SessionOrchestrator {
     const harness = this.getHarness(run.harnessId)
     const attribution = this.gateway.buildAttributionHeaders({
       userId, teamId: this.gateway.login ? access.teamId : teamId,
-      sessionId, runId: run.id, harnessId: harness.id, traceparent,
+      sessionId, runId: run.id, harnessId: harness.id, traceparent, tracestate: currentTracestate(),
     })
     const handoff = await this.buildHarnessHandoff(session, run)
     const repositories = await this.github.workspaceContext(session.userId)
@@ -551,9 +568,18 @@ export class SessionOrchestrator {
             })
           }
           submitted = true
-          response = await fetch(`${endpoint}/turns`, {
-            method: "POST", headers: { ...headers, "content-type": "application/json" }, redirect: "error", signal, body,
-          })
+          response = await withSpan(
+            "moyai.sandbox.turn",
+            { "moyai.session_id": sessionId, "moyai.run_id": run.id, "moyai.sandbox_id": sandboxId },
+            () => fetch(`${endpoint}/turns`, {
+              method: "POST",
+              headers: injectTraceHeaders({ ...headers, "content-type": "application/json" }),
+              redirect: "error",
+              signal,
+              body,
+            }),
+            { kind: SpanKind.CLIENT },
+          )
         }
         if (!response.ok || !response.body) {
           throw new Error(`Runner error (${response.status}): ${await response.text().catch(() => "")}`)
@@ -748,7 +774,7 @@ export class SessionOrchestrator {
       try {
         const res = await fetch(`${endpoint}/checkpoint`, {
           method: "POST", signal: AbortSignal.timeout(90_000),
-          headers: { ...headers, "content-type": "application/json" }, redirect: "error",
+          headers: injectTraceHeaders({ ...headers, "content-type": "application/json" }), redirect: "error",
           body: JSON.stringify({
             sessionId: session.id,
             writerEpoch: session.writerEpoch,

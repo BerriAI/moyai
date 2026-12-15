@@ -1,0 +1,322 @@
+import assert from "node:assert/strict"
+import { mkdtemp, rm } from "node:fs/promises"
+import { createServer } from "node:http"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { describe, it, before, after, beforeEach } from "node:test"
+import { trace } from "@opentelemetry/api"
+import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
+import { createRunnerApp } from "@moyai/runner"
+import { createServer as createMoyaiServer } from "./index.js"
+import { loadConfig } from "./config.js"
+
+describe("@moyai/server end-to-end OTel traces", () => {
+  const exporter = new InMemorySpanExporter()
+  const provider = new NodeTracerProvider({
+    spanProcessors: [new SimpleSpanProcessor(exporter)],
+  })
+
+  before(() => {
+    provider.register()
+  })
+
+  after(async () => {
+    await provider.shutdown()
+    trace.disable()
+  })
+
+  beforeEach(() => {
+    exporter.reset()
+  })
+
+  it("links one turn into a single trace across server, runner, and LiteLLM", async () => {
+    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-e2e-otel-"))
+    const cpDir = await mkdtemp(join(tmpdir(), "moyai-e2e-otel-cp-"))
+    const gatewayRequests: Array<{ url: string; traceparent?: string; tracestate?: string }> = []
+
+    const fakeGateway = createServer((req, res) => {
+      gatewayRequests.push({
+        url: req.url ?? "",
+        traceparent: typeof req.headers.traceparent === "string" ? req.headers.traceparent : undefined,
+        tracestate: typeof req.headers.tracestate === "string" ? req.headers.tracestate : undefined,
+      })
+      if (req.url === "/v1/models") {
+        res.writeHead(200, { "content-type": "application/json" })
+        res.end(JSON.stringify({ data: [{ id: "gpt-4o" }] }))
+        return
+      }
+      if (req.url === "/v1/chat/completions") {
+        res.writeHead(200, { "content-type": "text/event-stream" })
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "single trace response" } }] })}\n\n`)
+        res.write("data: [DONE]\n\n")
+        res.end()
+        return
+      }
+      res.writeHead(404).end()
+    })
+    await new Promise<void>((resolve) => fakeGateway.listen(0, "127.0.0.1", resolve))
+    const gwAddr = fakeGateway.address()
+    const gwPort = typeof gwAddr === "object" && gwAddr ? gwAddr.port : 0
+
+    // Real runner server
+    const runner = createRunnerApp({ workspaceDir })
+    const runnerUrl = await runner.listen({ host: "127.0.0.1", port: 0 })
+
+    // Real control-plane server pointed at the real runner + fake gateway
+    const config = loadConfig({
+      PORT: "0",
+      MOYAI_AUTH_MODE: "dev",
+      MOYAI_SANDBOX_ENDPOINTS: runnerUrl,
+      LITELLM_API_BASE: `http://127.0.0.1:${gwPort}/v1`,
+      LITELLM_API_KEY: "test-local-key",
+      MOYAI_LOCAL_CHECKPOINT_DIR: cpDir,
+    })
+    const { app, store, orchestrator } = await createMoyaiServer({ config })
+
+    // Register a non-ACP direct harness so the real runner calls fakeGateway directly
+    ;(orchestrator as unknown as { harnesses: Map<string, unknown> }).harnesses.set("direct-test", {
+      id: "direct-test",
+      slug: "direct-test",
+      name: "Direct Test",
+      version: "1.0.0",
+      adapterType: "native",
+      command: "false",
+      args: [],
+      nativeStatePaths: [],
+      capabilities: {
+        acpVersion: "1",
+        supportsLoadSession: false,
+        supportsResume: false,
+        supportsInterrupt: true,
+        supportsPermissions: false,
+        supportsStreaming: true,
+        supportsComputerUse: false,
+      },
+      certified: false,
+      description: "Direct gateway test harness",
+    })
+
+    const serverUrl = await app.listen({ host: "127.0.0.1", port: 0 })
+    const turnTraceId = "abcdef0123456789abcdef0123456789"
+    const turnParentId = "1234567890abcdef"
+    const incomingTraceparent = `00-${turnTraceId}-${turnParentId}-01`
+
+    try {
+      // 1. Create session
+      const createRes = await fetch(`${serverUrl}/api/sessions`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ title: "OTel E2E", harnessId: "direct-test", modelId: "gpt-4o" }),
+      })
+      assert.equal(createRes.status, 201)
+      const { session } = (await createRes.json()) as { session: { id: string } }
+
+      exporter.reset()
+      gatewayRequests.length = 0
+
+      // 2. Start turn with incoming W3C traceparent + tracestate
+      const turnRes = await fetch(`${serverUrl}/api/sessions/${session.id}/messages`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          traceparent: incomingTraceparent,
+          tracestate: "vendor=moyai",
+        },
+        body: JSON.stringify({ content: "verify single trace" }),
+      })
+      assert.equal(turnRes.status, 202)
+      const { run } = (await turnRes.json()) as { run: { id: string } }
+
+      // Wait for background run to finish
+      let finishedRun = await store.getRun(run.id)
+      const deadline = Date.now() + 5_000
+      while (finishedRun && finishedRun.status !== "completed" && finishedRun.status !== "failed" && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 30))
+        finishedRun = await store.getRun(run.id)
+      }
+      assert.equal(finishedRun?.status, "completed", `run failed: ${finishedRun?.error}`)
+      assert.equal(finishedRun?.traceId, turnTraceId)
+
+      const spans = exporter.getFinishedSpans()
+      const byName = (name: string) => spans.find((s) => s.name === name)
+
+      const httpServerSpan = byName("POST /api/sessions/:id/messages")
+      const runSpan = byName("moyai.session.run")
+      const allocSpan = byName("moyai.sandbox.allocate")
+      const sandboxTurnSpan = byName("moyai.sandbox.turn")
+      const runnerHttpSpan = byName("POST /turns")
+      const runnerTurnSpan = byName("moyai.runner.turn")
+      const runnerGatewaySpan = byName("moyai.runner.gateway_direct")
+
+      assert.ok(httpServerSpan, "missing POST /api/sessions/:id/messages span")
+      assert.ok(runSpan, "missing moyai.session.run span")
+      assert.ok(allocSpan, "missing moyai.sandbox.allocate span")
+      assert.ok(sandboxTurnSpan, "missing moyai.sandbox.turn span")
+      assert.ok(runnerHttpSpan, "missing runner POST /turns span")
+      assert.ok(runnerTurnSpan, "missing moyai.runner.turn span")
+      assert.ok(runnerGatewaySpan, "missing moyai.runner.gateway_direct span")
+
+      // Every single span across server and runner shares the exact same traceId
+      for (const s of [
+        httpServerSpan,
+        runSpan,
+        allocSpan,
+        sandboxTurnSpan,
+        runnerHttpSpan,
+        runnerTurnSpan,
+        runnerGatewaySpan,
+      ]) {
+        assert.equal(s.spanContext().traceId, turnTraceId, `span ${s.name} has wrong traceId`)
+      }
+
+      // Verify parent-child hierarchy across the network hop
+      assert.equal(httpServerSpan.parentSpanId, turnParentId)
+      assert.equal(runSpan.parentSpanId, httpServerSpan.spanContext().spanId)
+      assert.equal(allocSpan.parentSpanId, runSpan.spanContext().spanId)
+      assert.equal(sandboxTurnSpan.parentSpanId, runSpan.spanContext().spanId)
+      assert.equal(runnerHttpSpan.parentSpanId, sandboxTurnSpan.spanContext().spanId)
+      assert.equal(runnerTurnSpan.parentSpanId, runnerHttpSpan.spanContext().spanId)
+      assert.equal(runnerGatewaySpan.parentSpanId, runnerTurnSpan.spanContext().spanId)
+
+      // Verify LiteLLM received the traceparent with the same traceId and tracestate
+      const completionReq = gatewayRequests.find((r) => r.url === "/v1/chat/completions")
+      assert.ok(completionReq, "expected LiteLLM /v1/chat/completions call")
+      assert.equal(
+        completionReq.traceparent,
+        `00-${turnTraceId}-${runnerGatewaySpan.spanContext().spanId}-01`,
+      )
+      assert.equal(completionReq.tracestate, "vendor=moyai")
+
+      // 3. Verify checkpoint propagates trace context into runner
+      exporter.reset()
+      const ckptTraceId = "fedcba9876543210fedcba9876543210"
+      const ckptParentId = "0123456789abcdef"
+      const ckptRes = await fetch(`${serverUrl}/api/sessions/${session.id}/checkpoint`, {
+        method: "POST",
+        headers: {
+          traceparent: `00-${ckptTraceId}-${ckptParentId}-01`,
+        },
+      })
+      assert.equal(ckptRes.status, 200)
+
+      const ckptSpans = exporter.getFinishedSpans()
+      const serverCkpt = ckptSpans.find((s) => s.name === "moyai.sandbox.checkpoint")
+      const runnerCkptHttp = ckptSpans.find((s) => s.name === "POST /checkpoint")
+      const runnerCkpt = ckptSpans.find((s) => s.name === "moyai.runner.checkpoint")
+      const releaseSpan = ckptSpans.find((s) => s.name === "moyai.sandbox.release")
+
+      assert.ok(serverCkpt, "missing moyai.sandbox.checkpoint")
+      assert.ok(runnerCkptHttp, "missing runner POST /checkpoint")
+      assert.ok(runnerCkpt, "missing moyai.runner.checkpoint")
+      assert.ok(releaseSpan, "missing moyai.sandbox.release")
+
+      for (const s of [serverCkpt, runnerCkptHttp, runnerCkpt, releaseSpan]) {
+        assert.equal(s.spanContext().traceId, ckptTraceId, `span ${s.name} has wrong checkpoint traceId`)
+      }
+    } finally {
+      await app.close()
+      await runner.close()
+      await new Promise<void>((resolve) => fakeGateway.close(() => resolve()))
+      await rm(workspaceDir, { recursive: true, force: true })
+      await rm(cpDir, { recursive: true, force: true })
+    }
+  })
+
+  it("links automation trigger, session creation, and run into a single trace", async () => {
+    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-auto-otel-"))
+    const fakeGateway = createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "text/event-stream" })
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "auto ok" } }] })}\n\n`)
+      res.write("data: [DONE]\n\n")
+      res.end()
+    })
+    await new Promise<void>((resolve) => fakeGateway.listen(0, "127.0.0.1", resolve))
+    const gwAddr = fakeGateway.address()
+    const gwPort = typeof gwAddr === "object" && gwAddr ? gwAddr.port : 0
+
+    const runner = createRunnerApp({ workspaceDir })
+    const runnerUrl = await runner.listen({ host: "127.0.0.1", port: 0 })
+
+    const config = loadConfig({
+      PORT: "0",
+      MOYAI_AUTH_MODE: "dev",
+      MOYAI_SANDBOX_ENDPOINTS: runnerUrl,
+      LITELLM_API_BASE: `http://127.0.0.1:${gwPort}/v1`,
+      LITELLM_API_KEY: "test-local-key",
+    })
+    const { app, store, orchestrator, scheduler } = await createMoyaiServer({ config })
+    ;(orchestrator as unknown as { harnesses: Map<string, unknown> }).harnesses.set("direct-test", {
+      id: "direct-test",
+      slug: "direct-test",
+      name: "Direct Test",
+      version: "1.0.0",
+      adapterType: "native",
+      command: "false",
+      args: [],
+      nativeStatePaths: [],
+      capabilities: {
+        acpVersion: "1",
+        supportsLoadSession: false,
+        supportsResume: false,
+        supportsInterrupt: true,
+        supportsPermissions: false,
+        supportsStreaming: true,
+        supportsComputerUse: false,
+      },
+      certified: false,
+      description: "Direct gateway test harness",
+    })
+
+    try {
+      const now = new Date().toISOString()
+      const sessionId = await scheduler.trigger({
+        id: "auto-otel-1",
+        name: "OTel test automation",
+        ownerId: "dev-user",
+        botId: null,
+        triggerType: "cron",
+        cronExpression: "0 * * * *",
+        webhookProvider: null,
+        prompt: "run automated check",
+        harnessId: "direct-test",
+        blueprintId: "portable-default",
+        maxConcurrency: 1,
+        enabled: true,
+        lastRunAt: null,
+        createdAt: now,
+        updatedAt: now,
+      })
+      assert.ok(sessionId)
+
+      const deadline = Date.now() + 5_000
+      let runs = await store.listRuns(sessionId)
+      while (runs.length > 0 && runs[0].status !== "completed" && runs[0].status !== "failed" && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 30))
+        runs = await store.listRuns(sessionId)
+      }
+      assert.equal(runs[0]?.status, "completed", `automation run failed: ${runs[0]?.error}`)
+
+      const spans = exporter.getFinishedSpans()
+      const autoSpan = spans.find((s) => s.name === "moyai.automation.trigger")
+      const createSpan = spans.find((s) => s.name === "moyai.session.create")
+      const runSpan = spans.find((s) => s.name === "moyai.session.run")
+      const runnerTurnSpan = spans.find((s) => s.name === "moyai.runner.turn")
+
+      assert.ok(autoSpan, "missing moyai.automation.trigger")
+      assert.ok(createSpan, "missing moyai.session.create")
+      assert.ok(runSpan, "missing moyai.session.run")
+      assert.ok(runnerTurnSpan, "missing moyai.runner.turn")
+
+      const autoTraceId = autoSpan.spanContext().traceId
+      assert.equal(createSpan.spanContext().traceId, autoTraceId)
+      assert.equal(runSpan.spanContext().traceId, autoTraceId)
+      assert.equal(runnerTurnSpan.spanContext().traceId, autoTraceId)
+      assert.equal(runs[0].traceId, autoTraceId)
+    } finally {
+      await app.close()
+      await runner.close()
+      await new Promise<void>((resolve) => fakeGateway.close(() => resolve()))
+      await rm(workspaceDir, { recursive: true, force: true })
+    }
+  })
+})

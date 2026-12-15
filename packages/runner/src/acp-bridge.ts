@@ -3,12 +3,14 @@ import { access, constants } from "node:fs/promises"
 import { delimiter, join } from "node:path"
 import { Readable, Writable } from "node:stream"
 import { randomUUID } from "node:crypto"
+import { SpanKind } from "@opentelemetry/api"
 import {
   client, methods, ndJsonStream, PROTOCOL_VERSION,
   type AgentCapabilities, type McpServer, type SessionConfigOption, type NewSessionResponse, type PromptResponse,
 } from "@agentclientprotocol/sdk/unstable"
 import type { RunnerStreamEvent, RunnerTurnRequest } from "@moyai/shared"
 import { withGitHubCredentials } from "./github-credentials.js"
+import { injectRunnerTraceHeaders, withRunnerSpan } from "./telemetry.js"
 
 const ALLOWED_HARNESS_COMMANDS = new Set([
   "claude-agent-acp",
@@ -107,36 +109,51 @@ export class AcpBridge {
     signal: AbortSignal,
     emit: (event: RunnerStreamEvent) => void,
   ): Promise<void> {
-    let isOpenAiDirect = false
-    try {
-      isOpenAiDirect = new URL(req.gatewayBaseUrl).hostname === "api.openai.com"
-    } catch {
-      isOpenAiDirect = false
-    }
-    const anthropicBaseUrl =
-      isOpenAiDirect && req.env.ANTHROPIC_API_KEY
-        ? "https://api.anthropic.com"
-        : req.gatewayBaseUrl.replace(/\/v1\/?$/, "")
-    const anthropicApiKey =
-      isOpenAiDirect && req.env.ANTHROPIC_API_KEY
-        ? req.env.ANTHROPIC_API_KEY
-        : req.gatewayApiKey
+    return withRunnerSpan(
+      "moyai.runner.acp",
+      {
+        "moyai.session_id": req.sessionId,
+        "moyai.run_id": req.runId,
+        "moyai.harness_id": req.harness.id,
+        "moyai.harness.command": req.harness.command,
+        "moyai.model_id": req.modelId,
+      },
+      async () => {
+        const acpTraceHeaders = injectRunnerTraceHeaders()
+        const effectiveTraceparent = acpTraceHeaders.traceparent ?? req.attribution.traceparent
+        const effectiveTracestate = acpTraceHeaders.tracestate ?? req.attribution.tracestate
 
-    const env = withGitHubCredentials({
-      ...process.env,
-      ...req.env,
-      OPENAI_BASE_URL: req.gatewayBaseUrl,
-      OPENAI_API_KEY: req.gatewayApiKey,
-      CODEX_API_KEY: req.gatewayApiKey,
-      OPENAI_MODEL: req.modelId,
-      ANTHROPIC_BASE_URL: anthropicBaseUrl,
-      ANTHROPIC_API_KEY: anthropicApiKey,
-      ANTHROPIC_MODEL: req.modelId,
-      MOYAI_SESSION_ID: req.sessionId,
-      MOYAI_RUN_ID: req.runId,
-      MOYAI_MODEL_ID: req.modelId,
-      ...(req.attribution.traceparent ? { TRACEPARENT: req.attribution.traceparent } : {}),
-    }, req.env)
+        let isOpenAiDirect = false
+        try {
+          isOpenAiDirect = new URL(req.gatewayBaseUrl).hostname === "api.openai.com"
+        } catch {
+          isOpenAiDirect = false
+        }
+        const anthropicBaseUrl =
+          isOpenAiDirect && req.env.ANTHROPIC_API_KEY
+            ? "https://api.anthropic.com"
+            : req.gatewayBaseUrl.replace(/\/v1\/?$/, "")
+        const anthropicApiKey =
+          isOpenAiDirect && req.env.ANTHROPIC_API_KEY
+            ? req.env.ANTHROPIC_API_KEY
+            : req.gatewayApiKey
+
+        const env = withGitHubCredentials({
+          ...process.env,
+          ...req.env,
+          OPENAI_BASE_URL: req.gatewayBaseUrl,
+          OPENAI_API_KEY: req.gatewayApiKey,
+          CODEX_API_KEY: req.gatewayApiKey,
+          OPENAI_MODEL: req.modelId,
+          ANTHROPIC_BASE_URL: anthropicBaseUrl,
+          ANTHROPIC_API_KEY: anthropicApiKey,
+          ANTHROPIC_MODEL: req.modelId,
+          MOYAI_SESSION_ID: req.sessionId,
+          MOYAI_RUN_ID: req.runId,
+          MOYAI_MODEL_ID: req.modelId,
+          ...(effectiveTraceparent ? { TRACEPARENT: effectiveTraceparent } : {}),
+          ...(effectiveTracestate ? { TRACESTATE: effectiveTracestate } : {}),
+        }, req.env)
 
     if (!ALLOWED_HARNESS_COMMANDS.has(req.harness.command)) {
       throw new Error(`Harness command '${req.harness.command}' is not in the certified allowlist`)
@@ -291,6 +308,8 @@ export class AcpBridge {
       await exited
       clearTimeout(force)
     }
+      },
+    )
   }
 
   private async runGatewayDirect(
@@ -298,13 +317,21 @@ export class AcpBridge {
     signal: AbortSignal,
     emit: (event: RunnerStreamEvent) => void,
   ): Promise<void> {
-    const base = assertHttpUrl(stripTrailingSlashes(req.gatewayBaseUrl))
-    const url = `${stripTrailingSlashes(base.toString())}/chat/completions`
-    const headers: Record<string, string> = {
-      "content-type": "application/json",
-      authorization: `Bearer ${req.gatewayApiKey}`,
-      ...req.attribution,
-    }
+    return withRunnerSpan(
+      "moyai.runner.gateway_direct",
+      {
+        "moyai.session_id": req.sessionId,
+        "moyai.run_id": req.runId,
+        "moyai.model_id": req.modelId,
+      },
+      async () => {
+        const base = assertHttpUrl(stripTrailingSlashes(req.gatewayBaseUrl))
+        const url = `${stripTrailingSlashes(base.toString())}/chat/completions`
+        const headers: Record<string, string> = injectRunnerTraceHeaders({
+          "content-type": "application/json",
+          authorization: `Bearer ${req.gatewayApiKey}`,
+          ...req.attribution,
+        })
 
     const handoffContext = req.workspaceFiles?.[".moyai/handoff-context.md"]
     const systemPrompt = handoffContext
@@ -372,6 +399,9 @@ export class AcpBridge {
     }
 
     emit({ type: "complete", text: fullText })
+      },
+      { kind: SpanKind.CLIENT },
+    )
   }
 }
 

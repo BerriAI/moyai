@@ -7,9 +7,10 @@ import {
   SandboxManager,
   PooledSandboxCreateReason,
 } from "@alibaba-group/opensandbox"
+import { SpanKind } from "@opentelemetry/api"
 import type { Blueprint, RunnerActivity, RuntimeProfile } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
-import { moyaiMetrics } from "../telemetry.js"
+import { injectTraceHeaders, moyaiMetrics, withSpan } from "../telemetry.js"
 
 export interface RunnerEndpoint {
   endpoint: string
@@ -110,6 +111,12 @@ export class OpenSandboxProvider implements SandboxProvider {
         },
         env: {
           PORT: String(this.config.sandboxRunnerPort),
+          ...(this.config.otelEndpoint
+            ? {
+                OTEL_EXPORTER_OTLP_ENDPOINT: this.config.otelEndpoint,
+                OTEL_SERVICE_NAME: "moyai-runner",
+              }
+            : {}),
           ...blueprint.env,
         },
       },
@@ -125,24 +132,37 @@ export class OpenSandboxProvider implements SandboxProvider {
   }
 
   async allocate(sessionId: string, blueprint: Blueprint): Promise<AllocatedSandbox> {
-    const pool = await this.getOrStartPool(blueprint)
-    const sandbox = await pool.acquire({
-      sandboxTimeoutSeconds: leaseSeconds(blueprint),
-      policy: AcquirePolicy.RETRY_NEXT_IDLE_THEN_CREATE,
-    })
-    try {
-      const runner = await this.resolveRunner(sandbox)
-      await this.waitForRunnerReady(runner)
-      const fromWarmPool = !this.direct.has(sandbox)
-      const counter = fromWarmPool ? moyaiMetrics.warmPoolHits : moyaiMetrics.warmPoolMisses
-      counter.add(1, { blueprint: blueprint.id, profile: blueprint.runtimeProfile })
-      return { ...runner, sandboxId: sandbox.id, fromWarmPool, profile: blueprint.runtimeProfile }
-    } catch (error) {
-      await sandbox.kill().catch(() => {})
-      throw error
-    } finally {
-      await sandbox.close()
-    }
+    return withSpan(
+      "moyai.sandbox.allocate",
+      {
+        "moyai.session_id": sessionId,
+        "moyai.blueprint_id": blueprint.id,
+        "moyai.runtime_profile": blueprint.runtimeProfile,
+        "moyai.sandbox.provider": "opensandbox",
+      },
+      async (span) => {
+        const pool = await this.getOrStartPool(blueprint)
+        const sandbox = await pool.acquire({
+          sandboxTimeoutSeconds: leaseSeconds(blueprint),
+          policy: AcquirePolicy.RETRY_NEXT_IDLE_THEN_CREATE,
+        })
+        try {
+          const runner = await this.resolveRunner(sandbox)
+          await this.waitForRunnerReady(runner)
+          const fromWarmPool = !this.direct.has(sandbox)
+          span.setAttribute("moyai.sandbox_id", sandbox.id)
+          span.setAttribute("moyai.sandbox.from_warm_pool", fromWarmPool)
+          const counter = fromWarmPool ? moyaiMetrics.warmPoolHits : moyaiMetrics.warmPoolMisses
+          counter.add(1, { blueprint: blueprint.id, profile: blueprint.runtimeProfile })
+          return { ...runner, sandboxId: sandbox.id, fromWarmPool, profile: blueprint.runtimeProfile }
+        } catch (error) {
+          await sandbox.kill().catch(() => {})
+          throw error
+        } finally {
+          await sandbox.close()
+        }
+      },
+    )
   }
 
   private async resolveRunner(sandbox: Sandbox): Promise<RunnerEndpoint> {
@@ -165,11 +185,21 @@ export class OpenSandboxProvider implements SandboxProvider {
   }
 
   async release(sandboxId: string) {
-    await this.manager.killSandbox(sandboxId)
+    return withSpan(
+      "moyai.sandbox.release",
+      { "moyai.sandbox_id": sandboxId, "moyai.sandbox.provider": "opensandbox" },
+      async () => {
+        await this.manager.killSandbox(sandboxId)
+      },
+    )
   }
 
   async checkActivity(endpoint: string, headers?: Record<string, string>): Promise<RunnerActivity> {
-    const res = await fetch(`${endpoint}/activity`, { headers, redirect: "error", signal: AbortSignal.timeout(3000) })
+    const res = await fetch(`${endpoint}/activity`, {
+      headers: injectTraceHeaders(headers),
+      redirect: "error",
+      signal: AbortSignal.timeout(3000),
+    })
     if (!res.ok) throw new Error(`Activity probe failed (${res.status})`)
     return (await res.json()) as RunnerActivity
   }
@@ -215,33 +245,65 @@ export class WarmEndpointPoolProvider implements SandboxProvider {
   }
 
   async allocate(sessionId: string, blueprint: Blueprint): Promise<AllocatedSandbox> {
-    for (const endpoint of this.allEndpoints) {
-      const response = await fetch(`${endpoint}/reset`, {
-        method: "POST", headers: { "content-type": "application/json" },
-        body: JSON.stringify({ bind: sessionId }), signal: AbortSignal.timeout(5000),
-      }).catch(() => null)
-      if (!response?.ok) continue
-      const sandboxId = `sbx-${sessionId}-${Date.now().toString(36)}`
-      if (!this.countBound) this.bound.set(sandboxId, endpoint)
-      moyaiMetrics.warmPoolHits.add(1, { blueprint: blueprint.id, profile: this.profile })
-      return { sandboxId, endpoint, fromWarmPool: true, profile: this.profile }
-    }
-    moyaiMetrics.warmPoolMisses.add(1, { blueprint: blueprint.id, profile: this.profile })
-    throw new Error("No free warm sandbox endpoints. Set OPENSANDBOX_DOMAIN or MOYAI_SANDBOX_ENDPOINTS.")
+    return withSpan(
+      "moyai.sandbox.allocate",
+      {
+        "moyai.session_id": sessionId,
+        "moyai.blueprint_id": blueprint.id,
+        "moyai.runtime_profile": this.profile,
+        "moyai.sandbox.provider": "warm-endpoints",
+      },
+      async (span) => {
+        for (const endpoint of this.allEndpoints) {
+          const response = await withSpan(
+            "moyai.sandbox.reset",
+            { "moyai.session_id": sessionId },
+            () =>
+              fetch(`${endpoint}/reset`, {
+                method: "POST",
+                headers: injectTraceHeaders({ "content-type": "application/json" }),
+                body: JSON.stringify({ bind: sessionId }),
+                signal: AbortSignal.timeout(5000),
+              }).catch(() => null),
+            { kind: SpanKind.CLIENT },
+          )
+          if (!response?.ok) continue
+          const sandboxId = `sbx-${sessionId}-${Date.now().toString(36)}`
+          if (!this.countBound) this.bound.set(sandboxId, endpoint)
+          span.setAttribute("moyai.sandbox_id", sandboxId)
+          span.setAttribute("moyai.sandbox.from_warm_pool", true)
+          moyaiMetrics.warmPoolHits.add(1, { blueprint: blueprint.id, profile: this.profile })
+          return { sandboxId, endpoint, fromWarmPool: true, profile: this.profile }
+        }
+        moyaiMetrics.warmPoolMisses.add(1, { blueprint: blueprint.id, profile: this.profile })
+        throw new Error("No free warm sandbox endpoints. Set OPENSANDBOX_DOMAIN or MOYAI_SANDBOX_ENDPOINTS.")
+      },
+    )
   }
 
   async release(sandboxId: string, endpoint = this.bound.get(sandboxId), sessionId?: string): Promise<void> {
-    if (!endpoint) return
-    const response = await fetch(`${endpoint}/reset`, {
-      method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ release: sessionId }), signal: AbortSignal.timeout(5000),
-    })
-    if (!response.ok) throw new Error(`Runner reset failed (${response.status})`)
-    this.bound.delete(sandboxId)
+    return withSpan(
+      "moyai.sandbox.release",
+      { "moyai.sandbox_id": sandboxId, "moyai.sandbox.provider": "warm-endpoints" },
+      async () => {
+        if (!endpoint) return
+        const response = await fetch(`${endpoint}/reset`, {
+          method: "POST",
+          headers: injectTraceHeaders({ "content-type": "application/json" }),
+          body: JSON.stringify({ release: sessionId }),
+          signal: AbortSignal.timeout(5000),
+        })
+        if (!response.ok) throw new Error(`Runner reset failed (${response.status})`)
+        this.bound.delete(sandboxId)
+      },
+    )
   }
 
   async checkActivity(endpoint: string): Promise<RunnerActivity> {
-    const res = await fetch(`${endpoint}/activity`, { signal: AbortSignal.timeout(3000) })
+    const res = await fetch(`${endpoint}/activity`, {
+      headers: injectTraceHeaders(),
+      signal: AbortSignal.timeout(3000),
+    })
     if (!res.ok) throw new Error(`Activity probe failed (${res.status})`)
     return (await res.json()) as RunnerActivity
   }

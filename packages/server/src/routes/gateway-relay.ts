@@ -1,8 +1,10 @@
 import { Readable } from "node:stream"
 import type { FastifyInstance } from "fastify"
+import { context, SpanKind, SpanStatusCode, trace } from "@opentelemetry/api"
 import type { Store } from "../db/store.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import type { DelegatedGatewayLogin, LoginRef } from "../gateway/login.js"
+import { extractTraceContext, getTracer, injectTraceHeaders } from "../telemetry.js"
 
 interface RunAccess extends LoginRef {
   runId: string
@@ -38,66 +40,151 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
           || run.writerEpoch !== session.writerEpoch || run.sandboxId !== session.sandboxId) {
           return reply.code(403).send({ error: "This run is no longer active." })
         }
-        if (catalog) {
-          // codex-acp lists the gateway before setting its active provider.
-          const models = await gateway.listModels(access.userId, access.revision)
-          const selected = models.filter((model) => model.id === run.modelId)
+
+        // Prefer incoming W3C traceparent from the runner/adapter; otherwise fall back
+        // to the turn's sealed traceparent so every LiteLLM call stays in the turn's trace.
+        const parentCtx = extractTraceContext(request.headers, access.traceparent)
+        const spanName = catalog
+          ? "moyai.gateway.models_list"
+          : mcp
+            ? "moyai.gateway.mcp_request"
+            : "moyai.gateway.model_request"
+        const mcpMethod =
+          mcp && request.body && typeof request.body === "object" && !Array.isArray(request.body)
+            && typeof (request.body as { method?: unknown }).method === "string"
+            ? (request.body as { method: string }).method
+            : undefined
+        const relaySpan = getTracer().startSpan(
+          spanName,
+          {
+            kind: SpanKind.CLIENT,
+            attributes: {
+              "moyai.session_id": session.id,
+              "moyai.run_id": run.id,
+              "moyai.user_id": session.userId,
+              ...(session.teamId ? { "moyai.team_id": session.teamId } : {}),
+              "moyai.harness_id": run.harnessId,
+              "gen_ai.request.model": run.modelId,
+              "http.request.method": request.method,
+              "url.path": path,
+              "moyai.gateway.kind": catalog ? "catalog" : mcp ? "mcp" : "model",
+              ...(mcpMethod ? { "mcp.method": mcpMethod } : {}),
+            },
+          },
+          parentCtx,
+        )
+        const relayCtx = trace.setSpan(parentCtx, relaySpan)
+        let spanEnded = false
+        const endSpan = (err?: unknown) => {
+          if (spanEnded) return
+          spanEnded = true
+          if (err) {
+            relaySpan.recordException(err instanceof Error ? err : new Error(String(err)))
+            relaySpan.setStatus({
+              code: SpanStatusCode.ERROR,
+              message: err instanceof Error ? err.message : String(err),
+            })
+          }
+          relaySpan.end()
+        }
+
+        try {
+          if (catalog) {
+            // codex-acp lists the gateway before setting its active provider.
+            const models = await context.with(relayCtx, () => gateway.listModels(access.userId, access.revision))
+            const selected = models.filter((model) => model.id === run.modelId)
+            reply.header("cache-control", "no-store")
+            relaySpan.setAttribute("http.response.status_code", 200)
+            relaySpan.setStatus({ code: SpanStatusCode.OK })
+            endSpan()
+            return { object: "list", data: selected.map(({ id, ownedBy }) => ({ id, object: "model", owned_by: ownedBy })) }
+          }
+
+          const propagated = injectTraceHeaders({}, relayCtx)
+          const headers = new Headers(gateway.buildAttributionHeaders({
+            userId: session.userId,
+            teamId: session.teamId,
+            sessionId: session.id,
+            runId: run.id,
+            harnessId: run.harnessId,
+            traceparent: propagated.traceparent ?? access.traceparent,
+            tracestate: propagated.tracestate,
+          }))
+          const allowedHeaders = mcp
+            ? ["accept", "mcp-protocol-version", "mcp-method", "mcp-name"]
+            : ["anthropic-version", "anthropic-beta", "openai-beta", "accept"]
+          for (const name of allowedHeaders) {
+            const value = request.headers[name]
+            if (typeof value === "string") headers.set(name, value)
+          }
+          // A stateful MCP session can only be reused by the run that initialized it.
+          const mcpSession = request.headers["mcp-session-id"]
+          const purpose = `mcp-session:${run.id}`
+          if (mcp && (closing || mcpSession !== undefined)) {
+            const id = typeof mcpSession === "string" && login.open<{ id: string }>(purpose, mcpSession)?.id
+            if (!id) {
+              relaySpan.setAttribute("http.response.status_code", 404)
+              endSpan()
+              return reply.code(404).send({ error: "Unknown MCP session." })
+            }
+            headers.set("mcp-session-id", id)
+          }
+          let body: string | undefined
+          if (!closing) {
+            if (!request.body || typeof request.body !== "object" || Array.isArray(request.body)) {
+              relaySpan.setAttribute("http.response.status_code", 400)
+              endSpan()
+              return reply.code(400).send({ error: mcp ? "Expected an MCP request." : "Expected a model request." })
+            }
+            headers.set("content-type", "application/json")
+            // Pin inference to the selected model. MCP messages are JSON-RPC.
+            body = JSON.stringify(mcp ? request.body : { ...request.body, model: run.modelId })
+          }
+          // Some adapters disconnect immediately after sending DELETE. Give the
+          // gateway a bounded chance to release that session even on disconnect.
+          const abort = new AbortController()
+          if (!closing) reply.raw.once("close", () => abort.abort())
+          const response = await context.with(relayCtx, () =>
+            login.request(access.userId, path, {
+              method: request.method, headers, body, signal: closing ? AbortSignal.timeout(4000) : abort.signal,
+            }, access.revision),
+          )
+          relaySpan.setAttribute("http.response.status_code", response.status)
+          if (!response.ok || (!mcp && !response.body)) {
+            await response.body?.cancel()
+            const kind = mcp ? "MCP" : "model"
+            const status = response.ok ? 502 : response.status
+            relaySpan.setStatus({ code: SpanStatusCode.ERROR, message: `HTTP ${status}` })
+            endSpan()
+            return reply.code(status).send({ error: `LiteLLM could not complete this ${kind} request.` })
+          }
           reply.header("cache-control", "no-store")
-          return { object: "list", data: selected.map(({ id, ownedBy }) => ({ id, object: "model", owned_by: ownedBy })) }
-        }
-        const headers = new Headers(gateway.buildAttributionHeaders({
-          userId: session.userId, teamId: session.teamId, sessionId: session.id,
-          runId: run.id, harnessId: run.harnessId, traceparent: access.traceparent,
-        }))
-        const allowedHeaders = mcp
-          ? ["accept", "mcp-protocol-version", "mcp-method", "mcp-name"]
-          : ["anthropic-version", "anthropic-beta", "openai-beta", "accept"]
-        for (const name of allowedHeaders) {
-          const value = request.headers[name]
-          if (typeof value === "string") headers.set(name, value)
-        }
-        // A stateful MCP session can only be reused by the run that initialized it.
-        const mcpSession = request.headers["mcp-session-id"]
-        const purpose = `mcp-session:${run.id}`
-        if (mcp && (closing || mcpSession !== undefined)) {
-          const id = typeof mcpSession === "string" && login.open<{ id: string }>(purpose, mcpSession)?.id
-          if (!id) return reply.code(404).send({ error: "Unknown MCP session." })
-          headers.set("mcp-session-id", id)
-        }
-        let body: string | undefined
-        if (!closing) {
-          if (!request.body || typeof request.body !== "object" || Array.isArray(request.body)) {
-            return reply.code(400).send({ error: mcp ? "Expected an MCP request." : "Expected a model request." })
+          if (mcp) {
+            reply.code(response.status)
+            const id = response.headers.get("mcp-session-id")
+            if (id) {
+              const sameSession = id === headers.get("mcp-session-id")
+              reply.header("mcp-session-id", sameSession ? mcpSession : login.seal(purpose, { id }))
+            }
           }
-          headers.set("content-type", "application/json")
-          // Pin inference to the selected model. MCP messages are JSON-RPC.
-          body = JSON.stringify(mcp ? request.body : { ...request.body, model: run.modelId })
-        }
-        // Some adapters disconnect immediately after sending DELETE. Give the
-        // gateway a bounded chance to release that session even on disconnect.
-        const abort = new AbortController()
-        if (!closing) reply.raw.once("close", () => abort.abort())
-        const response = await login.request(access.userId, path, {
-          method: request.method, headers, body, signal: closing ? AbortSignal.timeout(4000) : abort.signal,
-        }, access.revision)
-        if (!response.ok || (!mcp && !response.body)) {
-          await response.body?.cancel()
-          const kind = mcp ? "MCP" : "model"
-          return reply.code(response.ok ? 502 : response.status).send({ error: `LiteLLM could not complete this ${kind} request.` })
-        }
-        reply.header("cache-control", "no-store")
-        if (mcp) {
-          reply.code(response.status)
-          const id = response.headers.get("mcp-session-id")
-          if (id) {
-            const sameSession = id === headers.get("mcp-session-id")
-            reply.header("mcp-session-id", sameSession ? mcpSession : login.seal(purpose, { id }))
+          if (!response.body) {
+            relaySpan.setStatus({ code: SpanStatusCode.OK })
+            endSpan()
+            return reply.send()
           }
+          const type = response.headers.get("content-type")?.startsWith("text/event-stream") ? "text/event-stream" : "application/json"
+          const stream = Readable.fromWeb(response.body)
+          stream.once("end", () => {
+            relaySpan.setStatus({ code: SpanStatusCode.OK })
+            endSpan()
+          })
+          stream.once("error", (err) => endSpan(err))
+          stream.once("close", () => endSpan())
+          return reply.type(type).header("x-accel-buffering", "no").send(stream)
+        } catch (err) {
+          endSpan(err)
+          throw err
         }
-        if (!response.body) return reply.send()
-        const type = response.headers.get("content-type")?.startsWith("text/event-stream") ? "text/event-stream" : "application/json"
-        return reply.type(type).header("x-accel-buffering", "no")
-          .send(Readable.fromWeb(response.body))
       },
     })
   }

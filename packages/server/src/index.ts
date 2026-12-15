@@ -9,7 +9,7 @@ import fastifyRateLimit from "@fastify/rate-limit"
 import fastifyStatic from "@fastify/static"
 import { ZodError } from "zod"
 import { loadConfig, type AppConfig } from "./config.js"
-import { initTelemetry, shutdownTelemetry } from "./telemetry.js"
+import { initTelemetry, registerHttpTelemetry, shutdownTelemetry } from "./telemetry.js"
 import { MemoryStore, PostgresStore, type Store } from "./db/store.js"
 import { createCheckpointStorage, type CheckpointStorage } from "./runtime/storage.js"
 import { checkpointSecret, verifyCheckpointSignature } from "./runtime/checkpoint-auth.js"
@@ -85,6 +85,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     : undefined
 
   const app = Fastify({ logger: false })
+  registerHttpTelemetry(app)
   await app.register(fastifyRateLimit, { max: 600, timeWindow: "1 minute" })
   await app.register(fastifyCookie)
   await app.register(fastifyCors, { origin: config.authMode === "proxy" || sessionLogin ? applicationOrigin(config) : true, credentials: true })
