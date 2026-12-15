@@ -196,6 +196,64 @@ describe("delegated LiteLLM sign-in", () => {
     assert.equal((await login.identify(second)).teamId, team)
   })
 
+  it("resumes relay access before the runner acknowledges a decision and preserves completion", async (t) => {
+    const server = await createServer({ config })
+    t.after(() => server.close())
+    const { app, store, orchestrator } = server
+    const login = new GatewayLogin(config, store)
+    const gateway = new LiteLLMGateway(config, login)
+    const endpoint = "https://runner.example.test"
+    let rejectDecision = true
+    let resumedStatus: number | undefined
+    t.mock.method(globalThis, "fetch", async (url: URL | string) => {
+      if (url === `${issuer}/token`) return Response.json(token)
+      if (url === `${issuer}/v1/messages`) return Response.json({})
+      assert.equal(String(url), `${endpoint}/approvals/write/decide`)
+      if (rejectDecision) return new Response(null, { status: 503 })
+      // ACP can issue its next request and finish before the decision POST returns.
+      resumedStatus = (await relay()).statusCode
+      await store.updateRun(run.id, { status: "completed" })
+      await store.updateSession(session.id, { status: "idle" })
+      return new Response()
+    })
+    const { url, flow } = await login.begin()
+    const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
+    const user = await login.identify(cookie)
+    const session = await orchestrator.createSession({ userId: user.id })
+    await store.updateSession(session.id, { sandboxId: "sandbox", sandboxEndpoint: endpoint, status: "running" })
+    const run = await store.createRun({
+      id: "run", sessionId: session.id, operationKey: "op", status: "running", prompt: "write",
+      harnessId: session.harnessId, modelId: session.modelId, sandboxId: "sandbox", writerEpoch: session.writerEpoch,
+      traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
+    })
+    await store.createApproval({
+      id: "write", sessionId: session.id, runId: run.id, toolName: "write", summary: "write", input: {},
+      status: "pending", decidedBy: null, decidedAt: null, createdAt: new Date().toISOString(),
+    })
+    const access = await gateway.runnerAccess(user.id, run.id, "trace")
+    const relay = () => app.inject({
+      method: "POST", url: "/api/internal/gateway/v1/messages", payload: {},
+      headers: { "x-api-key": access.gatewayApiKey },
+    })
+    assert.equal((await relay()).statusCode, 403)
+    await assert.rejects(orchestrator.decideApproval("write", true, user.id), /503/)
+    assert.equal((await store.getApproval("write"))?.status, "pending")
+    assert.equal((await store.getSession(session.id))?.status, "waiting_approval")
+    assert.equal((await relay()).statusCode, 403)
+
+    rejectDecision = false
+    const decisions = await Promise.allSettled([
+      orchestrator.decideApproval("write", true, user.id),
+      orchestrator.decideApproval("write", true, user.id),
+    ])
+    assert.equal(decisions.filter((result) => result.status === "fulfilled").length, 1)
+    assert.equal(resumedStatus, 200)
+    assert.equal((await store.getApproval("write"))?.status, "approved")
+    assert.equal((await store.getSession(session.id))?.status, "idle")
+    assert.equal((await store.getRun(run.id))?.status, "completed")
+    assert.equal((await relay()).statusCode, 403)
+  })
+
   it("rejects unauthenticated access, foreign origins, unbound hosted grants and expired run access", async (t) => {
     const server = await createServer({ config })
     t.after(() => server.close())

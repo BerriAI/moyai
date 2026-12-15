@@ -27,6 +27,26 @@ import {
 // Refresh tokens rotate. Serialize refresh, replacement and logout for the same account.
 type GrantUpdate = (encrypted: string | null) => Promise<string | null>
 
+type ApprovalDecision = Pick<Approval, "status" | "decidedBy" | "decidedAt">
+
+// Compare the decision and sandbox binding again under the lock. A delayed
+// response must never reopen a finished run or affect a replacement sandbox.
+function canChangeApproval(
+  expected: Approval,
+  target: Session,
+  approval: Approval,
+  run: Run,
+  session: Session,
+) {
+  if (approval.status !== expected.status || approval.decidedAt !== expected.decidedAt) return false
+  if (run.finishedAt || run.status !== session.status || run.sessionId !== session.id) return false
+  if (run.sandboxId !== session.sandboxId || run.writerEpoch !== session.writerEpoch) return false
+  if (session.writerEpoch !== target.writerEpoch || session.sandboxId !== target.sandboxId) return false
+  if (session.sandboxEndpoint !== target.sandboxEndpoint) return false
+  // A failed delivery can be rolled back while other permissions are pending.
+  return run.status === "waiting_approval" || (expected.status !== "pending" && run.status === "running")
+}
+
 export interface Store {
   getGatewayGrant(userId: string): Promise<string | null>
   updateGatewayGrant(userId: string, update: GrantUpdate): Promise<void>
@@ -61,7 +81,7 @@ export interface Store {
   createApproval(approval: Approval): Promise<Approval>
   getApproval(id: string): Promise<Approval | null>
   listApprovals(sessionId?: string): Promise<Approval[]>
-  updateApproval(id: string, patch: Partial<Approval>): Promise<Approval | null>
+  changeApproval(expected: Approval, session: Session, decision: ApprovalDecision): Promise<Approval | null>
 
   // Bots
   upsertBot(bot: Bot): Promise<Bot>
@@ -286,10 +306,16 @@ export class PostgresStore implements Store {
   }
 
   async createApproval(a: Approval): Promise<Approval> {
-    await this.db.insert(approvalsTable).values({
-      ...a,
-      decidedAt: a.decidedAt ? new Date(a.decidedAt) : null,
-      createdAt: new Date(a.createdAt),
+    await this.db.transaction(async (tx) => {
+      await tx.update(sessionsTable)
+        .set({ status: "waiting_approval", updatedAt: new Date() })
+        .where(eq(sessionsTable.id, a.sessionId))
+      await tx.update(runsTable).set({ status: "waiting_approval" }).where(eq(runsTable.id, a.runId))
+      await tx.insert(approvalsTable).values({
+        ...a,
+        decidedAt: a.decidedAt ? new Date(a.decidedAt) : null,
+        createdAt: new Date(a.createdAt),
+      })
     })
     return a
   }
@@ -310,15 +336,28 @@ export class PostgresStore implements Store {
     return rows.map(mapApproval)
   }
 
-  async updateApproval(id: string, patch: Partial<Approval>): Promise<Approval | null> {
-    const values: Record<string, unknown> = { ...patch }
-    if (patch.decidedAt) values.decidedAt = new Date(patch.decidedAt)
-    const [row] = await this.db
-      .update(approvalsTable)
-      .set(values)
-      .where(eq(approvalsTable.id, id))
-      .returning()
-    return row ? mapApproval(row) : null
+  async changeApproval(expected: Approval, session: Session, decision: ApprovalDecision): Promise<Approval | null> {
+    return this.db.transaction(async (tx) => {
+      const [row] = await tx.select().from(sessionsTable)
+        .innerJoin(runsTable, eq(runsTable.sessionId, sessionsTable.id))
+        .innerJoin(approvalsTable, eq(approvalsTable.runId, runsTable.id))
+        .where(and(eq(sessionsTable.id, session.id), eq(approvalsTable.id, expected.id)))
+        .for("update")
+      if (!row) return null
+      const approval = mapApproval(row.approvals)
+      if (!canChangeApproval(expected, session, approval, mapRun(row.runs), mapSession(row.sessions))) return null
+      const [updated] = await tx.update(approvalsTable)
+        .set({ ...decision, decidedAt: decision.decidedAt ? new Date(decision.decidedAt) : null })
+        .where(eq(approvalsTable.id, expected.id))
+        .returning()
+      const [pending] = await tx.select({ id: approvalsTable.id }).from(approvalsTable)
+        .where(and(eq(approvalsTable.runId, expected.runId), eq(approvalsTable.status, "pending")))
+        .limit(1)
+      const status = pending ? "waiting_approval" : "running"
+      await tx.update(sessionsTable).set({ status, updatedAt: new Date() }).where(eq(sessionsTable.id, session.id))
+      await tx.update(runsTable).set({ status }).where(eq(runsTable.id, expected.runId))
+      return mapApproval(updated)
+    })
   }
 
   async upsertBot(b: Bot): Promise<Bot> {
@@ -573,6 +612,13 @@ export class MemoryStore implements Store {
   }
 
   async createApproval(a: Approval): Promise<Approval> {
+    const session = this.sessions.get(a.sessionId)
+    const run = this.runs.get(a.runId)
+    if (session) {
+      session.status = "waiting_approval"
+      session.updatedAt = new Date().toISOString()
+    }
+    if (run) run.status = "waiting_approval"
     this.approvals.set(a.id, { ...a })
     return { ...a }
   }
@@ -582,11 +628,17 @@ export class MemoryStore implements Store {
   async listApprovals(sessionId?: string): Promise<Approval[]> {
     return [...this.approvals.values()].filter((a) => !sessionId || a.sessionId === sessionId)
   }
-  async updateApproval(id: string, patch: Partial<Approval>): Promise<Approval | null> {
-    const existing = this.approvals.get(id)
-    if (!existing) return null
-    const next = { ...existing, ...patch }
-    this.approvals.set(id, next)
+  async changeApproval(expected: Approval, target: Session, decision: ApprovalDecision): Promise<Approval | null> {
+    const approval = this.approvals.get(expected.id)
+    const run = this.runs.get(expected.runId)
+    const session = this.sessions.get(target.id)
+    if (!approval || !run || !session || !canChangeApproval(expected, target, approval, run, session)) return null
+    const next = { ...approval, ...decision }
+    this.approvals.set(expected.id, next)
+    const pending = [...this.approvals.values()].some((a) => a.runId === run.id && a.status === "pending")
+    run.status = pending ? "waiting_approval" : "running"
+    session.status = run.status
+    session.updatedAt = new Date().toISOString()
     return next
   }
 

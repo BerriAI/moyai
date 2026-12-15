@@ -360,8 +360,6 @@ export class SessionOrchestrator {
                   decidedAt: null,
                   createdAt: new Date().toISOString(),
                 })
-                await this.store.updateSession(sessionId, { status: "waiting_approval" })
-                await this.store.updateRun(run.id, { status: "waiting_approval" })
                 await this.emitEvent(sessionId, run.id, "approval_request", {
                   approvalId: ev.approvalId,
                   toolName: ev.toolName,
@@ -423,25 +421,31 @@ export class SessionOrchestrator {
   async decideApproval(approvalId: string, approved: boolean, userId: string, reason?: string) {
     const approval = await this.store.getApproval(approvalId)
     if (!approval) throw new Error(`Approval ${approvalId} not found`)
+    if (approval.status !== "pending") throw new Error("Approval already decided")
     const session = await this.store.getSession(approval.sessionId)
     if (!session?.sandboxEndpoint) throw new Error("Session sandbox is not active")
 
     const endpoint = new URL(session.sandboxEndpoint)
     const approveUrl = new URL(`/approvals/${encodeURIComponent(approvalId)}/decide`, endpoint)
-    const res = await fetch(approveUrl, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ approvalId, approved, reason }),
-    })
-    if (!res.ok) throw new Error(`Runner rejected approval decision (${res.status})`)
-
-    const updated = await this.store.updateApproval(approvalId, {
+    // ACP can call the relay as soon as it receives either decision, before
+    // the runner's HTTP response reaches us. Commit the transition first.
+    const updated = await this.store.changeApproval(approval, session, {
       status: approved ? "approved" : "denied",
       decidedBy: userId,
       decidedAt: new Date().toISOString(),
     })
-    await this.store.updateSession(session.id, { status: "running" })
-    await this.store.updateRun(approval.runId, { status: "running" })
+    if (!updated) throw new Error("Approval is no longer active")
+    try {
+      const res = await fetch(approveUrl, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ approvalId, approved, reason }),
+      })
+      if (!res.ok) throw new Error(`Runner rejected approval decision (${res.status})`)
+    } catch (error) {
+      await this.store.changeApproval(updated, session, { status: "pending", decidedBy: null, decidedAt: null })
+      throw error
+    }
     await this.emitEvent(session.id, approval.runId, "approval_decision", {
       approvalId,
       approved,
