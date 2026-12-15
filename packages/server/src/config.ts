@@ -31,6 +31,8 @@ function parseJsonSetting(raw: string | undefined, setting: string): unknown {
   }
 }
 
+export const DEFAULT_SESSION_SECRET = "moyai-dev-session-secret"
+
 const ConfigSchema = z.object({
   port: z.coerce.number().int().default(8787),
   host: z.string().default("0.0.0.0"),
@@ -47,7 +49,14 @@ const ConfigSchema = z.object({
   openSandboxApiKey: z.string().optional(),
   openSandboxProtocol: z.enum(["http", "https"]).default("http"),
   sandboxImage: z.string().optional(),
+  fastSandboxImage: z.string().optional(),
   blueprintResources: BlueprintResourcesSchema.optional(),
+  sessionKeepAwakeLimit: z.coerce.number().int().min(0).default(3),
+  sessionMaxDepth: z.coerce.number().int().min(1).default(5),
+  sessionRunningLimit: z.coerce.number().int().min(1).default(10),
+  setupAddonsSnippet: z.string().default(
+    "# LiteLLM Factory add-ons: memory, skills, watch, slack\ncurl -fsSL https://raw.githubusercontent.com/BerriAI/litellm-factory-addons/main/install.sh | bash",
+  ),
   hindsightMcp: z.record(z.record(HindsightEndpoint)).optional(),
   // Optional comma-separated runner endpoints for warm K8s Pod pool without CRDs
   sandboxEndpoints: z.string().optional(),
@@ -83,13 +92,14 @@ const ConfigSchema = z.object({
   // Proxy mode verifies a shared secret from the deployment's identity-aware access proxy.
   authMode: z.enum(["litellm", "proxy", "oidc", "local", "dev"]).default("dev"),
   authProxySecret: z.string().min(32).optional(),
+  adminEmails: z.array(z.string()).default([]),
   oidcIssuer: z.string().optional(),
   oidcClientId: z.string().optional(),
   oidcClientSecret: z.string().optional(),
   oidcScopes: z.string().default("openid profile email offline_access"),
   oidcTeamClaim: z.string().default("groups"),
   oidcAudience: z.string().optional(),
-  sessionSecret: z.string().default("moyai-dev-session-secret"),
+  sessionSecret: z.string().default(DEFAULT_SESSION_SECRET),
 
   // OpenTelemetry
   otelEndpoint: z.string().optional(),
@@ -140,7 +150,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     openSandboxApiKey: env.OPENSANDBOX_API_KEY,
     openSandboxProtocol: env.OPENSANDBOX_PROTOCOL,
     sandboxImage: env.MOYAI_SANDBOX_IMAGE,
+    fastSandboxImage: env.MOYAI_FAST_SANDBOX_IMAGE,
     blueprintResources: parseJsonSetting(env.MOYAI_BLUEPRINT_RESOURCES, "MOYAI_BLUEPRINT_RESOURCES"),
+    sessionKeepAwakeLimit: env.MOYAI_KEEP_AWAKE_LIMIT,
+    sessionMaxDepth: env.MOYAI_SESSION_MAX_DEPTH,
+    sessionRunningLimit: env.MOYAI_SESSION_RUNNING_LIMIT,
+    setupAddonsSnippet: env.MOYAI_SETUP_ADDONS_SNIPPET,
     hindsightMcp: parseJsonSetting(env.MOYAI_HINDSIGHT_MCP, "MOYAI_HINDSIGHT_MCP"),
     sandboxEndpoints: env.MOYAI_SANDBOX_ENDPOINTS,
     sandboxRunnerPort: env.MOYAI_SANDBOX_RUNNER_PORT,
@@ -165,6 +180,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     localCheckpointDir: env.MOYAI_LOCAL_CHECKPOINT_DIR,
     authMode: env.MOYAI_AUTH_MODE,
     authProxySecret: env.MOYAI_AUTH_PROXY_SECRET,
+    adminEmails: env.MOYAI_ADMIN_EMAILS
+      ? env.MOYAI_ADMIN_EMAILS.split(",").map(email => email.trim().toLowerCase()).filter(Boolean)
+      : undefined,
     oidcIssuer,
     oidcClientId,
     oidcClientSecret: env.MOYAI_OIDC_CLIENT_SECRET || undefined,

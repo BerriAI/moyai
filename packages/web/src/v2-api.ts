@@ -8,10 +8,15 @@ import type {
   GitHubRepository,
   GitHubStatus,
   HarnessEntry,
+  HarnessFlavor,
   Run,
   Session,
   SessionEvent,
+  SetupScriptsView,
+  SlackStatus,
 } from "@moyai/shared"
+
+export type EditableHarness = HarnessEntry & { editable?: boolean }
 
 export type { GitHubRepository, GitHubStatus } from "@moyai/shared"
 
@@ -73,7 +78,21 @@ export const api = {
   githubStatus: () => req<GitHubStatus>("/api/github/status"),
   githubRepositories: () => req<{ repositories: GitHubRepository[]; organization: string }>("/api/github/repositories"),
   health: () => req<{ status: string; version: string; runtimeProfile: string }>("/api/health"),
-  harnesses: () => req<{ harnesses: HarnessEntry[] }>("/api/harnesses"),
+  harnesses: () => req<{ harnesses: EditableHarness[]; settings?: { defaultHarness: string; personalHarnesses: boolean } }>("/api/harnesses"),
+  createHarness: (body: {
+    name: string
+    flavor: HarnessFlavor
+    command: string
+    args?: string[]
+    installScript?: string
+    scope?: "personal" | "organization"
+    disableNativeSubagents?: boolean
+    description?: string
+  }) => req<{ harness: EditableHarness }>("/api/harnesses", { method: "POST", body: JSON.stringify(body) }),
+  deleteHarness: (id: string) => req<{ ok: boolean }>(`/api/harnesses/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  getSetupScripts: () => req<{ setup: SetupScriptsView }>("/api/setup-scripts"),
+  saveSetupScripts: (body: { organization?: string; personal?: string; personalEnabled?: boolean }) =>
+    req<{ setup: SetupScriptsView }>("/api/setup-scripts", { method: "PUT", body: JSON.stringify(body) }),
   blueprints: () => req<{ blueprints: Blueprint[] }>("/api/blueprints"),
   models: () => req<{ models: ModelItem[] }>("/api/models"),
   runtimeStatus: () => req<{ pool: PoolStatus }>("/api/runtime/status"),
@@ -89,6 +108,7 @@ export const api = {
     harnessId: string
     blueprintId?: string
     modelId: string
+    parentSessionId?: string | null
     operationKey?: string
   }) => req<{ session: Session; run: Run | null }>("/api/sessions", { method: "POST", body: JSON.stringify(body) }),
   deleteSession: (id: string) => req<{ ok: boolean }>(`/api/sessions/${id}`, { method: "DELETE" }),
@@ -134,6 +154,14 @@ export const api = {
   runAutomation: (id: string) =>
     req<{ ok: boolean; sessionId: string | null }>(`/api/automations/${id}/run`, { method: "POST" }),
 
+  slackStatus: () => req<SlackStatus>("/api/admin/integrations/slack"),
+  connectSlack: (revision: string | null, botToken: string, appToken: string) =>
+    req<SlackStatus>("/api/admin/integrations/slack", { method: "PUT", body: JSON.stringify({ revision, botToken, appToken }) }),
+  disconnectSlack: (revision: string) =>
+    req<SlackStatus>("/api/admin/integrations/slack", { method: "DELETE", body: JSON.stringify({ revision }) }),
+  slackBot: () => req<{ bot: string | null; workspace: string | null }>("/api/integrations/slack"),
+  linkSlack: (code: string, allowTools: boolean) =>
+    req("/api/integrations/slack/link", { method: "POST", body: JSON.stringify({ code, allowTools }) }),
   listGatewayMcps: () => req<{ mcps: GatewayMcpServer[]; gatewayBaseUrl: string }>("/api/integrations/mcps"),
   triggerStatus: () => req<TriggerStatus>("/api/integrations/triggers/status"),
   listConnections: () => req<{ connections: Connection[] }>("/api/connections"),

@@ -7,6 +7,7 @@ import type {
   Automation,
   Bot,
   Connection,
+  HarnessEntry,
   Run,
   Session,
   SessionEvent,
@@ -18,14 +19,16 @@ import {
   BOOTSTRAP_SQL,
   botsTable,
   connectionsTable,
+  harnessesTable,
   runsTable,
   sessionEventsTable,
   sessionsTable,
+  settingsTable,
   webhookDeliveriesTable,
 } from "./schema.js"
 
 // Refresh tokens rotate. Serialize refresh, replacement and logout for the same account.
-type GrantUpdate = (encrypted: string | null) => Promise<string | null>
+type GrantUpdate = (encrypted: string | null, sessions: Pick<Store, "getSession" | "createSession">) => Promise<string | null>
 
 type ApprovalDecision = Pick<Approval, "status" | "decidedBy" | "decidedAt">
 
@@ -106,6 +109,15 @@ export interface Store {
   listConnections(ownerId?: string): Promise<Connection[]>
   deleteConnection(id: string): Promise<boolean>
   recordWebhookDelivery(deliveryId: string, provider: string): Promise<boolean>
+
+  // Custom harness profiles & key-value settings (setup scripts, org flags, personas)
+  listHarnesses(): Promise<HarnessEntry[]>
+  getHarness(id: string): Promise<HarnessEntry | null>
+  upsertHarness(harness: HarnessEntry): Promise<HarnessEntry>
+  deleteHarness(id: string): Promise<boolean>
+  getSetting(key: string): Promise<string | null>
+  setSetting(key: string, value: string): Promise<void>
+  deleteSetting(key: string): Promise<boolean>
 }
 
 function toIso(d: Date | string | null | undefined): string {
@@ -164,9 +176,9 @@ export class PostgresStore implements Store {
     await this.db.update(automationsTable).set({ lastRunAt: new Date() }).where(eq(automationsTable.id, id))
   }
 
-  async enqueue(command: SessionCommand, userId: string, teamId: string | null, interactive = false) {
-    await this.db.execute(sql`INSERT INTO session_commands (id, session_id, run_id, kind, user_id, team_id, interactive)
-      VALUES (${command.id}, ${command.sessionId}, ${command.runId}, ${command.kind}, ${userId}, ${teamId}, ${interactive})
+  async enqueue(command: SessionCommand, userId: string, teamId: string | null, interactive = false, loginRevision?: string) {
+    await this.db.execute(sql`INSERT INTO session_commands (id, session_id, run_id, kind, user_id, team_id, interactive, login_revision)
+      VALUES (${command.id}, ${command.sessionId}, ${command.runId}, ${command.kind}, ${userId}, ${teamId}, ${interactive}, ${loginRevision ?? null})
       ON CONFLICT (id) DO NOTHING`)
   }
 
@@ -194,12 +206,76 @@ export class PostgresStore implements Store {
     await this.db.execute(sql`UPDATE session_commands SET delivered = true WHERE id = ${id}`)
   }
 
+  async hasUnfinishedRun(sessionId: string) {
+    await this.recoverAbandonedRuns(sessionId)
+    const result = await this.db.execute(sql`SELECT 1 FROM runs WHERE session_id = ${sessionId} AND finished_at IS NULL LIMIT 1`)
+    return result.rows.length > 0
+  }
+
+  async touchSession(sessionId: string) {
+    await this.db.execute(sql`UPDATE sessions SET updated_at = now() WHERE id = ${sessionId}`)
+  }
+
+  async recoverAbandonedRuns(sessionId?: string) {
+    await this.db.transaction(async tx => {
+      const abandoned = sessionId
+        ? await tx.execute(sql`
+            UPDATE runs r
+            SET status = 'failed',
+                error = COALESCE(r.error, 'Interrupted by server restart'),
+                finished_at = now()
+            FROM sessions s
+            WHERE r.session_id = s.id
+              AND r.session_id = ${sessionId}
+              AND r.finished_at IS NULL
+              AND s.updated_at < now() - interval '2 minutes'
+            RETURNING r.id, r.session_id
+          `)
+        : await tx.execute(sql`
+            UPDATE runs r
+            SET status = 'failed',
+                error = COALESCE(r.error, 'Interrupted by server restart'),
+                finished_at = now()
+            FROM sessions s
+            WHERE r.session_id = s.id
+              AND r.finished_at IS NULL
+              AND s.updated_at < now() - interval '2 minutes'
+            RETURNING r.id, r.session_id
+          `)
+      const payload = JSON.stringify({ message: "Interrupted by server restart", status: "failed" })
+      for (const row of abandoned.rows) {
+        const runId = String(row.id)
+        const sessId = String(row.session_id)
+        const evtId = `evt-${randomUUID()}`
+        await tx.execute(sql`
+          WITH next AS (
+            UPDATE sessions SET latest_event_seq = latest_event_seq + 1,
+              last_active_at = now(), updated_at = now() WHERE id = ${sessId}
+            RETURNING latest_event_seq
+          )
+          INSERT INTO session_events (id, session_id, run_id, seq, kind, payload)
+          SELECT ${evtId}, ${sessId}, ${runId}, latest_event_seq, 'error', ${payload}::jsonb FROM next
+        `)
+      }
+      const sessionIds = [...new Set(abandoned.rows.map(row => String(row.session_id)))]
+      for (const id of sessionIds) {
+        await tx.execute(sql`
+          UPDATE sessions
+          SET status = 'failed', updated_at = now()
+          WHERE id = ${id} AND status IN ('queued', 'starting', 'running', 'waiting_approval')
+        `)
+      }
+    })
+  }
+
   async claimTurn(runId: string, workerId: string) {
     const result = await this.db.execute(sql`UPDATE session_commands SET worker_id = ${workerId}
       WHERE id = ${runId} AND kind = 'turn'
-      RETURNING user_id AS "userId", team_id AS "teamId", interactive, submitted, restore, runner_cursor AS cursor`)
+      RETURNING user_id AS "userId", team_id AS "teamId", interactive, login_revision AS "loginRevision",
+        submitted, restore, runner_cursor AS cursor`)
     return result.rows[0] as {
-      userId: string; teamId: string | null; interactive: boolean; submitted: boolean; restore: boolean; cursor: number
+      userId: string; teamId: string | null; interactive: boolean; loginRevision: string | null
+      submitted: boolean; restore: boolean; cursor: number
     } | undefined
   }
 
@@ -253,7 +329,7 @@ export class PostgresStore implements Store {
       await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${userId}, 0))`)
       const result = await tx.execute(sql`SELECT encrypted FROM gateway_grants WHERE user_id = ${userId}`)
       const previous = (result.rows[0]?.encrypted as string | undefined) ?? null
-      const next = await update(previous)
+      const next = await update(previous, new PostgresStore(this.pool, tx))
       if (next === previous) return
       if (next === null) {
         await tx.execute(sql`DELETE FROM gateway_grants WHERE user_id = ${userId}`)
@@ -617,11 +693,94 @@ export class PostgresStore implements Store {
       .returning()
     return res.length > 0
   }
+
+  async listHarnesses(): Promise<HarnessEntry[]> {
+    const rows = await this.db.select().from(harnessesTable).orderBy(asc(harnessesTable.name))
+    return rows.map(mapHarness)
+  }
+
+  async getHarness(id: string): Promise<HarnessEntry | null> {
+    const [row] = await this.db.select().from(harnessesTable).where(eq(harnessesTable.id, id))
+    return row ? mapHarness(row) : null
+  }
+
+  async upsertHarness(h: HarnessEntry): Promise<HarnessEntry> {
+    await this.db
+      .insert(harnessesTable)
+      .values({
+        id: h.id,
+        slug: h.slug,
+        name: h.name,
+        version: h.version,
+        scope: h.scope,
+        ownerId: h.ownerId,
+        flavor: h.flavor,
+        adapterType: h.adapterType,
+        command: h.command,
+        args: h.args,
+        installScript: h.installScript,
+        env: h.env,
+        disableNativeSubagents: h.disableNativeSubagents,
+        nativeStatePaths: h.nativeStatePaths,
+        capabilities: h.capabilities as unknown as Record<string, unknown>,
+        certified: h.certified,
+        description: h.description,
+        updatedAt: new Date(),
+      })
+      .onConflictDoUpdate({
+        target: harnessesTable.id,
+        set: {
+          slug: h.slug,
+          name: h.name,
+          version: h.version,
+          flavor: h.flavor,
+          adapterType: h.adapterType,
+          command: h.command,
+          args: h.args,
+          installScript: h.installScript,
+          env: h.env,
+          disableNativeSubagents: h.disableNativeSubagents,
+          nativeStatePaths: h.nativeStatePaths,
+          capabilities: h.capabilities as unknown as Record<string, unknown>,
+          certified: h.certified,
+          description: h.description,
+          updatedAt: new Date(),
+        },
+      })
+    return h
+  }
+
+  async deleteHarness(id: string): Promise<boolean> {
+    const res = await this.db.delete(harnessesTable).where(eq(harnessesTable.id, id)).returning()
+    return res.length > 0
+  }
+
+  async getSetting(key: string): Promise<string | null> {
+    const [row] = await this.db.select().from(settingsTable).where(eq(settingsTable.key, key))
+    return row?.value ?? null
+  }
+
+  async setSetting(key: string, value: string): Promise<void> {
+    await this.db
+      .insert(settingsTable)
+      .values({ key, value, updatedAt: new Date() })
+      .onConflictDoUpdate({
+        target: settingsTable.key,
+        set: { value, updatedAt: new Date() },
+      })
+  }
+
+  async deleteSetting(key: string): Promise<boolean> {
+    const res = await this.db.delete(settingsTable).where(eq(settingsTable.key, key)).returning()
+    return res.length > 0
+  }
 }
 
 export class MemoryStore implements Store {
   private grants = new Map<string, string>()
   private grantUpdates = new Map<string, Promise<void>>()
+  private harnesses = new Map<string, HarnessEntry>()
+  private settings = new Map<string, string>()
 
   async getGatewayGrant(userId: string): Promise<string | null> {
     return this.grants.get(userId) ?? null
@@ -630,7 +789,7 @@ export class MemoryStore implements Store {
   async updateGatewayGrant(userId: string, update: GrantUpdate): Promise<void> {
     const previous = this.grantUpdates.get(userId) ?? Promise.resolve()
     const pending = previous.catch(() => {}).then(async () => {
-      const next = await update(this.grants.get(userId) ?? null)
+      const next = await update(this.grants.get(userId) ?? null, this)
       if (next === null) this.grants.delete(userId)
       else this.grants.set(userId, next)
     })
@@ -852,11 +1011,69 @@ export class MemoryStore implements Store {
     this.webhooks.add(deliveryId)
     return true
   }
+
+  async listHarnesses(): Promise<HarnessEntry[]> {
+    return [...this.harnesses.values()].map((h) => ({ ...h }))
+  }
+  async getHarness(id: string): Promise<HarnessEntry | null> {
+    const h = this.harnesses.get(id)
+    return h ? { ...h } : null
+  }
+  async upsertHarness(h: HarnessEntry): Promise<HarnessEntry> {
+    this.harnesses.set(h.id, { ...h })
+    return { ...h }
+  }
+  async deleteHarness(id: string): Promise<boolean> {
+    return this.harnesses.delete(id)
+  }
+  async getSetting(key: string): Promise<string | null> {
+    return this.settings.get(key) ?? null
+  }
+  async setSetting(key: string, value: string): Promise<void> {
+    this.settings.set(key, value)
+  }
+  async deleteSetting(key: string): Promise<boolean> {
+    return this.settings.delete(key)
+  }
+}
+
+function mapHarness(r: typeof harnessesTable.$inferSelect): HarnessEntry {
+  const caps = (r.capabilities ?? {}) as Partial<HarnessEntry["capabilities"]>
+  return {
+    id: r.id,
+    slug: r.slug,
+    name: r.name,
+    version: r.version,
+    scope: r.scope as HarnessEntry["scope"],
+    ownerId: r.ownerId,
+    flavor: r.flavor as HarnessEntry["flavor"],
+    adapterType: r.adapterType as HarnessEntry["adapterType"],
+    command: r.command,
+    args: Array.isArray(r.args) ? r.args : [],
+    installScript: r.installScript,
+    env: r.env ?? {},
+    disableNativeSubagents: r.disableNativeSubagents,
+    nativeStatePaths: Array.isArray(r.nativeStatePaths) ? r.nativeStatePaths : [],
+    capabilities: {
+      acpVersion: caps.acpVersion ?? "1",
+      supportsLoadSession: caps.supportsLoadSession ?? true,
+      supportsResume: caps.supportsResume ?? true,
+      supportsInterrupt: caps.supportsInterrupt ?? true,
+      supportsPermissions: caps.supportsPermissions ?? true,
+      supportsStreaming: caps.supportsStreaming ?? true,
+      supportsComputerUse: caps.supportsComputerUse ?? false,
+    },
+    certified: r.certified,
+    description: r.description,
+    updatedAt: toIso(r.updatedAt),
+  }
 }
 
 function mapSession(r: typeof sessionsTable.$inferSelect): Session {
   return {
     ...r,
+    createdBy: (r.createdBy === "agent" ? "agent" : "user") as Session["createdBy"],
+    parentContextRead: Boolean(r.parentContextRead),
     runtimeProfile: r.runtimeProfile as Session["runtimeProfile"],
     status: r.status as Session["status"],
     lastActiveAt: toIso(r.lastActiveAt),

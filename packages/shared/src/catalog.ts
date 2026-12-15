@@ -3,6 +3,12 @@ import { z } from "zod"
 export const RuntimeProfileSchema = z.enum(["portable", "fast-sandbox"])
 export type RuntimeProfile = z.infer<typeof RuntimeProfileSchema>
 
+export const HarnessScopeSchema = z.enum(["builtin", "organization", "personal"])
+export type HarnessScope = z.infer<typeof HarnessScopeSchema>
+
+export const HarnessFlavorSchema = z.enum(["claude", "codex", "opencode", "hermes", "custom"])
+export type HarnessFlavor = z.infer<typeof HarnessFlavorSchema>
+
 export const HarnessCapabilitiesSchema = z.object({
   acpVersion: z.string().default("1"),
   supportsLoadSession: z.boolean().default(true),
@@ -19,15 +25,31 @@ export const HarnessEntrySchema = z.object({
   slug: z.string(),
   name: z.string(),
   version: z.string(),
+  scope: HarnessScopeSchema.default("builtin"),
+  ownerId: z.string().nullable().default(null),
+  flavor: HarnessFlavorSchema.default("custom"),
   adapterType: z.enum(["acp", "native"]).default("acp"),
   command: z.string(),
   args: z.array(z.string()).default([]),
+  installScript: z.string().default(""),
+  env: z.record(z.string()).default({}),
+  disableNativeSubagents: z.boolean().default(true),
   nativeStatePaths: z.array(z.string()).default([]),
   capabilities: HarnessCapabilitiesSchema,
   certified: z.boolean().default(true),
   description: z.string().default(""),
+  updatedAt: z.string().optional(),
 })
 export type HarnessEntry = z.infer<typeof HarnessEntrySchema>
+
+export const SetupScriptsViewSchema = z.object({
+  organization: z.string(),
+  personal: z.string(),
+  personalEnabled: z.boolean(),
+  canEditOrganization: z.boolean(),
+  snippet: z.string(),
+})
+export type SetupScriptsView = z.infer<typeof SetupScriptsViewSchema>
 
 export const BlueprintSchema = z.object({
   id: z.string(),
@@ -35,6 +57,7 @@ export const BlueprintSchema = z.object({
   description: z.string().default(""),
   imageRef: z.string(),
   runtimeProfile: RuntimeProfileSchema.default("portable"),
+  dockerEnabled: z.boolean().default(false),
   cpuLimit: z.string().default("2"),
   memoryLimit: z.string().default("4Gi"),
   warmPoolMin: z.number().int().min(0).default(1),
@@ -52,9 +75,15 @@ export const DEFAULT_HARNESSES: HarnessEntry[] = [
     slug: "claude-code",
     name: "Claude Code",
     version: "0.117.1",
+    scope: "builtin",
+    ownerId: null,
+    flavor: "claude",
     adapterType: "acp",
     command: "claude-code-acp",
     args: [],
+    installScript: "",
+    env: {},
+    disableNativeSubagents: true,
     nativeStatePaths: [".claude"],
     capabilities: {
       acpVersion: "1",
@@ -73,9 +102,15 @@ export const DEFAULT_HARNESSES: HarnessEntry[] = [
     slug: "codex",
     name: "Codex",
     version: "2.15.0",
+    scope: "builtin",
+    ownerId: null,
+    flavor: "codex",
     adapterType: "acp",
     command: "codex-acp",
     args: [],
+    installScript: "",
+    env: {},
+    disableNativeSubagents: true,
     nativeStatePaths: [".codex"],
     capabilities: {
       acpVersion: "1",
@@ -94,9 +129,15 @@ export const DEFAULT_HARNESSES: HarnessEntry[] = [
     slug: "hermes",
     name: "Hermes",
     version: "1.0.0",
+    scope: "builtin",
+    ownerId: null,
+    flavor: "hermes",
     adapterType: "acp",
     command: "hermes",
     args: ["acp"],
+    installScript: "",
+    env: {},
+    disableNativeSubagents: true,
     nativeStatePaths: [".hermes"],
     capabilities: {
       acpVersion: "1",
@@ -115,9 +156,15 @@ export const DEFAULT_HARNESSES: HarnessEntry[] = [
     slug: "custom",
     name: "Custom ACP Harness",
     version: "1.0.0",
+    scope: "builtin",
+    ownerId: null,
+    flavor: "custom",
     adapterType: "acp",
     command: "moyai-custom-acp",
     args: [],
+    installScript: "",
+    env: {},
+    disableNativeSubagents: true,
     nativeStatePaths: [".moyai-harness"],
     capabilities: {
       acpVersion: "1",
@@ -140,6 +187,7 @@ export const DEFAULT_BLUEPRINTS: Blueprint[] = [
     description: "Warm Pod pool on any standard Kubernetes cluster with S3 workspace checkpoints",
     imageRef: "moyai-sandbox:v2",
     runtimeProfile: "portable",
+    dockerEnabled: false,
     cpuLimit: "500m",
     memoryLimit: "1Gi",
     warmPoolMin: 1,
@@ -151,10 +199,11 @@ export const DEFAULT_BLUEPRINTS: Blueprint[] = [
   },
   {
     id: "fast-sandbox-kvm",
-    name: "Fast Sandbox (Firecracker KVM)",
-    description: "Optional sub-second warm Firecracker microVM profile on KVM/XFS/cgroup-v2 Linux nodes",
-    imageRef: "moyai-sandbox:v2",
+    name: "Fast Sandbox (Firecracker KVM + Docker)",
+    description: "Sub-second warm Firecracker microVM profile with Docker-in-sandbox on KVM Linux nodes",
+    imageRef: "moyai-sandbox-docker:v2",
     runtimeProfile: "fast-sandbox",
+    dockerEnabled: true,
     cpuLimit: "2",
     memoryLimit: "4Gi",
     warmPoolMin: 2,
@@ -162,6 +211,10 @@ export const DEFAULT_BLUEPRINTS: Blueprint[] = [
     idleTimeoutSeconds: 300,
     repoUrl: null,
     prepareCommands: [],
-    env: {},
+    env: { MOYAI_DOCKER_ENABLED: "1" },
   },
 ]
+
+export function preferredHarness(modelId: string) {
+  return /claude|fable|opus|sonnet/i.test(modelId) ? "claude-code" : "codex"
+}

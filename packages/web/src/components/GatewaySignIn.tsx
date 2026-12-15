@@ -6,6 +6,8 @@ import { api } from "../v2-api"
 export interface GatewayAccount {
   name: string
   teamId: string | null
+  role: "member" | "admin"
+  gatewaySignIn?: boolean
 }
 
 export function GatewaySignIn({ children }: { children: (account?: GatewayAccount) => React.ReactNode }) {
@@ -60,7 +62,13 @@ export function GatewaySignIn({ children }: { children: (account?: GatewayAccoun
         if (!response.ok) throw new Error()
         const { user } = await response.json()
         if (cancelled) return
-        setAccount(user)
+        setAccount({ ...user, gatewaySignIn: true })
+      } else {
+        const response = await fetch("/api/me").catch(() => null)
+        if (cancelled) return
+        if (response?.ok) {
+          setAccount({ ...(await response.json()).user, gatewaySignIn: false })
+        }
       }
       setStatus("ready")
     }

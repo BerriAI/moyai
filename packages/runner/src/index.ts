@@ -15,11 +15,13 @@ import {
 import { ActivityTracker, StaleWriterError } from "./activity.js"
 import { TurnStream } from "./turn-stream.js"
 import { AcpBridge } from "./acp-bridge.js"
+import { JobManager } from "./jobs.js"
+import { prepareVmWorkspace } from "./vm-setup.js"
 import {
-  createWorkspaceBundle,
-  downloadBundle,
-  extractWorkspaceBundle,
-  uploadBundle,
+  createWorkspaceBundleFile,
+  downloadBundleToFile,
+  extractWorkspaceBundleFile,
+  uploadBundleFile,
 } from "./workspace.js"
 
 function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
@@ -46,6 +48,8 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   void app.register(fastifyRateLimit, { max: 300, timeWindow: "1 minute" })
   const activity = new ActivityTracker()
   const bridge = new AcpBridge()
+  const jobs = new JobManager(workspaceDir, activity)
+  let lastJobEnv: Record<string, string> = {}
   let turn: TurnStream | undefined
   let restorePending = false
   const started = new Set<string>()
@@ -67,6 +71,8 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
 
   const activityState = () => ({
     ...activity.getActivity(),
+    keepAwakeJobs: jobs.keepAwakeCount(),
+    jobs: jobs.list(),
     ...(isRestorePending() ? { needsRestore: true } : {}),
   })
 
@@ -89,6 +95,8 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     activity.reset()
     resetting = true
     try {
+      await jobs.stopAll()
+      lastJobEnv = {}
       turn = undefined
       restorePending = false
       await rm(restoreMarker, { force: true })
@@ -109,9 +117,13 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   app.post("/restore", async (request, reply) => {
     const parsed = RunnerRestoreRequestSchema.parse(request.body)
     activity.assertEpoch(parsed.sessionId, parsed.writerEpoch)
-    const bundle = await downloadBundle(parsed.downloadUrl)
-    await extractWorkspaceBundle(workspaceDir, bundle)
-    return reply.send({ ok: true, bytes: bundle.length })
+    const bundle = await downloadBundleToFile(parsed.downloadUrl)
+    try {
+      await extractWorkspaceBundleFile(workspaceDir, bundle.filePath)
+      return reply.send({ ok: true, bytes: bundle.bytes })
+    } finally {
+      await bundle.cleanup()
+    }
   })
 
   app.post("/checkpoint", async (request, reply) => {
@@ -120,9 +132,13 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       throw new StaleWriterError("Workspace restore did not complete")
     }
     activity.assertEpoch(parsed.sessionId, parsed.writerEpoch)
-    const bundle = await createWorkspaceBundle(workspaceDir, parsed.nativeStatePaths)
-    await uploadBundle(parsed.uploadUrl, bundle)
-    return reply.send({ ok: true, bytes: bundle.length })
+    const bundle = await createWorkspaceBundleFile(workspaceDir, parsed.nativeStatePaths)
+    try {
+      await uploadBundleFile(parsed.uploadUrl, bundle.filePath, bundle.bytes)
+      return reply.send({ ok: true, bytes: bundle.bytes })
+    } finally {
+      await bundle.cleanup()
+    }
   })
 
   app.post("/turns/:runId/interrupt", async (request, reply) => {
@@ -156,9 +172,92 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     reply.hijack()
   })
 
+  const assertLocalJobCaller = (ip: string | undefined): string | null => {
+    const normalized = ip ?? ""
+    if (normalized !== "127.0.0.1" && normalized !== "::1" && normalized !== "::ffff:127.0.0.1") {
+      return "Job endpoints are restricted to local sandbox callers"
+    }
+    if (!activity.getActivity().sessionId) {
+      return "No active session is bound to this workspace"
+    }
+    return null
+  }
+
+  app.get("/jobs", async (request, reply) => {
+    const denied = assertLocalJobCaller(request.ip)
+    if (denied) return reply.status(403).send({ error: denied })
+    return { jobs: jobs.list() }
+  })
+
+  app.post("/jobs", async (request, reply) => {
+    const denied = assertLocalJobCaller(request.ip)
+    if (denied) return reply.status(403).send({ error: denied })
+    const body = (request.body ?? {}) as { name?: string; command?: string; cwd?: string; keepAwake?: boolean }
+    try {
+      const result = await jobs.start(
+        {
+          name: String(body.name ?? ""),
+          command: String(body.command ?? ""),
+          cwd: typeof body.cwd === "string" ? body.cwd : undefined,
+          keepAwake: body.keepAwake === true,
+        },
+        lastJobEnv,
+      )
+      return reply.send(result)
+    } catch (err) {
+      return reply.status(400).send({ error: err instanceof Error ? err.message : String(err) })
+    }
+  })
+
+  app.get("/jobs/:name/logs", async (request, reply) => {
+    const denied = assertLocalJobCaller(request.ip)
+    if (denied) return reply.status(403).send({ error: denied })
+    const { name } = request.params as { name: string }
+    const { lines } = request.query as { lines?: string }
+    try {
+      return reply.send(jobs.logs(name, Number(lines) || 100))
+    } catch (err) {
+      return reply.status(404).send({ error: err instanceof Error ? err.message : String(err) })
+    }
+  })
+
+  app.post("/jobs/:name/stop", async (request, reply) => {
+    const denied = assertLocalJobCaller(request.ip)
+    if (denied) return reply.status(403).send({ error: denied })
+    const { name } = request.params as { name: string }
+    try {
+      return reply.send({ job: await jobs.stop(name) })
+    } catch (err) {
+      return reply.status(404).send({ error: err instanceof Error ? err.message : String(err) })
+    }
+  })
+
+  app.post("/jobs/:name/restart", async (request, reply) => {
+    const denied = assertLocalJobCaller(request.ip)
+    if (denied) return reply.status(403).send({ error: denied })
+    const { name } = request.params as { name: string }
+    try {
+      return reply.send({ job: await jobs.restart(name, lastJobEnv) })
+    } catch (err) {
+      return reply.status(404).send({ error: err instanceof Error ? err.message : String(err) })
+    }
+  })
+
+  app.delete("/jobs/:name", async (request, reply) => {
+    const denied = assertLocalJobCaller(request.ip)
+    if (denied) return reply.status(403).send({ error: denied })
+    const { name } = request.params as { name: string }
+    try {
+      await jobs.remove(name)
+      return reply.send({ ok: true })
+    } catch (err) {
+      return reply.status(404).send({ error: err instanceof Error ? err.message : String(err) })
+    }
+  })
+
   app.post("/turns", async (request, reply) => {
     const parsed = RunnerTurnRequestSchema.parse(request.body)
-    if (resetting || started.has(parsed.runId) || !activity.getActivity().canRelease) {
+    if (resetting || started.has(parsed.runId) || activity.getActivity().activeTurns > 0) {
       throw new StaleWriterError("Turn already started or workspace busy")
     }
     if (isRestorePending() && !parsed.restoreUrl) {
@@ -183,6 +282,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     stream.attach(reply.raw, 0)
     const secrets = [
       parsed.gatewayApiKey, parsed.gatewayMcpToken, parsed.delegation?.token, parsed.hindsight?.token,
+      parsed.sessionControl?.token,
       parsed.env.GH_TOKEN, parsed.env.GITHUB_TOKEN, parsed.env.ANTHROPIC_API_KEY,
     ].filter((secret): secret is string => Boolean(secret))
     let terminal: RunnerStreamEvent | undefined
@@ -191,6 +291,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       else stream.emit(event, secrets)
     }
     try {
+      let restored = false
       if (parsed.restoreUrl) {
         await mkdir(workspaceDir, { recursive: true })
         const existing = await readdir(workspaceDir)
@@ -198,19 +299,24 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           restorePending = true
           await writeFile(restoreMarker, "1", "utf8")
         }
-        const bundle = await abortable(downloadBundle(parsed.restoreUrl), controller.signal)
-        controller.signal.throwIfAborted()
-        if (!restorePending) {
-          restorePending = true
-          await writeFile(restoreMarker, "1", "utf8")
+        const bundle = await abortable(downloadBundleToFile(parsed.restoreUrl, controller.signal), controller.signal)
+        try {
+          controller.signal.throwIfAborted()
+          if (!restorePending) {
+            restorePending = true
+            await writeFile(restoreMarker, "1", "utf8")
+          }
+          const entries = await readdir(workspaceDir)
+          await Promise.all(
+            entries.map((entry) => rm(join(workspaceDir, entry), { recursive: true, force: true })),
+          )
+          await extractWorkspaceBundleFile(workspaceDir, bundle.filePath)
+          await rm(restoreMarker, { force: true })
+          restorePending = false
+          restored = true
+        } finally {
+          await bundle.cleanup()
         }
-        const entries = await readdir(workspaceDir)
-        await Promise.all(
-          entries.map((entry) => rm(join(workspaceDir, entry), { recursive: true, force: true })),
-        )
-        await extractWorkspaceBundle(workspaceDir, bundle)
-        await rm(restoreMarker, { force: true })
-        restorePending = false
       }
       controller.signal.throwIfAborted()
       for (const [relPath, content] of files) {
@@ -219,7 +325,18 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
         await writeFile(fullPath, content, "utf8")
       }
       controller.signal.throwIfAborted()
-      await bridge.runTurn(parsed, workspaceDir, controller.signal, emit)
+      const prepared = await prepareVmWorkspace(parsed, workspaceDir, controller.signal, emit)
+      lastJobEnv = prepared.env
+      let effectiveRequest = parsed
+      if (restored) {
+        const notice = await jobs.resumeAfterRestore(prepared.env)
+        if (notice) {
+          emit({ type: "status", message: notice })
+          effectiveRequest = { ...parsed, prompt: `${notice}\n\n${parsed.prompt}` }
+        }
+      }
+      controller.signal.throwIfAborted()
+      await bridge.runTurn(effectiveRequest, workspaceDir, controller.signal, emit, prepared)
     } catch (err) {
       terminal = { type: "error", message: err instanceof Error ? err.message : String(err) }
     } finally {

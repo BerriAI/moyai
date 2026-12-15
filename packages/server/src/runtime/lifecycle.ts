@@ -11,8 +11,9 @@ import {
   type SessionEvent,
   type SessionEventKind,
 } from "@moyai/shared"
-import type { AppConfig } from "../config.js"
+import { DEFAULT_SESSION_SECRET, type AppConfig } from "../config.js"
 import { PostgresStore, type SessionCommand, type Store } from "../db/store.js"
+import { SignInRequired } from "../gateway/login.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { moyaiMetrics, withSpan } from "../telemetry.js"
 import { leaseSeconds, type RunnerEndpoint, type SandboxProvider } from "./opensandbox.js"
@@ -20,6 +21,9 @@ import type { CheckpointStorage } from "./storage.js"
 import { GitHubAccess } from "../github.js"
 import { admitTask, chatSettings, reportTask, taskError, taskKey, type TaskRequest } from "./tasks.js"
 import { delegationAccess } from "./delegation-access.js"
+import { SecretBox } from "../workspace/messages.js"
+import { resolveHarnessProfile, resolveSetupScripts } from "../routes/harnesses.js"
+import { issueSessionControlToken } from "../routes/session-control.js"
 
 interface NewSession {
   userId: string
@@ -33,10 +37,13 @@ interface NewSession {
   linkedFromSessionId?: string | null
   botId?: string | null
   isBotChat?: boolean
+  createdBy?: "user" | "agent"
+  conversation?: { key: string; loginRevision?: string }
 }
 
 interface TurnInput {
   interactive?: boolean
+  loginRevision?: string
   sessionId: string
   prompt: string
   modelId?: string
@@ -49,6 +56,7 @@ interface TurnActor {
   userId: string
   teamId: string | null
   interactive: boolean
+  loginRevision?: string | null
 }
 
 interface Recovery {
@@ -69,8 +77,14 @@ export class RunnerDisconnected extends Error {
 
 const unavailable = "Runner result unavailable. Review the workspace and any external actions before retrying."
 
+export class SessionBusy extends Error {
+  readonly statusCode = 409
+  constructor() { super("This session is busy. Check its progress or pending approvals in Moyai.") }
+}
+
 export class SessionOrchestrator {
   private readonly durable?: PostgresStore
+  private readonly box: SecretBox
   private readonly bus = new EventEmitter()
   private readonly harnesses = new Map<string, HarnessEntry>(
     DEFAULT_HARNESSES.map((h) => [h.id, h]),
@@ -86,6 +100,7 @@ export class SessionOrchestrator {
     private readonly gateway: LiteLLMGateway,
     private readonly github: GitHubAccess = new GitHubAccess(config),
   ) {
+    this.box = new SecretBox(config.sessionSecret)
     if (config.temporalEnabled) {
       if (!(store instanceof PostgresStore)) {
         throw new Error("Temporal session execution requires DATABASE_URL. For single-process development, set MOYAI_TEMPORAL_ENABLED=false.")
@@ -123,10 +138,45 @@ export class SessionOrchestrator {
     return b
   }
 
-  subscribe(sessionId: string, listener: (event: SessionEvent) => void): () => void {
+  // SSE and chat integrations follow the same committed cursor. A Temporal
+  // worker can write a whole batch of events on a different replica.
+  watchEvents(
+    sessionId: string,
+    afterSeq: number,
+    receive: (event: SessionEvent) => void,
+    onError: (error: unknown) => void,
+  ): () => void {
     const channel = `session:${sessionId}`
-    this.bus.on(channel, listener)
-    return () => this.bus.off(channel, listener)
+    let reading = false
+    let dirty = false
+    let closed = false
+    const catchUp = async () => {
+      dirty = true
+      if (reading || closed) return
+      reading = true
+      try {
+        while (dirty && !closed) {
+          dirty = false
+          for (const event of await this.store.listEvents(sessionId, afterSeq)) {
+            if (closed) return
+            receive(event)
+            afterSeq = event.seq
+          }
+        }
+      } catch (error) {
+        if (!closed) onError(error)
+      } finally {
+        reading = false
+      }
+    }
+    const poll = this.durable ? setInterval(catchUp, 500) : undefined
+    this.bus.on(channel, catchUp)
+    void catchUp()
+    return () => {
+      closed = true
+      clearInterval(poll)
+      this.bus.off(channel, catchUp)
+    }
   }
 
   private async emitEvent(
@@ -140,13 +190,39 @@ export class SessionOrchestrator {
     return evt
   }
 
-  async createSession(params: NewSession): Promise<Session> {
-    const account = await this.gateway.login?.account(params.userId)
-    return this.store.createSession(this.newSession({ ...params, teamId: account ? account.user.teamId : params.teamId }))
+  async resolveHarness(userId: string, id: string): Promise<HarnessEntry> {
+    const found = await resolveHarnessProfile(this.store, userId, id)
+    if (!found) throw new Error(`Unknown harness '${id}'`)
+    return found
   }
 
-  private newSession(params: NewSession): Session {
-    const harness = this.getHarness(params.harnessId ?? "claude-code")
+  async createSession(params: NewSession): Promise<Session> {
+    const { conversation } = params
+    const login = this.gateway.login
+    const account = await login?.account(params.userId, conversation?.loginRevision)
+    const harness = await this.resolveHarness(params.userId, params.harnessId ?? "claude-code")
+    let session = this.newSession({ ...params, harnessId: harness.id, teamId: account ? account.user.teamId : params.teamId }, harness)
+    if (!conversation) return this.store.createSession(session)
+
+    // Commit the session and its encrypted conversation mapping under one lock.
+    const { key } = conversation
+    await this.store.updateGatewayGrant(key, async (raw, tx) => {
+      const saved = this.box.open<{ id: string }>(key, raw)
+      const existing = saved && await tx.getSession(saved.id)
+      if (existing) {
+        if (existing.userId !== session.userId || existing.teamId !== session.teamId) throw new SignInRequired()
+        session = existing
+        return raw
+      }
+      const reference = this.box.seal(key, { id: session.id })
+      await tx.createSession(session)
+      return reference
+    })
+    return session
+  }
+
+  private newSession(params: NewSession, resolvedHarness?: HarnessEntry): Session {
+    const harness = resolvedHarness ?? this.getHarness(params.harnessId ?? "claude-code")
     const blueprint = this.getBlueprint(params.blueprintId ?? "portable-default")
     const now = new Date().toISOString()
     return {
@@ -155,6 +231,8 @@ export class SessionOrchestrator {
       userId: params.userId,
       teamId: params.teamId ?? null,
       isBotChat: params.isBotChat ?? false,
+      createdBy: params.createdBy ?? "user",
+      parentContextRead: false,
       folderId: params.folderId ?? null,
       parentSessionId: params.parentSessionId ?? null,
       linkedFromSessionId: params.linkedFromSessionId ?? null,
@@ -223,10 +301,14 @@ export class SessionOrchestrator {
     return task
   }
 
-  private async enqueueTurn(store: Store, session: Session, params: TurnInput) {
+  private async enqueueTurn(store: Store, session: Session | null, params: TurnInput) {
+    if (!session) throw new Error(`Session ${params.sessionId} not found`)
     const operationKey = params.operationKey ?? `op-${randomUUID()}`
     const existing = await store.findRunByOperationKey(session.id, operationKey)
     if (existing) return { run: existing, deduplicated: true }
+    if (!this.durable && store instanceof PostgresStore && await store.hasUnfinishedRun(session.id)) {
+      throw new SessionBusy()
+    }
     let modelId = params.modelId ?? session.modelId
     if (session.isBotChat && session.botId) {
       const bot = await store.getBot(session.botId)
@@ -242,24 +324,32 @@ export class SessionOrchestrator {
       traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
     })
     const event = await store.appendEvent(session.id, run.id, "user_message", { text: params.prompt, userId: params.userId })
-    if (!this.durable) this.bus.emit(`session:${session.id}`, event)
-    const teamId = params.teamId ?? session.teamId
-    if (this.durable && store instanceof PostgresStore) {
-      await store.enqueue({ id: run.id, kind: "turn", sessionId: session.id, runId: run.id }, params.userId, teamId, params.interactive)
+    const actor: TurnActor = {
+      userId: params.userId,
+      teamId: params.teamId ?? session.teamId,
+      interactive: params.interactive === true,
+      loginRevision: params.loginRevision,
     }
-    return { run, deduplicated: false }
+    if (this.durable && store instanceof PostgresStore) {
+      await store.enqueue(
+        { id: run.id, kind: "turn", sessionId: session.id, runId: run.id },
+        actor.userId, actor.teamId, actor.interactive, actor.loginRevision ?? undefined,
+      )
+    }
+    return { run, event, actor, deduplicated: false }
   }
 
   async startTurn(params: TurnInput): Promise<{ run: Run; deduplicated: boolean }> {
-    const enqueue = (store: Store, session: Session) => this.enqueueTurn(store, session, params)
-    if (this.durable) return this.durable.withSession(params.sessionId, enqueue)
-    const session = await this.store.getSession(params.sessionId)
-    if (!session) throw new Error(`Session ${params.sessionId} not found`)
-    const result = await enqueue(this.store, session)
-    if (!result.deduplicated) {
-      void this.executeRun(result.run, { userId: params.userId, teamId: params.teamId ?? session.teamId, interactive: params.interactive === true })
+    const enqueue = (store: Store, session: Session | null) => this.enqueueTurn(store, session, params)
+    const result = this.store instanceof PostgresStore
+      ? await this.store.withSession(params.sessionId, enqueue)
+      : await enqueue(this.store, await this.store.getSession(params.sessionId))
+    if (result.deduplicated) return { run: result.run, deduplicated: true }
+    if (!this.durable) {
+      if (result.event) this.bus.emit(`session:${result.run.sessionId}`, result.event)
+      void this.executeRun(result.run, result.actor!)
     }
-    return result
+    return { run: result.run, deduplicated: false }
   }
 
   private async record(store: Store, sessionId: string, runId: string, kind: SessionEventKind, payload: Record<string, unknown>) {
@@ -391,15 +481,31 @@ export class SessionOrchestrator {
   ) {
     const { sessionId } = run
     const { userId, teamId, interactive } = actor
-    const access = await this.gateway.runnerAccess(userId, run.id, traceparent, interactive && !session.botId)
-    const harness = this.getHarness(run.harnessId)
+    const allowBotMcp = (await this.store.getSetting("bot_gateway_mcp")) === "on"
+    const allowGatewayMcp = (interactive && !session.botId) || (allowBotMcp && Boolean(session.botId))
+    const access = await this.gateway.runnerAccess(userId, run.id, traceparent, allowGatewayMcp, actor.loginRevision ?? undefined)
+    const harness = await this.resolveHarness(session.userId, run.harnessId)
+    const setupScripts = await resolveSetupScripts(this.store, session.userId)
+    const hasSafeControlSecret =
+      this.config.authMode === "dev" || this.config.sessionSecret !== DEFAULT_SESSION_SECRET
+    let controlBase = this.config.publicUrl.trim()
+    while (controlBase.endsWith("/")) controlBase = controlBase.slice(0, -1)
+    const sessionControl = {
+      ...(hasSafeControlSecret
+        ? {
+            url: `${controlBase}/api/internal/session-control`,
+            token: issueSessionControlToken(this.config.sessionSecret, session),
+          }
+        : {}),
+      turnSource: interactive ? ("developer" as const) : ("delegated" as const),
+    }
     const attribution = this.gateway.buildAttributionHeaders({
       userId, teamId: this.gateway.login ? access.teamId : teamId,
       sessionId, runId: run.id, harnessId: harness.id, traceparent,
     })
     const handoff = await this.buildHarnessHandoff(session, run)
     const repositories = await this.github.workspaceContext(session.userId)
-    secrets.push(repositories.env.GH_TOKEN ?? "", access.gatewayApiKey)
+    secrets.push(repositories.env.GH_TOKEN ?? "", access.gatewayApiKey, ...(sessionControl.token ? [sessionControl.token] : []))
     if (access.gatewayMcpToken) secrets.push(access.gatewayMcpToken)
     const history = await this.history(run)
     const botId = session.isBotChat || session.taskKey ? session.botId : null
@@ -411,7 +517,8 @@ export class SessionOrchestrator {
     if (hindsight) secrets.push(hindsight.token)
     return JSON.stringify({
       sessionId, runId: run.id, writerEpoch: session.writerEpoch,
-      delegation, hindsight,
+      parentSessionId: session.parentSessionId,
+      delegation, hindsight, sessionControl, setupScripts,
       prompt: [repositories.promptPrefix, bot?.systemPrompt, handoff.prompt].filter(Boolean).join("\n\n"),
       history, harness, modelId: run.modelId, nativeSessionId: session.nativeSessionId,
       gatewayBaseUrl: access.gatewayBaseUrl, gatewayApiKey: access.gatewayApiKey,
@@ -432,12 +539,46 @@ export class SessionOrchestrator {
     const failed = status === "failed"
     if (failed) moyaiMetrics.runFailures.add(1, { harness: run.harnessId })
     if (status === "completed") await this.record(store, sessionId, run.id, "assistant_message", { text })
-    else await this.record(store, sessionId, run.id, failed ? "error" : "status", { message: text })
+    else await this.record(store, sessionId, run.id, failed ? "error" : "status", { message: text, status })
     await store.updateRun(run.id, { status, error: failed ? text : null, finishedAt: new Date().toISOString() })
     if (!preserveSessionStatus) await store.updateSession(sessionId, { status: failed ? "failed" : "idle" })
     const report = await reportTask(store, run, status, text)
     if (report && !this.durable) this.bus.emit(`session:${report.sessionId}`, report)
     if (this.durable && store instanceof PostgresStore) await store.finishTurn(run.id)
+    if (!report) {
+      const finishedSession = await store.getSession(sessionId)
+      if (finishedSession?.parentSessionId && finishedSession.createdBy === "agent") {
+        const parent = await store.getSession(finishedSession.parentSessionId)
+        if (parent) {
+          const event = await store.appendEvent(parent.id, null, "task_result", {
+            taskId: finishedSession.id,
+            title: finishedSession.title,
+            status,
+            text: text.slice(0, 500),
+            summary: text.slice(0, 500),
+          })
+          if (!this.durable) this.bus.emit(`session:${parent.id}`, event)
+          const summary = `[moyai child-done] Child session ${finishedSession.id} ("${finishedSession.title}") finished with status=${status}. Run \`moyai snapshot ${finishedSession.id}\` to inspect its transcript.`
+          const wake = async (attempt = 0): Promise<void> => {
+            try {
+              await this.startTurn({
+                sessionId: parent.id,
+                prompt: summary,
+                userId: parent.userId,
+                teamId: parent.teamId,
+                interactive: false,
+                operationKey: `child-done-${run.id}`,
+              })
+            } catch (err) {
+              if (err instanceof SessionBusy && attempt < 5) {
+                setTimeout(() => void wake(attempt + 1), 1500).unref()
+              }
+            }
+          }
+          void wake()
+        }
+      }
+    }
   }
 
   private async executeRun(run: Run, actor: TurnActor, recovery?: Recovery): Promise<void> {
@@ -450,6 +591,10 @@ export class SessionOrchestrator {
       let firstTokenRecorded = false
       const secrets: string[] = []
       let renewal: NodeJS.Timeout | undefined
+      const heartbeat = !this.durable && this.store instanceof PostgresStore
+        ? setInterval(() => void (this.store as PostgresStore).touchSession(sessionId).catch(() => {}), 30_000)
+        : undefined
+      heartbeat?.unref()
       let submitted = recovery?.submitted ?? false
       let boundSession: Session | undefined
       let response: Response | undefined
@@ -498,7 +643,7 @@ export class SessionOrchestrator {
             const activity = await this.sandboxes.checkActivity(endpoint, headers).catch(err => {
               throw new RunnerBusy(err instanceof Error ? err.message : String(err))
             })
-            if (!activity.canRelease) throw new RunnerBusy(activity.reason ?? "Runner is still busy")
+            if (activity.activeTurns > 0) throw new RunnerBusy(activity.reason ?? "Runner is still busy")
             if (activity.needsRestore && !effectiveRestoreUrl && session.latestCheckpointKey) {
               effectiveRestoreUrl = await this.storage.getDownloadUrl(session.latestCheckpointKey)
             }
@@ -563,6 +708,7 @@ export class SessionOrchestrator {
           await this.interruptRunner(boundSession, run.id)
         }
       } finally {
+        clearInterval(heartbeat)
         clearInterval(renewal)
         await response?.body?.cancel().catch(() => {})
       }
@@ -718,7 +864,7 @@ export class SessionOrchestrator {
         return { checkpointKey: session.latestCheckpointKey ?? "" }
       }
 
-      const harness = this.getHarness(session.harnessId)
+      const harness = await this.resolveHarness(session.userId, session.harnessId)
       const checkpointKey = `checkpoints/${session.id}/epoch-${session.writerEpoch}-${Date.now()}.tar.gz`
       const uploadUrl = await this.storage.getUploadUrl(checkpointKey)
       const started = Date.now()

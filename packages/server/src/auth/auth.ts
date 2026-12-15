@@ -52,6 +52,8 @@ export function registerProxyApiAuthentication(app: FastifyInstance, config: App
     if (path.startsWith("/api/internal/checkpoints/")) return
     // The delegation MCP server authenticates a single active bot turn.
     if (path === "/api/internal/delegation/:runId") return
+    // The session-control API authenticates a per-session sealed capability token.
+    if (path.startsWith("/api/internal/session-control/")) return
     if (login) {
       if (path === login.startPath || path === "/api/auth/logout") return
       // Model and MCP relays authenticate a run capability separately from browser sessions.
@@ -90,7 +92,7 @@ function getProxyUser(request: FastifyRequest, config: AppConfig): AuthUser | nu
     id: `user-${createHash("sha256").update(email).digest("hex").slice(0, 32)}`,
     email,
     name: email.split("@")[0],
-    role: "member",
+    role: config.adminEmails.includes(email) ? "admin" : "member",
     teamId: config.githubOrganization ? `github-org:${config.githubOrganization.trim().toLowerCase()}` : "team-default",
   }
 }

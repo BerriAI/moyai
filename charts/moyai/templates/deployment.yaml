@@ -92,6 +92,10 @@ spec:
             - name: MOYAI_SANDBOX_IMAGE
               value: {{ .Values.opensandbox.sandboxImage | quote }}
             {{- end }}
+            {{- if .Values.opensandbox.fastSandboxImage }}
+            - name: MOYAI_FAST_SANDBOX_IMAGE
+              value: {{ .Values.opensandbox.fastSandboxImage | quote }}
+            {{- end }}
             {{- with .Values.opensandbox.blueprintResources }}
             - name: MOYAI_BLUEPRINT_RESOURCES
               value: {{ . | mustToJson | quote }}

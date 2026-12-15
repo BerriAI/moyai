@@ -18,11 +18,21 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
   app.get("/api/internal/gateway/mcp", async (_request, reply) =>
     reply.code(405).header("allow", "POST, DELETE").send())
 
-  for (const path of ["/v1/models", "/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/messages/count_tokens", "/mcp"]) {
+  for (const path of [
+    "/v1/models",
+    "/v1/chat/completions",
+    "/v1/responses",
+    "/v1/messages",
+    "/v1/messages/count_tokens",
+    "/mcp",
+    "/mcp-rest/tools/list",
+    "/mcp-rest/tools/call",
+  ]) {
     const catalog = path === "/v1/models"
-    const mcp = path === "/mcp"
+    const mcp = path === "/mcp" || path.startsWith("/mcp-rest/")
+    const mcpRest = path.startsWith("/mcp-rest/")
     app.route({
-      method: mcp ? ["POST", "DELETE"] : catalog ? "GET" : "POST",
+      method: mcpRest ? (path.endsWith("/list") ? "GET" : "POST") : mcp ? ["POST", "DELETE"] : catalog ? "GET" : "POST",
       url: `/api/internal/gateway${path}`,
       bodyLimit: 16 * 1024 * 1024,
       async handler(request, reply) {
@@ -65,7 +75,8 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
           headers.set("mcp-session-id", id)
         }
         let body: string | undefined
-        if (!closing) {
+        const expectsBody = !closing && request.method !== "GET"
+        if (expectsBody) {
           if (!request.body || typeof request.body !== "object" || Array.isArray(request.body)) {
             return reply.code(400).send({ error: mcp ? "Expected an MCP request." : "Expected a model request." })
           }
@@ -77,7 +88,9 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
         // gateway a bounded chance to release that session even on disconnect.
         const abort = new AbortController()
         if (!closing) reply.raw.once("close", () => abort.abort())
-        const response = await login.request(access.userId, path, {
+        const queryIdx = request.url.indexOf("?")
+        const upstreamPath = queryIdx >= 0 ? `${path}${request.url.slice(queryIdx)}` : path
+        const response = await login.request(access.userId, upstreamPath, {
           method: request.method, headers, body, signal: closing ? AbortSignal.timeout(4000) : abort.signal,
         }, access.revision)
         if (!response.ok || (!mcp && !response.body)) {

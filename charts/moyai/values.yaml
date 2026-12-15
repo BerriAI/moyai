@@ -33,6 +33,8 @@ opensandbox:
   apiKeyExistingSecret: ""
   # Sandbox image ref passed to OpenSandbox when creating/warming sandboxes
   sandboxImage: "ghcr.io/berriai/moyai-runner:2.0.0"
+  # Docker-enabled sandbox image ref for fast-sandbox (Firecracker KVM) blueprints
+  fastSandboxImage: "ghcr.io/berriai/moyai-runner-docker:2.0.0"
   # Override CPU and/or memory for new OpenSandbox workspaces by blueprint ID.
   # Omitted fields inherit the built-in defaults. Static runner Pods are sized separately.
   blueprintResources: {}

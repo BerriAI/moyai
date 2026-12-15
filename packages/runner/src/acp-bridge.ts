@@ -10,13 +10,11 @@ import {
 import type { RunnerStreamEvent, RunnerTurnRequest } from "@moyai/shared"
 import { withGitHubCredentials } from "./github-credentials.js"
 
-const ALLOWED_HARNESS_COMMANDS = new Set([
-  "claude-agent-acp",
-  "claude-code-acp",
-  "codex-acp",
-  "hermes",
-  "moyai-custom-acp",
-])
+const SAFE_COMMAND_RE = /^[a-zA-Z0-9._@+-]+$/
+
+function isValidHarnessCommand(cmd: string): boolean {
+  return Boolean(cmd) && SAFE_COMMAND_RE.test(cmd) && !cmd.includes("..") && !cmd.includes("/")
+}
 
 function stripTrailingSlashes(value: string): string {
   let out = value.trim()
@@ -115,10 +113,12 @@ export class AcpBridge {
     workspaceDir: string,
     signal: AbortSignal,
     emit: (event: RunnerStreamEvent) => void,
+    prepared?: { env: Record<string, string>; extraArgs: string[] },
   ): Promise<void> {
-    const hasBinary = await isCommandAvailable(req.harness.command)
+    const searchPath = prepared?.env.PATH ?? process.env.PATH ?? ""
+    const hasBinary = await isCommandAvailable(req.harness.command, searchPath)
     if (hasBinary) {
-      await this.runAcpStdio(req, workspaceDir, signal, emit)
+      await this.runAcpStdio(req, workspaceDir, signal, emit, prepared)
       return
     }
     emit({
@@ -133,6 +133,7 @@ export class AcpBridge {
     workspaceDir: string,
     signal: AbortSignal,
     emit: (event: RunnerStreamEvent) => void,
+    prepared?: { env: Record<string, string>; extraArgs: string[] },
   ): Promise<void> {
     let isOpenAiDirect = false
     try {
@@ -151,6 +152,8 @@ export class AcpBridge {
 
     const env = withGitHubCredentials({
       ...process.env,
+      ...prepared?.env,
+      ...req.harness.env,
       ...req.env,
       OPENAI_BASE_URL: req.gatewayBaseUrl,
       OPENAI_API_KEY: req.gatewayApiKey,
@@ -165,11 +168,11 @@ export class AcpBridge {
       ...(req.attribution.traceparent ? { TRACEPARENT: req.attribution.traceparent } : {}),
     }, req.env)
 
-    if (!ALLOWED_HARNESS_COMMANDS.has(req.harness.command)) {
-      throw new Error(`Harness command '${req.harness.command}' is not in the certified allowlist`)
+    if (!isValidHarnessCommand(req.harness.command)) {
+      throw new Error(`Harness command '${req.harness.command}' is invalid`)
     }
 
-    const args = [...req.harness.args]
+    const args = [...req.harness.args, ...(prepared?.extraArgs ?? [])]
     const child: ChildProcessWithoutNullStreams = spawn(req.harness.command, args, {
       cwd: workspaceDir,
       env,
@@ -209,6 +212,13 @@ export class AcpBridge {
         }
       })
       .onRequest(methods.client.session.requestPermission, async ({ params }) => {
+        if (req.sessionControl?.turnSource === "delegated") {
+          emit({
+            type: "status",
+            message: `Auto-cancelled interactive permission prompt '${params.toolCall.title ?? "permission"}' on delegated turn`,
+          })
+          return { outcome: { outcome: "cancelled" } }
+        }
         const once = params.options.find(option => option.kind === "allow_once")
         if (!once || signal.aborted || !streamingPrompt || params.sessionId !== sessionId) {
           return { outcome: { outcome: "cancelled" } }
@@ -393,9 +403,9 @@ export class AcpBridge {
   }
 }
 
-async function isCommandAvailable(cmd: string): Promise<boolean> {
-  if (!ALLOWED_HARNESS_COMMANDS.has(cmd)) return false
-  const pathDirs = (process.env.PATH ?? "").split(delimiter).filter(Boolean)
+async function isCommandAvailable(cmd: string, pathEnv = process.env.PATH ?? ""): Promise<boolean> {
+  if (!isValidHarnessCommand(cmd)) return false
+  const pathDirs = pathEnv.split(delimiter).filter(Boolean)
   for (const dir of pathDirs) {
     try {
       await access(join(dir, cmd), constants.X_OK)
