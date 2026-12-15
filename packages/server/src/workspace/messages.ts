@@ -203,6 +203,7 @@ export class WorkspaceMessages {
       void (async () => {
         try {
           const answer = await this.waitForReply(
+            installation,
             { signal, reply: text => deliver(entry, text) },
             entry.sessionId, entry.runId, entry.cursor,
           )
@@ -280,7 +281,7 @@ export class WorkspaceMessages {
       this.watching.add(run.id)
       let answer: string | undefined
       try {
-        answer = await this.waitForReply(context, session.id, run.id, session.latestEventSeq)
+        answer = await this.waitForReply(installation, context, session.id, run.id, session.latestEventSeq)
       } finally {
         this.watching.delete(run.id)
       }
@@ -299,7 +300,13 @@ export class WorkspaceMessages {
     }
   }
 
-  private async waitForReply(context: Pick<WorkspaceContext, "signal" | "reply">, sessionId: string, runId: string, cursor: number) {
+  private async waitForReply(
+    installation: string,
+    context: Pick<WorkspaceContext, "signal" | "reply">,
+    sessionId: string,
+    runId: string,
+    cursor: number,
+  ) {
     const signal = AbortSignal.any([context.signal, AbortSignal.timeout(60 * 60 * 1000)])
     let finish: (text: string | undefined) => void
     const result = new Promise<string | undefined>(resolve => { finish = resolve })
@@ -310,7 +317,10 @@ export class WorkspaceMessages {
       if (event.kind === "error") finish("The task failed. Open the session in Moyai for details.")
       if (event.kind === "status" && event.payload.status === "interrupted") finish("The task was interrupted in Moyai.")
       if (event.kind === "approval_request") {
-        void context.reply(`Review the pending approval in your session at ${this.publicUrl}.`).catch(() => {})
+        const approvalId = typeof event.payload.approvalId === "string" ? event.payload.approvalId : String(event.seq)
+        void this.store.recordWebhookDelivery(`${installation}:approval:${runId}:${approvalId}`, this.channel.id)
+          .then(first => first ? context.reply(`Review the pending approval in your session at ${this.publicUrl}.`) : undefined)
+          .catch(() => {})
       }
     }
     const unsubscribe = this.sessions.watchEvents(sessionId, cursor, receive, () => {
