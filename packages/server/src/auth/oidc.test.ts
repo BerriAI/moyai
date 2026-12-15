@@ -75,6 +75,7 @@ const oidcWithGatewayConfig = loadConfig({
   MOYAI_OIDC_AUDIENCE: "litellm-gateway",
   LITELLM_API_URL: gatewayUrl,
   MOYAI_SESSION_SECRET: testSecret,
+  MOYAI_TEMPORAL_ENABLED: "false",
 })
 
 describe("OIDC login and direct LiteLLM JWT forwarding", () => {
@@ -453,6 +454,7 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
       MOYAI_OIDC_ISSUER: idpIssuer,
       MOYAI_OIDC_CLIENT_ID: clientId,
       MOYAI_SESSION_SECRET: testSecret,
+      MOYAI_TEMPORAL_ENABLED: "false",
     })
     const server = await createServer({ config: standaloneConfig })
     try {
