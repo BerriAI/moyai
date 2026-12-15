@@ -57,8 +57,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     return reply.status(500).send({ error: message })
   })
 
-  const restoreMarkerName = ".moyai-restore-pending"
-  const restoreMarker = join(workspaceDir, restoreMarkerName)
+  const restoreMarker = `${resolve(workspaceDir)}.moyai-restore-pending`
   const isRestorePending = () => restorePending || existsSync(restoreMarker)
 
   const activityState = () => ({
@@ -87,6 +86,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     try {
       turn = undefined
       restorePending = false
+      await rm(restoreMarker, { force: true })
       started.clear()
       decisions.clear()
       await mkdir(workspaceDir, { recursive: true })
@@ -184,18 +184,23 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       if (event.type === "complete" || event.type === "error") terminal = event
       else stream.emit(event, secrets)
     }
-    if (parsed.restoreUrl) restorePending = true
     try {
       if (parsed.restoreUrl) {
         await mkdir(workspaceDir, { recursive: true })
-        await writeFile(restoreMarker, "1", "utf8")
+        const existing = await readdir(workspaceDir)
+        if (existing.length === 0) {
+          restorePending = true
+          await writeFile(restoreMarker, "1", "utf8")
+        }
         const bundle = await abortable(downloadBundle(parsed.restoreUrl), controller.signal)
         controller.signal.throwIfAborted()
+        if (!restorePending) {
+          restorePending = true
+          await writeFile(restoreMarker, "1", "utf8")
+        }
         const entries = await readdir(workspaceDir)
         await Promise.all(
-          entries
-            .filter((entry) => entry !== restoreMarkerName)
-            .map((entry) => rm(join(workspaceDir, entry), { recursive: true, force: true })),
+          entries.map((entry) => rm(join(workspaceDir, entry), { recursive: true, force: true })),
         )
         await extractWorkspaceBundle(workspaceDir, bundle)
         await rm(restoreMarker, { force: true })
