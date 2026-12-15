@@ -17,10 +17,15 @@ jobs:
         with:
           node-version: 22
           cache: npm
-      - run: npm ci
-      - run: npm run typecheck
-      - run: npm test
+      - run: npm ci --no-audit --no-fund
       - run: npm run build
+      - name: Typecheck web and run tests
+        run: |
+          npm run typecheck -w @moyai/web &
+          p1=$!
+          npm test &
+          p2=$!
+          wait $p1 && wait $p2
       - uses: azure/setup-helm@v4
       - run: helm lint charts/moyai
       - name: Check Helm chart external Temporal and placement values
