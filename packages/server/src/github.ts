@@ -79,7 +79,7 @@ export class GitHubAccess {
       const app = this.connections.app(settings)
       const managedApp = Boolean(settings && !this.connections.legacyApp)
       const installations = settings && app && managedApp
-        ? (await Promise.all(settings.installations.map(item => this.findInstallationById(app, item)))).filter(item => item !== null)
+        ? (await Promise.all(settings.installations.map(item => this.refreshInstallation(app, item)))).filter(item => item !== null)
         : []
       const active = installations.filter(item => !item.suspended_at)
       const organizations = [...new Set(active.map(item => item.account.login))]
@@ -135,8 +135,8 @@ export class GitHubAccess {
         if (!app) return []
         const installations = (await this.userInstallations(token)).filter(item => item.id === callback.installationId)
         return (await Promise.all(installations.map(async item => {
-          const match = await this.findInstallationById(app, item)
-          return match && !match.suspended_at ? item : null
+          const match = await this.findInstallationById(app, item.id)
+          return match && !match.suspended_at ? { id: match.id, organization: match.account.login } : null
         }))).filter(item => item !== null)
       })
   }
@@ -181,27 +181,24 @@ export class GitHubAccess {
       return { token: link.token, scopeLabel: link.login, repositories: await this.repositoriesForUserToken(link.token) }
     }
     const accessible = new Set((await this.userInstallations(link.token)).map(item => item.id))
+    const app = this.connections.app(settings)!
     const installations = await Promise.all(settings.installations.filter(item => accessible.has(item.id)).map(async item => {
+      const installation = await this.refreshInstallation(app, item)
+      if (!installation || installation.suspended_at || (requireContents && permission(installation.permissions.contents) === "none")) return null
       const writable = new Set<string>()
-      const repositories = await this.repositoriesForToken(link.token, `/user/installations/${item.id}/repositories`, item.organization, writable)
-      return { item, repositories, writable }
-    }))
+      const repositories = await this.repositoriesForToken(link.token, `/user/installations/${installation.id}/repositories`, installation.account.login, writable)
+      return { installation, repositories, writable }
+    })).then(items => items.filter(item => item !== null))
     const scoped = new Map<string, string>()
     if (requireContents) {
-      const app = this.connections.app(settings)!
-      for (const { item, repositories, writable } of installations) {
-        const installation = await this.findInstallationById(app, item)
-        if (!installation || installation.suspended_at || permission(installation.permissions.contents) === "none") {
-          repositories.length = 0
-          continue
-        }
+      for (const { installation, repositories, writable } of installations) {
         for (const access of ["read", "write"] as const) {
           const allowed = repositories.filter(repo => writable.has(repo.id) === (access === "write"))
           for (let offset = 0; offset < allowed.length; offset += 500) {
             const batch = allowed.slice(offset, offset + 500)
             const contents = access === "write" && permission(installation.permissions.contents) === "write" ? "write" : "read"
             const pullRequests = permission(installation.permissions.pull_requests)
-            const token = await this.createInstallationToken(app, item.id, {
+            const token = await this.createInstallationToken(app, installation.id, {
               repository_ids: batch.map(repo => Number(repo.id)),
               permissions: {
                 contents,
@@ -310,13 +307,18 @@ export class GitHubAccess {
     return parsed.data
   }
 
-  private async findInstallationById(app: AppKey, install: Install): Promise<Installation | null> {
-    const response = await this.request(`/app/installations/${install.id}`, this.appJwt(app))
+  private async refreshInstallation(app: AppKey, stored: Install): Promise<Installation | null> {
+    const installation = await this.findInstallationById(app, stored.id)
+    if (installation) await this.connections.refreshOrganization(app.id, stored, installation.account.login)
+    return installation
+  }
+
+  private async findInstallationById(app: AppKey, id: number): Promise<Installation | null> {
+    const response = await this.request(`/app/installations/${id}`, this.appJwt(app))
     if (response.status === 404) return null
     if (!response.ok) throw new GitHubAccessError("GitHub repository access could not be checked. Try again shortly.")
     const parsed = InstallationSchema.safeParse(await this.readJson(response))
-    if (!parsed.success || parsed.data.id !== install.id || String(parsed.data.app_id) !== app.id
-      || parsed.data.account.login.toLowerCase() !== install.organization.toLowerCase()) return null
+    if (!parsed.success || parsed.data.id !== id || String(parsed.data.app_id) !== app.id) return null
     return parsed.data
   }
 

@@ -94,6 +94,7 @@ describe("self-service GitHub access", () => {
     let refreshes = 0
     let apiCalls = 0
     let accessibleInstall = false
+    let organization = "Example"
     const stub: typeof fetch = async (input, init) => {
       apiCalls++
       const url = new URL(String(input))
@@ -123,10 +124,10 @@ describe("self-service GitHub access", () => {
       if (url.pathname === "/app/installations/17") {
         assert.equal(typeof auth, "string")
         assert.equal(JSON.parse(Buffer.from(auth!.split(".")[1]!, "base64url").toString()).iss, "42")
-        return json(installation)
+        return json({ ...installation, account: { ...installation.account, login: organization } })
       }
       if (url.pathname === "/user") return json({ login: "octocat" })
-      if (url.pathname === "/user/installations/17/repositories") return json({ repositories: [{ ...repository(1), permissions: { push: false } }] })
+      if (url.pathname === "/user/installations/17/repositories") return json({ repositories: [{ ...repository(1), owner: { login: organization }, permissions: { push: false } }] })
       if (url.pathname === "/app/installations/17/access_tokens") {
         assert.equal(init?.method, "POST")
         assert.deepEqual(JSON.parse(String(init?.body)), { repository_ids: [1], permissions: { contents: "read", pull_requests: "read" } })
@@ -205,6 +206,11 @@ describe("self-service GitHub access", () => {
     assert.deepEqual(scopedSecrets, [scopedToken])
     assert.ok(!JSON.stringify(env).includes(refreshedToken))
     assert.ok(!JSON.stringify(workspaceFiles).includes(scopedToken))
+    organization = "Renamed"
+    assert.deepEqual((await restarted.github.repositoryCatalog(memberId)).repositories.map(repo => repo.fullName), ["Renamed/repo-1"])
+    assert.deepEqual((await app.inject({ url: "/api/github/status", headers: member })).json().organizations, ["Renamed"])
+    assert.deepEqual((await restarted.github.connections.settings())?.installations, [{ id: 17, organization: "Renamed" }])
+    assert.deepEqual(JSON.parse((await restarted.github.workspaceContext(memberId)).env.MOYAI_GITHUB_REPO_TOKENS!), { "renamed/repo-1": scopedToken })
     assert.equal((await restarted.app.inject({ method: "POST", url: "/api/github/disconnect", headers: member })).statusCode, 200)
     assert.equal((await app.inject({ url: "/api/github/status", headers: member })).json().linkedAccount, null)
   })

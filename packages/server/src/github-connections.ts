@@ -116,6 +116,17 @@ export class GitHubConnections {
     return this.decode<AppSettings>(appKey, await this.store.getGatewayGrant(appKey))
   }
 
+  async refreshOrganization(appId: string, previous: Install, organization: string): Promise<void> {
+    if (previous.organization === organization) return
+    await this.store.updateGatewayGrant(appKey, async raw => {
+      const settings = this.decode<AppSettings>(appKey, raw)
+      if (!settings || String(settings.app.id) !== appId) return raw
+      const installations = settings.installations.map(item =>
+        item.id === previous.id && item.organization === previous.organization ? { ...item, organization } : item)
+      return this.box.seal(appKey, { ...settings, installations })
+    })
+  }
+
   client(settings: AppSettings | null, forInstall = false): OAuthClient | null {
     if (!forInstall && this.legacyClient) return this.legacyClient
     if (this.legacyApp) return this.legacyClient
