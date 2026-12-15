@@ -320,7 +320,7 @@ export class SessionOrchestrator {
     if (this.durable && store instanceof PostgresStore) {
       await store.enqueue(
         { id: run.id, kind: "turn", sessionId: session.id, runId: run.id },
-        actor.userId, actor.teamId, actor.interactive, actor.loginRevision,
+        actor.userId, actor.teamId, actor.interactive, actor.loginRevision ?? undefined,
       )
     }
     return { run, event, actor, deduplicated: false }

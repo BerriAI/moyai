@@ -33,15 +33,11 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
   // Public signed HTTP Events API webhook (Slack retries if not acknowledged within 3s).
   app.register(async events => {
     const rawBodies = new WeakMap<FastifyRequest, Buffer>()
-    events.addContentTypeParser("application/json", { parseAs: "buffer" }, (request, body, done) => {
-      const buffer = Buffer.isBuffer(body) ? body : Buffer.from(body)
-      rawBodies.set(request, buffer)
-      if (buffer.length === 0) return done(null, {})
-      try {
-        done(null, JSON.parse(buffer.toString("utf8")))
-      } catch (err) {
-        done(err as Error, undefined)
-      }
+    const parseJson = events.getDefaultJsonParser("error", "error")
+    events.removeContentTypeParser("application/json")
+    events.addContentTypeParser<Buffer>("application/json", { parseAs: "buffer" }, (request, body, done) => {
+      rawBodies.set(request, body)
+      parseJson(request, body.toString("utf8"), done)
     })
     events.post("/hooks/slack/events", { bodyLimit: 131_072 }, async (request, reply) => {
       if (!slack) return reply.code(401).send({ error: "Slack integration is not configured." })

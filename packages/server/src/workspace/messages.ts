@@ -51,7 +51,7 @@ export class SecretBox {
   }
 }
 
-// The subset of AgentChat's normalized message context used by Moyai.
+// Normalized workspace message context passed to Moyai.
 export interface WorkspaceContext {
   sender: { id: string }
   message: { id: string; text: string; metadata: Readonly<Record<string, unknown>> }
