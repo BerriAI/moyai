@@ -35,6 +35,9 @@ export const SessionSchema = z.object({
   parentSessionId: z.string().nullable().default(null),
   linkedFromSessionId: z.string().nullable().default(null),
   botId: z.string().nullable().default(null),
+  isBotChat: z.boolean().optional(),
+  automationId: z.string().nullable().optional(),
+  taskKey: z.string().nullable().optional(),
   harnessId: z.string(),
   blueprintId: z.string(),
   modelId: z.string(),
@@ -71,6 +74,8 @@ export type Run = z.infer<typeof RunSchema>
 
 export const SessionEventKindSchema = z.enum([
   "user_message",
+  "task_started",
+  "task_result",
   "assistant_delta",
   "assistant_message",
   "tool_call",

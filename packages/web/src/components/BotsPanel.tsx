@@ -1,5 +1,5 @@
 import React from "react"
-import { ArrowRight, Bot as BotIcon, Check, ChevronLeft, Plus, Search, Settings2 } from "lucide-react"
+import { ArrowRight, Bot as BotIcon, Check, ChevronLeft, MessageSquare, Plus, Search, Settings2 } from "lucide-react"
 import type { Bot, Session } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
@@ -23,6 +23,7 @@ function BotEditor({ open, onClose, bot, onSaved }: { open: boolean; onClose: ()
   const [search, setSearch] = React.useState("")
   const [draft, setDraft] = React.useState<BotDraft>(bot ?? TEMPLATES[0])
   const [busy, setBusy] = React.useState(false)
+  const [limit, setLimit] = React.useState(String(bot?.maxChildSessions ?? 5))
   const [enabled, setEnabled] = React.useState(bot?.enabled ?? true)
   const [error, setError] = React.useState("")
   const template = TEMPLATES.find((item) => item.id === templateId)!
@@ -31,7 +32,7 @@ function BotEditor({ open, onClose, bot, onSaved }: { open: boolean; onClose: ()
     if (!draft.name.trim() || busy) return
     setBusy(true); setError("")
     try {
-      const body = { name: draft.name.trim(), description: draft.description.trim(), systemPrompt: draft.systemPrompt, avatarIcon: draft.avatarIcon, avatarColor: draft.avatarColor, enabled }
+      const body = { name: draft.name.trim(), description: draft.description.trim(), systemPrompt: draft.systemPrompt, avatarIcon: draft.avatarIcon, avatarColor: draft.avatarColor, enabled, maxChildSessions: Number(limit) }
       const res = bot ? await api.updateBot(bot.id, body) : await api.createBot(body)
       onSaved(res.bot); onClose()
     } catch (e) { setError(errorMessage(e)) } finally { setBusy(false) }
@@ -68,15 +69,30 @@ function BotEditor({ open, onClose, bot, onSaved }: { open: boolean; onClose: ()
         <Field label="Description" hint="A short summary shown in your bot list."><input maxLength={240} placeholder="What does this bot help with?" value={draft.description} onChange={(e) => setDraft({ ...draft, description: e.target.value })} /></Field>
         <div className="bot-appearance"><span className="bot-field-label">Icon & color</span><div className="bot-icon-options" role="group" aria-label="Bot icon">{Object.entries(BOT_ICONS).map(([key, Icon]) => <button type="button" key={key} className={draft.avatarIcon === key ? "selected" : ""} aria-label={`${key} icon`} aria-pressed={draft.avatarIcon === key} onClick={() => setDraft({ ...draft, avatarIcon: key as Bot["avatarIcon"] })}><Icon size={20} /></button>)}</div>
         <div className="bot-color-options" role="group" aria-label="Bot color">{BOT_COLORS.map((color) => <button key={color} type="button" className={`bot-color-${color} ${draft.avatarColor === color ? "selected" : ""}`} aria-label={`${color} color`} aria-pressed={draft.avatarColor === color} onClick={() => setDraft({ ...draft, avatarColor: color })}><span />{draft.avatarColor === color && <Check size={12} />}</button>)}</div></div>
-        <Field label="Instructions" hint="Applied each time you start a task with this bot."><textarea rows={5} placeholder="Describe its role, how it should work, and what a good result looks like…" value={draft.systemPrompt} onChange={(e) => setDraft({ ...draft, systemPrompt: e.target.value })} /></Field>
-        {bot && <label className="bot-enabled"><input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} /><span>Available for new tasks</span></label>}
+        <Field label="Instructions" hint="Applied to chat messages and background tasks."><textarea rows={5} placeholder="Describe its role, how it should work, and what a good result looks like…" value={draft.systemPrompt} onChange={(e) => setDraft({ ...draft, systemPrompt: e.target.value })} /></Field>
+        <Field label="Concurrent background tasks" hint="Includes automations. Set to 0 to allow chat only.">
+          <input type="number" min={0} required value={limit} onChange={event => setLimit(event.target.value)} />
+        </Field>
+        {bot && <label className="bot-enabled"><input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} /><span>Available for chats and tasks</span></label>}
       </form>}
     </div>
   </ManagementDialog>
 }
 
+// A lost response can be retried from either composer without starting a second task.
+export function useDelegateTask() {
+  const pending = React.useRef<{ prompt: string; key: string } | null>(null)
+  return async (botId: string, prompt: string, parentSessionId?: string) => {
+    if (pending.current?.prompt !== prompt) pending.current = { prompt, key: crypto.randomUUID() }
+    const task = await api.delegateBot(botId, prompt, pending.current.key, parentSessionId)
+    pending.current = null
+    return task.session
+  }
+}
+
 export function BotTaskDialog({ bot, onClose, onOpenSession }: { bot: Bot | null; onClose: () => void; onOpenSession: (id: string) => void }) {
   const [prompt, setPrompt] = React.useState("")
+  const delegate = useDelegateTask()
   const [busy, setBusy] = React.useState(false)
   const [error, setError] = React.useState("")
   React.useEffect(() => { setPrompt(""); setError("") }, [bot?.id])
@@ -84,16 +100,35 @@ export function BotTaskDialog({ bot, onClose, onOpenSession }: { bot: Bot | null
     event.preventDefault()
     if (!bot || !prompt.trim() || busy) return
     setBusy(true); setError("")
-    try { const result = await api.delegateBot(bot.id, prompt.trim()); onClose(); onOpenSession(result.session.id) }
+    try {
+      const session = await delegate(bot.id, prompt.trim())
+      onClose()
+      onOpenSession(session.id)
+    }
     catch (e) { setError(errorMessage(e)) } finally { setBusy(false) }
   }
-  return <ManagementDialog open={Boolean(bot)} onOpenChange={(value) => { if (!value && !busy) onClose() }} title={`Work with ${bot?.name ?? "your bot"}`} description="Give your bot a concrete task. Its saved instructions will be included automatically."
+  return <ManagementDialog open={Boolean(bot)} onOpenChange={(value) => { if (!value && !busy) onClose() }} title={`Work with ${bot?.name ?? "your bot"}`} description="The task runs in a separate session and reports back to your bot chat."
     footer={<><Button variant="outline" disabled={busy} onClick={onClose}>Cancel</Button><Button form="bot-task" type="submit" disabled={busy || !prompt.trim()}>{busy ? "Starting…" : "Start session"}<ArrowRight size={15} /></Button></>}>
     {bot && <form id="bot-task" className="management-form" onSubmit={(e) => void start(e)}><div className="bot-task-identity"><BotAvatar bot={bot} /><div><strong>{bot.name}</strong><p>{bot.description || "Your reusable bot"}</p></div></div>{error && <ErrorNotice>{error}</ErrorNotice>}<Field label="What would you like done?"><textarea autoFocus required rows={5} value={prompt} onChange={(e) => setPrompt(e.target.value)} placeholder="Describe the outcome, relevant context, and how to verify it…" /></Field>{bot.systemPrompt && <details className="management-details"><summary>Bot instructions</summary><p className="bot-instructions-preview">{bot.systemPrompt}</p></details>}</form>}
   </ManagementDialog>
 }
 
+function useBotChat(onOpenSession: (id: string) => void) {
+  const [error, setError] = React.useState("")
+  const open = async (bot: Bot) => {
+    setError("")
+    try {
+      const { session } = await api.openBotChat(bot.id)
+      onOpenSession(session.id)
+    } catch (err) {
+      setError(errorMessage(err))
+    }
+  }
+  return { open, error }
+}
+
 export function BotsPanel({ onOpenSession }: { onOpenSession: (id: string) => void }) {
+  const chat = useBotChat(onOpenSession)
   const [bots, setBots] = React.useState<Bot[]>([])
   const [search, setSearch] = React.useState("")
   const [loading, setLoading] = React.useState(true)
@@ -109,12 +144,18 @@ export function BotsPanel({ onOpenSession }: { onOpenSession: (id: string) => vo
   return <div className="management-panel"><div className="panel-content">
     <PanelHeader title="Your bots" description="A familiar team for the work you do again and again."><Button onClick={() => setEditing("new")}><Plus size={16} />Create bot</Button></PanelHeader>
     {error && <ErrorNotice>{error}<br /><Button variant="outline" onClick={() => void load()}>Try again</Button></ErrorNotice>}
+    {chat.error && <ErrorNotice>{chat.error}</ErrorNotice>}
     {loading ? <div className="bot-loading" role="status">Loading your bots…</div> : error && bots.length === 0 ? null : bots.length === 0 ? <EmptyState icon={BotIcon} title="Make room for your first bot" description="Choose a role, give it a name, and save instructions you can use for every task."><Button onClick={() => setEditing("new")}><Plus size={16} />Create bot</Button></EmptyState> : <>
       <div className="management-toolbar"><SearchField value={search} onChange={setSearch} placeholder="Search your bots" /><span className="management-count">{bots.length} {bots.length === 1 ? "bot" : "bots"}</span></div>
       <div className="bot-collection">{filtered.map((bot) => <article key={bot.id} className="bot-card">
         <div className="bot-card-top"><BotAvatar bot={bot} /><Button variant="ghost" size="icon" aria-label={`Edit ${bot.name}`} onClick={() => setEditing(bot)}><Settings2 size={16} /></Button></div>
-        <button className="bot-card-title" disabled={!bot.enabled} onClick={() => setActive(bot)}>{bot.name}</button><p>{bot.description || bot.systemPrompt || "A reusable bot, ready for your next task."}</p>
-        <div className="bot-card-footer"><span className={`management-status ${bot.enabled ? "active" : ""}`}>{bot.enabled ? "Ready" : "Disabled"}</span><Button variant="ghost" disabled={!bot.enabled} onClick={() => setActive(bot)}>Start task <ArrowRight size={14} /></Button></div>
+        <button className="bot-card-title" disabled={!bot.enabled} onClick={() => void chat.open(bot)}>{bot.name}</button><p>{bot.description || bot.systemPrompt || "A reusable bot, ready for your next task."}</p>
+        <div className="bot-card-footer">
+          <Button variant="ghost" disabled={!bot.enabled || !bot.maxChildSessions} onClick={() => setActive(bot)}>
+            {bot.enabled ? "Start task" : "Disabled"}
+          </Button>
+          <Button size="sm" disabled={!bot.enabled} onClick={() => void chat.open(bot)}><MessageSquare size={14} /> Chat</Button>
+        </div>
       </article>)}</div>
       {!filtered.length && <EmptyState icon={Search} title="No bots found" description="Try a different name or description." />}
     </>}
@@ -122,8 +163,8 @@ export function BotsPanel({ onOpenSession }: { onOpenSession: (id: string) => vo
 }
 
 export function HomeBots({ sessions, onViewAll, onOpenSession }: { sessions: Session[]; onViewAll: () => void; onOpenSession: (id: string) => void }) {
+  const chat = useBotChat(onOpenSession)
   const [bots, setBots] = React.useState<Bot[]>([])
-  const [active, setActive] = React.useState<Bot | null>(null)
   React.useEffect(() => {
     let mounted = true
     const load = () => void api.listBots().then((r) => { if (mounted) setBots(r.bots.filter((b) => b.enabled).slice(0, 6)) }).catch(() => {})
@@ -132,9 +173,9 @@ export function HomeBots({ sessions, onViewAll, onOpenSession }: { sessions: Ses
   }, [])
   return <section className="home-bots" aria-label="Your bots"><div className="home-bots-heading"><h2>Your bots</h2><button onClick={onViewAll}>{bots.length ? "View all" : "Create a bot"}<ArrowRight size={13} /></button></div>
     {bots.length ? <div className="home-bot-list">{bots.map((bot) => {
-      const recent = sessions.filter((s) => s.botId === bot.id).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0]
-      return <button key={bot.id} className="home-bot" onClick={() => setActive(bot)}><BotAvatar bot={bot} /><span><strong>{bot.name}</strong><small>{recent?.title || bot.description || "Ready for your next task"}</small></span></button>
+      const recent = sessions.filter((s) => s.botId === bot.id && !s.isBotChat).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0]
+      return <button key={bot.id} className="home-bot" onClick={() => void chat.open(bot)}><BotAvatar bot={bot} /><span><strong>{bot.name}</strong><small>{recent?.title || bot.description || "Ready for your next task"}</small></span></button>
     })}</div> : <p className="management-muted">Save a role and instructions for work you do often.</p>}
-    <BotTaskDialog bot={active} onClose={() => setActive(null)} onOpenSession={onOpenSession} />
+    {chat.error && <ErrorNotice>{chat.error}</ErrorNotice>}
   </section>
 }

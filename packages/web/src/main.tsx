@@ -35,6 +35,7 @@ function App({ account }: { account?: GatewayAccount }) {
 
   const [selectedHarness, setSelectedHarnessState] = React.useState("claude-code")
   const [selectedModel, setSelectedModel] = React.useState(account ? "" : "claude-opus-4-6")
+  const [sessionError, setSessionError] = React.useState("")
   const [modelError, setModelError] = React.useState("")
   const setSelectedHarness = React.useCallback(
     (harnessId: string) => {
@@ -119,6 +120,7 @@ function App({ account }: { account?: GatewayAccount }) {
       setApprovals([])
       return
     }
+    setSessionError("")
     let unsub: (() => void) | null = null
     let cancelled = false
 
@@ -132,6 +134,8 @@ function App({ account }: { account?: GatewayAccount }) {
         setEvents((prev) => (prev.some((p) => p.seq === evt.seq) ? prev : [...prev, evt]))
         if (
           evt.kind === "assistant_message" ||
+          evt.kind === "task_started" ||
+          evt.kind === "task_result" ||
           evt.kind === "sandbox_allocated" ||
           evt.kind === "sandbox_checkpointed" ||
           evt.kind === "sandbox_released" ||
@@ -139,12 +143,18 @@ function App({ account }: { account?: GatewayAccount }) {
           evt.kind === "error"
         ) {
           void api.getSession(activeSessionId).then((fresh) => {
+            if (cancelled) return
             setActiveSession(fresh.session)
             setApprovals(fresh.approvals)
           })
           void refreshSessions()
         }
       })
+    }).catch(error => {
+      if (cancelled) return
+      setSessionError(error.message)
+      setActiveSessionId(null)
+      void refreshSessions()
     })
 
     return () => {
@@ -166,7 +176,7 @@ function App({ account }: { account?: GatewayAccount }) {
       setActiveSessionId(res.session.id)
       return
     }
-    await api.sendMessage(activeSessionId, prompt, selectedModel)
+    await api.sendMessage(activeSessionId, prompt, activeSession?.isBotChat ? undefined : selectedModel)
   }
 
   return (
@@ -183,9 +193,13 @@ function App({ account }: { account?: GatewayAccount }) {
         activeSessionId={activeSessionId}
         onSelectSession={selectSession}
         onDeleteSession={async (id) => {
-          await api.deleteSession(id)
-          if (activeSessionId === id) setActiveSessionId(null)
-          await refreshSessions()
+          try {
+            await api.deleteSession(id)
+            if (activeSessionId === id) setActiveSessionId(null)
+            await refreshSessions()
+          } catch (error) {
+            setSessionError(error instanceof Error ? error.message : "Could not delete this session.")
+          }
         }}
       />
       <main className="main" inert={mobileOpen}>
@@ -193,8 +207,10 @@ function App({ account }: { account?: GatewayAccount }) {
           <SidebarToggle collapsed={!mobileOpen} onToggle={() => setMobileOpen((open) => !open)} />
         </div>
         {modelError && <div className="action-toast" role="alert">{modelError}<button onClick={() => location.reload()}>Retry</button></div>}
-        {activeTab === "sessions" && (
+        {sessionError && <div className="action-toast" role="alert">{sessionError}<button onClick={() => setSessionError("")}>Dismiss</button></div>}
+        {activeTab === "sessions" && (activeSession?.id ?? null) === activeSessionId && (
           <SessionView
+            key={activeSessionId}
             session={activeSession}
             sessions={sessions}
             events={events}
@@ -203,7 +219,7 @@ function App({ account }: { account?: GatewayAccount }) {
             models={models}
             selectedHarness={selectedHarness}
             selectedModel={selectedModel}
-            onSelectSession={setActiveSessionId}
+            onSelectSession={(id) => { setActiveSessionId(id); void refreshSessions() }}
             onViewBots={() => setActiveTab("bots")}
             onManageRepositories={() => setActiveTab("integrations")}
             onChangeHarness={setSelectedHarness}

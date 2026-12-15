@@ -231,7 +231,17 @@ export class AcpBridge {
               })
             }
           }
-          const setup = { cwd: workspaceDir, mcpServers: gatewayMcpServers(req, caps) }
+          const mcpServers = gatewayMcpServers(req, caps)
+          if (caps?.mcpCapabilities?.http) {
+            for (const [name, endpoint] of Object.entries({ moyai: req.delegation, hindsight: req.hindsight })) {
+              if (!endpoint) continue
+              mcpServers.push({
+                name, type: "http", url: assertHttpUrl(endpoint.url).href,
+                headers: [{ name: "Authorization", value: `Bearer ${endpoint.token}` }],
+              })
+            }
+          }
+          const setup = { cwd: workspaceDir, mcpServers }
           let options: SessionConfigOption[] | null | undefined
           if (sessionId) {
             if (caps?.sessionCapabilities?.resume) {
