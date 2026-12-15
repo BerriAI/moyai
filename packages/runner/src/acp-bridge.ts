@@ -221,6 +221,7 @@ export class AcpBridge {
         let promptContext: Context = context.active()
         let promptSpan: Span | null = null
         const activeToolSpans = new Map<string, Span>()
+        const activeApprovalSpans = new Map<string, Span>()
 
         const onAbort = () => {
           if (activeNativeSessionId) {
@@ -343,6 +344,7 @@ export class AcpBridge {
               },
               promptContext,
             )
+            activeApprovalSpans.set(approvalId, approvalSpan)
             emit({
               type: "approval_request",
               approvalId,
@@ -353,9 +355,11 @@ export class AcpBridge {
             const decision = await new Promise<{ approved: boolean; reason?: string }>((resolve) => {
               this.pendingApprovals.set(approvalId, resolve)
             })
-            approvalSpan.setAttribute("moyai.approval.approved", decision.approved)
-            approvalSpan.setStatus({ code: SpanStatusCode.OK })
-            approvalSpan.end()
+            if (activeApprovalSpans.delete(approvalId)) {
+              approvalSpan.setAttribute("moyai.approval.approved", decision.approved)
+              approvalSpan.setStatus({ code: SpanStatusCode.OK })
+              approvalSpan.end()
+            }
             sendResponse(msg.id as number | string, {
               outcome: decision.approved
                 ? { outcome: "selected", optionId: allowOptionId }
@@ -511,6 +515,12 @@ export class AcpBridge {
             toolSpan.end()
           }
           activeToolSpans.clear()
+          for (const [approvalId, approvalSpan] of activeApprovalSpans) {
+            this.pendingApprovals.delete(approvalId)
+            approvalSpan.setStatus({ code: SpanStatusCode.ERROR, message: "Turn ended while approval pending" })
+            approvalSpan.end()
+          }
+          activeApprovalSpans.clear()
           signal.removeEventListener("abort", onAbort)
           child.stdin.end()
           child.kill("SIGTERM")

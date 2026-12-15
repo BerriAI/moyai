@@ -217,7 +217,8 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
         }
       },
       { parentContext },
-    ).catch(() => {
+    ).catch((err) => {
+      if (!reply.raw.headersSent) throw err
       // Error already emitted over NDJSON stream and recorded on the span.
     })
     return reply
