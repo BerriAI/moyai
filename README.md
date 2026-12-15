@@ -75,13 +75,18 @@ The chart's top-level `resources` sets the Moyai server size. If you use
 
 ## Sign in with LiteLLM Gateway
 
-Set `MOYAI_AUTH_MODE=litellm` to let users sign in and choose a team in LiteLLM. Moyai uses that grant for the model picker, MCP server list and model calls. LiteLLM enforces the user and team's access and budgets. `LITELLM_API_KEY` can be omitted. The v1 flag `MOYAI_GATEWAY_LOGIN=true` also enables this mode.
+Set the authentication mode and the public URL of your LiteLLM gateway. Users sign in, choose a team, and use that team's models and MCP server list without creating a virtual key.
 
-1. Set `MOYAI_PUBLIC_URL` to Moyai's HTTPS origin, reachable from browsers and runners. Connect this URL in the LiteLLM dashboard (`moyai_url`). The callback is `/auth/litellm/callback`.
-2. Set `LITELLM_API_BASE` to the public LiteLLM URL including `/v1`. The gateway must publish `/.well-known/litellm-cli-auth` and support hosted sign-in. Moyai registers automatically or accepts an existing `MOYAI_GATEWAY_LOGIN_REGISTRATION` for the same gateway and callback.
-3. Supply a random `MOYAI_SESSION_SECRET` of at least 32 characters, identical across replicas. Use a shared `DATABASE_URL` for persistent encrypted grants. In-memory mode keeps sign-ins for the lifetime of one process.
+```sh
+MOYAI_AUTH_MODE=litellm
+LITELLM_API_URL=https://gateway.example.com
+```
 
-In Helm, use `auth.mode: litellm`, `publicUrl`, `gateway.apiBase`, `auth.sessionSecretExistingSecret` (key `MOYAI_SESSION_SECRET`) and `database.existingSecret`. Choose a `gateway.defaultModel` available to the teams running automations.
+`LITELLM_API_URL` is required in this mode. Moyai accepts the gateway URL with or without `/v1` and uses it for both sign-in and inference. The gateway must publish `/.well-known/litellm-cli-auth` and support hosted sign-in. Moyai registers automatically or accepts an existing `MOYAI_GATEWAY_LOGIN_REGISTRATION` for the same gateway and callback.
+
+Set `MOYAI_PUBLIC_URL` to Moyai's HTTPS origin, reachable from browsers and runners. Connect this URL in the LiteLLM dashboard (`moyai_url`). The callback is `/auth/litellm/callback`. Supply a random `MOYAI_SESSION_SECRET` of at least 32 characters, identical across replicas. Use a shared `DATABASE_URL` for persistent encrypted grants. In-memory mode keeps sign-ins for the lifetime of one process.
+
+In Helm, set `auth.mode` to `litellm` and `gateway.apiBase` to the gateway URL. Use `publicUrl`, `auth.sessionSecretExistingSecret` (key `MOYAI_SESSION_SECRET`) and `database.existingSecret` for the deployment settings. Choose a `gateway.defaultModel` available to the teams running automations.
 
 Moyai uses authorization code with S256 PKCE and signs hosted requests with a per-login DPoP key. Runners receive a credential for the active run and selected model, valid for up to one hour. Each team has separate Moyai sessions and automations. Signing out ends the grant immediately in Moyai and requests revocation in LiteLLM. Sign in again after seven days or when LiteLLM rejects renewal. HTTP loopback callbacks are for local development and can receive LiteLLM's CLI bearer grant.
 

@@ -6,21 +6,12 @@ import { z } from "zod"
 import type { AuthUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
+import { loopback, signInEndpoint } from "./url.js"
 
 const FLOW_SECONDS = 600
 export const SESSION_SECONDS = 7 * 86400
 const random = () => randomBytes(32).toString("base64url")
 const digest = (value: string) => createHash("sha256").update(value).digest("base64url")
-const loopback = (url: URL) => ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)
-
-function endpoint(value: string): string {
-  const url = new URL(value)
-  if ((url.protocol !== "https:" && !(url.protocol === "http:" && loopback(url)))
-    || url.username || url.password || url.search || url.hash) {
-    throw new Error("LiteLLM sign-in requires HTTPS URLs or an HTTP loopback address.")
-  }
-  return url.href.replace(/\/+$/, "")
-}
 
 const Registration = z.object({
   gateway: z.string(), callback: z.string(), issuer: z.string(), authorize: z.string(),
@@ -84,19 +75,21 @@ export class GatewayLogin {
 
   constructor(config: AppConfig, private readonly store: Store) {
     if (config.sessionSecret.trim().length < 32) throw new Error("LiteLLM sign-in requires MOYAI_SESSION_SECRET with at least 32 characters.")
-    this.publicUrl = endpoint(config.publicUrl)
+    this.publicUrl = signInEndpoint(config.publicUrl, "MOYAI_PUBLIC_URL")
     this.sessionCookie = this.publicUrl.startsWith("https:") ? "__Host-moyai_session" : "moyai_session"
     this.callback = `${this.publicUrl}/auth/litellm/callback`
-    this.root = endpoint(config.litellmApiBase).replace(/\/v1$/, "")
+    this.root = signInEndpoint(config.litellmApiBase, "LITELLM_API_URL").replace(/\/v1$/, "")
+    let issuer = this.root
     if (config.gatewayLoginRegistration) {
       const registration = Registration.parse(JSON.parse(config.gatewayLoginRegistration))
+      issuer = signInEndpoint(registration.issuer, "LiteLLM issuer")
       if (registration.gateway !== this.root || registration.callback !== this.callback
-        || registration.authorize !== `${endpoint(registration.issuer)}/authorize`) {
+        || registration.authorize !== `${issuer}/authorize`) {
         throw new Error("The LiteLLM registration must match this gateway and Moyai callback.")
       }
       this.configured = registration
     }
-    this.issuer = this.configured ? endpoint(this.configured.issuer) : this.root
+    this.issuer = issuer
     this.key = Buffer.from(hkdfSync("sha256", config.sessionSecret, "moyai-gateway-v2", JSON.stringify([this.root, this.issuer, this.callback]), 32))
   }
 

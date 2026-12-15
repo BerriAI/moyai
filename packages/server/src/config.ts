@@ -1,5 +1,6 @@
 import { z } from "zod"
 import { DEFAULT_BLUEPRINTS, RuntimeProfileSchema } from "@moyai/shared"
+import { signInEndpoint } from "./gateway/url.js"
 
 const CpuLimit = z.union([z.number(), z.string()])
   .transform(String)
@@ -86,9 +87,15 @@ const ConfigSchema = z.object({
 export type AppConfig = z.infer<typeof ConfigSchema>
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
-  const gatewayLogin = env.MOYAI_GATEWAY_LOGIN?.toLowerCase() === "true"
-  if (gatewayLogin && env.MOYAI_AUTH_MODE && !["dev", "litellm"].includes(env.MOYAI_AUTH_MODE)) {
-    throw new Error("MOYAI_GATEWAY_LOGIN conflicts with the configured MOYAI_AUTH_MODE.")
+  let litellmApiBase = env.LITELLM_API_BASE
+  if (env.MOYAI_AUTH_MODE === "litellm") {
+    const url = env.LITELLM_API_URL?.trim()
+    if (!url) throw new Error("MOYAI_AUTH_MODE=litellm requires LITELLM_API_URL, e.g. https://gateway.example.com.")
+    const gateway = signInEndpoint(url, "LITELLM_API_URL")
+    litellmApiBase = gateway.endsWith("/v1") ? gateway : `${gateway}/v1`
+  } else if (env.MOYAI_GATEWAY_LOGIN?.trim().toLowerCase() === "true") {
+    // A stale v1 deployment must not fall through to unauthenticated dev mode.
+    throw new Error("Replace MOYAI_GATEWAY_LOGIN with MOYAI_AUTH_MODE=litellm and set LITELLM_API_URL.")
   }
   return ConfigSchema.parse({
     port: env.PORT,
@@ -104,7 +111,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     sandboxEndpoints: env.MOYAI_SANDBOX_ENDPOINTS,
     sandboxRunnerPort: env.MOYAI_SANDBOX_RUNNER_PORT,
     sandboxIdleTimeoutSeconds: env.MOYAI_SANDBOX_IDLE_TIMEOUT_SECONDS,
-    litellmApiBase: env.LITELLM_API_BASE,
+    litellmApiBase,
     gatewayLoginRegistration: env.MOYAI_GATEWAY_LOGIN_REGISTRATION || undefined,
     litellmApiKey: env.LITELLM_API_KEY,
     anthropicApiKey: env.ANTHROPIC_API_KEY,
@@ -121,7 +128,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     s3Region: env.AWS_REGION ?? env.MOYAI_S3_REGION,
     s3Endpoint: env.MOYAI_S3_ENDPOINT,
     localCheckpointDir: env.MOYAI_LOCAL_CHECKPOINT_DIR,
-    authMode: gatewayLogin ? "litellm" : env.MOYAI_AUTH_MODE,
+    authMode: env.MOYAI_AUTH_MODE,
     authProxySecret: env.MOYAI_AUTH_PROXY_SECRET,
     oidcIssuer: env.MOYAI_OIDC_ISSUER,
     oidcClientId: env.MOYAI_OIDC_CLIENT_ID,

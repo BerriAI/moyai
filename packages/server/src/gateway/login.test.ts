@@ -11,7 +11,7 @@ const issuer = "https://gateway.example.test"
 const publicUrl = "https://moyai.example.test"
 const callback = `${publicUrl}/auth/litellm/callback`
 const config = loadConfig({
-  MOYAI_GATEWAY_LOGIN: "true", MOYAI_PUBLIC_URL: publicUrl, LITELLM_API_BASE: `${issuer}/v1`,
+  MOYAI_AUTH_MODE: "litellm", MOYAI_PUBLIC_URL: publicUrl, LITELLM_API_URL: issuer,
   MOYAI_SESSION_SECRET: "unit-test-only-secret-32-characters-long", LITELLM_API_KEY: "deployment-key",
   MOYAI_GATEWAY_LOGIN_REGISTRATION: JSON.stringify({
     issuer, gateway: issuer, callback, authorize: `${issuer}/authorize`, client_id: "test-client",
@@ -41,6 +41,30 @@ function checkProof(init: RequestInit, htu: string, access?: string) {
 }
 
 describe("delegated LiteLLM sign-in", () => {
+  it("requires an explicit gateway URL when the auth mode is litellm", () => {
+    const env = { MOYAI_AUTH_MODE: "litellm", LITELLM_API_BASE: "https://other.example/v1" }
+    const invalidUrls = [
+      undefined, "  ", "gateway.example", "http://gateway.example",
+      "https://user:pass@gateway.example", `${issuer}?key=value`, `${issuer}#fragment`,
+    ]
+    for (const url of invalidUrls) {
+      assert.throws(() => loadConfig({ ...env, LITELLM_API_URL: url }), /LITELLM_API_URL/)
+    }
+    for (const url of [issuer, `${issuer}/`, `${issuer}/v1/`, ` ${issuer}/v1 `]) {
+      const settings = loadConfig({ ...env, LITELLM_API_URL: url })
+      assert.equal(settings.litellmApiBase, `${issuer}/v1`)
+    }
+    const local = loadConfig({ ...env, LITELLM_API_URL: "http://127.0.0.1:4000/proxy/" })
+    assert.equal(local.litellmApiBase, "http://127.0.0.1:4000/proxy/v1")
+  })
+
+  it("selects sign-in only through the auth mode and prevents a legacy flag from falling through to dev", () => {
+    assert.equal(loadConfig({ LITELLM_API_URL: issuer }).authMode, "dev")
+    assert.equal(loadConfig({ LITELLM_API_BASE: `${issuer}/v1` }).litellmApiBase, `${issuer}/v1`)
+    assert.throws(() => loadConfig({ MOYAI_GATEWAY_LOGIN: "true" }), /MOYAI_AUTH_MODE=litellm/)
+    assert.equal(config.authMode, "litellm")
+  })
+
   it("requires a protected deployment and binds the callback to the initiating browser", async () => {
     const store = new MemoryStore()
     assert.throws(() => new GatewayLogin({ ...config, sessionSecret: "short" }, store), /MOYAI_SESSION_SECRET/)

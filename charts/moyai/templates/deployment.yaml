@@ -45,8 +45,13 @@ spec:
               {{- end }}
             - name: MOYAI_RUNTIME_PROFILE
               value: {{ .Values.runtimeProfile | quote }}
+            {{- if eq .Values.auth.mode "litellm" }}
+            - name: LITELLM_API_URL
+              value: {{ required "auth.mode=litellm requires gateway.apiBase" (.Values.gateway.apiBase | default "" | trim) | quote }}
+            {{- else if .Values.gateway.apiBase }}
             - name: LITELLM_API_BASE
               value: {{ .Values.gateway.apiBase | quote }}
+            {{- end }}
             - name: MOYAI_DEFAULT_MODEL
               value: {{ .Values.gateway.defaultModel | quote }}
             - name: OTEL_EXPORTER_OTLP_ENDPOINT

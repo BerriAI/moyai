@@ -1,5 +1,6 @@
 import type { AttributionHeaders, GatewayMcpServer } from "@moyai/shared"
 import { SignInRequired, type GatewayLogin } from "./login.js"
+import { stripTrailingSlashes } from "./url.js"
 import type { AppConfig } from "../config.js"
 
 export interface ModelEntry {
@@ -33,7 +34,7 @@ export class LiteLLMGateway {
       if (!userId) throw new SignInRequired()
       return this.login.request(userId, path, { signal }, revision)
     }
-    const base = this.baseUrl.trim().replace(/\/+$/, "")
+    const base = stripTrailingSlashes(this.baseUrl.trim())
     const url = path === "/v1/models" ? `${base}/models` : base.replace(/\/v1$/, "") + path
     const headers = new Headers()
     if (this.config.litellmApiKey) headers.set("authorization", `Bearer ${this.config.litellmApiKey}`)
