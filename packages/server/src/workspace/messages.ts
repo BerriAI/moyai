@@ -3,16 +3,13 @@ import { preferredHarness, type SessionEvent } from "@moyai/shared"
 import type { Store } from "../db/store.js"
 import { SignInRequired, type GatewayLogin, type LoginRef } from "../gateway/login.js"
 import { SessionBusy, type SessionOrchestrator } from "../runtime/lifecycle.js"
-import { SlackError } from "./workspace.js"
 
-export interface SlackIdentity {
-  installation: string
-  workspaceId: string
-  botUserId: string
+export class WorkspaceError extends Error {
+  constructor(message: string, readonly statusCode = 400) { super(message) }
 }
 
-// AgentChat has already authenticated, routed and normalized this message.
-export interface SlackContext {
+// The subset of AgentChat's normalized message context used by Moyai.
+export interface WorkspaceContext {
   sender: { id: string }
   message: { id: string; text: string; metadata: Readonly<Record<string, unknown>> }
   conversation: { id: string }
@@ -20,7 +17,7 @@ export interface SlackContext {
   reply(text: string): Promise<unknown>
 }
 
-type Sessions = Pick<SessionOrchestrator, "createSession" | "startTurn" | "watchEvents">
+export type WorkspaceSessions = Pick<SessionOrchestrator, "createSession" | "startTurn" | "watchEvents">
 interface SenderLink {
   code?: string
   expires?: number
@@ -28,39 +25,39 @@ interface SenderLink {
   allowTools?: boolean
 }
 
-export class SlackMessages {
+export class WorkspaceMessages {
   constructor(
+    private readonly channel: { id: string; name: string },
     private readonly store: Store,
     private readonly login: GatewayLogin,
-    private readonly sessions: Sessions,
+    private readonly sessions: WorkspaceSessions,
     private readonly defaultModel: string,
   ) {}
 
   // Codes travel only from the bot DM to an authenticated browser. Consume once
-  // under the grant lock, binding the Slack sender to this login and team.
+  // under the grant lock, binding the sender to this login and team.
   async link(installation: string, code: string, userId: string, allowTools: boolean) {
     const [sender] = code.split(".")
-    const key = `slack:sender:${installation}:${sender}`
+    const key = `${this.channel.id}:sender:${installation}:${sender}`
     const { revision } = await this.login.account(userId)
     await this.store.updateGatewayGrant(key, async raw => {
       const pending = this.login.open<SenderLink>(key, raw)
       if (pending?.code !== code || !pending.expires || pending.expires <= Date.now()) {
-        throw new SlackError("Invalid or expired code. Send link to the bot in a new DM.")
+        throw new WorkspaceError("Invalid or expired code. Send link to the bot in a new DM.")
       }
       return this.login.seal(key, { account: { userId, revision }, allowTools })
     })
   }
 
-  async handle(identity: SlackIdentity, context: SlackContext): Promise<string | undefined> {
+  async handle(installation: string, context: WorkspaceContext, direct: boolean): Promise<string | undefined> {
     const { message, sender, signal } = context
-    if (signal.aborted || message.metadata.team_id !== identity.workspaceId || !sender.id) return
-    if (!await this.store.recordWebhookDelivery(`${identity.installation}:${message.id}`, "slack")) return
-    const key = `slack:sender:${identity.installation}:${sender.id}`
-    const direct = message.metadata.channel_type === "im"
+    if (signal.aborted || !sender.id) return
+    if (!await this.store.recordWebhookDelivery(`${installation}:${message.id}`, this.channel.id)) return
+    const key = `${this.channel.id}:sender:${installation}:${sender.id}`
     const prompt = message.text.trim()
     if (direct && prompt.toLowerCase() === "unlink") {
       await this.store.updateGatewayGrant(key, async () => null)
-      return "Your Slack account is unlinked."
+      return `Your ${this.channel.name} account is unlinked.`
     }
     if (direct && prompt.toLowerCase() === "link") {
       const code = `${sender.id}.${randomBytes(16).toString("hex")}`
@@ -68,39 +65,22 @@ export class SlackMessages {
         const current = this.login.open<SenderLink>(key, raw)
         return this.login.seal(key, { ...current, code, expires: Date.now() + 300_000 })
       })
-      return `Open ${this.login.publicUrl} → Integrations → Link Slack. Paste this private code within five minutes: \`${code}\``
+      return `Open ${this.login.publicUrl} → Integrations → Link ${this.channel.name}. Paste this private code within five minutes: \`${code}\``
     }
     const link = this.login.open<SenderLink>(key, await this.store.getGatewayGrant(key))
     const instruction = "Send me `link` in a direct message to connect your Moyai account."
     if (!link?.account) return instruction
     const { userId, revision } = link.account
     try {
-      const account = await this.login.account(userId, revision)
       if (!prompt) return "Send a text prompt to start a task."
-      const sessionKey = `slack:conversation:${identity.installation}:${sender.id}:${userId}:${context.conversation.id}`
-      const original = await this.store.getGatewayGrant(sessionKey)
-      const saved = this.login.open<{ id: string }>(sessionKey, original)
-      let session = saved && await this.store.getSession(saved.id)
-      if (!session) {
-        session = await this.sessions.createSession({
-          userId, teamId: account.user.teamId, title: `Slack · ${prompt.slice(0, 48)}`,
-          harnessId: preferredHarness(this.defaultModel),
-        })
-        const reference = this.login.seal(sessionKey, { id: session.id })
-        // Different Socket Mode replicas can receive the first two messages together.
-        let selected = reference
-        await this.store.updateGatewayGrant(sessionKey, async raw => {
-          if (raw && raw !== original) selected = raw
-          return selected
-        })
-        if (selected !== reference) {
-          await this.store.deleteSession(session.id)
-          const shared = this.login.open<{ id: string }>(sessionKey, selected)
-          session = shared && await this.store.getSession(shared.id)
-          if (!session) throw new SessionBusy()
-        }
-      }
-      if (session.userId !== userId || session.teamId !== account.user.teamId || signal.aborted) return
+      const session = await this.sessions.createSession({
+        userId, title: `${this.channel.name} · ${prompt.slice(0, 48)}`, harnessId: preferredHarness(this.defaultModel),
+        conversation: {
+          key: `${this.channel.id}:conversation:${installation}:${sender.id}:${userId}:${context.conversation.id}`,
+          loginRevision: revision,
+        },
+      })
+      if (signal.aborted) return
       if (["archived", "checkpointing", "waiting_approval"].includes(session.status)) throw new SessionBusy()
       const { run, deduplicated } = await this.sessions.startTurn({
         userId, sessionId: session.id, teamId: session.teamId, prompt, operationKey: message.id,
@@ -120,7 +100,7 @@ export class SlackMessages {
     }
   }
 
-  private async waitForReply(context: SlackContext, sessionId: string, runId: string, cursor: number) {
+  private async waitForReply(context: WorkspaceContext, sessionId: string, runId: string, cursor: number) {
     const signal = AbortSignal.any([context.signal, AbortSignal.timeout(60 * 60 * 1000)])
     let finish: (text: string | undefined) => void
     const result = new Promise<string | undefined>(resolve => { finish = resolve })

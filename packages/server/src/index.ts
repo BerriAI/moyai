@@ -25,7 +25,6 @@ import { registerBotRoutes } from "./routes/bots.js"
 import { AutomationScheduler, registerAutomationRoutes } from "./routes/automations.js"
 import { registerIntegrationRoutes } from "./routes/integrations.js"
 import { registerSlackRoutes } from "./routes/slack.js"
-import { SlackMessages } from "./slack/messages.js"
 import { SlackWorkspace } from "./slack/workspace.js"
 import { GitHubAccess } from "./github.js"
 import { registerGitHubRoutes } from "./routes/github.js"
@@ -97,7 +96,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerIntegrationRoutes(app, config, store, scheduler, gateway)
   if (login) {
     const slack = config.databaseUrl
-      ? new SlackWorkspace(store, login, new SlackMessages(store, login, orchestrator, config.defaultModel))
+      ? new SlackWorkspace(store, login, orchestrator, config.defaultModel)
       : undefined
     registerSlackRoutes(app, config, slack)
     if (slack) {

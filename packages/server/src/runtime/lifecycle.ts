@@ -13,6 +13,7 @@ import {
 } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import { PostgresStore, type SessionCommand, type Store, type TurnOwner } from "../db/store.js"
+import { SignInRequired } from "../gateway/login.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { moyaiMetrics, withSpan } from "../telemetry.js"
 import { leaseSeconds, type RunnerEndpoint, type SandboxProvider } from "./opensandbox.js"
@@ -152,12 +153,15 @@ export class SessionOrchestrator {
     parentSessionId?: string | null
     linkedFromSessionId?: string | null
     botId?: string | null
+    conversation?: { key: string; loginRevision: string }
   }): Promise<Session> {
-    const account = await this.gateway.login?.account(params.userId)
+    const { conversation } = params
+    const login = this.gateway.login
+    const account = await login?.account(params.userId, conversation?.loginRevision)
     const harness = this.getHarness(params.harnessId ?? "claude-code")
     const blueprint = this.getBlueprint(params.blueprintId ?? "portable-default")
     const now = new Date().toISOString()
-    const session: Session = {
+    let session: Session = {
       id: `sess-${randomUUID()}`,
       title: params.title?.trim() || "New session",
       userId: params.userId,
@@ -181,7 +185,24 @@ export class SessionOrchestrator {
       createdAt: now,
       updatedAt: now,
     }
-    return this.store.createSession(session)
+    if (!conversation) return this.store.createSession(session)
+    if (!login) throw new SignInRequired()
+
+    // Commit the session and its encrypted conversation mapping under one lock.
+    const { key } = conversation
+    await this.store.updateGatewayGrant(key, async (raw, tx) => {
+      const saved = login.open<{ id: string }>(key, raw)
+      const existing = saved && await tx.getSession(saved.id)
+      if (existing) {
+        if (existing.userId !== session.userId || existing.teamId !== session.teamId) throw new SignInRequired()
+        session = existing
+        return raw
+      }
+      const reference = login.seal(key, { id: session.id })
+      await tx.createSession(session)
+      return reference
+    })
+    return session
   }
 
   /**

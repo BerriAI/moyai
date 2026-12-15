@@ -3,32 +3,31 @@ import { WebClient } from "@slack/web-api"
 import { slackBotScopes, type SlackStatus } from "@moyai/shared"
 import type { Store } from "../db/store.js"
 import type { GatewayLogin } from "../gateway/login.js"
-import type { SlackContext, SlackIdentity, SlackMessages } from "./messages.js"
+import { WorkspaceError, WorkspaceMessages, type WorkspaceContext, type WorkspaceSessions } from "../workspace/messages.js"
 
 const settingsKey = "slack:workspace"
 type Credentials = { botToken: string; appToken: string }
-interface Settings extends Credentials, SlackIdentity {
+interface Settings extends Credentials {
+  installation: string
+  workspaceId: string
+  botUserId: string
   revision: string
   workspace: string
   bot: string
 }
 
-export class SlackError extends Error {
-  constructor(message: string, readonly statusCode = 400) { super(message) }
-}
-
 async function testSlack({ botToken, appToken }: Credentials) {
   const options = { timeout: 10_000, retryConfig: { retries: 0 }, rejectRateLimitedCalls: true }
   const bot = await new WebClient(botToken, options).auth.test().catch(() => null)
-  if (!bot?.bot_id || !bot.team_id || !bot.user_id) throw new SlackError("Could not verify the Slack bot token. Check the installation under OAuth & Permissions.")
+  if (!bot?.bot_id || !bot.team_id || !bot.user_id) throw new WorkspaceError("Could not verify the Slack bot token. Check the installation under OAuth & Permissions.")
   const missing = slackBotScopes.filter(scope => !bot.response_metadata?.scopes?.includes(scope))
-  if (missing.length) throw new SlackError(`Add ${missing.join(", ")} and reinstall the Slack app.`)
+  if (missing.length) throw new WorkspaceError(`Add ${missing.join(", ")} and reinstall the Slack app.`)
   const socket = await new WebClient(appToken, options).apps.connections.open({}).catch(() => null)
-  if (!socket?.url) throw new SlackError("Could not open Socket Mode. Check the app-level token and its connections:write scope.")
+  if (!socket?.url) throw new WorkspaceError("Could not open Socket Mode. Check the app-level token and its connections:write scope.")
   return { workspaceId: bot.team_id, workspace: bot.team || bot.team_id, botUserId: bot.user_id, bot: bot.user || bot.user_id }
 }
 
-type Handler = (context: SlackContext) => Promise<string | undefined>
+type Handler = (context: WorkspaceContext) => Promise<string | undefined>
 interface Chat {
   onMessage(handler: Handler): void
   run(): Promise<void>
@@ -43,13 +42,14 @@ async function createChat(settings: Settings): Promise<Chat> {
     const { botToken, appToken, workspaceId, botUserId } = settings
     return new AgentChat({ channels: [new Slack({ botToken, appToken, workspaceId, botUserId, ackEmoji: null })] })
   } catch {
-    throw new SlackError("This server needs the AgentChat native SDK. Use the Moyai server image.", 503)
+    throw new WorkspaceError("This server needs the AgentChat native SDK. Use the Moyai server image.", 503)
   }
 }
 
 interface Runtime { revision: string; chat: Chat; failed: boolean }
 
 export class SlackWorkspace {
+  readonly messages: WorkspaceMessages
   private active?: Runtime
   private pending = Promise.resolve()
   private timer?: NodeJS.Timeout
@@ -57,14 +57,17 @@ export class SlackWorkspace {
   constructor(
     private readonly store: Store,
     private readonly login: GatewayLogin,
-    readonly messages: SlackMessages,
+    sessions: WorkspaceSessions,
+    defaultModel: string,
     private readonly verify = testSlack,
     private readonly create = createChat,
-  ) {}
+  ) {
+    this.messages = new WorkspaceMessages({ id: "slack", name: "Slack" }, store, login, sessions, defaultModel)
+  }
 
   private decode(raw: string | null) {
     const settings = this.login.open<Settings>(settingsKey, raw)
-    if (raw && !settings) throw new SlackError("Could not decrypt Slack settings. Check the deployment secret and Gateway configuration.", 503)
+    if (raw && !settings) throw new WorkspaceError("Could not decrypt Slack settings. Check the deployment secret and Gateway configuration.", 503)
     return settings
   }
 
@@ -88,10 +91,10 @@ export class SlackWorkspace {
     try {
       await this.store.updateGatewayGrant(settingsKey, async raw => {
         const previous = this.decode(raw)
-        if ((previous?.revision ?? null) !== revision) throw new SlackError("Slack settings changed. Refresh and try again.", 409)
+        if ((previous?.revision ?? null) !== revision) throw new WorkspaceError("Slack settings changed. Refresh and try again.", 409)
         if (!credentials || !identity) return null
         if (previous && (previous.workspaceId !== identity.workspaceId || previous.botUserId !== identity.botUserId)) {
-          throw new SlackError("Disconnect the current Slack bot before connecting a different one.", 409)
+          throw new WorkspaceError("Disconnect the current Slack bot before connecting a different one.", 409)
         }
         const settings = { ...credentials, ...identity, installation: previous?.installation ?? randomUUID(), revision: randomUUID() }
         // Fail before replacing a working configuration if the native SDK cannot load.
@@ -117,8 +120,9 @@ export class SlackWorkspace {
     const chat = await this.create(settings)
     const active = { revision: settings.revision, chat, failed: false }
     chat.onMessage(async context => {
-      if ((await this.current())?.revision !== active.revision) return
-      const response = await this.messages.handle(settings, context)
+      const { team_id, channel_type } = context.message.metadata
+      if (team_id !== settings.workspaceId || (await this.current())?.revision !== active.revision) return
+      const response = await this.messages.handle(settings.installation, context, channel_type === "im")
       if (this.active === active && (await this.current())?.revision === active.revision) return response
     })
     return active

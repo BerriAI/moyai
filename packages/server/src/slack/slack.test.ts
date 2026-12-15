@@ -9,18 +9,18 @@ import { LiteLLMGateway } from "../gateway/litellm.js"
 import { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { createSandboxProvider } from "../runtime/opensandbox.js"
 import { createCheckpointStorage } from "../runtime/storage.js"
-import { SlackMessages, type SlackContext } from "./messages.js"
-import { SlackError, SlackWorkspace } from "./workspace.js"
+import { WorkspaceError, type WorkspaceContext, type WorkspaceSessions } from "../workspace/messages.js"
+import { SlackWorkspace } from "./workspace.js"
 
 const config = loadConfig({
   MOYAI_TEMPORAL_ENABLED: "false",
   MOYAI_AUTH_MODE: "litellm", LITELLM_API_URL: "https://gateway.example.test",
   MOYAI_SESSION_SECRET: "test-only-session-secret-32-characters", MOYAI_PUBLIC_URL: "https://moyai.example.test",
 })
-const identity = { workspaceId: "T1", botUserId: "U1", installation: "one" }
+const tokens = { botToken: "bot-secret", appToken: "app-secret" }
 const user = { id: "litellm-member", teamId: "team" }
 
-function setup() {
+async function setup() {
   const store = new MemoryStore()
   const login = new GatewayLogin(config, store)
   const sessions = new SessionOrchestrator(
@@ -28,7 +28,7 @@ function setup() {
   )
   const starts: Parameters<SessionOrchestrator["startTurn"]>[0][] = []
   const now = new Date().toISOString()
-  const messages = new SlackMessages(store, login, {
+  const turns: WorkspaceSessions = {
     createSession: sessions.createSession.bind(sessions),
     watchEvents: sessions.watchEvents.bind(sessions),
     async startTurn(params) {
@@ -47,14 +47,28 @@ function setup() {
       }
       return { run, deduplicated: false }
     },
-  }, config.defaultModel)
+  }
   const signIn = (revision: string) => store.updateGatewayGrant(user.id, async () => login.seal(`grant:${user.id}`, {
     user, revision, expires: Date.now() + 60_000, renewAt: Date.now() + 60_000,
   }))
-  return { store, login, messages, starts, signIn }
+  const lifecycle: string[] = []
+  let send!: (context: WorkspaceContext) => Promise<string | undefined>
+  const makeWorkspace = () => new SlackWorkspace(store, login, turns, config.defaultModel, async ({ botToken }) => {
+    if (botToken === "invalid") throw new Error("invalid")
+    return { workspaceId: "T1", botUserId: "U1", workspace: "Workspace", bot: "Moyai" }
+  }, async () => ({
+    onMessage(handler) { send = handler },
+    async run() { lifecycle.push("start"); await new Promise(() => {}) },
+    async close() { lifecycle.push("close") },
+  }))
+  const workspace = makeWorkspace()
+  const status = await workspace.change(null, tokens)
+  const { installation } = (await workspace.current())!
+  const link = (code: string, allowTools: boolean) => workspace.messages.link(installation, code, user.id, allowTools)
+  return { store, login, starts, signIn, send, link, workspace, makeWorkspace, lifecycle, status }
 }
 
-function event(text: string, channel = "im", sender = "U2"): SlackContext {
+function event(text: string, channel = "im", sender = "U2"): WorkspaceContext {
   return {
     sender: { id: sender }, signal: new AbortController().signal,
     conversation: { id: channel === "im" ? "dm" : "thread" },
@@ -64,21 +78,22 @@ function event(text: string, channel = "im", sender = "U2"): SlackContext {
 }
 
 test("only a linked sender's opted-in DM can request interactive Gateway tools", async () => {
-  const { messages, starts, signIn, login } = setup()
+  const { workspace, send, link, starts, signIn, login } = await setup()
   await signIn("first")
-  const send = (context: SlackContext) => messages.handle(identity, context)
   assert.match((await send(event("link", "channel")))!, /direct message/)
   const code = (await send(event("link")))!.split("`")[1]
-  await assert.rejects(messages.link("another-installation", code, user.id, true))
-  await messages.link(identity.installation, code, user.id, true)
-  await assert.rejects(messages.link(identity.installation, code, user.id, true))
+  await assert.rejects(workspace.messages.link("another-installation", code, user.id, true))
+  await link(code, true)
+  await assert.rejects(link(code, true))
   const dm = event("hello")
   assert.equal(await send(dm), "answer")
   assert.equal(await send(dm), undefined)
   assert.equal(await send(event("follow up")), "answer")
   assert.equal(await send(event("mention", "channel")), "answer")
   assert.match((await send(event("mention", "channel", "U3")))!, /direct message/)
-  assert.equal(await messages.handle({ ...identity, workspaceId: "other" }, event("another")), undefined)
+  const foreign = event("another")
+  foreign.message.metadata = { team_id: "other", channel_type: "im" }
+  assert.equal(await send(foreign), undefined)
   assert.deepEqual(starts.map(start => start.interactive), [true, true, false])
   assert.equal(starts[0].userId, user.id)
   assert.equal(starts[0].sessionId, starts[1].sessionId)
@@ -88,7 +103,7 @@ test("only a linked sender's opted-in DM can request interactive Gateway tools",
   await assert.rejects(gateway.runnerAccess(user.id, "run", "trace", true, starts[0].loginRevision), SignInRequired)
   assert.match((await send(event("stale")))!, /direct message/)
   const nextCode = (await send(event("link")))!.split("`")[1]
-  await messages.link(identity.installation, nextCode, user.id, false)
+  await link(nextCode, false)
   await send(event("no tools"))
   assert.equal(starts.at(-1)?.interactive, false)
   await send(event("unlink"))
@@ -96,60 +111,50 @@ test("only a linked sender's opted-in DM can request interactive Gateway tools",
   assert.equal(starts.length, 4)
 })
 
-test("concurrent first messages use the same session queue and distinct operation keys", async () => {
-  const { messages, starts, signIn, store } = setup()
+test("concurrent first messages create one session and use distinct operation keys", async t => {
+  const { send, link, starts, signIn, store } = await setup()
+  const create = t.mock.method(store, "createSession")
   await signIn("first")
-  const send = (text: string) => messages.handle(identity, event(text))
-  const code = (await send("link"))!.split("`")[1]
-  await messages.link(identity.installation, code, user.id, false)
-  assert.deepEqual(await Promise.all([send("first"), send("second")]), ["answer", "answer"])
-  assert.equal((await store.listSessions(user.id)).length, 1)
+  const code = (await send(event("link")))!.split("`")[1]
+  await link(code, false)
+  assert.deepEqual(await Promise.all([send(event("first")), send(event("second"))]), ["answer", "answer"])
+  assert.equal(create.mock.callCount(), 1)
   assert.equal(starts[0].sessionId, starts[1].sessionId)
   assert.notEqual(starts[0].operationKey, starts[1].operationKey)
+  await store.deleteSession(starts[0].sessionId)
+  assert.equal(await send(event("after deletion")), "answer")
+  assert.notEqual(starts[2].sessionId, starts[0].sessionId)
+  assert.equal(create.mock.callCount(), 2)
 })
 
 test("a pending or abandoned relink keeps the current account and tool choice until redemption", async () => {
-  const { messages, starts, signIn } = setup()
+  const { send, link, starts, signIn } = await setup()
   await signIn("first")
-  const send = (text: string) => messages.handle(identity, event(text))
-  const code = async () => (await send("link"))!.split("`")[1]
-  await messages.link(identity.installation, await code(), user.id, true)
+  const code = async () => (await send(event("link")))!.split("`")[1]
+  await link(await code(), true)
   const replaced = await code()
   const pending = await code()
-  await assert.rejects(messages.link(identity.installation, replaced, user.id, false), SlackError)
-  assert.equal(await send("hello"), "answer")
+  await assert.rejects(link(replaced, false), WorkspaceError)
+  assert.equal(await send(event("hello")), "answer")
   assert.equal(starts[0].interactive, true)
-  await messages.link(identity.installation, pending, user.id, false)
-  await assert.rejects(messages.link(identity.installation, pending, user.id, true), SlackError)
-  assert.equal(await send("follow up"), "answer")
+  await link(pending, false)
+  await assert.rejects(link(pending, true), WorkspaceError)
+  assert.equal(await send(event("follow up")), "answer")
   assert.equal(starts[1].interactive, false)
   assert.equal(starts[1].sessionId, starts[0].sessionId)
 })
 
 test("replay of an interrupted run releases the Slack conversation for the next turn", { timeout: 2000 }, async () => {
-  const { messages, signIn } = setup()
+  const { send, link, signIn } = await setup()
   await signIn("first")
-  const send = (text: string) => messages.handle(identity, event(text))
-  const code = (await send("link"))!.split("`")[1]
-  await messages.link(identity.installation, code, user.id, false)
-  assert.match((await send("interrupt"))!, /interrupted/)
-  assert.equal(await send("again"), "answer")
+  const code = (await send(event("link")))!.split("`")[1]
+  await link(code, false)
+  assert.match((await send(event("interrupt")))!, /interrupted/)
+  assert.equal(await send(event("again")), "answer")
 })
 
 test("encrypted settings survive restart, reject stale edits, and retire the old runtime on rotation", async () => {
-  const { store, login, messages } = setup()
-  const lifecycle: string[] = []
-  const makeWorkspace = () => new SlackWorkspace(store, login, messages, async ({ botToken }) => {
-    if (botToken === "invalid") throw new Error("invalid")
-    return { ...identity, workspace: "Workspace", bot: "Moyai" }
-  }, async () => ({
-    onMessage() {},
-    async run() { lifecycle.push("start"); await new Promise(() => {}) },
-    async close() { lifecycle.push("close") },
-  }))
-  const workspace = makeWorkspace()
-  const tokens = { botToken: "bot-secret", appToken: "app-secret" }
-  const status = await workspace.change(null, tokens)
+  const { store, login, workspace, makeWorkspace, lifecycle, status } = await setup()
   assert.equal(status.state, "running")
   assert.doesNotMatch(JSON.stringify(status), /secret|Token/)
   const saved = await store.getGatewayGrant("slack:workspace")

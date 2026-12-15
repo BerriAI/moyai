@@ -25,7 +25,7 @@ import {
 } from "./schema.js"
 
 // Refresh tokens rotate. Serialize refresh, replacement and logout for the same account.
-type GrantUpdate = (encrypted: string | null) => Promise<string | null>
+type GrantUpdate = (encrypted: string | null, sessions: Pick<Store, "getSession" | "createSession">) => Promise<string | null>
 
 type ApprovalDecision = Pick<Approval, "status" | "decidedBy" | "decidedAt">
 
@@ -238,7 +238,7 @@ export class PostgresStore implements Store {
       await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${userId}, 0))`)
       const result = await tx.execute(sql`SELECT encrypted FROM gateway_grants WHERE user_id = ${userId}`)
       const previous = (result.rows[0]?.encrypted as string | undefined) ?? null
-      const next = await update(previous)
+      const next = await update(previous, new PostgresStore(this.pool, tx))
       if (next === previous) return
       if (next === null) {
         await tx.execute(sql`DELETE FROM gateway_grants WHERE user_id = ${userId}`)
@@ -580,7 +580,7 @@ export class MemoryStore implements Store {
   async updateGatewayGrant(userId: string, update: GrantUpdate): Promise<void> {
     const previous = this.grantUpdates.get(userId) ?? Promise.resolve()
     const pending = previous.catch(() => {}).then(async () => {
-      const next = await update(this.grants.get(userId) ?? null)
+      const next = await update(this.grants.get(userId) ?? null, this)
       if (next === null) this.grants.delete(userId)
       else this.grants.set(userId, next)
     })
