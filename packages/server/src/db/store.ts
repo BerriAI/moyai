@@ -168,6 +168,27 @@ export class PostgresStore implements Store {
     return result.rows.length > 0
   }
 
+  async recoverAbandonedRuns() {
+    await this.db.transaction(async tx => {
+      const abandoned = await tx.execute(sql`
+        UPDATE runs
+        SET status = 'failed',
+            error = COALESCE(error, 'Interrupted by server restart'),
+            finished_at = now()
+        WHERE finished_at IS NULL
+        RETURNING session_id
+      `)
+      const sessionIds = [...new Set(abandoned.rows.map(row => String(row.session_id)))]
+      for (const sessionId of sessionIds) {
+        await tx.execute(sql`
+          UPDATE sessions
+          SET status = 'failed', updated_at = now()
+          WHERE id = ${sessionId} AND status IN ('queued', 'starting', 'running')
+        `)
+      }
+    })
+  }
+
   async claimTurn(runId: string, workerId: string) {
     const result = await this.db.execute(sql`UPDATE session_commands SET worker_id = ${workerId}
       WHERE id = ${runId} AND kind = 'turn'

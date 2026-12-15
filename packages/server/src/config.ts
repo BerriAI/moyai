@@ -25,6 +25,8 @@ function parseBlueprintResources(raw: string | undefined): unknown {
   }
 }
 
+export const DEFAULT_SESSION_SECRET = "moyai-dev-session-secret"
+
 const ConfigSchema = z.object({
   port: z.coerce.number().int().default(8787),
   host: z.string().default("0.0.0.0"),
@@ -79,7 +81,7 @@ const ConfigSchema = z.object({
   oidcIssuer: z.string().optional(),
   oidcClientId: z.string().optional(),
   oidcClientSecret: z.string().optional(),
-  sessionSecret: z.string().default("moyai-dev-session-secret"),
+  sessionSecret: z.string().default(DEFAULT_SESSION_SECRET),
 
   // OpenTelemetry
   otelEndpoint: z.string().optional(),

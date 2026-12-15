@@ -246,3 +246,109 @@ test("completed Slack replies are delivered even if LiteLLM token renewal is due
     await workspace.close()
   }
 })
+
+test("refuses to save Slack credentials when MOYAI_SESSION_SECRET uses the public default", async () => {
+  const store = new MemoryStore()
+  const weakConfig = loadConfig({
+    MOYAI_TEMPORAL_ENABLED: "false",
+    MOYAI_AUTH_MODE: "proxy",
+    MOYAI_AUTH_PROXY_SECRET: "proxy-secret-that-is-at-least-32-characters",
+    MOYAI_PUBLIC_URL: "https://moyai.example.test",
+  })
+  const sessions = new SessionOrchestrator(
+    weakConfig, store, createSandboxProvider(weakConfig), createCheckpointStorage(weakConfig), new LiteLLMGateway(weakConfig),
+  )
+  const workspace = new SlackWorkspace(store, weakConfig, sessions, undefined, async () => (
+    { workspaceId: "T1", botUserId: "U1", workspace: "Workspace", bot: "Moyai" }
+  ))
+  await assert.rejects(
+    workspace.change(null, tokens),
+    err => err instanceof WorkspaceError && err.statusCode === 503 && /MOYAI_SESSION_SECRET/.test(err.message),
+  )
+  assert.equal(await workspace.current(), null)
+})
+
+test("resumes and delivers pending Slack replies after a server restart without starting the task twice", async () => {
+  const store = new MemoryStore()
+  const devConfig = loadConfig({
+    MOYAI_TEMPORAL_ENABLED: "false",
+    MOYAI_AUTH_MODE: "dev",
+    MOYAI_SESSION_SECRET: "test-only-session-secret-32-characters",
+    MOYAI_PUBLIC_URL: "https://moyai.example.test",
+  })
+  const sessions = new SessionOrchestrator(
+    devConfig, store, createSandboxProvider(devConfig), createCheckpointStorage(devConfig), new LiteLLMGateway(devConfig),
+  )
+  const starts: Parameters<SessionOrchestrator["startTurn"]>[0][] = []
+  let activeRun: { sessionId: string; runId: string } | undefined
+  const turns: WorkspaceSessions = {
+    createSession: sessions.createSession.bind(sessions),
+    watchEvents: sessions.watchEvents.bind(sessions),
+    async startTurn(params) {
+      starts.push(params)
+      const run = RunSchema.parse({
+        ...params, id: randomUUID(), status: "running", modelId: devConfig.defaultModel,
+        harnessId: "codex", writerEpoch: 1, startedAt: new Date().toISOString(),
+      })
+      activeRun = { sessionId: params.sessionId, runId: run.id }
+      return { run, deduplicated: false }
+    },
+  }
+  const delivered: Array<{ channel: string; threadTs?: string; text: string }> = []
+  let send!: (context: WorkspaceContext) => Promise<string | undefined>
+  const makeWorkspace = () => new SlackWorkspace(
+    store,
+    devConfig,
+    turns,
+    undefined,
+    async () => ({ workspaceId: "T1", botUserId: "U1", workspace: "Workspace", bot: "Moyai" }),
+    async () => ({
+      onMessage(handler) { send = handler },
+      async run() { await new Promise(() => {}) },
+      async close() {},
+    }),
+    async (_settings, target, text) => {
+      delivered.push({ channel: target.channel, threadTs: target.threadTs, text })
+    },
+  )
+  const first = makeWorkspace()
+  const controller = new AbortController()
+  try {
+    await first.change(null, tokens)
+    const { installation } = (await first.current())!
+    const code = (await send(event("link")))!.split("`")[1]
+    await first.messages.link(installation, code, { id: "user-dev", teamId: "team-default" }, false)
+    const msg: WorkspaceContext = {
+      sender: { id: "U2" },
+      signal: controller.signal,
+      conversation: { id: "C123:1700.001" },
+      message: {
+        id: randomUUID(),
+        text: "run durable task",
+        metadata: { team_id: "T1", channel_type: "channel", channel: "C123", ts: "1700.001" },
+      },
+      async reply() {},
+    }
+    const inFlight = send(msg)
+    while (!activeRun) await new Promise(resolve => setTimeout(resolve, 5))
+    controller.abort()
+    assert.equal(await inFlight, undefined)
+  } finally {
+    await first.close()
+  }
+
+  // Worker finishes the turn while the server is down.
+  await store.appendEvent(activeRun!.sessionId, activeRun!.runId, "assistant_message", { text: "recovered-answer" })
+
+  const restarted = makeWorkspace()
+  try {
+    await restarted.status()
+    for (let i = 0; i < 40 && delivered.length === 0; i++) {
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    assert.deepEqual(delivered, [{ channel: "C123", threadTs: "1700.001", text: "recovered-answer" }])
+    assert.equal(starts.length, 1)
+  } finally {
+    await restarted.close()
+  }
+})

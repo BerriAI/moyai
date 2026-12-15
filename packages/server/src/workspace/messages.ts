@@ -1,13 +1,22 @@
 import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from "node:crypto"
 import { preferredHarness, type SessionEvent } from "@moyai/shared"
 import type { AuthUser } from "../auth/auth.js"
-import type { AppConfig } from "../config.js"
+import { DEFAULT_SESSION_SECRET, type AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { SignInRequired, type GatewayLogin } from "../gateway/login.js"
 import { SessionBusy, type SessionOrchestrator } from "../runtime/lifecycle.js"
 
 export class WorkspaceError extends Error {
   constructor(message: string, readonly statusCode = 400) { super(message) }
+}
+
+export function assertWorkspaceEncryptionSecret(secret: string) {
+  if (!secret || secret === DEFAULT_SESSION_SECRET || secret.length < 32) {
+    throw new WorkspaceError(
+      "Set MOYAI_SESSION_SECRET to a random string of at least 32 characters before saving workspace credentials.",
+      503,
+    )
+  }
 }
 
 export class SecretBox {
@@ -62,10 +71,26 @@ interface SenderLink {
   allowTools?: boolean
 }
 
+export interface PendingReply {
+  runId: string
+  sessionId: string
+  cursor: number
+  channel: string
+  threadTs?: string
+  senderId: string
+  userId: string
+  revision?: string
+  createdAt: number
+}
+
+const pendingReplyTtlMs = 2 * 60 * 60 * 1000
+
 export class WorkspaceMessages {
   private readonly box: SecretBox
+  private readonly sessionSecret: string
   private readonly publicUrl: string
   private readonly defaultModel: string
+  private readonly watching = new Set<string>()
 
   constructor(
     private readonly channel: { id: string; name: string },
@@ -74,6 +99,7 @@ export class WorkspaceMessages {
     private readonly sessions: WorkspaceSessions,
     private readonly login?: GatewayLogin,
   ) {
+    this.sessionSecret = config.sessionSecret
     this.box = new SecretBox(config.sessionSecret)
     this.publicUrl = stripTrailingSlashes(config.publicUrl)
     this.defaultModel = config.defaultModel
@@ -82,6 +108,7 @@ export class WorkspaceMessages {
   // Codes travel only from the bot DM to an authenticated browser. Consume once
   // under the grant lock, binding the sender to this user and team.
   async link(installation: string, code: string, user: Pick<AuthUser, "id" | "teamId">, allowTools: boolean) {
+    assertWorkspaceEncryptionSecret(this.sessionSecret)
     const [sender] = code.split(".")
     const key = `${this.channel.id}:sender:${installation}:${sender}`
     const account: LinkedAccount = this.login
@@ -94,6 +121,73 @@ export class WorkspaceMessages {
       }
       return this.box.seal(key, { account, allowTools: Boolean(this.login && allowTools) })
     })
+  }
+
+  private pendingKey(installation: string) {
+    return `${this.channel.id}:pending:${installation}`
+  }
+
+  private async savePending(installation: string, entry: PendingReply) {
+    const key = this.pendingKey(installation)
+    const cutoff = Date.now() - pendingReplyTtlMs
+    await this.store.updateGatewayGrant(key, async raw => {
+      const list = (this.box.open<PendingReply[]>(key, raw) ?? [])
+        .filter(item => item.createdAt > cutoff && item.runId !== entry.runId)
+      list.push(entry)
+      return this.box.seal(key, list)
+    })
+  }
+
+  private async clearPending(installation: string, runId: string) {
+    const key = this.pendingKey(installation)
+    const cutoff = Date.now() - pendingReplyTtlMs
+    await this.store.updateGatewayGrant(key, async raw => {
+      const list = (this.box.open<PendingReply[]>(key, raw) ?? [])
+        .filter(item => item.createdAt > cutoff && item.runId !== runId)
+      return list.length ? this.box.seal(key, list) : null
+    })
+  }
+
+  private async canDeliver(installation: string, senderId: string, userId: string, revision?: string) {
+    const key = `${this.channel.id}:sender:${installation}:${senderId}`
+    const current = this.box.open<SenderLink>(key, await this.store.getGatewayGrant(key))
+    if (current?.account?.userId !== userId || current.account.revision !== revision) return false
+    if (this.login && !(await this.login.hasActiveGrant(userId, revision))) throw new SignInRequired()
+    return true
+  }
+
+  async resumePending(
+    installation: string,
+    deliver: (target: PendingReply, text: string) => Promise<void>,
+    signal: AbortSignal,
+  ) {
+    const key = this.pendingKey(installation)
+    const cutoff = Date.now() - pendingReplyTtlMs
+    const entries = (this.box.open<PendingReply[]>(key, await this.store.getGatewayGrant(key)) ?? [])
+      .filter(item => item.createdAt > cutoff)
+    for (const entry of entries) {
+      if (signal.aborted || this.watching.has(entry.runId)) continue
+      this.watching.add(entry.runId)
+      void (async () => {
+        try {
+          const answer = await this.waitForReply(
+            { signal, reply: text => deliver(entry, text) },
+            entry.sessionId, entry.runId, entry.cursor,
+          )
+          if (signal.aborted) return
+          if (answer && await this.canDeliver(installation, entry.senderId, entry.userId, entry.revision)) {
+            await deliver(entry, answer)
+          }
+          await this.clearPending(installation, entry.runId)
+        } catch (error) {
+          if (error instanceof SignInRequired) {
+            await this.clearPending(installation, entry.runId).catch(() => {})
+          }
+        } finally {
+          this.watching.delete(entry.runId)
+        }
+      })()
+    }
   }
 
   async handle(installation: string, context: WorkspaceContext, direct: boolean): Promise<string | undefined> {
@@ -135,12 +229,27 @@ export class WorkspaceMessages {
         interactive: Boolean(this.login && direct && link.allowTools === true), loginRevision: revision,
       })
       if (deduplicated) return
-      const answer = await this.waitForReply(context, session.id, run.id, session.latestEventSeq)
-      const current = this.box.open<SenderLink>(key, await this.store.getGatewayGrant(key))
-      if (current?.account?.userId === userId && current.account.revision === revision && !signal.aborted) {
-        if (this.login && !(await this.login.hasActiveGrant(userId, revision))) throw new SignInRequired()
-        return answer
+      const channel = typeof message.metadata.channel === "string"
+        ? message.metadata.channel
+        : context.conversation.id
+      const threadTs = typeof message.metadata.thread_ts === "string"
+        ? message.metadata.thread_ts
+        : (typeof message.metadata.ts === "string" && !direct ? message.metadata.ts : undefined)
+      await this.savePending(installation, {
+        runId: run.id, sessionId: session.id, cursor: session.latestEventSeq,
+        channel, threadTs, senderId: sender.id, userId, revision, createdAt: Date.now(),
+      })
+      this.watching.add(run.id)
+      let answer: string | undefined
+      try {
+        answer = await this.waitForReply(context, session.id, run.id, session.latestEventSeq)
+      } finally {
+        this.watching.delete(run.id)
       }
+      if (signal.aborted) return
+      const allowed = await this.canDeliver(installation, sender.id, userId, revision)
+      await this.clearPending(installation, run.id)
+      if (allowed) return answer
     } catch (error) {
       if (error instanceof SignInRequired) return instruction
       if (error instanceof SessionBusy) return error.message
@@ -148,7 +257,7 @@ export class WorkspaceMessages {
     }
   }
 
-  private async waitForReply(context: WorkspaceContext, sessionId: string, runId: string, cursor: number) {
+  private async waitForReply(context: Pick<WorkspaceContext, "signal" | "reply">, sessionId: string, runId: string, cursor: number) {
     const signal = AbortSignal.any([context.signal, AbortSignal.timeout(60 * 60 * 1000)])
     let finish: (text: string | undefined) => void
     const result = new Promise<string | undefined>(resolve => { finish = resolve })
