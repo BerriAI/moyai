@@ -127,6 +127,32 @@ export class WorkspaceMessages {
     })
   }
 
+  private seenKey(installation: string) {
+    return `${this.channel.id}:seen:${installation}`
+  }
+
+  private async hasSeen(installation: string, messageId: string): Promise<boolean> {
+    const key = this.seenKey(installation)
+    const cutoff = Date.now() - pendingReplyTtlMs
+    const seen = this.box.open<Record<string, number>>(key, await this.store.getGatewayGrant(key)) ?? {}
+    return (seen[messageId] ?? 0) > cutoff
+  }
+
+  private async markSeen(installation: string, messageId: string) {
+    const key = this.seenKey(installation)
+    const now = Date.now()
+    const cutoff = now - pendingReplyTtlMs
+    await this.store.updateGatewayGrant(key, async raw => {
+      const prev = this.box.open<Record<string, number>>(key, raw) ?? {}
+      const next: Record<string, number> = {}
+      for (const [id, ts] of Object.entries(prev)) {
+        if (ts > cutoff) next[id] = ts
+      }
+      next[messageId] = now
+      return this.box.seal(key, next)
+    })
+  }
+
   private pendingKey(installation: string) {
     return `${this.channel.id}:pending:${installation}`
   }
@@ -284,8 +310,7 @@ export class WorkspaceMessages {
         if (!await dedupe()) return
         return "Send a text prompt to start a task."
       }
-      const seenKey = `${this.channel.id}:seen:${installation}:${message.id}`
-      if (await this.store.getGatewayGrant(seenKey)) return
+      if (await this.hasSeen(installation, message.id)) return
       const session = await this.sessions.createSession({
         userId, teamId: teamId ?? undefined, title: `${this.channel.name} · ${prompt.slice(0, 48)}`, harnessId: preferredHarness(this.defaultModel),
         conversation: {
@@ -301,7 +326,7 @@ export class WorkspaceMessages {
         interactive: Boolean(this.login && direct && link.allowTools === true), loginRevision: revision,
       })
       if (deduplicated) return
-      await this.store.updateGatewayGrant(seenKey, async () => "1").catch(() => {})
+      await this.markSeen(installation, message.id).catch(() => {})
       const channel = typeof message.metadata.channel === "string"
         ? message.metadata.channel
         : context.conversation.id
