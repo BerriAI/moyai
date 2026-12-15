@@ -68,6 +68,23 @@ function parseBundleUrl(raw: string): URL {
   if (parsed.protocol !== "https:" && parsed.protocol !== "http:" && parsed.protocol !== "file:") {
     throw new Error(`Unsupported checkpoint URL protocol: ${parsed.protocol}`)
   }
+  if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+    const host = parsed.hostname.toLowerCase()
+    if (
+      host === "169.254.169.254" ||
+      host.startsWith("169.254.") ||
+      host === "metadata.google.internal" ||
+      host === "fd00:ec2::254"
+    ) {
+      throw new Error(`Disallowed checkpoint host: ${parsed.hostname}`)
+    }
+    const allowlist = process.env.MOYAI_ALLOWED_CHECKPOINT_HOSTS?.split(",")
+      .map((h) => h.trim().toLowerCase())
+      .filter(Boolean)
+    if (allowlist && allowlist.length > 0 && !allowlist.includes(host)) {
+      throw new Error(`Checkpoint host '${parsed.hostname}' is not in MOYAI_ALLOWED_CHECKPOINT_HOSTS`)
+    }
+  }
   return parsed
 }
 
@@ -81,6 +98,7 @@ export async function uploadBundle(url: string, data: Buffer): Promise<void> {
   }
   const res = await fetch(parsed, {
     method: "PUT",
+    redirect: "error",
     headers: { "content-type": "application/gzip" },
     body: new Uint8Array(data),
   })
@@ -94,7 +112,7 @@ export async function downloadBundle(url: string): Promise<Buffer> {
   if (parsed.protocol === "file:") {
     return await readFile(parsed.pathname)
   }
-  const res = await fetch(parsed)
+  const res = await fetch(parsed, { redirect: "error" })
   if (!res.ok) {
     throw new Error(`Checkpoint download failed (${res.status}): ${await res.text()}`)
   }

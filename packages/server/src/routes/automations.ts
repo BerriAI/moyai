@@ -53,7 +53,7 @@ export class AutomationScheduler {
     this.jobs.delete(auto.id)
     if (!auto.enabled || auto.triggerType !== "cron" || !auto.cronExpression) return
     const job = new Cron(auto.cronExpression, {
-      catch: (error) => console.error(`Automation ${auto.id} could not start:`, error),
+      catch: (error) => console.error("Automation %s could not start:", auto.id, error),
     }, async () => { await this.trigger(auto) })
     this.jobs.set(auto.id, job)
   }

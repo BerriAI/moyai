@@ -1,6 +1,7 @@
 import { mkdir, readdir, rm, writeFile } from "node:fs/promises"
 import { dirname, join, resolve, sep } from "node:path"
 import Fastify, { type FastifyInstance } from "fastify"
+import fastifyRateLimit from "@fastify/rate-limit"
 import {
   RunnerApprovalDecisionSchema,
   RunnerCheckpointRequestSchema,
@@ -26,6 +27,7 @@ export interface RunnerOptions {
 export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   const workspaceDir = options.workspaceDir ?? process.env.MOYAI_WORKSPACE_DIR ?? "/workspace"
   const app = Fastify({ logger: false })
+  void app.register(fastifyRateLimit, { max: 300, timeWindow: "1 minute" })
   const activity = new ActivityTracker()
   const bridge = new AcpBridge()
 

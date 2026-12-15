@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url"
 import Fastify, { type FastifyInstance } from "fastify"
 import fastifyCookie from "@fastify/cookie"
 import fastifyCors from "@fastify/cors"
+import fastifyRateLimit from "@fastify/rate-limit"
 import fastifyStatic from "@fastify/static"
 import { ZodError } from "zod"
 import { loadConfig, type AppConfig } from "./config.js"
@@ -60,6 +61,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   const scheduler = new AutomationScheduler(store, orchestrator)
 
   const app = Fastify({ logger: false })
+  await app.register(fastifyRateLimit, { max: 600, timeWindow: "1 minute" })
   await app.register(fastifyCookie)
   await app.register(fastifyCors, { origin: config.authMode === "proxy" ? applicationOrigin(config) : true, credentials: true })
   registerProxyOriginProtection(app, config)

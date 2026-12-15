@@ -26,6 +26,21 @@ function assertHttpUrl(raw: string): URL {
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new Error(`Unsupported URL protocol: ${parsed.protocol}`)
   }
+  const host = parsed.hostname.toLowerCase()
+  if (
+    host === "169.254.169.254" ||
+    host.startsWith("169.254.") ||
+    host === "metadata.google.internal" ||
+    host === "fd00:ec2::254"
+  ) {
+    throw new Error(`Disallowed gateway host: ${parsed.hostname}`)
+  }
+  const allowlist = process.env.MOYAI_ALLOWED_GATEWAY_HOSTS?.split(",")
+    .map((h) => h.trim().toLowerCase())
+    .filter(Boolean)
+  if (allowlist && allowlist.length > 0 && !allowlist.includes(host)) {
+    throw new Error(`Gateway host '${parsed.hostname}' is not in MOYAI_ALLOWED_GATEWAY_HOSTS`)
+  }
   return parsed
 }
 
@@ -372,6 +387,7 @@ export class AcpBridge {
       method: "POST",
       headers,
       signal,
+      redirect: "error",
       body: JSON.stringify({
         model: req.modelId,
         stream: true,

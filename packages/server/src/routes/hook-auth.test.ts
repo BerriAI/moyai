@@ -24,7 +24,10 @@ async function fixture(env: NodeJS.ProcessEnv = {}) {
   const app = Fastify()
   registerIntegrationRoutes(app, config, store, scheduler, {} as LiteLLMGateway)
   // A sibling route must retain normal JSON parsing after the hook parser is installed.
-  app.post("/api/parser-check", async (request) => request.body)
+  app.post("/api/parser-check", async (request, reply) => {
+    const parsed = request.body as { ordinary?: unknown } | null
+    return reply.type("application/json").send({ ordinary: parsed?.ordinary === "JSON" ? "JSON" : null })
+  })
   return { app, triggered }
 }
 

@@ -4,7 +4,7 @@ import { mkdtemp, writeFile, readFile, rm, access } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { ActivityTracker, StaleWriterError } from "./activity.js"
-import { createWorkspaceBundle, extractWorkspaceBundle } from "./workspace.js"
+import { createWorkspaceBundle, downloadBundle, extractWorkspaceBundle, uploadBundle } from "./workspace.js"
 import { createRunnerApp } from "./index.js"
 
 describe("@moyai/runner", () => {
@@ -41,6 +41,17 @@ describe("@moyai/runner", () => {
       await rm(srcDir, { recursive: true, force: true })
       await rm(dstDir, { recursive: true, force: true })
     }
+  })
+
+  it("rejects cloud metadata and link-local checkpoint URLs", async () => {
+    await assert.rejects(
+      () => uploadBundle("http://169.254.169.254/latest/meta-data/", Buffer.from("x")),
+      /Disallowed checkpoint host/,
+    )
+    await assert.rejects(
+      () => downloadBundle("http://metadata.google.internal/computeMetadata/v1/"),
+      /Disallowed checkpoint host/,
+    )
   })
 
   it("serves health and activity endpoints", async () => {
