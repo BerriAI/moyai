@@ -129,8 +129,8 @@ function Captures({ media, sessionId }: { media: ComputerMedia[]; sessionId: str
             setSelected(item)
             dialog.current?.showModal()
           }}>
-            {item.kind === "recording" ? <><Film /> Recording</> : <><Image /> Screenshot</>}
-            {new Date(item.createdAt).toLocaleTimeString()}
+            {item.kind === "recording" ? <Film /> : <Image />}
+            {item.kind === "recording" ? "Recording" : "Screenshot"} at {new Date(item.createdAt).toLocaleTimeString()}
           </Button>
         ))}
       </div>
