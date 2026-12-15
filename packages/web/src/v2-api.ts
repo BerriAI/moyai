@@ -124,8 +124,10 @@ export const api = {
     req<{ ok: boolean; sessionId: string | null }>(`/api/automations/${id}/run`, { method: "POST" }),
 
   slackStatus: () => req<SlackStatus>("/api/admin/integrations/slack"),
-  connectSlack: (revision: string | null, botToken: string, appToken: string) =>
-    req<SlackStatus>("/api/admin/integrations/slack", { method: "PUT", body: JSON.stringify({ revision, botToken, appToken }) }),
+  saveSlackApp: (revision: string | null, credentials: { clientId: string; clientSecret: string; signingSecret: string }) =>
+    req<SlackStatus>("/api/admin/integrations/slack", { method: "PUT", body: JSON.stringify({ revision, ...credentials }) }),
+  startSlackOAuth: () =>
+    req<{ url: string }>("/api/admin/integrations/slack/oauth/start", { method: "POST" }),
   disconnectSlack: (revision: string) =>
     req<SlackStatus>("/api/admin/integrations/slack", { method: "DELETE", body: JSON.stringify({ revision }) }),
   slackBot: () => req<{ bot: string | null; workspace: string | null }>("/api/integrations/slack"),

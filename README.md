@@ -128,9 +128,9 @@ Moyai uses authorization code with S256 PKCE and signs hosted requests with a pe
 
 ## Slack workspace bot
 
-Use the Moyai server image with PostgreSQL. An admin can open **Admin → Workspace Integrations → Connect Slack** to create a prefilled app or check an existing Slack manifest (in proxy mode, set `MOYAI_ADMIN_EMAILS` to a comma-separated list of admin email addresses). Manifest review runs in the browser. Save the suggested settings in Slack and reinstall the app if scopes changed. Switching an existing app to Socket Mode reroutes events and interactions away from its HTTP endpoints, including `/hooks/slack` automations.
+Use Moyai with PostgreSQL and a public HTTPS `MOYAI_PUBLIC_URL`. An admin can open **Admin → Workspace Integrations → Connect Slack** to create a prefilled Slack app or validate an existing app manifest for OAuth v2 and the signed HTTP Events API (in proxy mode, set `MOYAI_ADMIN_EMAILS` to a comma-separated list of admin email addresses).
 
-Enter the installed bot token and an app-level token with `connections:write` from the same Slack app. **Test & Connect** checks the credentials with Slack and starts AgentChat. **Manage** replaces the tokens. **Disconnect** removes the encrypted credentials and ends delivery.
+Save the app's **Client ID**, **Client Secret**, and **Signing Secret** in Moyai (which enables `POST /hooks/slack/events` to answer Slack's `url_verification` challenge), then click **Add to Slack** to install the bot via Slack OAuth v2. Moyai stores the encrypted credentials and bot token in PostgreSQL, automatically refreshes rotated OAuth tokens when `refresh_token` is issued, and verifies `X-Slack-Signature` on every incoming event. **Disconnect** removes the encrypted credentials and stops delivery.
 
 Send `link` in a DM to the bot, then paste the five-minute code into **Integrations → Link Slack**. Mentions and DMs run as your linked Moyai user and team. Mention the bot again in the same thread to continue. When LiteLLM sign-in is enabled, you can also opt in to personal Gateway MCP tools for DMs and review approvals in Moyai (link again after signing in with a new Gateway session). Send `unlink` in a DM to remove the link.
 

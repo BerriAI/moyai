@@ -7,14 +7,12 @@ import { api } from "../v2-api"
 import { ErrorNotice, Field, ManagementDialog, PanelHeader, errorMessage } from "./ManagementUI"
 import { CopyValue } from "./IntegrationsPanel"
 
-const template = reviewSlackManifest({ display_information: { name: "Moyai" } }).updated
-const createUrl = `https://api.slack.com/apps?new_app=1&manifest_json=${encodeURIComponent(JSON.stringify(template))}`
-
 export default function WorkspaceIntegrations() {
   const [status, setStatus] = React.useState<SlackStatus>()
   const [error, setError] = React.useState("")
   const [dialog, setDialog] = React.useState<"connect" | "disconnect" | null>(null)
   const [loading, setLoading] = React.useState(true)
+  const [installing, setInstalling] = React.useState(false)
 
   async function refresh() {
     setLoading(true)
@@ -23,7 +21,37 @@ export default function WorkspaceIntegrations() {
     catch (err) { setError(errorMessage(err)) }
     finally { setLoading(false) }
   }
-  React.useEffect(() => { void refresh() }, [])
+  React.useEffect(() => {
+    const params = new URLSearchParams(window.location.search)
+    const oauthError = params.get("slack_error")
+    if (oauthError) setError(oauthError)
+    if (oauthError || params.has("slack")) {
+      params.delete("slack")
+      params.delete("slack_error")
+      const next = params.toString()
+      window.history.replaceState({}, "", `${window.location.pathname}${next ? `?${next}` : ""}${window.location.hash}`)
+    }
+    void refresh()
+  }, [])
+
+  async function installToSlack() {
+    setInstalling(true)
+    setError("")
+    try {
+      const { url } = await api.startSlackOAuth()
+      window.location.assign(url)
+    } catch (err) {
+      setError(errorMessage(err))
+      setInstalling(false)
+    }
+  }
+
+  const badgeLabel = status?.state === "running" ? "Connected" : status?.state === "pending" ? "Pending OAuth" : "Needs attention"
+  const subtitle = status?.bot
+    ? `${status.workspace} · @${status.bot}`
+    : status?.state === "pending"
+      ? "App credentials saved. Complete OAuth to install the bot in Slack."
+      : "Respond to mentions and direct messages via Slack OAuth and the Events API."
 
   return <div className="management-panel integrations-panel">
     <div className="panel-content">
@@ -35,38 +63,58 @@ export default function WorkspaceIntegrations() {
         <div className="integration-section-header w-full">
           <div className="flex items-center gap-3">
             <span className="integration-icon integration-icon-slack"><Hash size={19} /></span>
-            <div><h2>Slack</h2><p>{status.bot ? `${status.workspace} · @${status.bot}` : "Respond to mentions and direct messages."}</p></div>
+            <div><h2>Slack</h2><p>{subtitle}</p></div>
           </div>
           <div className="flex items-center gap-3 flex-wrap">
             {status.revision && <>
-              <span className={`management-status ${status.state === "running" ? "active" : ""}`}>{status.state === "running" ? "Connected" : "Needs attention"}</span>
+              <span className={`management-status ${status.state === "running" ? "active" : ""}`}>{badgeLabel}</span>
               <Button variant="outline" onClick={() => setDialog("disconnect")}>Disconnect</Button>
             </>}
-            <Button disabled={loading} onClick={() => setDialog("connect")}>{status.revision ? "Manage" : "Connect Slack"}</Button>
+            {status.state === "pending" && (
+              <Button disabled={loading || installing} onClick={() => void installToSlack()}>
+                {installing ? "Redirecting…" : "Add to Slack"}
+              </Button>
+            )}
+            <Button variant={status.state === "pending" ? "outline" : "default"} disabled={loading} onClick={() => setDialog("connect")}>
+              {status.revision ? "Manage" : "Connect Slack"}
+            </Button>
           </div>
         </div>
       </section>}
       {status && dialog && <SlackDialog status={status} disconnect={dialog === "disconnect"} onClose={() => setDialog(null)}
-        onSaved={next => { setStatus(next); setDialog(null); setError("") }} />}
+        onSaved={next => { setStatus(next); setError(""); if (disconnectOrRunning(dialog, next)) setDialog(null) }}
+        onInstall={installToSlack} installing={installing} />}
     </div>
   </div>
 }
 
-function SlackDialog({ status, disconnect, onSaved, onClose }: {
-  status: SlackStatus; disconnect: boolean; onSaved: (status: SlackStatus) => void; onClose: () => void
+function disconnectOrRunning(dialog: "connect" | "disconnect", next: SlackStatus) {
+  return dialog === "disconnect" || next.state === "running"
+}
+
+function SlackDialog({ status, disconnect, onSaved, onClose, onInstall, installing }: {
+  status: SlackStatus
+  disconnect: boolean
+  onSaved: (status: SlackStatus) => void
+  onClose: () => void
+  onInstall: () => Promise<void>
+  installing: boolean
 }) {
   const [step, setStep] = React.useState<"manifest" | "credentials">(status.revision ? "credentials" : "manifest")
   const [input, setInput] = React.useState("")
   const [review, setReview] = React.useState<ReturnType<typeof reviewSlackManifest>>()
   const [busy, setBusy] = React.useState(false)
   const [error, setError] = React.useState("")
+  const urls = { eventsUrl: status.eventsUrl, redirectUrl: status.redirectUrl }
+  const template = reviewSlackManifest({ display_information: { name: "Moyai" } }, urls).updated
+  const createUrl = `https://api.slack.com/apps?new_app=1&manifest_json=${encodeURIComponent(JSON.stringify(template))}`
   const changes = review?.checks.some(check => !check.ok)
 
   function validate() {
     setError("")
     try {
       const parsed = parse(input, { maxAliasCount: 0, prettyErrors: false })
-      setReview(reviewSlackManifest(parsed))
+      setReview(reviewSlackManifest(parsed, urls))
     } catch (err) {
       setError(err instanceof Error && err.message.startsWith("Check ") ? err.message : "Paste a valid Slack app manifest in YAML or JSON.")
     }
@@ -80,28 +128,47 @@ function SlackDialog({ status, disconnect, onSaved, onClose }: {
     try {
       const next = disconnect && status.revision
         ? await api.disconnectSlack(status.revision)
-        : await api.connectSlack(status.revision, String(form.get("botToken")), String(form.get("appToken")))
+        : await api.saveSlackApp(status.revision, {
+          clientId: String(form.get("clientId")),
+          clientSecret: String(form.get("clientSecret")),
+          signingSecret: String(form.get("signingSecret")),
+        })
       onSaved(next)
     } catch (err) { setError(errorMessage(err)) }
     finally { setBusy(false) }
   }
 
   const title = disconnect ? "Disconnect Slack?" : status.revision ? "Manage Slack" : "Connect Slack"
-  return <ManagementDialog open onOpenChange={open => { if (!open && !busy) onClose() }} title={title}
-    description={disconnect ? `Stop @${status.bot} in ${status.workspace} and remove the saved tokens. People will need to link their accounts again.`
-      : step === "manifest" ? "Check an existing app or create one with Moyai’s recommended permissions."
-      : "Install the app in Slack, then enter both tokens from that app. Replacing the tokens reconnects the bot."}
+  return <ManagementDialog open onOpenChange={open => { if (!open && !busy && !installing) onClose() }} title={title}
+    description={disconnect ? `Stop @${status.bot ?? "the Slack bot"} and remove the saved app credentials and OAuth tokens. People will need to link their accounts again.`
+      : step === "manifest" ? "Configure your Slack app for OAuth v2 and the signed HTTP Events API."
+      : "Enter your Slack app credentials from Basic Information → App Credentials, then complete OAuth with Add to Slack."}
     footer={<>
       {step === "credentials" && !disconnect
-        ? <Button variant="outline" disabled={busy} onClick={() => { setError(""); setStep("manifest") }}>Review manifest</Button>
-        : <Button variant="outline" disabled={busy} onClick={onClose}>Cancel</Button>}
+        ? <Button variant="outline" disabled={busy || installing} onClick={() => { setError(""); setStep("manifest") }}>Review manifest</Button>
+        : <Button variant="outline" disabled={busy || installing} onClick={onClose}>Cancel</Button>}
       {disconnect || step === "credentials"
-        ? <Button type="submit" form="slack-settings" disabled={busy}>{busy ? "Working…" : disconnect ? "Disconnect" : "Test & Connect"}</Button>
+        ? <>
+          {!disconnect && status.revision && (
+            <Button type="button" variant="outline" disabled={busy || installing} onClick={() => void onInstall()}>
+              {installing ? "Redirecting…" : status.state === "running" ? "Reinstall in Slack" : "Add to Slack"}
+            </Button>
+          )}
+          <Button type="submit" form="slack-settings" disabled={busy || installing}>
+            {busy ? "Working…" : disconnect ? "Disconnect" : "Save credentials"}
+          </Button>
+        </>
         : review ? <Button onClick={() => setStep("credentials")}>{changes ? "I’ve updated Slack" : "Continue"}</Button>
           : <Button disabled={!input.trim()} onClick={validate}>Validate manifest</Button>}
     </>}>
     <div className="management-form">
       {!disconnect && step === "manifest" ? <>
+        <Field label="Events API Request URL" hint="Slack sends signed event callbacks and URL verification challenges here.">
+          <CopyValue value={status.eventsUrl} label="Events API URL" />
+        </Field>
+        <Field label="OAuth Redirect URL" hint="Add this under OAuth & Permissions → Redirect URLs.">
+          <CopyValue value={status.redirectUrl} label="OAuth Redirect URL" />
+        </Field>
         <Field label="Slack app manifest" hint="In Slack, open Your Apps → your app → App Manifest. Copy the YAML or JSON here.">
           <textarea value={input} rows={6} maxLength={100000} spellCheck={false} placeholder="Paste YAML or JSON" onChange={e => {
             setInput(e.target.value); setReview(undefined); setError("")
@@ -113,12 +180,12 @@ function SlackDialog({ status, disconnect, onSaved, onClose }: {
               {check.ok ? <Check className="text-emerald-500" size={14} aria-label="Ready" /> : <span className="text-amber-500">Add</span>}{check.label}
             </li>)}
           </ul>
-          {review.switchesDelivery && <div className="integration-setup-notice" role="alert"><ShieldAlert size={16} /><div>
-            <strong>Switching to Socket Mode changes delivery</strong>
-            <p>Slack will send events and interactions over the socket. Existing HTTP handlers, including mention automations, may stop receiving them. Create a dedicated app to keep those handlers active.</p>
+          {review.replacesEventsUrl && <div className="integration-setup-notice" role="alert"><ShieldAlert size={16} /><div>
+            <strong>Updating the Events API Request URL</strong>
+            <p>This app already sends Events API payloads to another URL. Save your credentials in Moyai before updating the URL in Slack so URL verification succeeds, or create a dedicated Slack app.</p>
           </div></div>}
           {changes ? <>
-            <p className="integration-help">Copy the updated manifest back into Slack, save it, and reinstall the app if permissions changed.</p>
+            <p className="integration-help">Save the app credentials in Moyai first so URL verification succeeds, then copy the updated manifest into Slack.</p>
             <div className="[&_pre]:max-h-48 [&_pre]:overflow-auto">
               <CopyValue value={JSON.stringify(review.updated, null, 2)} multiline label="Updated manifest" />
             </div>
@@ -132,11 +199,14 @@ function SlackDialog({ status, disconnect, onSaved, onClose }: {
         </div>
       </> : <form id="slack-settings" className="management-form" onSubmit={save}>
         {!disconnect && <>
-          <Field label="Bot token" hint="Copy the Bot User OAuth Token from OAuth & Permissions.">
-            <input type="password" name="botToken" autoComplete="off" placeholder="xoxb-…" required maxLength={4096} />
+          <Field label="Client ID" hint="Found under Basic Information → App Credentials.">
+            <input type="text" name="clientId" defaultValue={status.clientId ?? ""} autoComplete="off" required maxLength={256} />
           </Field>
-          <Field label="App-level token" hint="Under Basic Information → App-Level Tokens, generate a token with connections:write.">
-            <input type="password" name="appToken" autoComplete="off" placeholder="xapp-…" required maxLength={4096} />
+          <Field label="Client Secret" hint="Found under Basic Information → App Credentials.">
+            <input type="password" name="clientSecret" autoComplete="off" required maxLength={4096} />
+          </Field>
+          <Field label="Signing Secret" hint="Used to verify X-Slack-Signature on incoming Events API requests and URL verification challenges.">
+            <input type="password" name="signingSecret" autoComplete="off" required maxLength={4096} />
           </Field>
         </>}
       </form>}

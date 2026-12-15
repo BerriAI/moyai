@@ -1,4 +1,4 @@
-import type { FastifyInstance } from "fastify"
+import type { FastifyInstance, FastifyRequest } from "fastify"
 import { z } from "zod"
 import { getRequestUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
@@ -6,15 +6,58 @@ import { SignInRequired } from "../gateway/login.js"
 import type { SlackWorkspace } from "../slack/workspace.js"
 import { WorkspaceError } from "../workspace/messages.js"
 
+const oauthStateCookie = "moyai_slack_oauth_state"
 const revision = z.string().uuid()
-const credentials = z.object({
+const appCredentials = z.object({
   revision: revision.nullable(),
-  botToken: z.string().trim().max(4096).regex(/^xoxb-\S+$/),
-  appToken: z.string().trim().max(4096).regex(/^xapp-\S+$/),
+  clientId: z.string().trim().min(1).max(256),
+  clientSecret: z.string().trim().min(1).max(4096),
+  signingSecret: z.string().trim().min(1).max(4096),
 }).strict()
 const link = z.object({ code: z.string().trim().regex(/^[A-Z0-9]{2,32}\.[a-f0-9]{32}$/), allowTools: z.boolean() }).strict()
 
+function trimTrailingSlashes(value: string): string {
+  let end = value.length
+  while (end > 0 && value.charCodeAt(end - 1) === 47) end--
+  return value.slice(0, end)
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+}
+
 export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, slack?: SlackWorkspace) {
+  const baseUrl = trimTrailingSlashes(config.publicUrl)
+  const secureCookie = baseUrl.startsWith("https://")
+
+  // Public signed HTTP Events API webhook (Slack retries if not acknowledged within 3s).
+  app.register(async events => {
+    const rawBodies = new WeakMap<FastifyRequest, Buffer>()
+    events.addContentTypeParser("application/json", { parseAs: "buffer" }, (request, body, done) => {
+      const buffer = Buffer.isBuffer(body) ? body : Buffer.from(body)
+      rawBodies.set(request, buffer)
+      if (buffer.length === 0) return done(null, {})
+      try {
+        done(null, JSON.parse(buffer.toString("utf8")))
+      } catch (err) {
+        done(err as Error, undefined)
+      }
+    })
+    events.post("/hooks/slack/events", { bodyLimit: 131_072 }, async (request, reply) => {
+      if (!slack) return reply.code(401).send({ error: "Slack integration is not configured." })
+      const settings = await slack.verifySignature(request.headers, rawBodies.get(request))
+      if (!settings) return reply.code(401).send({ error: "Invalid Slack signature." })
+      const body = request.body
+      if (isRecord(body) && body.type === "url_verification" && typeof body.challenge === "string") {
+        return { challenge: body.challenge }
+      }
+      if (isRecord(body) && body.type === "event_callback") {
+        void slack.handleEvent(body).catch(() => {})
+      }
+      return { ok: true }
+    })
+  })
+
   app.register(async routes => {
     // Avoid reflecting credentials through parser, SDK or database errors.
     routes.setErrorHandler((error, _request, reply) => {
@@ -40,23 +83,55 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
       return slack.status()
     })
     routes.put("/api/admin/integrations/slack", { bodyLimit: 12_288, config: { rateLimit: { max: 10, timeWindow: "1 minute" } } }, async request => {
-      const parsed = credentials.safeParse(request.body)
-      if (!parsed.success) throw new WorkspaceError("Enter the bot (xoxb-) and app-level (xapp-) tokens from the same Slack app.")
-      const { revision, botToken, appToken } = parsed.data
-      return slack.change(revision, { botToken, appToken })
+      const parsed = appCredentials.safeParse(request.body)
+      if (!parsed.success) throw new WorkspaceError("Enter the Client ID, Client Secret, and Signing Secret from your Slack app.")
+      const { revision: rev, clientId, clientSecret, signingSecret } = parsed.data
+      return slack.saveApp(rev, { clientId, clientSecret, signingSecret })
     })
     routes.delete("/api/admin/integrations/slack", async request => {
       const parsed = z.object({ revision }).strict().safeParse(request.body)
       if (!parsed.success) throw new WorkspaceError("Refresh Slack settings and try again.")
-      return slack.change(parsed.data.revision, null)
+      return slack.saveApp(parsed.data.revision, null)
+    })
+    routes.post("/api/admin/integrations/slack/oauth/start", { config: { rateLimit: { max: 10, timeWindow: "1 minute" } } }, async (request, reply) => {
+      const user = getRequestUser(request, config)!
+      const { url, stateCookie } = await slack.startOAuth(user.id)
+      reply.setCookie(oauthStateCookie, stateCookie, {
+        httpOnly: true,
+        sameSite: "lax",
+        secure: secureCookie,
+        path: "/api/admin/integrations/slack/oauth/callback",
+        maxAge: 600,
+      })
+      return { url }
+    })
+    routes.get("/api/admin/integrations/slack/oauth/callback", async (request, reply) => {
+      reply.clearCookie(oauthStateCookie, { path: "/api/admin/integrations/slack/oauth/callback" })
+      const query = isRecord(request.query) ? request.query : {}
+      if (typeof query.error === "string" && query.error) {
+        return reply.redirect(`${baseUrl}/?slack_error=${encodeURIComponent(query.error)}`)
+      }
+      const code = typeof query.code === "string" ? query.code : ""
+      const state = typeof query.state === "string" ? query.state : ""
+      if (!code || !state) {
+        return reply.redirect(`${baseUrl}/?slack_error=${encodeURIComponent("Missing OAuth code or state.")}`)
+      }
+      try {
+        await slack.completeOAuth(getRequestUser(request, config)!.id, code, state, request.cookies[oauthStateCookie])
+        return reply.redirect(`${baseUrl}/?slack=connected`)
+      } catch (error) {
+        const message = error instanceof WorkspaceError ? error.message : "Could not complete Slack OAuth."
+        return reply.redirect(`${baseUrl}/?slack_error=${encodeURIComponent(message)}`)
+      }
     })
     routes.get("/api/integrations/slack", async () => {
       const settings = await slack.current()
-      return { bot: settings?.bot ?? null, workspace: settings?.workspace ?? null }
+      if (!settings?.botToken) return { bot: null, workspace: null }
+      return { bot: settings.bot ?? null, workspace: settings.workspace ?? null }
     })
     routes.post("/api/integrations/slack/link", { config: { rateLimit: { max: 10, timeWindow: "1 minute" } } }, async request => {
       const settings = await slack.current()
-      if (!settings) throw new WorkspaceError("Connect a Slack workspace first.")
+      if (!settings?.botToken) throw new WorkspaceError("Connect a Slack workspace first.")
       const parsed = link.safeParse(request.body)
       if (!parsed.success) throw new WorkspaceError("Paste the private code from your Slack DM.")
       await slack.messages.link(settings.installation, parsed.data.code, getRequestUser(request, config)!, parsed.data.allowTools)
