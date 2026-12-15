@@ -2,5 +2,5 @@ apiVersion: v2
 name: moyai
 description: Moyai v2 — Self-hosted orchestration layer for ACP coding harnesses on OpenSandbox
 type: application
-version: 2.0.0
+version: 2.1.0
 appVersion: "2.0.0"

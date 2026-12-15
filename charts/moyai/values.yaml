@@ -1,5 +1,9 @@
 replicaCount: 1
 
+# Moyai server pod placement and extra labels.
+nodeSelector: {}
+podLabels: {}
+
 # External browser URL. Empty preserves the internal service URL for local/dev.
 publicUrl: ""
 
@@ -47,6 +51,16 @@ database:
   secretKey: "DATABASE_URL"
   # Non-secret URL override for local/dev only (leave empty when using existingSecret)
   url: ""
+
+# External Temporal service parameters (installed separately by the cluster operator)
+temporal:
+  # Temporal frontend gRPC address, e.g. "temporal-frontend.temporal.svc.cluster.local:7233".
+  # Leave empty to run turns in-process without Temporal (single-process dev only).
+  address: ""
+  # Existing Temporal namespace to use when temporal.address is set.
+  namespace: "default"
+  # Defaults to <release namespace>-<moyai fullname>-sessions. Replicas share this queue.
+  taskQueue: ""
 
 # LiteLLM AI Gateway
 gateway:

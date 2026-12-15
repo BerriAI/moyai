@@ -8,7 +8,7 @@ Self-hosted orchestration layer for coding agents (Claude Code, Codex, Hermes, a
 packages/
   shared/   # Zod schemas, ACP/runner protocol, harness & blueprint catalogs
   runner/   # In-sandbox TypeScript ACP v1 runner, activity probe, workspace checkpointing
-  server/   # Fastify + Drizzle/Postgres control plane, OpenSandbox SDK, LiteLLM attribution, OTel
+  server/   # Fastify API, Temporal session worker, Drizzle/Postgres, OpenSandbox SDK, LiteLLM, OTel
   web/      # Preserved Moyai React 19 / Vite / Tailwind / shadcn UI
 charts/
   moyai/    # Portable Kubernetes (default) and Fast Sandbox (Firecracker KVM) Helm chart
@@ -36,18 +36,34 @@ npm test
 npm run build
 ```
 
-Run locally (in-memory store if `DATABASE_URL` is unset):
+Moyai runs turns through Temporal by default. For local development, start a Temporal dev server in a separate terminal with `temporal server start-dev`. Point `DATABASE_URL` at a local PostgreSQL database the server can create tables in.
 
 ```bash
+export DATABASE_URL=postgresql://localhost:5432/moyai
 npm run dev       # Control plane + built UI on http://127.0.0.1:8787
 npm run dev:web   # Vite dev server with /api proxy on http://127.0.0.1:5173
 ```
 
-Deploy to Kubernetes with Helm:
+For single-process development, `MOYAI_TEMPORAL_ENABLED=false npm run dev` runs turns in process and uses memory when `DATABASE_URL` is unset. In this mode a server restart can strand a turn.
+
+### Kubernetes
+
+Moyai does not bundle PostgreSQL, OpenSandbox or Temporal in its Helm chart. Provision those services separately and pass their connection parameters in your Helm values.
+
+```yaml
+database:
+  existingSecret: moyai-db # DATABASE_URL
+temporal:
+  address: temporal-frontend.platform.svc.cluster.local:7233
+  namespace: default
+  taskQueue: moyai-sessions
+```
 
 ```bash
-helm upgrade --install moyai charts/moyai --namespace moyai --create-namespace
+helm upgrade --install moyai charts/moyai --namespace moyai --create-namespace -f values.yaml
 ```
+
+When `temporal.address` is set, Moyai starts its Temporal worker alongside the API against that service and pre-existing namespace. Leave `temporal.address` empty for single-process development installs without Temporal.
 
 ### Size OpenSandbox workspaces
 
@@ -72,6 +88,22 @@ with `GET /api/blueprints`. Existing sandboxes pick up the new size on their nex
 
 The chart's top-level `resources` sets the Moyai server size. If you use
 `opensandbox.staticEndpoints`, set resources on the runner Pods directly.
+
+### Recover turns after a worker restart
+
+Deploy matching server and runner images. Each Moyai Pod runs the API and a Temporal worker together, sharing `nodeSelector` and `podLabels`. The worker uses plaintext gRPC, so use a trusted network. On upgrade, drain any turns started in process before switching all replicas together. Startup requires PostgreSQL and a reachable Temporal service.
+
+When `temporal.address` is set in Helm, the task queue defaults to `<release namespace>-<moyai fullname>-sessions`. Use a dedicated queue for each deployment and share it across replicas. Leaving `temporal.address` empty disables the Temporal worker for single-process development installs.
+
+Outside Helm, `MOYAI_TEMPORAL_ADDRESS` defaults to `127.0.0.1:7233` and `MOYAI_TEMPORAL_TASK_QUEUE` to `moyai-sessions`. Both setups default `MOYAI_TEMPORAL_NAMESPACE` to `default`.
+
+Moyai commits each run, user message and pending command together. The relay signals one workflow per session. Turns execute in order and approval and interrupt signals can reach the current turn. Temporal receives command identifiers and the action kind. The worker loads credentials at dispatch and reads output from the runner. API replicas serve the committed Postgres event log over SSE. Use shared checkpoint storage and the same session secret across replicas.
+
+After a worker exits, a replacement reconnects to the same sandbox and reads from the last committed event. The runner retains up to 8 MiB of the current or most recent turn. If the runner or cursor is gone, Moyai reports an uncertain outcome. Check the workspace and external actions before submitting a new turn. A portable checkpoint restores files and native conversation state on a later allocation. It cannot restore an interrupted process. The local checkpoint relay accepts archives up to 64 MiB. Use S3 for larger workspaces.
+
+OpenSandbox renews active leases every minute, including during permission waits. The idle reaper uses the blueprint timeout after activity stops. Warm pool counts reflect the local SDK pool on the responding replica. Each replica manages its own warm pool.
+
+Moyai's approval button selects an offered one-time permission. The runner cancels requests that offer only persistent access.
 
 ## Sign in with LiteLLM Gateway
 

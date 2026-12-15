@@ -1,4 +1,7 @@
+import { createHash } from "node:crypto"
+import { existsSync } from "node:fs"
 import { mkdir, readdir, rm, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
 import { dirname, join, resolve, sep } from "node:path"
 import Fastify, { type FastifyInstance } from "fastify"
 import fastifyRateLimit from "@fastify/rate-limit"
@@ -10,6 +13,7 @@ import {
   type RunnerStreamEvent,
 } from "@moyai/shared"
 import { ActivityTracker, StaleWriterError } from "./activity.js"
+import { TurnStream } from "./turn-stream.js"
 import { AcpBridge } from "./acp-bridge.js"
 import {
   createWorkspaceBundle,
@@ -17,6 +21,18 @@ import {
   extractWorkspaceBundle,
   uploadBundle,
 } from "./workspace.js"
+
+function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(signal.reason)
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason)
+    signal.addEventListener("abort", onAbort, { once: true })
+    promise.then(
+      (value) => { signal.removeEventListener("abort", onAbort); resolve(value) },
+      (error) => { signal.removeEventListener("abort", onAbort); reject(error) },
+    )
+  })
+}
 
 export interface RunnerOptions {
   workspaceDir?: string
@@ -30,6 +46,10 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   void app.register(fastifyRateLimit, { max: 300, timeWindow: "1 minute" })
   const activity = new ActivityTracker()
   const bridge = new AcpBridge()
+  let turn: TurnStream | undefined
+  let restorePending = false
+  const started = new Set<string>()
+  const decisions = new Map<string, boolean>()
 
   app.setErrorHandler((err, _req, reply) => {
     if (err instanceof StaleWriterError) {
@@ -39,23 +59,51 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     return reply.status(500).send({ error: message })
   })
 
+  const restoreMarker = join(
+    tmpdir(),
+    `moyai-restore-pending-${createHash("sha256").update(resolve(workspaceDir)).digest("hex").slice(0, 16)}`,
+  )
+  const isRestorePending = () => restorePending || existsSync(restoreMarker)
+
+  const activityState = () => ({
+    ...activity.getActivity(),
+    ...(isRestorePending() ? { needsRestore: true } : {}),
+  })
+
   app.get("/health", async () => ({
     status: "ok",
     role: "moyai-runner",
     workspaceDir,
-    activity: activity.getActivity(),
+    activity: activityState(),
   }))
 
-  app.get("/activity", async () => activity.getActivity())
+  app.get("/activity", async () => activityState())
 
-  app.post("/reset", async (_request, reply) => {
+  let resetting = false
+  app.post("/reset", async (request, reply) => {
+    const { bind, release } = (request.body ?? {}) as { bind?: string; release?: string }
+    const owner = activity.getActivity().sessionId
+    if (resetting || (bind && owner && owner !== bind) || (release && owner !== release)) {
+      throw new StaleWriterError("Workspace already reserved or ownership changed")
+    }
     activity.reset()
-    await mkdir(workspaceDir, { recursive: true })
-    const entries = await readdir(workspaceDir)
-    await Promise.all(
-      entries.map((entry) => rm(join(workspaceDir, entry), { recursive: true, force: true })),
-    )
-    return reply.send({ ok: true })
+    resetting = true
+    try {
+      turn = undefined
+      restorePending = false
+      await rm(restoreMarker, { force: true })
+      started.clear()
+      decisions.clear()
+      await mkdir(workspaceDir, { recursive: true })
+      const entries = await readdir(workspaceDir)
+      await Promise.all(
+        entries.map((entry) => rm(join(workspaceDir, entry), { recursive: true, force: true })),
+      )
+      if (bind) activity.bind(bind, 0)
+      return reply.send({ ok: true })
+    } finally {
+      resetting = false
+    }
   })
 
   app.post("/restore", async (request, reply) => {
@@ -68,6 +116,9 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
 
   app.post("/checkpoint", async (request, reply) => {
     const parsed = RunnerCheckpointRequestSchema.parse(request.body)
+    if (isRestorePending()) {
+      throw new StaleWriterError("Workspace restore did not complete")
+    }
     activity.assertEpoch(parsed.sessionId, parsed.writerEpoch)
     const bundle = await createWorkspaceBundle(workspaceDir, parsed.nativeStatePaths)
     await uploadBundle(parsed.uploadUrl, bundle)
@@ -86,54 +137,96 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       ...(request.body as Record<string, unknown>),
       approvalId,
     })
+    if (decisions.has(approvalId)) {
+      const same = decisions.get(approvalId) === body.approved
+      return reply.status(same ? 200 : 409).send({ ok: same })
+    }
     const resolved = bridge.resolveApproval(body.approvalId, body.approved, body.reason)
+    if (resolved) decisions.set(approvalId, body.approved)
     return reply.status(resolved ? 200 : 404).send({ ok: resolved })
+  })
+
+  app.get("/turns/:runId/events", async (request, reply) => {
+    const { runId } = request.params as { runId: string }
+    const { sessionId, epoch, after } = request.query as Record<string, string>
+    if (!turn || turn.runId !== runId || turn.sessionId !== sessionId || turn.epoch !== Number(epoch)) {
+      return reply.status(404).send({ error: "Turn unavailable" })
+    }
+    turn.attach(reply.raw, Number(after))
+    reply.hijack()
   })
 
   app.post("/turns", async (request, reply) => {
     const parsed = RunnerTurnRequestSchema.parse(request.body)
-    activity.assertEpoch(parsed.sessionId, parsed.writerEpoch)
-
-    if (parsed.restoreUrl) {
-      const bundle = await downloadBundle(parsed.restoreUrl)
-      await extractWorkspaceBundle(workspaceDir, bundle)
+    if (resetting || started.has(parsed.runId) || !activity.getActivity().canRelease) {
+      throw new StaleWriterError("Turn already started or workspace busy")
     }
-
+    if (isRestorePending() && !parsed.restoreUrl) {
+      throw new StaleWriterError("Workspace restore did not complete")
+    }
+    activity.assertEpoch(parsed.sessionId, parsed.writerEpoch)
     const wsRoot = resolve(workspaceDir)
-    for (const [relPath, content] of Object.entries(parsed.workspaceFiles)) {
-      const fullPath = resolve(wsRoot, relPath)
-      if (!fullPath.startsWith(wsRoot + sep)) {
+    const files = Object.entries(parsed.workspaceFiles)
+    for (const [relPath] of files) {
+      if (!resolve(wsRoot, relPath).startsWith(wsRoot + sep)) {
         return reply.status(400).send({ error: `Invalid workspace file path: ${relPath}` })
       }
-      await mkdir(dirname(fullPath), { recursive: true })
-      await writeFile(fullPath, content, "utf8")
     }
 
-    reply.raw.writeHead(200, {
-      "content-type": "application/x-ndjson",
-      "cache-control": "no-cache",
-      connection: "keep-alive",
-    })
-
-    const emit = (event: RunnerStreamEvent) => {
-      if (!reply.raw.writableEnded) {
-        reply.raw.write(JSON.stringify(event) + "\n")
-      }
-    }
-
+    // Claim the workspace before the first await, including checkpoint restore.
     const controller = activity.startRun(parsed.runId)
+    started.add(parsed.runId)
+    decisions.clear()
+    const stream = new TurnStream(parsed.runId, parsed.sessionId, parsed.writerEpoch)
+    turn = stream
+    reply.hijack()
+    stream.attach(reply.raw, 0)
+    const secrets = [
+      parsed.gatewayApiKey, parsed.gatewayMcpToken, parsed.env.GH_TOKEN, parsed.env.GITHUB_TOKEN, parsed.env.ANTHROPIC_API_KEY,
+    ].filter((secret): secret is string => Boolean(secret))
+    let terminal: RunnerStreamEvent | undefined
+    const emit = (event: RunnerStreamEvent) => {
+      if (event.type === "complete" || event.type === "error") terminal = event
+      else stream.emit(event, secrets)
+    }
     try {
+      if (parsed.restoreUrl) {
+        await mkdir(workspaceDir, { recursive: true })
+        const existing = await readdir(workspaceDir)
+        if (existing.length === 0) {
+          restorePending = true
+          await writeFile(restoreMarker, "1", "utf8")
+        }
+        const bundle = await abortable(downloadBundle(parsed.restoreUrl), controller.signal)
+        controller.signal.throwIfAborted()
+        if (!restorePending) {
+          restorePending = true
+          await writeFile(restoreMarker, "1", "utf8")
+        }
+        const entries = await readdir(workspaceDir)
+        await Promise.all(
+          entries.map((entry) => rm(join(workspaceDir, entry), { recursive: true, force: true })),
+        )
+        await extractWorkspaceBundle(workspaceDir, bundle)
+        await rm(restoreMarker, { force: true })
+        restorePending = false
+      }
+      controller.signal.throwIfAborted()
+      for (const [relPath, content] of files) {
+        const fullPath = resolve(wsRoot, relPath)
+        await mkdir(dirname(fullPath), { recursive: true })
+        await writeFile(fullPath, content, "utf8")
+      }
+      controller.signal.throwIfAborted()
       await bridge.runTurn(parsed, workspaceDir, controller.signal, emit)
     } catch (err) {
-      emit({
-        type: "error",
-        message: err instanceof Error ? err.message : String(err),
-      })
+      terminal = { type: "error", message: err instanceof Error ? err.message : String(err) }
     } finally {
       activity.finishRun(parsed.runId)
-      if (!reply.raw.writableEnded) reply.raw.end()
+      if (controller.signal.aborted) terminal = { type: "interrupted" }
+      stream.emit(terminal ?? { type: "error", message: "Adapter exited without a result" }, secrets)
+      stream.finish()
     }
-    return reply
   })
 
   return app

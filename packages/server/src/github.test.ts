@@ -13,7 +13,14 @@ import type { RunnerTurnRequest } from "@moyai/shared"
 const now = Date.parse("2026-12-14T12:00:00Z")
 const keys = generateKeyPairSync("rsa", { modulusLength: 2048 })
 const privateKey = keys.privateKey.export({ type: "pkcs8", format: "pem" }).toString()
-const config = loadConfig({ MOYAI_AUTH_MODE: "dev", GITHUB_ORGANIZATION: "Example", GITHUB_APP_ID: "42", GITHUB_APP_SLUG: "moyai-test", GITHUB_APP_PRIVATE_KEY: privateKey })
+const config = loadConfig({
+  MOYAI_AUTH_MODE: "dev",
+  MOYAI_TEMPORAL_ENABLED: "false",
+  GITHUB_ORGANIZATION: "Example",
+  GITHUB_APP_ID: "42",
+  GITHUB_APP_SLUG: "moyai-test",
+  GITHUB_APP_PRIVATE_KEY: privateKey,
+})
 const installation = { id: 17, app_id: 42, account: { login: "Example", type: "Organization" }, repository_selection: "selected", suspended_at: null, permissions: { contents: "write", pull_requests: "write" } }
 const repository = (id: number) => ({ id, name: `repo-${id}`, owner: { login: "Example" }, description: "Project code", default_branch: "main", private: true, archived: false })
 const json = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json" } })

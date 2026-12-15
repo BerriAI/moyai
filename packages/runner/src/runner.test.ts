@@ -3,6 +3,7 @@ import assert from "node:assert/strict"
 import { mkdtemp, writeFile, readFile, rm, access } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { DEFAULT_HARNESSES } from "@moyai/shared"
 import { gatewayMcpServers } from "./acp-bridge.js"
 import { ActivityTracker, StaleWriterError } from "./activity.js"
 import { createWorkspaceBundle, downloadBundle, extractWorkspaceBundle, uploadBundle } from "./workspace.js"
@@ -67,6 +68,38 @@ describe("@moyai/runner", () => {
       () => downloadBundle("http://metadata.google.internal/computeMetadata/v1/"),
       /Disallowed checkpoint host/,
     )
+  })
+
+  it("replays only the matching turn and rejects a second execution or another session's reset", async t => {
+    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-replay-"))
+    const app = createRunnerApp({ workspaceDir })
+    t.after(async () => {
+      await app.close()
+      await rm(workspaceDir, { recursive: true, force: true })
+    })
+    const payload = {
+      sessionId: "session", runId: "run", writerEpoch: 1, prompt: "test", modelId: "model",
+      harness: DEFAULT_HARNESSES[0], gatewayBaseUrl: "https://gateway.example", gatewayApiKey: "",
+      // Trigger a runner error that echoes the credential before replay.
+      gatewayMcpToken: "test-mcp-token",
+      restoreUrl: "test-mcp-token://restore",
+      attribution: { "x-moyai-user-id": "user", "x-moyai-session-id": "session", "x-moyai-run-id": "run", "x-moyai-harness-id": "claude-code" },
+    }
+    const first = await app.inject({ method: "POST", url: "/turns", payload })
+    assert.equal(first.json().type, "error")
+    assert.match(first.json().message, /\[REDACTED\]/)
+    assert.ok(!first.body.includes(payload.gatewayMcpToken))
+    const replay = "/turns/run/events?sessionId=session&epoch=1&after="
+    assert.equal((await app.inject(replay + "0")).body, first.body)
+    assert.equal((await app.inject(replay + "1")).body, "")
+    assert.equal((await app.inject(replay + "2")).statusCode, 409)
+    assert.equal((await app.inject(replay.replace("epoch=1", "epoch=2") + "0")).statusCode, 404)
+    assert.equal((await app.inject({ method: "POST", url: "/turns", payload })).statusCode, 409)
+    const reset = (body: object) => app.inject({ method: "POST", url: "/reset", payload: body })
+    assert.equal((await reset({ bind: "other" })).statusCode, 409)
+    assert.equal((await reset({ bind: "session" })).statusCode, 200)
+    assert.equal((await reset({ release: "session" })).statusCode, 200)
+    assert.equal((await app.inject(replay + "0")).statusCode, 404)
   })
 
   it("serves health and activity endpoints", async () => {

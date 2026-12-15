@@ -1,9 +1,12 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process"
 import { access, constants } from "node:fs/promises"
 import { delimiter, join } from "node:path"
-import { createInterface } from "node:readline"
+import { Readable, Writable } from "node:stream"
 import { randomUUID } from "node:crypto"
-import { PROTOCOL_VERSION, AGENT_METHODS, CLIENT_METHODS, type AgentCapabilities, type McpServer } from "@agentclientprotocol/sdk"
+import {
+  client, methods, ndJsonStream, PROTOCOL_VERSION,
+  type AgentCapabilities, type McpServer, type SessionConfigOption, type NewSessionResponse, type PromptResponse,
+} from "@agentclientprotocol/sdk/unstable"
 import type { RunnerStreamEvent, RunnerTurnRequest } from "@moyai/shared"
 import { withGitHubCredentials } from "./github-credentials.js"
 
@@ -146,237 +149,137 @@ export class AcpBridge {
       stdio: ["pipe", "pipe", "pipe"],
     })
 
-    let stderrTail = ""
-    child.stderr.on("data", (chunk: Buffer) => {
-      stderrTail = (stderrTail + chunk.toString("utf8")).slice(-2000)
+    // Adapter diagnostics may contain credentials. Never forward stderr to the event log.
+    child.stderr.resume()
+    const exited = new Promise<void>((resolve) => {
+      child.once("close", () => resolve())
+      child.once("error", () => resolve())
     })
-
-    let rpcId = 1
-    const pendingRpc = new Map<
-      number,
-      { resolve: (value: unknown) => void; reject: (err: Error) => void }
-    >()
-
-    const sendRpc = (method: string, params: Record<string, unknown>): Promise<unknown> => {
-      if (child.exitCode !== null || child.signalCode !== null || child.stdin.destroyed) {
-        return Promise.reject(new Error(`ACP adapter '${req.harness.command}' is not running`))
-      }
-      const id = rpcId++
-      const payload = JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n"
-      child.stdin.write(payload)
-      return new Promise((resolve, reject) => {
-        pendingRpc.set(id, { resolve, reject })
-      })
-    }
-
-    const sendResponse = (id: number | string, result: unknown) => {
-      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\n")
-    }
-
+    const stream = ndJsonStream(Writable.toWeb(child.stdin), Readable.toWeb(child.stdout))
     let accumulatedText = ""
     let streamingPrompt = false
-    let activeNativeSessionId = req.nativeSessionId
-
-    const onAbort = () => {
-      if (activeNativeSessionId) {
-        child.stdin.write(
-          JSON.stringify({
-            jsonrpc: "2.0",
-            method: AGENT_METHODS.session_cancel,
-            params: { sessionId: activeNativeSessionId },
-          }) + "\n",
-        )
-      }
-      child.kill("SIGINT")
+    let sessionId = req.nativeSessionId
+    let cancelTimer: NodeJS.Timeout | undefined
+    const pending = new Set<string>()
+    const cancelPermissions = () => {
+      for (const id of pending) this.resolveApproval(id, false)
     }
-    signal.addEventListener("abort", onAbort, { once: true })
-
-    const rl = createInterface({ input: child.stdout })
-    rl.on("line", async (line) => {
-      if (!line.trim()) return
-      let msg: Record<string, unknown>
-      try {
-        msg = JSON.parse(line) as Record<string, unknown>
-      } catch {
-        return
-      }
-
-      // Response to our RPC request
-      if ("id" in msg && !("method" in msg)) {
-        const entry = pendingRpc.get(Number(msg.id))
-        if (!entry) return
-        pendingRpc.delete(Number(msg.id))
-        if ("error" in msg && msg.error) {
-          const errObj = msg.error as { message?: string }
-          entry.reject(new Error(errObj.message ?? "ACP RPC error"))
-        } else {
-          entry.resolve(msg.result)
+    const acp = client({ name: "moyai-runner" })
+      .onNotification(methods.client.session.update, ({ params }) => {
+        // session/load may replay history before the current prompt starts.
+        if (!streamingPrompt || params.sessionId !== sessionId) return
+        const { update } = params
+        if (update.sessionUpdate === "agent_message_chunk" && update.content.type === "text") {
+          accumulatedText += update.content.text
+          emit({ type: "delta", text: update.content.text })
+        } else if (update.sessionUpdate === "tool_call") {
+          emit({ type: "tool_call", callId: update.toolCallId, name: update.title,
+            input: (update.rawInput as Record<string, unknown>) ?? {} })
+        } else if (update.sessionUpdate === "tool_call_update" &&
+                   (update.status === "completed" || update.status === "failed")) {
+          emit({ type: "tool_result", callId: update.toolCallId,
+            output: JSON.stringify(update.rawOutput ?? update.content ?? ""), isError: update.status === "failed" })
         }
-        return
-      }
-
-      // Incoming notification or request from agent
-      const method = String(msg.method ?? "")
-      const params = (msg.params ?? {}) as Record<string, unknown>
-
-      if (method === CLIENT_METHODS.session_update) {
-        if (!streamingPrompt) return
-        const update = (params.update ?? params) as Record<string, unknown>
-        const kind = String(update.sessionUpdate ?? update.type ?? "")
-        if (kind === "agent_message_chunk" || kind === "text_delta") {
-          const content = update.content as { text?: string } | undefined
-          const text = content?.text ?? String(update.text ?? "")
-          if (text) {
-            accumulatedText += text
-            emit({ type: "delta", text })
-          }
-        } else if (kind === "tool_call") {
-          emit({
-            type: "tool_call",
-            callId: String(update.toolCallId ?? randomUUID()),
-            name: String(update.title ?? update.name ?? "tool"),
-            input: (update.rawInput as Record<string, unknown>) ?? {},
-          })
-        } else if (kind === "tool_call_update" && update.status === "completed") {
-          emit({
-            type: "tool_result",
-            callId: String(update.toolCallId ?? ""),
-            output: JSON.stringify(update.rawOutput ?? update.content ?? ""),
-            isError: false,
-          })
-        }
-      } else if (method === CLIENT_METHODS.session_request_permission && "id" in msg) {
-        const approvalId = randomUUID()
-        const toolCall = (params.toolCall ?? {}) as Record<string, unknown>
-        const options = Array.isArray(params.options)
-          ? (params.options as Array<{ optionId?: string; kind?: string }>)
-          : []
-        const allowOptionId =
-          options.find((o) => o.kind === "allow_once")?.optionId ??
-          options.find((o) => o.kind === "allow_always")?.optionId ??
-          options[0]?.optionId ??
-          "allow_once"
-        emit({
-          type: "approval_request",
-          approvalId,
-          toolName: String(toolCall.title ?? "permission"),
-          summary: String(toolCall.kind ?? "Harness requested tool permission"),
-          input: toolCall,
-        })
-        const decision = await new Promise<{ approved: boolean; reason?: string }>((resolve) => {
-          this.pendingApprovals.set(approvalId, resolve)
-        })
-        sendResponse(msg.id as number | string, {
-          outcome: decision.approved
-            ? { outcome: "selected", optionId: allowOptionId }
-            : { outcome: "cancelled" },
-        })
-      }
-    })
-
-    const exitPromise = new Promise<void>((resolve, reject) => {
-      child.on("error", reject)
-      child.on("exit", (code) => {
-        for (const [, entry] of pendingRpc) {
-          entry.reject(
-            new Error(
-              `ACP adapter '${req.harness.command}' exited (code ${code ?? "unknown"})${stderrTail ? `: ${stderrTail.trim()}` : ""}`,
-            ),
-          )
-        }
-        pendingRpc.clear()
-        resolve()
       })
-    })
+      .onRequest(methods.client.session.requestPermission, async ({ params }) => {
+        const once = params.options.find(option => option.kind === "allow_once")
+        if (!once || signal.aborted || !streamingPrompt || params.sessionId !== sessionId) {
+          return { outcome: { outcome: "cancelled" } }
+        }
+        const approvalId = randomUUID()
+        pending.add(approvalId)
+        const decision = new Promise<{ approved: boolean }>(resolve => this.pendingApprovals.set(approvalId, resolve))
+        emit({ type: "approval_request", approvalId, toolName: params.toolCall.title ?? "permission",
+          summary: params.toolCall.kind ?? "Harness requested tool permission", input: params.toolCall })
+        const { approved } = await decision
+        pending.delete(approvalId)
+        return { outcome: approved && !signal.aborted
+          ? { outcome: "selected", optionId: once.optionId }
+          : { outcome: "cancelled" } }
+      })
 
     try {
-      const initResult = (await sendRpc(AGENT_METHODS.initialize, {
-        protocolVersion: PROTOCOL_VERSION,
-        // Leave fs/terminal delegation off so the harness uses its own native tools inside the sandbox
-        clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
-        clientInfo: { name: "moyai-runner", version: "2.0.0" },
-      })) as {
-        agentCapabilities?: AgentCapabilities & { providers?: Record<string, unknown> }
-        authMethods?: Array<{ id?: string }>
-      }
-
-      // Configure custom AI gateway routing via ACP providers/set for codex-acp v2+
-      if (
-        req.harness.command === "codex-acp" &&
-        initResult?.agentCapabilities?.providers &&
-        !isOpenAiDirect &&
-        req.gatewayBaseUrl
-      ) {
-        await sendRpc("providers/set", {
-          providerId: "openai",
-          apiType: "openai",
-          baseUrl: stripTrailingSlashes(req.gatewayBaseUrl),
-          ...(req.gatewayApiKey
-            ? { headers: { Authorization: `Bearer ${req.gatewayApiKey}` } }
-            : {}),
-        })
-      } else {
-        // Authenticate via API-key method when advertised by the ACP adapter (e.g. direct OpenAI)
-        const apiKeyAuth = (initResult?.authMethods ?? []).find(
-          (m) => m.id === "api-key" || m.id === "openai-api-key" || m.id === "codex-api-key",
-        )
-        if (apiKeyAuth?.id && req.gatewayApiKey) {
-          await sendRpc(
-            AGENT_METHODS.authenticate,
-            apiKeyAuth.id === "api-key"
-              ? { methodId: apiKeyAuth.id, _meta: { "api-key": { apiKey: req.gatewayApiKey } } }
-              : { methodId: apiKeyAuth.id },
-          )
+      await acp.connectWith(stream, async agent => {
+        const onAbort = () => {
+          cancelPermissions()
+          if (sessionId) void agent.notify(methods.agent.session.cancel, { sessionId }).catch(() => {})
+          cancelTimer = setTimeout(() => child.kill("SIGKILL"), 2000)
         }
-      }
-
-      const sessionOptions = {
-        cwd: workspaceDir,
-        mcpServers: gatewayMcpServers(req, initResult?.agentCapabilities),
-      }
-      const canLoad = Boolean(initResult?.agentCapabilities?.loadSession)
-      let loaded = false
-      if (req.nativeSessionId && canLoad) {
+        signal.throwIfAborted()
+        signal.addEventListener("abort", onAbort, { once: true })
         try {
-          await sendRpc(AGENT_METHODS.session_load, {
-            sessionId: req.nativeSessionId,
-            ...sessionOptions,
+          const init = await agent.request(methods.agent.initialize, {
+            protocolVersion: PROTOCOL_VERSION,
+            clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+            clientInfo: { name: "moyai-runner", version: "2.0.0" },
           })
-          activeNativeSessionId = req.nativeSessionId
-          loaded = true
-        } catch {
-          loaded = false
-        }
-      }
-      if (!loaded) {
-        const created = (await sendRpc(AGENT_METHODS.session_new, sessionOptions)) as { sessionId: string }
-        activeNativeSessionId = created.sessionId
-        emit({ type: "native_session", nativeSessionId: activeNativeSessionId })
-      }
-
-      if (req.modelId && activeNativeSessionId) {
-        try {
-          await sendRpc("session/set_model", {
-            sessionId: activeNativeSessionId,
-            modelId: req.modelId,
+          if (init.protocolVersion != null && init.protocolVersion !== PROTOCOL_VERSION) {
+            throw new Error(`Unsupported ACP version ${init.protocolVersion}`)
+          }
+          const caps = init.agentCapabilities
+          if (req.harness.command === "codex-acp" && caps?.providers && !isOpenAiDirect) {
+            await agent.request(methods.agent.providers.set, {
+              providerId: "openai", apiType: "openai", baseUrl: stripTrailingSlashes(req.gatewayBaseUrl),
+              ...(req.gatewayApiKey ? { headers: { Authorization: `Bearer ${req.gatewayApiKey}` } } : {}),
+            })
+          } else {
+            const auth = init.authMethods?.find(m => ["api-key", "openai-api-key", "codex-api-key"].includes(m.id))
+            if (auth && req.gatewayApiKey) {
+              await agent.request(methods.agent.authenticate, {
+                methodId: auth.id,
+                ...(auth.id === "api-key" ? { _meta: { "api-key": { apiKey: req.gatewayApiKey } } } : {}),
+              })
+            }
+          }
+          const setup = { cwd: workspaceDir, mcpServers: gatewayMcpServers(req, caps) }
+          let options: SessionConfigOption[] | null | undefined
+          if (sessionId) {
+            if (caps?.sessionCapabilities?.resume) {
+              const resumed = await agent.request(methods.agent.session.resume, { ...setup, sessionId })
+              options = resumed?.configOptions
+            } else if (caps?.loadSession) {
+              const loaded = await agent.request(methods.agent.session.load, { ...setup, sessionId })
+              options = loaded?.configOptions
+            } else {
+              throw new Error("Adapter cannot restore this conversation. Start a new session to continue.")
+            }
+          } else {
+            const created = await agent.request<NewSessionResponse>(methods.agent.session.new, setup)
+            sessionId = created.sessionId
+            options = created.configOptions
+            emit({ type: "native_session", nativeSessionId: sessionId })
+          }
+          const model = options?.find(option => option.category === "model")
+          if (model?.type === "select" && model.options.some(option => "value" in option && option.value === req.modelId)) {
+            await agent.request(methods.agent.session.setConfigOption, { sessionId, configId: model.id, value: req.modelId })
+          } else {
+            // Legacy adapters also receive the model through their per-turn environment.
+            await agent.request("session/set_model", { sessionId, modelId: req.modelId }).catch(() => {})
+          }
+          signal.throwIfAborted()
+          streamingPrompt = true
+          const result = await agent.request<PromptResponse>(methods.agent.session.prompt, {
+            sessionId, prompt: [{ type: "text", text: req.prompt }],
           })
-        } catch {
-          // Adapter may not support session/set_model or may use env/default model
+          if (result.stopReason !== "end_turn") throw new Error(`ACP stopped with ${result.stopReason}`)
+          emit({ type: "complete", text: accumulatedText })
+        } finally {
+          signal.removeEventListener("abort", onAbort)
         }
-      }
-
-      streamingPrompt = true
-      await sendRpc(AGENT_METHODS.session_prompt, {
-        sessionId: activeNativeSessionId,
-        prompt: [{ type: "text", text: req.prompt }],
       })
-
-      emit({ type: "complete", text: accumulatedText })
+    } catch (error) {
+      if (child.exitCode !== null || child.signalCode !== null || child.stdout.readableEnded) {
+        throw new Error(`ACP adapter '${req.harness.command}' is not running`)
+      }
+      throw error
     } finally {
-      signal.removeEventListener("abort", onAbort)
+      clearTimeout(cancelTimer)
+      cancelPermissions()
       child.stdin.end()
       child.kill("SIGTERM")
-      await Promise.race([exitPromise, new Promise((r) => setTimeout(r, 500))])
+      const force = setTimeout(() => child.kill("SIGKILL"), 1000)
+      await exited
+      clearTimeout(force)
     }
   }
 

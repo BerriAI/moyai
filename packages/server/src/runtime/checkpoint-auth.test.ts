@@ -34,6 +34,7 @@ describe("checkpoint transfer signatures", () => {
   it("accepts signed uploads and downloads while rejecting unsigned, expired, and altered relay requests", async t => {
     const directory = await mkdtemp(join(tmpdir(), "moyai-checkpoint-auth-"))
     const config = loadConfig({
+      MOYAI_TEMPORAL_ENABLED: "false",
       MOYAI_AUTH_MODE: "proxy", MOYAI_AUTH_PROXY_SECRET: secret, MOYAI_PUBLIC_URL: baseUrl,
       MOYAI_SANDBOX_ENDPOINTS: "http://unused-runner.invalid", MOYAI_LOCAL_CHECKPOINT_DIR: directory,
       MOYAI_STATIC_DIR: join(directory, "no-static-files"),
@@ -69,6 +70,7 @@ describe("checkpoint transfer signatures", () => {
   it("keeps local development relay transfers compatible and decodes checkpoint keys only once", async t => {
     const directory = await mkdtemp(join(tmpdir(), "moyai-checkpoint-dev-"))
     const config = loadConfig({
+      MOYAI_TEMPORAL_ENABLED: "false",
       MOYAI_AUTH_MODE: "dev", MOYAI_PUBLIC_URL: baseUrl, MOYAI_SANDBOX_ENDPOINTS: "http://unused-runner.invalid",
       MOYAI_LOCAL_CHECKPOINT_DIR: directory, MOYAI_STATIC_DIR: join(directory, "no-static-files"),
     })

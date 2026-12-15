@@ -171,6 +171,24 @@ CREATE TABLE IF NOT EXISTS runs (
   finished_at TIMESTAMPTZ,
   UNIQUE(session_id, operation_key)
 );
+-- Rows are committed with the user action. Only the IDs cross the Temporal boundary.
+CREATE TABLE IF NOT EXISTS session_commands (
+  id TEXT PRIMARY KEY,
+  seq BIGSERIAL UNIQUE,
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL CHECK (kind IN ('turn', 'approval', 'interrupt')),
+  user_id TEXT NOT NULL,
+  team_id TEXT,
+  delivered BOOLEAN NOT NULL DEFAULT FALSE,
+  worker_id TEXT,
+  restore BOOLEAN NOT NULL DEFAULT FALSE,
+  submitted BOOLEAN NOT NULL DEFAULT FALSE,
+  runner_cursor INTEGER NOT NULL DEFAULT 0
+);
+ALTER TABLE session_commands ADD COLUMN IF NOT EXISTS interactive BOOLEAN NOT NULL DEFAULT FALSE;
+CREATE INDEX IF NOT EXISTS session_commands_pending ON session_commands (session_id, seq) WHERE NOT delivered;
+CREATE INDEX IF NOT EXISTS session_commands_run ON session_commands (run_id);
 CREATE TABLE IF NOT EXISTS session_events (
   id TEXT PRIMARY KEY,
   session_id TEXT NOT NULL,

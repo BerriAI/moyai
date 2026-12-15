@@ -150,7 +150,7 @@ export function registerSessionRoutes(
     const { id } = request.params as { id: string }
     const query = request.query as { afterSeq?: string }
     const headerCursor = request.headers["last-event-id"]
-    const afterSeq = Number(query.afterSeq ?? headerCursor ?? 0) || 0
+    const afterSeq = Math.max(Number(query.afterSeq) || 0, Number(headerCursor) || 0)
 
     const session = await store.getSession(id)
     if (!session) return reply.status(404).send({ error: "Session not found" })
@@ -162,6 +162,7 @@ export function registerSessionRoutes(
       "x-accel-buffering": "no",
     })
 
+    reply.raw.flushHeaders()
     const sendSse = (seq: number, data: unknown) => {
       if (!reply.raw.writableEnded) {
         reply.raw.write(`id: ${seq}\ndata: ${JSON.stringify(data)}\n\n`)
@@ -169,24 +170,37 @@ export function registerSessionRoutes(
     }
 
     let lastSent = afterSeq
-    const backlog = await store.listEvents(id, afterSeq)
-    for (const evt of backlog) {
-      sendSse(evt.seq, evt)
-      lastSent = evt.seq
-    }
-
-    const unsubscribe = orchestrator.subscribe(id, (evt) => {
-      if (evt.seq > lastSent) {
-        sendSse(evt.seq, evt)
-        lastSent = evt.seq
+    let reading = false
+    let dirty = false
+    const catchUp = async () => {
+      dirty = true
+      if (reading || reply.raw.destroyed) return
+      reading = true
+      try {
+        while (dirty && !reply.raw.destroyed) {
+          dirty = false
+          for (const evt of await store.listEvents(id, lastSent)) {
+            sendSse(evt.seq, evt)
+            lastSent = evt.seq
+          }
+        }
+      } catch {
+        reply.raw.end() // EventSource reconnects with its last committed cursor.
+      } finally {
+        reading = false
       }
-    })
+    }
+    // With Temporal, a different replica can commit a batch of runner events.
+    const poll = config.temporalEnabled ? setInterval(catchUp, 500) : undefined
+    const unsubscribe = orchestrator.subscribe(id, catchUp)
+    void catchUp()
 
     const heartbeat = setInterval(() => {
       if (!reply.raw.writableEnded) reply.raw.write(": ping\n\n")
     }, 15_000)
 
-    request.raw.on("close", () => {
+    reply.raw.on("close", () => {
+      clearInterval(poll)
       clearInterval(heartbeat)
       unsubscribe()
     })
@@ -210,7 +224,8 @@ export function registerSessionRoutes(
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const { id } = request.params as { id: string }
     const body = (request.body ?? {}) as { approved: boolean; reason?: string }
-    const updated = await orchestrator.decideApproval(id, Boolean(body.approved), user.id, body.reason)
+    if (typeof body.approved !== "boolean") return reply.status(400).send({ error: "Expected a boolean approval decision" })
+    const updated = await orchestrator.decideApproval(id, body.approved, user.id, body.reason)
     return { approval: updated }
   })
 }

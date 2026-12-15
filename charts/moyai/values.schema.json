@@ -1,0 +1,15 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "properties": {
+    "temporal": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "address": { "type": "string" },
+        "namespace": { "type": "string", "pattern": "^([A-Za-z0-9][A-Za-z0-9._-]*)?$" },
+        "taskQueue": { "type": "string" }
+      }
+    }
+  }
+}

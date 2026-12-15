@@ -1,3 +1,6 @@
+{{- $temporal := .Values.temporal | default dict -}}
+{{- $address := $temporal.address | default "" | trim -}}
+{{- $namespace := $temporal.namespace | default "default" -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -13,9 +16,14 @@ spec:
   template:
     metadata:
       labels:
-        {{- include "moyai.labels" . | nindent 8 }}
-        app.kubernetes.io/component: server
+        {{- $labels := include "moyai.labels" . | fromYaml }}
+        {{- $_ := set $labels "app.kubernetes.io/component" "server" }}
+        {{- merge $labels .Values.podLabels | toYaml | nindent 8 }}
     spec:
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       serviceAccountName: {{ default (include "moyai.fullname" .) .Values.serviceAccount.name }}
       securityContext:
         runAsNonRoot: true
@@ -52,6 +60,19 @@ spec:
             - name: LITELLM_API_BASE
               value: {{ .Values.gateway.apiBase | quote }}
             {{- end }}
+            {{- if $address }}
+            - name: MOYAI_TEMPORAL_ENABLED
+              value: "true"
+            - name: MOYAI_TEMPORAL_ADDRESS
+              value: {{ $address | quote }}
+            - name: MOYAI_TEMPORAL_NAMESPACE
+              value: {{ $namespace | quote }}
+            - name: MOYAI_TEMPORAL_TASK_QUEUE
+              value: {{ $temporal.taskQueue | default (printf "%s-%s-sessions" .Release.Namespace (include "moyai.fullname" .)) | quote }}
+            {{- else }}
+            - name: MOYAI_TEMPORAL_ENABLED
+              value: "false"
+            {{- end }}
             - name: MOYAI_DEFAULT_MODEL
               value: {{ .Values.gateway.defaultModel | quote }}
             - name: OTEL_EXPORTER_OTLP_ENDPOINT
@@ -87,7 +108,7 @@ spec:
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:
-                  name: {{ .Values.database.existingSecret }}
+                  name: {{ .Values.database.existingSecret | quote }}
                   key: {{ .Values.database.secretKey }}
             {{- else if .Values.database.url }}
             - name: DATABASE_URL
