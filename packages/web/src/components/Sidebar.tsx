@@ -1,6 +1,8 @@
 import React from "react"
 import {
   Bot as BotIcon,
+  ChevronDown,
+  ChevronRight,
   Clock,
   Link2,
   LogOut,
@@ -9,6 +11,7 @@ import {
   Moon,
   Plug,
   Settings,
+  Sliders,
   Sun,
   Trash2,
 } from "lucide-react"
@@ -20,7 +23,7 @@ import type { GatewayAccount } from "./GatewaySignIn"
 import { currentAppearance, setAppearance } from "../appearance"
 import "./sidebar.css"
 
-export type NavTab = "sessions" | "bots" | "automations" | "integrations" | "admin"
+export type NavTab = "sessions" | "bots" | "automations" | "harnesses" | "integrations" | "admin"
 
 interface SidebarProps {
   account?: GatewayAccount
@@ -72,7 +75,80 @@ export function Sidebar({
 }: SidebarProps) {
   const [logoutFailed, setLogoutFailed] = React.useState(false)
   const [theme, setTheme] = React.useState(currentAppearance())
+  const [collapsedNodes, setCollapsedNodes] = React.useState<Record<string, boolean>>({})
   const sidebarRef = React.useRef<HTMLElement>(null)
+
+  const sessionIds = React.useMemo(() => new Set(sessions.map((s) => s.id)), [sessions])
+  const childrenByParent = React.useMemo(() => {
+    const map = new Map<string, Session[]>()
+    for (const s of sessions) {
+      if (s.parentSessionId && sessionIds.has(s.parentSessionId)) {
+        const list = map.get(s.parentSessionId) ?? []
+        list.push(s)
+        map.set(s.parentSessionId, list)
+      }
+    }
+    return map
+  }, [sessions, sessionIds])
+  const rootSessions = React.useMemo(
+    () => sessions.filter((s) => !s.parentSessionId || !sessionIds.has(s.parentSessionId)),
+    [sessions, sessionIds],
+  )
+
+  const renderSessionNode = (s: Session, depth: number): React.ReactNode => {
+    const kids = childrenByParent.get(s.id) ?? []
+    const isCollapsed = Boolean(collapsedNodes[s.id])
+    return (
+      <React.Fragment key={s.id}>
+        <div
+          className={`sidebar-session ${
+            activeTab === "sessions" && activeSessionId === s.id ? "selected" : ""
+          }`}
+          style={{ paddingLeft: depth > 0 ? `${depth * 14}px` : undefined }}
+        >
+          {kids.length > 0 && (
+            <button
+              type="button"
+              aria-label={isCollapsed ? `Expand children of ${s.title}` : `Collapse children of ${s.title}`}
+              onClick={() => setCollapsedNodes((prev) => ({ ...prev, [s.id]: !prev[s.id] }))}
+              style={{ background: "none", border: "none", padding: "2px", cursor: "pointer", color: "inherit", display: "inline-flex", alignItems: "center" }}
+            >
+              {isCollapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
+            </button>
+          )}
+          <button
+            type="button"
+            className="sidebar-session-link"
+            aria-current={activeTab === "sessions" && activeSessionId === s.id ? "page" : undefined}
+            title={s.title}
+            onClick={() => {
+              onSelectTab("sessions")
+              onSelectSession(s.id)
+            }}
+          >
+            <span
+              aria-hidden="true"
+              className={`sidebar-status-dot ${STATUS_COLOR[s.status] ?? "bg-zinc-400"}`}
+            />
+            <span className="sidebar-session-copy">
+              <span className="session-title">{s.title}</span>
+              <span className="sidebar-session-status">{STATUS_LABEL[s.status]}</span>
+            </span>
+            {s.linkedFromSessionId && <Link2 size={11} aria-label="Linked session" />}
+          </button>
+          <button
+            type="button"
+            aria-label={`Delete session: ${s.title}`}
+            onClick={() => onDeleteSession(s.id)}
+            className="sidebar-session-delete"
+          >
+            <Trash2 size={12} />
+          </button>
+        </div>
+        {!isCollapsed && kids.map((child) => renderSessionNode(child, depth + 1))}
+      </React.Fragment>
+    )
+  }
 
   React.useEffect(() => {
     if (!mobileOpen) return
@@ -134,6 +210,7 @@ export function Sidebar({
               ["sessions", "Home", Home],
               ["bots", "Bots", BotIcon],
               ["automations", "Automations", Clock],
+              ["harnesses", "Harnesses & Setup", Sliders],
               ["integrations", "Integrations", Plug],
               ...(account?.role === "admin" ? [["admin", "Admin", Settings] as const] : []),
             ] as const
@@ -180,43 +257,7 @@ export function Sidebar({
             <div className="empty-rail muted">No sessions yet</div>
           ) : (
             <div>
-              {sessions.map((s) => (
-                <div
-                  key={s.id}
-                  className={`sidebar-session ${
-                    activeTab === "sessions" && activeSessionId === s.id ? "selected" : ""
-                  }`}
-                >
-                  <button
-                    type="button"
-                    className="sidebar-session-link"
-                    aria-current={activeTab === "sessions" && activeSessionId === s.id ? "page" : undefined}
-                    title={s.title}
-                    onClick={() => {
-                      onSelectTab("sessions")
-                      onSelectSession(s.id)
-                    }}
-                  >
-                    <span
-                      aria-hidden="true"
-                      className={`sidebar-status-dot ${STATUS_COLOR[s.status] ?? "bg-zinc-400"}`}
-                    />
-                    <span className="sidebar-session-copy">
-                      <span className="session-title">{s.title}</span>
-                      <span className="sidebar-session-status">{STATUS_LABEL[s.status]}</span>
-                    </span>
-                    {s.linkedFromSessionId && <Link2 size={11} aria-label="Linked session" />}
-                  </button>
-                  <button
-                    type="button"
-                    aria-label={`Delete session: ${s.title}`}
-                    onClick={() => onDeleteSession(s.id)}
-                    className="sidebar-session-delete"
-                  >
-                    <Trash2 size={12} />
-                  </button>
-                </div>
-              ))}
+              {rootSessions.map((s) => renderSessionNode(s, 0))}
             </div>
           )}
         </div>

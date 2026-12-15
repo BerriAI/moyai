@@ -14,6 +14,7 @@ import {
   BotsPanel,
   IntegrationsPanel,
 } from "./components/Panels"
+import { HarnessesPanel } from "./components/HarnessesPanel"
 import { api, subscribeSessionEvents, type ModelItem } from "./v2-api"
 
 const WorkspaceIntegrations = React.lazy(() => import("./components/WorkspaceIntegrations"))
@@ -259,6 +260,9 @@ function App({ account }: { account?: GatewayAccount }) {
               void refreshSessions()
             }}
           />
+        )}
+        {activeTab === "harnesses" && (
+          <HarnessesPanel onHarnessesChanged={setHarnesses} />
         )}
         {activeTab === "automations" && (
           <AutomationsPanel

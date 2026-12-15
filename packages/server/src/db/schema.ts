@@ -11,6 +11,8 @@ export const sessionsTable = pgTable("sessions", {
   linkedFromSessionId: text("linked_from_session_id"),
   botId: text("bot_id"),
   isBotChat: boolean("is_bot_chat").notNull().default(false),
+  createdBy: text("created_by").notNull().default("user"),
+  parentContextRead: boolean("parent_context_read").notNull().default(false),
   automationId: text("automation_id"),
   taskKey: text("task_key"),
   harnessId: text("harness_id").notNull(),
@@ -129,6 +131,33 @@ export const webhookDeliveriesTable = pgTable("webhook_deliveries", {
   receivedAt: timestamp("received_at", { withTimezone: true }).notNull().defaultNow(),
 })
 
+export const harnessesTable = pgTable("harnesses", {
+  id: text("id").primaryKey(),
+  slug: text("slug").notNull(),
+  name: text("name").notNull(),
+  version: text("version").notNull().default("1.0.0"),
+  scope: text("scope").notNull().default("personal"),
+  ownerId: text("owner_id"),
+  flavor: text("flavor").notNull().default("custom"),
+  adapterType: text("adapter_type").notNull().default("acp"),
+  command: text("command").notNull(),
+  args: jsonb("args").notNull().$type<string[]>().default([]),
+  installScript: text("install_script").notNull().default(""),
+  env: jsonb("env").notNull().$type<Record<string, string>>().default({}),
+  disableNativeSubagents: boolean("disable_native_subagents").notNull().default(true),
+  nativeStatePaths: jsonb("native_state_paths").notNull().$type<string[]>().default([]),
+  capabilities: jsonb("capabilities").notNull().$type<Record<string, unknown>>().default({}),
+  certified: boolean("certified").notNull().default(false),
+  description: text("description").notNull().default(""),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+})
+
+export const settingsTable = pgTable("settings", {
+  key: text("key").primaryKey(),
+  value: text("value").notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+})
+
 export const BOOTSTRAP_SQL = `
 CREATE TABLE IF NOT EXISTS gateway_grants (
   user_id TEXT PRIMARY KEY,
@@ -159,6 +188,8 @@ CREATE TABLE IF NOT EXISTS sessions (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 ALTER TABLE sessions ADD COLUMN IF NOT EXISTS is_bot_chat BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS created_by TEXT NOT NULL DEFAULT 'user';
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS parent_context_read BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE sessions ADD COLUMN IF NOT EXISTS automation_id TEXT;
 ALTER TABLE sessions ADD COLUMN IF NOT EXISTS task_key TEXT;
 CREATE UNIQUE INDEX IF NOT EXISTS sessions_bot_chat ON sessions(user_id, bot_id) WHERE is_bot_chat;
@@ -277,5 +308,30 @@ CREATE TABLE IF NOT EXISTS webhook_deliveries (
   delivery_id TEXT PRIMARY KEY,
   provider TEXT NOT NULL,
   received_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE TABLE IF NOT EXISTS harnesses (
+  id TEXT PRIMARY KEY,
+  slug TEXT NOT NULL,
+  name TEXT NOT NULL,
+  version TEXT NOT NULL DEFAULT '1.0.0',
+  scope TEXT NOT NULL DEFAULT 'personal',
+  owner_id TEXT,
+  flavor TEXT NOT NULL DEFAULT 'custom',
+  adapter_type TEXT NOT NULL DEFAULT 'acp',
+  command TEXT NOT NULL,
+  args JSONB NOT NULL DEFAULT '[]'::jsonb,
+  install_script TEXT NOT NULL DEFAULT '',
+  env JSONB NOT NULL DEFAULT '{}'::jsonb,
+  disable_native_subagents BOOLEAN NOT NULL DEFAULT TRUE,
+  native_state_paths JSONB NOT NULL DEFAULT '[]'::jsonb,
+  capabilities JSONB NOT NULL DEFAULT '{}'::jsonb,
+  certified BOOLEAN NOT NULL DEFAULT FALSE,
+  description TEXT NOT NULL DEFAULT '',
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE TABLE IF NOT EXISTS settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 `

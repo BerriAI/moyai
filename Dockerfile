@@ -11,7 +11,7 @@ COPY packages ./packages
 RUN npm run build
 
 FROM mirror.gcr.io/library/node:22-slim AS runner
-RUN apt-get update && apt-get install -y --no-install-recommends git curl ca-certificates tar gzip ripgrep && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends bash git curl ca-certificates tar gzip ripgrep jq && rm -rf /var/lib/apt/lists/*
 RUN npm install -g @agentclientprotocol/claude-agent-acp@0.117.1 @agentclientprotocol/codex-acp@2.15.0 @anthropic-ai/claude-code@2.1.347 @openai/codex@0.177.4 && ln -sf /usr/local/bin/claude-agent-acp /usr/local/bin/claude-code-acp && npm cache clean --force
 WORKDIR /app
 RUN mkdir -p /workspace && chown 1000:1000 /workspace
@@ -22,9 +22,21 @@ COPY --from=builder /app/packages/shared/dist ./packages/shared/dist
 COPY --from=builder /app/packages/runner/package.json ./packages/runner/
 COPY --from=builder /app/packages/runner/dist ./packages/runner/dist
 COPY --from=builder /app/node_modules ./node_modules
+COPY packages/runner/bin/moyai-runner-entrypoint.sh /usr/local/bin/moyai-runner-entrypoint
+RUN chmod +x /usr/local/bin/moyai-runner-entrypoint
 USER 1000:1000
 EXPOSE 8788
 CMD ["node", "packages/runner/dist/index.js"]
+
+# Docker-enabled runner image for fast-sandbox (Firecracker KVM) microVMs.
+FROM runner AS runner-docker
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends docker.io docker-compose sudo iptables iproute2 uidmap && rm -rf /var/lib/apt/lists/*
+RUN groupadd -f docker && usermod -aG docker node \
+    && echo "node ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/moyai \
+    && chmod 0440 /etc/sudoers.d/moyai
+ENV MOYAI_DOCKER_ENABLED=1
+CMD ["/usr/local/bin/moyai-runner-entrypoint"]
 
 # The Node SDK is distributed from AgentChat's Rust workspace until its npm release.
 # Build its native addon for the server architecture, outside the sandbox image.

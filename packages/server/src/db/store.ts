@@ -7,6 +7,7 @@ import type {
   Automation,
   Bot,
   Connection,
+  HarnessEntry,
   Run,
   Session,
   SessionEvent,
@@ -18,9 +19,11 @@ import {
   BOOTSTRAP_SQL,
   botsTable,
   connectionsTable,
+  harnessesTable,
   runsTable,
   sessionEventsTable,
   sessionsTable,
+  settingsTable,
   webhookDeliveriesTable,
 } from "./schema.js"
 
@@ -106,6 +109,15 @@ export interface Store {
   listConnections(ownerId?: string): Promise<Connection[]>
   deleteConnection(id: string): Promise<boolean>
   recordWebhookDelivery(deliveryId: string, provider: string): Promise<boolean>
+
+  // Custom harness profiles & key-value settings (setup scripts, org flags, personas)
+  listHarnesses(): Promise<HarnessEntry[]>
+  getHarness(id: string): Promise<HarnessEntry | null>
+  upsertHarness(harness: HarnessEntry): Promise<HarnessEntry>
+  deleteHarness(id: string): Promise<boolean>
+  getSetting(key: string): Promise<string | null>
+  setSetting(key: string, value: string): Promise<void>
+  deleteSetting(key: string): Promise<boolean>
 }
 
 function toIso(d: Date | string | null | undefined): string {
@@ -681,11 +693,94 @@ export class PostgresStore implements Store {
       .returning()
     return res.length > 0
   }
+
+  async listHarnesses(): Promise<HarnessEntry[]> {
+    const rows = await this.db.select().from(harnessesTable).orderBy(asc(harnessesTable.name))
+    return rows.map(mapHarness)
+  }
+
+  async getHarness(id: string): Promise<HarnessEntry | null> {
+    const [row] = await this.db.select().from(harnessesTable).where(eq(harnessesTable.id, id))
+    return row ? mapHarness(row) : null
+  }
+
+  async upsertHarness(h: HarnessEntry): Promise<HarnessEntry> {
+    await this.db
+      .insert(harnessesTable)
+      .values({
+        id: h.id,
+        slug: h.slug,
+        name: h.name,
+        version: h.version,
+        scope: h.scope,
+        ownerId: h.ownerId,
+        flavor: h.flavor,
+        adapterType: h.adapterType,
+        command: h.command,
+        args: h.args,
+        installScript: h.installScript,
+        env: h.env,
+        disableNativeSubagents: h.disableNativeSubagents,
+        nativeStatePaths: h.nativeStatePaths,
+        capabilities: h.capabilities as unknown as Record<string, unknown>,
+        certified: h.certified,
+        description: h.description,
+        updatedAt: new Date(),
+      })
+      .onConflictDoUpdate({
+        target: harnessesTable.id,
+        set: {
+          slug: h.slug,
+          name: h.name,
+          version: h.version,
+          flavor: h.flavor,
+          adapterType: h.adapterType,
+          command: h.command,
+          args: h.args,
+          installScript: h.installScript,
+          env: h.env,
+          disableNativeSubagents: h.disableNativeSubagents,
+          nativeStatePaths: h.nativeStatePaths,
+          capabilities: h.capabilities as unknown as Record<string, unknown>,
+          certified: h.certified,
+          description: h.description,
+          updatedAt: new Date(),
+        },
+      })
+    return h
+  }
+
+  async deleteHarness(id: string): Promise<boolean> {
+    const res = await this.db.delete(harnessesTable).where(eq(harnessesTable.id, id)).returning()
+    return res.length > 0
+  }
+
+  async getSetting(key: string): Promise<string | null> {
+    const [row] = await this.db.select().from(settingsTable).where(eq(settingsTable.key, key))
+    return row?.value ?? null
+  }
+
+  async setSetting(key: string, value: string): Promise<void> {
+    await this.db
+      .insert(settingsTable)
+      .values({ key, value, updatedAt: new Date() })
+      .onConflictDoUpdate({
+        target: settingsTable.key,
+        set: { value, updatedAt: new Date() },
+      })
+  }
+
+  async deleteSetting(key: string): Promise<boolean> {
+    const res = await this.db.delete(settingsTable).where(eq(settingsTable.key, key)).returning()
+    return res.length > 0
+  }
 }
 
 export class MemoryStore implements Store {
   private grants = new Map<string, string>()
   private grantUpdates = new Map<string, Promise<void>>()
+  private harnesses = new Map<string, HarnessEntry>()
+  private settings = new Map<string, string>()
 
   async getGatewayGrant(userId: string): Promise<string | null> {
     return this.grants.get(userId) ?? null
@@ -916,11 +1011,69 @@ export class MemoryStore implements Store {
     this.webhooks.add(deliveryId)
     return true
   }
+
+  async listHarnesses(): Promise<HarnessEntry[]> {
+    return [...this.harnesses.values()].map((h) => ({ ...h }))
+  }
+  async getHarness(id: string): Promise<HarnessEntry | null> {
+    const h = this.harnesses.get(id)
+    return h ? { ...h } : null
+  }
+  async upsertHarness(h: HarnessEntry): Promise<HarnessEntry> {
+    this.harnesses.set(h.id, { ...h })
+    return { ...h }
+  }
+  async deleteHarness(id: string): Promise<boolean> {
+    return this.harnesses.delete(id)
+  }
+  async getSetting(key: string): Promise<string | null> {
+    return this.settings.get(key) ?? null
+  }
+  async setSetting(key: string, value: string): Promise<void> {
+    this.settings.set(key, value)
+  }
+  async deleteSetting(key: string): Promise<boolean> {
+    return this.settings.delete(key)
+  }
+}
+
+function mapHarness(r: typeof harnessesTable.$inferSelect): HarnessEntry {
+  const caps = (r.capabilities ?? {}) as Partial<HarnessEntry["capabilities"]>
+  return {
+    id: r.id,
+    slug: r.slug,
+    name: r.name,
+    version: r.version,
+    scope: r.scope as HarnessEntry["scope"],
+    ownerId: r.ownerId,
+    flavor: r.flavor as HarnessEntry["flavor"],
+    adapterType: r.adapterType as HarnessEntry["adapterType"],
+    command: r.command,
+    args: Array.isArray(r.args) ? r.args : [],
+    installScript: r.installScript,
+    env: r.env ?? {},
+    disableNativeSubagents: r.disableNativeSubagents,
+    nativeStatePaths: Array.isArray(r.nativeStatePaths) ? r.nativeStatePaths : [],
+    capabilities: {
+      acpVersion: caps.acpVersion ?? "1",
+      supportsLoadSession: caps.supportsLoadSession ?? true,
+      supportsResume: caps.supportsResume ?? true,
+      supportsInterrupt: caps.supportsInterrupt ?? true,
+      supportsPermissions: caps.supportsPermissions ?? true,
+      supportsStreaming: caps.supportsStreaming ?? true,
+      supportsComputerUse: caps.supportsComputerUse ?? false,
+    },
+    certified: r.certified,
+    description: r.description,
+    updatedAt: toIso(r.updatedAt),
+  }
 }
 
 function mapSession(r: typeof sessionsTable.$inferSelect): Session {
   return {
     ...r,
+    createdBy: (r.createdBy === "agent" ? "agent" : "user") as Session["createdBy"],
+    parentContextRead: Boolean(r.parentContextRead),
     runtimeProfile: r.runtimeProfile as Session["runtimeProfile"],
     status: r.status as Session["status"],
     lastActiveAt: toIso(r.lastActiveAt),

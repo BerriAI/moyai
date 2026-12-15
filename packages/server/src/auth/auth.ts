@@ -48,6 +48,8 @@ export function registerProxyApiAuthentication(app: FastifyInstance, config: App
     if (path.startsWith("/api/internal/checkpoints/")) return
     // The delegation MCP server authenticates a single active bot turn.
     if (path === "/api/internal/delegation/:runId") return
+    // The session-control API authenticates a per-session sealed capability token.
+    if (path.startsWith("/api/internal/session-control/")) return
     if (login) {
       if (path === "/api/auth/litellm/start" || path === "/api/auth/logout") return
       // Model and MCP relays authenticate a run capability separately from browser sessions.

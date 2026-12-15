@@ -18,11 +18,21 @@ export function registerGatewayRelay(app: FastifyInstance, login: GatewayLogin, 
   app.get("/api/internal/gateway/mcp", async (_request, reply) =>
     reply.code(405).header("allow", "POST, DELETE").send())
 
-  for (const path of ["/v1/models", "/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/messages/count_tokens", "/mcp"]) {
+  for (const path of [
+    "/v1/models",
+    "/v1/chat/completions",
+    "/v1/responses",
+    "/v1/messages",
+    "/v1/messages/count_tokens",
+    "/mcp",
+    "/mcp-rest/tools/list",
+    "/mcp-rest/tools/call",
+  ]) {
     const catalog = path === "/v1/models"
-    const mcp = path === "/mcp"
+    const mcp = path === "/mcp" || path.startsWith("/mcp-rest/")
+    const mcpRest = path.startsWith("/mcp-rest/")
     app.route({
-      method: mcp ? ["POST", "DELETE"] : catalog ? "GET" : "POST",
+      method: mcpRest ? (path.endsWith("/list") ? "GET" : "POST") : mcp ? ["POST", "DELETE"] : catalog ? "GET" : "POST",
       url: `/api/internal/gateway${path}`,
       bodyLimit: 16 * 1024 * 1024,
       async handler(request, reply) {

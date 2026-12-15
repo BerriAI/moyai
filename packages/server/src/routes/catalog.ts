@@ -12,10 +12,6 @@ export function registerCatalogRoutes(
   gateway: LiteLLMGateway,
   config: AppConfig,
 ): void {
-  app.get("/api/harnesses", async () => ({
-    harnesses: orchestrator.listHarnesses(),
-  }))
-
   app.get("/api/blueprints", async () => ({
     blueprints: orchestrator.listBlueprints(),
   }))

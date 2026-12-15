@@ -1,6 +1,9 @@
-import { existsSync } from "node:fs"
-import { mkdir, readFile, writeFile } from "node:fs/promises"
+import { randomUUID } from "node:crypto"
+import { createReadStream, createWriteStream, existsSync } from "node:fs"
+import { mkdir, rename, rm, stat } from "node:fs/promises"
 import { resolve, dirname, sep } from "node:path"
+import { Readable } from "node:stream"
+import { pipeline } from "node:stream/promises"
 import { fileURLToPath } from "node:url"
 import Fastify, { type FastifyInstance } from "fastify"
 import fastifyCookie from "@fastify/cookie"
@@ -21,6 +24,8 @@ import { LiteLLMGateway } from "./gateway/litellm.js"
 import { registerAuthRoutes } from "./routes/auth.js"
 import { registerSessionRoutes } from "./routes/sessions.js"
 import { registerCatalogRoutes } from "./routes/catalog.js"
+import { registerHarnessAndSetupRoutes } from "./routes/harnesses.js"
+import { registerSessionControlRoutes } from "./routes/session-control.js"
 import { registerDelegation } from "./routes/delegation.js"
 import { registerBotRoutes } from "./routes/bots.js"
 import { AutomationScheduler, registerAutomationRoutes } from "./routes/automations.js"
@@ -95,6 +100,8 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   if (login) registerGatewayRelay(app, login, store, gateway)
   registerSessionRoutes(app, config, store, orchestrator)
   registerCatalogRoutes(app, orchestrator, sandboxes, gateway, config)
+  registerHarnessAndSetupRoutes(app, config, store)
+  registerSessionControlRoutes(app, config, store, orchestrator, gateway, sandboxes)
   registerBotRoutes(app, config, store, orchestrator)
   registerDelegation(app, config, store, orchestrator)
   registerAutomationRoutes(app, config, store, scheduler)
@@ -102,7 +109,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   const slack = config.databaseUrl
     ? new SlackWorkspace(store, config, orchestrator, login)
     : undefined
-  registerSlackRoutes(app, config, slack)
+  registerSlackRoutes(app, config, slack, store)
   if (slack) {
     app.addHook("onReady", async () => slack.start())
     app.addHook("onClose", async () => slack.close())
@@ -122,18 +129,27 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   }
   app.addContentTypeParser(
     ["application/gzip", "application/octet-stream"],
-    { parseAs: "buffer" },
-    (_req, body, done) => done(null, body),
+    (_req, payload, done) => done(null, payload),
   )
-  app.put<{ Params: { key: string } }>("/api/internal/checkpoints/:key", { bodyLimit: 64 * 1024 * 1024 }, async (req, reply) => {
+  app.put<{ Params: { key: string } }>("/api/internal/checkpoints/:key", async (req, reply) => {
     if (secret && !verifyCheckpointSignature(req.params.key, req.method, req.query, secret)) {
       return reply.status(401).send({ error: "A valid, unexpired checkpoint transfer signature is required." })
     }
     const full = safeCheckpointPath(req.params.key)
     await mkdir(dirname(full), { recursive: true })
-    const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.from(String(req.body ?? ""))
-    await writeFile(full, buf)
-    return reply.status(200).send({ ok: true, bytes: buf.length })
+    const tmp = `${full}.${randomUUID()}.tmp`
+    try {
+      const source = req.body instanceof Readable
+        ? req.body
+        : Readable.from([Buffer.isBuffer(req.body) ? req.body : Buffer.from(String(req.body ?? ""))])
+      await pipeline(source, createWriteStream(tmp))
+      await rename(tmp, full)
+      const info = await stat(full)
+      return reply.status(200).send({ ok: true, bytes: info.size })
+    } catch (err) {
+      await rm(tmp, { force: true })
+      throw err
+    }
   })
   app.get<{ Params: { key: string } }>("/api/internal/checkpoints/:key", async (req, reply) => {
     if (secret && !verifyCheckpointSignature(req.params.key, req.method, req.query, secret)) {
@@ -141,8 +157,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     }
     const full = safeCheckpointPath(req.params.key)
     if (!existsSync(full)) return reply.status(404).send({ error: "Checkpoint not found" })
-    const buf = await readFile(full)
-    return reply.type("application/gzip").send(buf)
+    return reply.type("application/gzip").send(createReadStream(full))
   })
 
   // Serve built React UI if present

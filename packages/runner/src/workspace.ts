@@ -1,9 +1,13 @@
 import { execFile } from "node:child_process"
 import { promisify } from "node:util"
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises"
+import { createReadStream, createWriteStream } from "node:fs"
+import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { randomUUID } from "node:crypto"
+import { Readable } from "node:stream"
+import { pipeline } from "node:stream/promises"
+import type { ReadableStream as WebReadableStream } from "node:stream/web"
 
 const execFileAsync = promisify(execFile)
 
@@ -25,10 +29,16 @@ export const SECRET_EXCLUDE_PATTERNS = [
   "node_modules",
 ]
 
-export async function createWorkspaceBundle(
+export interface WorkspaceBundleFile {
+  filePath: string
+  bytes: number
+  cleanup(): Promise<void>
+}
+
+export async function createWorkspaceBundleFile(
   workspaceDir: string,
   extraPaths: string[] = [],
-): Promise<Buffer> {
+): Promise<WorkspaceBundleFile> {
   await mkdir(workspaceDir, { recursive: true })
   const outPath = join(tmpdir(), `moyai-checkpoint-${randomUUID()}.tar.gz`)
   const excludeArgs = SECRET_EXCLUDE_PATTERNS.flatMap((p) => ["--exclude", p])
@@ -43,10 +53,36 @@ export async function createWorkspaceBundle(
       workspaceDir,
       ...new Set(targets),
     ])
-    return await readFile(outPath)
-  } finally {
+    const info = await stat(outPath)
+    return {
+      filePath: outPath,
+      bytes: info.size,
+      cleanup: () => rm(outPath, { force: true }),
+    }
+  } catch (err) {
     await rm(outPath, { force: true })
+    throw err
   }
+}
+
+export async function createWorkspaceBundle(
+  workspaceDir: string,
+  extraPaths: string[] = [],
+): Promise<Buffer> {
+  const bundle = await createWorkspaceBundleFile(workspaceDir, extraPaths)
+  try {
+    return await readFile(bundle.filePath)
+  } finally {
+    await bundle.cleanup()
+  }
+}
+
+export async function extractWorkspaceBundleFile(
+  workspaceDir: string,
+  bundlePath: string,
+): Promise<void> {
+  await mkdir(workspaceDir, { recursive: true })
+  await execFileAsync("tar", ["-xzf", bundlePath, "-C", workspaceDir])
 }
 
 export async function extractWorkspaceBundle(
@@ -57,7 +93,7 @@ export async function extractWorkspaceBundle(
   const inPath = join(tmpdir(), `moyai-restore-${randomUUID()}.tar.gz`)
   try {
     await writeFile(inPath, bundle)
-    await execFileAsync("tar", ["-xzf", inPath, "-C", workspaceDir])
+    await extractWorkspaceBundleFile(workspaceDir, inPath)
   } finally {
     await rm(inPath, { force: true })
   }
@@ -88,6 +124,32 @@ function parseBundleUrl(raw: string): URL {
   return parsed
 }
 
+export async function uploadBundleFile(url: string, filePath: string, bytes?: number): Promise<void> {
+  const parsed = parseBundleUrl(url)
+  const size = bytes ?? (await stat(filePath)).size
+  if (parsed.protocol === "file:") {
+    const destPath = parsed.pathname
+    await mkdir(join(destPath, ".."), { recursive: true })
+    await pipeline(createReadStream(filePath), createWriteStream(destPath))
+    return
+  }
+  const stream = Readable.toWeb(createReadStream(filePath)) as ReadableStream
+  const init: RequestInit & { duplex: "half" } = {
+    method: "PUT",
+    redirect: "error",
+    headers: {
+      "content-type": "application/gzip",
+      "content-length": String(size),
+    },
+    body: stream,
+    duplex: "half",
+  }
+  const res = await fetch(parsed, init)
+  if (!res.ok) {
+    throw new Error(`Checkpoint upload failed (${res.status}): ${await res.text()}`)
+  }
+}
+
 export async function uploadBundle(url: string, data: Buffer): Promise<void> {
   const parsed = parseBundleUrl(url)
   if (parsed.protocol === "file:") {
@@ -99,7 +161,10 @@ export async function uploadBundle(url: string, data: Buffer): Promise<void> {
   const res = await fetch(parsed, {
     method: "PUT",
     redirect: "error",
-    headers: { "content-type": "application/gzip" },
+    headers: {
+      "content-type": "application/gzip",
+      "content-length": String(data.length),
+    },
     body: new Uint8Array(data),
   })
   if (!res.ok) {
@@ -107,14 +172,44 @@ export async function uploadBundle(url: string, data: Buffer): Promise<void> {
   }
 }
 
-export async function downloadBundle(url: string): Promise<Buffer> {
+export async function downloadBundleToFile(
+  url: string,
+  signal?: AbortSignal,
+): Promise<WorkspaceBundleFile> {
   const parsed = parseBundleUrl(url)
   if (parsed.protocol === "file:") {
-    return await readFile(parsed.pathname)
+    const info = await stat(parsed.pathname)
+    return {
+      filePath: parsed.pathname,
+      bytes: info.size,
+      cleanup: async () => {},
+    }
   }
-  const res = await fetch(parsed, { redirect: "error" })
-  if (!res.ok) {
-    throw new Error(`Checkpoint download failed (${res.status}): ${await res.text()}`)
+  const res = await fetch(parsed, { redirect: "error", signal })
+  if (!res.ok || !res.body) {
+    throw new Error(`Checkpoint download failed (${res.status}): ${await res.text().catch(() => "")}`)
   }
-  return Buffer.from(await res.arrayBuffer())
+  const outPath = join(tmpdir(), `moyai-download-${randomUUID()}.tar.gz`)
+  try {
+    const nodeStream = Readable.fromWeb(res.body as unknown as WebReadableStream)
+    await pipeline(nodeStream, createWriteStream(outPath), { signal })
+    const info = await stat(outPath)
+    return {
+      filePath: outPath,
+      bytes: info.size,
+      cleanup: () => rm(outPath, { force: true }),
+    }
+  } catch (err) {
+    await rm(outPath, { force: true })
+    throw err
+  }
+}
+
+export async function downloadBundle(url: string): Promise<Buffer> {
+  const bundle = await downloadBundleToFile(url)
+  try {
+    return await readFile(bundle.filePath)
+  } finally {
+    await bundle.cleanup()
+  }
 }

@@ -5,6 +5,7 @@ import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import type { GatewayLogin } from "../gateway/login.js"
 import { assertWorkspaceEncryptionSecret, SecretBox, WorkspaceError, WorkspaceMessages, type PendingReply, type WorkspaceContext, type WorkspaceSessions } from "../workspace/messages.js"
+import { SlackPersonaStore } from "./personas.js"
 
 const settingsKey = "slack:workspace"
 type Credentials = { botToken: string; appToken: string }
@@ -67,6 +68,7 @@ interface Runtime { revision: string; chat: Chat; abort: AbortController; failed
 
 export class SlackWorkspace {
   readonly messages: WorkspaceMessages
+  readonly personas: SlackPersonaStore
   private readonly box: SecretBox
   private readonly sessionSecret: string
   private active?: Runtime
@@ -76,7 +78,7 @@ export class SlackWorkspace {
   constructor(
     private readonly store: Store,
     config: Pick<AppConfig, "sessionSecret" | "publicUrl" | "defaultModel">,
-    sessions: WorkspaceSessions,
+    private readonly sessions: WorkspaceSessions,
     login?: GatewayLogin,
     private readonly verify = testSlack,
     private readonly create = createChat,
@@ -85,6 +87,7 @@ export class SlackWorkspace {
     this.sessionSecret = config.sessionSecret
     this.box = new SecretBox(config.sessionSecret)
     this.messages = new WorkspaceMessages({ id: "slack", name: "Slack" }, store, config, sessions, login)
+    this.personas = new SlackPersonaStore(store)
   }
 
   private decode(raw: string | null) {
@@ -148,6 +151,38 @@ export class SlackWorkspace {
     chat.onMessage(async context => {
       const { team_id, channel_type } = context.message.metadata
       if (team_id !== settings.workspaceId || (await this.current())?.revision !== active.revision) return
+      const text = typeof context.message.text === "string" ? context.message.text : ""
+      const channel = typeof context.message.metadata.channel === "string"
+        ? context.message.metadata.channel
+        : context.conversation.id
+      const threadTs = typeof context.message.metadata.thread_ts === "string"
+        ? context.message.metadata.thread_ts
+        : undefined
+      const decision = await this.personas.route({
+        channel,
+        threadTs,
+        isDm: channel_type === "im",
+        text,
+      })
+      if (decision.targets.length > 0) {
+        for (const target of decision.targets) {
+          const session = await this.store.getSession(target.persona.sessionId)
+          if (!session) continue
+          const hint = target.reason === "multi_bot_hint"
+            ? ` (Multiple bots listen here: ${[target.persona.name, ...target.otherPersonas].join(", ")}. If this asks for work, post one short line naming the bots; otherwise stay silent.)`
+            : ""
+          const prompt = `[slack:${channel}${threadTs ? `:${threadTs}` : ""}] (${target.reason}${hint})\n${text}`
+          await this.sessions.startTurn({
+            sessionId: session.id,
+            prompt,
+            userId: session.userId,
+            teamId: session.teamId,
+            interactive: false,
+            operationKey: `slack-persona-${target.persona.sessionId}-${context.message.id}`,
+          }).catch(() => {})
+        }
+        return
+      }
       const response = await this.messages.handle(settings.installation, context, channel_type === "im")
       if (this.active === active && (await this.current())?.revision === active.revision) return response
     })

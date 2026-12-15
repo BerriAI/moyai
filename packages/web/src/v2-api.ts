@@ -8,11 +8,15 @@ import type {
   GitHubRepository,
   GitHubStatus,
   HarnessEntry,
+  HarnessFlavor,
   Run,
   Session,
   SessionEvent,
+  SetupScriptsView,
   SlackStatus,
 } from "@moyai/shared"
+
+export type EditableHarness = HarnessEntry & { editable?: boolean }
 
 export type { GitHubRepository, GitHubStatus } from "@moyai/shared"
 
@@ -63,7 +67,21 @@ export const api = {
   githubStatus: () => req<GitHubStatus>("/api/github/status"),
   githubRepositories: () => req<{ repositories: GitHubRepository[]; organization: string }>("/api/github/repositories"),
   health: () => req<{ status: string; version: string; runtimeProfile: string }>("/api/health"),
-  harnesses: () => req<{ harnesses: HarnessEntry[] }>("/api/harnesses"),
+  harnesses: () => req<{ harnesses: EditableHarness[]; settings?: { defaultHarness: string; personalHarnesses: boolean } }>("/api/harnesses"),
+  createHarness: (body: {
+    name: string
+    flavor: HarnessFlavor
+    command: string
+    args?: string[]
+    installScript?: string
+    scope?: "personal" | "organization"
+    disableNativeSubagents?: boolean
+    description?: string
+  }) => req<{ harness: EditableHarness }>("/api/harnesses", { method: "POST", body: JSON.stringify(body) }),
+  deleteHarness: (id: string) => req<{ ok: boolean }>(`/api/harnesses/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  getSetupScripts: () => req<{ setup: SetupScriptsView }>("/api/setup-scripts"),
+  saveSetupScripts: (body: { organization?: string; personal?: string; personalEnabled?: boolean }) =>
+    req<{ setup: SetupScriptsView }>("/api/setup-scripts", { method: "PUT", body: JSON.stringify(body) }),
   blueprints: () => req<{ blueprints: Blueprint[] }>("/api/blueprints"),
   models: () => req<{ models: ModelItem[] }>("/api/models"),
   runtimeStatus: () => req<{ pool: PoolStatus }>("/api/runtime/status"),
@@ -79,6 +97,7 @@ export const api = {
     harnessId: string
     blueprintId?: string
     modelId: string
+    parentSessionId?: string | null
     operationKey?: string
   }) => req<{ session: Session; run: Run | null }>("/api/sessions", { method: "POST", body: JSON.stringify(body) }),
   deleteSession: (id: string) => req<{ ok: boolean }>(`/api/sessions/${id}`, { method: "DELETE" }),

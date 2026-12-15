@@ -101,8 +101,13 @@ export class OpenSandboxProvider implements SandboxProvider {
         return sandbox
       },
       creationSpec: {
-        image: this.config.sandboxImage || blueprint.imageRef,
-        entrypoint: ["node", "/app/packages/runner/dist/index.js"],
+        image:
+          blueprint.runtimeProfile === "fast-sandbox"
+            ? this.config.fastSandboxImage || this.config.sandboxImage || blueprint.imageRef
+            : this.config.sandboxImage || blueprint.imageRef,
+        entrypoint: blueprint.dockerEnabled
+          ? ["/usr/local/bin/moyai-runner-entrypoint"]
+          : ["node", "/app/packages/runner/dist/index.js"],
         resource: { cpu: blueprint.cpuLimit, memory: blueprint.memoryLimit },
         metadata: {
           "moyai.blueprint": blueprint.id,
@@ -110,6 +115,7 @@ export class OpenSandboxProvider implements SandboxProvider {
         },
         env: {
           PORT: String(this.config.sandboxRunnerPort),
+          MOYAI_DOCKER_ENABLED: blueprint.dockerEnabled ? "1" : "0",
           ...blueprint.env,
         },
       },

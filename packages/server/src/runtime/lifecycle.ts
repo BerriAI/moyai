@@ -22,6 +22,8 @@ import { GitHubAccess } from "../github.js"
 import { admitTask, chatSettings, reportTask, taskError, taskKey, type TaskRequest } from "./tasks.js"
 import { delegationAccess } from "./delegation-access.js"
 import { SecretBox } from "../workspace/messages.js"
+import { resolveHarnessProfile, resolveSetupScripts } from "../routes/harnesses.js"
+import { issueSessionControlToken } from "../routes/session-control.js"
 
 interface NewSession {
   userId: string
@@ -35,6 +37,7 @@ interface NewSession {
   linkedFromSessionId?: string | null
   botId?: string | null
   isBotChat?: boolean
+  createdBy?: "user" | "agent"
   conversation?: { key: string; loginRevision?: string }
 }
 
@@ -187,11 +190,18 @@ export class SessionOrchestrator {
     return evt
   }
 
+  async resolveHarness(userId: string, id: string): Promise<HarnessEntry> {
+    const found = await resolveHarnessProfile(this.store, userId, id)
+    if (!found) throw new Error(`Unknown harness '${id}'`)
+    return found
+  }
+
   async createSession(params: NewSession): Promise<Session> {
     const { conversation } = params
     const login = this.gateway.login
     const account = await login?.account(params.userId, conversation?.loginRevision)
-    let session = this.newSession({ ...params, teamId: account ? account.user.teamId : params.teamId })
+    const harness = await this.resolveHarness(params.userId, params.harnessId ?? "claude-code")
+    let session = this.newSession({ ...params, harnessId: harness.id, teamId: account ? account.user.teamId : params.teamId }, harness)
     if (!conversation) return this.store.createSession(session)
 
     // Commit the session and its encrypted conversation mapping under one lock.
@@ -211,8 +221,8 @@ export class SessionOrchestrator {
     return session
   }
 
-  private newSession(params: NewSession): Session {
-    const harness = this.getHarness(params.harnessId ?? "claude-code")
+  private newSession(params: NewSession, resolvedHarness?: HarnessEntry): Session {
+    const harness = resolvedHarness ?? this.getHarness(params.harnessId ?? "claude-code")
     const blueprint = this.getBlueprint(params.blueprintId ?? "portable-default")
     const now = new Date().toISOString()
     return {
@@ -221,6 +231,8 @@ export class SessionOrchestrator {
       userId: params.userId,
       teamId: params.teamId ?? null,
       isBotChat: params.isBotChat ?? false,
+      createdBy: params.createdBy ?? "user",
+      parentContextRead: false,
       folderId: params.folderId ?? null,
       parentSessionId: params.parentSessionId ?? null,
       linkedFromSessionId: params.linkedFromSessionId ?? null,
@@ -469,15 +481,25 @@ export class SessionOrchestrator {
   ) {
     const { sessionId } = run
     const { userId, teamId, interactive } = actor
-    const access = await this.gateway.runnerAccess(userId, run.id, traceparent, interactive && !session.botId, actor.loginRevision ?? undefined)
-    const harness = this.getHarness(run.harnessId)
+    const allowBotMcp = (await this.store.getSetting("bot_gateway_mcp")) === "on"
+    const allowGatewayMcp = (interactive && !session.botId) || (allowBotMcp && Boolean(session.botId))
+    const access = await this.gateway.runnerAccess(userId, run.id, traceparent, allowGatewayMcp, actor.loginRevision ?? undefined)
+    const harness = await this.resolveHarness(session.userId, run.harnessId)
+    const setupScripts = await resolveSetupScripts(this.store, session.userId)
+    const controlToken = issueSessionControlToken(this.config.sessionSecret, session)
+    const controlBase = this.config.publicUrl.replace(/\/+$/, "")
+    const sessionControl = {
+      url: `${controlBase}/api/internal/session-control`,
+      token: controlToken,
+      turnSource: interactive ? ("developer" as const) : ("delegated" as const),
+    }
     const attribution = this.gateway.buildAttributionHeaders({
       userId, teamId: this.gateway.login ? access.teamId : teamId,
       sessionId, runId: run.id, harnessId: harness.id, traceparent,
     })
     const handoff = await this.buildHarnessHandoff(session, run)
     const repositories = await this.github.workspaceContext(session.userId)
-    secrets.push(repositories.env.GH_TOKEN ?? "", access.gatewayApiKey)
+    secrets.push(repositories.env.GH_TOKEN ?? "", access.gatewayApiKey, controlToken)
     if (access.gatewayMcpToken) secrets.push(access.gatewayMcpToken)
     const history = await this.history(run)
     const botId = session.isBotChat || session.taskKey ? session.botId : null
@@ -489,7 +511,8 @@ export class SessionOrchestrator {
     if (hindsight) secrets.push(hindsight.token)
     return JSON.stringify({
       sessionId, runId: run.id, writerEpoch: session.writerEpoch,
-      delegation, hindsight,
+      parentSessionId: session.parentSessionId,
+      delegation, hindsight, sessionControl, setupScripts,
       prompt: [repositories.promptPrefix, bot?.systemPrompt, handoff.prompt].filter(Boolean).join("\n\n"),
       history, harness, modelId: run.modelId, nativeSessionId: session.nativeSessionId,
       gatewayBaseUrl: access.gatewayBaseUrl, gatewayApiKey: access.gatewayApiKey,
@@ -516,6 +539,23 @@ export class SessionOrchestrator {
     const report = await reportTask(store, run, status, text)
     if (report && !this.durable) this.bus.emit(`session:${report.sessionId}`, report)
     if (this.durable && store instanceof PostgresStore) await store.finishTurn(run.id)
+    if (!report) {
+      const finishedSession = await store.getSession(sessionId)
+      if (finishedSession?.parentSessionId && finishedSession.createdBy === "agent") {
+        const parent = await store.getSession(finishedSession.parentSessionId)
+        if (parent) {
+          const summary = `[moyai child-done] Child session ${finishedSession.id} ("${finishedSession.title}") finished with status=${status}. Run \`moyai snapshot ${finishedSession.id}\` to inspect its transcript.`
+          void this.startTurn({
+            sessionId: parent.id,
+            prompt: summary,
+            userId: parent.userId,
+            teamId: parent.teamId,
+            interactive: false,
+            operationKey: `child-done-${run.id}`,
+          }).catch(() => {})
+        }
+      }
+    }
   }
 
   private async executeRun(run: Run, actor: TurnActor, recovery?: Recovery): Promise<void> {
