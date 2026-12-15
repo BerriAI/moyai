@@ -75,6 +75,7 @@ const ConfigSchema = z.object({
   // Proxy mode verifies a shared secret from the deployment's identity-aware access proxy.
   authMode: z.enum(["litellm", "proxy", "oidc", "local", "dev"]).default("dev"),
   authProxySecret: z.string().min(32).optional(),
+  adminEmails: z.array(z.string()).default([]),
   oidcIssuer: z.string().optional(),
   oidcClientId: z.string().optional(),
   oidcClientSecret: z.string().optional(),
@@ -138,6 +139,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     localCheckpointDir: env.MOYAI_LOCAL_CHECKPOINT_DIR,
     authMode: env.MOYAI_AUTH_MODE,
     authProxySecret: env.MOYAI_AUTH_PROXY_SECRET,
+    adminEmails: env.MOYAI_ADMIN_EMAILS
+      ? env.MOYAI_ADMIN_EMAILS.split(",").map(email => email.trim().toLowerCase()).filter(Boolean)
+      : undefined,
     oidcIssuer: env.MOYAI_OIDC_ISSUER,
     oidcClientId: env.MOYAI_OIDC_CLIENT_ID,
     oidcClientSecret: env.MOYAI_OIDC_CLIENT_SECRET,

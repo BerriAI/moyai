@@ -81,6 +81,9 @@ export class SlackWorkspace {
   async status(): Promise<SlackStatus> {
     const settings = await this.current()
     if (!settings) return { revision: null, state: "disconnected" }
+    if (this.active?.revision !== settings.revision) {
+      await this.sync().catch(() => {})
+    }
     const { revision, workspace, bot } = settings
     if (this.active?.revision !== revision || this.active.failed) {
       return { revision, workspace, bot, state: "error", error: "Slack delivery stopped. Check the credentials and reconnect." }

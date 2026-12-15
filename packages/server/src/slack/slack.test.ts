@@ -43,6 +43,11 @@ async function setup() {
       if (params.prompt === "interrupt") {
         await store.appendEvent(params.sessionId, run.id, "status", { status: "interrupted" })
       } else {
+        if (params.prompt === "expire-renewal") {
+          await store.updateGatewayGrant(user.id, async () => login.seal(`grant:${user.id}`, {
+            user, revision: params.loginRevision ?? "first", expires: Date.now() + 60_000, renewAt: Date.now() - 1000,
+          }))
+        }
         await store.appendEvent(params.sessionId, run.id, "assistant_message", { text: "answer" })
       }
       return { run, deduplicated: false }
@@ -166,8 +171,6 @@ test("encrypted settings survive restart, reject stale edits, and retire the old
   await workspace.close()
   const restored = makeWorkspace()
   try {
-    restored.start()
-    await new Promise(resolve => setImmediate(resolve))
     assert.deepEqual(await restored.status(), status)
     const rotated = await restored.change(status.revision, { ...tokens, botToken: "replacement" })
     await assert.rejects(restored.change(status.revision, null), /changed/)
@@ -227,6 +230,18 @@ test("Slack workspace setup, account linking and conversations work without Lite
     assert.equal(starts[0].interactive, false)
     assert.equal(starts[0].loginRevision, undefined)
     assert.equal(starts[0].sessionId, starts[1].sessionId)
+  } finally {
+    await workspace.close()
+  }
+})
+
+test("completed Slack replies are delivered even if LiteLLM token renewal is due during the run", async () => {
+  const { send, link, signIn, workspace } = await setup()
+  try {
+    await signIn("first")
+    const code = (await send(event("link")))!.split("`")[1]
+    await link(code, false)
+    assert.equal(await send(event("expire-renewal")), "answer")
   } finally {
     await workspace.close()
   }

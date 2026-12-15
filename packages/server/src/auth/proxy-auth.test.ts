@@ -129,4 +129,35 @@ describe("verified proxy authentication", () => {
     assert.doesNotThrow(() => validateDeploymentAuth(loadConfig({ ...github, MOYAI_AUTH_MODE: "proxy", MOYAI_AUTH_PROXY_SECRET: proxySecret })))
     assert.doesNotThrow(() => validateDeploymentAuth(loadConfig({ MOYAI_AUTH_MODE: "dev" })))
   })
+
+  it("grants admin role only to emails listed in MOYAI_ADMIN_EMAILS", async () => {
+    const config = loadConfig({
+      MOYAI_AUTH_MODE: "proxy",
+      MOYAI_AUTH_PROXY_SECRET: proxySecret,
+      MOYAI_ADMIN_EMAILS: " Admin@Example.com , second@example.com ",
+    })
+    const app = Fastify()
+    await app.register(fastifyCookie)
+    registerProxyApiAuthentication(app, config)
+    registerAuthRoutes(app, config)
+    try {
+      const admin = await app.inject({
+        method: "GET",
+        url: "/api/me",
+        headers: { "x-moyai-auth-secret": proxySecret, "x-moyai-user-email": "admin@example.com" },
+      })
+      assert.equal(admin.statusCode, 200)
+      assert.equal(admin.json().user.role, "admin")
+
+      const member = await app.inject({
+        method: "GET",
+        url: "/api/me",
+        headers: { "x-moyai-auth-secret": proxySecret, "x-moyai-user-email": "other@example.com", "x-moyai-user-role": "admin" },
+      })
+      assert.equal(member.statusCode, 200)
+      assert.equal(member.json().user.role, "member")
+    } finally {
+      await app.close()
+    }
+  })
 })

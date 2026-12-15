@@ -138,7 +138,7 @@ export class WorkspaceMessages {
       const answer = await this.waitForReply(context, session.id, run.id, session.latestEventSeq)
       const current = this.box.open<SenderLink>(key, await this.store.getGatewayGrant(key))
       if (current?.account?.userId === userId && current.account.revision === revision && !signal.aborted) {
-        if (this.login) await this.login.account(userId, revision)
+        if (this.login && !(await this.login.hasActiveGrant(userId, revision))) throw new SignInRequired()
         return answer
       }
     } catch (error) {
