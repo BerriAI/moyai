@@ -1,0 +1,49 @@
+import { describe, it } from "node:test"
+import assert from "node:assert/strict"
+import {
+  DEFAULT_BLUEPRINTS,
+  DEFAULT_HARNESSES,
+  CreateSessionInputSchema,
+  RunnerTurnRequestSchema,
+} from "./index.js"
+
+describe("@moyai/shared schemas", () => {
+  it("provides certified default harnesses for Claude Code, Codex, Hermes, and Custom", () => {
+    const ids = DEFAULT_HARNESSES.map((h) => h.id)
+    assert.deepEqual(ids, ["claude-code", "codex", "hermes", "custom"])
+    for (const h of DEFAULT_HARNESSES) {
+      assert.equal(h.capabilities.acpVersion, "1")
+    }
+  })
+
+  it("provides portable default and fast-sandbox optional blueprints", () => {
+    assert.equal(DEFAULT_BLUEPRINTS[0]?.runtimeProfile, "portable")
+    assert.equal(DEFAULT_BLUEPRINTS[1]?.runtimeProfile, "fast-sandbox")
+  })
+
+  it("validates session creation defaults", () => {
+    const parsed = CreateSessionInputSchema.parse({ title: "Fix auth bug" })
+    assert.equal(parsed.harnessId, "claude-code")
+    assert.equal(parsed.blueprintId, "portable-default")
+  })
+
+  it("validates runner turn request with attribution", () => {
+    const req = RunnerTurnRequestSchema.parse({
+      sessionId: "sess-1",
+      runId: "run-1",
+      writerEpoch: 1,
+      prompt: "hello",
+      harness: DEFAULT_HARNESSES[0],
+      modelId: "claude-sonnet-4",
+      gatewayBaseUrl: "http://litellm-gateway.litellm.svc.cluster.local:4000/v1",
+      gatewayApiKey: "<API_KEY>",
+      attribution: {
+        "x-moyai-user-id": "user-1",
+        "x-moyai-session-id": "sess-1",
+        "x-moyai-run-id": "run-1",
+        "x-moyai-harness-id": "claude-code",
+      },
+    })
+    assert.equal(req.writerEpoch, 1)
+  })
+})

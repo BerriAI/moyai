@@ -1,151 +1,98 @@
-# Release packaging fills image.digest with the matching multi-architecture image.
+replicaCount: 1
+
+# External browser URL. Empty preserves the internal service URL for local/dev.
+publicUrl: ""
+
 image:
   repository: ghcr.io/berriai/moyai
-  digest: ""
+  tag: "2.0.0"
   pullPolicy: IfNotPresent
-imagePullSecrets: []
-publicUrl: https://moyai.example.com
-# Optional machine endpoint; same base path as publicUrl. Creates a broker-only
-# ClusterIP Service on port 8080 for an authenticated tunnel, never a public LB.
-brokerUrl: ""
-installationId: moyai
-# The default installer owns one pod. After an explicit maintenance adoption,
-# a release controller can own independently admitted fleets and stable ingress.
-# Changing this value alone does not initialize or migrate a fleet.
-application:
-  mode: singlePod
-  highAvailability:
-    replicas: 2
-    # Existing Secret with the activated installation.json for this exact image.
-    installationSecret: ""
-    workerPool:
-      enabled: false
-      # Fixed worker count, or the minimum when autoscaling is enabled.
-      replicas: 2
-      autoscaling:
-        enabled: false
-        # Set maxReplicas in the deployment values when enabling autoscaling.
-        targetQueueSize: 5
-        # Existing namespaced KEDA TriggerAuthentication for the product Temporal service.
-        authenticationRef: ""
-  fleetIngress: ""
-  # Fresh dependency staging, or an already-drained maintenance window.
-  suspended: false
-  labels: {}
-# Render this transient Job separately with helm template --show-only
-# templates/maintenance.yaml. Never persist enabled=true in release values.
-maintenance:
-  enabled: false
-  name: ""
-  operation: ""
-  manifest: ""
-  recipe: ""
-  deadlineSeconds: 1800
-# Deployment and Pod labels only; never Service/Deployment selectors.
-commonLabels: {}
-# Existing Secret: provider credentials, storage bucket/region, gateway/model,
-# and optionally Cloudflare settings. Never put secrets in Helm values.
-runtimeSecret: moyai-runtime
-# Optional existing Secret for the worker that launches protected Lambda agents.
-# Keep both guest Temporal credentials out of the shared runtimeSecret.
-lambdaGuest:
-  supervisorSecret: ""
-# Existing Secret containing MOYAI_DATABASE_URL. Bundled PostgreSQL additionally
-# needs POSTGRES_PASSWORD, MOYAI_DB_PASSWORD and TEMPORAL_PASSWORD.
-databaseSecret: moyai-database
-# For a UI already restricted by private networking, set
-# config.CLOUDFLARE_ACCESS_UI_MODE: private-network (requires the matching app release).
-# Keep both Access audiences and broker credentials; the broker remains JWT-protected.
-config: {}
+
+service:
+  type: ClusterIP
+  port: 8787
+
 serviceAccount:
   create: true
   name: ""
   annotations: {}
-persistence:
-  existingClaim: ""
-  storageClass: ""
-  size: 5Gi
+
+# Runtime profile: "portable" (default warm K8s Pod pool) or "fast-sandbox" (Firecracker KVM)
+runtimeProfile: portable
+
+# External OpenSandbox service parameters (installed separately by the cluster operator)
+opensandbox:
+  # OpenSandbox server domain/host, e.g. "opensandbox-server.opensandbox.svc.cluster.local:8080"
+  domain: ""
+  protocol: http
+  # Existing Kubernetes Secret with key OPENSANDBOX_API_KEY
+  apiKeyExistingSecret: ""
+  # Sandbox image ref passed to OpenSandbox when creating/warming sandboxes
+  sandboxImage: "ghcr.io/berriai/moyai-runner:2.0.0"
+  # Optional comma-separated runner endpoints for static/local dev pools when OpenSandbox is not used
+  staticEndpoints: ""
+
+# External PostgreSQL / Aurora database (users bring their own DB)
+database:
+  # Existing Kubernetes Secret with key DATABASE_URL (recommended for production / Aurora)
+  existingSecret: ""
+  secretKey: "DATABASE_URL"
+  # Non-secret URL override for local/dev only (leave empty when using existingSecret)
+  url: ""
+
+# LiteLLM AI Gateway
+gateway:
+  apiBase: "http://litellm-gateway.litellm.svc.cluster.local:4000/v1"
+  defaultModel: "gpt-6.2-sol"
+  # Existing Kubernetes Secret with key LITELLM_API_KEY
+  existingSecret: ""
+
+# One organization authorizes repositories through this GitHub App.
+github:
+  organization: ""
+  appId: ""
+  appSlug: ""
+  existingSecret: ""
+  privateKeySecretKey: "GITHUB_APP_PRIVATE_KEY"
+
+# Optional inbound trigger secrets. Required for the corresponding hook outside dev.
+hooks:
+  # Existing Secret with key SLACK_SIGNING_SECRET
+  slackSigningSecretExistingSecret: ""
+  # Existing Secret with key MOYAI_WEBHOOK_SECRET
+  webhookSecretExistingSecret: ""
+
+# Customer-owned object storage for workspace bundles & checkpoints
+storage:
+  s3Bucket: ""
+  s3Region: "us-west-1"
+  s3Endpoint: ""
+
+# Auth / SSO
+auth:
+  # GitHub access requires proxy mode, an organization-restricted access proxy,
+  # and publicUrl set to the external browser URL.
+  mode: dev
+  proxy:
+    existingSecret: ""
+    secretKey: "MOYAI_AUTH_PROXY_SECRET"
+  oidcIssuer: ""
+  oidcClientId: ""
+  # Existing Kubernetes Secret with key MOYAI_SESSION_SECRET
+  sessionSecretExistingSecret: ""
+
+# OpenTelemetry OTLP export
+otel:
+  endpoint: "http://grafana-alloy.grafana-alloy.svc.cluster.local:4318"
+  serviceName: "moyai-server"
+
 resources:
-  requests: {cpu: 250m, memory: 512Mi}
-  limits: {memory: 2Gi}
-nodeSelector: {}
-tolerations: []
-affinity: {}
-# Optional in-cluster computers on EKS Auto Mode or GKE Standard sandbox nodes.
-# The trusted application and the untrusted computers use different namespaces.
-kubernetesSandbox:
+  requests:
+    cpu: 250m
+    memory: 512Mi
+  limits:
+    cpu: "1"
+    memory: 1Gi
+
+networkPolicy:
   enabled: false
-  runtimeClass: isolated-sandbox # Set to gvisor for GKE Sandbox.
-  # Match overhead.podFixed on the GKE RuntimeClass if the cluster declares it.
-  gvisorPodOverhead:
-    cpuMillis: 0
-    memoryMiB: 0
-  # Empty selects <release>-moyai-sandboxes.
-  namespace: ""
-  createNamespace: true
-  # Required in externalFleets mode: exact moyai.ai/fleet label of trusted roles.
-  # Their controller must mount the projected token described in the sandbox guide.
-  # serviceAccount.name must match the fleet's existing application account.
-  externalFleet: ""
-  # Full workspace image reference including @sha256:... (not the Moyai app image).
-  image: ""
-  architecture: amd64
-  cpu: 2
-  memoryGiB: 8
-  maxActive: 10
-  idleTimeoutSeconds: 600
-  lifetimeSeconds: 3600
-  startupTimeoutSeconds: 300
-  # Empty selects <installationId>/kubernetes within OBJECT_STORAGE_BUCKET.
-  checkpointPrefix: ""
-  # Explicit private destinations for package mirrors / private S3 endpoints.
-  # Entries are standard Kubernetes NetworkPolicy egress rules.
-  extraEgress: []
-proxy:
-  image: nginx:1.28-alpine@sha256:a8b39bd9cf0f83869a2162827a0caf6137ddf759d50a171451b335cecc87d236
-  resources:
-    requests: {cpu: 50m, memory: 64Mi}
-    limits: {memory: 256Mi}
-ingress:
-  enabled: false
-  className: ""
-  annotations: {}
-  tls: []
-postgresql:
-  enabled: false
-  labels: {}
-  nodeSelector: {}
-  tolerations: []
-  affinity: {}
-  # Size explicitly for overlapping role pools before enabling fleet releases.
-  # Changing this restarts bundled PostgreSQL; use the maintenance procedure.
-  maxConnections: 100
-  image: postgres:18-alpine@sha256:77f585114c32fbca283dc835b0596f4e52b51b4c6662d7810b2f4084f60a1873
-  persistence:
-    existingClaim: ""
-    storageClass: ""
-    size: 20Gi
-  resources:
-    requests: {cpu: 250m, memory: 512Mi}
-    limits: {memory: 2Gi}
-temporal:
-  bundled: false
-  # Two or more spread bundled servers across nodes and zones; needs persistence.
-  replicas: 1
-  labels: {}
-  nodeSelector: {}
-  tolerations: []
-  affinity: {}
-  # Required for external Temporal. Namespace must already exist.
-  address: ""
-  namespace: moyai
-  tls: true
-  # Null preserves bundled PostgreSQL persistence. An object selects independently
-  # provisioned remote PostgreSQL with verified TLS. See examples/remote-temporal.yaml.
-  persistence: null
-  # Bundled gRPC remains private plaintext; these settings concern SQL TLS only.
-  image: temporalio/server:1.32.1@sha256:acecbab5b0b8ae9cf4012b508866ca97feda3709577bf157b537239f40029049
-  adminImage: temporalio/admin-tools:1.32.1@sha256:9ef0dc5b063bf4ffd5c1512de72e0e73e225bd2c7006a18ce69bd592a8862a83
-  resources:
-    requests: {cpu: 500m, memory: 512Mi}
-    limits: {memory: 2Gi}

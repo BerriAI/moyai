@@ -1,0 +1,6 @@
+# Optional Fast Sandbox (Firecracker microVM / KVM) profile overrides
+runtimeProfile: fast-sandbox
+
+opensandbox:
+  domain: "opensandbox-server.opensandbox.svc.cluster.local:8080"
+  protocol: http

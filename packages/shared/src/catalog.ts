@@ -1,0 +1,167 @@
+import { z } from "zod"
+
+export const RuntimeProfileSchema = z.enum(["portable", "fast-sandbox"])
+export type RuntimeProfile = z.infer<typeof RuntimeProfileSchema>
+
+export const HarnessCapabilitiesSchema = z.object({
+  acpVersion: z.string().default("1"),
+  supportsLoadSession: z.boolean().default(true),
+  supportsResume: z.boolean().default(true),
+  supportsInterrupt: z.boolean().default(true),
+  supportsPermissions: z.boolean().default(true),
+  supportsStreaming: z.boolean().default(true),
+  supportsComputerUse: z.boolean().default(false),
+})
+export type HarnessCapabilities = z.infer<typeof HarnessCapabilitiesSchema>
+
+export const HarnessEntrySchema = z.object({
+  id: z.string(),
+  slug: z.string(),
+  name: z.string(),
+  version: z.string(),
+  adapterType: z.enum(["acp", "native"]).default("acp"),
+  command: z.string(),
+  args: z.array(z.string()).default([]),
+  nativeStatePaths: z.array(z.string()).default([]),
+  capabilities: HarnessCapabilitiesSchema,
+  certified: z.boolean().default(true),
+  description: z.string().default(""),
+})
+export type HarnessEntry = z.infer<typeof HarnessEntrySchema>
+
+export const BlueprintSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  description: z.string().default(""),
+  imageRef: z.string(),
+  runtimeProfile: RuntimeProfileSchema.default("portable"),
+  cpuLimit: z.string().default("2"),
+  memoryLimit: z.string().default("4Gi"),
+  warmPoolMin: z.number().int().min(0).default(1),
+  warmPoolMax: z.number().int().min(1).default(5),
+  idleTimeoutSeconds: z.number().int().min(30).default(900),
+  repoUrl: z.string().nullable().default(null),
+  prepareCommands: z.array(z.string()).default([]),
+  env: z.record(z.string()).default({}),
+})
+export type Blueprint = z.infer<typeof BlueprintSchema>
+
+export const DEFAULT_HARNESSES: HarnessEntry[] = [
+  {
+    id: "claude-code",
+    slug: "claude-code",
+    name: "Claude Code",
+    version: "0.16.2",
+    adapterType: "acp",
+    command: "claude-code-acp",
+    args: [],
+    nativeStatePaths: [".claude"],
+    capabilities: {
+      acpVersion: "1",
+      supportsLoadSession: true,
+      supportsResume: true,
+      supportsInterrupt: true,
+      supportsPermissions: true,
+      supportsStreaming: true,
+      supportsComputerUse: true,
+    },
+    certified: true,
+    description: "Anthropic Claude Code via Zed ACP v1 stdio adapter",
+  },
+  {
+    id: "codex",
+    slug: "codex",
+    name: "Codex",
+    version: "0.16.0",
+    adapterType: "acp",
+    command: "codex-acp",
+    args: [],
+    nativeStatePaths: [".codex"],
+    capabilities: {
+      acpVersion: "1",
+      supportsLoadSession: true,
+      supportsResume: true,
+      supportsInterrupt: true,
+      supportsPermissions: true,
+      supportsStreaming: true,
+      supportsComputerUse: false,
+    },
+    certified: true,
+    description: "OpenAI Codex via ACP v1 stdio adapter",
+  },
+  {
+    id: "hermes",
+    slug: "hermes",
+    name: "Hermes",
+    version: "1.0.0",
+    adapterType: "acp",
+    command: "hermes",
+    args: ["acp"],
+    nativeStatePaths: [".hermes"],
+    capabilities: {
+      acpVersion: "1",
+      supportsLoadSession: true,
+      supportsResume: true,
+      supportsInterrupt: true,
+      supportsPermissions: true,
+      supportsStreaming: true,
+      supportsComputerUse: false,
+    },
+    certified: true,
+    description: "Hermes coding harness via native ACP v1 stdio mode",
+  },
+  {
+    id: "custom",
+    slug: "custom",
+    name: "Custom ACP Harness",
+    version: "1.0.0",
+    adapterType: "acp",
+    command: "moyai-custom-acp",
+    args: [],
+    nativeStatePaths: [".moyai-harness"],
+    capabilities: {
+      acpVersion: "1",
+      supportsLoadSession: true,
+      supportsResume: true,
+      supportsInterrupt: true,
+      supportsPermissions: true,
+      supportsStreaming: true,
+      supportsComputerUse: false,
+    },
+    certified: false,
+    description: "Bring your own ACP v1 compliant coding harness",
+  },
+]
+
+export const DEFAULT_BLUEPRINTS: Blueprint[] = [
+  {
+    id: "portable-default",
+    name: "Portable Kubernetes (Default)",
+    description: "Warm Pod pool on any standard Kubernetes cluster with S3 workspace checkpoints",
+    imageRef: "moyai-sandbox:v2",
+    runtimeProfile: "portable",
+    cpuLimit: "500m",
+    memoryLimit: "1Gi",
+    warmPoolMin: 1,
+    warmPoolMax: 3,
+    idleTimeoutSeconds: 900,
+    repoUrl: null,
+    prepareCommands: [],
+    env: {},
+  },
+  {
+    id: "fast-sandbox-kvm",
+    name: "Fast Sandbox (Firecracker KVM)",
+    description: "Optional sub-second warm Firecracker microVM profile on KVM/XFS/cgroup-v2 Linux nodes",
+    imageRef: "moyai-sandbox:v2",
+    runtimeProfile: "fast-sandbox",
+    cpuLimit: "2",
+    memoryLimit: "4Gi",
+    warmPoolMin: 2,
+    warmPoolMax: 10,
+    idleTimeoutSeconds: 300,
+    repoUrl: null,
+    prepareCommands: [],
+    env: {},
+  },
+]

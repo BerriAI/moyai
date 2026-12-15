@@ -1,0 +1,31 @@
+{
+  "name": "@moyai/runner",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "bin": {
+    "moyai-runner": "./dist/index.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --import tsx --test src/*.test.ts",
+    "start": "node dist/index.js"
+  },
+  "dependencies": {
+    "@agentclientprotocol/sdk": "^2.15.0",
+    "@aws-sdk/client-s3": "^3.758.0",
+    "@fastify/rate-limit": "^11.3.0",
+    "@moyai/shared": "*",
+    "fastify": "^5.2.1",
+    "zod": "^3.24.2"
+  }
+}

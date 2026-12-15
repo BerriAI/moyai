@@ -1,0 +1,627 @@
+import { randomUUID } from "node:crypto"
+import pg from "pg"
+import { drizzle } from "drizzle-orm/node-postgres"
+import { and, asc, desc, eq, gt, sql } from "drizzle-orm"
+import type {
+  Approval,
+  Automation,
+  Bot,
+  Connection,
+  Run,
+  Session,
+  SessionEvent,
+  SessionEventKind,
+} from "@moyai/shared"
+import {
+  approvalsTable,
+  automationsTable,
+  BOOTSTRAP_SQL,
+  botsTable,
+  connectionsTable,
+  runsTable,
+  sessionEventsTable,
+  sessionsTable,
+  webhookDeliveriesTable,
+} from "./schema.js"
+
+export interface Store {
+  init(): Promise<void>
+  close(): Promise<void>
+
+  // Sessions
+  createSession(session: Session): Promise<Session>
+  getSession(id: string): Promise<Session | null>
+  listSessions(userId?: string): Promise<Session[]>
+  updateSession(id: string, patch: Partial<Session>): Promise<Session | null>
+  deleteSession(id: string): Promise<boolean>
+  incrementWriterEpoch(id: string): Promise<number>
+
+  // Runs (with operationKey deduplication)
+  createRun(run: Run): Promise<Run>
+  getRun(id: string): Promise<Run | null>
+  findRunByOperationKey(sessionId: string, operationKey: string): Promise<Run | null>
+  listRuns(sessionId: string): Promise<Run[]>
+  updateRun(id: string, patch: Partial<Run>): Promise<Run | null>
+
+  // Persisted monotonic session events (for disconnect/reconnect cursors)
+  appendEvent(
+    sessionId: string,
+    runId: string | null,
+    kind: SessionEventKind,
+    payload: Record<string, unknown>,
+  ): Promise<SessionEvent>
+  listEvents(sessionId: string, afterSeq?: number): Promise<SessionEvent[]>
+
+  // Approvals
+  createApproval(approval: Approval): Promise<Approval>
+  getApproval(id: string): Promise<Approval | null>
+  listApprovals(sessionId?: string): Promise<Approval[]>
+  updateApproval(id: string, patch: Partial<Approval>): Promise<Approval | null>
+
+  // Bots
+  upsertBot(bot: Bot): Promise<Bot>
+  listBots(): Promise<Bot[]>
+  getBot(id: string): Promise<Bot | null>
+  deleteBot(id: string): Promise<boolean>
+
+  // Automations
+  upsertAutomation(auto: Automation): Promise<Automation>
+  listAutomations(): Promise<Automation[]>
+  getAutomation(id: string): Promise<Automation | null>
+  deleteAutomation(id: string): Promise<boolean>
+
+  // Connections & webhook deduplication
+  upsertConnection(conn: Connection): Promise<Connection>
+  listConnections(ownerId?: string): Promise<Connection[]>
+  deleteConnection(id: string): Promise<boolean>
+  recordWebhookDelivery(deliveryId: string, provider: string): Promise<boolean>
+}
+
+function toIso(d: Date | string | null | undefined): string {
+  if (!d) return new Date().toISOString()
+  return d instanceof Date ? d.toISOString() : d
+}
+
+export class PostgresStore implements Store {
+  private pool: pg.Pool
+  private db: ReturnType<typeof drizzle>
+
+  constructor(databaseUrl: string) {
+    this.pool = new pg.Pool({ connectionString: databaseUrl, max: 10 })
+    this.db = drizzle(this.pool)
+  }
+
+  async init(): Promise<void> {
+    let lastErr: unknown
+    for (let attempt = 1; attempt <= 15; attempt++) {
+      try {
+        await this.pool.query(BOOTSTRAP_SQL)
+        return
+      } catch (err) {
+        lastErr = err
+        await new Promise((r) => setTimeout(r, Math.min(2000, attempt * 500)))
+      }
+    }
+    throw lastErr
+  }
+
+  async close(): Promise<void> {
+    await this.pool.end()
+  }
+
+  async createSession(s: Session): Promise<Session> {
+    await this.db.insert(sessionsTable).values({
+      ...s,
+      lastActiveAt: new Date(s.lastActiveAt),
+      createdAt: new Date(s.createdAt),
+      updatedAt: new Date(s.updatedAt),
+    })
+    return s
+  }
+
+  async getSession(id: string): Promise<Session | null> {
+    const [row] = await this.db.select().from(sessionsTable).where(eq(sessionsTable.id, id))
+    return row ? mapSession(row) : null
+  }
+
+  async listSessions(userId?: string): Promise<Session[]> {
+    const rows = userId
+      ? await this.db
+          .select()
+          .from(sessionsTable)
+          .where(eq(sessionsTable.userId, userId))
+          .orderBy(desc(sessionsTable.updatedAt))
+      : await this.db.select().from(sessionsTable).orderBy(desc(sessionsTable.updatedAt))
+    return rows.map(mapSession)
+  }
+
+  async updateSession(id: string, patch: Partial<Session>): Promise<Session | null> {
+    const values: Record<string, unknown> = { ...patch, updatedAt: new Date() }
+    if (patch.lastActiveAt) values.lastActiveAt = new Date(patch.lastActiveAt)
+    if (patch.createdAt) delete values.createdAt
+    const [row] = await this.db
+      .update(sessionsTable)
+      .set(values)
+      .where(eq(sessionsTable.id, id))
+      .returning()
+    return row ? mapSession(row) : null
+  }
+
+  async deleteSession(id: string): Promise<boolean> {
+    const res = await this.db.delete(sessionsTable).where(eq(sessionsTable.id, id)).returning()
+    return res.length > 0
+  }
+
+  async incrementWriterEpoch(id: string): Promise<number> {
+    const [row] = await this.db
+      .update(sessionsTable)
+      .set({
+        writerEpoch: sql`${sessionsTable.writerEpoch} + 1`,
+        updatedAt: new Date(),
+      })
+      .where(eq(sessionsTable.id, id))
+      .returning({ writerEpoch: sessionsTable.writerEpoch })
+    if (!row) throw new Error(`Session ${id} not found`)
+    return row.writerEpoch
+  }
+
+  async createRun(r: Run): Promise<Run> {
+    await this.db.insert(runsTable).values({
+      ...r,
+      startedAt: new Date(r.startedAt),
+      finishedAt: r.finishedAt ? new Date(r.finishedAt) : null,
+    })
+    return r
+  }
+
+  async getRun(id: string): Promise<Run | null> {
+    const [row] = await this.db.select().from(runsTable).where(eq(runsTable.id, id))
+    return row ? mapRun(row) : null
+  }
+
+  async findRunByOperationKey(sessionId: string, operationKey: string): Promise<Run | null> {
+    const [row] = await this.db
+      .select()
+      .from(runsTable)
+      .where(and(eq(runsTable.sessionId, sessionId), eq(runsTable.operationKey, operationKey)))
+    return row ? mapRun(row) : null
+  }
+
+  async listRuns(sessionId: string): Promise<Run[]> {
+    const rows = await this.db
+      .select()
+      .from(runsTable)
+      .where(eq(runsTable.sessionId, sessionId))
+      .orderBy(desc(runsTable.startedAt))
+    return rows.map(mapRun)
+  }
+
+  async updateRun(id: string, patch: Partial<Run>): Promise<Run | null> {
+    const values: Record<string, unknown> = { ...patch }
+    if (patch.finishedAt) values.finishedAt = new Date(patch.finishedAt)
+    if (patch.startedAt) delete values.startedAt
+    const [row] = await this.db
+      .update(runsTable)
+      .set(values)
+      .where(eq(runsTable.id, id))
+      .returning()
+    return row ? mapRun(row) : null
+  }
+
+  async appendEvent(
+    sessionId: string,
+    runId: string | null,
+    kind: SessionEventKind,
+    payload: Record<string, unknown>,
+  ): Promise<SessionEvent> {
+    const [updated] = await this.db
+      .update(sessionsTable)
+      .set({
+        latestEventSeq: sql`${sessionsTable.latestEventSeq} + 1`,
+        lastActiveAt: new Date(),
+        updatedAt: new Date(),
+      })
+      .where(eq(sessionsTable.id, sessionId))
+      .returning({ seq: sessionsTable.latestEventSeq })
+    if (!updated) throw new Error(`Session ${sessionId} not found`)
+    const now = new Date()
+    const event: SessionEvent = {
+      id: `evt-${randomUUID()}`,
+      sessionId,
+      runId,
+      seq: updated.seq,
+      kind,
+      payload,
+      createdAt: now.toISOString(),
+    }
+    await this.db.insert(sessionEventsTable).values({
+      ...event,
+      createdAt: now,
+    })
+    return event
+  }
+
+  async listEvents(sessionId: string, afterSeq = 0): Promise<SessionEvent[]> {
+    const rows = await this.db
+      .select()
+      .from(sessionEventsTable)
+      .where(and(eq(sessionEventsTable.sessionId, sessionId), gt(sessionEventsTable.seq, afterSeq)))
+      .orderBy(asc(sessionEventsTable.seq))
+    return rows.map((r) => ({
+      id: r.id,
+      sessionId: r.sessionId,
+      runId: r.runId,
+      seq: r.seq,
+      kind: r.kind as SessionEventKind,
+      payload: r.payload,
+      createdAt: toIso(r.createdAt),
+    }))
+  }
+
+  async createApproval(a: Approval): Promise<Approval> {
+    await this.db.insert(approvalsTable).values({
+      ...a,
+      decidedAt: a.decidedAt ? new Date(a.decidedAt) : null,
+      createdAt: new Date(a.createdAt),
+    })
+    return a
+  }
+
+  async getApproval(id: string): Promise<Approval | null> {
+    const [row] = await this.db.select().from(approvalsTable).where(eq(approvalsTable.id, id))
+    return row ? mapApproval(row) : null
+  }
+
+  async listApprovals(sessionId?: string): Promise<Approval[]> {
+    const rows = sessionId
+      ? await this.db
+          .select()
+          .from(approvalsTable)
+          .where(eq(approvalsTable.sessionId, sessionId))
+          .orderBy(desc(approvalsTable.createdAt))
+      : await this.db.select().from(approvalsTable).orderBy(desc(approvalsTable.createdAt))
+    return rows.map(mapApproval)
+  }
+
+  async updateApproval(id: string, patch: Partial<Approval>): Promise<Approval | null> {
+    const values: Record<string, unknown> = { ...patch }
+    if (patch.decidedAt) values.decidedAt = new Date(patch.decidedAt)
+    const [row] = await this.db
+      .update(approvalsTable)
+      .set(values)
+      .where(eq(approvalsTable.id, id))
+      .returning()
+    return row ? mapApproval(row) : null
+  }
+
+  async upsertBot(b: Bot): Promise<Bot> {
+    await this.db
+      .insert(botsTable)
+      .values({ ...b, createdAt: new Date(b.createdAt), updatedAt: new Date(b.updatedAt) })
+      .onConflictDoUpdate({
+        target: botsTable.id,
+        set: {
+          name: b.name,
+          description: b.description,
+          avatarIcon: b.avatarIcon,
+          avatarColor: b.avatarColor,
+          harnessId: b.harnessId,
+          blueprintId: b.blueprintId,
+          modelId: b.modelId,
+          systemPrompt: b.systemPrompt,
+          maxChildSessions: b.maxChildSessions,
+          enabled: b.enabled,
+          updatedAt: new Date(),
+        },
+      })
+    return b
+  }
+
+  async listBots(): Promise<Bot[]> {
+    const rows = await this.db.select().from(botsTable).orderBy(desc(botsTable.updatedAt))
+    return rows.map((r) => ({ ...r, createdAt: toIso(r.createdAt), updatedAt: toIso(r.updatedAt) }))
+  }
+
+  async getBot(id: string): Promise<Bot | null> {
+    const [r] = await this.db.select().from(botsTable).where(eq(botsTable.id, id))
+    return r ? { ...r, createdAt: toIso(r.createdAt), updatedAt: toIso(r.updatedAt) } : null
+  }
+
+  async deleteBot(id: string): Promise<boolean> {
+    const res = await this.db.delete(botsTable).where(eq(botsTable.id, id)).returning()
+    return res.length > 0
+  }
+
+  async upsertAutomation(a: Automation): Promise<Automation> {
+    await this.db
+      .insert(automationsTable)
+      .values({
+        ...a,
+        lastRunAt: a.lastRunAt ? new Date(a.lastRunAt) : null,
+        createdAt: new Date(a.createdAt),
+        updatedAt: new Date(a.updatedAt),
+      })
+      .onConflictDoUpdate({
+        target: automationsTable.id,
+        set: {
+          name: a.name,
+          botId: a.botId,
+          triggerType: a.triggerType,
+          cronExpression: a.cronExpression,
+          webhookProvider: a.webhookProvider,
+          prompt: a.prompt,
+          harnessId: a.harnessId,
+          blueprintId: a.blueprintId,
+          maxConcurrency: a.maxConcurrency,
+          enabled: a.enabled,
+          lastRunAt: a.lastRunAt ? new Date(a.lastRunAt) : null,
+          updatedAt: new Date(),
+        },
+      })
+    return a
+  }
+
+  async listAutomations(): Promise<Automation[]> {
+    const rows = await this.db.select().from(automationsTable).orderBy(desc(automationsTable.updatedAt))
+    return rows.map(mapAutomation)
+  }
+
+  async getAutomation(id: string): Promise<Automation | null> {
+    const [r] = await this.db.select().from(automationsTable).where(eq(automationsTable.id, id))
+    return r ? mapAutomation(r) : null
+  }
+
+  async deleteAutomation(id: string): Promise<boolean> {
+    const res = await this.db.delete(automationsTable).where(eq(automationsTable.id, id)).returning()
+    return res.length > 0
+  }
+
+  async upsertConnection(c: Connection): Promise<Connection> {
+    await this.db
+      .insert(connectionsTable)
+      .values({ ...c, createdAt: new Date(c.createdAt), updatedAt: new Date(c.updatedAt) })
+      .onConflictDoUpdate({
+        target: connectionsTable.id,
+        set: {
+          displayName: c.displayName,
+          status: c.status,
+          metadata: c.metadata,
+          updatedAt: new Date(),
+        },
+      })
+    return c
+  }
+
+  async listConnections(ownerId?: string): Promise<Connection[]> {
+    const rows = ownerId
+      ? await this.db.select().from(connectionsTable).where(eq(connectionsTable.ownerId, ownerId))
+      : await this.db.select().from(connectionsTable)
+    return rows.map((r) => ({
+      ...r,
+      provider: r.provider as Connection["provider"],
+      scope: r.scope as Connection["scope"],
+      status: r.status as Connection["status"],
+      createdAt: toIso(r.createdAt),
+      updatedAt: toIso(r.updatedAt),
+    }))
+  }
+
+  async deleteConnection(id: string): Promise<boolean> {
+    const res = await this.db.delete(connectionsTable).where(eq(connectionsTable.id, id)).returning()
+    return res.length > 0
+  }
+
+  async recordWebhookDelivery(deliveryId: string, provider: string): Promise<boolean> {
+    const res = await this.db
+      .insert(webhookDeliveriesTable)
+      .values({ deliveryId, provider })
+      .onConflictDoNothing()
+      .returning()
+    return res.length > 0
+  }
+}
+
+export class MemoryStore implements Store {
+  private sessions = new Map<string, Session>()
+  private runs = new Map<string, Run>()
+  private events = new Map<string, SessionEvent[]>()
+  private approvals = new Map<string, Approval>()
+  private bots = new Map<string, Bot>()
+  private automations = new Map<string, Automation>()
+  private connections = new Map<string, Connection>()
+  private webhooks = new Set<string>()
+
+  async init(): Promise<void> {}
+  async close(): Promise<void> {}
+
+  async createSession(s: Session): Promise<Session> {
+    this.sessions.set(s.id, { ...s })
+    this.events.set(s.id, [])
+    return { ...s }
+  }
+  async getSession(id: string): Promise<Session | null> {
+    const s = this.sessions.get(id)
+    return s ? { ...s } : null
+  }
+  async listSessions(userId?: string): Promise<Session[]> {
+    return [...this.sessions.values()]
+      .filter((s) => !userId || s.userId === userId)
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+  }
+  async updateSession(id: string, patch: Partial<Session>): Promise<Session | null> {
+    const existing = this.sessions.get(id)
+    if (!existing) return null
+    const next: Session = { ...existing, ...patch, updatedAt: new Date().toISOString() }
+    this.sessions.set(id, next)
+    return { ...next }
+  }
+  async deleteSession(id: string): Promise<boolean> {
+    this.events.delete(id)
+    return this.sessions.delete(id)
+  }
+  async incrementWriterEpoch(id: string): Promise<number> {
+    const existing = this.sessions.get(id)
+    if (!existing) throw new Error(`Session ${id} not found`)
+    existing.writerEpoch += 1
+    existing.updatedAt = new Date().toISOString()
+    return existing.writerEpoch
+  }
+
+  async createRun(r: Run): Promise<Run> {
+    this.runs.set(r.id, { ...r })
+    return { ...r }
+  }
+  async getRun(id: string): Promise<Run | null> {
+    const r = this.runs.get(id)
+    return r ? { ...r } : null
+  }
+  async findRunByOperationKey(sessionId: string, operationKey: string): Promise<Run | null> {
+    for (const r of this.runs.values()) {
+      if (r.sessionId === sessionId && r.operationKey === operationKey) return { ...r }
+    }
+    return null
+  }
+  async listRuns(sessionId: string): Promise<Run[]> {
+    return [...this.runs.values()]
+      .filter((r) => r.sessionId === sessionId)
+      .sort((a, b) => b.startedAt.localeCompare(a.startedAt))
+  }
+  async updateRun(id: string, patch: Partial<Run>): Promise<Run | null> {
+    const existing = this.runs.get(id)
+    if (!existing) return null
+    const next: Run = { ...existing, ...patch }
+    this.runs.set(id, next)
+    return { ...next }
+  }
+
+  async appendEvent(
+    sessionId: string,
+    runId: string | null,
+    kind: SessionEventKind,
+    payload: Record<string, unknown>,
+  ): Promise<SessionEvent> {
+    const session = this.sessions.get(sessionId)
+    if (!session) throw new Error(`Session ${sessionId} not found`)
+    session.latestEventSeq += 1
+    session.lastActiveAt = new Date().toISOString()
+    session.updatedAt = session.lastActiveAt
+    const evt: SessionEvent = {
+      id: `evt-${randomUUID()}`,
+      sessionId,
+      runId,
+      seq: session.latestEventSeq,
+      kind,
+      payload,
+      createdAt: session.lastActiveAt,
+    }
+    const list = this.events.get(sessionId) ?? []
+    list.push(evt)
+    this.events.set(sessionId, list)
+    return evt
+  }
+  async listEvents(sessionId: string, afterSeq = 0): Promise<SessionEvent[]> {
+    return (this.events.get(sessionId) ?? []).filter((e) => e.seq > afterSeq)
+  }
+
+  async createApproval(a: Approval): Promise<Approval> {
+    this.approvals.set(a.id, { ...a })
+    return { ...a }
+  }
+  async getApproval(id: string): Promise<Approval | null> {
+    return this.approvals.get(id) ?? null
+  }
+  async listApprovals(sessionId?: string): Promise<Approval[]> {
+    return [...this.approvals.values()].filter((a) => !sessionId || a.sessionId === sessionId)
+  }
+  async updateApproval(id: string, patch: Partial<Approval>): Promise<Approval | null> {
+    const existing = this.approvals.get(id)
+    if (!existing) return null
+    const next = { ...existing, ...patch }
+    this.approvals.set(id, next)
+    return next
+  }
+
+  async upsertBot(b: Bot): Promise<Bot> {
+    this.bots.set(b.id, { ...b })
+    return { ...b }
+  }
+  async listBots(): Promise<Bot[]> {
+    return [...this.bots.values()]
+  }
+  async getBot(id: string): Promise<Bot | null> {
+    return this.bots.get(id) ?? null
+  }
+  async deleteBot(id: string): Promise<boolean> {
+    return this.bots.delete(id)
+  }
+
+  async upsertAutomation(a: Automation): Promise<Automation> {
+    this.automations.set(a.id, { ...a })
+    return { ...a }
+  }
+  async listAutomations(): Promise<Automation[]> {
+    return [...this.automations.values()]
+  }
+  async getAutomation(id: string): Promise<Automation | null> {
+    return this.automations.get(id) ?? null
+  }
+  async deleteAutomation(id: string): Promise<boolean> {
+    return this.automations.delete(id)
+  }
+
+  async upsertConnection(c: Connection): Promise<Connection> {
+    this.connections.set(c.id, { ...c })
+    return { ...c }
+  }
+  async listConnections(ownerId?: string): Promise<Connection[]> {
+    return [...this.connections.values()].filter((c) => !ownerId || c.ownerId === ownerId)
+  }
+  async deleteConnection(id: string): Promise<boolean> {
+    return this.connections.delete(id)
+  }
+  async recordWebhookDelivery(deliveryId: string): Promise<boolean> {
+    if (this.webhooks.has(deliveryId)) return false
+    this.webhooks.add(deliveryId)
+    return true
+  }
+}
+
+function mapSession(r: typeof sessionsTable.$inferSelect): Session {
+  return {
+    ...r,
+    runtimeProfile: r.runtimeProfile as Session["runtimeProfile"],
+    status: r.status as Session["status"],
+    lastActiveAt: toIso(r.lastActiveAt),
+    createdAt: toIso(r.createdAt),
+    updatedAt: toIso(r.updatedAt),
+  }
+}
+
+function mapRun(r: typeof runsTable.$inferSelect): Run {
+  return {
+    ...r,
+    status: r.status as Run["status"],
+    startedAt: toIso(r.startedAt),
+    finishedAt: r.finishedAt ? toIso(r.finishedAt) : null,
+  }
+}
+
+function mapApproval(r: typeof approvalsTable.$inferSelect): Approval {
+  return {
+    ...r,
+    status: r.status as Approval["status"],
+    decidedAt: r.decidedAt ? toIso(r.decidedAt) : null,
+    createdAt: toIso(r.createdAt),
+  }
+}
+
+function mapAutomation(r: typeof automationsTable.$inferSelect): Automation {
+  return {
+    ...r,
+    triggerType: r.triggerType as Automation["triggerType"],
+    webhookProvider: r.webhookProvider as Automation["webhookProvider"],
+    lastRunAt: r.lastRunAt ? toIso(r.lastRunAt) : null,
+    createdAt: toIso(r.createdAt),
+    updatedAt: toIso(r.updatedAt),
+  }
+}

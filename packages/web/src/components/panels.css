@@ -1,0 +1,25 @@
+.management-panel {
+  container: management-panel / inline-size;
+  flex: 1; min-width: 0; min-height: 0;
+  overflow-y: auto; overscroll-behavior: contain; padding: 24px;
+}
+.management-panel .panel-content { display: flex; flex-direction: column; gap: 16px; width: 100%; max-width: 768px; margin-inline: auto; }
+.management-panel .panel-content > h2 { overflow-wrap: anywhere; }
+.management-panel .panel-list { display: grid; gap: 12px; min-width: 0; }
+.management-panel .panel-form { display: grid; grid-template-columns: minmax(0, 1fr); align-items: center; gap: 8px; min-width: 0; padding: 16px; }
+.management-panel .panel-record { display: flex; flex-direction: row; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; min-width: 0; padding: 16px; }
+.management-panel .panel-record-copy { flex: 1 1 180px; min-width: 0; overflow-wrap: anywhere; }
+.management-panel :is(.panel-form, .panel-record) > button { height: auto; min-height: 32px; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.management-panel .panel-integrations { grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr)); }
+/* Size forms to their panel, including when the desktop sidebar is expanded. */
+@container management-panel (min-width: 640px) {
+  .management-panel .panel-bot-form { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; }
+}
+@container management-panel (min-width: 720px) {
+  .management-panel .panel-automation-form { grid-template-columns: repeat(3, minmax(0, 1fr)) auto; }
+}
+@media (max-width: 600px) {
+  .management-panel { padding: 72px 16px 24px; }
+  .management-panel :is(.panel-form, .panel-record) > button { min-height: 44px; }
+  .management-panel .panel-form > input { min-height: 44px; }
+}

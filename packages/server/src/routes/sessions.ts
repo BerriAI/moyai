@@ -1,0 +1,198 @@
+import type { FastifyInstance } from "fastify"
+import {
+  CreateSessionInputSchema,
+  SendMessageInputSchema,
+  SwitchHarnessInputSchema,
+} from "@moyai/shared"
+import type { AppConfig } from "../config.js"
+import type { Store } from "../db/store.js"
+import type { SessionOrchestrator } from "../runtime/lifecycle.js"
+import { getRequestUser } from "../auth/auth.js"
+
+export function registerSessionRoutes(
+  app: FastifyInstance,
+  config: AppConfig,
+  store: Store,
+  orchestrator: SessionOrchestrator,
+): void {
+  app.get("/api/sessions", async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    const sessions = await store.listSessions(user.id)
+    return { sessions }
+  })
+
+  app.post("/api/sessions", async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    const input = CreateSessionInputSchema.parse(request.body ?? {})
+
+    const session = await orchestrator.createSession({
+      userId: user.id,
+      teamId: user.teamId,
+      title: input.title ?? input.prompt?.slice(0, 64),
+      harnessId: input.harnessId,
+      blueprintId: input.blueprintId,
+      modelId: input.modelId,
+      folderId: input.folderId,
+      parentSessionId: input.parentSessionId,
+      botId: input.botId,
+    })
+
+    let run = null
+    if (input.prompt?.trim()) {
+      const started = await orchestrator.startTurn({
+        sessionId: session.id,
+        prompt: input.prompt,
+        modelId: input.modelId,
+        operationKey: input.operationKey,
+        userId: user.id,
+        teamId: user.teamId,
+      })
+      run = started.run
+    }
+    return reply.status(201).send({ session, run })
+  })
+
+  app.get("/api/sessions/:id", async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    const { id } = request.params as { id: string }
+    const session = await store.getSession(id)
+    if (!session) return reply.status(404).send({ error: "Session not found" })
+    const [events, runs, approvals] = await Promise.all([
+      store.listEvents(id, 0),
+      store.listRuns(id),
+      store.listApprovals(id),
+    ])
+    return { session, events, runs, approvals }
+  })
+
+  app.delete("/api/sessions/:id", async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    const { id } = request.params as { id: string }
+    const deleted = await store.deleteSession(id)
+    return reply.status(deleted ? 200 : 404).send({ ok: deleted })
+  })
+
+  app.post("/api/sessions/:id/messages", async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    const { id } = request.params as { id: string }
+    const input = SendMessageInputSchema.parse(request.body)
+    const result = await orchestrator.startTurn({
+      sessionId: id,
+      prompt: input.content,
+      modelId: input.modelId,
+      operationKey: input.operationKey,
+      userId: user.id,
+      teamId: user.teamId,
+    })
+    return reply.status(202).send(result)
+  })
+
+  app.post("/api/sessions/:id/interrupt", async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    const { id } = request.params as { id: string }
+    const ok = await orchestrator.interruptSession(id)
+    return { ok }
+  })
+
+  app.post("/api/sessions/:id/checkpoint", async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    const { id } = request.params as { id: string }
+    const result = await orchestrator.checkpointAndRelease(id)
+    return { ok: true, ...result }
+  })
+
+  app.post("/api/sessions/:id/switch-harness", async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    const { id } = request.params as { id: string }
+    const input = SwitchHarnessInputSchema.parse(request.body)
+    const linked = await orchestrator.switchHarness({
+      sessionId: id,
+      harnessId: input.harnessId,
+      modelId: input.modelId,
+      blueprintId: input.blueprintId,
+      userId: user.id,
+    })
+    return reply.status(201).send({ session: linked })
+  })
+
+  /**
+   * Cursor-based SSE stream: replays persisted events after `afterSeq` (or Last-Event-ID)
+   * then streams live events. Clients can disconnect and reconnect freely without losing
+   * output or duplicating runs.
+   */
+  app.get("/api/sessions/:id/events", async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    const { id } = request.params as { id: string }
+    const query = request.query as { afterSeq?: string }
+    const headerCursor = request.headers["last-event-id"]
+    const afterSeq = Number(query.afterSeq ?? headerCursor ?? 0) || 0
+
+    const session = await store.getSession(id)
+    if (!session) return reply.status(404).send({ error: "Session not found" })
+
+    reply.raw.writeHead(200, {
+      "content-type": "text/event-stream",
+      "cache-control": "no-cache",
+      connection: "keep-alive",
+      "x-accel-buffering": "no",
+    })
+
+    const sendSse = (seq: number, data: unknown) => {
+      if (!reply.raw.writableEnded) {
+        reply.raw.write(`id: ${seq}\ndata: ${JSON.stringify(data)}\n\n`)
+      }
+    }
+
+    let lastSent = afterSeq
+    const backlog = await store.listEvents(id, afterSeq)
+    for (const evt of backlog) {
+      sendSse(evt.seq, evt)
+      lastSent = evt.seq
+    }
+
+    const unsubscribe = orchestrator.subscribe(id, (evt) => {
+      if (evt.seq > lastSent) {
+        sendSse(evt.seq, evt)
+        lastSent = evt.seq
+      }
+    })
+
+    const heartbeat = setInterval(() => {
+      if (!reply.raw.writableEnded) reply.raw.write(": ping\n\n")
+    }, 15_000)
+
+    request.raw.on("close", () => {
+      clearInterval(heartbeat)
+      unsubscribe()
+    })
+
+    return reply
+  })
+
+  // Approvals
+  app.get("/api/approvals", async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    const query = request.query as { sessionId?: string }
+    const approvals = await store.listApprovals(query.sessionId)
+    return { approvals }
+  })
+
+  app.post("/api/approvals/:id/decide", async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    const { id } = request.params as { id: string }
+    const body = (request.body ?? {}) as { approved: boolean; reason?: string }
+    const updated = await orchestrator.decideApproval(id, Boolean(body.approved), user.id, body.reason)
+    return { approval: updated }
+  })
+}
