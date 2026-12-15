@@ -14,8 +14,10 @@ import { AcpBridge } from "./acp-bridge.js"
 import {
   extractRunnerTraceContext,
   initRunnerTelemetry,
+  redactRunnerText,
   registerRunnerHttpTelemetry,
   shutdownRunnerTelemetry,
+  withRedactedSecrets,
   withRunnerSpan,
 } from "./telemetry.js"
 import {
@@ -31,6 +33,26 @@ export interface RunnerOptions {
   workspaceDir?: string
   port?: number
   host?: string
+}
+
+const SECRET_ENV_KEY_RE = /(?:TOKEN|KEY|SECRET|PASSWORD|CREDENTIAL|AUTH)/i
+
+function collectTurnSecrets(req: {
+  gatewayApiKey?: string
+  gatewayMcpToken?: string
+  env?: Record<string, string>
+}): string[] {
+  const secrets: string[] = []
+  if (req.gatewayApiKey) secrets.push(req.gatewayApiKey)
+  if (req.gatewayMcpToken) secrets.push(req.gatewayMcpToken)
+  if (req.env) {
+    for (const [key, value] of Object.entries(req.env)) {
+      if (SECRET_ENV_KEY_RE.test(key) && value) {
+        secrets.push(value)
+      }
+    }
+  }
+  return secrets
 }
 
 export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
@@ -153,70 +175,72 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       }
     }
 
-    await withRunnerSpan(
-      "moyai.runner.turn",
-      {
-        "moyai.session_id": parsed.sessionId,
-        "moyai.run_id": parsed.runId,
-        "moyai.harness_id": parsed.harness.id,
-        "moyai.model_id": parsed.modelId,
-        "moyai.writer_epoch": parsed.writerEpoch,
-      },
-      async () => {
-        if (parsed.restoreUrl) {
-          await withRunnerSpan(
-            "moyai.runner.restore",
-            { "moyai.session_id": parsed.sessionId, "moyai.run_id": parsed.runId },
-            async (span) => {
-              const bundle = await downloadBundle(parsed.restoreUrl!)
-              span.setAttribute("moyai.checkpoint.bytes", bundle.length)
-              await extractWorkspaceBundle(workspaceDir, bundle)
-            },
-          )
-        }
-
-        const fileEntries = Object.entries(parsed.workspaceFiles)
-        if (fileEntries.length > 0) {
-          await withRunnerSpan(
-            "moyai.runner.workspace_files",
-            { "moyai.session_id": parsed.sessionId, "moyai.workspace.file_count": fileEntries.length },
-            async () => {
-              for (const [relPath, content] of fileEntries) {
-                const fullPath = resolve(wsRoot, relPath)
-                await mkdir(dirname(fullPath), { recursive: true })
-                await writeFile(fullPath, content, "utf8")
-              }
-            },
-          )
-        }
-
-        reply.raw.writeHead(200, {
-          "content-type": "application/x-ndjson",
-          "cache-control": "no-cache",
-          connection: "keep-alive",
-        })
-
-        const emit = (event: RunnerStreamEvent) => {
-          if (!reply.raw.writableEnded) {
-            reply.raw.write(JSON.stringify(event) + "\n")
+    await withRedactedSecrets(collectTurnSecrets(parsed), () =>
+      withRunnerSpan(
+        "moyai.runner.turn",
+        {
+          "moyai.session_id": parsed.sessionId,
+          "moyai.run_id": parsed.runId,
+          "moyai.harness_id": parsed.harness.id,
+          "moyai.model_id": parsed.modelId,
+          "moyai.writer_epoch": parsed.writerEpoch,
+        },
+        async () => {
+          if (parsed.restoreUrl) {
+            await withRunnerSpan(
+              "moyai.runner.restore",
+              { "moyai.session_id": parsed.sessionId, "moyai.run_id": parsed.runId },
+              async (span) => {
+                const bundle = await downloadBundle(parsed.restoreUrl!)
+                span.setAttribute("moyai.checkpoint.bytes", bundle.length)
+                await extractWorkspaceBundle(workspaceDir, bundle)
+              },
+            )
           }
-        }
 
-        const controller = activity.startRun(parsed.runId)
-        try {
-          await bridge.runTurn(parsed, workspaceDir, controller.signal, emit)
-        } catch (err) {
-          emit({
-            type: "error",
-            message: err instanceof Error ? err.message : String(err),
+          const fileEntries = Object.entries(parsed.workspaceFiles)
+          if (fileEntries.length > 0) {
+            await withRunnerSpan(
+              "moyai.runner.workspace_files",
+              { "moyai.session_id": parsed.sessionId, "moyai.workspace.file_count": fileEntries.length },
+              async () => {
+                for (const [relPath, content] of fileEntries) {
+                  const fullPath = resolve(wsRoot, relPath)
+                  await mkdir(dirname(fullPath), { recursive: true })
+                  await writeFile(fullPath, content, "utf8")
+                }
+              },
+            )
+          }
+
+          reply.raw.writeHead(200, {
+            "content-type": "application/x-ndjson",
+            "cache-control": "no-cache",
+            connection: "keep-alive",
           })
-          throw err
-        } finally {
-          activity.finishRun(parsed.runId)
-          if (!reply.raw.writableEnded) reply.raw.end()
-        }
-      },
-      { parentContext },
+
+          const emit = (event: RunnerStreamEvent) => {
+            if (!reply.raw.writableEnded) {
+              reply.raw.write(JSON.stringify(event) + "\n")
+            }
+          }
+
+          const controller = activity.startRun(parsed.runId)
+          try {
+            await bridge.runTurn(parsed, workspaceDir, controller.signal, emit)
+          } catch (err) {
+            emit({
+              type: "error",
+              message: redactRunnerText(err instanceof Error ? err.message : String(err)),
+            })
+            throw err
+          } finally {
+            activity.finishRun(parsed.runId)
+            if (!reply.raw.writableEnded) reply.raw.end()
+          }
+        },
+        { parentContext },
+      ),
     ).catch((err) => {
       if (!reply.raw.headersSent) throw err
       // Error already emitted over NDJSON stream and recorded on the span.

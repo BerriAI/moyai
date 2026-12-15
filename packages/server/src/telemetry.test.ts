@@ -4,11 +4,13 @@ import { createServer } from "node:http"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, it, before, after, beforeEach } from "node:test"
-import { trace } from "@opentelemetry/api"
+import Fastify from "fastify"
+import { context, trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import { createRunnerApp } from "@moyai/runner"
 import { createServer as createMoyaiServer } from "./index.js"
 import { loadConfig } from "./config.js"
+import { registerHttpTelemetry, withSpan } from "./telemetry.js"
 
 describe("@moyai/server end-to-end OTel traces", () => {
   const exporter = new InMemorySpanExporter()
@@ -317,6 +319,66 @@ describe("@moyai/server end-to-end OTel traces", () => {
       await runner.close()
       await new Promise<void>((resolve) => fakeGateway.close(() => resolve()))
       await rm(workspaceDir, { recursive: true, force: true })
+    }
+  })
+
+  it("nests route child spans under the HTTP server span with incoming and fallback traceparent", async () => {
+    const sealedTraceId = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    const sealedParentId = "1111111111111111"
+    const sealedTraceparent = `00-${sealedTraceId}-${sealedParentId}-01`
+
+    const incomingTraceId = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    const incomingParentId = "2222222222222222"
+    const incomingTraceparent = `00-${incomingTraceId}-${incomingParentId}-01`
+
+    const app = Fastify({ logger: false })
+    registerHttpTelemetry(app, {
+      resolveFallbackTraceparent: () => sealedTraceparent,
+    })
+    app.post("/api/internal/gateway/v1/chat/completions", async () => {
+      await withSpan("moyai.gateway.model_request", {}, async () => "ok", {
+        parentContext: context.active(),
+      })
+      return { ok: true }
+    })
+
+    try {
+      const fallbackRes = await app.inject({
+        method: "POST",
+        url: "/api/internal/gateway/v1/chat/completions",
+      })
+      assert.equal(fallbackRes.statusCode, 200)
+
+      let spans = exporter.getFinishedSpans()
+      const fallbackHttp = spans.find((s) => s.name === "POST /api/internal/gateway/v1/chat/completions")
+      const fallbackChild = spans.find((s) => s.name === "moyai.gateway.model_request")
+      assert.ok(fallbackHttp)
+      assert.ok(fallbackChild)
+      assert.equal(fallbackHttp.spanContext().traceId, sealedTraceId)
+      assert.equal(fallbackHttp.parentSpanId, sealedParentId)
+      assert.equal(fallbackChild.spanContext().traceId, sealedTraceId)
+      assert.equal(fallbackChild.parentSpanId, fallbackHttp.spanContext().spanId)
+
+      exporter.reset()
+
+      const headerRes = await app.inject({
+        method: "POST",
+        url: "/api/internal/gateway/v1/chat/completions",
+        headers: { traceparent: incomingTraceparent },
+      })
+      assert.equal(headerRes.statusCode, 200)
+
+      spans = exporter.getFinishedSpans()
+      const headerHttp = spans.find((s) => s.name === "POST /api/internal/gateway/v1/chat/completions")
+      const headerChild = spans.find((s) => s.name === "moyai.gateway.model_request")
+      assert.ok(headerHttp)
+      assert.ok(headerChild)
+      assert.equal(headerHttp.spanContext().traceId, incomingTraceId)
+      assert.equal(headerHttp.parentSpanId, incomingParentId)
+      assert.equal(headerChild.spanContext().traceId, incomingTraceId)
+      assert.equal(headerChild.parentSpanId, headerHttp.spanContext().spanId)
+    } finally {
+      await app.close()
     }
   })
 })

@@ -162,9 +162,14 @@ export async function withSpan<T>(
   )
 }
 
+export interface HttpTelemetryOptions {
+  ignoredPaths?: string[]
+  resolveFallbackTraceparent?: (request: FastifyRequest) => string | undefined
+}
+
 export function registerHttpTelemetry(
   app: FastifyInstance,
-  options: { ignoredPaths?: string[] } = {},
+  options: HttpTelemetryOptions = {},
 ): void {
   const ignored = new Set(options.ignoredPaths ?? ["/api/health", "/health", "/activity"])
   const spans = new WeakMap<FastifyRequest, Span>()
@@ -175,7 +180,8 @@ export function registerHttpTelemetry(
       done()
       return
     }
-    const parentCtx = extractTraceContext(request.headers)
+    const fallbackTraceparent = options.resolveFallbackTraceparent?.(request)
+    const parentCtx = extractTraceContext(request.headers, fallbackTraceparent)
     const route = request.routeOptions?.url || path
     const span = getTracer().startSpan(
       `${request.method} ${route}`,

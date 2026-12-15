@@ -7,6 +7,7 @@ import { describe, it, before, after, beforeEach } from "node:test"
 import { trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import { createRunnerApp } from "./index.js"
+import { withRedactedSecrets, withRunnerSpan } from "./telemetry.js"
 
 describe("@moyai/runner OTel trace propagation", () => {
   const exporter = new InMemorySpanExporter()
@@ -251,5 +252,33 @@ describe("@moyai/runner OTel trace propagation", () => {
       await runner.close()
       await rm(workspaceDir, { recursive: true, force: true })
     }
+  })
+
+  it("redacts turn credentials from span exception events and error status messages", async () => {
+    const fakeGatewaySecret = ["gw", "cred", "987654321"].join("-")
+    const fakeGhSecret = ["gh", "ephemeral", "123456789"].join("-")
+
+    await assert.rejects(
+      () =>
+        withRedactedSecrets([fakeGatewaySecret, fakeGhSecret], () =>
+          withRunnerSpan("moyai.runner.acp.prompt", { "moyai.session_id": "sess-redact" }, async () => {
+            throw new Error(`ACP exited: stderr leaked ${fakeGhSecret} and ${fakeGatewaySecret}`)
+          }),
+        ),
+      /ACP exited/,
+    )
+
+    const spans = exporter.getFinishedSpans()
+    const errSpan = spans.find((s) => s.name === "moyai.runner.acp.prompt")
+    assert.ok(errSpan, "expected moyai.runner.acp.prompt span")
+    assert.ok(!String(errSpan.status.message ?? "").includes(fakeGhSecret))
+    assert.ok(!String(errSpan.status.message ?? "").includes(fakeGatewaySecret))
+    assert.ok(String(errSpan.status.message ?? "").includes("[REDACTED]"))
+    const exceptionEvent = errSpan.events.find((e) => e.name === "exception")
+    assert.ok(exceptionEvent, "expected exception event on span")
+    const serialized = JSON.stringify(exceptionEvent.attributes ?? {})
+    assert.ok(!serialized.includes(fakeGhSecret))
+    assert.ok(!serialized.includes(fakeGatewaySecret))
+    assert.ok(serialized.includes("[REDACTED]"))
   })
 })

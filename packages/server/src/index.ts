@@ -16,7 +16,7 @@ import { checkpointSecret, verifyCheckpointSignature } from "./runtime/checkpoin
 import { createSandboxProvider, type SandboxProvider } from "./runtime/opensandbox.js"
 import { SessionOrchestrator } from "./runtime/lifecycle.js"
 import { GatewayLogin } from "./gateway/login.js"
-import { registerGatewayRelay } from "./routes/gateway-relay.js"
+import { extractGatewayRelayTraceparent, registerGatewayRelay } from "./routes/gateway-relay.js"
 import { LiteLLMGateway } from "./gateway/litellm.js"
 import { registerAuthRoutes } from "./routes/auth.js"
 import { registerSessionRoutes } from "./routes/sessions.js"
@@ -64,7 +64,9 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   const scheduler = new AutomationScheduler(store, orchestrator)
 
   const app = Fastify({ logger: false })
-  registerHttpTelemetry(app)
+  registerHttpTelemetry(app, {
+    resolveFallbackTraceparent: login ? (request) => extractGatewayRelayTraceparent(request, login) : undefined,
+  })
   await app.register(fastifyRateLimit, { max: 600, timeWindow: "1 minute" })
   await app.register(fastifyCookie)
   await app.register(fastifyCors, { origin: config.authMode === "proxy" || login ? applicationOrigin(config) : true, credentials: true })
