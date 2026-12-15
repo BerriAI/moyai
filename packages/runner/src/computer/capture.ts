@@ -48,7 +48,13 @@ export class Capture {
     try {
       await this.resume()
     } catch (error) {
+      // The first encoder may have written video before reporting readiness.
+      const [part] = this.clip.parts
       this.clip = undefined
+      if (part) {
+        this.recordingError = "Recording stopped during startup. Saved a partial clip in Computer."
+        throw new Error(this.recordingError + " Saved in the sandbox at " + part.publish())
+      }
       throw error
     }
   }
@@ -90,6 +96,7 @@ export class Capture {
       ...flags, "-progress", "pipe:1", ...input, env.DISPLAY, ...format, "-g", "30", ...mp4, part.path,
     ], { env, cwd: dir, stdio: ["ignore", "pipe", "ignore"] })
     const closed = once(child, "close").catch(() => [1])
+    let ready = false
     const recorder = { stop: async () => {
       child.kill("SIGINT")
       const timeout = setTimeout(() => child.kill("SIGKILL"), 4000)
@@ -98,13 +105,14 @@ export class Capture {
       const size = (await stat(part.path).catch(() => null))?.size
       const finished = code === 0 || code === 255
       if (!finished) this.recordingError = "Recording stopped early. The last clip may be incomplete."
-      if (size && (finished || await this.hasVideo(part.path))) clip.parts.push(part)
+      if (size && ((ready && finished) || await this.hasVideo(part.path))) clip.parts.push(part)
       else await rm(part.path, { force: true })
     } }
     this.recorder = recorder
     // A successful spawn alone does not mean there is a frame to save.
-    const ready = once(child.stdout, "data", { signal: AbortSignal.timeout(5000) }).catch(() => null)
-    if (!await Promise.race([ready, closed.then(() => null)])) {
+    const progress = once(child.stdout, "data", { signal: AbortSignal.timeout(5000) }).catch(() => null)
+    ready = !!await Promise.race([progress, closed.then(() => null)])
+    if (!ready) {
       await this.pause()
       throw new Error("Could not start the screen recorder")
     }
@@ -118,7 +126,7 @@ export class Capture {
     })
   }
 
-  // Check for a video packet before keeping a clip interrupted by a write error.
+  // A failed start or write can leave a partial video or just a file header.
   private async hasVideo(path: string) {
     const probe = await run("ffprobe", [
       "-v", "error", "-select_streams", "v:0", "-read_intervals", "%+#1",

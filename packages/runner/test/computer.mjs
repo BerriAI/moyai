@@ -26,6 +26,27 @@ async function eventually(read, condition) {
   assert.fail("Desktop state did not converge")
 }
 
+it("publishes footage if the recorder exits before reporting readiness", async t => {
+  const display = await Display.start()
+  t.after(() => display.close())
+  // Record a short, real clip while suppressing the encoder's progress pipe.
+  await writeFile(join(display.dir, "ffmpeg"), '#!/bin/sh\nexec /usr/bin/ffmpeg -t 0.3 "$@" >/dev/null\n', { mode: 0o700 })
+  display.env.PATH = display.dir + ":" + display.env.PATH
+  const capture = new Capture(display, () => {})
+  await assert.rejects(capture.start("agent"), /record/i)
+  assert.equal(capture.recording, false)
+  const saved = await capture.files.list()
+  assert.equal(saved.length, 1)
+  assert.deepEqual(await readdir(join(display.dir, "captures")), [saved[0].id + ".mp4"])
+  assert.match(capture.recordingError, /partial/)
+
+  // A header without video should never become a second download.
+  await writeFile(join(display.dir, "ffmpeg"), '#!/bin/sh\nfor file do :; done\nprintf header > "$file"\n')
+  await assert.rejects(capture.start("agent"), /record/i)
+  assert.deepEqual(await capture.files.list(), saved)
+  assert.deepEqual(await readdir(join(display.dir, "captures")), [saved[0].id + ".mp4"])
+})
+
 it("keeps the original clips and removes unfinished output when joining fails", async t => {
   const display = await Display.start()
   t.after(() => display.close())
@@ -152,6 +173,28 @@ it("operates a shared browser and editor, pauses for handoff and discards a recy
       assert.equal(result.statusCode, 200)
       assert.ok(result.rawPayload.length > 1000)
       assert.equal(result.headers["content-type"], item.kind === "recording" ? "video/mp4" : "image/png")
+      if (item.kind !== "recording") continue
+      const bytes = result.rawPayload
+      const read = range => app.inject({ url: "/computer/media/" + item.id, headers: { ...headers, range } })
+      assert.equal(result.headers["accept-ranges"], "bytes")
+      const head = await app.inject({ method: "HEAD", url: "/computer/media/" + item.id, headers })
+      assert.equal(Number(head.headers["content-length"]), bytes.length)
+      assert.equal(head.rawPayload.length, 0)
+      for (const [range, start, end] of [
+        ["bytes=0-1", 0, 1],
+        ["bytes=100-", 100, bytes.length - 1],
+        ["bytes=-16", bytes.length - 16, bytes.length - 1],
+      ]) {
+        const part = await read(range)
+        assert.equal(part.statusCode, 206)
+        assert.equal(part.headers["content-range"], `bytes ${start}-${end}/${bytes.length}`)
+        assert.equal(Number(part.headers["content-length"]), end - start + 1)
+        assert.deepEqual(part.rawPayload, bytes.subarray(start, end + 1))
+      }
+      const pastEnd = await read(`bytes=${bytes.length}-`)
+      assert.equal(pastEnd.statusCode, 416)
+      assert.equal(pastEnd.headers["content-range"], `bytes */${bytes.length}`)
+      assert.equal((await read("bytes=0-1,8-9")).statusCode, 200)
     }
   })
 

@@ -46,10 +46,32 @@ export function registerComputer(app: FastifyInstance) {
       if (!command.success) return reply.code(400).send()
       return computer.action(command.data)
     })
-    routes.get<{ Params: { id: string } }>("/computer/media/:id", async (request, reply) => {
-      const file = await computer.readMedia(request.params.id)
-      if (!file) return reply.code(404).send()
-      return reply.type(file.type).send(file.stream)
+    routes.route<{ Params: { id: string } }>({
+      method: ["GET", "HEAD"], url: "/computer/media/:id",
+      async handler(request, reply) {
+        const file = await computer.readMedia(request.params.id)
+        if (!file) return reply.code(404).send()
+        // Browsers seek to the MP4 index before playback. Serve a single byte
+        // range from the already verified file descriptor, never a reopened path.
+        const { handle, size, type } = file
+        reply.type(type).header("accept-ranges", "bytes")
+        if (request.method === "HEAD") {
+          await handle.close()
+          return reply.header("content-length", size).send()
+        }
+        const range = /^bytes=(\d*)-(\d*)$/i.exec(request.headers.range ?? "")
+        if (range && (range[1] || range[2]) && !request.headers["if-range"]) {
+          const start = range[1] ? Number(range[1]) : Math.max(0, size - Number(range[2]))
+          const end = range[1] && range[2] ? Math.min(Number(range[2]), size - 1) : size - 1
+          if (start > end) {
+            await handle.close()
+            return reply.code(416).header("content-range", `bytes */${size}`).send()
+          }
+          reply.code(206).header("content-range", `bytes ${start}-${end}/${size}`)
+          return reply.header("content-length", end - start + 1).send(handle.createReadStream({ start, end }))
+        }
+        return reply.header("content-length", size).send(handle.createReadStream({ end: Math.max(0, size - 1) }))
+      },
     })
     routes.get("/computer/stream", { websocket: true }, (socket, request) => {
       const params = ComputerStreamSchema.safeParse(request.query)

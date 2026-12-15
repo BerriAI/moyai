@@ -48,7 +48,14 @@ it("authorizes the owner and origin on HTTP, media and live streams and fences s
   })
   runner.get("/computer", async () => ({ running: true }))
   runner.post("/computer", async () => ({ running: true }))
-  runner.get("/computer/media/:id", async (_req, reply) => reply.type("image/png").send(Buffer.from("example")))
+  runner.get("/computer/media/:id", async (req, reply) => {
+    if (req.headers.range === "bytes=1-3") {
+      return reply.code(206).type("video/mp4").header("accept-ranges", "bytes")
+        .header("content-range", "bytes 1-3/7").send(Buffer.from("xam"))
+    }
+    if (req.headers.range) return reply.code(416).header("content-range", "bytes */7").send()
+    return reply.type("image/png").send(Buffer.from("example"))
+  })
   runner.get("/computer/stream", { websocket: true }, socket => { socket.send("live") })
   const endpoint = await runner.listen({ host: "localhost", port: 0 })
   const origin = "https://moyai.example.test"
@@ -79,6 +86,21 @@ it("authorizes the owner and origin on HTTP, media and live streams and fences s
     assert.match(String(response.headers["cache-control"]), /no-store/)
     assert.ok(!response.body.includes(key!))
   }
+  const head = await app.inject({ method: "HEAD", url: media, headers: owner })
+  assert.equal(head.statusCode, 200)
+  assert.equal(head.headers["content-length"], "7")
+  assert.equal(head.rawPayload.length, 0)
+  const range = "bytes=1-3"
+  assert.equal((await app.inject({ url: media, headers: { ...other, range } })).statusCode, 404)
+  const part = await app.inject({ url: media, headers: { ...owner, range } })
+  assert.equal(part.statusCode, 206)
+  assert.equal(part.headers["accept-ranges"], "bytes")
+  assert.equal(part.headers["content-range"], "bytes 1-3/7")
+  assert.equal(part.headers["content-length"], "3")
+  assert.equal(part.body, "xam")
+  const invalid = await app.inject({ url: media, headers: { ...owner, range: "bytes=7-" } })
+  assert.equal(invalid.statusCode, 416)
+  assert.equal(invalid.headers["content-range"], "bytes */7")
   const command = { method: "POST" as const, url: path, payload: { action: "open" } }
   assert.equal((await app.inject({ ...command, headers: other })).statusCode, 404)
   assert.equal((await app.inject({ ...command, headers: { ...owner, origin: "https://other.example.test" } })).statusCode, 403)

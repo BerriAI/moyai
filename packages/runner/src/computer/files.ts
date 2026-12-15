@@ -63,6 +63,6 @@ export class CaptureFiles {
       await handle.close()
       return
     }
-    return { stream: handle.createReadStream(), type: file.item.kind === "screenshot" ? "image/png" : "video/mp4" }
+    return { handle, size: info.size, type: file.item.kind === "screenshot" ? "image/png" : "video/mp4" }
   }
 }
