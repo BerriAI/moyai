@@ -142,7 +142,7 @@ export interface Store {
   // User directory. Changes that would leave no active admin throw DirectoryConflict.
   // createFirstAdmin promotes an existing row with the same id, and returns null once an admin exists.
   getUser(id: string): Promise<DirectoryUser | null>
-  findPasswordUser(email: string): Promise<DirectoryUser | null>
+  findSignInAccount(email: string): Promise<DirectoryUser | null>
   listUsers(): Promise<DirectoryUser[]>
   ensureUser(user: DirectoryUser): Promise<DirectoryUser>
   createUser(user: DirectoryUser): Promise<DirectoryUser>
@@ -756,7 +756,7 @@ export class PostgresStore implements Store {
     return row ? mapUser(row) : null
   }
 
-  async findPasswordUser(email: string): Promise<DirectoryUser | null> {
+  async findSignInAccount(email: string): Promise<DirectoryUser | null> {
     const [row] = await this.db.select().from(usersTable)
       .where(and(sql`lower(${usersTable.email}) = ${email.toLowerCase()}`, isNotNull(usersTable.passwordHash)))
     return row ? mapUser(row) : null
@@ -1097,7 +1097,7 @@ export class MemoryStore implements Store {
     return user ? { ...user } : null
   }
 
-  async findPasswordUser(email: string): Promise<DirectoryUser | null> {
+  async findSignInAccount(email: string): Promise<DirectoryUser | null> {
     const user = [...this.users.values()].find(u => u.passwordHash && u.email.toLowerCase() === email.toLowerCase())
     return user ? { ...user } : null
   }

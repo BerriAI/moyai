@@ -88,15 +88,15 @@ export class Accounts {
   }
 
   async signIn(email: string, password: string): Promise<DirectoryUser> {
-    const user = await this.store.findPasswordUser(email.trim())
+    const user = await this.store.findSignInAccount(email.trim())
     const valid = await verifyPassword(password, user?.passwordHash ?? await this.decoy)
     if (!user || !valid) throw new AccountError("Incorrect email or password.", 401)
     if (user.disabled) throw new AccountError("Your Moyai account is disabled. Ask an admin to restore access.", 403)
     return (await this.store.updateUser(user.id, { lastSignInAt: new Date().toISOString() })) ?? user
   }
 
-  issue(user: DirectoryUser): string {
-    const session: AccountSession = { userId: user.id, epoch: user.sessionEpoch, expires: Date.now() + SESSION_SECONDS * 1000 }
+  issue(userId: string, epoch: number): string {
+    const session: AccountSession = { userId, epoch, expires: Date.now() + SESSION_SECONDS * 1000 }
     const payload = Buffer.from(JSON.stringify(session)).toString("base64url")
     return `${payload}.${this.sign(payload)}`
   }
@@ -170,7 +170,8 @@ export class Accounts {
     return publicUser(updated)
   }
 
-  async changePassword(id: string, currentPassword: string, password: string): Promise<DirectoryUser> {
+  /** Returns a new session token; other sessions of this account are signed out. */
+  async changePassword(id: string, currentPassword: string, password: string): Promise<string> {
     const current = await this.store.getUser(id)
     if (!current?.passwordHash) throw new AccountError("Your identity provider manages your password.", 400)
     if (!(await verifyPassword(currentPassword, current.passwordHash))) {
@@ -178,7 +179,7 @@ export class Accounts {
     }
     const updated = await this.store.updateUser(id, { passwordHash: await hashPassword(password), revokeSessions: true })
     if (!updated) throw new AccountError("User not found.", 404)
-    return updated
+    return this.issue(updated.id, updated.sessionEpoch)
   }
 
   async me(id: string): Promise<MoyaiUser | null> {

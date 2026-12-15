@@ -38,8 +38,8 @@ export function registerSettingsRoutes(app: FastifyInstance, config: AppConfig, 
 
     routes.post("/api/settings/password", async (request, reply) => {
       const { currentPassword, password } = PasswordChange.parse(request.body)
-      const user = await accounts.changePassword(getRequestUser(request, config)!.id, currentPassword, password)
-      reply.setCookie(accounts.cookie, accounts.issue(user), accounts.cookieOptions)
+      const session = await accounts.changePassword(getRequestUser(request, config)!.id, currentPassword, password)
+      reply.setCookie(accounts.cookie, session, accounts.cookieOptions)
       return { ok: true }
     })
 

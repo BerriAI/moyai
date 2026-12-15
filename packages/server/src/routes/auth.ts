@@ -75,7 +75,7 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { lo
       }
       const admin = await accounts.setup(Setup.parse(request.body))
       await endSsoSession(request, reply)
-      reply.setCookie(accounts.cookie, accounts.issue(admin), accounts.cookieOptions)
+      reply.setCookie(accounts.cookie, accounts.issue(admin.id, admin.sessionEpoch), accounts.cookieOptions)
       return { user: publicUser(admin) }
     })
 
@@ -84,7 +84,7 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { lo
         const { email, password } = SignIn.parse(request.body)
         const user = await accounts.signIn(email, password)
         await endSsoSession(request, reply)
-        reply.header("cache-control", "no-store").setCookie(accounts.cookie, accounts.issue(user), accounts.cookieOptions)
+        reply.header("cache-control", "no-store").setCookie(accounts.cookie, accounts.issue(user.id, user.sessionEpoch), accounts.cookieOptions)
         return { user: publicUser(user) }
       })
     }
