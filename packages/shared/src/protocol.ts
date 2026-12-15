@@ -64,6 +64,7 @@ export const RunnerActivitySchema = z.object({
   writerEpoch: z.number().int().min(0),
   sessionId: z.string().nullable(),
   reason: z.string().optional(),
+  needsRestore: z.boolean().optional(),
 })
 export type RunnerActivity = z.infer<typeof RunnerActivitySchema>
 
