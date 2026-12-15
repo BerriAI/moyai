@@ -228,12 +228,26 @@ export class SessionOrchestrator {
 
   async failDisconnectedTurn(command: SessionCommand, workerId: string) {
     if (!this.durable || !await this.durable.hasCommand(command)) return
-    await this.durable.withSession(command.sessionId, async tx => {
+    const session = await this.durable.withSession(command.sessionId, async (tx, current) => {
       if (!await tx.ownsTurn(command.runId, workerId)) return
       const run = await tx.getRun(command.runId)
       if (!run || run.finishedAt || run.sessionId !== command.sessionId) return
       await this.finishRun(tx, run, "failed", unavailable)
+      return current
     })
+    if (session) await this.interruptRunner(session, command.runId)
+  }
+
+  private async interruptRunner(session: Session, runId: string): Promise<void> {
+    if (!session.sandboxId || !session.sandboxEndpoint) return
+    try {
+      const { endpoint, headers } = await this.runner(session)
+      await fetch(`${endpoint}/turns/${runId}/interrupt`, {
+        method: "POST", headers, redirect: "error", signal: AbortSignal.timeout(5_000),
+      })
+    } catch {
+      // Best-effort cleanup when abandoning a turn; runner may be unreachable.
+    }
   }
 
   private async runner(session: Session): Promise<RunnerEndpoint> {
@@ -355,6 +369,7 @@ export class SessionOrchestrator {
       const secrets: string[] = []
       let renewal: NodeJS.Timeout | undefined
       let submitted = recovery?.submitted ?? false
+      let boundSession: Session | undefined
       let response: Response | undefined
       const finish = async (status: "completed" | "interrupted" | "failed", text: string) => {
         await this.writeRun(run, recovery, async store => {
@@ -372,10 +387,11 @@ export class SessionOrchestrator {
         const { session, target, restoreUrl } = await this.bindWorkspace(
           current, blueprint, run, span.spanContext().traceId, recovery,
         )
+        boundSession = session
         const sandboxId = session.sandboxId!
         if (this.sandboxes.renew) {
           const renew = () => this.sandboxes.renew!(sandboxId, leaseSeconds(blueprint))
-          await renew()
+          await renew().catch(() => console.warn(`Could not renew sandbox ${sandboxId}. Retrying on next interval.`))
           renewal = setInterval(() => {
             void renew().catch(() => console.warn(`Could not renew sandbox ${sandboxId}. Retrying on next interval.`))
           }, 60_000)
@@ -389,7 +405,10 @@ export class SessionOrchestrator {
           const query = new URLSearchParams({ sessionId, epoch: String(run.writerEpoch), after: String(recovery.cursor) })
           response = await fetch(`${endpoint}/turns/${run.id}/events?${query}`, { headers, redirect: "error", signal })
           // The runner has discarded the requested cursor. Retrying cannot recover it.
-          if (response.status === 409) return await finish("failed", unavailable)
+          if (response.status === 409) {
+            await this.interruptRunner(session, run.id)
+            return await finish("failed", unavailable)
+          }
         } else {
           const body = await this.runnerRequest(session, run, blueprint, actor, traceparent, restoreUrl, secrets)
           if (recovery) {
@@ -441,6 +460,7 @@ export class SessionOrchestrator {
         if (error instanceof LostOwnership) return
         if (recovery?.signal.aborted) throw error
         if (recovery && submitted) throw new RunnerDisconnected(recovery.workerId)
+        if (submitted && boundSession) await this.interruptRunner(boundSession, run.id)
         await finish("failed", redactTokens(error instanceof Error ? error.message : String(error), ...secrets))
       } finally {
         clearInterval(renewal)
@@ -467,18 +487,24 @@ export class SessionOrchestrator {
 
   async interruptSession(sessionId: string): Promise<boolean> {
     const session = await this.store.getSession(sessionId)
-    if (!session?.sandboxEndpoint) return false
+    if (!session) return false
     const runs = await this.store.listRuns(sessionId)
     const active = runs.find((r) => r.status === "running" || r.status === "waiting_approval")
+      ?? runs.find((r) => r.status === "queued")
     if (!active) return false
     if (this.durable) {
       return this.durable.withSession(sessionId, async tx => {
         const run = await tx.getRun(active.id)
         if (!run || run.finishedAt) return false
+        if (run.status === "queued") {
+          await this.finishRun(tx, run, "interrupted", "Run interrupted by user")
+          return true
+        }
         await tx.enqueue({ id: `interrupt-${run.id}`, kind: "interrupt", sessionId, runId: run.id }, session.userId, session.teamId)
         return true
       })
     }
+    if (!session.sandboxEndpoint) return false
     const { endpoint, headers } = await this.runner(session)
     const res = await fetch(`${endpoint}/turns/${active.id}/interrupt`, { method: "POST", headers, redirect: "error" })
     if (res.ok && (await res.json() as { ok: boolean }).ok) {
