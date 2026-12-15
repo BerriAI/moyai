@@ -284,6 +284,8 @@ export class WorkspaceMessages {
         if (!await dedupe()) return
         return "Send a text prompt to start a task."
       }
+      const seenKey = `${this.channel.id}:seen:${installation}:${message.id}`
+      if (await this.store.getGatewayGrant(seenKey)) return
       const session = await this.sessions.createSession({
         userId, teamId: teamId ?? undefined, title: `${this.channel.name} · ${prompt.slice(0, 48)}`, harnessId: preferredHarness(this.defaultModel),
         conversation: {
@@ -299,6 +301,7 @@ export class WorkspaceMessages {
         interactive: Boolean(this.login && direct && link.allowTools === true), loginRevision: revision,
       })
       if (deduplicated) return
+      await this.store.updateGatewayGrant(seenKey, async () => "1").catch(() => {})
       const channel = typeof message.metadata.channel === "string"
         ? message.metadata.channel
         : context.conversation.id
