@@ -1,67 +1,89 @@
-import type { FastifyInstance, FastifyRequest } from "fastify"
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify"
 import type { AppConfig } from "../config.js"
 import { getRequestUser } from "../auth/auth.js"
 import type { GitHubAccess } from "../github.js"
-
-function requestOrigin(request: FastifyRequest, config: AppConfig): string {
-  const host = request.headers["x-forwarded-host"] ?? request.headers.host
-  const proto = request.headers["x-forwarded-proto"] ?? (request.protocol || "http")
-  if (typeof host === "string" && host.trim()) {
-    const scheme = typeof proto === "string" ? proto.split(",")[0]!.trim() : "http"
-    return `${scheme}://${host.split(",")[0]!.trim()}`
-  }
-  if (config.publicUrl) {
-    try {
-      return new URL(config.publicUrl).origin
-    } catch {
-      // fall through
-    }
-  }
-  return `http://localhost:${config.port}`
-}
+import { canManageGitHub } from "../github-settings.js"
 
 export function registerGitHubRoutes(app: FastifyInstance, config: AppConfig, github: GitHubAccess): void {
-  app.get("/api/github/status", async (request, reply) => {
+  const cookie = "moyai_github_flow"
+  const options = {
+    httpOnly: true, secure: config.publicUrl.startsWith("https:"), sameSite: "lax" as const,
+    path: "/api/github/oauth/callback",
+  }
+  function authenticate(request: FastifyRequest, reply: FastifyReply, admin = false) {
+    reply.header("cache-control", "no-store")
     const user = getRequestUser(request, config)
-    if (!user) return reply.status(401).send({ error: "Not authenticated" })
-    return github.status(user.id)
+    if (!user) {
+      reply.status(401).send({ error: "Not authenticated" })
+      return null
+    }
+    if (admin && !canManageGitHub(config, user)) {
+      reply.status(403).send({ error: "Only a GitHub integration administrator can change these settings." })
+      return null
+    }
+    return user
+  }
+
+  app.get("/api/github/settings", async (request, reply) => {
+    if (!authenticate(request, reply, true)) return reply
+    return github.credentials.view()
+  })
+
+  app.put("/api/github/settings", async (request, reply) => {
+    const user = authenticate(request, reply, true)
+    if (!user) return reply
+    await github.configure(request.body, user.id, false)
+    return { ok: true }
+  })
+
+  app.post("/api/github/settings/test", async (request, reply) => {
+    const user = authenticate(request, reply, true)
+    if (!user) return reply
+    const result = await github.configure(request.body, user.id, true)
+    if ("flow" in result) {
+      reply.setCookie(cookie, result.flow, { ...options, maxAge: 600 })
+      return { url: result.url }
+    }
+    return result
+  })
+
+  app.get("/api/github/status", async (request, reply) => {
+    const user = authenticate(request, reply)
+    if (!user) return reply
+    return { ...await github.status(user.id), canConfigure: canManageGitHub(config, user) }
   })
 
   app.get("/api/github/repositories", async (request, reply) => {
-    const user = getRequestUser(request, config)
-    if (!user) return reply.status(401).send({ error: "Not authenticated" })
-    return {
-      organization: github.organizationForUser(user.id),
-      repositories: await github.listRepositories(user.id),
-    }
+    const user = authenticate(request, reply)
+    if (!user) return reply
+    return github.catalog(user.id)
   })
 
   app.get("/api/github/oauth/start", async (request, reply) => {
-    const user = getRequestUser(request, config)
-    if (!user) return reply.status(401).send({ error: "Not authenticated" })
-    if (!github.oauthConfigured) {
-      return reply.status(400).send({ error: "GitHub OAuth is not configured on this server." })
-    }
-    const url = github.authorizeUrl(user.id, requestOrigin(request, config))
+    const user = authenticate(request, reply)
+    if (!user) return reply
+    const { flow, url } = await github.oauth.begin(user.id)
+    reply.setCookie(cookie, flow, { ...options, maxAge: 600 })
     return reply.redirect(url)
   })
 
   app.get("/api/github/oauth/callback", async (request, reply) => {
-    const query = request.query as { code?: string; state?: string; error?: string; error_description?: string }
-    if (query.error) {
-      return reply.redirect(`/?github_error=${encodeURIComponent(query.error_description || query.error)}`)
+    const user = authenticate(request, reply)
+    if (!user) return reply
+    reply.clearCookie(cookie, options)
+    reply.header("referrer-policy", "no-referrer")
+    try {
+      const result = await github.oauth.finish(user.id, request.cookies[cookie], request.query, canManageGitHub(config, user))
+      return reply.redirect(`/?github=${result}`)
+    } catch {
+      return reply.redirect("/?github=failed")
     }
-    if (!query.code || !query.state) {
-      return reply.status(400).send({ error: "Missing OAuth code or state parameter." })
-    }
-    await github.handleOAuthCallback(query.code, query.state, requestOrigin(request, config))
-    return reply.redirect("/?github=connected")
   })
 
   app.post("/api/github/disconnect", async (request, reply) => {
-    const user = getRequestUser(request, config)
-    if (!user) return reply.status(401).send({ error: "Not authenticated" })
-    github.disconnect(user.id)
+    const user = authenticate(request, reply)
+    if (!user) return reply
+    await github.oauth.disconnect(user.id)
     return { ok: true }
   })
 }

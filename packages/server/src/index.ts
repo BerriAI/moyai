@@ -59,7 +59,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   const storage = deps.storage ?? createCheckpointStorage(config)
   const sandboxes = deps.sandboxes ?? createSandboxProvider(config)
   const gateway = new LiteLLMGateway(config, login)
-  const github = deps.github ?? new GitHubAccess(config)
+  const github = deps.github ?? new GitHubAccess(config, fetch, Date.now, store)
   const orchestrator = new SessionOrchestrator(config, store, sandboxes, storage, gateway, github)
   const scheduler = new AutomationScheduler(store, orchestrator)
 

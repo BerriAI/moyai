@@ -3,17 +3,20 @@ import { ArrowRight, Building2, CheckCircle2, ExternalLink, FolderGit2, GitBranc
 import { Button } from "@/components/ui/button"
 import { api, type GitHubRepository, type GitHubStatus } from "../v2-api"
 import { EmptyState, ErrorNotice, ManagementDialog, SearchField, errorMessage } from "./ManagementUI"
+import { GitHubSettingsDialog } from "./GitHubSettingsDialog"
 import "./github-access.css"
 
-const APP_DOCS = "https://docs.github.com/en/apps/using-github-apps/installing-a-github-app-from-a-third-party"
-
 export function GitHubAccess() {
+  const [result] = React.useState(() => new URLSearchParams(location.search).get("github"))
   const [status, setStatus] = React.useState<GitHubStatus | null>(null)
   const [repos, setRepos] = React.useState<GitHubRepository[]>([])
   const [loading, setLoading] = React.useState(true)
   const [error, setError] = React.useState("")
   const [open, setOpen] = React.useState(false)
-  const [guide, setGuide] = React.useState(false)
+  const [configure, setConfigure] = React.useState(false)
+  const [admin, setAdmin] = React.useState(false)
+  const [notice, setNotice] = React.useState(result === "tested" ? "GitHub verified the client. Return to the settings tab to save." : "")
+  const [failed, setFailed] = React.useState(result === "failed")
   const [search, setSearch] = React.useState("")
   const requestId = React.useRef(0)
   const refresh = React.useCallback(async () => {
@@ -23,50 +26,92 @@ export function GitHubAccess() {
       const next = await api.githubStatus()
       if (id !== requestId.current) return
       setStatus(next)
+      setAdmin(Boolean(next.canConfigure))
       if (next.installed && !next.suspended) {
         const result = await api.githubRepositories()
         if (id === requestId.current) setRepos(result.repositories)
       } else { setRepos([]) }
-    } catch (e) { if (id === requestId.current) { setError(errorMessage(e)); setRepos([]) } }
+    } catch (e) {
+      // Keep credential rotation available even if GitHub rejects the old key.
+      const canConfigure = await api.githubSettings().then(() => true, () => false)
+      if (id === requestId.current) {
+        setAdmin(canConfigure)
+        setError(errorMessage(e))
+        setRepos([])
+      }
+    }
     finally { if (id === requestId.current) setLoading(false) }
   }, [])
   React.useEffect(() => {
+    if (result) {
+      const url = new URL(location.href)
+      url.searchParams.delete("github")
+      history.replaceState(null, "", url)
+    }
     void refresh()
     const onFocus = () => void refresh()
     window.addEventListener("focus", onFocus)
     return () => { requestId.current++; window.removeEventListener("focus", onFocus) }
-  }, [refresh])
+  }, [refresh, result])
   const needsCodeAccess = status?.permissions?.contents === "none"
   const available = status?.installed && !status.suspended && !error && !needsCodeAccess
   const filtered = repos.filter((repo) => `${repo.fullName} ${repo.description}`.toLowerCase().includes(search.toLowerCase()))
+  const personal = status?.mode === "oauth"
   const manageLink = status?.manageUrl ?? status?.installUrl
-  return <section className="github-access" aria-label="GitHub repository access">
-    <div className="github-access-main"><span className="github-logo"><Github size={26} /></span><div className="github-access-copy">
-      <div className="github-access-title"><h2>GitHub repositories</h2>{available && <span className="github-access-status"><CheckCircle2 size={12} /> Connected</span>}</div>
-      <p>{available ? <>Your agents can discover and work across {status.organization}’s authorized repositories.</> : "An organization admin grants repository access once. Moyai finds the right repos for each task."}</p>
-      <div className="github-access-meta"><ShieldCheck size={13} />{loading ? "Checking repository access…" : error ? "Access could not be checked" : status?.suspended ? "Installation suspended in GitHub" : needsCodeAccess ? "Repository Contents permission required" : available ? `${repos.length} ${repos.length === 1 ? "repository" : "repositories"} available to every session` : status?.configured ? `Awaiting authorization${status.organization ? ` for ${status.organization}` : ""}` : "Organization admin setup required"}</div>
-    </div><div className="github-access-actions">
-      {error ? <Button variant="outline" disabled={loading} onClick={() => void refresh()}>Retry connection</Button> : available ? <Button variant="outline" onClick={() => setOpen(true)}>View repositories <ArrowRight size={14} /></Button> : !error && status?.configured && status.installUrl ? <Button asChild><a href={status.manageUrl ?? status.installUrl} {...((status.manageUrl ?? status.installUrl).startsWith("/") ? {} : { target: "_blank", rel: "noreferrer" })}>{status.installed ? "Manage access" : "Authorize GitHub"}{!(status.manageUrl ?? status.installUrl).startsWith("/") && <ExternalLink size={13} />}</a></Button> : <Button variant="outline" onClick={() => setGuide(true)}>Set up GitHub</Button>}
-      <Button variant="ghost" size="icon" aria-label="Refresh GitHub access" disabled={loading} onClick={() => void refresh()}><RefreshCw size={15} /></Button>
-    </div></div>
-    {error && <ErrorNotice>{error}</ErrorNotice>}
-    <div className="github-access-footnote"><FolderGit2 size={14} /><span>No repository selection needed when starting a session. Your agent discovers the relevant code from your request.</span>{available && manageLink && <a href={manageLink} target="_blank" rel="noreferrer">Manage access <ExternalLink size={12} /></a>}</div>
+  const count = `${repos.length} ${repos.length === 1 ? "repository" : "repositories"}`
+  let detail = "Ask an administrator to configure GitHub access."
+  if (admin) detail = "Choose how agents authenticate with GitHub."
+  if (personal) detail = status.installed ? `Connected as ${status.organization}` : "Connect your account to let agents use your GitHub permissions."
+  if (status?.mode === "app") detail = `Everyone shares the repositories approved by ${status.organization} in GitHub.`
+  let meta = status?.configured ? "Awaiting authorization" : "Setup required"
+  if (available) meta = `${count} available`
+  if (needsCodeAccess) meta = "Repository Contents permission required"
+  if (status?.suspended) meta = "Installation suspended in GitHub"
+  if (error) meta = "Access could not be checked"
+  if (loading) meta = "Checking repository access…"
 
-    <ManagementDialog wide open={open} onOpenChange={setOpen} title="Repositories available to Moyai" description={`Managed by your ${status?.organization ?? "GitHub"} organization admin. Every session can discover these repositories and clone the ones it needs.`}
+  async function disconnect() {
+    setLoading(true)
+    try {
+      await api.disconnectGitHub()
+      setNotice("")
+      await refresh()
+    } catch (e) { setError(errorMessage(e)); setLoading(false) }
+  }
+
+  return <section className="github-access" aria-label="GitHub repository access">
+    <div className="github-access-main">
+      <span className="github-logo"><Github size={26} /></span>
+      <div className="github-access-copy">
+        <div className="github-access-title"><h2>GitHub repositories</h2>{available && <span className="github-access-status"><CheckCircle2 size={12} /> Connected</span>}</div>
+        <p>{detail}</p>
+        <div className="github-access-meta"><ShieldCheck size={13} />{meta}</div>
+      </div>
+      <div className="github-access-actions">
+        {available && <Button variant="outline" onClick={() => setOpen(true)}>View repositories <ArrowRight size={14} /></Button>}
+        {personal && status.installed && <Button variant="ghost" disabled={loading} onClick={() => void disconnect()}>Disconnect</Button>}
+        {personal && (!status.installed || error) && <Button asChild><a href="/api/github/oauth/start">Connect GitHub</a></Button>}
+        {!personal && manageLink && !available && <Button asChild><a href={manageLink} target="_blank" rel="noreferrer">{status?.installed ? "Manage access" : "Install GitHub App"}<ExternalLink size={13} /></a></Button>}
+        {admin && <Button variant={status?.configured ? "outline" : "default"} onClick={() => setConfigure(true)}>Configure GitHub</Button>}
+        <Button variant="ghost" size="icon" aria-label="Refresh GitHub access" disabled={loading} onClick={() => void refresh()}><RefreshCw size={15} /></Button>
+      </div>
+    </div>
+    {notice && <div className="github-access-footnote" role="status">{notice}</div>}
+    {failed && <ErrorNotice>GitHub authorization failed or was cancelled. Check the credentials and callback URL, then try again.</ErrorNotice>}
+    {error && <ErrorNotice>{error}</ErrorNotice>}
+    {configure && <GitHubSettingsDialog close={() => setConfigure(false)} saved={() => {
+      setConfigure(false)
+      setFailed(false)
+      setNotice("GitHub settings saved.")
+      void refresh()
+    }} />}
+    <ManagementDialog wide open={open} onOpenChange={setOpen} title="Repositories available to Moyai" description={personal ? `Repositories available through ${status.organization}’s GitHub account.` : `Repositories approved for everyone by ${status?.organization}.`}
       footer={<><span className="github-footer-count">{repos.length} authorized repositories</span>{manageLink && <Button variant="outline" asChild><a href={manageLink} target="_blank" rel="noreferrer">Manage access in GitHub <ExternalLink size={13} /></a></Button>}<Button onClick={() => { setOpen(false); void refresh() }}>Done</Button></>}>
       {status?.permissions && <p className="management-muted">Repository contents: {status.permissions.contents} · Pull requests: {status.permissions.pullRequests}</p>}
       <div className="github-repo-toolbar"><span><Building2 size={16} />{status?.organization}</span><SearchField value={search} onChange={setSearch} placeholder="Search repositories" /></div>
       {error && <ErrorNotice>{error}</ErrorNotice>}
       <div className="github-repo-list">{filtered.map((repo) => <div className="github-repo" key={repo.id}><FolderGit2 size={19} /><div><a href={repo.htmlUrl} target="_blank" rel="noreferrer">{repo.fullName}<ExternalLink size={11} /></a><p>{repo.description || "No description provided."}</p><span><GitBranch size={12} />{repo.defaultBranch}{repo.archived && " · Archived"}</span></div><span className="github-repo-visibility">{repo.private && <LockKeyhole size={11} />}{repo.private ? "Private" : "Public"}</span></div>)}</div>
-      {!filtered.length && <EmptyState icon={FolderGit2} title={search ? "No matching repositories" : "No repositories authorized yet"} description={search ? "Try a different repository name." : "Ask your organization admin to add repositories to the Moyai GitHub App installation, then refresh."} />}
-    </ManagementDialog>
-    <ManagementDialog open={guide} onOpenChange={setGuide} title="Connect your GitHub organization" description="One admin setup gives your team access to the right code." footer={<><Button variant="outline" asChild><a href={APP_DOCS} target="_blank" rel="noreferrer">GitHub installation guide <ExternalLink size={13} /></a></Button><Button onClick={() => { setGuide(false); void refresh() }}>Check connection</Button></>}>
-      <ol className="integration-steps">
-        <li><h3>Configure the Moyai GitHub App</h3><p>Your deployment administrator connects a GitHub App to this Moyai workspace and identifies your GitHub organization.</p></li>
-        <li><h3>Authorize your repositories</h3><p>An organization admin installs the app in GitHub and chooses all repositories or a selected set. Changes to that selection stay under your admin’s control.</p></li>
-        <li><h3>Start working</h3><p>Describe the task in a new session. Moyai discovers the authorized repositories and works in the ones relevant to your request.</p></li>
-      </ol>
-      {!status?.configured && <details className="management-details"><summary>Deployment administrator details</summary><p className="management-muted">Configure <code>GITHUB_ORGANIZATION</code>, <code>GITHUB_APP_ID</code>, <code>GITHUB_APP_SLUG</code>, and <code>GITHUB_APP_PRIVATE_KEY</code> on the server. The private key belongs in your deployment’s secret store. Then authorize the app in GitHub.</p></details>}
+      {!filtered.length && <EmptyState icon={FolderGit2} title={search ? "No matching repositories" : "No repositories authorized yet"} description={search ? "Try a different repository name." : "Check the permissions granted in GitHub, then refresh."} />}
     </ManagementDialog>
   </section>
 }

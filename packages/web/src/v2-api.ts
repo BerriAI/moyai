@@ -7,6 +7,8 @@ import type {
   GatewayMcpServer,
   GitHubRepository,
   GitHubStatus,
+  GitHubSettings,
+  GitHubSettingsView,
   HarnessEntry,
   Run,
   Session,
@@ -60,7 +62,13 @@ export const api = {
   startGatewayLogin: () => req<{ url: string }>("/api/auth/litellm/start", { method: "POST" }),
   logout: () => req("/api/auth/logout", { method: "POST" }),
   githubStatus: () => req<GitHubStatus>("/api/github/status"),
-  githubRepositories: () => req<{ repositories: GitHubRepository[]; organization: string }>("/api/github/repositories"),
+  githubSettings: () => req<GitHubSettingsView>("/api/github/settings"),
+  saveGitHubSettings: (settings: GitHubSettings, revision: string) =>
+    req("/api/github/settings", { method: "PUT", body: JSON.stringify({ settings, revision }) }),
+  testGitHubSettings: (settings: GitHubSettings, revision: string) =>
+    req<{ url?: string; message?: string }>("/api/github/settings/test", { method: "POST", body: JSON.stringify({ settings, revision }) }),
+  disconnectGitHub: () => req("/api/github/disconnect", { method: "POST" }),
+  githubRepositories: () => req<{ repositories: GitHubRepository[]; organization: string | null }>("/api/github/repositories"),
   health: () => req<{ status: string; version: string; runtimeProfile: string }>("/api/health"),
   harnesses: () => req<{ harnesses: HarnessEntry[] }>("/api/harnesses"),
   blueprints: () => req<{ blueprints: Blueprint[] }>("/api/blueprints"),

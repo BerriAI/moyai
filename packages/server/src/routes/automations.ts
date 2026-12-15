@@ -6,7 +6,7 @@ import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { SignInRequired } from "../gateway/login.js"
-import { getRequestUser } from "../auth/auth.js"
+import { getRequestUser, usesVerifiedIdentity } from "../auth/auth.js"
 
 const EditableAutomationSchema = AutomationSchema.pick({
   name: true, botId: true, triggerType: true, cronExpression: true, webhookProvider: true,
@@ -122,7 +122,7 @@ export function registerAutomationRoutes(
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const all = await store.listAutomations()
-    const automations = config.authMode === "litellm" ? all.filter((auto) => auto.ownerId === user.id) : all
+    const automations = usesVerifiedIdentity(config) ? all.filter((auto) => auto.ownerId === user.id) : all
     return {
       automations,
       schedulerTimezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
@@ -169,7 +169,7 @@ export function registerAutomationRoutes(
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const { id } = request.params as { id: string }
     const current = await store.getAutomation(id)
-    if (!current || (config.authMode === "litellm" && current.ownerId !== user.id)) return reply.status(404).send({ error: "Automation not found" })
+    if (!current || (usesVerifiedIdentity(config) && current.ownerId !== user.id)) return reply.status(404).send({ error: "Automation not found" })
     const parsed = EditableAutomationSchema.safeParse(request.body ?? {})
     if (!parsed.success) return reply.status(400).send({ error: "Check the automation name, instructions, and trigger settings." })
     const auto = { ...current, ...parsed.data, updatedAt: new Date().toISOString() }
@@ -188,7 +188,7 @@ export function registerAutomationRoutes(
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const { id } = request.params as { id: string }
     const auto = await store.getAutomation(id)
-    if (!auto || (config.authMode === "litellm" && auto.ownerId !== user.id)) return reply.status(404).send({ error: "Automation not found" })
+    if (!auto || (usesVerifiedIdentity(config) && auto.ownerId !== user.id)) return reply.status(404).send({ error: "Automation not found" })
     if (auto.botId && !(await store.getBot(auto.botId))?.enabled) {
       return reply.status(400).send({ error: "The selected bot is unavailable. Edit this automation to choose another bot." })
     }
@@ -200,7 +200,7 @@ export function registerAutomationRoutes(
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const { id } = request.params as { id: string }
-    if (config.authMode === "litellm" && (await store.getAutomation(id))?.ownerId !== user.id) {
+    if (usesVerifiedIdentity(config) && (await store.getAutomation(id))?.ownerId !== user.id) {
       return reply.status(404).send({ error: "Automation not found" })
     }
     const ok = await store.deleteAutomation(id)

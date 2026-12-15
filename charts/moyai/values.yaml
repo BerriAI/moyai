@@ -57,8 +57,14 @@ gateway:
   # Existing Kubernetes Secret with key LITELLM_API_KEY
   existingSecret: ""
 
-# One organization authorizes repositories through this GitHub App.
+# Optional GitHub configuration for environment-managed deployments.
 github:
+  # Empty lets administrators manage the integration in Moyai. Pin to oauth, app or disabled to lock it.
+  authMode: ""
+  # Comma-separated verified emails in proxy mode. LiteLLM mode uses the proxy_admin role.
+  adminEmails: ""
+  # Optional Secret with GITHUB_OAUTH_CLIENT_ID and GITHUB_OAUTH_CLIENT_SECRET for an OAuth App.
+  oauthExistingSecret: ""
   organization: ""
   appId: ""
   appSlug: ""
@@ -82,8 +88,8 @@ storage:
 auth:
   # For litellm, set gateway.apiBase, publicUrl and sessionSecretExistingSecret.
   # Connect publicUrl in the gateway dashboard.
-  # GitHub organization access requires proxy mode, an organization-restricted access proxy,
-  # and publicUrl set to the external browser URL.
+  # For GitHub setup with proxy authentication, set github.adminEmails,
+  # sessionSecretExistingSecret and the external publicUrl.
   mode: dev
   proxy:
     existingSecret: ""

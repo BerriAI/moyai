@@ -90,6 +90,6 @@ In Helm, set `auth.mode` to `litellm` and `gateway.apiBase` to the gateway URL. 
 
 Moyai uses authorization code with S256 PKCE and signs hosted requests with a per-login DPoP key. Runners receive a credential for the active run and selected model, valid for up to one hour. Each team has separate Moyai sessions and automations. Signing out ends the grant immediately in Moyai and requests revocation in LiteLLM. Sign in again after seven days or when LiteLLM rejects renewal. HTTP loopback callbacks are for local development and can receive LiteLLM's CLI bearer grant.
 
-## GitHub organization access
+## GitHub access
 
-An organization owner can grant Moyai access to selected GitHub repositories through a GitHub App. Agents discover the approved repositories automatically. See [GitHub organization setup](docs/github-access.md) for permissions, deployment configuration, and verification.
+In **Integrations → Configure GitHub**, administrators can choose per-user OAuth or a shared GitHub App installation. See [GitHub setup](docs/github-access.md) for registration, deployment overrides and verification.

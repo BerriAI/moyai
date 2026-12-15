@@ -17,6 +17,7 @@ import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { moyaiMetrics, withSpan } from "../telemetry.js"
 import type { SandboxProvider } from "./opensandbox.js"
 import type { CheckpointStorage } from "./storage.js"
+import { usesVerifiedIdentity } from "../auth/auth.js"
 import { GitHubAccess } from "../github.js"
 
 export class SessionOrchestrator {
@@ -33,7 +34,7 @@ export class SessionOrchestrator {
     private readonly sandboxes: SandboxProvider,
     private readonly storage: CheckpointStorage,
     private readonly gateway: LiteLLMGateway,
-    private readonly github: GitHubAccess = new GitHubAccess(config),
+    private readonly github: GitHubAccess = new GitHubAccess(config, fetch, Date.now, store),
   ) {
     for (const blueprint of DEFAULT_BLUEPRINTS) {
       const resources = config.blueprintResources?.[blueprint.id]
@@ -204,7 +205,7 @@ export class SessionOrchestrator {
           let session = await this.store.getSession(sessionId)
           if (!session) throw new Error(`Session ${sessionId} not found`)
 
-          if (this.gateway.login && session.userId !== userId) throw new Error("Session owner mismatch")
+          if (usesVerifiedIdentity(this.config) && session.userId !== userId) throw new Error("Session owner mismatch")
           const access = await this.gateway.runnerAccess(userId, run.id, traceparent)
           if (this.gateway.login) relayToken = access.gatewayApiKey
           const harness = this.getHarness(session.harnessId)
@@ -291,6 +292,7 @@ export class SessionOrchestrator {
               gatewayApiKey: access.gatewayApiKey,
               attribution,
               restoreUrl,
+              githubMcp: repositories.githubMcp,
               workspaceFiles: { ...handoff.workspaceFiles, ...repositories.workspaceFiles },
               env: {
                 ...blueprint.env,

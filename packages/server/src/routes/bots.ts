@@ -5,7 +5,7 @@ import { z } from "zod"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
-import { getRequestUser } from "../auth/auth.js"
+import { getRequestUser, usesVerifiedIdentity } from "../auth/auth.js"
 
 const BotUpdateSchema = BotSchema.pick({
   name: true,
@@ -68,7 +68,7 @@ export function registerBotRoutes(
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const { id } = request.params as { id: string }
     const existing = await store.getBot(id)
-    if (!existing || (config.authMode === "litellm" && existing.ownerId !== user.id)) return reply.status(404).send({ error: "Bot not found" })
+    if (!existing || (usesVerifiedIdentity(config) && existing.ownerId !== user.id)) return reply.status(404).send({ error: "Bot not found" })
     const parsed = BotUpdateSchema.safeParse(request.body ?? {})
     if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues[0]?.message ?? "Invalid bot settings." })
     const bot = BotSchema.parse({ ...existing, ...parsed.data, updatedAt: new Date().toISOString() })
@@ -110,7 +110,7 @@ export function registerBotRoutes(
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const { id } = request.params as { id: string }
-    if (config.authMode === "litellm" && (await store.getBot(id))?.ownerId !== user.id) {
+    if (usesVerifiedIdentity(config) && (await store.getBot(id))?.ownerId !== user.id) {
       return reply.status(404).send({ error: "Bot not found" })
     }
     const ok = await store.deleteBot(id)

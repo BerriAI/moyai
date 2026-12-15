@@ -100,6 +100,26 @@ spec:
                   name: {{ .Values.gateway.existingSecret }}
                   key: LITELLM_API_KEY
             {{- end }}
+            {{- with .Values.github.authMode }}
+            - name: MOYAI_GITHUB_AUTH_MODE
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.github.adminEmails }}
+            - name: MOYAI_GITHUB_ADMIN_EMAILS
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.github.oauthExistingSecret }}
+            - name: GITHUB_OAUTH_CLIENT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . | quote }}
+                  key: GITHUB_OAUTH_CLIENT_ID
+            - name: GITHUB_OAUTH_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . | quote }}
+                  key: GITHUB_OAUTH_CLIENT_SECRET
+            {{- end }}
             {{- if .Values.github.organization }}
             - name: GITHUB_ORGANIZATION
               value: {{ .Values.github.organization | quote }}

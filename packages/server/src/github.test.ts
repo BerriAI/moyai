@@ -169,3 +169,133 @@ describe("organization GitHub App access", () => {
     assert.equal((await store.listRuns(session.id))[0]?.prompt, "Review checkout behavior")
   })
 })
+
+describe("admin-managed GitHub authentication", () => {
+  const deployment = loadConfig({
+    MOYAI_AUTH_MODE: "proxy", MOYAI_SESSION_SECRET: "test-only-session-secret-at-least-32-characters",
+    MOYAI_AUTH_PROXY_SECRET: "test-only-proxy-secret-at-least-32-characters", MOYAI_GITHUB_ADMIN_EMAILS: "admin@example.org",
+    MOYAI_PUBLIC_URL: "https://moyai.example.org",
+  })
+  const settings = { mode: "oauth", clientType: "oauth_app", clientId: "test-client", clientSecret: "test-secret", githubMcp: true } as const
+
+  it("limits configuration to verified admins, masks secrets and rejects stale edits", async t => {
+    const { createServer } = await import("./index.js")
+    const server = await createServer({ config: deployment })
+    t.after(() => server.close())
+    const headers = { "x-moyai-auth-secret": deployment.authProxySecret!, "x-moyai-user-email": "admin@example.org" }
+    const member = { ...headers, "x-moyai-user-email": "member@example.org", "x-moyai-user-role": "admin" }
+    const url = "/api/github/settings"
+    const { app } = server
+    const { revision } = (await app.inject({ url, headers })).json()
+    const payload = { settings, revision }
+    assert.equal((await app.inject({ url, headers: member })).statusCode, 403)
+    assert.equal((await app.inject({ url, method: "PUT", headers: member, payload })).statusCode, 403)
+    assert.equal((await app.inject({ url: `${url}/test`, method: "POST", headers: member, payload })).statusCode, 403)
+    const writes = await Promise.all([1, 2].map(() => app.inject({ url, method: "PUT", headers, payload })))
+    assert.deepEqual(writes.map(r => r.statusCode).sort(), [200, 409])
+    const saved = await app.inject({ url, headers })
+    assert.equal(saved.json().settings.clientSecret, "")
+    assert.ok(!saved.body.includes(settings.clientSecret))
+    assert.ok(!(await server.store.getGatewayGrant("github:settings"))!.includes(settings.clientId))
+    const start = await app.inject({ url: "/api/github/oauth/start", headers: { ...member, "x-forwarded-host": "other.example.org" } })
+    const params = new URL(start.headers.location!).searchParams
+    assert.equal(params.get("redirect_uri"), "https://moyai.example.org/api/github/oauth/callback")
+    assert.equal(params.get("scope"), "repo read:org")
+    assert.equal(params.get("code_challenge_method"), "S256")
+    assert.ok(start.cookies[0]?.httpOnly && start.cookies[0].secure)
+  })
+
+  it("checks a shared installation before activation and drops shared access immediately on a mode switch", async () => {
+    const github = new GitHubAccess(deployment, async input => {
+      const path = new URL(String(input)).pathname
+      if (path === "/app") return json({ id: 42, slug: "example-app" })
+      if (path === "/orgs/Example/installation") return json(installation)
+      if (path === "/app/installations/17/access_tokens") return json({ token: "shared", expires_at: new Date(now + 3600000).toISOString() })
+      if (path === "/installation/repositories") return json({ repositories: [repository(1)] })
+      throw new Error("Unexpected GitHub request")
+    }, () => now)
+    const { revision } = await github.credentials.view()
+    const app = { mode: "app", appId: "42", appSlug: "example-app", organization: "Example", privateKey }
+    await github.configure({ revision, settings: app }, "admin", true)
+    assert.equal((await github.status()).configured, false)
+    await assert.rejects(github.configure({ revision, settings: { ...app, appSlug: "other" } }, "admin", false), /slug/)
+    await github.configure({ revision, settings: app }, "admin", false)
+    const view = await github.credentials.view()
+    assert.ok(!JSON.stringify(view).includes("PRIVATE KEY"))
+    assert.equal((await github.workspaceContext("bob")).env.GH_TOKEN, "shared")
+    await github.configure({ revision: view.revision, settings }, "admin", false)
+    assert.equal((await github.workspaceContext("bob")).env.GH_TOKEN, "")
+  })
+
+  it("uses only the user's grant when both credential sets exist and invalidates old OAuth flows on changes", async () => {
+    const store = new MemoryStore()
+    const both = { ...config, ...deployment, githubOAuthClientId: settings.clientId, githubOAuthClientSecret: settings.clientSecret }
+    const fetcher: typeof fetch = async (input, init) => {
+      const url = new URL(String(input))
+      if (url.pathname === "/login/oauth/access_token") return json({ access_token: "test-personal-token" })
+      assert.equal(new Headers(init?.headers).get("authorization"), "Bearer test-personal-token")
+      if (url.pathname === "/user") return json({ login: "alice" })
+      if (url.pathname === "/user/repos") return json([repository(1)])
+      throw new Error("Unexpected request for shared credentials")
+    }
+    const first = new GitHubAccess(both, fetcher, Date.now, store)
+    const second = new GitHubAccess(both, fetcher, Date.now, store)
+    assert.equal((await first.status("alice")).mode, "oauth")
+    assert.equal((await first.workspaceContext("alice")).env.GH_TOKEN, "")
+    const { flow, url } = await first.oauth.begin("alice")
+    const query = { code: "valid", state: new URL(url).searchParams.get("state") }
+    await assert.rejects(second.oauth.finish("bob", flow, query, false), /expired/)
+    await second.oauth.finish("alice", flow, query, false)
+    assert.equal((await first.workspaceContext("alice")).env.GH_TOKEN, "test-personal-token")
+    assert.ok(!(await store.getGatewayGrant("github:user:alice"))!.includes("test-personal-token"))
+    assert.equal((await first.workspaceContext("bob")).env.GH_TOKEN, "")
+    const { revision } = await first.credentials.view()
+    await first.configure({ settings, revision }, "admin", false)
+    await assert.rejects(second.oauth.finish("alice", flow, query, false), /expired/)
+    assert.equal((await second.workspaceContext("alice")).env.GH_TOKEN, "")
+    const pinned = new GitHubAccess({ ...both, githubAuthMode: "disabled" }, fetcher, Date.now, store)
+    assert.equal((await pinned.status()).configured, false)
+    await assert.rejects(pinned.configure({ settings, revision }, "admin", false), /managed by the deployment/)
+  })
+
+  it("refreshes once across replicas, lists GitHub App user installations and clears revoked grants", async () => {
+    const store = new MemoryStore()
+    let time = now
+    let renewals = 0
+    let revoked = false
+    const fetcher: typeof fetch = async (input, init) => {
+      const path = new URL(String(input)).pathname
+      if (path === "/login/oauth/access_token") {
+        if (JSON.parse(String(init?.body)).grant_type === "refresh_token") renewals++
+        return json({ access_token: `personal-${renewals}`, refresh_token: `refresh-${renewals}`, expires_in: 3600 })
+      }
+      if (path === "/user") return json({ login: "alice" })
+      if (revoked) return json({}, 401)
+      if (path === "/user/installations") return json({ installations: [{ id: 17 }] })
+      if (path === "/user/installations/17/repositories") return json({ repositories: [repository(1)] })
+      throw new Error("Unexpected GitHub request")
+    }
+    const first = new GitHubAccess(deployment, fetcher, () => time, store)
+    const second = new GitHubAccess(deployment, fetcher, () => time, store)
+    const { revision } = await first.credentials.view()
+    const client = { ...settings, clientType: "github_app" } as const
+    await first.configure({ settings: client, revision }, "admin", false)
+    const test = await first.oauth.begin("alice", client)
+    await first.oauth.finish("alice", test.flow, { code: "test", state: new URL(test.url).searchParams.get("state") }, true)
+    assert.equal((await second.status("alice")).installed, false)
+    const { flow, url } = await first.oauth.begin("alice")
+    assert.equal(new URL(url).searchParams.has("scope"), false)
+    await second.oauth.finish("alice", flow, { code: "valid", state: new URL(url).searchParams.get("state") }, false)
+    time += 3600_000
+    const turns = await Promise.all([first.workspaceContext("alice"), second.workspaceContext("alice")])
+    assert.equal(renewals, 1)
+    for (const turn of turns) {
+      assert.equal(turn.env.GH_TOKEN, "personal-1")
+      assert.equal(turn.githubMcp, true)
+      assert.equal(JSON.parse(turn.workspaceFiles[".moyai/repositories.json"]!).repositories.length, 1)
+    }
+    revoked = true
+    await assert.rejects(first.catalog("alice"), /Reconnect GitHub/)
+    assert.equal((await second.workspaceContext("alice")).env.GH_TOKEN, "")
+  })
+})

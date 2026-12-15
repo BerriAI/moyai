@@ -54,11 +54,18 @@ const finish = (id) => {
 }
 createInterface({ input: process.stdin }).on("line", (line) => {
   const request = JSON.parse(line)
+  if (request.method === "session/new" || request.method === "session/load") {
+    const [github] = request.params.mcpServers
+    if (process.env.MOYAI_RUN_ID.startsWith("run-github")) {
+      if (github?.url !== "https://api.githubcopilot.com/mcp/" || github.type !== "http"
+        || github.headers[0].value !== "Bearer " + process.env.GITHUB_TOKEN) process.exit(1)
+    } else if (github) process.exit(1)
+  }
   if (request.id === "permission-probe" && request.result) {
     if (request.result.outcome.optionId !== "once-option") send({ jsonrpc: "2.0", id: promptRequestId, error: { message: "Permission was broader than one-time approval" } })
     else finish(promptRequestId)
   }
-  else if (request.method === "initialize") send({ jsonrpc: "2.0", id: request.id, result: { agentCapabilities: { loadSession: true }, authMethods: [{ id: "openai-api-key" }] } })
+  else if (request.method === "initialize") send({ jsonrpc: "2.0", id: request.id, result: { agentCapabilities: { loadSession: true, mcpCapabilities: { http: true } }, authMethods: [{ id: "openai-api-key" }] } })
   else if (request.method === "authenticate") {
     authenticated = request.params.methodId === "openai-api-key" && process.env.OPENAI_API_KEY === "test-gateway-key" && process.env.CODEX_API_KEY === process.env.OPENAI_API_KEY
     send({ jsonrpc: "2.0", id: request.id, result: {} })
@@ -97,11 +104,11 @@ createInterface({ input: process.stdin }).on("line", (line) => {
         env: { GITHUB_TOKEN: token, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" },
       })
       const events: RunnerStreamEvent[] = []
-      await new AcpBridge().runTurn(request, root, new AbortController().signal, (event) => events.push(event))
+      await new AcpBridge().runTurn({ ...request, githubMcp: true }, root, new AbortController().signal, (event) => events.push(event))
       assert.ok(events.some((event) => event.type === "complete" && event.text === "Git authentication is available."))
       assert.ok(!JSON.stringify(events).includes(token))
       const resumedEvents: RunnerStreamEvent[] = []
-      await new AcpBridge().runTurn({ ...request, runId: "run-github-resume", modelId: "resumed-model", nativeSessionId: "native-test", env: { ...request.env, GITHUB_TOKEN: `${token}-refreshed` } }, root, new AbortController().signal, (event) => resumedEvents.push(event))
+      await new AcpBridge().runTurn({ ...request, runId: "run-github-resume", githubMcp: true, modelId: "resumed-model", nativeSessionId: "native-test", env: { ...request.env, GITHUB_TOKEN: `${token}-refreshed` } }, root, new AbortController().signal, (event) => resumedEvents.push(event))
       assert.ok(resumedEvents.some((event) => event.type === "complete" && event.text === "Git authentication is available."))
       assert.ok(!resumedEvents.some((event) => event.type === "native_session"), "resuming loads the existing native session")
       assert.ok(!JSON.stringify(resumedEvents).includes(token))

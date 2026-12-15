@@ -1,16 +1,41 @@
-# GitHub organization access
+# GitHub access
 
-Moyai uses a GitHub App installed on one configured organization. An organization owner chooses the repositories the app may access. Moyai then shows that inventory in **Integrations → GitHub** and makes it available to agent sessions, bots, and automations. Agents choose the repositories relevant to a task; you do not need to paste repository URLs into every session.
+Open **Integrations → Configure GitHub** to set up GitHub after deployment. The settings apply to every team using this Moyai server. New setups default to **Per-user OAuth**.
 
-This is shared access for a trusted organization workspace. GitHub installation credentials carry the app's permissions, rather than each Moyai user's personal GitHub permissions. Everyone admitted to this Moyai deployment must be allowed to use its approved repositories. GitHub documents this distinction in [Choosing permissions for a GitHub App](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/choosing-permissions-for-a-github-app).
+## Administrator access and storage
 
-Bots and automations are shared workspace resources. Approved users can manage them; this deployment does not provide separate repository grants for individual users or teams.
+- With `MOYAI_AUTH_MODE=litellm`, LiteLLM proxy admins can configure GitHub.
+- With `MOYAI_AUTH_MODE=proxy`, list the verified admin email addresses in `MOYAI_GITHUB_ADMIN_EMAILS`, separated by commas. Helm uses `github.adminEmails`. The proxy must verify the email header as described below.
+- Set `MOYAI_PUBLIC_URL` to the browser origin and `MOYAI_SESSION_SECRET` to the same random secret of at least 32 characters on every replica. Set `DATABASE_URL` to shared PostgreSQL to persist encrypted settings and user tokens. In-memory storage lasts for one server process.
+
+Changes apply on the next agent turn. Saving a replacement configuration invalidates previous personal connections. **Disable** turns off GitHub for all users. Previously cloned files may still exist in retained workspaces and checkpoints.
+
+## Per-user OAuth
+
+1. Copy the displayed callback URL into your GitHub registration. It ends in `/api/github/oauth/callback`.
+2. Choose **OAuth App** for classic GitHub OAuth. Moyai requests `repo` and `read:org`, which can grant broad private repository access within the user's permissions and organization policies. Choose **GitHub App with user authorization** to limit access to the intersection of the user's permissions and the app's installations. The installation owner selects repositories on GitHub.
+3. Enter the client ID and client secret. **Test connection** opens GitHub in a new tab and verifies the returned user. Return to the original tab and choose **Save**.
+4. Each user chooses **Connect GitHub** and authorizes their account. **View repositories** shows the account's catalog. **Disconnect** removes their local grant. Users can also revoke access in GitHub.
+
+Git, `gh`, and repository discovery use the session owner's token. The optional hosted MCP setting also passes that token directly to GitHub's hosted MCP endpoint on `api.githubcopilot.com` for agents advertising HTTP MCP support. LiteLLM's MCP registry is managed independently. A disconnected user receives an empty repository catalog and empty GitHub credentials. Bots run with the caller's access and automations use their owner's access.
+
+## Deployment overrides
+
+With `MOYAI_GITHUB_AUTH_MODE` unset, saved settings take precedence over environment defaults. If both credential sets exist at startup, personal OAuth takes precedence. Pin `MOYAI_GITHUB_AUTH_MODE` (Helm `github.authMode`) to `oauth`, `app` or `disabled` for read-only configuration from the environment. Configure one registration for `oauth`.
+
+- Classic OAuth App uses `GITHUB_OAUTH_CLIENT_ID` and `GITHUB_OAUTH_CLIENT_SECRET` (Helm `github.oauthExistingSecret`).
+- GitHub App user authorization uses `GITHUB_USER_APP_CLIENT_ID` and `GITHUB_USER_APP_CLIENT_SECRET`.
+- Shared installation access uses the four app settings below.
+
+## Shared GitHub App
+
+Choose **Shared GitHub App** to use one organization's installation. Everyone admitted to this deployment gets the installation's permissions on its approved repositories. Use a workspace restricted to people authorized for all of that code.
 
 ## Before connecting
 
 You need:
 
-- An identity-aware proxy that admits only the intended organization's users. Configure the verified proxy authentication described below before adding repository credentials.
+- LiteLLM sign-in or an identity-aware proxy that admits only approved users.
 - A GitHub organization owner who can install and manage the app. GitHub also allows some repository administrators to install apps when organization policy and the requested permissions permit it; an organization owner is the simplest path for an organization-wide grant. See [GitHub's installation requirements](https://docs.github.com/en/apps/using-github-apps/installing-a-github-app-from-a-third-party#requirements-to-install-a-github-app).
 - A deployment administrator who can configure the Moyai server and store the app's private key as a secret.
 - A runner image with Git and the coding harness you use. Install the GitHub CLI (`gh`) in that image if agents will use CLI commands to inspect or open pull requests.
@@ -39,9 +64,11 @@ Moyai discovers installations through GitHub's API. This flow does not use an OA
 
 After creating the app, record its **App ID** and slug, then generate a private key. The slug is the name in `https://github.com/apps/YOUR-APP-SLUG`; it is not the App ID or OAuth Client ID.
 
-## Configure the server
+## Connect the shared installation
 
-Set these environment variables on the Moyai **server**, then restart it:
+Enter the organization, App ID, slug and PEM private key in **Configure GitHub**. Test the connection and save. If the app needs installation, choose **Install GitHub App** and select repositories in GitHub.
+
+For environment-managed access, set the following on the Moyai **server**.
 
 | Variable | Value |
 | --- | --- |
@@ -50,10 +77,10 @@ Set these environment variables on the Moyai **server**, then restart it:
 | `GITHUB_APP_SLUG` | App slug used in its GitHub URL. |
 | `GITHUB_APP_PRIVATE_KEY` | Complete RSA private key in PEM format. Multiline PEM and literal `\n` escapes are supported. |
 | `MOYAI_PUBLIC_URL` | External browser URL, such as `https://moyai.example.com`. Used for the allowed browser origin. |
-| `MOYAI_AUTH_MODE` | `proxy`. Required when GitHub access is configured. |
-| `MOYAI_AUTH_PROXY_SECRET` | A random shared secret of at least 32 characters, available only to the server and trusted proxy. |
+| `MOYAI_AUTH_MODE` | `proxy` or `litellm`. |
+| `MOYAI_AUTH_PROXY_SECRET` | In proxy mode, a random secret of at least 32 characters shared by the server and trusted proxy. |
 
-Store the private key in your deployment's secret manager. For Kubernetes, load the PEM from a Secret with `valueFrom.secretKeyRef`; do not commit it to a Helm values file or send it to the browser or runner. All four GitHub values must be present for GitHub setup to become available. The server refuses to start with GitHub credentials unless verified proxy authentication is configured. The server verifies that GitHub returns an installation for the configured app and organization.
+Store the private key in your deployment's secret manager. For Kubernetes, load the PEM from a Secret with `valueFrom.secretKeyRef`; do not commit it to a Helm values file or send it to the browser or runner. All four GitHub values must be present for GitHub setup to become available. Shared installations require verified authentication. The server verifies that GitHub returns an installation for the configured app and organization.
 
 For the Helm chart, reference existing Kubernetes Secrets in your deployment values:
 
@@ -81,7 +108,7 @@ GitHub installation tokens [expire after one hour](https://docs.github.com/en/ap
 ## Authorize repositories
 
 1. Open **Integrations → GitHub** in Moyai and choose the GitHub installation action.
-2. Sign in to GitHub as the organization owner and select the organization configured in `GITHUB_ORGANIZATION`.
+2. Sign in to GitHub as the organization owner and select the configured organization.
 3. Choose **All repositories** or **Only select repositories**, then review the app's requested permissions and install it. If GitHub shows **Request**, an organization owner still needs to approve access.
 4. Return to Moyai and refresh GitHub access. The approved repositories should appear in the list.
 
@@ -94,7 +121,7 @@ An installed app and a visible repository list confirm installation discovery an
 Use a small repository approved for testing:
 
 1. Ask Moyai to find the repository in its catalog, clone it, and summarize its README. This checks the server-to-runner handoff, network access, Git helper, and Contents permission.
-2. If write access is intended, explicitly ask for a small change on a new branch and a draft pull request. Inspect the resulting branch and pull request in GitHub. This checks write permissions and the actual harness tooling.
+2. If write access is intended, explicitly ask for a small change on a new branch and a pull request. Inspect the resulting branch and pull request in GitHub. This checks write permissions and the actual harness tooling.
 3. Run the same task after a new session or warm resume to check credential refresh.
 
 Do not paste tokens into prompts, commands, Git remote URLs, or repository files. A listing failure, clone failure, and push failure indicate different problems; use the actual failing operation to choose the next check.

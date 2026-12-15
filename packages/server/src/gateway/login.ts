@@ -1,8 +1,9 @@
 import {
-  createCipheriv, createDecipheriv, createHash, createPrivateKey, createPublicKey,
+  createHash, createPrivateKey, createPublicKey,
   generateKeyPairSync, hkdfSync, randomBytes, sign,
 } from "node:crypto"
 import { z } from "zod"
+import { EncryptedValues } from "../auth/encrypted-values.js"
 import type { AuthUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
@@ -69,7 +70,7 @@ export class GatewayLogin {
   readonly sessionCookie: string
   private readonly callback: string
   private readonly issuer: string
-  private readonly key: Buffer
+  private readonly values: EncryptedValues
   private readonly configured?: Registration
   private cached?: { registration: Registration; until: number }
 
@@ -90,28 +91,15 @@ export class GatewayLogin {
       this.configured = registration
     }
     this.issuer = issuer
-    this.key = Buffer.from(hkdfSync("sha256", config.sessionSecret, "moyai-gateway-v2", JSON.stringify([this.root, this.issuer, this.callback]), 32))
+    this.values = new EncryptedValues(Buffer.from(hkdfSync("sha256", config.sessionSecret, "moyai-gateway-v2", JSON.stringify([this.root, this.issuer, this.callback]), 32)))
   }
 
   seal(purpose: string, value: object): string {
-    const iv = randomBytes(12)
-    const cipher = createCipheriv("aes-256-gcm", this.key, iv)
-    cipher.setAAD(Buffer.from(purpose))
-    const ciphertext = Buffer.concat([cipher.update(JSON.stringify(value)), cipher.final()])
-    return Buffer.concat([iv, cipher.getAuthTag(), ciphertext]).toString("base64url")
+    return this.values.seal(purpose, value)
   }
 
   open<T>(purpose: string, sealed?: string | null): T | null {
-    if (!sealed) return null
-    try {
-      const data = Buffer.from(sealed, "base64url")
-      const decipher = createDecipheriv("aes-256-gcm", this.key, data.subarray(0, 12))
-      decipher.setAAD(Buffer.from(purpose))
-      decipher.setAuthTag(data.subarray(12, 28))
-      return JSON.parse(Buffer.concat([decipher.update(data.subarray(28)), decipher.final()]).toString()) as T
-    } catch {
-      return null
-    }
+    return this.values.open<T>(purpose, sealed)
   }
 
   private async registration(): Promise<Registration> {

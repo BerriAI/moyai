@@ -51,6 +51,10 @@ const ConfigSchema = z.object({
   defaultModel: z.string().default("gpt-6.2-sol"),
 
   // GitHub repository access (per-user OAuth App or single org GitHub App installation).
+  githubAuthMode: z.enum(["oauth", "app", "disabled"]).optional(),
+  githubAdminEmails: z.string().optional(),
+  githubOAuthClientId: z.string().optional(),
+  githubOAuthClientSecret: z.string().optional(),
   githubOrganization: z.string().optional(),
   githubAppId: z.string().optional(),
   githubAppSlug: z.string().optional(),
@@ -116,6 +120,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     litellmApiKey: env.LITELLM_API_KEY,
     anthropicApiKey: env.ANTHROPIC_API_KEY,
     defaultModel: env.MOYAI_DEFAULT_MODEL,
+    githubAuthMode: env.MOYAI_GITHUB_AUTH_MODE,
+    githubAdminEmails: env.MOYAI_GITHUB_ADMIN_EMAILS,
+    githubOAuthClientId: env.GITHUB_OAUTH_CLIENT_ID,
+    githubOAuthClientSecret: env.GITHUB_OAUTH_CLIENT_SECRET,
     githubOrganization: env.GITHUB_ORGANIZATION,
     githubAppId: env.GITHUB_APP_ID,
     githubAppSlug: env.GITHUB_APP_SLUG,

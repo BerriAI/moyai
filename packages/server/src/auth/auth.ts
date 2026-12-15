@@ -26,8 +26,12 @@ export function applicationOrigin(config: AppConfig): string {
   }
 }
 
+export function usesVerifiedIdentity(config: AppConfig) {
+  return config.authMode === "litellm" || config.authMode === "proxy"
+}
+
 export function registerProxyOriginProtection(app: FastifyInstance, config: AppConfig): void {
-  if (config.authMode !== "proxy" && config.authMode !== "litellm") return
+  if (!usesVerifiedIdentity(config)) return
   const allowedOrigin = applicationOrigin(config)
   app.addHook("onRequest", async (request, reply) => {
     const origin = request.headers.origin
@@ -39,7 +43,7 @@ export function registerProxyOriginProtection(app: FastifyInstance, config: AppC
 }
 
 export function registerProxyApiAuthentication(app: FastifyInstance, config: AppConfig, login?: GatewayLogin): void {
-  if (config.authMode !== "proxy" && config.authMode !== "litellm") return
+  if (!usesVerifiedIdentity(config)) return
   app.addHook("onRequest", async (request, reply) => {
     const path = request.routeOptions.url ?? request.url.split("?")[0]
     if (!path.startsWith("/api/")) return
@@ -57,12 +61,14 @@ export function registerProxyApiAuthentication(app: FastifyInstance, config: App
   })
 }
 
-/** Organization credentials require an identity-aware proxy, never the dev login. */
+/** Shared organization credentials require verified sign-in. */
 export function validateDeploymentAuth(config: AppConfig): void {
   const githubConfigured = [config.githubOrganization, config.githubAppId, config.githubAppSlug, config.githubAppPrivateKey]
     .every((value) => Boolean(value?.trim()))
-  if (githubConfigured && config.authMode !== "proxy") {
-    throw new Error("GitHub organization access requires MOYAI_AUTH_MODE=proxy and an organization-restricted identity proxy.")
+  const shared = config.githubAuthMode === "app" || (!config.githubAuthMode && githubConfigured
+    && !config.githubOAuthClientId && !config.githubUserAppClientId)
+  if (shared && !usesVerifiedIdentity(config)) {
+    throw new Error("GitHub organization access requires MOYAI_AUTH_MODE=proxy or authenticated LiteLLM sign-in.")
   }
   if (config.authMode === "proxy" && (!config.authProxySecret || config.authProxySecret.length < 32)) {
     throw new Error("Proxy authentication requires MOYAI_AUTH_PROXY_SECRET with at least 32 characters.")

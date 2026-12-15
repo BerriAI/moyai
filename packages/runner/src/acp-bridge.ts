@@ -281,7 +281,7 @@ export class AcpBridge {
         clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
         clientInfo: { name: "moyai-runner", version: "2.0.0" },
       })) as {
-        agentCapabilities?: { loadSession?: boolean; providers?: Record<string, unknown> }
+        agentCapabilities?: { loadSession?: boolean; providers?: Record<string, unknown>; mcpCapabilities?: { http?: boolean } }
         authMethods?: Array<{ id?: string }>
       }
 
@@ -315,6 +315,13 @@ export class AcpBridge {
         }
       }
 
+      const mcpServers = []
+      if (req.githubMcp && env.GH_TOKEN && initResult?.agentCapabilities?.mcpCapabilities?.http) {
+        mcpServers.push({
+          name: "github", type: "http", url: "https://api.githubcopilot.com/mcp/",
+          headers: [{ name: "Authorization", value: `Bearer ${env.GH_TOKEN}` }],
+        })
+      }
       const canLoad = Boolean(initResult?.agentCapabilities?.loadSession)
       let loaded = false
       if (req.nativeSessionId && canLoad) {
@@ -322,7 +329,7 @@ export class AcpBridge {
           await sendRpc(AGENT_METHODS.session_load, {
             sessionId: req.nativeSessionId,
             cwd: workspaceDir,
-            mcpServers: [],
+            mcpServers,
           })
           activeNativeSessionId = req.nativeSessionId
           loaded = true
@@ -333,7 +340,7 @@ export class AcpBridge {
       if (!loaded) {
         const created = (await sendRpc(AGENT_METHODS.session_new, {
           cwd: workspaceDir,
-          mcpServers: [],
+          mcpServers,
         })) as { sessionId: string }
         activeNativeSessionId = created.sessionId
         emit({ type: "native_session", nativeSessionId: activeNativeSessionId })
