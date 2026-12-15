@@ -46,6 +46,7 @@ npm run dev:web   # Vite dev server with /api proxy on http://127.0.0.1:5173
 
 For single-process development, `MOYAI_TEMPORAL_ENABLED=false npm run dev` runs turns in process and uses memory when `DATABASE_URL` is unset. In this mode a server restart can strand a turn.
 
+<<<<<<< HEAD
 ### Bot chats and automations
 
 Open **Bots → Chat** to resume your private conversation with a bot. Moyai keeps one chat per user and bot. The ACP harness owns the conversation and resumes its native session. Bot instructions apply on each turn.
@@ -72,46 +73,24 @@ Only matching sessions receive the configured endpoint. Use a separate bank per 
 
 An ACP adapter with HTTP MCP support exposes these tools to the agent. Memory is agent-driven. For example, add “Recall relevant decisions from Hindsight before starting work. Retain confirmed decisions and final outcomes. Omit secrets.” to the bot's instructions. Hindsight indexes retained content asynchronously.
 
-### Kubernetes with bundled Temporal
+### Kubernetes
 
-Helm installs Temporal by default. Before installing or upgrading, create the `moyai` Kubernetes namespace and provision the databases and Secrets below. PostgreSQL, Aurora and RDS can host all three databases on the same instance. Give each database owner permission to create and update tables.
-
-| Database | Kubernetes Secret in `moyai` | Setup |
-| --- | --- | --- |
-| Moyai application database | `moyai-db` with `DATABASE_URL` | Moyai creates its application tables on startup. |
-| `moyai_temporal` and `moyai_temporal_visibility` | `moyai-temporal-db` with `password` | The official Temporal chart initializes and updates both schemas before install and upgrade. |
-
-The bundled services use `postgresql:5432` and the `temporal` role by default. For RDS, copy [values-rds.yaml](charts/moyai/values-rds.yaml) to `values.yaml`. Replace both occurrences of `db.example.com` with your RDS hostname, set the role, and edit the placement fields for your cluster. Mount the RDS CA bundle by creating a `db-ca` ConfigMap with key `ca.crt` in the release namespace.
-
-The example uses YAML aliases to share `nodeSelector` and `podLabels` across Moyai, the Temporal services, setup Jobs and Helm test. Edit the anchors in that file to change placement everywhere. Helm resolves aliases before applying overrides, so a later top-level `--set nodeSelector.pool=...` affects only Moyai. For separate placement, use `temporal.server` for the services, `temporal.admintools.nodeSelector` and `temporal.schema.podLabels` for the Jobs, and `temporal.test` for the health test.
-
-```bash
-helm repo add temporal https://go.temporal.io/helm-charts
-helm dependency build charts/moyai
-helm upgrade --install moyai charts/moyai --namespace moyai -f values.yaml --wait --wait-for-jobs
-```
-
-Helm passes `temporal.server.config.persistence.datastores.{default,visibility}.sql` directly to the [official Temporal chart](https://github.com/temporalio/helm-charts). Both stores default to `createDatabase: false` and `manageSchema: true`. Set shared connection options under `&rds` in the example, or configure each store separately. Keep their database names distinct.
-
-`maxConns` and `maxIdleConns` both default to `10` per SQL pool. This limits connection spikes when Temporal starts. When sizing RDS, budget for pools across both stores, services and replicas, plus Moyai and the schema Job.
-
-Moyai uses the first namespace in `temporal.server.config.namespaces.namespace` (default `default`). The namespace Job runs alongside the services with `useHelmHooks: false` so Moyai can wait for the namespace during `helm --wait`. If you provision the namespace yourself, set `temporal.server.config.namespaces.create=false` and `temporal.namespace` to its name.
-
-### Kubernetes with an existing Temporal service
-
-Use the same Helm commands with these values and a pre-existing Temporal namespace. This deploys only Moyai and its worker. The external service operator manages Temporal schemas and placement.
+Moyai does not bundle PostgreSQL, OpenSandbox or Temporal in its Helm chart. Provision those services separately and pass their connection parameters in your Helm values.
 
 ```yaml
 database:
-  existingSecret: team-moyai-db # DATABASE_URL
+  existingSecret: moyai-db # DATABASE_URL
 temporal:
-  bundled: false
   address: temporal-frontend.platform.svc.cluster.local:7233
-  namespace: team
-  taskQueue: team-moyai-sessions
+  namespace: default
+  taskQueue: moyai-sessions
 ```
 
-When upgrading a release that already uses an external frontend, set `temporal.bundled=false` alongside the existing address. Switching a running release from bundled to external removes its bundled resources. Drain active work and plan the transfer of workflow state before switching.
+```bash
+helm upgrade --install moyai charts/moyai --namespace moyai --create-namespace -f values.yaml
+```
+
+When `temporal.address` is set, Moyai starts its Temporal worker alongside the API against that service and pre-existing namespace. Leave `temporal.address` empty for single-process development installs without Temporal.
 
 ### Size OpenSandbox workspaces
 
@@ -141,7 +120,7 @@ The chart's top-level `resources` sets the Moyai server size. If you use
 
 Deploy matching server and runner images. Each Moyai Pod runs the API and a Temporal worker together, sharing `nodeSelector` and `podLabels`. The worker uses plaintext gRPC, so use a trusted network. On upgrade, drain any turns started in process before switching all replicas together. Startup requires PostgreSQL and a reachable Temporal service.
 
-Helm defaults `temporal.enabled` to `true`, the database Secret to `<moyai fullname>-db`, and the queue to `<release namespace>-<moyai fullname>-sessions`. Use a dedicated queue for each deployment and share it across replicas. For a single-process development install, set `temporal.enabled=false` to skip the worker and the default Secret reference.
+When `temporal.address` is set in Helm, the task queue defaults to `<release namespace>-<moyai fullname>-sessions`. Use a dedicated queue for each deployment and share it across replicas. Leaving `temporal.address` empty disables the Temporal worker for single-process development installs.
 
 Outside Helm, `MOYAI_TEMPORAL_ADDRESS` defaults to `127.0.0.1:7233` and `MOYAI_TEMPORAL_TASK_QUEUE` to `moyai-sessions`. Both setups default `MOYAI_TEMPORAL_NAMESPACE` to `default`.
 

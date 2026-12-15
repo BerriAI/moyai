@@ -1,25 +1,6 @@
-{{- $temporal := .Values.temporal -}}
+{{- $temporal := .Values.temporal | default dict -}}
 {{- $address := $temporal.address | default "" | trim -}}
 {{- $namespace := $temporal.namespace | default "default" -}}
-{{- if .Subcharts.temporal -}}
-  {{- if or (not $temporal.enabled) $address -}}
-    {{- fail "Set temporal.bundled=false when disabling Temporal or supplying temporal.address" -}}
-  {{- end -}}
-  {{- if hasKey $temporal "sql" -}}
-    {{- fail "Move temporal.sql into temporal.server.config.persistence.datastores as shown in values-rds.yaml" -}}
-  {{- end -}}
-  {{- $address = include "temporal.frontendAddress" .Subcharts.temporal -}}
-  {{- $namespaces := $temporal.server.config.namespaces -}}
-  {{- if $namespaces.create -}}
-    {{- if $namespaces.useHelmHooks -}}
-      {{- fail "Set temporal.server.config.namespaces.useHelmHooks=false so the namespace exists before Moyai becomes ready" -}}
-    {{- end -}}
-    {{- $namespace = required "Set temporal.server.config.namespaces.namespace[0].name" (first $namespaces.namespace).name -}}
-    {{- if and $temporal.namespace (ne $temporal.namespace $namespace) -}}
-      {{- fail "Set the bundled namespace only at temporal.server.config.namespaces.namespace[0].name" -}}
-    {{- end -}}
-  {{- end -}}
-{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -50,16 +31,6 @@ spec:
         runAsGroup: 1000
         seccompProfile:
           type: RuntimeDefault
-      {{- with .Subcharts.temporal }}
-      initContainers:
-        - name: wait-for-temporal
-          image: "{{ .Values.admintools.image.repository }}:{{ .Values.admintools.image.tag }}"
-          imagePullPolicy: {{ .Values.admintools.image.pullPolicy }}
-          command: ["temporal", "operator", "namespace", "describe", "-n", {{ $namespace | quote }}]
-          env:
-            - name: TEMPORAL_ADDRESS
-              value: {{ $address | quote }}
-      {{- end }}
       containers:
         - name: moyai
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
@@ -89,15 +60,18 @@ spec:
             - name: LITELLM_API_BASE
               value: {{ .Values.gateway.apiBase | quote }}
             {{- end }}
+            {{- if $address }}
             - name: MOYAI_TEMPORAL_ENABLED
-              value: {{ $temporal.enabled | quote }}
-            {{- if $temporal.enabled }}
+              value: "true"
             - name: MOYAI_TEMPORAL_ADDRESS
-              value: {{ required "temporal.address is required when temporal.bundled=false" $address | quote }}
+              value: {{ $address | quote }}
             - name: MOYAI_TEMPORAL_NAMESPACE
               value: {{ $namespace | quote }}
             - name: MOYAI_TEMPORAL_TASK_QUEUE
               value: {{ $temporal.taskQueue | default (printf "%s-%s-sessions" .Release.Namespace (include "moyai.fullname" .)) | quote }}
+            {{- else }}
+            - name: MOYAI_TEMPORAL_ENABLED
+              value: "false"
             {{- end }}
             - name: MOYAI_DEFAULT_MODEL
               value: {{ .Values.gateway.defaultModel | quote }}
@@ -130,11 +104,11 @@ spec:
                   name: {{ .Values.opensandbox.apiKeyExistingSecret }}
                   key: OPENSANDBOX_API_KEY
             {{- end }}
-            {{- if or .Values.database.existingSecret (and $temporal.enabled (not .Values.database.url)) }}
+            {{- if .Values.database.existingSecret }}
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:
-                  name: {{ .Values.database.existingSecret | default (printf "%s-db" (include "moyai.fullname" .)) | quote }}
+                  name: {{ .Values.database.existingSecret | quote }}
                   key: {{ .Values.database.secretKey }}
             {{- else if .Values.database.url }}
             - name: DATABASE_URL

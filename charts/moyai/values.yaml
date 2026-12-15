@@ -1,6 +1,6 @@
 replicaCount: 1
 
-# Moyai pod placement. See values-rds.yaml to share it with Temporal in one file.
+# Moyai server pod placement and extra labels.
 nodeSelector: {}
 podLabels: {}
 
@@ -46,58 +46,21 @@ opensandbox:
 
 # External PostgreSQL / Aurora database (users bring their own DB)
 database:
-  # With Temporal enabled and no URL, defaults to <moyai fullname>-db (e.g. moyai-db).
+  # Existing Kubernetes Secret with key DATABASE_URL (recommended for production / Aurora)
   existingSecret: ""
   secretKey: "DATABASE_URL"
   # Non-secret URL override for local/dev only (leave empty when using existingSecret)
   url: ""
 
-# Set bundled: false and supply address to use an existing Temporal service.
-# Set enabled: false for single-process development without Temporal.
+# External Temporal service parameters (installed separately by the cluster operator)
 temporal:
-  enabled: true
-  # bundled: false
+  # Temporal frontend gRPC address, e.g. "temporal-frontend.temporal.svc.cluster.local:7233".
+  # Leave empty to run turns in-process without Temporal (single-process dev only).
   address: ""
-  # Existing namespace when connecting to a separately managed service.
-  # Bundled installs use the first namespace in server.config.namespaces.namespace.
-  namespace: ""
+  # Existing Temporal namespace to use when temporal.address is set.
+  namespace: "default"
   # Defaults to <release namespace>-<moyai fullname>-sessions. Replicas share this queue.
   taskQueue: ""
-
-  # Official Temporal chart values. Provision both databases and the password
-  # Secret before Helm runs the pre-install and pre-upgrade schema Job.
-  server:
-    config:
-      persistence:
-        datastores:
-          default:
-            sql: &postgres
-              pluginName: postgres12
-              databaseName: moyai_temporal
-              connectAddr: postgresql:5432
-              connectProtocol: tcp
-              user: temporal
-              existingSecret: moyai-temporal-db
-              secretKey: password
-              # Per SQL pool. Budget for all services and replicas on RDS.
-              maxConns: 10
-              maxIdleConns: 10
-              createDatabase: false
-              manageSchema: true
-          visibility:
-            sql:
-              <<: *postgres
-              databaseName: moyai_temporal_visibility
-      namespaces:
-        create: true
-        # A post-install hook would wait for Moyai, which needs the namespace to start.
-        useHelmHooks: false
-        namespace:
-          - name: default
-  web:
-    enabled: false
-  admintools:
-    enabled: false
 
 # LiteLLM AI Gateway
 gateway:
