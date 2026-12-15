@@ -17,11 +17,11 @@ jobs:
         with:
           node-version: 22
           cache: npm
+      - uses: azure/setup-helm@v4
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
       - run: npm run build
-      - uses: azure/setup-helm@v4
       - run: helm lint charts/moyai
       - name: Check Helm chart external Temporal and placement values
         run: |
