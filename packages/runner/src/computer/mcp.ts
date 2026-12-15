@@ -121,8 +121,13 @@ export function computerMcp(computer: Computer, signal: AbortSignal) {
   server.registerTool("request_handoff", {
     description: "Pause and let the user take control. Waits for explicit confirmation or cancellation. Inspect the screen again before continuing.",
     inputSchema: { reason: z.string().min(1).max(300).describe("Short instructions, no sensitive data"), signIn: z.boolean().default(false) },
-  }, async ({ reason, signIn }) => text(await computer.request(reason, signIn, signal)
-    ? "Control returned. Inspect the changed screen and verify the outcome before acting."
-    : "The user cancelled. Do not assume success or repeat the action."))
+  }, async ({ reason, signIn }) => {
+    if (!await computer.request(reason, signIn, signal)) {
+      return text("The user cancelled. Do not assume success or repeat the action.")
+    }
+    const button = signIn ? "I’m signed in" : "Done, continue"
+    return text(`The user explicitly confirmed this handoff by clicking “${button}” in Moyai. ` +
+      "No further chat confirmation is needed. Inspect the current screen now to verify the outcome before acting.")
+  })
   return server
 }

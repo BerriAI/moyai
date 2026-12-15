@@ -104,7 +104,7 @@ it("operates a shared browser and editor, pauses for handoff and discards a recy
     const answer = { action: "confirm", requestId: request.id, clientId }
     assert.equal((await command(answer)).statusCode, 200)
     assert.equal((await command(answer)).statusCode, 409)
-    assert.match((await handoff).content[0].text, /Control returned/)
+    assert.match((await handoff).content[0].text, /explicitly confirmed.*I’m signed in/)
     assert.equal((await call("browser", { action: "press", value: "Enter" })).isError, true)
     assert.equal(submissions, 0)
     const snapshot = await browser("snapshot")
@@ -127,6 +127,16 @@ it("operates a shared browser and editor, pauses for handoff and discards a recy
       assert.ok(result.rawPayload.length > 1000)
       assert.equal(result.headers["content-type"], item.kind === "recording" ? "video/mp4" : "image/png")
     }
+  })
+
+  await t.test("a regular handoff confirms continuation without claiming sign-in", async () => {
+    const handoff = call("request_handoff", { reason: "Review the order" })
+    const { request } = await eventually(state, s => s.request)
+    assert.equal(request.signIn, false)
+    const answer = await command({ action: "confirm", requestId: request.id, clientId })
+    assert.equal(answer.statusCode, 200)
+    assert.match((await handoff).content[0].text, /explicitly confirmed.*Done, continue/)
+    await browser("snapshot")
   })
 
   await t.test("OCU sees real editor input on the same desktop", async () => {
