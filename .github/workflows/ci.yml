@@ -17,11 +17,11 @@ jobs:
         with:
           node-version: 22
           cache: npm
-      - uses: azure/setup-helm@v4
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
       - run: npm run build
+      - uses: azure/setup-helm@v4
       - run: helm lint charts/moyai
       - name: Check Helm chart external Temporal and placement values
         run: |
@@ -42,3 +42,4 @@ jobs:
               and any($pods[] | .spec.containers[]?.env[]?; .name == "MOYAI_TEMPORAL_NAMESPACE" and .value == "team")
               and any($pods[] | .spec.containers[]?.env[]?; .name == "MOYAI_TEMPORAL_TASK_QUEUE" and .value == "default-demo-moyai-sessions")
             '
+      - run: node --test charts/moyai/chart.test.mjs
