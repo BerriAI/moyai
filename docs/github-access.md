@@ -15,7 +15,7 @@ Use the deployment's existing database, secure browser authentication, and publi
 
 In **Integrations → GitHub**, click **Connect your GitHub account** and authorize on GitHub. Back in Moyai, confirm your GitHub username and click **View repositories**. The list includes repositories both granted to the Moyai app in a connected organization and accessible to your GitHub user.
 
-Describe a repository task in a session; there is no repository picker required to start. A simple checkout and README summary verifies runner network access, Git authentication, and Contents permissions. A draft pull request from a test branch also verifies write permissions. Runners need network access to GitHub and Git installed; runners using GitHub CLI commands also need `gh`.
+Describe a repository task in a session; there is no repository picker required to start. A simple checkout and README summary verifies runner network access, Git authentication, and Contents permissions. A draft pull request from a test branch also verifies write permissions. The server and runner need network access to `api.github.com` and `github.com`. The Moyai image includes Git and the Claude Code and Codex harnesses. Install the GitHub CLI (`gh`) in a custom sandbox image if agents will use it to inspect or open pull requests.
 
 Select **Disconnect** to remove the GitHub account link from Moyai. To revoke authorization on GitHub as well, use your GitHub account's application settings. To change the organization's repository grant or uninstall the app, use **Manage access** or the organization's **Settings → GitHub Apps**. Removing a grant does not erase source already cloned into a sandbox or retained in a checkpoint.
 

@@ -31,8 +31,8 @@ opensandbox:
   protocol: http
   # Existing Kubernetes Secret with key OPENSANDBOX_API_KEY
   apiKeyExistingSecret: ""
-  # Sandbox image ref passed to OpenSandbox when creating/warming sandboxes
-  sandboxImage: "ghcr.io/berriai/moyai-runner:2.0.0"
+  # Optional sandbox image ref override; empty uses image.repository:image.tag.
+  sandboxImage: ""
   # Override CPU and/or memory for new OpenSandbox workspaces by blueprint ID.
   # Omitted fields inherit the built-in defaults. Static runner Pods are sized separately.
   blueprintResources: {}
