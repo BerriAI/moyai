@@ -10,23 +10,31 @@ interface RunAccess extends LoginRef {
   expires: number
 }
 
-// The runner speaks the providers' native API-key protocols. Only forward inference
-// requests for this live run, rebuilding gateway authentication and attribution here.
+// Rebuild gateway authentication and attribution for the live run. Neither
+// model adapters nor MCP clients choose the upstream URL or identity.
 export function registerGatewayRelay(app: FastifyInstance, login: GatewayLogin, store: Store, gateway: LiteLLMGateway) {
-  for (const path of ["/v1/models", "/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/messages/count_tokens"]) {
+  // Stream replies on the originating POST. A standalone notification stream
+  // could outlive the turn and its authorization.
+  app.get("/api/internal/gateway/mcp", async (_request, reply) =>
+    reply.code(405).header("allow", "POST, DELETE").send())
+
+  for (const path of ["/v1/models", "/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/messages/count_tokens", "/mcp"]) {
     const catalog = path === "/v1/models"
+    const mcp = path === "/mcp"
     app.route({
-      method: catalog ? "GET" : "POST",
+      method: mcp ? ["POST", "DELETE"] : catalog ? "GET" : "POST",
       url: `/api/internal/gateway${path}`,
       bodyLimit: 16 * 1024 * 1024,
       async handler(request, reply) {
         const authorization = request.headers.authorization
         const token = authorization?.startsWith("Bearer ") ? authorization.slice(7) : request.headers["x-api-key"]
-        const access = typeof token === "string" && login.open<RunAccess>("run", token)
+        const access = typeof token === "string" && login.open<RunAccess>(mcp ? "run-mcp" : "run", token)
         if (!access || access.expires <= Date.now()) return reply.code(401).send({ error: "Invalid run credential" })
         const run = await store.getRun(access.runId)
         const session = run && await store.getSession(run.sessionId)
-        if (!run || !session || run.status !== "running" || session.userId !== access.userId
+        // An adapter may close its own MCP session just after the turn completes.
+        const closing = mcp && request.method === "DELETE"
+        if (!run || !session || (run.status !== "running" && !closing) || session.userId !== access.userId
           || run.writerEpoch !== session.writerEpoch || run.sandboxId !== session.sandboxId) {
           return reply.code(403).send({ error: "This run is no longer active." })
         }
@@ -37,34 +45,58 @@ export function registerGatewayRelay(app: FastifyInstance, login: GatewayLogin, 
           reply.header("cache-control", "no-store")
           return { object: "list", data: selected.map(({ id, ownedBy }) => ({ id, object: "model", owned_by: ownedBy })) }
         }
-        if (!request.body || typeof request.body !== "object" || Array.isArray(request.body)) {
-          return reply.code(400).send({ error: "Expected a model request." })
-        }
-        // ACP adapters may substitute their built-in model for a custom LiteLLM alias.
-        // Only the model selected in Moyai may be charged to this run.
-        const body = { ...request.body, model: run.modelId }
-        const headers = new Headers({
-          "content-type": "application/json",
-          ...gateway.buildAttributionHeaders({
-            userId: session.userId, teamId: session.teamId, sessionId: session.id,
-            runId: run.id, harnessId: run.harnessId, traceparent: access.traceparent,
-          }),
-        })
-        for (const name of ["anthropic-version", "anthropic-beta", "openai-beta", "accept"]) {
+        const headers = new Headers(gateway.buildAttributionHeaders({
+          userId: session.userId, teamId: session.teamId, sessionId: session.id,
+          runId: run.id, harnessId: run.harnessId, traceparent: access.traceparent,
+        }))
+        const allowedHeaders = mcp
+          ? ["accept", "mcp-protocol-version", "mcp-method", "mcp-name"]
+          : ["anthropic-version", "anthropic-beta", "openai-beta", "accept"]
+        for (const name of allowedHeaders) {
           const value = request.headers[name]
           if (typeof value === "string") headers.set(name, value)
         }
-        const abort = new AbortController()
-        reply.raw.once("close", () => abort.abort())
-        const response = await login.request(access.userId, path, {
-          method: "POST", headers, body: JSON.stringify(body), signal: abort.signal,
-        }, access.revision)
-        if (!response.ok || !response.body) {
-          await response.body?.cancel()
-          return reply.code(response.ok ? 502 : response.status).send({ error: "LiteLLM could not complete this model request." })
+        // A stateful MCP session can only be reused by the run that initialized it.
+        const mcpSession = request.headers["mcp-session-id"]
+        const purpose = `mcp-session:${run.id}`
+        if (mcp && (closing || mcpSession !== undefined)) {
+          const id = typeof mcpSession === "string" && login.open<{ id: string }>(purpose, mcpSession)?.id
+          if (!id) return reply.code(404).send({ error: "Unknown MCP session." })
+          headers.set("mcp-session-id", id)
         }
+        let body: string | undefined
+        if (!closing) {
+          if (!request.body || typeof request.body !== "object" || Array.isArray(request.body)) {
+            return reply.code(400).send({ error: mcp ? "Expected an MCP request." : "Expected a model request." })
+          }
+          headers.set("content-type", "application/json")
+          // Pin inference to the selected model. MCP messages are JSON-RPC.
+          body = JSON.stringify(mcp ? request.body : { ...request.body, model: run.modelId })
+        }
+        // Some adapters disconnect immediately after sending DELETE. Give the
+        // gateway a bounded chance to release that session even on disconnect.
+        const abort = new AbortController()
+        if (!closing) reply.raw.once("close", () => abort.abort())
+        const response = await login.request(access.userId, path, {
+          method: request.method, headers, body, signal: closing ? AbortSignal.timeout(4000) : abort.signal,
+        }, access.revision)
+        if (!response.ok || (!mcp && !response.body)) {
+          await response.body?.cancel()
+          const kind = mcp ? "MCP" : "model"
+          return reply.code(response.ok ? 502 : response.status).send({ error: `LiteLLM could not complete this ${kind} request.` })
+        }
+        reply.header("cache-control", "no-store")
+        if (mcp) {
+          reply.code(response.status)
+          const id = response.headers.get("mcp-session-id")
+          if (id) {
+            const sameSession = id === headers.get("mcp-session-id")
+            reply.header("mcp-session-id", sameSession ? mcpSession : login.seal(purpose, { id }))
+          }
+        }
+        if (!response.body) return reply.send()
         const type = response.headers.get("content-type")?.startsWith("text/event-stream") ? "text/event-stream" : "application/json"
-        return reply.type(type).header("cache-control", "no-store").header("x-accel-buffering", "no")
+        return reply.type(type).header("x-accel-buffering", "no")
           .send(Readable.fromWeb(response.body))
       },
     })

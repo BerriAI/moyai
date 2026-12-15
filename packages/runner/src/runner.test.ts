@@ -3,11 +3,26 @@ import assert from "node:assert/strict"
 import { mkdtemp, writeFile, readFile, rm, access } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { gatewayMcpServers } from "./acp-bridge.js"
 import { ActivityTracker, StaleWriterError } from "./activity.js"
 import { createWorkspaceBundle, downloadBundle, extractWorkspaceBundle, uploadBundle } from "./workspace.js"
 import { createRunnerApp } from "./index.js"
 
 describe("@moyai/runner", () => {
+  it("offers the delegated relay only to HTTP-capable ACP adapters", () => {
+    const gatewayBaseUrl = "https://moyai.example.test/prefix/api/internal/gateway/v1/"
+    const request = { gatewayBaseUrl, gatewayMcpToken: "mcp-credential" }
+    const http = { mcpCapabilities: { http: true } }
+    assert.deepEqual(gatewayMcpServers({ gatewayBaseUrl }, http), [])
+    assert.deepEqual(gatewayMcpServers(request), [])
+    assert.deepEqual(gatewayMcpServers(request, { mcpCapabilities: { sse: true } }), [])
+    assert.deepEqual(gatewayMcpServers({ ...request, gatewayBaseUrl: "https://gateway.example.test/v1" }, http), [])
+    assert.deepEqual(gatewayMcpServers(request, http), [{
+      type: "http", name: "litellm", url: "https://moyai.example.test/prefix/api/internal/gateway/mcp",
+      headers: [{ name: "Authorization", value: "Bearer mcp-credential" }],
+    }])
+  })
+
   it("fences stale writer epochs and blocks release during active turns", () => {
     const tracker = new ActivityTracker()
     tracker.assertEpoch("sess-1", 2)

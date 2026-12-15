@@ -71,7 +71,7 @@ export function IntegrationsPanel({ onCreateAutomation }: { onCreateAutomation: 
   const [toolsError, setToolsError] = React.useState("")
   const [triggersError, setTriggersError] = React.useState("")
   const [query, setQuery] = React.useState("")
-  const [category, setCategory] = React.useState<"all" | "tools" | "triggers">("all")
+  const [category, setCategory] = React.useState<"all" | "connections" | "triggers">("all")
   const [selectedServer, setSelectedServer] = React.useState<GatewayMcpServer | null>(null)
   const [selectedTrigger, setSelectedTrigger] = React.useState<IntegrationProvider | null>(null)
   const [gatewayGuideOpen, setGatewayGuideOpen] = React.useState(false)
@@ -141,16 +141,16 @@ export function IntegrationsPanel({ onCreateAutomation }: { onCreateAutomation: 
 
         <div className="integration-toolbar">
           <div className="integration-filters" aria-label="Integration category">
-            {([ ["all", "All"], ["tools", "Agent tools"], ["triggers", "Triggers"] ] as const).map(([value, label]) => (
+            {([ ["all", "All"], ["connections", "Connections"], ["triggers", "Triggers"] ] as const).map(([value, label]) => (
               <button type="button" key={value} aria-pressed={category === value} onClick={() => setCategory(value)}>{label}</button>
             ))}
           </div>
           <SearchField value={query} onChange={setQuery} placeholder="Search integrations…" />
         </div>
 
-        {category !== "triggers" && <section className="integration-section" aria-labelledby="integration-tools-heading">
+        {category !== "triggers" && <section className="integration-section" aria-labelledby="integration-connections-heading">
           <div className="integration-section-header">
-            <div><h2 id="integration-tools-heading">Agent tools <span>{mcps.length}</span></h2><p>MCP servers registered in your AI gateway.</p></div>
+            <div><h2 id="integration-connections-heading">Connections <span>{mcps.length}</span></h2><p>MCP servers available through your LiteLLM gateway.</p></div>
             {gatewayBaseUrl && <span className="integration-gateway-label"><Plug size={12} /> {endpointHost(gatewayBaseUrl)}</span>}
           </div>
           {toolsError && <ErrorNotice><span>{toolsError}</span><Button variant="outline" size="sm" onClick={() => void refreshTools()}>Retry</Button></ErrorNotice>}
@@ -166,7 +166,7 @@ export function IntegrationsPanel({ onCreateAutomation }: { onCreateAutomation: 
           ) : !toolsError && <div className="integration-empty"><Plug size={25} /><h3>{search ? "No matching tool servers" : "Bring your tools to Moyai"}</h3><p>{search ? "Try another name or clear your search." : "Add an MCP server in LiteLLM, grant access, then refresh this list."}</p><Button variant="outline" onClick={() => search ? setQuery("") : setGatewayGuideOpen(true)}>{search ? "Clear search" : "Set up a tool server"}</Button></div>}
         </section>}
 
-        {category !== "tools" && <section className="integration-section" aria-labelledby="integration-triggers-heading">
+        {category !== "connections" && <section className="integration-section" aria-labelledby="integration-triggers-heading">
           <div className="integration-section-header"><div><h2 id="integration-triggers-heading">Triggers <span>2</span></h2><p>Start an automation when an event arrives.</p></div></div>
           {triggersError && <ErrorNotice><span>Could not load trigger status. {triggersError}</span><Button variant="outline" size="sm" onClick={() => void refreshTriggers()}>Retry</Button></ErrorNotice>}
           <div className="integration-grid">
