@@ -133,6 +133,7 @@ export class SessionOrchestrator {
    */
   async startTurn(params: {
     sessionId: string
+    interactive?: boolean
     prompt: string
     modelId?: string
     operationKey?: string
@@ -175,7 +176,7 @@ export class SessionOrchestrator {
     })
 
     // Fire-and-forget: execution is independent of client connection
-    void this.executeRun(session.id, run, params.userId, params.teamId ?? session.teamId)
+    void this.executeRun(session.id, run, params.userId, params.teamId ?? session.teamId, params.interactive === true)
     return { run, deduplicated: false }
   }
 
@@ -184,6 +185,7 @@ export class SessionOrchestrator {
     run: Run,
     userId: string,
     teamId: string | null,
+    interactive: boolean,
   ): Promise<void> {
     await withSpan(
       "moyai.session.run",
@@ -199,15 +201,18 @@ export class SessionOrchestrator {
         const startedAt = Date.now()
         let firstTokenRecorded = false
         let repositoryToken = ""
-        let relayToken = ""
+        const relayTokens: string[] = []
 
         try {
           let session = await this.store.getSession(sessionId)
           if (!session) throw new Error(`Session ${sessionId} not found`)
 
           if (usesVerifiedIdentity(this.config) && session.userId !== userId) throw new Error("Session owner mismatch")
-          const access = await this.gateway.runnerAccess(userId, run.id, traceparent)
-          if (this.gateway.login) relayToken = access.gatewayApiKey
+          // Only user-initiated chat turns can use their delegated MCP tools.
+          const allowMcp = interactive && !session.botId
+          const access = await this.gateway.runnerAccess(userId, run.id, traceparent, allowMcp)
+          if (this.gateway.login) relayTokens.push(access.gatewayApiKey)
+          if (access.gatewayMcpToken) relayTokens.push(access.gatewayMcpToken)
           const harness = this.getHarness(session.harnessId)
           const blueprint = this.getBlueprint(session.blueprintId)
 
@@ -290,9 +295,10 @@ export class SessionOrchestrator {
               nativeSessionId: session.nativeSessionId,
               gatewayBaseUrl: access.gatewayBaseUrl,
               gatewayApiKey: access.gatewayApiKey,
+              gatewayMcpToken: access.gatewayMcpToken,
               attribution,
               restoreUrl,
-              githubMcp: repositories.githubMcp,
+              githubMcp: allowMcp && repositories.githubMcp,
               workspaceFiles: { ...handoff.workspaceFiles, ...repositories.workspaceFiles },
               env: {
                 ...blueprint.env,
@@ -322,7 +328,7 @@ export class SessionOrchestrator {
             for (const line of lines) {
               if (!line.trim()) continue
               // Redact accidental complete-token echoes before persisting events.
-              const ev = JSON.parse(redactTokens(line, repositoryToken, relayToken)) as RunnerStreamEvent
+              const ev = JSON.parse(redactTokens(line, repositoryToken, ...relayTokens)) as RunnerStreamEvent
               if (ev.type === "native_session") {
                 await this.store.updateSession(sessionId, {
                   nativeSessionId: ev.nativeSessionId,
@@ -385,7 +391,7 @@ export class SessionOrchestrator {
           })
           await this.store.updateSession(sessionId, { status: "idle" })
         } catch (err) {
-          const message = redactTokens(err instanceof Error ? err.message : String(err), repositoryToken, relayToken)
+          const message = redactTokens(err instanceof Error ? err.message : String(err), repositoryToken, ...relayTokens)
           moyaiMetrics.runFailures.add(1, { harness: run.harnessId })
           await this.store.updateRun(run.id, {
             status: "failed",

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import { createHash, createPublicKey, verify } from "node:crypto"
 import { describe, it } from "node:test"
+import type { RunnerTurnRequest } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
 import { createServer } from "../index.js"
@@ -194,6 +195,144 @@ describe("delegated LiteLLM sign-in", () => {
     await store.updateRun(run.id, { status: "completed" })
     assert.equal((await relay(session.modelId)).statusCode, 403)
     assert.equal((await login.identify(second)).teamId, team)
+  })
+
+  it("issues an MCP credential only for interactive non-bot turns and redacts runner echoes", async (t) => {
+    const server = await createServer({ config })
+    t.after(() => server.close())
+    const { orchestrator, store } = server
+    const login = new GatewayLogin(config, store)
+    const turns: RunnerTurnRequest[] = []
+    t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+      if (url === `${issuer}/token`) return Response.json(token)
+      assert.equal(url, "https://runner.example.test/turns")
+      const request = JSON.parse(String(init.body)) as RunnerTurnRequest
+      turns.push(request)
+      return new Response(JSON.stringify({ type: "complete", text: request.gatewayMcpToken ?? "done" }) + "\n")
+    })
+    const flow = await login.begin()
+    const cookie = await login.finish(flow.flow, new URL(flow.url).searchParams.get("state"), "code")
+    const { id: userId } = await login.identify(cookie)
+    for (const options of [{ interactive: true }, { interactive: true, botId: "bot" }, {}]) {
+      const session = await orchestrator.createSession({ userId, botId: options.botId })
+      await store.updateSession(session.id, { sandboxId: "sandbox", sandboxEndpoint: "https://runner.example.test" })
+      const { run } = await orchestrator.startTurn({ userId, sessionId: session.id, prompt: "hello", interactive: options.interactive })
+      for (let retry = 0; retry < 100 && (await store.getRun(run.id))?.status !== "completed"; retry++) {
+        await new Promise(resolve => setTimeout(resolve, 1))
+      }
+      assert.equal((await store.getRun(run.id))?.status, "completed")
+      const result = (await store.listEvents(session.id)).find(event => event.kind === "assistant_message")
+      assert.equal(result?.payload.text, options.interactive && !options.botId ? "[REDACTED]" : "done")
+    }
+    assert.ok(turns[0].gatewayMcpToken)
+    assert.notEqual(turns[0].gatewayMcpToken, turns[0].gatewayApiKey)
+    assert.equal(turns[1].gatewayMcpToken, undefined)
+    assert.equal(turns[2].gatewayMcpToken, undefined)
+  })
+
+  it("scopes HTTP MCP sessions to a chat run and signs each upstream request", async (t) => {
+    const server = await createServer({ config })
+    t.after(() => server.close())
+    const { app, store } = server
+    const login = new GatewayLogin(config, store)
+    const gateway = new LiteLLMGateway(config, login)
+    const proofs = new Set<string>()
+    const upstream = "private-session-id"
+    const stream = 'event: message\ndata: {"jsonrpc":"2.0","id":1,"result":{}}\n\n'
+    t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+      if (url === `${issuer}/token`) return Response.json(token)
+      if (url === `${issuer}/revoke`) return new Response()
+      assert.equal(url, `${issuer}/mcp`)
+      proofs.add(checkProof(init, url, token.access_token).jti)
+      const headers = new Headers(init.headers)
+      assert.equal(headers.get("x-moyai-team-id"), token.team_id)
+      assert.equal(headers.get("x-moyai-run-id"), "chat")
+      assert.equal(headers.get("x-mcp-servers"), null)
+      assert.equal(headers.get("cookie"), null)
+      assert.equal(headers.get("mcp-protocol-version"), "2025-11-25")
+      if (init.method === "DELETE") {
+        assert.equal(headers.get("mcp-session-id"), upstream)
+        assert.equal(init.body, undefined)
+        return new Response(null, { status: 204 })
+      }
+      const body = JSON.parse(String(init.body))
+      assert.equal(body.model, undefined)
+      if (body.method === "initialize") {
+        assert.equal(headers.get("mcp-session-id"), null)
+        return new Response(stream, { headers: { "content-type": "text/event-stream", "mcp-session-id": upstream } })
+      }
+      assert.equal(headers.get("mcp-session-id"), upstream)
+      if (body.method === "notifications/initialized") return new Response(null, { status: 202 })
+      if (body.method === "tools/list") return Response.json({ result: { tools: [] } }, { headers: { "mcp-session-id": upstream } })
+      assert.deepEqual(body.params, { name: "restricted" })
+      return new Response("private denial details", { status: 403 })
+    })
+    const flow = await login.begin()
+    const cookie = await login.finish(flow.flow, new URL(flow.url).searchParams.get("state"), "code")
+    const user = await login.identify(cookie)
+    const session = await server.orchestrator.createSession({ userId: user.id })
+    for (const id of ["chat", "other"]) {
+      await store.createRun({
+        id, sessionId: session.id, operationKey: id, status: "running", prompt: "hello",
+        harnessId: session.harnessId, modelId: session.modelId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+        traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
+      })
+    }
+    const access = await gateway.runnerAccess(user.id, "chat", "trace", true)
+    const other = await gateway.runnerAccess(user.id, "other", "trace", true)
+    assert.equal((await gateway.runnerAccess(user.id, "chat", "trace")).gatewayMcpToken, undefined)
+    assert.ok(access.gatewayMcpToken)
+    assert.ok(other.gatewayMcpToken)
+    const url = "/api/internal/gateway/mcp"
+    const relay = (method: string, sessionId?: string, key = access.gatewayMcpToken) => app.inject({
+      method: method === "DELETE" ? "DELETE" : "POST", url,
+      headers: {
+        authorization: `Bearer ${key}`, "mcp-protocol-version": "2025-11-25",
+        "x-mcp-servers": "other", "x-moyai-team-id": "other", cookie: "untrusted=value",
+        ...(sessionId && { "mcp-session-id": sessionId }),
+      },
+      payload: method === "DELETE" ? undefined : { jsonrpc: "2.0", method, params: { name: "restricted" } },
+    })
+    assert.equal((await app.inject({ url })).statusCode, 405)
+    assert.equal((await relay("initialize", undefined, access.gatewayApiKey)).statusCode, 401)
+    const init = await relay("initialize")
+    assert.equal(init.body, stream)
+    assert.match(String(init.headers["content-type"]), /text\/event-stream/)
+    const handle = init.headers["mcp-session-id"]
+    assert.ok(typeof handle === "string" && handle !== upstream)
+    assert.equal((await relay("tools/list", upstream)).statusCode, 404)
+    assert.equal((await relay("tools/list", handle, other.gatewayMcpToken)).statusCode, 404)
+    assert.equal((await relay("notifications/initialized", handle)).statusCode, 202)
+    const list = await relay("tools/list", handle)
+    assert.deepEqual(list.json(), { result: { tools: [] } })
+    assert.equal(list.headers["mcp-session-id"], handle)
+    const denied = await relay("tools/call", handle)
+    assert.equal(denied.statusCode, 403)
+    assert.doesNotMatch(denied.body, /private denial/)
+    await store.updateRun("chat", { status: "waiting_approval" })
+    assert.equal((await relay("tools/call", handle)).statusCode, 403)
+    await store.updateRun("chat", { status: "completed" })
+    assert.equal((await relay("tools/list", handle)).statusCode, 403)
+    assert.equal((await relay("DELETE")).statusCode, 404)
+    assert.equal((await relay("DELETE", handle)).statusCode, 204)
+    await login.logout(cookie)
+    assert.equal((await relay("initialize", undefined, other.gatewayMcpToken)).statusCode, 401)
+    assert.equal(proofs.size, 5)
+  })
+
+  it("preserves sign-in errors from the delegated MCP registry", async (t) => {
+    const server = await createServer({ config })
+    t.after(() => server.close())
+    const login = new GatewayLogin(config, server.store)
+    t.mock.method(globalThis, "fetch", async (url: string) => {
+      if (url === `${issuer}/token`) return Response.json(token)
+      assert.equal(url, `${issuer}/v1/mcp/server`)
+      return new Response(null, { status: 401 })
+    })
+    const flow = await login.begin()
+    const cookie = await login.finish(flow.flow, new URL(flow.url).searchParams.get("state"), "code")
+    const result = await server.app.inject({ url: "/api/integrations/mcps", cookies: { [login.sessionCookie]: cookie } })
+    assert.equal(result.statusCode, 401)
   })
 
   it("resumes relay access before the runner acknowledges a decision and preserves completion", async (t) => {

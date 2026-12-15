@@ -3,7 +3,7 @@ import { access, constants } from "node:fs/promises"
 import { delimiter, join } from "node:path"
 import { createInterface } from "node:readline"
 import { randomUUID } from "node:crypto"
-import { PROTOCOL_VERSION, AGENT_METHODS, CLIENT_METHODS } from "@agentclientprotocol/sdk"
+import { PROTOCOL_VERSION, AGENT_METHODS, CLIENT_METHODS, type AgentCapabilities, type McpServer } from "@agentclientprotocol/sdk"
 import type { RunnerStreamEvent, RunnerTurnRequest } from "@moyai/shared"
 import { withGitHubCredentials } from "./github-credentials.js"
 
@@ -42,6 +42,21 @@ function assertHttpUrl(raw: string): URL {
     throw new Error(`Gateway host '${parsed.hostname}' is not in MOYAI_ALLOWED_GATEWAY_HOSTS`)
   }
   return parsed
+}
+
+export function gatewayMcpServers(
+  req: Pick<RunnerTurnRequest, "gatewayMcpToken" | "gatewayBaseUrl">,
+  capabilities?: AgentCapabilities,
+): McpServer[] {
+  if (!req.gatewayMcpToken || !capabilities?.mcpCapabilities?.http) return []
+  const base = assertHttpUrl(stripTrailingSlashes(req.gatewayBaseUrl))
+  if (!base.pathname.endsWith("/api/internal/gateway/v1")) return []
+  return [{
+    type: "http",
+    name: "litellm",
+    url: new URL("mcp", base).href,
+    headers: [{ name: "Authorization", value: `Bearer ${req.gatewayMcpToken}` }],
+  }]
 }
 
 export type ApprovalResolver = (decision: { approved: boolean; reason?: string }) => void
@@ -281,7 +296,7 @@ export class AcpBridge {
         clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
         clientInfo: { name: "moyai-runner", version: "2.0.0" },
       })) as {
-        agentCapabilities?: { loadSession?: boolean; providers?: Record<string, unknown>; mcpCapabilities?: { http?: boolean } }
+        agentCapabilities?: AgentCapabilities & { providers?: Record<string, unknown> }
         authMethods?: Array<{ id?: string }>
       }
 
@@ -315,21 +330,21 @@ export class AcpBridge {
         }
       }
 
-      const mcpServers = []
+      const mcpServers = gatewayMcpServers(req, initResult?.agentCapabilities)
       if (req.githubMcp && env.GH_TOKEN && initResult?.agentCapabilities?.mcpCapabilities?.http) {
         mcpServers.push({
           name: "github", type: "http", url: "https://api.githubcopilot.com/mcp/",
           headers: [{ name: "Authorization", value: `Bearer ${env.GH_TOKEN}` }],
         })
       }
+      const sessionOptions = { cwd: workspaceDir, mcpServers }
       const canLoad = Boolean(initResult?.agentCapabilities?.loadSession)
       let loaded = false
       if (req.nativeSessionId && canLoad) {
         try {
           await sendRpc(AGENT_METHODS.session_load, {
             sessionId: req.nativeSessionId,
-            cwd: workspaceDir,
-            mcpServers,
+            ...sessionOptions,
           })
           activeNativeSessionId = req.nativeSessionId
           loaded = true
@@ -338,10 +353,7 @@ export class AcpBridge {
         }
       }
       if (!loaded) {
-        const created = (await sendRpc(AGENT_METHODS.session_new, {
-          cwd: workspaceDir,
-          mcpServers,
-        })) as { sessionId: string }
+        const created = (await sendRpc(AGENT_METHODS.session_new, sessionOptions)) as { sessionId: string }
         activeNativeSessionId = created.sessionId
         emit({ type: "native_session", nativeSessionId: activeNativeSessionId })
       }
