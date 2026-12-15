@@ -425,7 +425,8 @@ export class SlackWorkspace {
     if (!userId || userId === settings.botUserId || !channel || !ts) return
     if (isChannelReply && rawText.includes(`<@${settings.botUserId}>`)) return
     const direct = channelType === "im"
-    const threadTs = typeof event.thread_ts === "string" ? event.thread_ts : (!direct ? ts : undefined)
+    const eventThreadTs = typeof event.thread_ts === "string" ? event.thread_ts : undefined
+    const threadTs = eventThreadTs ?? (!direct ? ts : undefined)
     const conversationId = threadTs ? `${channel}:${threadTs}` : channel
     const text = stripBotMention(rawText, settings.botUserId)
     const target: PendingReply = {
@@ -447,7 +448,7 @@ export class SlackWorkspace {
           channel_type: channelType ?? (direct ? "im" : "channel"),
           channel,
           ts,
-          ...(typeof event.thread_ts === "string" ? { thread_ts: event.thread_ts } : {}),
+          ...(eventThreadTs !== undefined ? { thread_ts: eventThreadTs } : {}),
         },
       },
       sender: { id: userId },
@@ -456,7 +457,9 @@ export class SlackWorkspace {
       followUpOnly: isChannelReply,
       reportProgress: !direct,
       offerProfileLink: isMention && !direct
-        ? () => this.offerProfileLink(settings.installation, settings.workspaceId!, target)
+        ? () => this.offerProfileLink(settings.installation, settings.workspaceId!, {
+          ...target, threadTs: eventThreadTs !== ts ? eventThreadTs : undefined,
+        })
         : undefined,
       reply: replyText => this.postMessage(settings.installation, target, replyText),
     }

@@ -433,15 +433,21 @@ test("an unlinked Slack mention offers a private, signed link that only one conf
   const redeem = "/api/integrations/slack/profile-link"
   const post = (app: ReturnType<typeof Fastify>, url: string, token: string) =>
     app.inject({ method: "POST", url, payload: { token } })
-  const offer = async (sender: string) => {
-    const mention = slackEvent("first prompt", "channel", sender, { threadTs: "1700.100" })
+  const offer = async (sender: string, threadTs?: string, ts?: string) => {
+    const mention = slackEvent("first prompt", "channel", sender, { threadTs, ts })
+    const previousCalls = calls.mock.callCount()
     await workspace.handleEvent(mention)
     await workspace.handleEvent(mention)
+    assert.equal(calls.mock.callCount(), previousCalls + 1)
     const [method, body] = calls.mock.calls.at(-1)!.arguments
     assert.equal(method, "chat.postEphemeral")
     assert.equal(body?.user, sender)
     assert.equal(body?.channel, "C1")
-    assert.equal(body?.thread_ts, "1700.100")
+    if (threadTs && threadTs !== ts) {
+      assert.equal(body?.thread_ts, threadTs)
+    } else {
+      assert.ok(body && !Object.hasOwn(body, "thread_ts"))
+    }
     const text = String(body?.text)
     assert.match(text, /confirm the link, then mention me again/)
     const url = new URL(text.match(/^<([^|]+)\|/)![1])
@@ -452,7 +458,7 @@ test("an unlinked Slack mention offers a private, signed link that only one conf
   try {
     await workspace.saveApp(null, appCreds)
     await installOAuth(workspace)
-    const token = await offer("U2")
+    const token = await offer("U2", "1700.100")
     const invalidLink = { error: "This Slack link is invalid or expired. Mention Moyai again for a new one." }
     assert.equal(calls.mock.callCount(), 1)
     assert.equal((await post(unauthenticated, preview, token)).statusCode, 401)
@@ -476,6 +482,7 @@ test("an unlinked Slack mention offers a private, signed link that only one conf
     assert.equal(starts[0].interactive, false)
 
     const next = await offer("U3")
+    await offer("U4", "1700.200", "1700.200")
     const now = Date.now()
     const clock = t.mock.method(Date, "now", () => now + 300_001)
     try {
