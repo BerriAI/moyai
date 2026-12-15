@@ -86,7 +86,7 @@ function getProxyUser(request: FastifyRequest, config: AppConfig): AuthUser | nu
     id: `user-${createHash("sha256").update(email).digest("hex").slice(0, 32)}`,
     email,
     name: email.split("@")[0],
-    role: "member",
+    role: config.adminEmails.includes(email) ? "admin" : "member",
     teamId: config.githubOrganization ? `github-org:${config.githubOrganization.trim().toLowerCase()}` : "team-default",
   }
 }

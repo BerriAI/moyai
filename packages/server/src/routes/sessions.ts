@@ -175,38 +175,15 @@ export function registerSessionRoutes(
       }
     }
 
-    let lastSent = afterSeq
-    let reading = false
-    let dirty = false
-    const catchUp = async () => {
-      dirty = true
-      if (reading || reply.raw.destroyed) return
-      reading = true
-      try {
-        while (dirty && !reply.raw.destroyed) {
-          dirty = false
-          for (const evt of await store.listEvents(id, lastSent)) {
-            sendSse(evt.seq, evt)
-            lastSent = evt.seq
-          }
-        }
-      } catch {
-        reply.raw.end() // EventSource reconnects with its last committed cursor.
-      } finally {
-        reading = false
-      }
-    }
-    // With Temporal, a different replica can commit a batch of runner events.
-    const poll = config.temporalEnabled ? setInterval(catchUp, 500) : undefined
-    const unsubscribe = orchestrator.subscribe(id, catchUp)
-    void catchUp()
+    const unsubscribe = orchestrator.watchEvents(id, afterSeq, evt => sendSse(evt.seq, evt), () => {
+      reply.raw.end() // EventSource reconnects with its last committed cursor.
+    })
 
     const heartbeat = setInterval(() => {
       if (!reply.raw.writableEnded) reply.raw.write(": ping\n\n")
     }, 15_000)
 
     reply.raw.on("close", () => {
-      clearInterval(poll)
       clearInterval(heartbeat)
       unsubscribe()
     })

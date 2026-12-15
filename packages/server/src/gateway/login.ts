@@ -243,9 +243,14 @@ export class GatewayLogin {
     return (await this.grant(ref.userId, ref.revision)).user
   }
 
-  async account(userId: string) {
-    const { user, revision } = await this.grant(userId)
+  async account(userId: string, expectedRevision?: string) {
+    const { user, revision } = await this.grant(userId, expectedRevision)
     return { user, revision }
+  }
+
+  async hasActiveGrant(userId: string, expectedRevision?: string): Promise<boolean> {
+    const current = this.open<Grant>(`grant:${userId}`, await this.store.getGatewayGrant(userId))
+    return Boolean(current && current.expires > Date.now() && (!expectedRevision || current.revision === expectedRevision))
   }
 
   async request(userId: string, path: string, init: RequestInit = {}, revision?: string) {

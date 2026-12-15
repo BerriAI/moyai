@@ -25,6 +25,8 @@ import { registerDelegation } from "./routes/delegation.js"
 import { registerBotRoutes } from "./routes/bots.js"
 import { AutomationScheduler, registerAutomationRoutes } from "./routes/automations.js"
 import { registerIntegrationRoutes } from "./routes/integrations.js"
+import { registerSlackRoutes } from "./routes/slack.js"
+import { SlackWorkspace } from "./slack/workspace.js"
 import { GitHubAccess } from "./github.js"
 import { registerGitHubRoutes } from "./routes/github.js"
 import { applicationOrigin, registerProxyApiAuthentication, registerProxyOriginProtection, validateDeploymentAuth } from "./auth/auth.js"
@@ -66,6 +68,9 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   const github = deps.github ?? new GitHubAccess(config)
   const orchestrator = new SessionOrchestrator(config, store, sandboxes, storage, gateway, github)
   const scheduler = new AutomationScheduler(store, orchestrator, config.temporalEnabled)
+  if (!config.temporalEnabled && store instanceof PostgresStore) {
+    await store.recoverAbandonedRuns()
+  }
   const stopWorker = config.temporalEnabled && store instanceof PostgresStore
     ? await (await import("./runtime/temporal.js")).startSessionWorker(config, store, orchestrator, scheduler)
     : undefined
@@ -94,6 +99,14 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerDelegation(app, config, store, orchestrator)
   registerAutomationRoutes(app, config, store, scheduler)
   registerIntegrationRoutes(app, config, store, scheduler, gateway)
+  const slack = config.databaseUrl
+    ? new SlackWorkspace(store, config, orchestrator, login)
+    : undefined
+  registerSlackRoutes(app, config, slack)
+  if (slack) {
+    app.addHook("onReady", async () => slack.start())
+    app.addHook("onClose", async () => slack.close())
+  }
   registerGitHubRoutes(app, config, github)
 
   // Internal checkpoint blob relay for remote sandbox Pods when S3 is not configured
