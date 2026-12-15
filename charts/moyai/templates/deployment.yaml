@@ -1,3 +1,7 @@
+{{- $address := .Values.temporal.address | default "" | trim -}}
+{{- if .Subcharts.temporal -}}
+  {{- $address = include "temporal.frontendAddress" .Subcharts.temporal -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -28,6 +32,20 @@ spec:
         runAsGroup: 1000
         seccompProfile:
           type: RuntimeDefault
+      {{- with .Subcharts.temporal }}
+      initContainers:
+        - name: wait-for-temporal
+          image: "{{ .Values.admintools.image.repository }}:{{ .Values.admintools.image.tag }}"
+          imagePullPolicy: {{ .Values.admintools.image.pullPolicy }}
+          command: ["sh", "-c"]
+          args:
+            - until temporal operator namespace describe -n "$TEMPORAL_NAMESPACE" >/dev/null; do sleep 3; done
+          env:
+            - name: TEMPORAL_ADDRESS
+              value: {{ $address | quote }}
+            - name: TEMPORAL_NAMESPACE
+              value: {{ $.Values.temporal.namespace | quote }}
+      {{- end }}
       containers:
         - name: moyai
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
@@ -57,14 +75,11 @@ spec:
             - name: LITELLM_API_BASE
               value: {{ .Values.gateway.apiBase | quote }}
             {{- end }}
-            {{- if not (kindIs "bool" .Values.temporal.enabled) }}
-            {{- fail "temporal.enabled must be a boolean" }}
-            {{- end }}
             - name: MOYAI_TEMPORAL_ENABLED
               value: {{ .Values.temporal.enabled | quote }}
             {{- if .Values.temporal.enabled }}
             - name: MOYAI_TEMPORAL_ADDRESS
-              value: {{ required "temporal.address is required when Temporal is enabled" (.Values.temporal.address | default "" | trim) | quote }}
+              value: {{ required "temporal.address is required when temporal.bundled=false" $address | quote }}
             - name: MOYAI_TEMPORAL_NAMESPACE
               value: {{ .Values.temporal.namespace | quote }}
             - name: MOYAI_TEMPORAL_TASK_QUEUE
