@@ -37,6 +37,21 @@ describe("GitHub credentials for a harness turn", () => {
     assert.equal(withGitHubCredentials(inherited, { GH_TOKEN: token }).GITHUB_TOKEN, token)
   })
 
+  it("matches scoped credentials by GitHub repository and refuses unapproved repositories", () => {
+    const otherToken = `${token}-other`
+    const env = withGitHubCredentials(isolatedEnv, {
+      MOYAI_GITHUB_REPO_TOKENS: JSON.stringify({ "approved/first": token, "other-approved/second": otherToken }),
+    })
+    const fill = (path: string) => execFileSync("git", ["credential", "fill"], {
+      env, input: `protocol=https\nhost=github.com\npath=${path}\n\n`, encoding: "utf8", stdio: ["pipe", "pipe", "pipe"],
+    })
+    assert.equal(env.GH_TOKEN, undefined)
+    assert.match(fill("Approved/First.git"), new RegExp(`password=${token}\\n`))
+    assert.match(fill("other-approved/second"), new RegExp(`password=${otherToken}\\n`))
+    assert.throws(() => fill("unapproved/first.git"))
+    assert.throws(() => fill("approved/unshared.git"))
+  })
+
   it("refreshes ephemeral Git authentication in the actual ACP harness on native session resume", async () => {
     const root = await mkdtemp(join(tmpdir(), "moyai-github-acp-"))
     const originalPath = process.env.PATH

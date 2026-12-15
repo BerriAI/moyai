@@ -1,6 +1,6 @@
 import { describe, it } from "node:test"
 import assert from "node:assert/strict"
-import { generateKeyPairSync, randomBytes, verify } from "node:crypto"
+import { createHash, generateKeyPairSync, randomBytes, verify } from "node:crypto"
 import Fastify from "fastify"
 import { GitHubAccess } from "./github.js"
 import { loadConfig } from "./config.js"
@@ -84,6 +84,7 @@ describe("self-service GitHub access", () => {
     const userToken = randomBytes(32).toString("base64url")
     const refreshToken = randomBytes(32).toString("base64url")
     const refreshedToken = randomBytes(32).toString("base64url")
+    const scopedToken = randomBytes(32).toString("base64url")
     const config = loadConfig({
       MOYAI_AUTH_MODE: "proxy", MOYAI_PUBLIC_URL: origin, MOYAI_AUTH_PROXY_SECRET: proxySecret,
       MOYAI_ADMIN_EMAILS: "admin@example.com",
@@ -117,7 +118,7 @@ describe("self-service GitHub access", () => {
       }
       if (url.pathname === "/user/installations") {
         assert.ok([userToken, refreshedToken].some(token => auth === `Bearer ${token}`))
-        return json({ installations: accessibleInstall ? [installation] : [] })
+        return json({ installations: accessibleInstall ? [installation, { ...installation, id: 18, account: { login: "Unapproved", type: "Organization" } }] : [] })
       }
       if (url.pathname === "/app/installations/17") {
         assert.equal(typeof auth, "string")
@@ -125,7 +126,12 @@ describe("self-service GitHub access", () => {
         return json(installation)
       }
       if (url.pathname === "/user") return json({ login: "octocat" })
-      if (url.pathname === "/user/installations/17/repositories") return json({ repositories: [repository(1)] })
+      if (url.pathname === "/user/installations/17/repositories") return json({ repositories: [{ ...repository(1), permissions: { push: false } }] })
+      if (url.pathname === "/app/installations/17/access_tokens") {
+        assert.equal(init?.method, "POST")
+        assert.deepEqual(JSON.parse(String(init?.body)), { repository_ids: [1], permissions: { contents: "read", pull_requests: "read" } })
+        return json({ token: scopedToken, expires_at: new Date(clock + 3600_000).toISOString() })
+      }
       throw new Error(`Unexpected GitHub path ${url.pathname}`)
     }
     function server() {
@@ -191,6 +197,14 @@ describe("self-service GitHub access", () => {
       instance.inject({ url: "/api/github/repositories", headers: member })))
     for (const response of afterRefresh) assert.deepEqual(response.json().repositories.map((repo: { fullName: string }) => repo.fullName), ["Example/repo-1"])
     assert.equal(refreshes, 1)
+    const memberId = `user-${createHash("sha256").update("member@example.com").digest("hex").slice(0, 32)}`
+    const { env, scopedSecrets, workspaceFiles } = await restarted.github.workspaceContext(memberId)
+    assert.equal(env.GH_TOKEN, "")
+    assert.equal(env.GITHUB_TOKEN, "")
+    assert.deepEqual(JSON.parse(env.MOYAI_GITHUB_REPO_TOKENS!), { "example/repo-1": scopedToken })
+    assert.deepEqual(scopedSecrets, [scopedToken])
+    assert.ok(!JSON.stringify(env).includes(refreshedToken))
+    assert.ok(!JSON.stringify(workspaceFiles).includes(scopedToken))
     assert.equal((await restarted.app.inject({ method: "POST", url: "/api/github/disconnect", headers: member })).statusCode, 200)
     assert.equal((await app.inject({ url: "/api/github/status", headers: member })).json().linkedAccount, null)
   })

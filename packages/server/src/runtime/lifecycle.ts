@@ -538,7 +538,7 @@ export class SessionOrchestrator {
     })
     const handoff = await this.buildHarnessHandoff(session, run)
     const repositories = await this.github.workspaceContext(session.userId)
-    secrets.push(repositories.env.GH_TOKEN ?? "", access.gatewayApiKey)
+    secrets.push(repositories.env.GH_TOKEN ?? "", ...(repositories.scopedSecrets ?? []), access.gatewayApiKey)
     if (access.gatewayMcpToken) secrets.push(access.gatewayMcpToken)
     const history = await this.history(run)
     const botId = session.isBotChat || session.taskKey ? session.botId : null

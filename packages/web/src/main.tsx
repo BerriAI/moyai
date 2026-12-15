@@ -21,7 +21,7 @@ const WorkspaceIntegrations = React.lazy(() => import("./components/WorkspaceInt
 initializeAppearance()
 
 function App({ account }: { account?: GatewayAccount }) {
-  const [githubReturn] = React.useState(() => {
+  const [githubReturn, setGitHubReturn] = React.useState(() => {
     const params = new URLSearchParams(window.location.search)
     return { result: params.get("github"), error: params.get("github_error") }
   })
@@ -36,6 +36,13 @@ function App({ account }: { account?: GatewayAccount }) {
     }
     return "sessions"
   })
+  React.useEffect(() => {
+    const url = new URL(window.location.href)
+    if (!url.searchParams.has("github") && !url.searchParams.has("github_error")) return
+    url.searchParams.delete("github")
+    url.searchParams.delete("github_error")
+    window.history.replaceState(window.history.state, "", url)
+  }, [])
   const [sessions, setSessions] = React.useState<Session[]>([])
   const [activeSessionId, setActiveSessionId] = React.useState<string | null>(null)
   const [activeSession, setActiveSession] = React.useState<Session | null>(null)
@@ -297,7 +304,7 @@ function App({ account }: { account?: GatewayAccount }) {
             }}
           />
         )}
-        {activeTab === "integrations" && <IntegrationsPanel githubReturn={githubReturn} gatewaySignIn={Boolean(account?.gatewaySignIn)} onCreateAutomation={(provider) => { setAutomationTrigger(provider); setActiveTab("automations") }} />}
+        {activeTab === "integrations" && <IntegrationsPanel githubReturn={githubReturn} onGitHubReturnHandled={() => setGitHubReturn(current => current.error ? { ...current, error: null } : current)} gatewaySignIn={Boolean(account?.gatewaySignIn)} onCreateAutomation={(provider) => { setAutomationTrigger(provider); setActiveTab("automations") }} />}
         {activeTab === "admin" && account?.role === "admin" && (
           <React.Suspense fallback={<p role="status">Loading workspace integrations…</p>}>
             <WorkspaceIntegrations />

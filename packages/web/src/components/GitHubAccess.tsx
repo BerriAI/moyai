@@ -5,7 +5,7 @@ import { api, type GitHubRepository, type GitHubStatus } from "../v2-api"
 import { EmptyState, ErrorNotice, Field, ManagementDialog, SearchField, errorMessage } from "./ManagementUI"
 import "./github-access.css"
 
-export function GitHubAccess({ result, returnError }: { result?: string | null; returnError?: string | null }) {
+export function GitHubAccess({ result, returnError, onReturnHandled }: { result?: string | null; returnError?: string | null; onReturnHandled?: () => void }) {
   const [status, setStatus] = React.useState<GitHubStatus | null>(null)
   const [repos, setRepos] = React.useState<GitHubRepository[]>([])
   const [loading, setLoading] = React.useState(true)
@@ -18,7 +18,7 @@ export function GitHubAccess({ result, returnError }: { result?: string | null; 
   const [actionError, setActionError] = React.useState(returnError ?? "")
   const [notice, setNotice] = React.useState("")
   const requestId = React.useRef(0)
-  const refresh = React.useCallback(async () => {
+  const refresh = React.useCallback(async (clearActionError = false) => {
     const id = ++requestId.current
     setLoading(true); setError("")
     try {
@@ -29,9 +29,13 @@ export function GitHubAccess({ result, returnError }: { result?: string | null; 
         const result = await api.githubRepositories()
         if (id === requestId.current) setRepos(result.repositories)
       } else { setRepos([]) }
+      if (clearActionError && id === requestId.current) setActionError("")
     } catch (e) { if (id === requestId.current) { setError(errorMessage(e)); setRepos([]) } }
     finally { if (id === requestId.current) setLoading(false) }
   }, [])
+  React.useEffect(() => {
+    if (returnError) onReturnHandled?.()
+  }, [onReturnHandled, returnError])
   React.useEffect(() => {
     void refresh()
     const onFocus = () => void refresh()
@@ -82,11 +86,11 @@ export function GitHubAccess({ result, returnError }: { result?: string | null; 
       <p>{available && orgs ? <>GitHub access is connected for {orgs}.</> : "Connect GitHub to give your agents access to the repositories you authorize."}</p>
       <div className="github-access-meta"><ShieldCheck size={13} />{loading ? "Checking repository access…" : error ? "Access could not be checked" : status?.suspended ? "Installation suspended in GitHub" : needsCodeAccess ? "Repository Contents permission required" : available && (legacy || status.linkedAccount) ? `${repos.length} ${repos.length === 1 ? "repository" : "repositories"} available` : available ? "Connect your GitHub account to use repositories" : status?.configured ? "Awaiting authorization" : status?.canManage ? "Not connected" : "Ask a Moyai administrator to connect GitHub"}</div>
     </div><div className="github-access-actions">
-      {error ? <Button variant="outline" disabled={loading} onClick={() => void refresh()}>Retry connection</Button>
+      {error ? <Button variant="outline" disabled={loading} onClick={() => void refresh(true)}>Retry connection</Button>
         : available && (legacy || status.linkedAccount) ? <Button variant="outline" onClick={() => setOpen(true)}>View repositories <ArrowRight size={14} /></Button>
         : !available && installLink ? <Button asChild><a href={status?.suspended && manageLink ? manageLink : installLink}>{status?.suspended ? "Manage access" : "Connect GitHub"} <ExternalLink size={13} /></a></Button>
         : !status?.configured && status?.canManage ? <Button disabled={busy} onClick={() => setGuide(true)}>Connect GitHub</Button> : null}
-      <Button variant="ghost" size="icon" aria-label="Refresh GitHub access" disabled={loading} onClick={() => void refresh()}><RefreshCw size={15} /></Button>
+      <Button variant="ghost" size="icon" aria-label="Refresh GitHub access" disabled={loading} onClick={() => void refresh(true)}><RefreshCw size={15} /></Button>
     </div></div>
     {error && <ErrorNotice>{error}</ErrorNotice>}
     {!guide && actionError && <ErrorNotice>{actionError}</ErrorNotice>}

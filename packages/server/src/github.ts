@@ -29,16 +29,9 @@ const InstallationSchema = z.object({
 type Installation = z.infer<typeof InstallationSchema>
 
 const RepositoryPageSchema = z.object({
-  repositories: z.array(z.object({
-    id: z.number().int().positive(),
-    name: z.string().regex(/^[a-zA-Z0-9_.-]+$/),
-    owner: z.object({ login: z.string() }),
-    description: z.string().nullable(),
-    default_branch: z.string(),
-    private: z.boolean(),
-    archived: z.boolean(),
-  })),
+  repositories: z.array(UserRepoSchema.extend({ permissions: z.object({ push: z.boolean() }).optional() })),
 })
+const scopedCredentialsKey = "MOYAI_GITHUB_REPO_TOKENS"
 
 const UserInstallationsSchema = z.object({
   installations: z.array(z.object({
@@ -52,6 +45,7 @@ export interface RepositoryWorkspaceContext {
   promptPrefix: string
   workspaceFiles: Record<string, string>
   env: Record<string, string>
+  scopedSecrets?: string[]
 }
 
 export class GitHubAccess {
@@ -134,11 +128,12 @@ export class GitHubAccess {
   }
 
   async completeOAuth(code: string, state: string | undefined, user: AuthUser, origin: string): Promise<boolean> {
-    return this.connections.completeOAuth(code, this.connections.state(state, user, origin, ["link", "verify-install"]), user,
+    const callback = this.connections.state(state, user, origin, ["link", "verify-install"])
+    return this.connections.completeOAuth(code, callback, user,
       async token => {
         const app = this.connections.app(await this.connections.settings())
         if (!app) return []
-        const installations = await this.userInstallations(token)
+        const installations = (await this.userInstallations(token)).filter(item => item.id === callback.installationId)
         return (await Promise.all(installations.map(async item => {
           const match = await this.findInstallationById(app, item)
           return match && !match.suspended_at ? item : null
@@ -174,7 +169,7 @@ export class GitHubAccess {
         if (requireContents && permission(installation.permissions.contents) === "none") {
           throw new GitHubAccessError("The GitHub App needs repository Contents permission. Ask your organization administrator to approve code access.")
         }
-        const token = await this.createInstallationToken(installation)
+        const token = await this.createInstallationToken(this.connections.legacyApp!, installation.id)
         return { token, scopeLabel: this.organization, repositories: await this.repositoriesForToken(token, "/installation/repositories", this.organization!) }
       }
       return { token: "", scopeLabel: this.organization, repositories: [] }
@@ -186,25 +181,57 @@ export class GitHubAccess {
       return { token: link.token, scopeLabel: link.login, repositories: await this.repositoriesForUserToken(link.token) }
     }
     const accessible = new Set((await this.userInstallations(link.token)).map(item => item.id))
-    const repositories = (await Promise.all(settings.installations.filter(item => accessible.has(item.id)).map(item =>
-      this.repositoriesForToken(link.token, `/user/installations/${item.id}/repositories`, item.organization)))).flat()
-    return { token: repositories.length ? link.token : "", scopeLabel: link.login, repositories }
+    const installations = await Promise.all(settings.installations.filter(item => accessible.has(item.id)).map(async item => {
+      const writable = new Set<string>()
+      const repositories = await this.repositoriesForToken(link.token, `/user/installations/${item.id}/repositories`, item.organization, writable)
+      return { item, repositories, writable }
+    }))
+    const scoped = new Map<string, string>()
+    if (requireContents) {
+      const app = this.connections.app(settings)!
+      for (const { item, repositories, writable } of installations) {
+        const installation = await this.findInstallationById(app, item)
+        if (!installation || installation.suspended_at || permission(installation.permissions.contents) === "none") {
+          repositories.length = 0
+          continue
+        }
+        for (const access of ["read", "write"] as const) {
+          const allowed = repositories.filter(repo => writable.has(repo.id) === (access === "write"))
+          for (let offset = 0; offset < allowed.length; offset += 500) {
+            const batch = allowed.slice(offset, offset + 500)
+            const contents = access === "write" && permission(installation.permissions.contents) === "write" ? "write" : "read"
+            const pullRequests = permission(installation.permissions.pull_requests)
+            const token = await this.createInstallationToken(app, item.id, {
+              repository_ids: batch.map(repo => Number(repo.id)),
+              permissions: {
+                contents,
+                ...(pullRequests !== "none" ? { pull_requests: access === "write" ? pullRequests : "read" } : {}),
+              },
+            })
+            for (const repo of batch) scoped.set(repo.fullName.toLowerCase(), token)
+          }
+        }
+      }
+    }
+    return { token: "", scopeLabel: link.login, repositories: installations.flatMap(item => item.repositories), scoped }
   }
 
   /** Refresh both permissions and credentials for each turn, including warm resumes. */
   async workspaceContext(userId?: string): Promise<RepositoryWorkspaceContext> {
-    const { repositories, token, scopeLabel } = await this.repositoryAccess(userId, true)
+    const { repositories, token, scopeLabel, scoped } = await this.repositoryAccess(userId, true)
+    const scopedSecrets = scoped ? [...new Set(scoped.values())] : []
     return {
       promptPrefix: repositories.length ? [
         "[Moyai organization repositories]",
         "The repositories listed in .moyai/repositories.json are available to this session.",
         "Read that catalog and choose the repositories relevant to the user's task; clone only what you need into repositories/<owner>/<name> using the catalog's HTTPS clone URLs.",
-        "Git and GitHub CLI authentication are already available. Do not print credentials or place them in commands, remote URLs, or workspace files.",
+        `${scopedSecrets.length > 1 ? "Git authentication is already available for each listed repository." : "Git and GitHub CLI authentication are already available."} Do not print credentials or place them in commands, remote URLs, or workspace files.`,
         "[/Moyai organization repositories]",
       ].join("\n") : "",
       // Overwrite a restored catalog even after access is removed, without persisting credentials.
       workspaceFiles: { ".moyai/repositories.json": JSON.stringify({ organization: scopeLabel, repositories }, null, 2) + "\n" },
-      env: { GH_TOKEN: token, GITHUB_TOKEN: token },
+      env: { GH_TOKEN: token, GITHUB_TOKEN: token, ...(scoped?.size ? { [scopedCredentialsKey]: JSON.stringify(Object.fromEntries(scoped)) } : {}) },
+      ...(scopedSecrets.length ? { scopedSecrets } : {}),
     }
   }
 
@@ -250,7 +277,7 @@ export class GitHubAccess {
     }
   }
 
-  private async request(path: string, token: string, method = "GET"): Promise<Response> {
+  private async request(path: string, token: string, method = "GET", body = "{}"): Promise<Response> {
     try {
       const response = await this.fetcher(`https://api.github.com${path}`, {
         method,
@@ -262,7 +289,7 @@ export class GitHubAccess {
           "user-agent": "Moyai",
           ...(method === "POST" ? { "content-type": "application/json" } : {}),
         },
-        ...(method === "POST" ? { body: "{}" } : {}),
+        ...(method === "POST" ? { body } : {}),
         signal: AbortSignal.timeout(10_000),
       })
       return response
@@ -293,9 +320,9 @@ export class GitHubAccess {
     return parsed.data
   }
 
-  private async createInstallationToken(installation: Installation): Promise<string> {
+  private async createInstallationToken(app: AppKey, installationId: number, scope?: { repository_ids: number[]; permissions: Record<string, string> }): Promise<string> {
     // Omitting repository_ids uses exactly the repositories the organization admin granted.
-    const response = await this.request(`/app/installations/${installation.id}/access_tokens`, this.appJwt(this.connections.legacyApp!), "POST")
+    const response = await this.request(`/app/installations/${installationId}/access_tokens`, this.appJwt(app), "POST", JSON.stringify(scope))
     if (!response.ok) throw new GitHubAccessError(`GitHub repository credentials could not be issued (${response.status}). Ask your organization administrator to check the app installation.`)
     const parsed = z.object({ token: z.string().min(1), expires_at: z.string().datetime() }).safeParse(await this.readJson(response))
     if (!parsed.success || Date.parse(parsed.data.expires_at) <= this.now()) {
@@ -304,7 +331,7 @@ export class GitHubAccess {
     return parsed.data.token
   }
 
-  private async repositoriesForToken(token: string, path: string, organization: string): Promise<GitHubRepository[]> {
+  private async repositoriesForToken(token: string, path: string, organization: string, writable?: Set<string>): Promise<GitHubRepository[]> {
     const repositories = new Map<string, GitHubRepository>()
     for (let page = 1; ; page++) {
       const response = await this.request(`${path}?per_page=100&page=${page}`, token)
@@ -316,6 +343,7 @@ export class GitHubAccess {
           throw new GitHubAccessError("GitHub returned a repository outside the configured organization.")
         }
         const fullName = `${repository.owner.login}/${repository.name}`
+        if (repository.permissions?.push) writable?.add(String(repository.id))
         const htmlUrl = `https://github.com/${encodeURIComponent(repository.owner.login)}/${encodeURIComponent(repository.name)}`
         repositories.set(String(repository.id), {
           id: String(repository.id), name: repository.name, fullName,
