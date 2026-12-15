@@ -185,27 +185,52 @@ export class SlackWorkspace {
             }).catch(() => null)
             if (started) {
               const runId = started.run.id
-              const stopWatch = this.sessions.watchEvents(
+              const messageTs = typeof context.message.metadata.ts === "string" ? context.message.metadata.ts : undefined
+              const replyThreadTs = threadTs ?? messageTs
+              let done = false
+              let stopWatch = () => {}
+              const cleanup = () => {
+                if (done) return
+                done = true
+                clearTimeout(timeout)
+                stopWatch()
+              }
+              const timeout = setTimeout(cleanup, 15 * 60_000)
+              timeout.unref()
+              stopWatch = this.sessions.watchEvents(
                 session.id,
                 afterSeq,
                 (ev) => {
                   if (ev.runId !== runId) return
                   if (ev.kind === "assistant_message" && typeof ev.payload.text === "string" && ev.payload.text.trim()) {
-                    stopWatch()
-                    void new WebClient(settings.botToken, { timeout: 10_000 }).chat.postMessage({
-                      channel,
-                      ...(threadTs ? { thread_ts: threadTs } : {}),
-                      username: target.persona.name,
-                      text: ev.payload.text,
-                    }).then((posted) => {
-                      const replyThread = threadTs ?? (typeof posted.ts === "string" ? posted.ts : undefined)
-                      if (replyThread) void this.personas.recordThreadOwnership(session.id, `${channel}:${replyThread}`)
+                    cleanup()
+                    const client = new WebClient(settings.botToken, { timeout: 10_000 })
+                    const postReply = async () => {
+                      try {
+                        return await client.chat.postMessage({
+                          channel,
+                          ...(replyThreadTs ? { thread_ts: replyThreadTs } : {}),
+                          username: target.persona.name,
+                          text: ev.payload.text as string,
+                        })
+                      } catch {
+                        // Fall back without `username` if the app lacks `chat:write.customize`.
+                        return await client.chat.postMessage({
+                          channel,
+                          ...(replyThreadTs ? { thread_ts: replyThreadTs } : {}),
+                          text: `*${target.persona.name}*: ${ev.payload.text as string}`,
+                        })
+                      }
+                    }
+                    void postReply().then((posted) => {
+                      const claimedThread = replyThreadTs ?? (typeof posted.ts === "string" ? posted.ts : undefined)
+                      if (claimedThread) void this.personas.recordThreadOwnership(session.id, `${channel}:${claimedThread}`)
                     }).catch(() => {})
-                  } else if (ev.kind === "error") {
-                    stopWatch()
+                  } else if (ev.kind === "error" || (ev.kind === "status" && (ev.payload.status === "idle" || ev.payload.status === "failed" || ev.payload.status === "interrupted"))) {
+                    cleanup()
                   }
                 },
-                () => stopWatch(),
+                cleanup,
               )
             }
           }

@@ -258,7 +258,8 @@ export class GatewayLogin {
     const headers = new Headers(init.headers)
     const token = grant.accessToken
     headers.set("authorization", `${grant.bound ? "DPoP" : "Bearer"} ${token}`)
-    if (grant.bound) headers.set("dpop", proof(grant.privateKey, init.method ?? "GET", this.issuer + path, token))
+    const dpopPath = path.includes("?") ? path.slice(0, path.indexOf("?")) : path
+    if (grant.bound) headers.set("dpop", proof(grant.privateKey, init.method ?? "GET", this.issuer + dpopPath, token))
     return fetch(this.root + path, { ...init, headers, redirect: "error" })
   }
 

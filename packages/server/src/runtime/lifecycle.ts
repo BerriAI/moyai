@@ -11,7 +11,7 @@ import {
   type SessionEvent,
   type SessionEventKind,
 } from "@moyai/shared"
-import type { AppConfig } from "../config.js"
+import { DEFAULT_SESSION_SECRET, type AppConfig } from "../config.js"
 import { PostgresStore, type SessionCommand, type Store } from "../db/store.js"
 import { SignInRequired } from "../gateway/login.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
@@ -486,21 +486,24 @@ export class SessionOrchestrator {
     const access = await this.gateway.runnerAccess(userId, run.id, traceparent, allowGatewayMcp, actor.loginRevision ?? undefined)
     const harness = await this.resolveHarness(session.userId, run.harnessId)
     const setupScripts = await resolveSetupScripts(this.store, session.userId)
-    const controlToken = issueSessionControlToken(this.config.sessionSecret, session)
+    const hasSafeControlSecret =
+      this.config.authMode === "dev" || this.config.sessionSecret !== DEFAULT_SESSION_SECRET
     let controlBase = this.config.publicUrl.trim()
     while (controlBase.endsWith("/")) controlBase = controlBase.slice(0, -1)
-    const sessionControl = {
-      url: `${controlBase}/api/internal/session-control`,
-      token: controlToken,
-      turnSource: interactive ? ("developer" as const) : ("delegated" as const),
-    }
+    const sessionControl = hasSafeControlSecret
+      ? {
+          url: `${controlBase}/api/internal/session-control`,
+          token: issueSessionControlToken(this.config.sessionSecret, session),
+          turnSource: interactive ? ("developer" as const) : ("delegated" as const),
+        }
+      : undefined
     const attribution = this.gateway.buildAttributionHeaders({
       userId, teamId: this.gateway.login ? access.teamId : teamId,
       sessionId, runId: run.id, harnessId: harness.id, traceparent,
     })
     const handoff = await this.buildHarnessHandoff(session, run)
     const repositories = await this.github.workspaceContext(session.userId)
-    secrets.push(repositories.env.GH_TOKEN ?? "", access.gatewayApiKey, controlToken)
+    secrets.push(repositories.env.GH_TOKEN ?? "", access.gatewayApiKey, ...(sessionControl ? [sessionControl.token] : []))
     if (access.gatewayMcpToken) secrets.push(access.gatewayMcpToken)
     const history = await this.history(run)
     const botId = session.isBotChat || session.taskKey ? session.botId : null
@@ -549,6 +552,7 @@ export class SessionOrchestrator {
             taskId: finishedSession.id,
             title: finishedSession.title,
             status,
+            text: text.slice(0, 500),
             summary: text.slice(0, 500),
           })
           if (!this.durable) this.bus.emit(`session:${parent.id}`, event)

@@ -292,7 +292,15 @@ export function registerSessionControlRoutes(
     const interrupted = await orchestrator.interruptSession(target.id)
     const refreshed = await store.getSession(target.id)
     if (refreshed?.sandboxId && refreshed.sandboxEndpoint && !ACTIVE_STATUSES.has(refreshed.status)) {
-      await orchestrator.checkpointAndRelease(refreshed.id).catch(() => {})
+      try {
+        await orchestrator.checkpointAndRelease(refreshed.id)
+      } catch (err) {
+        return reply.status(409).send({
+          ok: false,
+          interrupted,
+          error: err instanceof Error ? err.message : String(err),
+        })
+      }
     }
     return { ok: true, interrupted }
   })
