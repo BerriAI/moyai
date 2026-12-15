@@ -16,11 +16,22 @@ import { ActivityTracker, StaleWriterError } from "./activity.js"
 import { TurnStream } from "./turn-stream.js"
 import { AcpBridge } from "./acp-bridge.js"
 import {
+  extractRunnerTraceContext,
+  initRunnerTelemetry,
+  redactRunnerText,
+  registerRunnerHttpTelemetry,
+  shutdownRunnerTelemetry,
+  withRedactedSecrets,
+  withRunnerSpan,
+} from "./telemetry.js"
+import {
   createWorkspaceBundle,
   downloadBundle,
   extractWorkspaceBundle,
   uploadBundle,
 } from "./workspace.js"
+
+export { initRunnerTelemetry, shutdownRunnerTelemetry } from "./telemetry.js"
 
 function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
   if (signal.aborted) return Promise.reject(signal.reason)
@@ -40,9 +51,34 @@ export interface RunnerOptions {
   host?: string
 }
 
+const SECRET_ENV_KEY_RE = /(?:TOKEN|KEY|SECRET|PASSWORD|CREDENTIAL|AUTH)/i
+
+function collectTurnSecrets(req: {
+  gatewayApiKey?: string
+  gatewayMcpToken?: string
+  delegation?: { token?: string }
+  hindsight?: { token?: string }
+  env?: Record<string, string>
+}): string[] {
+  const secrets: string[] = []
+  if (req.gatewayApiKey) secrets.push(req.gatewayApiKey)
+  if (req.gatewayMcpToken) secrets.push(req.gatewayMcpToken)
+  if (req.delegation?.token) secrets.push(req.delegation.token)
+  if (req.hindsight?.token) secrets.push(req.hindsight.token)
+  if (req.env) {
+    for (const [key, value] of Object.entries(req.env)) {
+      if (SECRET_ENV_KEY_RE.test(key) && value) {
+        secrets.push(value)
+      }
+    }
+  }
+  return secrets
+}
+
 export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   const workspaceDir = options.workspaceDir ?? process.env.MOYAI_WORKSPACE_DIR ?? "/workspace"
   const app = Fastify({ logger: false })
+  registerRunnerHttpTelemetry(app)
   void app.register(fastifyRateLimit, { max: 300, timeWindow: "1 minute" })
   const activity = new ActivityTracker()
   const bridge = new AcpBridge()
@@ -109,8 +145,24 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   app.post("/restore", async (request, reply) => {
     const parsed = RunnerRestoreRequestSchema.parse(request.body)
     activity.assertEpoch(parsed.sessionId, parsed.writerEpoch)
-    const bundle = await downloadBundle(parsed.downloadUrl)
-    await extractWorkspaceBundle(workspaceDir, bundle)
+    const bundle = await withRunnerSpan(
+      "moyai.runner.restore",
+      { "moyai.session_id": parsed.sessionId, "moyai.writer_epoch": parsed.writerEpoch },
+      async (span) => {
+        const data = await withRunnerSpan(
+          "moyai.runner.bundle_download",
+          { "moyai.session_id": parsed.sessionId },
+          () => downloadBundle(parsed.downloadUrl),
+        )
+        span.setAttribute("moyai.checkpoint.bytes", data.length)
+        await withRunnerSpan(
+          "moyai.runner.bundle_extract",
+          { "moyai.session_id": parsed.sessionId, "moyai.checkpoint.bytes": data.length },
+          () => extractWorkspaceBundle(workspaceDir, data),
+        )
+        return data
+      },
+    )
     return reply.send({ ok: true, bytes: bundle.length })
   })
 
@@ -120,8 +172,24 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       throw new StaleWriterError("Workspace restore did not complete")
     }
     activity.assertEpoch(parsed.sessionId, parsed.writerEpoch)
-    const bundle = await createWorkspaceBundle(workspaceDir, parsed.nativeStatePaths)
-    await uploadBundle(parsed.uploadUrl, bundle)
+    const bundle = await withRunnerSpan(
+      "moyai.runner.checkpoint",
+      { "moyai.session_id": parsed.sessionId, "moyai.writer_epoch": parsed.writerEpoch },
+      async (span) => {
+        const data = await withRunnerSpan(
+          "moyai.runner.bundle_create",
+          { "moyai.session_id": parsed.sessionId },
+          () => createWorkspaceBundle(workspaceDir, parsed.nativeStatePaths),
+        )
+        span.setAttribute("moyai.checkpoint.bytes", data.length)
+        await withRunnerSpan(
+          "moyai.runner.bundle_upload",
+          { "moyai.session_id": parsed.sessionId, "moyai.checkpoint.bytes": data.length },
+          () => uploadBundle(parsed.uploadUrl, data),
+        )
+        return data
+      },
+    )
     return reply.send({ ok: true, bytes: bundle.length })
   })
 
@@ -173,6 +241,15 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       }
     }
 
+    const parentContext =
+      !request.headers.traceparent && parsed.attribution.traceparent
+        ? extractRunnerTraceContext(
+            undefined,
+            parsed.attribution.traceparent,
+            parsed.attribution.tracestate,
+          )
+        : undefined
+
     // Claim the workspace before the first await, including checkpoint restore.
     const controller = activity.startRun(parsed.runId)
     started.add(parsed.runId)
@@ -181,53 +258,84 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     turn = stream
     reply.hijack()
     stream.attach(reply.raw, 0)
-    const secrets = [
-      parsed.gatewayApiKey, parsed.gatewayMcpToken, parsed.delegation?.token, parsed.hindsight?.token,
-      parsed.env.GH_TOKEN, parsed.env.GITHUB_TOKEN, parsed.env.ANTHROPIC_API_KEY,
-    ].filter((secret): secret is string => Boolean(secret))
+    const secrets = collectTurnSecrets(parsed)
     let terminal: RunnerStreamEvent | undefined
     const emit = (event: RunnerStreamEvent) => {
       if (event.type === "complete" || event.type === "error") terminal = event
       else stream.emit(event, secrets)
     }
-    try {
-      if (parsed.restoreUrl) {
-        await mkdir(workspaceDir, { recursive: true })
-        const existing = await readdir(workspaceDir)
-        if (existing.length === 0) {
-          restorePending = true
-          await writeFile(restoreMarker, "1", "utf8")
+
+    await withRedactedSecrets(secrets, () =>
+      withRunnerSpan(
+        "moyai.runner.turn",
+        {
+          "moyai.session_id": parsed.sessionId,
+          "moyai.run_id": parsed.runId,
+          "moyai.harness_id": parsed.harness.id,
+          "moyai.model_id": parsed.modelId,
+          "moyai.writer_epoch": parsed.writerEpoch,
+        },
+        async () => {
+          if (parsed.restoreUrl) {
+            await withRunnerSpan(
+              "moyai.runner.restore",
+              { "moyai.session_id": parsed.sessionId, "moyai.run_id": parsed.runId },
+              async (span) => {
+                await mkdir(workspaceDir, { recursive: true })
+                const existing = await readdir(workspaceDir)
+                if (existing.length === 0) {
+                  restorePending = true
+                  await writeFile(restoreMarker, "1", "utf8")
+                }
+                const bundle = await abortable(downloadBundle(parsed.restoreUrl!), controller.signal)
+                controller.signal.throwIfAborted()
+                span.setAttribute("moyai.checkpoint.bytes", bundle.length)
+                if (!restorePending) {
+                  restorePending = true
+                  await writeFile(restoreMarker, "1", "utf8")
+                }
+                const entries = await readdir(workspaceDir)
+                await Promise.all(
+                  entries.map((entry) => rm(join(workspaceDir, entry), { recursive: true, force: true })),
+                )
+                await extractWorkspaceBundle(workspaceDir, bundle)
+                await rm(restoreMarker, { force: true })
+                restorePending = false
+              },
+            )
+          }
+          controller.signal.throwIfAborted()
+          if (files.length > 0) {
+            await withRunnerSpan(
+              "moyai.runner.workspace_files",
+              { "moyai.session_id": parsed.sessionId, "moyai.workspace.file_count": files.length },
+              async () => {
+                for (const [relPath, content] of files) {
+                  const fullPath = resolve(wsRoot, relPath)
+                  await mkdir(dirname(fullPath), { recursive: true })
+                  await writeFile(fullPath, content, "utf8")
+                }
+              },
+            )
+          }
+          controller.signal.throwIfAborted()
+          await bridge.runTurn(parsed, workspaceDir, controller.signal, emit)
+        },
+        { parentContext },
+      ),
+    )
+      .catch((err) => {
+        terminal = {
+          type: "error",
+          message: redactRunnerText(err instanceof Error ? err.message : String(err), secrets),
         }
-        const bundle = await abortable(downloadBundle(parsed.restoreUrl), controller.signal)
-        controller.signal.throwIfAborted()
-        if (!restorePending) {
-          restorePending = true
-          await writeFile(restoreMarker, "1", "utf8")
-        }
-        const entries = await readdir(workspaceDir)
-        await Promise.all(
-          entries.map((entry) => rm(join(workspaceDir, entry), { recursive: true, force: true })),
-        )
-        await extractWorkspaceBundle(workspaceDir, bundle)
-        await rm(restoreMarker, { force: true })
-        restorePending = false
-      }
-      controller.signal.throwIfAborted()
-      for (const [relPath, content] of files) {
-        const fullPath = resolve(wsRoot, relPath)
-        await mkdir(dirname(fullPath), { recursive: true })
-        await writeFile(fullPath, content, "utf8")
-      }
-      controller.signal.throwIfAborted()
-      await bridge.runTurn(parsed, workspaceDir, controller.signal, emit)
-    } catch (err) {
-      terminal = { type: "error", message: err instanceof Error ? err.message : String(err) }
-    } finally {
-      activity.finishRun(parsed.runId)
-      if (controller.signal.aborted) terminal = { type: "interrupted" }
-      stream.emit(terminal ?? { type: "error", message: "Adapter exited without a result" }, secrets)
-      stream.finish()
-    }
+      })
+      .finally(() => {
+        activity.finishRun(parsed.runId)
+        if (controller.signal.aborted) terminal = { type: "interrupted" }
+        stream.emit(terminal ?? { type: "error", message: "Adapter exited without a result" }, secrets)
+        stream.finish()
+      })
   })
 
   return app
@@ -236,9 +344,15 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
 // Start server when run directly
 const isMain = import.meta.url === `file://${process.argv[1]}`
 if (isMain) {
+  initRunnerTelemetry()
   const port = Number(process.env.PORT ?? 8788)
   const host = process.env.HOST ?? "0.0.0.0"
   const app = createRunnerApp()
+  for (const sig of ["SIGTERM", "SIGINT"] as const) {
+    process.once(sig, () => {
+      void app.close().finally(() => shutdownRunnerTelemetry()).finally(() => process.exit(0))
+    })
+  }
   app.listen({ port, host }).then(() => {
     console.log(`[moyai-runner] listening on http://${host}:${port}`)
   })

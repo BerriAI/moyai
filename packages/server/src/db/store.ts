@@ -164,9 +164,16 @@ export class PostgresStore implements Store {
     await this.db.update(automationsTable).set({ lastRunAt: new Date() }).where(eq(automationsTable.id, id))
   }
 
-  async enqueue(command: SessionCommand, userId: string, teamId: string | null, interactive = false) {
-    await this.db.execute(sql`INSERT INTO session_commands (id, session_id, run_id, kind, user_id, team_id, interactive)
-      VALUES (${command.id}, ${command.sessionId}, ${command.runId}, ${command.kind}, ${userId}, ${teamId}, ${interactive})
+  async enqueue(
+    command: SessionCommand,
+    userId: string,
+    teamId: string | null,
+    interactive = false,
+    traceparent: string | null = null,
+    tracestate: string | null = null,
+  ) {
+    await this.db.execute(sql`INSERT INTO session_commands (id, session_id, run_id, kind, user_id, team_id, interactive, traceparent, tracestate)
+      VALUES (${command.id}, ${command.sessionId}, ${command.runId}, ${command.kind}, ${userId}, ${teamId}, ${interactive}, ${traceparent}, ${tracestate})
       ON CONFLICT (id) DO NOTHING`)
   }
 
@@ -197,9 +204,16 @@ export class PostgresStore implements Store {
   async claimTurn(runId: string, workerId: string) {
     const result = await this.db.execute(sql`UPDATE session_commands SET worker_id = ${workerId}
       WHERE id = ${runId} AND kind = 'turn'
-      RETURNING user_id AS "userId", team_id AS "teamId", interactive, submitted, restore, runner_cursor AS cursor`)
+      RETURNING user_id AS "userId", team_id AS "teamId", interactive, submitted, restore, runner_cursor AS cursor, traceparent, tracestate`)
     return result.rows[0] as {
-      userId: string; teamId: string | null; interactive: boolean; submitted: boolean; restore: boolean; cursor: number
+      userId: string
+      teamId: string | null
+      interactive: boolean
+      submitted: boolean
+      restore: boolean
+      cursor: number
+      traceparent: string | null
+      tracestate: string | null
     } | undefined
   }
 

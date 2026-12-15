@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto"
 import { EventEmitter } from "node:events"
+import { SpanKind, SpanStatusCode } from "@opentelemetry/api"
 import {
   DEFAULT_BLUEPRINTS,
   DEFAULT_HARNESSES,
@@ -14,7 +15,7 @@ import {
 import type { AppConfig } from "../config.js"
 import { PostgresStore, type SessionCommand, type Store } from "../db/store.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
-import { moyaiMetrics, withSpan } from "../telemetry.js"
+import { currentTracestate, extractTraceContext, injectTraceHeaders, moyaiMetrics, withSpan } from "../telemetry.js"
 import { leaseSeconds, type RunnerEndpoint, type SandboxProvider } from "./opensandbox.js"
 import type { CheckpointStorage } from "./storage.js"
 import { GitHubAccess } from "../github.js"
@@ -57,6 +58,8 @@ interface Recovery {
   submitted: boolean
   cursor: number
   restore: boolean
+  traceparent?: string | null
+  tracestate?: string | null
 }
 
 class LostOwnership extends Error {}
@@ -141,8 +144,24 @@ export class SessionOrchestrator {
   }
 
   async createSession(params: NewSession): Promise<Session> {
-    const account = await this.gateway.login?.account(params.userId)
-    return this.store.createSession(this.newSession({ ...params, teamId: account ? account.user.teamId : params.teamId }))
+    const harness = this.getHarness(params.harnessId ?? "claude-code")
+    const blueprint = this.getBlueprint(params.blueprintId ?? "portable-default")
+    return withSpan(
+      "moyai.session.create",
+      {
+        "moyai.user_id": params.userId,
+        "moyai.harness_id": harness.id,
+        "moyai.blueprint_id": blueprint.id,
+        "moyai.model_id": params.modelId ?? this.config.defaultModel,
+        ...(params.botId ? { "moyai.bot_id": params.botId } : {}),
+      },
+      async (span) => {
+        const account = await this.gateway.login?.account(params.userId)
+        const session = this.newSession({ ...params, teamId: account ? account.user.teamId : params.teamId })
+        span.setAttribute("moyai.session_id", session.id)
+        return this.store.createSession(session)
+      },
+    )
   }
 
   private newSession(params: NewSession): Session {
@@ -198,7 +217,7 @@ export class SessionOrchestrator {
         parentSessionId = chat.id
       }
       const summary = input.prompt.length > 48 ? `${input.prompt.slice(0, 48)}…` : input.prompt
-      const session = await store.createSession({
+      const sessionDraft = {
         ...this.newSession({
           userId, teamId, parentSessionId, botId: bot?.id,
           title: automation ? `[Auto] ${automation.name}` : `${bot?.name}: ${summary}`,
@@ -206,7 +225,19 @@ export class SessionOrchestrator {
           blueprintId: bot?.blueprintId ?? automation?.blueprintId, modelId: bot?.modelId,
         }),
         taskKey: key, automationId: automation?.id ?? null,
-      })
+      }
+      const session = await withSpan(
+        "moyai.session.create",
+        {
+          "moyai.session_id": sessionDraft.id,
+          "moyai.user_id": userId,
+          "moyai.harness_id": sessionDraft.harnessId,
+          "moyai.blueprint_id": sessionDraft.blueprintId,
+          "moyai.model_id": sessionDraft.modelId,
+          ...(bot?.id ? { "moyai.bot_id": bot.id } : {}),
+        },
+        () => store.createSession(sessionDraft),
+      )
       const { run } = await this.enqueueTurn(store, session, {
         sessionId: session.id, prompt: input.prompt, operationKey: key, userId, teamId,
       })
@@ -245,7 +276,15 @@ export class SessionOrchestrator {
     if (!this.durable) this.bus.emit(`session:${session.id}`, event)
     const teamId = params.teamId ?? session.teamId
     if (this.durable && store instanceof PostgresStore) {
-      await store.enqueue({ id: run.id, kind: "turn", sessionId: session.id, runId: run.id }, params.userId, teamId, params.interactive)
+      const traceHeaders = injectTraceHeaders()
+      await store.enqueue(
+        { id: run.id, kind: "turn", sessionId: session.id, runId: run.id },
+        params.userId,
+        teamId,
+        params.interactive,
+        traceHeaders.traceparent ?? null,
+        traceHeaders.tracestate ?? null,
+      )
     }
     return { run, deduplicated: false }
   }
@@ -312,7 +351,10 @@ export class SessionOrchestrator {
     try {
       const { endpoint, headers } = await this.runner(session)
       await fetch(`${endpoint}/turns/${runId}/interrupt`, {
-        method: "POST", headers, redirect: "error", signal: AbortSignal.timeout(5_000),
+        method: "POST",
+        headers: injectTraceHeaders(headers),
+        redirect: "error",
+        signal: AbortSignal.timeout(5_000),
       })
     } catch {
       // Best-effort cleanup when abandoning a turn; runner may be unreachable.
@@ -395,7 +437,7 @@ export class SessionOrchestrator {
     const harness = this.getHarness(run.harnessId)
     const attribution = this.gateway.buildAttributionHeaders({
       userId, teamId: this.gateway.login ? access.teamId : teamId,
-      sessionId, runId: run.id, harnessId: harness.id, traceparent,
+      sessionId, runId: run.id, harnessId: harness.id, traceparent, tracestate: currentTracestate(),
     })
     const handoff = await this.buildHarnessHandoff(session, run)
     const repositories = await this.github.workspaceContext(session.userId)
@@ -442,9 +484,14 @@ export class SessionOrchestrator {
 
   private async executeRun(run: Run, actor: TurnActor, recovery?: Recovery): Promise<void> {
     const { sessionId } = run
+    const parentContext = recovery?.traceparent
+      ? extractTraceContext(undefined, recovery.traceparent, recovery.tracestate ?? undefined)
+      : undefined
     await withSpan("moyai.session.run", {
       "moyai.session_id": sessionId, "moyai.run_id": run.id,
       "moyai.harness_id": run.harnessId, "moyai.model_id": run.modelId,
+      "moyai.user_id": actor.userId,
+      ...(actor.teamId ? { "moyai.team_id": actor.teamId } : {}),
     }, async (span, traceparent) => {
       const startedAt = Date.now()
       let firstTokenRecorded = false
@@ -454,12 +501,21 @@ export class SessionOrchestrator {
       let boundSession: Session | undefined
       let response: Response | undefined
       const finish = async (status: "completed" | "interrupted" | "failed", text: string): Promise<boolean> => {
-        return this.writeRun(run, recovery, async store => {
+        const finished = await this.writeRun(run, recovery, async store => {
           const current = await store.getRun(run.id)
-          if (!current || current.finishedAt) return false
+          if (!current || current.finishedAt) {
+            if (current?.status === "failed") {
+              span.setStatus({ code: SpanStatusCode.ERROR, message: current.error ?? text })
+            }
+            return false
+          }
           await this.finishRun(store, current, status, text)
           return true
         })
+        if (finished && status === "failed") {
+          span.setStatus({ code: SpanStatusCode.ERROR, message: text })
+        }
+        return finished
       }
 
       try {
@@ -472,6 +528,7 @@ export class SessionOrchestrator {
         )
         boundSession = session
         const sandboxId = session.sandboxId!
+        span.setAttribute("moyai.sandbox.id", sandboxId)
         if (this.sandboxes.renew) {
           const renew = () => this.sandboxes.renew!(sandboxId, leaseSeconds(blueprint))
           await renew().catch(() => console.warn(`Could not renew sandbox ${sandboxId}. Retrying on next interval.`))
@@ -482,17 +539,8 @@ export class SessionOrchestrator {
         }
         const { endpoint, headers } = target
         const signal = recovery?.signal
-        if (recovery?.submitted) {
-          // Once POST may have reached the harness, only attach. A missing journal
-          // is ambiguous even if the sandbox itself appears healthy.
-          const query = new URLSearchParams({ sessionId, epoch: String(run.writerEpoch), after: String(recovery.cursor) })
-          response = await fetch(`${endpoint}/turns/${run.id}/events?${query}`, { headers, redirect: "error", signal })
-          // The runner has discarded the requested cursor. Retrying cannot recover it.
-          if (response.status === 409) {
-            if (await finish("failed", unavailable)) await this.interruptRunner(session, run.id)
-            return
-          }
-        } else {
+        let turnBody: string | undefined
+        if (!recovery?.submitted) {
           let effectiveRestoreUrl = restoreUrl
           if (recovery) {
             const activity = await this.sandboxes.checkActivity(endpoint, headers).catch(err => {
@@ -508,52 +556,99 @@ export class SessionOrchestrator {
               effectiveRestoreUrl = await this.storage.getDownloadUrl(session.latestCheckpointKey)
             }
           }
-          const body = await this.runnerRequest(session, run, blueprint, actor, traceparent, effectiveRestoreUrl, secrets)
+          turnBody = await this.runnerRequest(session, run, blueprint, actor, traceparent, effectiveRestoreUrl, secrets)
           if (recovery) {
             await this.writeRun(run, recovery, async store => {
               if (store instanceof PostgresStore) await store.markSubmitted(run.id)
             })
           }
           submitted = true
-          response = await fetch(`${endpoint}/turns`, {
-            method: "POST", headers: { ...headers, "content-type": "application/json" }, redirect: "error", signal, body,
-          })
         }
-        if (!response.ok || !response.body) {
-          throw new Error(`Runner error (${response.status}): ${await response.text().catch(() => "")}`)
-        }
-        let finalText = ""
-        for await (const event of runnerEvents(response.body, secrets)) {
-          if (event.type === "complete") return await finish("completed", event.text || finalText)
-          if (event.type === "interrupted") return await finish("interrupted", "Run interrupted by user")
-          if (event.type === "error") return await finish("failed", event.message)
-          if (event.type === "delta") {
-            finalText += event.text
-            if (!firstTokenRecorded) {
-              firstTokenRecorded = true
-              moyaiMetrics.timeToFirstOutputMs.record(Date.now() - startedAt, {
-                harness: run.harnessId, profile: session.runtimeProfile,
+        await withSpan(
+          "moyai.sandbox.turn",
+          {
+            "moyai.session_id": sessionId,
+            "moyai.run_id": run.id,
+            "moyai.sandbox.id": sandboxId,
+            "http.request.method": recovery?.submitted ? "GET" : "POST",
+          },
+          async (turnSpan) => {
+            if (recovery?.submitted) {
+              // Once POST may have reached the harness, only attach. A missing journal
+              // is ambiguous even if the sandbox itself appears healthy.
+              const query = new URLSearchParams({ sessionId, epoch: String(run.writerEpoch), after: String(recovery.cursor) })
+              response = await fetch(`${endpoint}/turns/${run.id}/events?${query}`, {
+                headers: injectTraceHeaders(headers),
+                redirect: "error",
+                signal,
+              })
+              turnSpan.setAttribute("http.response.status_code", response.status)
+              // The runner has discarded the requested cursor. Retrying cannot recover it.
+              if (response.status === 409) {
+                turnSpan.setStatus({ code: SpanStatusCode.ERROR, message: unavailable })
+                if (await finish("failed", unavailable)) await this.interruptRunner(session, run.id)
+                return
+              }
+            } else {
+              response = await fetch(`${endpoint}/turns`, {
+                method: "POST",
+                headers: injectTraceHeaders({ ...headers, "content-type": "application/json" }),
+                redirect: "error",
+                signal,
+                body: turnBody,
+              })
+              turnSpan.setAttribute("http.response.status_code", response.status)
+            }
+            if (!response.ok || !response.body) {
+              throw new Error(`Runner error (${response.status}): ${await response.text().catch(() => "")}`)
+            }
+            let finalText = ""
+            for await (const event of runnerEvents(response.body, secrets)) {
+              if (event.type === "complete") {
+                await finish("completed", event.text || finalText)
+                return
+              }
+              if (event.type === "interrupted") {
+                await finish("interrupted", "Run interrupted by user")
+                return
+              }
+              if (event.type === "error") {
+                turnSpan.setStatus({ code: SpanStatusCode.ERROR, message: event.message })
+                await finish("failed", event.message)
+                return
+              }
+              if (event.type === "delta") {
+                finalText += event.text
+                if (!firstTokenRecorded) {
+                  firstTokenRecorded = true
+                  span.addEvent("first_token")
+                  turnSpan.addEvent("first_token")
+                  moyaiMetrics.timeToFirstOutputMs.record(Date.now() - startedAt, {
+                    harness: run.harnessId, profile: session.runtimeProfile,
+                  })
+                }
+              }
+              await this.writeRun(run, recovery, async store => {
+                const { type, ...payload } = event
+                if (type === "native_session") {
+                  await store.updateSession(sessionId, { nativeSessionId: event.nativeSessionId })
+                } else if (type !== "message") {
+                  if (event.type === "approval_request") {
+                    await store.createApproval({
+                      id: event.approvalId, sessionId, runId: run.id, toolName: event.toolName,
+                      summary: event.summary, input: event.input, status: "pending", decidedBy: null,
+                      decidedAt: null, createdAt: new Date().toISOString(),
+                    })
+                  }
+                  await this.record(store, sessionId, run.id, type === "delta" ? "assistant_delta" : type, payload)
+                }
+                if (recovery && store instanceof PostgresStore) await store.advanceCursor(run.id)
               })
             }
-          }
-          await this.writeRun(run, recovery, async store => {
-            const { type, ...payload } = event
-            if (type === "native_session") {
-              await store.updateSession(sessionId, { nativeSessionId: event.nativeSessionId })
-            } else if (type !== "message") {
-              if (event.type === "approval_request") {
-                await store.createApproval({
-                  id: event.approvalId, sessionId, runId: run.id, toolName: event.toolName,
-                  summary: event.summary, input: event.input, status: "pending", decidedBy: null,
-                  decidedAt: null, createdAt: new Date().toISOString(),
-                })
-              }
-              await this.record(store, sessionId, run.id, type === "delta" ? "assistant_delta" : type, payload)
-            }
-            if (recovery && store instanceof PostgresStore) await store.advanceCursor(run.id)
-          })
-        }
-        throw new Error("Runner stream ended without a terminal result")
+            throw new Error("Runner stream ended without a terminal result")
+          },
+          { kind: SpanKind.CLIENT },
+        )
       } catch (error) {
         if (error instanceof LostOwnership) return
         if (error instanceof RunnerBusy) throw error
@@ -566,7 +661,7 @@ export class SessionOrchestrator {
         clearInterval(renewal)
         await response?.body?.cancel().catch(() => {})
       }
-    })
+    }, { parentContext })
   }
 
   private async history(run: Run) {
@@ -606,58 +701,71 @@ export class SessionOrchestrator {
     }
     if (!session.sandboxEndpoint) return false
     const { endpoint, headers } = await this.runner(session)
-    const res = await fetch(`${endpoint}/turns/${active.id}/interrupt`, { method: "POST", headers, redirect: "error" })
+    const res = await fetch(`${endpoint}/turns/${active.id}/interrupt`, {
+      method: "POST",
+      headers: injectTraceHeaders(headers),
+      redirect: "error",
+    })
     // The runner sends a terminal event on the active stream. Let finish()
     // commit the interruption and report it to the parent exactly once.
     return res.ok && (await res.json() as { ok: boolean }).ok
   }
 
   async decideApproval(approvalId: string, approved: boolean, userId: string, reason?: string) {
-    const approval = await this.store.getApproval(approvalId)
-    if (!approval) throw new Error(`Approval ${approvalId} not found`)
-    if (approval.status !== "pending") throw new Error("Approval already decided")
-    const session = await this.store.getSession(approval.sessionId)
-    if (!session?.sandboxEndpoint) throw new Error("Session sandbox is not active")
+    return withSpan(
+      "moyai.approval.decide",
+      { "moyai.approval_id": approvalId, "moyai.approval.approved": approved, "moyai.user_id": userId },
+      async (span) => {
+        const approval = await this.store.getApproval(approvalId)
+        if (!approval) throw new Error(`Approval ${approvalId} not found`)
+        span.setAttribute("moyai.session_id", approval.sessionId)
+        span.setAttribute("moyai.run_id", approval.runId)
+        if (approval.status !== "pending") throw new Error("Approval already decided")
+        const session = await this.store.getSession(approval.sessionId)
+        if (!session?.sandboxEndpoint) throw new Error("Session sandbox is not active")
 
-    if (this.durable) {
-      return this.durable.withSession(session.id, async tx => {
-        const updated = await tx.changeApproval(approval, session, {
-          status: approved ? "approved" : "denied", decidedBy: userId, decidedAt: new Date().toISOString(),
+        if (this.durable) {
+          return this.durable.withSession(session.id, async tx => {
+            const updated = await tx.changeApproval(approval, session, {
+              status: approved ? "approved" : "denied", decidedBy: userId, decidedAt: new Date().toISOString(),
+            })
+            if (!updated) throw new Error("Approval is no longer active")
+            await tx.enqueue({ id: approvalId, sessionId: session.id, runId: approval.runId, kind: "approval" }, userId, session.teamId)
+            await tx.appendEvent(session.id, approval.runId, "approval_decision", { approvalId, approved, decidedBy: userId, reason })
+            return updated
+          })
+        }
+        const { endpoint, headers } = await this.runner(session)
+        const approveUrl = `${endpoint}/approvals/${encodeURIComponent(approvalId)}/decide`
+        // ACP can call the relay as soon as it receives either decision, before
+        // the runner's HTTP response reaches us. Commit the transition first.
+        const updated = await this.store.changeApproval(approval, session, {
+          status: approved ? "approved" : "denied",
+          decidedBy: userId,
+          decidedAt: new Date().toISOString(),
         })
         if (!updated) throw new Error("Approval is no longer active")
-        await tx.enqueue({ id: approvalId, sessionId: session.id, runId: approval.runId, kind: "approval" }, userId, session.teamId)
-        await tx.appendEvent(session.id, approval.runId, "approval_decision", { approvalId, approved, decidedBy: userId, reason })
+        try {
+          const res = await fetch(approveUrl, {
+            method: "POST",
+            headers: injectTraceHeaders({ ...headers, "content-type": "application/json" }),
+            redirect: "error",
+            body: JSON.stringify({ approvalId, approved, reason }),
+          })
+          if (!res.ok) throw new Error(`Runner rejected approval decision (${res.status})`)
+        } catch (error) {
+          await this.store.changeApproval(updated, session, { status: "pending", decidedBy: null, decidedAt: null })
+          throw error
+        }
+        await this.emitEvent(session.id, approval.runId, "approval_decision", {
+          approvalId,
+          approved,
+          decidedBy: userId,
+          reason,
+        })
         return updated
-      })
-    }
-    const { endpoint, headers } = await this.runner(session)
-    const approveUrl = `${endpoint}/approvals/${encodeURIComponent(approvalId)}/decide`
-    // ACP can call the relay as soon as it receives either decision, before
-    // the runner's HTTP response reaches us. Commit the transition first.
-    const updated = await this.store.changeApproval(approval, session, {
-      status: approved ? "approved" : "denied",
-      decidedBy: userId,
-      decidedAt: new Date().toISOString(),
-    })
-    if (!updated) throw new Error("Approval is no longer active")
-    try {
-      const res = await fetch(approveUrl, {
-        method: "POST",
-        headers: { ...headers, "content-type": "application/json" }, redirect: "error",
-        body: JSON.stringify({ approvalId, approved, reason }),
-      })
-      if (!res.ok) throw new Error(`Runner rejected approval decision (${res.status})`)
-    } catch (error) {
-      await this.store.changeApproval(updated, session, { status: "pending", decidedBy: null, decidedAt: null })
-      throw error
-    }
-    await this.emitEvent(session.id, approval.runId, "approval_decision", {
-      approvalId,
-      approved,
-      decidedBy: userId,
-      reason,
-    })
-    return updated
+      },
+    )
   }
 
   async deliverControl(command: SessionCommand) {
@@ -670,7 +778,12 @@ export class SessionOrchestrator {
       throw new Error("Waiting for runner binding")
     }
     const { endpoint, headers } = await this.runner(session)
-    const options = { method: "POST", headers, redirect: "error", signal: AbortSignal.timeout(10_000) } as const
+    const options = {
+      method: "POST",
+      headers: injectTraceHeaders(headers),
+      redirect: "error",
+      signal: AbortSignal.timeout(10_000),
+    } as const
     if (command.kind === "interrupt") {
       const res = await fetch(`${endpoint}/turns/${run.id}/interrupt`, options)
       if (!res.ok || !(await res.json() as { ok: boolean }).ok) throw new Error("Turn not active")
@@ -678,7 +791,8 @@ export class SessionOrchestrator {
       const approval = await this.store.getApproval(command.id)
       if (!approval || approval.runId !== run.id || approval.status === "pending") return
       const res = await fetch(`${endpoint}/approvals/${encodeURIComponent(approval.id)}/decide`, {
-        ...options, headers: { ...headers, "content-type": "application/json" },
+        ...options,
+        headers: injectTraceHeaders({ ...headers, "content-type": "application/json" }),
         body: JSON.stringify({ approvalId: approval.id, approved: approval.status === "approved" }),
       })
       if (!res.ok) throw new Error("Approval delivery failed")
@@ -737,7 +851,7 @@ export class SessionOrchestrator {
       try {
         const res = await fetch(`${endpoint}/checkpoint`, {
           method: "POST", signal: AbortSignal.timeout(90_000),
-          headers: { ...headers, "content-type": "application/json" }, redirect: "error",
+          headers: injectTraceHeaders({ ...headers, "content-type": "application/json" }), redirect: "error",
           body: JSON.stringify({
             sessionId: session.id,
             writerEpoch: session.writerEpoch,
