@@ -249,7 +249,7 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
           refresh_token: "oidc-refresh-3",
         })
       }
-      if (url.startsWith(gatewayUrl)) {
+      if (new URL(url).origin === gatewayUrl) {
         // Must NEVER call LiteLLM /token or /register in Option A.
         assert.notEqual(url, `${gatewayUrl}/token`)
         assert.notEqual(url, `${gatewayUrl}/register`)
