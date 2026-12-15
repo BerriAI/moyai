@@ -56,7 +56,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   app.post("/reset", async (request, reply) => {
     const { bind, release } = (request.body ?? {}) as { bind?: string; release?: string }
     const owner = activity.getActivity().sessionId
-    if (resetting || (bind && owner) || (release && owner !== release)) {
+    if (resetting || (bind && owner && owner !== bind) || (release && owner !== release)) {
       throw new StaleWriterError("Workspace already reserved or ownership changed")
     }
     activity.reset()

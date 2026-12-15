@@ -97,6 +97,7 @@ describe("@moyai/runner", () => {
     assert.equal((await app.inject({ method: "POST", url: "/turns", payload })).statusCode, 409)
     const reset = (body: object) => app.inject({ method: "POST", url: "/reset", payload: body })
     assert.equal((await reset({ bind: "other" })).statusCode, 409)
+    assert.equal((await reset({ bind: "session" })).statusCode, 200)
     assert.equal((await reset({ release: "session" })).statusCode, 200)
     assert.equal((await app.inject(replay + "0")).statusCode, 404)
   })
