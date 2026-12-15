@@ -674,6 +674,42 @@ test("a Slack follow-up that waits for the unfinished first turn is admitted bef
   }
 })
 
+test("a Slack follow-up keeps waiting through approval and checkpointing after a busy turn", async t => {
+  let attempted = false
+  const { store, send, link, starts, signIn, workspace } = await setup(undefined, async prompt => {
+    if (prompt === "continue" && !attempted) {
+      attempted = true
+      throw new SessionBusy()
+    }
+  })
+  try {
+    await signIn("first")
+    const code = (await send(slackEvent("link")))!.split("`")[1]
+    await link(code, false)
+    const root = "1700.100"
+    await send(slackEvent("start", "channel", "U2", { ts: root }))
+    const statuses = ["waiting_approval", "checkpointing", "idle"] as const
+    const observed: string[] = []
+    const readSession = store.getSession.bind(store)
+    t.mock.method(store, "getSession", async (id: string) => {
+      const session = await readSession(id)
+      if (!session || !attempted || observed.length === statuses.length) return session
+      const status = statuses[observed.length]
+      observed.push(status)
+      return { ...session, status }
+    })
+
+    assert.equal(await send(slackEvent("continue", "channel", "U2", {
+      type: "message", threadTs: root, ts: "1700.101",
+    })), "answer")
+    assert.deepEqual(observed, statuses)
+    assert.deepEqual(starts.map(turn => turn.prompt), ["start", "continue"])
+    assert.equal(starts[0].sessionId, starts[1].sessionId)
+  } finally {
+    await workspace.close()
+  }
+})
+
 test("rotating Slack app credentials during an in-flight turn still delivers the reply", async () => {
   const store = new MemoryStore()
   const devConfig = loadConfig({

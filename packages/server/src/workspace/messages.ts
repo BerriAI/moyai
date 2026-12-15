@@ -367,8 +367,9 @@ export class WorkspaceMessages {
       for (;;) {
         if (signal.aborted) return
         if (await this.store.findRunByOperationKey(session.id, message.id)) return
-        if (["archived", "checkpointing", "waiting_approval"].includes(session.status)) throw new SessionBusy()
+        if (session.status === "archived") throw new SessionBusy()
         try {
+          if (session.status === "checkpointing" || session.status === "waiting_approval") throw new SessionBusy()
           started = await this.sessions.startTurn({
             userId, sessionId: session.id, teamId: session.teamId, prompt, operationKey: message.id,
             interactive: Boolean(this.login && direct && link.allowTools === true), loginRevision: revision,
