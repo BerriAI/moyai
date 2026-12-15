@@ -56,14 +56,19 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     return reply.status(500).send({ error: message })
   })
 
+  const activityState = () => ({
+    ...activity.getActivity(),
+    ...(restorePending ? { needsRestore: true } : {}),
+  })
+
   app.get("/health", async () => ({
     status: "ok",
     role: "moyai-runner",
     workspaceDir,
-    activity: activity.getActivity(),
+    activity: activityState(),
   }))
 
-  app.get("/activity", async () => activity.getActivity())
+  app.get("/activity", async () => activityState())
 
   let resetting = false
   app.post("/reset", async (request, reply) => {
@@ -101,6 +106,9 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
 
   app.post("/checkpoint", async (request, reply) => {
     const parsed = RunnerCheckpointRequestSchema.parse(request.body)
+    if (restorePending) {
+      throw new StaleWriterError("Workspace restore did not complete")
+    }
     activity.assertEpoch(parsed.sessionId, parsed.writerEpoch)
     const bundle = await createWorkspaceBundle(workspaceDir, parsed.nativeStatePaths)
     await uploadBundle(parsed.uploadUrl, bundle)
@@ -176,6 +184,9 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       if (parsed.restoreUrl) {
         const bundle = await abortable(downloadBundle(parsed.restoreUrl), controller.signal)
         controller.signal.throwIfAborted()
+        await mkdir(workspaceDir, { recursive: true })
+        const entries = await readdir(workspaceDir)
+        await Promise.all(entries.map((entry) => rm(join(workspaceDir, entry), { recursive: true, force: true })))
         await extractWorkspaceBundle(workspaceDir, bundle)
         restorePending = false
       }
@@ -190,10 +201,6 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     } catch (err) {
       terminal = { type: "error", message: err instanceof Error ? err.message : String(err) }
     } finally {
-      if (restorePending) {
-        const entries = await readdir(workspaceDir).catch(() => [])
-        await Promise.all(entries.map((entry) => rm(join(workspaceDir, entry), { recursive: true, force: true }).catch(() => {})))
-      }
       activity.finishRun(parsed.runId)
       if (controller.signal.aborted) terminal = { type: "interrupted" }
       stream.emit(terminal ?? { type: "error", message: "Adapter exited without a result" }, secrets)
