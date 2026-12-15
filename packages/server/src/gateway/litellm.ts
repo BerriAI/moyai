@@ -14,20 +14,18 @@ export class LiteLLMGateway {
     if (config.authMode === "litellm" && !login) throw new SignInRequired()
   }
 
-  get mcpEnabled() {
-    return this.config.gatewayMcp
-  }
-
   get baseUrl(): string {
     return this.config.litellmApiBase
   }
 
-  async runnerAccess(userId: string, runId: string, traceparent: string) {
+  async runnerAccess(userId: string, runId: string, traceparent: string, allowMcp = false) {
     if (!this.login) return { gatewayBaseUrl: this.baseUrl, gatewayApiKey: this.config.litellmApiKey }
     const { revision, user } = await this.login.account(userId)
+    const access = { userId, revision, runId, traceparent, expires: Date.now() + 3600000 }
     return {
       gatewayBaseUrl: `${this.login.publicUrl}/api/internal/gateway/v1`,
-      gatewayApiKey: this.login.seal("run", { userId, revision, runId, traceparent, expires: Date.now() + 3600000 }),
+      gatewayApiKey: this.login.seal("run", access),
+      gatewayMcpToken: allowMcp ? this.login.seal("run-mcp", access) : undefined,
       teamId: user.teamId,
     }
   }
@@ -105,6 +103,7 @@ export class LiteLLMGateway {
     for (const path of ["/v1/mcp/server", "/mcp/server"]) {
       try {
         const res = await this.catalog(userId, path)
+        if (this.login && res.status === 401) throw new SignInRequired()
         if (!res.ok) continue
         const raw = (await res.json()) as unknown
         const items = Array.isArray(raw)
@@ -131,7 +130,8 @@ export class LiteLLMGateway {
           .filter((x): x is GatewayMcpServer => x !== null)
         if (items.length > 0 && servers.length === 0) continue
         return servers
-      } catch {
+      } catch (error) {
+        if (error instanceof SignInRequired) throw error
         // Try the alternate endpoint without exposing gateway response details.
       }
     }

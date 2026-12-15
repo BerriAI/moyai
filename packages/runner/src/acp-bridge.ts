@@ -3,7 +3,10 @@ import { access, constants } from "node:fs/promises"
 import { delimiter, join } from "node:path"
 import { Readable, Writable } from "node:stream"
 import { randomUUID } from "node:crypto"
-import { client, methods, ndJsonStream, PROTOCOL_VERSION, type McpServer, type SessionConfigOption, type NewSessionResponse, type PromptResponse } from "@agentclientprotocol/sdk/unstable"
+import {
+  client, methods, ndJsonStream, PROTOCOL_VERSION,
+  type AgentCapabilities, type McpServer, type SessionConfigOption, type NewSessionResponse, type PromptResponse,
+} from "@agentclientprotocol/sdk/unstable"
 import type { RunnerStreamEvent, RunnerTurnRequest } from "@moyai/shared"
 import { withGitHubCredentials } from "./github-credentials.js"
 
@@ -42,6 +45,21 @@ function assertHttpUrl(raw: string): URL {
     throw new Error(`Gateway host '${parsed.hostname}' is not in MOYAI_ALLOWED_GATEWAY_HOSTS`)
   }
   return parsed
+}
+
+export function gatewayMcpServers(
+  req: Pick<RunnerTurnRequest, "gatewayMcpToken" | "gatewayBaseUrl">,
+  capabilities?: AgentCapabilities,
+): McpServer[] {
+  if (!req.gatewayMcpToken || !capabilities?.mcpCapabilities?.http) return []
+  const base = assertHttpUrl(stripTrailingSlashes(req.gatewayBaseUrl))
+  if (!base.pathname.endsWith("/api/internal/gateway/v1")) return []
+  return [{
+    type: "http",
+    name: "litellm",
+    url: new URL("mcp", base).href,
+    headers: [{ name: "Authorization", value: `Bearer ${req.gatewayMcpToken}` }],
+  }]
 }
 
 export type ApprovalResolver = (decision: { approved: boolean; reason?: string }) => void
@@ -213,14 +231,7 @@ export class AcpBridge {
               })
             }
           }
-          const mcpServers: McpServer[] = []
-          if (req.gatewayMcp && caps?.mcpCapabilities?.http) {
-            const gateway = assertHttpUrl(req.gatewayBaseUrl)
-            gateway.pathname = gateway.pathname.replace(/\/v1\/?$/, "") + "/mcp"
-            mcpServers.push({ name: "litellm", type: "http", url: gateway.toString(),
-              headers: [{ name: "Authorization", value: `Bearer ${req.gatewayApiKey}` }] })
-          }
-          const setup = { cwd: workspaceDir, mcpServers }
+          const setup = { cwd: workspaceDir, mcpServers: gatewayMcpServers(req, caps) }
           let options: SessionConfigOption[] | null | undefined
           if (sessionId) {
             if (caps?.sessionCapabilities?.resume) {

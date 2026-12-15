@@ -19,6 +19,12 @@ import { leaseSeconds, type RunnerEndpoint, type SandboxProvider } from "./opens
 import type { CheckpointStorage } from "./storage.js"
 import { GitHubAccess } from "../github.js"
 
+interface TurnActor {
+  userId: string
+  teamId: string | null
+  interactive: boolean
+}
+
 interface Recovery {
   workerId: string
   signal: AbortSignal
@@ -150,6 +156,7 @@ export class SessionOrchestrator {
    */
   async startTurn(params: {
     sessionId: string
+    interactive?: boolean
     prompt: string
     modelId?: string
     operationKey?: string
@@ -157,6 +164,7 @@ export class SessionOrchestrator {
     teamId?: string | null
   }): Promise<{ run: Run; deduplicated: boolean }> {
     const operationKey = params.operationKey ?? `op-${randomUUID()}`
+    const interactive = params.interactive === true
     const enqueue = async (store: Store, session: Session) => {
       const existing = await store.findRunByOperationKey(session.id, operationKey)
       if (existing) return { run: existing, deduplicated: true }
@@ -171,7 +179,7 @@ export class SessionOrchestrator {
       await this.record(store, session.id, run.id, "user_message", { text: params.prompt, userId: params.userId })
       const teamId = params.teamId ?? session.teamId
       if (this.durable && store instanceof PostgresStore) {
-        await store.enqueue({ id: run.id, kind: "turn", sessionId: session.id, runId: run.id }, params.userId, teamId)
+        await store.enqueue({ id: run.id, kind: "turn", sessionId: session.id, runId: run.id }, params.userId, teamId, interactive)
       }
       return { run, deduplicated: false }
     }
@@ -180,7 +188,7 @@ export class SessionOrchestrator {
     if (!session) throw new Error(`Session ${params.sessionId} not found`)
     const result = await enqueue(this.store, session)
     if (!result.deduplicated) {
-      void this.executeRun(result.run, params.userId, params.teamId ?? session.teamId)
+      void this.executeRun(result.run, { userId: params.userId, teamId: params.teamId ?? session.teamId, interactive })
     }
     return result
   }
@@ -209,7 +217,7 @@ export class SessionOrchestrator {
       }
       return { run, ...state }
     })
-    if (claim) await this.executeRun(claim.run, claim.userId, claim.teamId, { ...claim, workerId, signal, attempt })
+    if (claim) await this.executeRun(claim.run, claim, { ...claim, workerId, signal, attempt })
   }
 
   private async runner(session: Session): Promise<RunnerEndpoint> {
@@ -279,11 +287,12 @@ export class SessionOrchestrator {
   }
 
   private async runnerRequest(
-    session: Session, run: Run, blueprint: Blueprint, userId: string, teamId: string | null,
+    session: Session, run: Run, blueprint: Blueprint, actor: TurnActor,
     traceparent: string, restoreUrl: string | null, secrets: string[],
   ) {
     const { sessionId } = run
-    const access = await this.gateway.runnerAccess(userId, run.id, traceparent)
+    const { userId, teamId, interactive } = actor
+    const access = await this.gateway.runnerAccess(userId, run.id, traceparent, interactive && !session.botId)
     const harness = this.getHarness(run.harnessId)
     const attribution = this.gateway.buildAttributionHeaders({
       userId, teamId: this.gateway.login ? access.teamId : teamId,
@@ -292,13 +301,14 @@ export class SessionOrchestrator {
     const handoff = await this.buildHarnessHandoff(session, run)
     const repositories = await this.github.workspaceContext(session.userId)
     secrets.push(repositories.env.GH_TOKEN ?? "", access.gatewayApiKey)
+    if (access.gatewayMcpToken) secrets.push(access.gatewayMcpToken)
     const history = await this.history(run)
     return JSON.stringify({
       sessionId, runId: run.id, writerEpoch: session.writerEpoch,
       prompt: [repositories.promptPrefix, handoff.prompt].filter(Boolean).join("\n\n"),
       history, harness, modelId: run.modelId, nativeSessionId: session.nativeSessionId,
       gatewayBaseUrl: access.gatewayBaseUrl, gatewayApiKey: access.gatewayApiKey,
-      gatewayMcp: this.config.gatewayMcp, attribution, restoreUrl,
+      gatewayMcpToken: access.gatewayMcpToken, attribution, restoreUrl,
       workspaceFiles: { ...handoff.workspaceFiles, ...repositories.workspaceFiles },
       env: {
         ...blueprint.env, ...repositories.env,
@@ -307,7 +317,7 @@ export class SessionOrchestrator {
     })
   }
 
-  private async executeRun(run: Run, userId: string, teamId: string | null, recovery?: Recovery): Promise<void> {
+  private async executeRun(run: Run, actor: TurnActor, recovery?: Recovery): Promise<void> {
     const { sessionId } = run
     await withSpan("moyai.session.run", {
       "moyai.session_id": sessionId, "moyai.run_id": run.id,
@@ -337,7 +347,7 @@ export class SessionOrchestrator {
         const current = await this.store.getSession(sessionId)
         if (!current) return
         const blueprint = this.getBlueprint(current.blueprintId)
-        if (this.gateway.login && current.userId !== userId) throw new Error("Session owner mismatch")
+        if (this.gateway.login && current.userId !== actor.userId) throw new Error("Session owner mismatch")
         const { session, target, restoreUrl } = await this.bindWorkspace(
           current, blueprint, run, span.spanContext().traceId, recovery,
         )
@@ -358,7 +368,7 @@ export class SessionOrchestrator {
           const query = new URLSearchParams({ sessionId, epoch: String(run.writerEpoch), after: String(recovery.cursor) })
           response = await fetch(`${endpoint}/turns/${run.id}/events?${query}`, { headers, redirect: "error", signal })
         } else {
-          const body = await this.runnerRequest(session, run, blueprint, userId, teamId, traceparent, restoreUrl, secrets)
+          const body = await this.runnerRequest(session, run, blueprint, actor, traceparent, restoreUrl, secrets)
           if (recovery) {
             await this.writeRun(run, recovery, async store => {
               if (store instanceof PostgresStore) await store.markSubmitted(run.id)

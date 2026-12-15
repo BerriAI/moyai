@@ -85,10 +85,6 @@ spec:
             - name: MOYAI_TEMPORAL_TASK_QUEUE
               value: {{ .Values.temporal.taskQueue | default (printf "%s-%s-sessions" .Release.Namespace (include "moyai.fullname" .)) | quote }}
             {{- end }}
-            {{- if .Values.gateway.mcp }}
-            - name: MOYAI_GATEWAY_MCP
-              value: "true"
-            {{- end }}
             - name: MOYAI_DEFAULT_MODEL
               value: {{ .Values.gateway.defaultModel | quote }}
             - name: OTEL_EXPORTER_OTLP_ENDPOINT

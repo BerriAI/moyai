@@ -133,9 +133,9 @@ export class PostgresStore implements Store {
     })
   }
 
-  async enqueue(command: SessionCommand, userId: string, teamId: string | null) {
-    await this.db.execute(sql`INSERT INTO session_commands (id, session_id, run_id, kind, user_id, team_id)
-      VALUES (${command.id}, ${command.sessionId}, ${command.runId}, ${command.kind}, ${userId}, ${teamId})
+  async enqueue(command: SessionCommand, userId: string, teamId: string | null, interactive = false) {
+    await this.db.execute(sql`INSERT INTO session_commands (id, session_id, run_id, kind, user_id, team_id, interactive)
+      VALUES (${command.id}, ${command.sessionId}, ${command.runId}, ${command.kind}, ${userId}, ${teamId}, ${interactive})
       ON CONFLICT (id) DO NOTHING`)
   }
 
@@ -166,8 +166,10 @@ export class PostgresStore implements Store {
   async claimTurn(runId: string, workerId: string) {
     const result = await this.db.execute(sql`UPDATE session_commands SET worker_id = ${workerId}
       WHERE id = ${runId} AND kind = 'turn'
-      RETURNING user_id AS "userId", team_id AS "teamId", submitted, restore, runner_cursor AS cursor`)
-    return result.rows[0] as { userId: string; teamId: string | null; submitted: boolean; restore: boolean; cursor: number } | undefined
+      RETURNING user_id AS "userId", team_id AS "teamId", interactive, submitted, restore, runner_cursor AS cursor`)
+    return result.rows[0] as {
+      userId: string; teamId: string | null; interactive: boolean; submitted: boolean; restore: boolean; cursor: number
+    } | undefined
   }
 
   async ownsTurn(runId: string, workerId: string) {
