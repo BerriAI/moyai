@@ -4,6 +4,7 @@ import { test } from "node:test"
 import Fastify from "fastify"
 import fastifyCookie from "@fastify/cookie"
 import { RunSchema } from "@moyai/shared"
+import { WebClient } from "@slack/web-api"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
 import { GatewayLogin, SignInRequired } from "../gateway/login.js"
@@ -125,6 +126,7 @@ async function setup(oauthToken: SlackOAuthToken = { botToken: "bot-oauth-token"
     async (botToken, target, text) => {
       delivered.push({ botToken, target, text })
     },
+    async () => { throw new Error("Ephemeral delivery unavailable") },
   )
   const workspace = makeWorkspace()
   await workspace.saveApp(null, appCreds)
@@ -396,6 +398,91 @@ test("signed HTTP Events API verifies signatures, answers url_verification, and 
   } finally {
     await workspace.close()
     await app.close()
+  }
+})
+
+test("an unlinked Slack mention offers a private, signed link that only one confirmation can redeem", async t => {
+  const devConfig = { ...config, authMode: "dev" as const }
+  const store = new MemoryStore()
+  const sessions = new SessionOrchestrator(
+    devConfig, store, createSandboxProvider(devConfig), createCheckpointStorage(devConfig), new LiteLLMGateway(devConfig),
+  )
+  const starts: Parameters<SessionOrchestrator["startTurn"]>[0][] = []
+  const startTurn = async (params: Parameters<SessionOrchestrator["startTurn"]>[0]) => {
+    starts.push(params)
+    const run = RunSchema.parse({
+      ...params, id: randomUUID(), status: "completed", modelId: devConfig.defaultModel,
+      harnessId: "codex", writerEpoch: 1, startedAt: new Date().toISOString(),
+    })
+    await store.appendEvent(params.sessionId, run.id, "assistant_message", { text: "answer" })
+    return { run, deduplicated: false }
+  }
+  const workspace = new SlackWorkspace(
+    store, devConfig, {
+      createSession: sessions.createSession.bind(sessions), startTurn, watchEvents: sessions.watchEvents.bind(sessions),
+    }, undefined,
+    async () => ({ workspaceId: "T1", botUserId: "U1", workspace: "Workspace", bot: "Moyai" }),
+    async () => ({ botToken: "oauth-bot-token" }),
+  )
+  const calls = t.mock.method(WebClient.prototype, "apiCall", async (_method: string, _body?: Record<string, unknown>) => ({ ok: true }))
+  const app = Fastify()
+  const unauthenticated = Fastify()
+  registerSlackRoutes(app, devConfig, workspace)
+  registerSlackRoutes(unauthenticated, config, workspace)
+  const preview = "/api/integrations/slack/profile-link/preview"
+  const redeem = "/api/integrations/slack/profile-link"
+  const post = (app: ReturnType<typeof Fastify>, url: string, token: string) =>
+    app.inject({ method: "POST", url, payload: { token } })
+  const offer = async (sender: string) => {
+    const mention = slackEvent("first prompt", "channel", sender, { threadTs: "1700.100" })
+    await workspace.handleEvent(mention)
+    await workspace.handleEvent(mention)
+    const [method, body] = calls.mock.calls.at(-1)!.arguments
+    assert.equal(method, "chat.postEphemeral")
+    assert.equal(body?.user, sender)
+    assert.equal(body?.channel, "C1")
+    assert.equal(body?.thread_ts, "1700.100")
+    const text = String(body?.text)
+    assert.match(text, /confirm the link, then mention me again/)
+    const url = new URL(text.match(/^<([^|]+)\|/)![1])
+    assert.equal(url.origin, devConfig.publicUrl)
+    assert.equal(url.search, "")
+    return new URLSearchParams(url.hash.slice(1)).get("slack_profile_link")!
+  }
+  try {
+    await workspace.saveApp(null, appCreds)
+    await installOAuth(workspace)
+    const token = await offer("U2")
+    assert.equal(calls.mock.callCount(), 1)
+    assert.equal((await post(unauthenticated, preview, token)).statusCode, 401)
+    assert.equal((await post(unauthenticated, redeem, token)).statusCode, 401)
+    assert.equal((await post(app, preview, token + "a")).statusCode, 400)
+    assert.deepEqual((await post(app, preview, token)).json(), { slackUserId: "U2", workspace: "Workspace" })
+    assert.equal(starts.length, 0)
+    const redemption = await Promise.all([post(app, redeem, token), post(app, redeem, token)])
+    assert.deepEqual(redemption.map(result => result.statusCode).sort(), [200, 400])
+    assert.equal((await post(app, preview, token)).statusCode, 400)
+    await workspace.handleEvent(slackEvent("mention again", "channel"))
+    assert.equal(starts.length, 1)
+    assert.equal(starts[0].userId, "user-dev")
+    assert.equal(starts[0].interactive, false)
+
+    const next = await offer("U3")
+    const now = Date.now()
+    const clock = t.mock.method(Date, "now", () => now + 300_001)
+    try {
+      assert.equal((await post(app, preview, next)).statusCode, 400)
+      assert.equal((await post(app, redeem, next)).statusCode, 400)
+    } finally {
+      clock.mock.restore()
+    }
+    await workspace.saveApp((await workspace.status()).revision, null)
+    await workspace.saveApp(null, appCreds)
+    await installOAuth(workspace)
+    assert.equal((await post(app, redeem, next)).statusCode, 400)
+  } finally {
+    await workspace.close()
+    await Promise.all([app.close(), unauthenticated.close()])
   }
 })
 

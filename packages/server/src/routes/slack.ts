@@ -15,6 +15,7 @@ const appCredentials = z.object({
   signingSecret: z.string().trim().min(1).max(4096),
 }).strict()
 const link = z.object({ code: z.string().trim().regex(/^[A-Z0-9]{2,32}\.[a-f0-9]{32}$/), allowTools: z.boolean() }).strict()
+const profileLink = z.object({ token: z.string().max(1024).regex(/^[\w-]+\.[\w-]+$/) }).strict()
 
 function trimTrailingSlashes(value: string): string {
   let end = value.length
@@ -131,6 +132,13 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
       const parsed = link.safeParse(request.body)
       if (!parsed.success) throw new WorkspaceError("Paste the private code from your Slack DM.")
       await slack.messages.link(settings.installation, parsed.data.code, getRequestUser(request, config)!, parsed.data.allowTools)
+      return { ok: true }
+    })
+    routes.post("/api/integrations/slack/profile-link/preview", { config: { rateLimit: { max: 10, timeWindow: "1 minute" } } }, async request => {
+      return slack.confirmProfileLink(profileLink.parse(request.body).token)
+    })
+    routes.post("/api/integrations/slack/profile-link", { config: { rateLimit: { max: 10, timeWindow: "1 minute" } } }, async request => {
+      await slack.confirmProfileLink(profileLink.parse(request.body).token, getRequestUser(request, config)!)
       return { ok: true }
     })
   })

@@ -1,6 +1,7 @@
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto"
 import { WebClient } from "@slack/web-api"
 import { slackBotScopes, type SlackStatus } from "@moyai/shared"
+import type { AuthUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import type { GatewayLogin } from "../gateway/login.js"
@@ -10,6 +11,7 @@ const settingsKey = "slack:workspace"
 const oauthStateKey = "slack:oauth-state"
 const oauthStateTtlMs = 10 * 60_000
 const refreshBufferMs = 5 * 60_000
+const profileLinkTtlMs = 5 * 60_000
 
 export interface SlackAppCredentials {
   clientId: string
@@ -46,6 +48,14 @@ interface OAuthStatePayload {
   nonce: string
   userId: string
   revision: string
+  expiresAt: number
+}
+
+interface SlackProfileLink {
+  installation: string
+  workspaceId: string
+  slackUserId: string
+  nonce: string
   expiresAt: number
 }
 
@@ -138,6 +148,15 @@ async function deliverSlackReply(botToken: string, target: PendingReply, text: s
   })
 }
 
+async function deliverEphemeralReply(botToken: string, target: PendingReply, text: string) {
+  await new WebClient(botToken, slackClientOptions).chat.postEphemeral({
+    channel: target.channel,
+    user: target.senderId,
+    ...(target.threadTs ? { thread_ts: target.threadTs } : {}),
+    text,
+  })
+}
+
 function stripBotMention(text: string, botUserId: string): string {
   return text.replaceAll(`<@${botUserId}>`, "").trim()
 }
@@ -148,6 +167,7 @@ export class SlackWorkspace {
   readonly redirectUrl: string
   private readonly box: SecretBox
   private readonly sessionSecret: string
+  private readonly publicUrl: string
   private readonly providedApp?: SlackAppCredentials
   private readonly abort = new AbortController()
   private timer?: NodeJS.Timeout
@@ -162,13 +182,14 @@ export class SlackWorkspace {
     private readonly exchangeCode = exchangeOAuthCode,
     private readonly refreshToken = refreshOAuthToken,
     private readonly deliver = deliverSlackReply,
+    private readonly deliverEphemeral = deliverEphemeralReply,
   ) {
     this.sessionSecret = config.sessionSecret
     this.providedApp = config.slackApp
     this.box = new SecretBox(config.sessionSecret)
-    const baseUrl = trimTrailingSlashes(config.publicUrl)
-    this.eventsUrl = `${baseUrl}/hooks/slack/events`
-    this.redirectUrl = `${baseUrl}/api/admin/integrations/slack/oauth/callback`
+    this.publicUrl = trimTrailingSlashes(config.publicUrl)
+    this.eventsUrl = `${this.publicUrl}/hooks/slack/events`
+    this.redirectUrl = `${this.publicUrl}/api/admin/integrations/slack/oauth/callback`
     this.messages = new WorkspaceMessages({ id: "slack", name: "Slack" }, store, config, sessions, login)
   }
 
@@ -352,6 +373,35 @@ export class SlackWorkspace {
     await this.deliver(botToken, target, text)
   }
 
+  private profileLinkSignature(payload: string) {
+    return createHmac("sha256", this.sessionSecret).update(`slack-profile-link:${payload}`).digest("base64url")
+  }
+
+  private async offerProfileLink(installation: string, workspaceId: string, target: PendingReply) {
+    const botToken = await this.activeBotToken(installation)
+    if (!botToken) throw new WorkspaceError("Slack is not connected.")
+    const pending = await this.messages.issueProfileLink(installation, target.senderId, Date.now() + profileLinkTtlMs)
+    if (!pending) return
+    const data: SlackProfileLink = { ...pending, installation, workspaceId, slackUserId: target.senderId }
+    const payload = Buffer.from(JSON.stringify(data)).toString("base64url")
+    const url = new URL(`${this.publicUrl}/`)
+    url.hash = `slack_profile_link=${payload}.${this.profileLinkSignature(payload)}`
+    await this.deliverEphemeral(botToken, target,
+      `<${url}|Link your Slack profile to Moyai>. Sign in if prompted, confirm the link, then mention me again. This link expires shortly.`)
+  }
+
+  async confirmProfileLink(token: string, user?: Pick<AuthUser, "id" | "teamId">) {
+    const [payload, signature, extra] = token.split(".")
+    const invalid = () => new WorkspaceError("This link is invalid or expired. Mention the bot for a new link.")
+    if (!payload || !signature || extra !== undefined || !equalSecret(signature, this.profileLinkSignature(payload))) throw invalid()
+    const data = JSON.parse(Buffer.from(payload, "base64url").toString()) as SlackProfileLink
+    const settings = await this.current()
+    if (!settings?.botToken || data.installation !== settings.installation
+      || data.workspaceId !== settings.workspaceId || data.expiresAt <= Date.now()) throw invalid()
+    await this.messages.confirmProfileLink(data.installation, data.slackUserId, data.nonce, user)
+    return { slackUserId: data.slackUserId, workspace: settings.workspace || data.workspaceId }
+  }
+
   async handleEvent(payload: unknown, verified?: SlackSettings): Promise<void> {
     if (!isRecord(payload) || payload.type !== "event_callback" || !isRecord(payload.event)) return
     const settings = await this.current()
@@ -406,6 +456,9 @@ export class SlackWorkspace {
       signal: this.abort.signal,
       followUpOnly: isChannelReply,
       reportProgress: !direct,
+      offerProfileLink: isMention && !direct
+        ? () => this.offerProfileLink(settings.installation, settings.workspaceId!, target)
+        : undefined,
       reply: replyText => this.postMessage(settings.installation, target, replyText),
     }
     const response = await this.messages.handle(settings.installation, context, direct)
