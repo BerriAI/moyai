@@ -113,10 +113,7 @@ export async function downloadBundle(url: string): Promise<Buffer> {
   if (parsed.protocol === "file:") {
     return await readFile(parsed.pathname)
   }
-  const res = await fetch(parsed, {
-    redirect: "error",
-    headers: injectRunnerTraceHeaders(),
-  })
+  const res = await fetch(parsed, { redirect: "error" })
   if (!res.ok) {
     throw new Error(`Checkpoint download failed (${res.status}): ${await res.text()}`)
   }

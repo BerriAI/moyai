@@ -107,7 +107,21 @@ export class AcpBridge {
       type: "status",
       message: `Adapter '${req.harness.command}' not installed in sandbox; routing via LiteLLM gateway`,
     })
-    await this.runGatewayDirect(req, signal, emit)
+    const base = assertHttpUrl(stripTrailingSlashes(req.gatewayBaseUrl))
+    await withRunnerSpan(
+      "moyai.runner.gateway_direct",
+      {
+        "moyai.session_id": req.sessionId,
+        "moyai.run_id": req.runId,
+        "moyai.harness_id": req.harness.id,
+        "gen_ai.request.model": req.modelId,
+        "url.full": `${base.origin}${base.pathname}/chat/completions`,
+      },
+      async (span) => {
+        await this.runGatewayDirect(req, signal, emit, span)
+      },
+      { kind: SpanKind.CLIENT },
+    )
   }
 
   private async runAcpStdio(
@@ -510,101 +524,89 @@ export class AcpBridge {
     req: RunnerTurnRequest,
     signal: AbortSignal,
     emit: (event: RunnerStreamEvent) => void,
+    span?: Span,
   ): Promise<void> {
     const base = assertHttpUrl(stripTrailingSlashes(req.gatewayBaseUrl))
     const url = `${stripTrailingSlashes(base.toString())}/chat/completions`
 
-    return withRunnerSpan(
-      "moyai.runner.gateway_direct",
-      {
-        "moyai.session_id": req.sessionId,
-        "moyai.run_id": req.runId,
-        "moyai.harness_id": req.harness.id,
-        "gen_ai.request.model": req.modelId,
-        "url.full": `${base.origin}${base.pathname}/chat/completions`,
-      },
-      async (span) => {
-        const headers = injectRunnerTraceHeaders({
-          "content-type": "application/json",
-          authorization: `Bearer ${req.gatewayApiKey}`,
-          ...req.attribution,
-        })
+    const headers = injectRunnerTraceHeaders({
+      "content-type": "application/json",
+      authorization: `Bearer ${req.gatewayApiKey}`,
+      ...req.attribution,
+    })
 
-        const handoffContext = req.workspaceFiles?.[".moyai/handoff-context.md"]
-        const systemPrompt = handoffContext
-          ? `You are running inside a Moyai sandbox using the ${req.harness.name} harness.\n\nPrior session handoff context:\n${handoffContext}`
-          : `You are running inside a Moyai sandbox using the ${req.harness.name} harness.`
+    const handoffContext = req.workspaceFiles?.[".moyai/handoff-context.md"]
+    const systemPrompt = handoffContext
+      ? `You are running inside a Moyai sandbox using the ${req.harness.name} harness.\n\nPrior session handoff context:\n${handoffContext}`
+      : `You are running inside a Moyai sandbox using the ${req.harness.name} harness.`
 
-        const res = await fetch(url, {
-          method: "POST",
-          headers,
-          signal,
-          redirect: "error",
-          body: JSON.stringify({
-            model: req.modelId,
-            stream: true,
-            messages: [
-              {
-                role: "system",
-                content: systemPrompt,
-              },
-              ...req.history.map((m) => ({ role: m.role, content: m.content })),
-              { role: "user", content: req.prompt },
-            ],
-            user: req.attribution["x-moyai-user-id"],
-          }),
-        })
+    const res = await fetch(url, {
+      method: "POST",
+      headers,
+      signal,
+      redirect: "error",
+      body: JSON.stringify({
+        model: req.modelId,
+        stream: true,
+        messages: [
+          {
+            role: "system",
+            content: systemPrompt,
+          },
+          ...req.history.map((m) => ({ role: m.role, content: m.content })),
+          { role: "user", content: req.prompt },
+        ],
+        user: req.attribution["x-moyai-user-id"],
+      }),
+    })
 
-        span.setAttribute("http.response.status_code", res.status)
-        if (!res.ok || !res.body) {
-          const text = await res.text().catch(() => "")
-          throw new Error(`AI gateway error (${res.status}): ${text.slice(0, 300)}`)
-        }
+    span?.setAttribute("http.response.status_code", res.status)
+    if (!res.ok || !res.body) {
+      const text = await res.text().catch(() => "")
+      throw new Error(`AI gateway error (${res.status}): ${text.slice(0, 300)}`)
+    }
 
-        if (!req.nativeSessionId) {
-          emit({ type: "native_session", nativeSessionId: `native-${req.sessionId}` })
-        }
+    if (!req.nativeSessionId) {
+      emit({ type: "native_session", nativeSessionId: `native-${req.sessionId}` })
+    }
 
-        const reader = res.body.getReader()
-        const decoder = new TextDecoder()
-        let buffer = ""
-        let fullText = ""
-        let firstTokenRecorded = false
+    const reader = res.body.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ""
+    let fullText = ""
+    let firstTokenRecorded = false
 
-        while (true) {
-          const { value, done } = await reader.read()
-          if (done) break
-          buffer += decoder.decode(value, { stream: true })
-          const lines = buffer.split("\n")
-          buffer = lines.pop() ?? ""
-          for (const line of lines) {
-            const trimmed = line.trim()
-            if (!trimmed.startsWith("data:")) continue
-            const payload = trimmed.slice(5).trim()
-            if (payload === "[DONE]") continue
-            try {
-              const chunk = JSON.parse(payload) as {
-                choices?: Array<{ delta?: { content?: string } }>
-              }
-              const delta = chunk.choices?.[0]?.delta?.content
-              if (delta) {
-                if (!firstTokenRecorded) {
-                  firstTokenRecorded = true
-                  span.addEvent("first_token")
-                }
-                fullText += delta
-                emit({ type: "delta", text: delta })
-              }
-            } catch {
-              // ignore malformed SSE keepalives
-            }
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      const lines = buffer.split("\n")
+      buffer = lines.pop() ?? ""
+      for (const line of lines) {
+        const trimmed = line.trim()
+        if (!trimmed.startsWith("data:")) continue
+        const payload = trimmed.slice(5).trim()
+        if (payload === "[DONE]") continue
+        try {
+          const chunk = JSON.parse(payload) as {
+            choices?: Array<{ delta?: { content?: string } }>
           }
+          const delta = chunk.choices?.[0]?.delta?.content
+          if (delta) {
+            if (!firstTokenRecorded) {
+              firstTokenRecorded = true
+              span?.addEvent("first_token")
+            }
+            fullText += delta
+            emit({ type: "delta", text: delta })
+          }
+        } catch {
+          // ignore malformed SSE keepalives
         }
+      }
+    }
 
-        emit({ type: "complete", text: fullText })
-      },
-      { kind: SpanKind.CLIENT },
-    )
+    emit({ type: "complete", text: fullText })
   }
 }
 
