@@ -156,7 +156,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     }
     try {
       if (parsed.restoreUrl) {
-        const bundle = await downloadBundle(parsed.restoreUrl)
+        const bundle = await downloadBundle(parsed.restoreUrl, controller.signal)
         await extractWorkspaceBundle(workspaceDir, bundle)
       }
       for (const [relPath, content] of files) {

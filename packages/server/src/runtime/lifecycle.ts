@@ -34,6 +34,7 @@ interface Recovery {
 }
 
 class LostOwnership extends Error {}
+class RunnerBusy extends Error {}
 export class RunnerDisconnected extends Error {
   constructor(readonly workerId: string) {
     super("Runner stream disconnected")
@@ -232,26 +233,25 @@ export class SessionOrchestrator {
       if (!await tx.ownsTurn(command.runId, workerId)) return
       const run = await tx.getRun(command.runId)
       if (!run || run.finishedAt || run.sessionId !== command.sessionId) return
-      await this.finishRun(tx, run, "failed", unavailable)
       return current
     })
-    if (session) await this.interruptRunner(session, command.runId)
+    if (!session) return
+    await this.interruptRunner(session, command.runId)
+    await this.durable.withSession(command.sessionId, async tx => {
+      if (!await tx.ownsTurn(command.runId, workerId)) return
+      const run = await tx.getRun(command.runId)
+      if (!run || run.finishedAt || run.sessionId !== command.sessionId) return
+      await this.finishRun(tx, run, "failed", unavailable)
+    })
   }
 
   private async interruptRunner(session: Session, runId: string): Promise<void> {
     if (!session.sandboxId || !session.sandboxEndpoint) return
     try {
       const { endpoint, headers } = await this.runner(session)
-      const res = await fetch(`${endpoint}/turns/${runId}/interrupt`, {
+      await fetch(`${endpoint}/turns/${runId}/interrupt`, {
         method: "POST", headers, redirect: "error", signal: AbortSignal.timeout(5_000),
       })
-      if (!res.ok || !(await res.json() as { ok: boolean }).ok) return
-      const deadline = Date.now() + 5_000
-      while (Date.now() < deadline) {
-        const activity = await this.sandboxes.checkActivity(endpoint, headers)
-        if (activity.canRelease) return
-        await new Promise(resolve => setTimeout(resolve, 100))
-      }
     } catch {
       // Best-effort cleanup when abandoning a turn; runner may be unreachable.
     }
@@ -421,6 +421,10 @@ export class SessionOrchestrator {
             return
           }
         } else {
+          if (recovery) {
+            const activity = await this.sandboxes.checkActivity(endpoint, headers)
+            if (!activity.canRelease) throw new RunnerBusy(activity.reason ?? "Runner is still busy")
+          }
           const body = await this.runnerRequest(session, run, blueprint, actor, traceparent, restoreUrl, secrets)
           if (recovery) {
             await this.writeRun(run, recovery, async store => {
@@ -469,6 +473,7 @@ export class SessionOrchestrator {
         throw new Error("Runner stream ended without a terminal result")
       } catch (error) {
         if (error instanceof LostOwnership) return
+        if (error instanceof RunnerBusy) throw error
         if (recovery?.signal.aborted) throw error
         if (recovery && submitted) throw new RunnerDisconnected(recovery.workerId)
         if (await finish("failed", redactTokens(error instanceof Error ? error.message : String(error), ...secrets)) && submitted && boundSession) {

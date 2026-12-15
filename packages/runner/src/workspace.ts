@@ -109,12 +109,13 @@ export async function uploadBundle(url: string, data: Buffer): Promise<void> {
   }
 }
 
-export async function downloadBundle(url: string): Promise<Buffer> {
+export async function downloadBundle(url: string, signal?: AbortSignal): Promise<Buffer> {
   const parsed = parseBundleUrl(url)
   if (parsed.protocol === "file:") {
-    return await readFile(parsed.pathname)
+    return await readFile(parsed.pathname, { signal })
   }
-  const res = await fetch(parsed, { redirect: "error" })
+  const timeout = AbortSignal.timeout(90_000)
+  const res = await fetch(parsed, { redirect: "error", signal: signal ? AbortSignal.any([timeout, signal]) : timeout })
   if (!res.ok) {
     throw new Error(`Checkpoint download failed (${res.status}): ${await res.text()}`)
   }
