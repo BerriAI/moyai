@@ -9,8 +9,18 @@ import { loadConfig } from "./config.js"
 import { createServer } from "./index.js"
 
 describe("@moyai/server end-to-end lifecycle", () => {
+  it("defaults to Temporal and requires Postgres for session recovery", async () => {
+    const config = loadConfig({})
+    assert.equal(config.temporalEnabled, true)
+    assert.equal(config.temporalAddress, "127.0.0.1:7233")
+    await assert.rejects(createServer({ config }), /requires DATABASE_URL/)
+    assert.throws(() => loadConfig({ MOYAI_TEMPORAL_ENABLED: "flase" }), /temporalEnabled/)
+    assert.throws(() => loadConfig({ MOYAI_TEMPORAL_ADDRESS: " " }), /temporalAddress/)
+  })
+
   it("applies per-blueprint resource overrides and inherits omitted limits", async t => {
     const config = loadConfig({
+      MOYAI_TEMPORAL_ENABLED: "false",
       MOYAI_BLUEPRINT_RESOURCES: JSON.stringify({
         "portable-default": { cpu: 4, memory: "32Gi" },
         "fast-sandbox-kvm": { memory: "16Gi" },
@@ -76,6 +86,8 @@ describe("@moyai/server end-to-end lifecycle", () => {
 
     const config = loadConfig({
       MOYAI_AUTH_MODE: "dev",
+      MOYAI_TEMPORAL_ENABLED: "false",
+      MOYAI_TEMPORAL_ADDRESS: "unused.invalid:7233",
       MOYAI_SANDBOX_ENDPOINTS: `http://127.0.0.1:${runnerPort}`,
       LITELLM_API_BASE: `http://127.0.0.1:${gwPort}/v1`,
       LITELLM_API_KEY: "test-gateway-key",

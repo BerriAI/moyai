@@ -25,6 +25,6 @@ export function registerCatalogRoutes(
   }))
 
   app.get("/api/runtime/status", async () => ({
-    pool: sandboxes.status(),
+    pool: await sandboxes.status(),
   }))
 }

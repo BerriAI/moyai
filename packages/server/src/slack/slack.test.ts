@@ -1,16 +1,19 @@
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { test } from "node:test"
-import { RunSchema, SessionSchema } from "@moyai/shared"
+import { RunSchema } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
 import { GatewayLogin, SignInRequired } from "../gateway/login.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
-import type { SessionOrchestrator } from "../runtime/lifecycle.js"
+import { SessionOrchestrator } from "../runtime/lifecycle.js"
+import { createSandboxProvider } from "../runtime/opensandbox.js"
+import { createCheckpointStorage } from "../runtime/storage.js"
 import { SlackMessages, type SlackContext } from "./messages.js"
-import { SlackWorkspace } from "./workspace.js"
+import { SlackError, SlackWorkspace } from "./workspace.js"
 
 const config = loadConfig({
+  MOYAI_TEMPORAL_ENABLED: "false",
   MOYAI_AUTH_MODE: "litellm", LITELLM_API_URL: "https://gateway.example.test",
   MOYAI_SESSION_SECRET: "test-only-session-secret-32-characters", MOYAI_PUBLIC_URL: "https://moyai.example.test",
 })
@@ -20,15 +23,14 @@ const user = { id: "litellm-member", teamId: "team" }
 function setup() {
   const store = new MemoryStore()
   const login = new GatewayLogin(config, store)
+  const sessions = new SessionOrchestrator(
+    config, store, createSandboxProvider(config), createCheckpointStorage(config), new LiteLLMGateway(config, login),
+  )
   const starts: Parameters<SessionOrchestrator["startTurn"]>[0][] = []
   const now = new Date().toISOString()
   const messages = new SlackMessages(store, login, {
-    async createSession(params) {
-      return store.createSession(SessionSchema.parse({
-        id: randomUUID(), modelId: config.defaultModel, blueprintId: "portable-default",
-        createdAt: now, updatedAt: now, lastActiveAt: now, ...params,
-      }))
-    },
+    createSession: sessions.createSession.bind(sessions),
+    watchEvents: sessions.watchEvents.bind(sessions),
     async startTurn(params) {
       starts.push(params)
       const run = RunSchema.parse({
@@ -37,10 +39,14 @@ function setup() {
       })
       // A fast result can arrive before the caller subscribes. Only return this run's text.
       await store.appendEvent(params.sessionId, "unrelated", "assistant_message", { text: "other" })
-      await store.appendEvent(params.sessionId, run.id, "assistant_message", { text: "answer" })
+      await store.appendEvent(params.sessionId, run.id, "status", { message: "Working" })
+      if (params.prompt === "interrupt") {
+        await store.appendEvent(params.sessionId, run.id, "status", { status: "interrupted" })
+      } else {
+        await store.appendEvent(params.sessionId, run.id, "assistant_message", { text: "answer" })
+      }
       return { run, deduplicated: false }
     },
-    subscribe: () => () => {},
   }, config.defaultModel)
   const signIn = (revision: string) => store.updateGatewayGrant(user.id, async () => login.seal(`grant:${user.id}`, {
     user, revision, expires: Date.now() + 60_000, renewAt: Date.now() + 60_000,
@@ -88,6 +94,46 @@ test("only a linked sender's opted-in DM can request interactive Gateway tools",
   await send(event("unlink"))
   assert.match((await send(event("after unlink")))!, /direct message/)
   assert.equal(starts.length, 4)
+})
+
+test("concurrent first messages use the same session queue and distinct operation keys", async () => {
+  const { messages, starts, signIn, store } = setup()
+  await signIn("first")
+  const send = (text: string) => messages.handle(identity, event(text))
+  const code = (await send("link"))!.split("`")[1]
+  await messages.link(identity.installation, code, user.id, false)
+  assert.deepEqual(await Promise.all([send("first"), send("second")]), ["answer", "answer"])
+  assert.equal((await store.listSessions(user.id)).length, 1)
+  assert.equal(starts[0].sessionId, starts[1].sessionId)
+  assert.notEqual(starts[0].operationKey, starts[1].operationKey)
+})
+
+test("a pending or abandoned relink keeps the current account and tool choice until redemption", async () => {
+  const { messages, starts, signIn } = setup()
+  await signIn("first")
+  const send = (text: string) => messages.handle(identity, event(text))
+  const code = async () => (await send("link"))!.split("`")[1]
+  await messages.link(identity.installation, await code(), user.id, true)
+  const replaced = await code()
+  const pending = await code()
+  await assert.rejects(messages.link(identity.installation, replaced, user.id, false), SlackError)
+  assert.equal(await send("hello"), "answer")
+  assert.equal(starts[0].interactive, true)
+  await messages.link(identity.installation, pending, user.id, false)
+  await assert.rejects(messages.link(identity.installation, pending, user.id, true), SlackError)
+  assert.equal(await send("follow up"), "answer")
+  assert.equal(starts[1].interactive, false)
+  assert.equal(starts[1].sessionId, starts[0].sessionId)
+})
+
+test("replay of an interrupted run releases the Slack conversation for the next turn", { timeout: 2000 }, async () => {
+  const { messages, signIn } = setup()
+  await signIn("first")
+  const send = (text: string) => messages.handle(identity, event(text))
+  const code = (await send("link"))!.split("`")[1]
+  await messages.link(identity.installation, code, user.id, false)
+  assert.match((await send("interrupt"))!, /interrupted/)
+  assert.equal(await send("again"), "answer")
 })
 
 test("encrypted settings survive restart, reject stale edits, and retire the old runtime on rotation", async () => {

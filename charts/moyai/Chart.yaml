@@ -2,5 +2,11 @@ apiVersion: v2
 name: moyai
 description: Moyai v2 — Self-hosted orchestration layer for ACP coding harnesses on OpenSandbox
 type: application
-version: 2.0.0
+version: 2.1.0
 appVersion: "2.0.0"
+dependencies:
+  - name: temporal
+    version: 1.9.0
+    repository: https://go.temporal.io/helm-charts
+    # The first defined flag wins. By default bundling follows session execution.
+    condition: temporal.bundled,temporal.enabled

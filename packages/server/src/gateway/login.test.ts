@@ -12,6 +12,7 @@ const issuer = "https://gateway.example.test"
 const publicUrl = "https://moyai.example.test"
 const callback = `${publicUrl}/auth/litellm/callback`
 const config = loadConfig({
+  MOYAI_TEMPORAL_ENABLED: "false",
   MOYAI_AUTH_MODE: "litellm", MOYAI_PUBLIC_URL: publicUrl, LITELLM_API_URL: issuer,
   MOYAI_SESSION_SECRET: "unit-test-only-secret-32-characters-long", LITELLM_API_KEY: "deployment-key",
   MOYAI_GATEWAY_LOGIN_REGISTRATION: JSON.stringify({

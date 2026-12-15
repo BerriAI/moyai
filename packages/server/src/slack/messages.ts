@@ -2,7 +2,8 @@ import { randomBytes } from "node:crypto"
 import { preferredHarness, type SessionEvent } from "@moyai/shared"
 import type { Store } from "../db/store.js"
 import { SignInRequired, type GatewayLogin, type LoginRef } from "../gateway/login.js"
-import type { SessionOrchestrator } from "../runtime/lifecycle.js"
+import { SessionBusy, type SessionOrchestrator } from "../runtime/lifecycle.js"
+import { SlackError } from "./workspace.js"
 
 export interface SlackIdentity {
   installation: string
@@ -19,7 +20,7 @@ export interface SlackContext {
   reply(text: string): Promise<unknown>
 }
 
-type Sessions = Pick<SessionOrchestrator, "createSession" | "startTurn" | "subscribe">
+type Sessions = Pick<SessionOrchestrator, "createSession" | "startTurn" | "watchEvents">
 interface SenderLink {
   code?: string
   expires?: number
@@ -44,7 +45,7 @@ export class SlackMessages {
     await this.store.updateGatewayGrant(key, async raw => {
       const pending = this.login.open<SenderLink>(key, raw)
       if (pending?.code !== code || !pending.expires || pending.expires <= Date.now()) {
-        throw Object.assign(new Error("Invalid or expired code. Send link to the bot in a new DM."), { statusCode: 400 })
+        throw new SlackError("Invalid or expired code. Send link to the bot in a new DM.")
       }
       return this.login.seal(key, { account: { userId, revision }, allowTools })
     })
@@ -63,7 +64,10 @@ export class SlackMessages {
     }
     if (direct && prompt.toLowerCase() === "link") {
       const code = `${sender.id}.${randomBytes(16).toString("hex")}`
-      await this.store.updateGatewayGrant(key, async () => this.login.seal(key, { code, expires: Date.now() + 300_000 }))
+      await this.store.updateGatewayGrant(key, async raw => {
+        const current = this.login.open<SenderLink>(key, raw)
+        return this.login.seal(key, { ...current, code, expires: Date.now() + 300_000 })
+      })
       return `Open ${this.login.publicUrl} → Integrations → Link Slack. Paste this private code within five minutes: \`${code}\``
     }
     const link = this.login.open<SenderLink>(key, await this.store.getGatewayGrant(key))
@@ -84,18 +88,20 @@ export class SlackMessages {
         })
         const reference = this.login.seal(sessionKey, { id: session.id })
         // Different Socket Mode replicas can receive the first two messages together.
-        let won = false
+        let selected = reference
         await this.store.updateGatewayGrant(sessionKey, async raw => {
-          won = raw === original
-          return won ? reference : raw
+          if (raw && raw !== original) selected = raw
+          return selected
         })
-        if (!won) {
+        if (selected !== reference) {
           await this.store.deleteSession(session.id)
-          return "Another message started this session. Please retry when it finishes."
+          const shared = this.login.open<{ id: string }>(sessionKey, selected)
+          session = shared && await this.store.getSession(shared.id)
+          if (!session) throw new SessionBusy()
         }
       }
       if (session.userId !== userId || session.teamId !== account.user.teamId || signal.aborted) return
-      if (!["idle", "paused", "failed"].includes(session.status)) return "This session is busy. Check its progress or pending approvals in Moyai."
+      if (["archived", "checkpointing", "waiting_approval"].includes(session.status)) throw new SessionBusy()
       const { run, deduplicated } = await this.sessions.startTurn({
         userId, sessionId: session.id, teamId: session.teamId, prompt, operationKey: message.id,
         interactive: direct && link.allowTools === true, loginRevision: revision,
@@ -103,36 +109,37 @@ export class SlackMessages {
       if (deduplicated) return
       const answer = await this.waitForReply(context, session.id, run.id, session.latestEventSeq)
       const current = this.login.open<SenderLink>(key, await this.store.getGatewayGrant(key))
-      if (current?.account?.revision === revision && !signal.aborted) {
+      if (current?.account?.userId === userId && current.account.revision === revision && !signal.aborted) {
         await this.login.account(userId, revision)
         return answer
       }
     } catch (error) {
       if (error instanceof SignInRequired) return instruction
+      if (error instanceof SessionBusy) return error.message
       if (!signal.aborted) return "I couldn’t finish this task. Check the session in Moyai."
     }
   }
 
   private async waitForReply(context: SlackContext, sessionId: string, runId: string, cursor: number) {
     const signal = AbortSignal.any([context.signal, AbortSignal.timeout(60 * 60 * 1000)])
-    let last = cursor
     let finish: (text: string | undefined) => void
     const result = new Promise<string | undefined>(resolve => { finish = resolve })
-    const abort = () => finish(undefined)
+    const abort = () => finish(context.signal.aborted ? undefined : "This task is taking longer than expected. Check its progress in Moyai.")
     const receive = (event: SessionEvent) => {
-      if (event.runId !== runId || event.seq <= last || signal.aborted) return
-      last = event.seq
+      if (event.runId !== runId || signal.aborted) return
       if (event.kind === "assistant_message") finish(String(event.payload.text || "Task completed."))
       if (event.kind === "error") finish("The task failed. Open the session in Moyai for details.")
+      if (event.kind === "status" && event.payload.status === "interrupted") finish("The task was interrupted in Moyai.")
       if (event.kind === "approval_request") {
         void context.reply(`Review the pending approval in your session at ${this.login.publicUrl}.`).catch(() => {})
       }
     }
-    const unsubscribe = this.sessions.subscribe(sessionId, receive)
+    const unsubscribe = this.sessions.watchEvents(sessionId, cursor, receive, () => {
+      finish("I lost the connection to this task. Check its progress in Moyai.")
+    })
     signal.addEventListener("abort", abort)
     try {
       if (signal.aborted) return
-      for (const event of await this.store.listEvents(sessionId, cursor)) receive(event)
       return await result
     } finally {
       unsubscribe()

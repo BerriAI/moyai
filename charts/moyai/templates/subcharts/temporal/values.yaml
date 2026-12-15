@@ -1,0 +1,47 @@
+{{/*
+Helm renders paths in reverse depth and name order. Keep this template ahead of
+charts/temporal/templates/* so the upstream chart sees the shared values.
+*/}}
+{{- $temporal := .Values.temporal -}}
+{{- if not (kindIs "bool" $temporal.enabled) -}}
+  {{- fail "temporal.enabled must be a boolean" -}}
+{{- end -}}
+{{- if and (hasKey $temporal "bundled") (not (kindIs "bool" $temporal.bundled)) -}}
+  {{- fail "temporal.bundled must be a boolean" -}}
+{{- end -}}
+{{- if .Subcharts.temporal -}}
+  {{- if not $temporal.enabled -}}
+    {{- fail "Disable temporal.bundled when temporal.enabled is false" -}}
+  {{- end -}}
+  {{- if $temporal.address -}}
+    {{- fail "Set temporal.bundled=false to use temporal.address" -}}
+  {{- end -}}
+  {{- if not (regexMatch "^[A-Za-z0-9][A-Za-z0-9._-]*$" ($temporal.namespace | default "")) -}}
+    {{- fail "Invalid temporal.namespace for the namespace setup Job" -}}
+  {{- end -}}
+  {{- $config := $temporal.server.config -}}
+  {{- if and $config.namespaces.create $config.namespaces.useHelmHooks -}}
+    {{- fail "Set temporal.server.config.namespaces.useHelmHooks=false so the namespace exists before Moyai becomes ready" -}}
+  {{- end -}}
+  {{- $_ := set $config.namespaces "namespace" (list (dict "name" $temporal.namespace)) -}}
+  {{- $stores := $config.persistence.datastores -}}
+  {{- range $store := list "default" "visibility" -}}
+    {{- $settings := index $stores $store -}}
+    {{- $sql := mergeOverwrite (deepCopy $temporal.sql) $settings.sql -}}
+    {{- if or (empty $sql.existingSecret) (hasKey $sql "password") -}}
+      {{- fail "Set temporal.sql.existingSecret to a pre-existing PostgreSQL password Secret" -}}
+    {{- end -}}
+    {{- $_ := set $settings "sql" $sql -}}
+  {{- end -}}
+  {{- if and (eq $stores.default.sql.connectAddr $stores.visibility.sql.connectAddr) (eq $stores.default.sql.databaseName $stores.visibility.sql.databaseName) -}}
+    {{- fail "Use separate PostgreSQL databases for Temporal default and visibility stores" -}}
+  {{- end -}}
+
+  {{- /* The setup Jobs use admintools.nodeSelector and schema.podLabels. */ -}}
+  {{- $labels := omit .Values.podLabels "app.kubernetes.io/name" "app.kubernetes.io/instance" "app.kubernetes.io/component" "app.kubernetes.io/version" "app.kubernetes.io/managed-by" "app.kubernetes.io/part-of" "helm.sh/chart" -}}
+  {{- range $component := list $temporal.server $temporal.admintools $temporal.web $temporal.test -}}
+    {{- $_ := merge $component.nodeSelector $.Values.nodeSelector -}}
+    {{- $_ := merge $component.podLabels $labels -}}
+  {{- end -}}
+  {{- $_ := merge $temporal.schema.podLabels $labels -}}
+{{- end -}}
