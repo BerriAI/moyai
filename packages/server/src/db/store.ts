@@ -192,6 +192,13 @@ export class PostgresStore implements Store {
     return result.rows.length === 1
   }
 
+  async getCommandTrace(command: SessionCommand): Promise<{ traceparent: string | null; tracestate: string | null } | null> {
+    const result = await this.db.execute(sql`SELECT traceparent, tracestate FROM session_commands
+      WHERE id = ${command.id} AND run_id = ${command.runId} AND session_id = ${command.sessionId} AND kind = ${command.kind}`)
+    const row = result.rows[0] as { traceparent: string | null; tracestate: string | null } | undefined
+    return row ? { traceparent: row.traceparent ?? null, tracestate: row.tracestate ?? null } : null
+  }
+
   async countBoundSandboxes() {
     const result = await this.db.execute(sql`SELECT count(*) FROM sessions WHERE sandbox_id IS NOT NULL`)
     return Number(result.rows[0].count)

@@ -600,7 +600,9 @@ export class SessionOrchestrator {
               turnSpan.setAttribute("http.response.status_code", response.status)
             }
             if (!response.ok || !response.body) {
-              throw new Error(`Runner error (${response.status}): ${await response.text().catch(() => "")}`)
+              throw new Error(
+                `Runner error (${response.status}): ${redactTokens(await response.text().catch(() => ""), ...secrets)}`,
+              )
             }
             let finalText = ""
             for await (const event of runnerEvents(response.body, secrets)) {
@@ -695,7 +697,15 @@ export class SessionOrchestrator {
           await this.finishRun(tx, run, "interrupted", "Run interrupted by user", true)
           return true
         }
-        await tx.enqueue({ id: `interrupt-${run.id}`, kind: "interrupt", sessionId, runId: run.id }, session.userId, session.teamId)
+        const traceHeaders = injectTraceHeaders()
+        await tx.enqueue(
+          { id: `interrupt-${run.id}`, kind: "interrupt", sessionId, runId: run.id },
+          session.userId,
+          session.teamId,
+          false,
+          traceHeaders.traceparent ?? null,
+          traceHeaders.tracestate ?? null,
+        )
         return true
       })
     }
@@ -730,7 +740,15 @@ export class SessionOrchestrator {
               status: approved ? "approved" : "denied", decidedBy: userId, decidedAt: new Date().toISOString(),
             })
             if (!updated) throw new Error("Approval is no longer active")
-            await tx.enqueue({ id: approvalId, sessionId: session.id, runId: approval.runId, kind: "approval" }, userId, session.teamId)
+            const traceHeaders = injectTraceHeaders()
+            await tx.enqueue(
+              { id: approvalId, sessionId: session.id, runId: approval.runId, kind: "approval" },
+              userId,
+              session.teamId,
+              false,
+              traceHeaders.traceparent ?? null,
+              traceHeaders.tracestate ?? null,
+            )
             await tx.appendEvent(session.id, approval.runId, "approval_decision", { approvalId, approved, decidedBy: userId, reason })
             return updated
           })
@@ -769,7 +787,8 @@ export class SessionOrchestrator {
   }
 
   async deliverControl(command: SessionCommand) {
-    if (!await this.durable?.hasCommand(command)) return
+    const cmdTrace = await this.durable?.getCommandTrace(command)
+    if (!cmdTrace) return
     const run = await this.store.getRun(command.runId)
     if (!run || run.finishedAt || run.sessionId !== command.sessionId) return
     const session = await this.store.getSession(run.sessionId)
@@ -777,26 +796,40 @@ export class SessionOrchestrator {
     if (!run.sandboxId || session.sandboxId !== run.sandboxId || session.writerEpoch !== run.writerEpoch) {
       throw new Error("Waiting for runner binding")
     }
-    const { endpoint, headers } = await this.runner(session)
-    const options = {
-      method: "POST",
-      headers: injectTraceHeaders(headers),
-      redirect: "error",
-      signal: AbortSignal.timeout(10_000),
-    } as const
-    if (command.kind === "interrupt") {
-      const res = await fetch(`${endpoint}/turns/${run.id}/interrupt`, options)
-      if (!res.ok || !(await res.json() as { ok: boolean }).ok) throw new Error("Turn not active")
-    } else if (command.kind === "approval") {
-      const approval = await this.store.getApproval(command.id)
-      if (!approval || approval.runId !== run.id || approval.status === "pending") return
-      const res = await fetch(`${endpoint}/approvals/${encodeURIComponent(approval.id)}/decide`, {
-        ...options,
-        headers: injectTraceHeaders({ ...headers, "content-type": "application/json" }),
-        body: JSON.stringify({ approvalId: approval.id, approved: approval.status === "approved" }),
-      })
-      if (!res.ok) throw new Error("Approval delivery failed")
-    }
+    const parentContext = cmdTrace.traceparent
+      ? extractTraceContext(undefined, cmdTrace.traceparent, cmdTrace.tracestate ?? undefined)
+      : undefined
+    await withSpan(
+      `moyai.sandbox.${command.kind}`,
+      {
+        "moyai.session_id": session.id,
+        "moyai.run_id": run.id,
+        "moyai.sandbox.id": run.sandboxId,
+      },
+      async () => {
+        const { endpoint, headers } = await this.runner(session)
+        const options = {
+          method: "POST",
+          headers: injectTraceHeaders(headers),
+          redirect: "error",
+          signal: AbortSignal.timeout(10_000),
+        } as const
+        if (command.kind === "interrupt") {
+          const res = await fetch(`${endpoint}/turns/${run.id}/interrupt`, options)
+          if (!res.ok || !(await res.json() as { ok: boolean }).ok) throw new Error("Turn not active")
+        } else if (command.kind === "approval") {
+          const approval = await this.store.getApproval(command.id)
+          if (!approval || approval.runId !== run.id || approval.status === "pending") return
+          const res = await fetch(`${endpoint}/approvals/${encodeURIComponent(approval.id)}/decide`, {
+            ...options,
+            headers: injectTraceHeaders({ ...headers, "content-type": "application/json" }),
+            body: JSON.stringify({ approvalId: approval.id, approved: approval.status === "approved" }),
+          })
+          if (!res.ok) throw new Error("Approval delivery failed")
+        }
+      },
+      { kind: SpanKind.CLIENT, parentContext },
+    )
   }
 
   /**
@@ -860,7 +893,9 @@ export class SessionOrchestrator {
           }),
         })
         if (!res.ok) {
-          throw new Error(`Checkpoint failed (${res.status}): ${await res.text()}`)
+          throw new Error(
+            `Checkpoint failed (${res.status}): ${redactTokens(await res.text().catch(() => ""), uploadUrl)}`,
+          )
         }
       } catch (err) {
         // Persistence-failure retention: keep sandbox bound so work is never lost!
