@@ -17,7 +17,7 @@ import { createSandboxProvider, type SandboxProvider } from "./runtime/opensandb
 import { SessionOrchestrator } from "./runtime/lifecycle.js"
 import { GatewayLogin, type DelegatedGatewayLogin, type SessionLogin } from "./gateway/login.js"
 import { OidcLogin } from "./auth/oidc.js"
-import { registerGatewayRelay } from "./routes/gateway-relay.js"
+import { extractGatewayRelayTraceparent, registerGatewayRelay } from "./routes/gateway-relay.js"
 import { LiteLLMGateway } from "./gateway/litellm.js"
 import { registerAuthRoutes } from "./routes/auth.js"
 import { registerSessionRoutes } from "./routes/sessions.js"
@@ -88,7 +88,9 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     : undefined
 
   const app = Fastify({ logger: false })
-  registerHttpTelemetry(app)
+  registerHttpTelemetry(app, {
+    resolveFallbackTraceparent: login ? (request) => extractGatewayRelayTraceparent(request, login) : undefined,
+  })
   await app.register(fastifyRateLimit, { max: 600, timeWindow: "1 minute" })
   await app.register(fastifyCookie)
   await app.register(fastifyCors, { origin: config.authMode === "proxy" || sessionLogin ? applicationOrigin(config) : true, credentials: true })

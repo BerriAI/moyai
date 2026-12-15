@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks"
 import type { IncomingHttpHeaders } from "node:http"
 import type { FastifyInstance, FastifyRequest } from "fastify"
 import {
@@ -21,6 +22,52 @@ import { Resource } from "@opentelemetry/resources"
 import { ATTR_SERVICE_NAME, ATTR_SERVICE_VERSION } from "@opentelemetry/semantic-conventions"
 
 const w3cPropagator = new W3CTraceContextPropagator()
+const secretStore = new AsyncLocalStorage<readonly string[]>()
+
+function normalizeSecrets(secrets: Iterable<string | undefined>): string[] {
+  const unique = new Set<string>()
+  for (const secret of secrets) {
+    if (typeof secret === "string" && secret.length >= 4) {
+      unique.add(secret)
+    }
+  }
+  return [...unique].sort((a, b) => b.length - a.length)
+}
+
+export function withRedactedSecrets<T>(
+  secrets: Iterable<string | undefined>,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const inherited = secretStore.getStore() ?? []
+  const merged = normalizeSecrets([...inherited, ...secrets])
+  return secretStore.run(merged, fn)
+}
+
+export function redactRunnerText(
+  value: string,
+  extraSecrets?: Iterable<string | undefined>,
+): string {
+  const active = secretStore.getStore() ?? []
+  const secrets = extraSecrets ? normalizeSecrets([...active, ...extraSecrets]) : active
+  if (secrets.length === 0 || !value) return value
+  let redacted = value
+  for (const secret of secrets) {
+    redacted = redacted.replaceAll(secret, "[REDACTED]")
+  }
+  return redacted
+}
+
+export function redactRunnerError(err: unknown): Error {
+  const rawMessage = err instanceof Error ? err.message : String(err)
+  const safe = new Error(redactRunnerText(rawMessage))
+  if (err instanceof Error) {
+    safe.name = err.name
+    if (err.stack) {
+      safe.stack = redactRunnerText(err.stack)
+    }
+  }
+  return safe
+}
 
 let sdk: NodeSDK | null = null
 
@@ -118,10 +165,11 @@ export async function withRunnerSpan<T>(
         span.setStatus({ code: SpanStatusCode.OK })
         return result
       } catch (err) {
-        span.recordException(err instanceof Error ? err : new Error(String(err)))
+        const safeErr = redactRunnerError(err)
+        span.recordException(safeErr)
         span.setStatus({
           code: SpanStatusCode.ERROR,
-          message: err instanceof Error ? err.message : String(err),
+          message: safeErr.message,
         })
         throw err
       } finally {
@@ -175,8 +223,9 @@ export function registerRunnerHttpTelemetry(
   app.addHook("onError", (request, _reply, error, done) => {
     const span = spans.get(request)
     if (span) {
-      span.recordException(error)
-      span.setStatus({ code: SpanStatusCode.ERROR, message: error.message })
+      const safeErr = redactRunnerError(error)
+      span.recordException(safeErr)
+      span.setStatus({ code: SpanStatusCode.ERROR, message: safeErr.message })
     }
     done()
   })

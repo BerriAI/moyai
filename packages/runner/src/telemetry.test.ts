@@ -7,6 +7,7 @@ import { describe, it, before, after, beforeEach } from "node:test"
 import { trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import { createRunnerApp } from "./index.js"
+import { withRedactedSecrets, withRunnerSpan } from "./telemetry.js"
 
 describe("@moyai/runner OTel trace propagation", () => {
   const exporter = new InMemorySpanExporter()
@@ -192,5 +193,92 @@ describe("@moyai/runner OTel trace propagation", () => {
       await new Promise<void>((resolve) => fakeGateway.close(() => resolve()))
       await rm(workspaceDir, { recursive: true, force: true })
     }
+  })
+
+  it("returns HTTP 500 instead of hanging when restore fails before NDJSON headers are sent", async () => {
+    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-runner-otel-err-"))
+    const runner = createRunnerApp({ workspaceDir })
+    const runnerUrl = await runner.listen({ host: "127.0.0.1", port: 0 })
+
+    const errTraceId = "99998888777766665555444433332222"
+    const errParentId = "1122334455667788"
+
+    try {
+      const res = await fetch(`${runnerUrl}/turns`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          traceparent: `00-${errTraceId}-${errParentId}-01`,
+        },
+        body: JSON.stringify({
+          sessionId: "sess-otel-err",
+          runId: "run-otel-err",
+          writerEpoch: 1,
+          prompt: "say hi",
+          history: [],
+          restoreUrl: "http://169.254.169.254/latest/meta-data/",
+          harness: {
+            id: "direct-test",
+            slug: "direct-test",
+            name: "Direct Test",
+            version: "1.0.0",
+            adapterType: "native",
+            command: "false",
+            args: [],
+            nativeStatePaths: [],
+            capabilities: {},
+          },
+          modelId: "gpt-4o",
+          gatewayBaseUrl: "http://127.0.0.1:4000",
+          gatewayApiKey: "test-local-key",
+          attribution: {
+            "x-moyai-user-id": "user-1",
+            "x-moyai-session-id": "sess-otel-err",
+            "x-moyai-run-id": "run-otel-err",
+            "x-moyai-harness-id": "direct-test",
+          },
+        }),
+      })
+      assert.equal(res.status, 500)
+
+      const spans = exporter.getFinishedSpans()
+      const restoreSpan = spans.find((s) => s.name === "moyai.runner.restore")
+      const turnSpan = spans.find((s) => s.name === "moyai.runner.turn")
+      assert.ok(restoreSpan, "expected moyai.runner.restore span")
+      assert.ok(turnSpan, "expected moyai.runner.turn span")
+      assert.equal(restoreSpan.spanContext().traceId, errTraceId)
+      assert.equal(turnSpan.spanContext().traceId, errTraceId)
+    } finally {
+      await runner.close()
+      await rm(workspaceDir, { recursive: true, force: true })
+    }
+  })
+
+  it("redacts turn credentials from span exception events and error status messages", async () => {
+    const fakeGatewaySecret = ["gw", "cred", "987654321"].join("-")
+    const fakeGhSecret = ["gh", "ephemeral", "123456789"].join("-")
+
+    await assert.rejects(
+      () =>
+        withRedactedSecrets([fakeGatewaySecret, fakeGhSecret], () =>
+          withRunnerSpan("moyai.runner.acp.prompt", { "moyai.session_id": "sess-redact" }, async () => {
+            throw new Error(`ACP exited: stderr leaked ${fakeGhSecret} and ${fakeGatewaySecret}`)
+          }),
+        ),
+      /ACP exited/,
+    )
+
+    const spans = exporter.getFinishedSpans()
+    const errSpan = spans.find((s) => s.name === "moyai.runner.acp.prompt")
+    assert.ok(errSpan, "expected moyai.runner.acp.prompt span")
+    assert.ok(!String(errSpan.status.message ?? "").includes(fakeGhSecret))
+    assert.ok(!String(errSpan.status.message ?? "").includes(fakeGatewaySecret))
+    assert.ok(String(errSpan.status.message ?? "").includes("[REDACTED]"))
+    const exceptionEvent = errSpan.events.find((e) => e.name === "exception")
+    assert.ok(exceptionEvent, "expected exception event on span")
+    const serialized = JSON.stringify(exceptionEvent.attributes ?? {})
+    assert.ok(!serialized.includes(fakeGhSecret))
+    assert.ok(!serialized.includes(fakeGatewaySecret))
+    assert.ok(serialized.includes("[REDACTED]"))
   })
 })

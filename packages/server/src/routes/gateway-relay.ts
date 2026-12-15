@@ -1,6 +1,6 @@
 import { Readable } from "node:stream"
-import type { FastifyInstance } from "fastify"
-import { context, SpanKind, SpanStatusCode, trace } from "@opentelemetry/api"
+import type { FastifyInstance, FastifyRequest } from "fastify"
+import { context, isSpanContextValid, SpanKind, SpanStatusCode, trace } from "@opentelemetry/api"
 import type { Store } from "../db/store.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import type { DelegatedGatewayLogin, LoginRef } from "../gateway/login.js"
@@ -10,6 +10,21 @@ interface RunAccess extends LoginRef {
   runId: string
   traceparent: string
   expires: number
+}
+
+export function extractGatewayRelayTraceparent(
+  request: FastifyRequest,
+  login: GatewayLogin,
+): string | undefined {
+  const path = request.url.split("?")[0]
+  if (!path.startsWith("/api/internal/gateway/")) return undefined
+  const authorization = request.headers.authorization
+  const token = authorization?.startsWith("Bearer ") ? authorization.slice(7) : request.headers["x-api-key"]
+  if (typeof token !== "string") return undefined
+  const mcp = path === "/api/internal/gateway/mcp"
+  const access = login.open<RunAccess>(mcp ? "run-mcp" : "run", token)
+  if (!access || access.expires <= Date.now()) return undefined
+  return access.traceparent || undefined
 }
 
 // Rebuild gateway authentication and attribution for the live run. Neither
@@ -41,9 +56,15 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
           return reply.code(403).send({ error: "This run is no longer active." })
         }
 
-        // Prefer incoming W3C traceparent from the runner/adapter; otherwise fall back
-        // to the turn's sealed traceparent so every LiteLLM call stays in the turn's trace.
-        const parentCtx = extractTraceContext(request.headers, access.traceparent)
+        // Prefer the active HTTP server span (already parented to incoming traceparent
+        // or the sealed turn traceparent via registerHttpTelemetry); fall back to
+        // extracting directly only when HTTP telemetry is not active.
+        const activeCtx = context.active()
+        const activeSpanCtx = trace.getSpanContext(activeCtx)
+        const parentCtx =
+          activeSpanCtx && isSpanContextValid(activeSpanCtx)
+            ? activeCtx
+            : extractTraceContext(request.headers, access.traceparent)
         const spanName = catalog
           ? "moyai.gateway.models_list"
           : mcp
