@@ -90,6 +90,11 @@ auth:
     secretKey: "MOYAI_AUTH_PROXY_SECRET"
   oidcIssuer: ""
   oidcClientId: ""
+  # Existing Kubernetes Secret with key MOYAI_OIDC_CLIENT_SECRET (for confidential OIDC clients)
+  oidcClientSecretExistingSecret: ""
+  oidcScopes: ""
+  oidcTeamClaim: ""
+  oidcAudience: ""
   # Existing Kubernetes Secret with key MOYAI_SESSION_SECRET
   sessionSecretExistingSecret: ""
 

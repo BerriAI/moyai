@@ -94,6 +94,22 @@ In Helm, set `auth.mode` to `litellm` and `gateway.apiBase` to the gateway URL. 
 
 Moyai uses authorization code with S256 PKCE and signs hosted requests with a per-login DPoP key. Runners receive a credential for the active run and selected model, valid for up to one hour. Each team has separate Moyai sessions and automations. Signing out ends the grant immediately in Moyai and requests revocation in LiteLLM. Sign in again after seven days or when LiteLLM rejects renewal. HTTP loopback callbacks are for local development and can receive LiteLLM's CLI bearer grant.
 
+## Sign in with OIDC
+
+Set `MOYAI_AUTH_MODE=oidc` with your organization's OIDC issuer and client ID. Moyai discovers endpoints from `/.well-known/openid-configuration`, authenticates users with Authorization Code + S256 PKCE + `nonce`, and verifies ID tokens against `jwks_uri`.
+
+```sh
+MOYAI_AUTH_MODE=oidc
+MOYAI_OIDC_ISSUER=https://idp.example.com
+MOYAI_OIDC_CLIENT_ID=moyai-web
+MOYAI_OIDC_CLIENT_SECRET=...   # Optional for public PKCE clients
+LITELLM_API_URL=https://gateway.example.com   # Optional: forward the IdP JWT directly to LiteLLM
+```
+
+Register `${MOYAI_PUBLIC_URL}/auth/oidc/callback` as a redirect URI with your identity provider and set a random `MOYAI_SESSION_SECRET` (at least 32 characters). When `LITELLM_API_URL` is configured, Moyai forwards the user's IdP-issued JWT directly to LiteLLM (`Authorization: Bearer <jwt>`) through `/api/internal/gateway/*`, renews it with the OIDC `refresh_token`, and reads the team ID from the configured group claim (`MOYAI_OIDC_TEAM_CLAIM`, default `groups`). Optional settings: `MOYAI_OIDC_SCOPES` (default `openid profile email offline_access`) and `MOYAI_OIDC_AUDIENCE`.
+
+In Helm, set `auth.mode=oidc`, `auth.oidcIssuer`, `auth.oidcClientId`, `auth.sessionSecretExistingSecret`, and optionally `auth.oidcClientSecretExistingSecret`, `auth.oidcTeamClaim`, `auth.oidcScopes`, `auth.oidcAudience`, and `gateway.apiBase`.
+
 ## GitHub organization access
 
 An organization owner can grant Moyai access to selected GitHub repositories through a GitHub App. Agents discover the approved repositories automatically. See [GitHub organization setup](docs/github-access.md) for permissions, deployment configuration, and verification.

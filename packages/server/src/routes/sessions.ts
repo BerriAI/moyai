@@ -7,7 +7,7 @@ import {
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
-import { getRequestUser } from "../auth/auth.js"
+import { getRequestUser, isUserScopedAuth } from "../auth/auth.js"
 
 export function registerSessionRoutes(
   app: FastifyInstance,
@@ -15,7 +15,7 @@ export function registerSessionRoutes(
   store: Store,
   orchestrator: SessionOrchestrator,
 ): void {
-  if (config.authMode === "litellm") {
+  if (isUserScopedAuth(config)) {
     // All operations on a session, including replay, switching and approvals, use its owner's grant.
     app.addHook("preHandler", async (request, reply) => {
       const path = request.routeOptions.url
@@ -200,7 +200,7 @@ export function registerSessionRoutes(
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const query = request.query as { sessionId?: string }
     const approvals = await store.listApprovals(query.sessionId)
-    if (config.authMode !== "litellm") return { approvals }
+    if (!isUserScopedAuth(config)) return { approvals }
     const owned = new Set((await store.listSessions(user.id)).map((session) => session.id))
     return { approvals: approvals.filter((approval) => owned.has(approval.sessionId)) }
   })

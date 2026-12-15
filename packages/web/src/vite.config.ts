@@ -11,6 +11,7 @@ export default defineConfig({
   server: {
     proxy: {
       "/auth/litellm/callback": "http://127.0.0.1:8787",
+      "/auth/oidc/callback": "http://127.0.0.1:8787",
       "/api": "http://127.0.0.1:8787",
       "/hooks": "http://127.0.0.1:8787",
     },
