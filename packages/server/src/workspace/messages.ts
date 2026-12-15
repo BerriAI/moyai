@@ -81,9 +81,11 @@ export interface PendingReply {
   userId: string
   revision?: string
   createdAt: number
+  claimedUntil?: number
 }
 
 const pendingReplyTtlMs = 2 * 60 * 60 * 1000
+const pendingClaimLeaseMs = 60_000
 
 export class WorkspaceMessages {
   private readonly box: SecretBox
@@ -148,6 +150,36 @@ export class WorkspaceMessages {
     })
   }
 
+  private async claimPending(installation: string, runId: string): Promise<boolean> {
+    const key = this.pendingKey(installation)
+    const now = Date.now()
+    const cutoff = now - pendingReplyTtlMs
+    let claimed = false
+    await this.store.updateGatewayGrant(key, async raw => {
+      const list = (this.box.open<PendingReply[]>(key, raw) ?? [])
+        .filter(item => item.createdAt > cutoff)
+      const entry = list.find(item => item.runId === runId)
+      if (!entry || (entry.claimedUntil && entry.claimedUntil > now)) return raw
+      entry.claimedUntil = now + pendingClaimLeaseMs
+      claimed = true
+      return this.box.seal(key, list)
+    })
+    return claimed
+  }
+
+  private async releasePending(installation: string, runId: string) {
+    const key = this.pendingKey(installation)
+    const cutoff = Date.now() - pendingReplyTtlMs
+    await this.store.updateGatewayGrant(key, async raw => {
+      const list = (this.box.open<PendingReply[]>(key, raw) ?? [])
+        .filter(item => item.createdAt > cutoff)
+      const entry = list.find(item => item.runId === runId)
+      if (!entry) return list.length ? this.box.seal(key, list) : null
+      delete entry.claimedUntil
+      return this.box.seal(key, list)
+    })
+  }
+
   private async canDeliver(installation: string, senderId: string, userId: string, revision?: string) {
     const key = `${this.channel.id}:sender:${installation}:${senderId}`
     const current = this.box.open<SenderLink>(key, await this.store.getGatewayGrant(key))
@@ -176,8 +208,12 @@ export class WorkspaceMessages {
           )
           if (signal.aborted) return
           if (answer && await this.canDeliver(installation, entry.senderId, entry.userId, entry.revision)) {
-            if (await this.store.recordWebhookDelivery(`${installation}:reply:${entry.runId}`, this.channel.id)) {
+            if (!await this.claimPending(installation, entry.runId)) return
+            try {
               await deliver(entry, answer)
+            } catch (error) {
+              await this.releasePending(installation, entry.runId).catch(() => {})
+              throw error
             }
           }
           await this.clearPending(installation, entry.runId)
@@ -250,10 +286,12 @@ export class WorkspaceMessages {
       }
       if (signal.aborted) return
       const allowed = await this.canDeliver(installation, sender.id, userId, revision)
-      await this.clearPending(installation, run.id)
-      if (allowed && answer && await this.store.recordWebhookDelivery(`${installation}:reply:${run.id}`, this.channel.id)) {
+      if (allowed && answer) {
+        if (!await this.claimPending(installation, run.id)) return
+        await this.clearPending(installation, run.id)
         return answer
       }
+      await this.clearPending(installation, run.id)
     } catch (error) {
       if (error instanceof SignInRequired) return instruction
       if (error instanceof SessionBusy) return error.message
