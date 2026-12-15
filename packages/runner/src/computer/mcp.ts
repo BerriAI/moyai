@@ -103,7 +103,8 @@ export function computerMcp(computer: Computer, signal: AbortSignal) {
   }, input => computer.agent(input.action === "get_app_state", signal, display => native(display, input)))
 
   server.registerTool("capture", {
-    description: "Inspect the screen, save a screenshot or record a demo video of the shared browser or desktop. Stop recording to publish the MP4 in Computer. Never capture private data.",
+    description: "Inspect the screen, save a screenshot or record a demo video. Saved captures appear in Computer. " +
+      "Use the returned sandbox path to copy files into the workspace for later use. Never capture private data.",
     inputSchema: { action: z.enum(["inspect", "screenshot", "start_recording", "stop_recording"]) },
   }, ({ action }) => computer.agent(action === "inspect", signal, async (_, capture) => {
     if (action === "start_recording") {
@@ -111,15 +112,18 @@ export function computerMcp(computer: Computer, signal: AbortSignal) {
       return text("Recording the visible desktop.")
     }
     if (action === "stop_recording") {
-      await capture.stop()
-      return text("Video ready in Computer.")
+      const path = await capture.stop()
+      return text("Video ready in Computer. Saved in the sandbox at " + path)
     }
-    const data = await capture.screenshot(action === "screenshot")
-    return { content: [{ type: "image", data: data.toString("base64"), mimeType: "image/png" }] }
+    const { data, path } = await capture.screenshot(action === "screenshot")
+    const result: CallToolResult = { content: [{ type: "image", data: data.toString("base64"), mimeType: "image/png" }] }
+    if (path) result.content.push({ type: "text", text: "Screenshot ready in Computer. Saved in the sandbox at " + path })
+    return result
   }))
 
   server.registerTool("request_handoff", {
-    description: "Pause and let the user take control. Waits for explicit confirmation or cancellation. Inspect the screen again before continuing.",
+    description: "Pause for the user to take control. Explain what they should do in reason. For login, set signIn to true. " +
+      "Waits for confirmation or cancellation. Inspect the screen again before continuing.",
     inputSchema: {
       reason: z.string().min(1).max(300).default("Review the desktop before continuing.").describe("Short instructions, no sensitive data"),
       signIn: z.boolean().default(false),

@@ -1,5 +1,4 @@
 import { randomBytes } from "node:crypto"
-import { createReadStream } from "node:fs"
 import type { FastifyInstance } from "fastify"
 import websocket from "@fastify/websocket"
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js"
@@ -48,9 +47,9 @@ export function registerComputer(app: FastifyInstance) {
       return computer.action(command.data)
     })
     routes.get<{ Params: { id: string } }>("/computer/media/:id", async (request, reply) => {
-      const path = computer.mediaPath(request.params.id)
-      if (!path) return reply.code(404).send()
-      return reply.type(path.endsWith(".png") ? "image/png" : "video/mp4").send(createReadStream(path))
+      const file = await computer.readMedia(request.params.id)
+      if (!file) return reply.code(404).send()
+      return reply.type(file.type).send(file.stream)
     })
     routes.get("/computer/stream", { websocket: true }, (socket, request) => {
       const params = ComputerStreamSchema.safeParse(request.query)

@@ -38,16 +38,17 @@ export class Computer {
     return !!(this.pending || this.viewers.size || this.handoff || this.capture?.recording)
   }
 
-  state(): ComputerState {
+  async state(): Promise<ComputerState> {
+    const media = await this.capture?.files.list() ?? []
     return {
       available: true, running: !!this.display, controlled: !!this.owner,
       recording: !!this.capture?.recording, recordingError: this.capture?.recordingError,
       request: this.handoff?.request ?? null,
-      media: this.capture?.media ?? [],
+      media,
     }
   }
 
-  mediaPath(id: string) { return this.capture?.path(id) }
+  readMedia(id: string) { return this.capture?.files.read(id) }
 
   private serial<T>(fn: () => Promise<T>): Promise<T> {
     this.pending++

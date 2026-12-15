@@ -28,7 +28,9 @@ When the agent asks you to sign in, take control and enter the details in the sa
 
 Computer blocks agent desktop actions and pauses screen capture during a handoff or while you have control. A confirmed handoff resumes recording. Cancelling finishes the existing clip. Anything still visible after you return control can appear in the next observation or recording. The browser and the agent share a sandbox, including its operating system account. Use a trusted workspace and a test account with limited permissions.
 
-Use **Screenshot** or **Record** in view-only mode. Choose **Stop recording** to finish the video, then open a capture to preview or download it. The active sandbox keeps the 20 most recent captures. Download them before closing Computer and choosing **Pause**. Checkpointing preserves workspace files and native conversation state. A released sandbox loses its browser profile, open programs and captures.
+Use **Screenshot** or **Record** in view-only mode. Choose **Stop recording** to finish the video, then open a capture to preview or download it. Saved captures stay on the active desktop until you or the agent remove them, or until you release the sandbox. Download any you need before choosing **Pause**. Checkpointing preserves workspace files and native conversation state. A released sandbox loses its browser profile, open programs and captures.
+
+For a benchmark, ask the agent to copy the screenshots you want to keep into a workspace folder. The capture tool returns a sandbox file path for each saved screenshot or finished recording. The agent can use its regular file tools to organize them. Screen inspections leave no file behind. Available disk space depends on the sandbox host. Recordings need room for both the video segments and the finished MP4.
 
 ## Test the runner without a model
 

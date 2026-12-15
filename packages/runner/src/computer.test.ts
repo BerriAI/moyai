@@ -1,5 +1,8 @@
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
+import { mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { it } from "node:test"
 import Fastify from "fastify"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
@@ -8,6 +11,7 @@ import { DEFAULT_HARNESSES, RunnerTurnRequestSchema, type RunnerStreamEvent } fr
 import { AcpBridge, turnMcpServers } from "./acp-bridge.js"
 import { Computer } from "./computer/computer.js"
 import { Display } from "./computer/display.js"
+import { CaptureFiles } from "./computer/files.js"
 import { createRunnerApp } from "./index.js"
 import { registerComputer } from "./computer/routes.js"
 import { computerEvents } from "./computer/events.js"
@@ -51,6 +55,39 @@ it("allows MCP discovery only inside the current turn and never starts a desktop
   assert.throws(() => computer.begin({ ...req, computerKey: randomUUID() }, first.signal), /binding changed/)
   await computer.reset()
   assert.equal((await app.inject({ method: "GET", url: "/computer", headers: owner })).statusCode, 403)
+})
+
+it("keeps benchmark captures until removed and never serves a replacement symlink", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "captures-"))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const files = new CaptureFiles(dir)
+  const paths = []
+  for (let i = 0; i < 100; i++) {
+    paths.push(await files.save("screenshot", path => writeFile(path, String(i))))
+  }
+  const saved = await files.list()
+  assert.equal(saved.length, 100)
+  assert.equal(await readFile(paths[0], "utf8"), "0")
+  await rm(paths[0])
+  await rm(paths[1])
+  await symlink(paths[2], paths[1])
+  assert.equal(await files.read(saved[0].id), undefined)
+  assert.equal(await files.read(saved[1].id), undefined)
+  assert.deepEqual(await files.list(), saved.slice(2))
+})
+
+it("cleans partial captures after a write failure without losing earlier work", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "captures-"))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const files = new CaptureFiles(dir)
+  await files.save("screenshot", path => writeFile(path, "saved"))
+  const before = await readdir(dir)
+  await assert.rejects(files.save("screenshot", async path => {
+    await writeFile(path, "partial")
+    throw new Error("Disk full")
+  }), /Disk full/)
+  assert.deepEqual(await readdir(dir), before)
+  assert.equal((await files.list()).length, 1)
 })
 
 it("finishes an unrelated turn while the desktop is still starting", async t => {

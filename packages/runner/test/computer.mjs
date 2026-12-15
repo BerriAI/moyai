@@ -3,7 +3,9 @@
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { once } from "node:events"
+import { readdir, writeFile } from "node:fs/promises"
 import { createServer } from "node:http"
+import { join } from "node:path"
 import { it } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
 import Fastify from "fastify"
@@ -11,6 +13,7 @@ import { WebSocket } from "ws"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
 import { Capture } from "../dist/computer/capture.js"
+import { Display } from "../dist/computer/display.js"
 import { registerComputer } from "../dist/computer/routes.js"
 
 async function eventually(read, condition) {
@@ -22,6 +25,22 @@ async function eventually(read, condition) {
   } while (Date.now() < deadline)
   assert.fail("Desktop state did not converge")
 }
+
+it("removes unfinished output when joining a recording fails", async t => {
+  const display = await Display.start()
+  t.after(() => display.close())
+  const capture = new Capture(display, () => {})
+  await capture.start("agent")
+  await capture.pause()
+  // Fail only the join, after writing to FFmpeg's output (the last argument).
+  await writeFile(join(display.dir, "ffmpeg"), '#!/bin/sh\nfor file do :; done\nprintf partial > "$file"\nexit 42\n', { mode: 0o700 })
+  display.env.PATH = display.dir
+  await assert.rejects(capture.stop(), { code: 42 })
+  assert.equal(capture.recording, false)
+  assert.deepEqual(await capture.files.list(), [])
+  assert.deepEqual(await readdir(join(display.dir, "captures")), [])
+  assert.deepEqual((await readdir(display.dir)).filter(name => name.endsWith(".mp4")), [])
+})
 
 it("operates a shared browser and editor, pauses for handoff and discards a recycled desktop", async t => {
   let submissions = 0

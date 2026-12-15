@@ -31,7 +31,6 @@ export function useComputer(session: Session | null) {
       const next = await api.computer(id, action)
       if (current !== generation.current) return false
       setState(next)
-      setError("")
       return true
     } catch (e) {
       if (action && current === generation.current) {
@@ -58,7 +57,7 @@ export function useComputer(session: Session | null) {
 
   // Closing the panel can race the control socket's disconnect. Keep checking
   // until the runner confirms release, including changes made in another tab.
-  const watch = active || open || !!state?.controlled || !!state?.recording
+  const watch = active || open || !!state?.controlled || !!state?.recording || !!state?.request
   useEffect(() => {
     if (!id) return
     let disposed = false
@@ -77,9 +76,14 @@ export function useComputer(session: Session | null) {
     }
   }, [sync, id, session?.writerEpoch, watch])
 
+  // A successful poll alone does not mean a failed action took effect.
+  useEffect(() => {
+    setError("")
+  }, [state?.running, state?.controlled, state?.request?.id, state?.recording, state?.media.at(-1)?.id])
+
   useEffect(() => {
     if (state?.running && active && window.innerWidth > 1000) setOpen(true)
-  }, [state?.running])
+  }, [state?.running, active])
 
   useEffect(() => {
     if (state?.request) setOpen(true)
