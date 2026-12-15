@@ -1,12 +1,12 @@
 import assert from "node:assert/strict"
 import { describe, it } from "node:test"
 import { execFileSync } from "node:child_process"
-import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { access, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { delimiter, join } from "node:path"
 import { DEFAULT_HARNESSES, RunnerTurnRequestSchema, type RunnerStreamEvent } from "@moyai/shared"
 import { AcpBridge } from "./acp-bridge.js"
-import { withGitHubCredentials } from "./github-credentials.js"
+import { withGitHubCredentialFile, withGitHubCredentials } from "./github-credentials.js"
 import { createWorkspaceBundle, extractWorkspaceBundle } from "./workspace.js"
 
 const token = "github-installation-test-token-not-a-secret"
@@ -37,19 +37,43 @@ describe("GitHub credentials for a harness turn", () => {
     assert.equal(withGitHubCredentials(inherited, { GH_TOKEN: token }).GITHUB_TOKEN, token)
   })
 
-  it("matches scoped credentials by GitHub repository and refuses unapproved repositories", () => {
+  it("matches scoped credentials by GitHub repository and refuses unapproved repositories", async () => {
     const otherToken = `${token}-other`
-    const env = withGitHubCredentials(isolatedEnv, {
+    const turnEnv = {
       MOYAI_GITHUB_REPO_TOKENS: JSON.stringify({ "approved/first": token, "other-approved/second": otherToken }),
+    }
+    await withGitHubCredentialFile(turnEnv, file => {
+      const env = withGitHubCredentials(isolatedEnv, turnEnv, file)
+      const fill = (path: string) => execFileSync("git", ["credential", "fill"], {
+        env, input: `protocol=https\nhost=github.com\npath=${path}\n\n`, encoding: "utf8", stdio: ["pipe", "pipe", "pipe"],
+      })
+      assert.equal(env.GH_TOKEN, undefined)
+      assert.match(fill("Approved/First.git"), new RegExp(`password=${token}\\n`))
+      assert.match(fill("other-approved/second"), new RegExp(`password=${otherToken}\\n`))
+      assert.throws(() => fill("unapproved/first.git"))
+      assert.throws(() => fill("approved/unshared.git"))
+      return Promise.resolve()
     })
-    const fill = (path: string) => execFileSync("git", ["credential", "fill"], {
-      env, input: `protocol=https\nhost=github.com\npath=${path}\n\n`, encoding: "utf8", stdio: ["pipe", "pipe", "pipe"],
+  })
+
+  it("keeps large grants out of the child environment and removes the private credential file", async () => {
+    const turnEnv = { MOYAI_GITHUB_REPO_TOKENS: JSON.stringify(Object.fromEntries(
+      Array.from({ length: 4000 }, (_, i) => [`approved/repository-${i}`, `${token}-${Math.floor(i / 500)}`]),
+    )) }
+    assert.ok(Buffer.byteLength(turnEnv.MOYAI_GITHUB_REPO_TOKENS) > 128 * 1024)
+    let credentialFile: string | undefined
+    await withGitHubCredentialFile(turnEnv, async file => {
+      assert.ok(file)
+      credentialFile = file
+      assert.equal((await stat(file)).mode & 0o777, 0o600)
+      const env = withGitHubCredentials({ ...isolatedEnv, ...turnEnv }, turnEnv, file)
+      assert.equal(env.MOYAI_GITHUB_REPO_TOKENS, undefined)
+      const result = execFileSync("git", ["credential", "fill"], {
+        env, input: "protocol=https\nhost=github.com\npath=approved/repository-3999.git\n\n", encoding: "utf8",
+      })
+      assert.ok(result.includes(`password=${token}-7\n`))
     })
-    assert.equal(env.GH_TOKEN, undefined)
-    assert.match(fill("Approved/First.git"), new RegExp(`password=${token}\\n`))
-    assert.match(fill("other-approved/second"), new RegExp(`password=${otherToken}\\n`))
-    assert.throws(() => fill("unapproved/first.git"))
-    assert.throws(() => fill("approved/unshared.git"))
+    await assert.rejects(access(credentialFile!), { code: "ENOENT" })
   })
 
   it("refreshes ephemeral Git authentication in the actual ACP harness on native session resume", async () => {
