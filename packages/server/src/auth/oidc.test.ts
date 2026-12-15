@@ -727,6 +727,7 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     let expectedNonce = ""
     let basicAttempts = 0
     let postAttempts = 0
+    let revokedTokens: string[] = []
     t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
       if (url === `${idpIssuer}/.well-known/openid-configuration`) {
         return Response.json({
@@ -754,13 +755,24 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
           refresh_token: `post-refresh-${postAttempts}`,
         })
       }
+      if (url === `${idpIssuer}/oauth2/revoke`) {
+        const headers = new Headers(init?.headers)
+        const body = init?.body as URLSearchParams
+        if (headers.get("authorization")?.startsWith("Basic ")) {
+          return Response.json({ error: "invalid_client" }, { status: 401 })
+        }
+        assert.equal(body.get("client_secret"), "test-client-value")
+        revokedTokens.push(body.get("token") ?? "")
+        return new Response(null, { status: 200 })
+      }
       if (new URL(url).origin === gatewayUrl) {
         return Response.json({ data: [{ id: "claude-opus-4-6", owned_by: "anthropic" }] })
       }
       throw new Error(`Unexpected fetch: ${url}`)
     })
 
-    const login = new OidcLogin(oidcWithGatewayConfig, new MemoryStore())
+    const store = new MemoryStore()
+    const login = new OidcLogin(oidcWithGatewayConfig, store)
     const gateway = new LiteLLMGateway(oidcWithGatewayConfig, login)
 
     const flow = await login.begin()
@@ -776,5 +788,10 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     assert.deepEqual(models.map((m) => m.id), ["claude-opus-4-6"])
     assert.equal(basicAttempts, 1)
     assert.equal(postAttempts, 2)
+
+    // Logout on a fresh OidcLogin instance (e.g. after restart) also falls back to client_secret_post.
+    const restartedLogin = new OidcLogin(oidcWithGatewayConfig, store)
+    await restartedLogin.logout(session)
+    assert.deepEqual(revokedTokens, ["post-refresh-2"])
   })
 })
