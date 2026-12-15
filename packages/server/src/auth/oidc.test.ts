@@ -250,7 +250,6 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
         })
       }
       if (new URL(url).origin === gatewayUrl) {
-        // Must NEVER call LiteLLM /token or /register in Option A.
         assert.notEqual(url, `${gatewayUrl}/token`)
         assert.notEqual(url, `${gatewayUrl}/register`)
         const headers = new Headers(init?.headers)
