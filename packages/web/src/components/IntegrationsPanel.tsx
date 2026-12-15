@@ -1,5 +1,5 @@
 import React from "react"
-import { ArrowUpRight, Check, Copy, ExternalLink, Hash, Loader2, Plug, Plus, RefreshCw, ShieldAlert, ShieldCheck, Webhook } from "lucide-react"
+import { ArrowUpRight, Check, Copy, ExternalLink, Hash, Loader2, Plug, Plus, RefreshCw, Settings2, ShieldAlert, ShieldCheck, Webhook } from "lucide-react"
 import type { Automation, GatewayMcpServer, IntegrationProvider } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api, type TriggerStatus } from "../v2-api"
@@ -30,7 +30,7 @@ function endpointHost(value?: string): string {
   }
 }
 
-function CopyValue({ value, label, multiline = false }: { value: string; label: string; multiline?: boolean }) {
+export function CopyValue({ value, label, multiline = false }: { value: string; label: string; multiline?: boolean }) {
   const [copied, setCopied] = React.useState(false)
   const [error, setError] = React.useState("")
   React.useEffect(() => {
@@ -61,7 +61,24 @@ function CopyValue({ value, label, multiline = false }: { value: string; label: 
   )
 }
 
-export function IntegrationsPanel({ onCreateAutomation }: { onCreateAutomation: (provider: IntegrationProvider) => void }) {
+export function ToolServerGuide({ close, refresh }: { close: () => void; refresh: () => void }) {
+  return <ManagementDialog open onOpenChange={open => { if (!open) close() }} title="Add a tool server" description="Manage MCP servers and access in your LiteLLM gateway."
+    footer={<>
+      <Button variant="outline" asChild><a href={MCP_DOCS} target="_blank" rel="noreferrer">LiteLLM setup guide <ExternalLink size={13} /></a></Button>
+      <Button onClick={() => { close(); refresh() }}>Refresh servers</Button>
+    </>}>
+    <ol className="integration-steps">
+      <li><h3>Add the server in LiteLLM</h3><p>Open MCP Servers in your gateway dashboard, choose Add New MCP Server, and enter its URL, transport, and authentication settings.</p></li>
+      <li><h3>Grant access to Moyai</h3><p>Grant access to the user or team that runs your sessions. Complete any required provider authentication in the gateway.</p></li>
+      <li><h3>Refresh your collection</h3><p>The server will appear here when the gateway returns it. Test individual tools in LiteLLM.</p></li>
+    </ol>
+  </ManagementDialog>
+}
+
+export function IntegrationsPanel({ onCreateAutomation, onManage }: {
+  onCreateAutomation: (provider: IntegrationProvider) => void
+  onManage?: () => void
+}) {
   const [mcps, setMcps] = React.useState<GatewayMcpServer[]>([])
   const [gatewayBaseUrl, setGatewayBaseUrl] = React.useState("")
   const [automations, setAutomations] = React.useState<Automation[]>([])
@@ -131,6 +148,7 @@ export function IntegrationsPanel({ onCreateAutomation }: { onCreateAutomation: 
     <div className="management-panel integrations-panel">
       <div className="panel-content">
         <PanelHeader eyebrow="Workspace" title="Integrations" description="Connect the tools your agents use and the events that start their work.">
+          {onManage && <Button variant="outline" onClick={onManage}><Settings2 size={14} /> Manage integrations</Button>}
           <Button variant="outline" onClick={() => { void refreshTools(); void refreshTriggers() }} disabled={toolsLoading || triggersLoading}>
             <RefreshCw size={14} className={toolsLoading || triggersLoading ? "integration-spinning" : ""} /> Refresh
           </Button>
@@ -183,13 +201,7 @@ export function IntegrationsPanel({ onCreateAutomation }: { onCreateAutomation: 
           {visibleTriggers.length === 0 && <div className="integration-empty"><p>No triggers match your search.</p><Button variant="outline" onClick={() => setQuery("")}>Clear search</Button></div>}
         </section>}
 
-        <ManagementDialog open={gatewayGuideOpen} onOpenChange={setGatewayGuideOpen} title="Add a tool server" description="Manage MCP servers and access in your LiteLLM gateway." footer={<><Button variant="outline" asChild><a href={MCP_DOCS} target="_blank" rel="noreferrer">LiteLLM setup guide <ExternalLink size={13} /></a></Button><Button onClick={() => { setGatewayGuideOpen(false); void refreshTools() }}>Refresh servers</Button></>}>
-          <ol className="integration-steps">
-            <li><h3>Add the server in LiteLLM</h3><p>Open MCP Servers in your gateway dashboard, choose Add New MCP Server, and enter its URL, transport, and authentication settings.</p></li>
-            <li><h3>Grant access to Moyai</h3><p>Grant access to the user or team that runs your sessions. Complete any required provider authentication in the gateway.</p></li>
-            <li><h3>Refresh your collection</h3><p>The server will appear here when the gateway returns it. Test individual tools in LiteLLM.</p></li>
-          </ol>
-        </ManagementDialog>
+        {gatewayGuideOpen && <ToolServerGuide close={() => setGatewayGuideOpen(false)} refresh={refreshTools} />}
 
         <ManagementDialog open={Boolean(selectedServer)} onOpenChange={(open) => { if (!open) setSelectedServer(null) }} title={selectedServer?.name || "Tool server"} description={selectedServer?.description || "A tool server registered in your AI gateway."} footer={<Button variant="outline" asChild><a href={MCP_DOCS} target="_blank" rel="noreferrer">Manage in LiteLLM <ExternalLink size={13} /></a></Button>}>
           {selectedServer && <div className="integration-server-details">

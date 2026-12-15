@@ -1,8 +1,8 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify"
 import type { AppConfig } from "../config.js"
-import { getRequestUser } from "../auth/auth.js"
+import { canManageIntegrations, getRequestUser } from "../auth/auth.js"
 import type { GitHubAccess } from "../github.js"
-import { canManageGitHub } from "../github-settings.js"
+import { manifestCallback, manifestLifetime } from "../github-manifest.js"
 
 export function registerGitHubRoutes(app: FastifyInstance, config: AppConfig, github: GitHubAccess): void {
   const cookie = "moyai_github_flow"
@@ -17,7 +17,7 @@ export function registerGitHubRoutes(app: FastifyInstance, config: AppConfig, gi
       reply.status(401).send({ error: "Not authenticated" })
       return null
     }
-    if (admin && !canManageGitHub(config, user)) {
+    if (admin && !canManageIntegrations(config, user)) {
       reply.status(403).send({ error: "Only a GitHub integration administrator can change these settings." })
       return null
     }
@@ -36,6 +36,29 @@ export function registerGitHubRoutes(app: FastifyInstance, config: AppConfig, gi
     return { ok: true }
   })
 
+  const manifestCookie = "moyai_github_manifest"
+  const manifestOptions = { ...options, path: manifestCallback }
+  app.post("/api/github/settings/manifest", async (request, reply) => {
+    const user = authenticate(request, reply, true)
+    if (!user) return reply
+    const { flow, url, manifest } = await github.manifest.begin(user.id, request.body)
+    reply.setCookie(manifestCookie, flow, { ...manifestOptions, maxAge: manifestLifetime })
+    return { url, manifest }
+  })
+
+  app.get(manifestCallback, async (request, reply) => {
+    const user = authenticate(request, reply, true)
+    if (!user) return reply
+    reply.clearCookie(manifestCookie, manifestOptions)
+    reply.header("referrer-policy", "no-referrer")
+    try {
+      await github.manifest.finish(user.id, request.cookies[manifestCookie], request.query)
+      return reply.redirect("/admin/integrations?github=registered")
+    } catch {
+      return reply.redirect("/admin/integrations?github=registration_failed")
+    }
+  })
+
   app.post("/api/github/settings/test", async (request, reply) => {
     const user = authenticate(request, reply, true)
     if (!user) return reply
@@ -50,7 +73,7 @@ export function registerGitHubRoutes(app: FastifyInstance, config: AppConfig, gi
   app.get("/api/github/status", async (request, reply) => {
     const user = authenticate(request, reply)
     if (!user) return reply
-    return { ...await github.status(user.id), canConfigure: canManageGitHub(config, user) }
+    return github.status(user.id)
   })
 
   app.get("/api/github/repositories", async (request, reply) => {
@@ -73,7 +96,7 @@ export function registerGitHubRoutes(app: FastifyInstance, config: AppConfig, gi
     reply.clearCookie(cookie, options)
     reply.header("referrer-policy", "no-referrer")
     try {
-      const result = await github.oauth.finish(user.id, request.cookies[cookie], request.query, canManageGitHub(config, user))
+      const result = await github.oauth.finish(user.id, request.cookies[cookie], request.query, canManageIntegrations(config, user))
       return reply.redirect(`/?github=${result}`)
     } catch {
       return reply.redirect("/?github=failed")

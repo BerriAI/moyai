@@ -1,4 +1,5 @@
 .integrations-panel .integration-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+.integrations-panel .management-heading-actions { flex-wrap: wrap; }
 .integration-filters { display: flex; gap: 3px; padding: 3px; border: 1px solid var(--ui-border); border-radius: 8px; background: var(--ui-subtle); }
 .integration-filters > button { min-height: 32px; padding: 5px 12px; border-radius: 5px; color: var(--ui-muted); font-size: 12px; white-space: nowrap; }
 .integration-filters > button[aria-pressed="true"] { background: var(--ui-secondary); color: var(--ui-foreground); }

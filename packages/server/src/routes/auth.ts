@@ -1,7 +1,7 @@
 import type { FastifyInstance } from "fastify"
 import type { AppConfig } from "../config.js"
 import { SESSION_SECONDS, type GatewayLogin } from "../gateway/login.js"
-import { clearSessionCookie, getRequestUser, setSessionCookie } from "../auth/auth.js"
+import { canManageIntegrations, clearSessionCookie, getRequestUser, setSessionCookie } from "../auth/auth.js"
 
 export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, login?: GatewayLogin): void {
   app.get("/api/health", async () => ({
@@ -19,7 +19,7 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, logi
   app.get("/api/me", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
-    return { user }
+    return { user, canManageIntegrations: canManageIntegrations(config, user) }
   })
 
   app.post("/api/auth/login", async (request, reply) => {

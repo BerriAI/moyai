@@ -1,8 +1,8 @@
 import { hkdfSync, randomBytes, randomUUID } from "node:crypto"
 import { z } from "zod"
-import { GitHubSettingsSchema, type GitHubSettings, type GitHubSettingsView } from "@moyai/shared"
+import { GitHubOAuthSettingsSchema, GitHubSettingsSchema, type GitHubSettings, type GitHubSettingsView } from "@moyai/shared"
 import { EncryptedValues } from "./auth/encrypted-values.js"
-import { usesVerifiedIdentity, type AuthUser } from "./auth/auth.js"
+import { usesVerifiedIdentity } from "./auth/auth.js"
 import type { AppConfig } from "./config.js"
 import { MemoryStore, type Store } from "./db/store.js"
 import { signInEndpoint } from "./gateway/url.js"
@@ -41,12 +41,11 @@ function fromEnvironment(config: AppConfig): Configuration {
   return { settings: { mode: "disabled" }, revision: "unconfigured" }
 }
 
-export function canManageGitHub(config: AppConfig, user: AuthUser) {
-  if (config.authMode === "litellm") return user.role === "admin"
-  return config.authMode === "proxy" && Boolean(config.githubAdminEmails?.split(",").some(email => email.trim().toLowerCase() === user.email))
-}
-
 const settingsKey = "github:settings"
+const draftSchema = z.object({
+  revision: z.string(),
+  settings: GitHubSettingsSchema.or(GitHubOAuthSettingsSchema.extend({ clientSecret: z.literal("") })),
+}).strict()
 
 /** Reuse the grant store's per-key lock for settings edits and token rotation.
  * Gateway identity keys start with `litellm-`, GitHub values use `github:`. */
@@ -92,14 +91,31 @@ export class GitHubCredentials {
     }
   }
 
-  async draft(body: unknown): Promise<Configuration> {
+  async checkEdit(revision: string) {
     if (this.config.githubAuthMode) throw new GitHubAccessError("GitHub settings are managed by the deployment.", 403)
     if (this.setupError) throw new GitHubAccessError(this.setupError, 400)
-    const parsed = z.object({ revision: z.string(), settings: GitHubSettingsSchema }).strict().safeParse(body)
+    const current = await this.current()
+    this.checkRevision(revision, current)
+    return current.settings
+  }
+
+  async draft(body: unknown): Promise<Configuration> {
+    const parsed = draftSchema.safeParse(body)
     if (!parsed.success) throw new GitHubAccessError("Check the required GitHub fields and credentials.", 400)
-    if (parsed.data.settings.mode === "oauth") signInEndpoint(this.config.publicUrl, "MOYAI_PUBLIC_URL")
-    this.checkRevision(parsed.data.revision, await this.current())
-    return parsed.data
+    const { revision, settings } = parsed.data
+    const current = await this.checkEdit(revision)
+    if (settings.mode === "oauth") {
+      signInEndpoint(this.config.publicUrl, "MOYAI_PUBLIC_URL")
+      // The installation link and masked secret belong to this registration only.
+      if (current.mode === "oauth" && current.clientType === settings.clientType && current.clientId === settings.clientId) {
+        settings.clientSecret ||= current.clientSecret
+        settings.appSlug = current.appSlug
+      } else {
+        delete settings.appSlug
+        if (!settings.clientSecret) throw new GitHubAccessError("Enter the client secret for this registration.", 400)
+      }
+    }
+    return { revision, settings }
   }
 
   private checkRevision(expected: string, current: Configuration) {

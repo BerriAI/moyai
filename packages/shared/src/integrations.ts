@@ -26,11 +26,14 @@ export const GitHubRepositorySchema = z.object({
 export type GitHubRepository = z.infer<typeof GitHubRepositorySchema>
 
 const GitHubSlug = z.string().trim().max(100).regex(/^[\w.-]+$/)
+export const GitHubOAuthSettingsSchema = z.object({
+  mode: z.literal("oauth"), clientType: z.enum(["oauth_app", "github_app"]),
+  appSlug: GitHubSlug.optional(),
+  clientId: GitHubSlug, clientSecret: z.string().trim().min(1).max(256), githubMcp: z.boolean().default(false),
+}).strict()
+
 export const GitHubSettingsSchema = z.discriminatedUnion("mode", [
-  z.object({
-    mode: z.literal("oauth"), clientType: z.enum(["oauth_app", "github_app"]),
-    clientId: GitHubSlug, clientSecret: z.string().trim().min(1).max(256), githubMcp: z.boolean().default(false),
-  }).strict(),
+  GitHubOAuthSettingsSchema,
   z.object({
     mode: z.literal("app"), organization: z.string().trim().max(100).regex(/^[\w-]+$/),
     appId: z.string().trim().regex(/^[1-9]\d{0,18}$/), appSlug: GitHubSlug, privateKey: z.string().trim().min(1).max(16384),
@@ -39,7 +42,7 @@ export const GitHubSettingsSchema = z.discriminatedUnion("mode", [
 ])
 export type GitHubSettings = z.infer<typeof GitHubSettingsSchema>
 
-/** Responses never include credentials. Empty secret fields accept replacements. */
+/** Blank OAuth secrets preserve the current registration when the client matches. */
 export interface GitHubSettingsView {
   settings: GitHubSettings
   revision: string
@@ -52,7 +55,6 @@ export interface GitHubSettingsView {
 export const GitHubStatusSchema = z.object({
   configured: z.boolean(),
   mode: z.enum(["oauth", "app", "disabled"]),
-  canConfigure: z.boolean().optional(),
   organization: z.string().nullable(),
   installed: z.boolean(),
   suspended: z.boolean(),

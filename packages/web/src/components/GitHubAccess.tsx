@@ -3,7 +3,6 @@ import { ArrowRight, Building2, CheckCircle2, ExternalLink, FolderGit2, GitBranc
 import { Button } from "@/components/ui/button"
 import { api, type GitHubRepository, type GitHubStatus } from "../v2-api"
 import { EmptyState, ErrorNotice, ManagementDialog, SearchField, errorMessage } from "./ManagementUI"
-import { GitHubSettingsDialog } from "./GitHubSettingsDialog"
 import "./github-access.css"
 
 export function GitHubAccess() {
@@ -13,10 +12,7 @@ export function GitHubAccess() {
   const [loading, setLoading] = React.useState(true)
   const [error, setError] = React.useState("")
   const [open, setOpen] = React.useState(false)
-  const [configure, setConfigure] = React.useState(false)
-  const [admin, setAdmin] = React.useState(false)
   const [notice, setNotice] = React.useState(result === "tested" ? "GitHub verified the client. Return to the settings tab to save." : "")
-  const [failed, setFailed] = React.useState(result === "failed")
   const [search, setSearch] = React.useState("")
   const requestId = React.useRef(0)
   const refresh = React.useCallback(async () => {
@@ -26,16 +22,12 @@ export function GitHubAccess() {
       const next = await api.githubStatus()
       if (id !== requestId.current) return
       setStatus(next)
-      setAdmin(Boolean(next.canConfigure))
       if (next.installed && !next.suspended) {
         const result = await api.githubRepositories()
         if (id === requestId.current) setRepos(result.repositories)
       } else { setRepos([]) }
     } catch (e) {
-      // Keep credential rotation available even if GitHub rejects the old key.
-      const canConfigure = await api.githubSettings().then(() => true, () => false)
       if (id === requestId.current) {
-        setAdmin(canConfigure)
         setError(errorMessage(e))
         setRepos([])
       }
@@ -46,6 +38,8 @@ export function GitHubAccess() {
     if (result) {
       const url = new URL(location.href)
       url.searchParams.delete("github")
+      url.searchParams.delete("installation_id")
+      url.searchParams.delete("setup_action")
       history.replaceState(null, "", url)
     }
     void refresh()
@@ -59,8 +53,7 @@ export function GitHubAccess() {
   const personal = status?.mode === "oauth"
   const manageLink = status?.manageUrl ?? status?.installUrl
   const count = `${repos.length} ${repos.length === 1 ? "repository" : "repositories"}`
-  let detail = "Ask an administrator to configure GitHub access."
-  if (admin) detail = "Choose how agents authenticate with GitHub."
+  let detail = "An administrator can set up GitHub in Admin → Integrations."
   if (personal) detail = status.installed ? `Connected as ${status.organization}` : "Connect your account to let agents use your GitHub permissions."
   if (status?.mode === "app") detail = `Everyone shares the repositories approved by ${status.organization} in GitHub.`
   let meta = status?.configured ? "Awaiting authorization" : "Setup required"
@@ -92,19 +85,12 @@ export function GitHubAccess() {
         {personal && status.installed && <Button variant="ghost" disabled={loading} onClick={() => void disconnect()}>Disconnect</Button>}
         {personal && (!status.installed || error) && <Button asChild><a href="/api/github/oauth/start">Connect GitHub</a></Button>}
         {!personal && manageLink && !available && <Button asChild><a href={manageLink} target="_blank" rel="noreferrer">{status?.installed ? "Manage access" : "Install GitHub App"}<ExternalLink size={13} /></a></Button>}
-        {admin && <Button variant={status?.configured ? "outline" : "default"} onClick={() => setConfigure(true)}>Configure GitHub</Button>}
         <Button variant="ghost" size="icon" aria-label="Refresh GitHub access" disabled={loading} onClick={() => void refresh()}><RefreshCw size={15} /></Button>
       </div>
     </div>
     {notice && <div className="github-access-footnote" role="status">{notice}</div>}
-    {failed && <ErrorNotice>GitHub authorization failed or was cancelled. Check the credentials and callback URL, then try again.</ErrorNotice>}
+    {result === "failed" && <ErrorNotice>GitHub authorization failed or was cancelled. Check the credentials and callback URL, then try again.</ErrorNotice>}
     {error && <ErrorNotice>{error}</ErrorNotice>}
-    {configure && <GitHubSettingsDialog close={() => setConfigure(false)} saved={() => {
-      setConfigure(false)
-      setFailed(false)
-      setNotice("GitHub settings saved.")
-      void refresh()
-    }} />}
     <ManagementDialog wide open={open} onOpenChange={setOpen} title="Repositories available to Moyai" description={personal ? `Repositories available through ${status.organization}’s GitHub account.` : `Repositories approved for everyone by ${status?.organization}.`}
       footer={<><span className="github-footer-count">{repos.length} authorized repositories</span>{manageLink && <Button variant="outline" asChild><a href={manageLink} target="_blank" rel="noreferrer">Manage access in GitHub <ExternalLink size={13} /></a></Button>}<Button onClick={() => { setOpen(false); void refresh() }}>Done</Button></>}>
       {status?.permissions && <p className="management-muted">Repository contents: {status.permissions.contents} · Pull requests: {status.permissions.pullRequests}</p>}

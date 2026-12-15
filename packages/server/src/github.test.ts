@@ -178,6 +178,91 @@ describe("admin-managed GitHub authentication", () => {
   })
   const settings = { mode: "oauth", clientType: "oauth_app", clientId: "test-client", clientSecret: "test-secret", githubMcp: true } as const
 
+  it("binds GitHub App registration to the admin, organization and current configuration", async t => {
+    const { createServer } = await import("./index.js")
+    const store = new MemoryStore()
+    let conversions = 0
+    const github = new GitHubAccess(deployment, async (input, init) => {
+      conversions++
+      assert.equal(String(input), "https://api.github.com/app-manifests/one-time-code/conversions")
+      assert.equal(init?.method, "POST")
+      assert.equal(init?.redirect, "error")
+      return json({
+        owner: { login: "Example", type: "Organization" }, slug: "example-moyai",
+        client_id: settings.clientId, client_secret: settings.clientSecret, pem: privateKey, webhook_secret: "unused",
+      }, 201)
+    }, () => now, store)
+    const server = await createServer({ config: deployment, github, store })
+    t.after(() => server.close())
+    const { app } = server
+    const headers = { "x-moyai-auth-secret": deployment.authProxySecret!, "x-moyai-user-email": "admin@example.org" }
+    const member = { ...headers, "x-moyai-user-email": "member@example.org" }
+    assert.equal((await app.inject({ url: "/api/me", headers })).json().canManageIntegrations, true)
+    assert.equal((await app.inject({ url: "/api/me", headers: member })).json().canManageIntegrations, false)
+    const url = "/api/github/settings/manifest"
+    const { revision } = await github.credentials.view()
+    const payload = { revision, organization: "example" }
+    assert.equal((await app.inject({ url, method: "POST", headers: member, payload })).statusCode, 403)
+    const begin = await app.inject({ url, method: "POST", headers, payload })
+    const { url: action, manifest } = begin.json()
+    const callback = new URL(manifest.redirect_url)
+    assert.equal(callback.origin, deployment.publicUrl)
+    assert.deepEqual(manifest.callback_urls, [`${deployment.publicUrl}/api/github/oauth/callback`])
+    assert.equal(manifest.public, false)
+    assert.equal(new URL(action).pathname, "/organizations/example/settings/apps/new")
+    const cookie = begin.cookies[0]!
+    assert.ok(cookie.httpOnly && cookie.secure && cookie.path === callback.pathname)
+    const cookies = { [cookie.name]: cookie.value }
+    const query = { code: "one-time-code", state: new URL(action).searchParams.get("state")! }
+    const request = { url: callback.pathname, cookies, query, headers }
+    assert.equal((await app.inject({ ...request, headers: member })).statusCode, 403)
+    const invalid = await app.inject({ ...request, query: { ...query, state: "wrong" } })
+    assert.equal(invalid.headers.location, "/admin/integrations?github=registration_failed")
+    assert.equal(conversions, 0)
+    const finish = await app.inject(request)
+    assert.equal(finish.headers.location, "/admin/integrations?github=registered")
+    assert.equal(conversions, 1)
+    const view = await github.credentials.view()
+    assert.deepEqual(view.settings, {
+      mode: "oauth", clientType: "github_app", appSlug: "example-moyai",
+      clientId: settings.clientId, clientSecret: "", githubMcp: false,
+    })
+    const saved = await github.credentials.draft({ revision: view.revision, settings: view.settings })
+    assert.deepEqual(saved.settings, { ...view.settings, clientSecret: settings.clientSecret })
+    await assert.rejects(github.credentials.draft({
+      revision: view.revision, settings: { ...view.settings, clientId: "different" },
+    }), /client secret/)
+    assert.equal((await app.inject(request)).headers.location, "/admin/integrations?github=registration_failed")
+    assert.equal(conversions, 1)
+  })
+
+  it("rejects cross-account, expired, locked and mismatched manifest flows", async () => {
+    let time = now
+    let conversions = 0
+    const github = new GitHubAccess(deployment, async () => {
+      conversions++
+      return json({
+        owner: { login: "AnotherOrg", type: "Organization" }, slug: "wrong-app",
+        client_id: settings.clientId, client_secret: settings.clientSecret,
+      })
+    }, () => time)
+    const { revision } = await github.credentials.view()
+    const input = { revision, organization: "" }
+    const locked = new GitHubAccess({ ...deployment, githubAuthMode: "disabled" })
+    await assert.rejects(locked.manifest.begin("admin", input), /managed by the deployment/)
+    const { flow, url } = await github.manifest.begin("admin", input)
+    assert.equal(new URL(url).pathname, "/settings/apps/new")
+    const query = { state: new URL(url).searchParams.get("state"), code: "valid-code" }
+    await assert.rejects(github.manifest.finish("other", flow, query), /Invalid/)
+    await assert.rejects(github.manifest.finish("admin", flow, { ...query, code: ".." }), /Invalid/)
+    assert.equal(conversions, 0)
+    await assert.rejects(github.manifest.finish("admin", flow, query), /different app owner/)
+    time += 3600_000
+    await assert.rejects(github.manifest.finish("admin", flow, query), /expired/)
+    assert.equal(conversions, 1)
+    assert.equal((await github.credentials.current()).revision, revision)
+  })
+
   it("limits configuration to verified admins, masks secrets and rejects stale edits", async t => {
     const { createServer } = await import("./index.js")
     const server = await createServer({ config: deployment })

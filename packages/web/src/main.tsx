@@ -9,6 +9,7 @@ import { GatewaySignIn, type GatewayAccount } from "./components/GatewaySignIn"
 import { Sidebar, type NavTab } from "./components/Sidebar"
 import { SidebarToggle } from "./brand"
 import { SessionView } from "./components/SessionView"
+import { AdminIntegrations } from "./components/AdminIntegrations"
 import {
   AutomationsPanel,
   BotsPanel,
@@ -18,11 +19,16 @@ import { api, subscribeSessionEvents, type ModelItem } from "./v2-api"
 
 initializeAppearance()
 
-function App({ account }: { account?: GatewayAccount }) {
+const adminPath = "/admin/integrations"
+
+function App({ account, canManageIntegrations }: { account?: GatewayAccount; canManageIntegrations: boolean }) {
   const [automationTrigger, setAutomationTrigger] = React.useState<"slack" | "webhook" | undefined>()
   const [collapsed, setCollapsed] = React.useState(false)
   const [mobileOpen, setMobileOpen] = React.useState(false)
-  const [activeTab, setActiveTab] = React.useState<NavTab>(() => new URLSearchParams(location.search).has("github") ? "integrations" : "sessions")
+  const [activeTab, setActiveTab] = React.useState<NavTab>(() => {
+    if (location.pathname === adminPath) return canManageIntegrations ? "admin" : "integrations"
+    return new URLSearchParams(location.search).has("github") ? "integrations" : "sessions"
+  })
   const [sessions, setSessions] = React.useState<Session[]>([])
   const [activeSessionId, setActiveSessionId] = React.useState<string | null>(null)
   const [activeSession, setActiveSession] = React.useState<Session | null>(null)
@@ -58,7 +64,13 @@ function App({ account }: { account?: GatewayAccount }) {
   }, [])
 
   React.useEffect(() => {
-    if (activeTab !== "sessions") document.title = `${activeTab[0].toUpperCase()}${activeTab.slice(1)} · Moyai`
+    if (activeTab === "admin") {
+      document.title = "Admin · Integrations · Moyai"
+      history.replaceState(null, "", adminPath)
+    } else {
+      if (location.pathname === adminPath) history.replaceState(null, "", "/")
+      if (activeTab !== "sessions") document.title = `${activeTab[0].toUpperCase()}${activeTab.slice(1)} · Moyai`
+    }
   }, [activeTab])
 
   const selectTab = (tab: NavTab) => {
@@ -173,6 +185,7 @@ function App({ account }: { account?: GatewayAccount }) {
     <div className={`app ${collapsed || activeTab !== "sessions" ? "sidebar-collapsed" : ""}`}>
       <Sidebar
         account={account}
+        canManageIntegrations={canManageIntegrations}
         collapsed={collapsed}
         onToggle={() => setCollapsed((c) => !c)}
         mobileOpen={mobileOpen}
@@ -256,12 +269,16 @@ function App({ account }: { account?: GatewayAccount }) {
             }}
           />
         )}
-        {activeTab === "integrations" && <IntegrationsPanel onCreateAutomation={(provider) => { setAutomationTrigger(provider); setActiveTab("automations") }} />}
+        {activeTab === "integrations" && <IntegrationsPanel
+          onManage={canManageIntegrations ? () => selectTab("admin") : undefined}
+          onCreateAutomation={(provider) => { setAutomationTrigger(provider); setActiveTab("automations") }}
+        />}
+        {activeTab === "admin" && canManageIntegrations && <AdminIntegrations onWorkspace={() => selectTab("integrations")} />}
       </main>
     </div>
   )
 }
 
 createRoot(document.getElementById("root")!).render(
-  <GatewaySignIn>{(account) => <App account={account} />}</GatewaySignIn>,
+  <GatewaySignIn>{(account, canManageIntegrations) => <App account={account} canManageIntegrations={canManageIntegrations} />}</GatewaySignIn>,
 )

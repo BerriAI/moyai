@@ -1,6 +1,6 @@
 # GitHub access
 
-Open **Integrations → Configure GitHub** to set up GitHub after deployment. The settings apply to every team using this Moyai server. New setups default to **Per-user OAuth**.
+After deployment, open **Admin → Integrations → GitHub** at `/admin/integrations`. GitHub credentials are optional at deployment time. The saved settings apply to all teams on this Moyai server.
 
 ## Administrator access and storage
 
@@ -10,14 +10,26 @@ Open **Integrations → Configure GitHub** to set up GitHub after deployment. Th
 
 Changes apply on the next agent turn. Saving a replacement configuration invalidates previous personal connections. **Disable** turns off GitHub for all users. Previously cloned files may still exist in retained workspaces and checkpoints.
 
-## Per-user OAuth
+## Create a GitHub App
 
-1. Copy the displayed callback URL into your GitHub registration. It ends in `/api/github/oauth/callback`.
-2. Choose **OAuth App** for classic GitHub OAuth. Moyai requests `repo` and `read:org`, which can grant broad private repository access within the user's permissions and organization policies. Choose **GitHub App with user authorization** to limit access to the intersection of the user's permissions and the app's installations. The installation owner selects repositories on GitHub.
-3. Enter the client ID and client secret. **Test connection** opens GitHub in a new tab and verifies the returned user. Return to the original tab and choose **Save**.
-4. Each user chooses **Connect GitHub** and authorizes their account. **View repositories** shows the account's catalog. **Disconnect** removes their local grant. Users can also revoke access in GitHub.
+1. Choose **Per-user OAuth → Create a new GitHub App**. Enter your GitHub organization or leave the field blank for a personal installation.
+2. Choose **Create GitHub App**. Sign in to GitHub, name the private app and review the requested read and write permissions for Contents and Pull requests.
+3. Complete registration in the same browser within one hour. GitHub redirects to `/api/github/settings/manifest/callback`. Moyai exchanges the single-use code and encrypts the OAuth client credentials. It discards the installation key and webhook secret.
+4. In **Admin → Integrations**, choose **Install GitHub App** and select repositories in GitHub. Each person can access the repositories and actions allowed by both their GitHub account and the installation.
 
-Git, `gh`, and repository discovery use the session owner's token. The optional hosted MCP setting also passes that token directly to GitHub's hosted MCP endpoint on `api.githubcopilot.com` for agents advertising HTTP MCP support. LiteLLM's MCP registry is managed independently. A disconnected user receives an empty repository catalog and empty GitHub credentials. Bots run with the caller's access and automations use their owner's access.
+If GitHub created the app but the browser lost the registration session, generate a client secret in the app's GitHub settings and use the existing app flow below. [GitHub App manifest registration](https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest)
+
+## Use an existing registration
+
+1. Choose **Per-user OAuth** and select **Use an existing GitHub App** or **Use an OAuth App**. The classic OAuth App requests `repo` and `read:org` for access across personal and organization repositories, subject to the user's permissions and organization policies.
+2. Copy the displayed authorization callback URL into the registration on GitHub. It ends in `/api/github/oauth/callback`. For a GitHub App, install it on the accounts and repositories you want to enable.
+3. Enter the client ID and client secret. **Test connection** opens GitHub in a new tab. After GitHub verifies the account, return to the settings tab and choose **Save**. When editing the same registration, leave the secret blank to reuse it.
+
+## Connect a personal account
+
+Each person opens **Integrations → Connect GitHub** and authorizes their account. **View repositories** shows the account's catalog. **Disconnect** removes the local grant. Users can also revoke access in GitHub.
+
+Git, `gh`, and repository discovery use the session owner's token. The optional hosted MCP setting also passes that token directly to GitHub's hosted MCP endpoint on `api.githubcopilot.com` in interactive chats with HTTP MCP support. LiteLLM manages its own MCP servers independently. A disconnected user receives an empty repository catalog and empty GitHub credentials. Bots run with the caller's access and automations use their owner's access.
 
 ## Deployment overrides
 
@@ -41,7 +53,7 @@ You need:
 - A runner image with Git and the coding harness you use. Install the GitHub CLI (`gh`) in that image if agents will use CLI commands to inspect or open pull requests.
 - Network access from the server and runner to `api.github.com` and `github.com`.
 
-The current integration supports GitHub.com and one organization per Moyai deployment. GitHub Enterprise Server and custom GitHub API hosts are not implemented.
+Shared installation access supports one GitHub.com organization per Moyai deployment.
 
 ## Register the app
 
@@ -80,7 +92,7 @@ For environment-managed access, set the following on the Moyai **server**.
 | `MOYAI_AUTH_MODE` | `proxy` or `litellm`. |
 | `MOYAI_AUTH_PROXY_SECRET` | In proxy mode, a random secret of at least 32 characters shared by the server and trusted proxy. |
 
-Store the private key in your deployment's secret manager. For Kubernetes, load the PEM from a Secret with `valueFrom.secretKeyRef`; do not commit it to a Helm values file or send it to the browser or runner. All four GitHub values must be present for GitHub setup to become available. Shared installations require verified authentication. The server verifies that GitHub returns an installation for the configured app and organization.
+For environment-managed installations, supply all four GitHub values. Store the private key in your deployment's secret manager. For Kubernetes, load the PEM from a Secret with `valueFrom.secretKeyRef`. Moyai verifies the installation against the configured app and organization.
 
 For the Helm chart, reference existing Kubernetes Secrets in your deployment values:
 

@@ -63,6 +63,10 @@ export const api = {
   logout: () => req("/api/auth/logout", { method: "POST" }),
   githubStatus: () => req<GitHubStatus>("/api/github/status"),
   githubSettings: () => req<GitHubSettingsView>("/api/github/settings"),
+  startGitHubRegistration: (revision: string, organization: string, githubMcp: boolean) =>
+    req<{ url: string; manifest: object }>("/api/github/settings/manifest", {
+      method: "POST", body: JSON.stringify({ revision, organization, githubMcp }),
+    }),
   saveGitHubSettings: (settings: GitHubSettings, revision: string) =>
     req("/api/github/settings", { method: "PUT", body: JSON.stringify({ settings, revision }) }),
   testGitHubSettings: (settings: GitHubSettings, revision: string) =>

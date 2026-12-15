@@ -3,6 +3,7 @@ import { z } from "zod"
 import type { GitHubRepository, GitHubStatus } from "@moyai/shared"
 import type { AppConfig } from "./config.js"
 import { MemoryStore, type Store } from "./db/store.js"
+import { GitHubManifest } from "./github-manifest.js"
 import { GitHubOAuth } from "./github-oauth.js"
 import { GitHubAccessError, GitHubCredentials, type InstallationClient } from "./github-settings.js"
 
@@ -41,6 +42,7 @@ export interface RepositoryWorkspaceContext {
 export class GitHubAccess {
   readonly credentials: GitHubCredentials
   readonly oauth: GitHubOAuth
+  readonly manifest: GitHubManifest
 
   constructor(
     config: AppConfig,
@@ -50,6 +52,7 @@ export class GitHubAccess {
   ) {
     this.credentials = new GitHubCredentials(config, store)
     this.oauth = new GitHubOAuth(this.credentials, fetcher, now)
+    this.manifest = new GitHubManifest(this.credentials, fetcher, now)
   }
 
   async configure(body: unknown, userId: string, test: boolean) {

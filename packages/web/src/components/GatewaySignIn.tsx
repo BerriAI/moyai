@@ -8,9 +8,10 @@ export interface GatewayAccount {
   teamId: string | null
 }
 
-export function GatewaySignIn({ children }: { children: (account?: GatewayAccount) => React.ReactNode }) {
+export function GatewaySignIn({ children }: { children: (account: GatewayAccount | undefined, canManageIntegrations: boolean) => React.ReactNode }) {
   const [status, setStatus] = React.useState<"loading" | "ready" | "login" | "error">("loading")
   const [account, setAccount] = React.useState<GatewayAccount>()
+  const [canManageIntegrations, setCanManageIntegrations] = React.useState(false)
   const [busy, setBusy] = React.useState(false)
   const [error, setError] = React.useState(() => {
     const result = new URLSearchParams(location.search).get("signin")
@@ -22,12 +23,14 @@ export function GatewaySignIn({ children }: { children: (account?: GatewayAccoun
     const signIn = () => setStatus("login")
     async function load() {
       const { mode } = await api.authConfig()
-      if (mode === "litellm") {
-        window.addEventListener("moyai-session-ended", signIn)
+      if (mode === "litellm" || mode === "proxy") {
+        if (mode === "litellm") window.addEventListener("moyai-session-ended", signIn)
         const response = await fetch("/api/me")
-        if (response.status === 401) return signIn()
+        if (response.status === 401 && mode === "litellm") return signIn()
         if (!response.ok) throw new Error()
-        setAccount((await response.json()).user)
+        const identity = await response.json()
+        if (mode === "litellm") setAccount(identity.user)
+        setCanManageIntegrations(identity.canManageIntegrations === true)
       }
       setStatus("ready")
     }
@@ -46,7 +49,7 @@ export function GatewaySignIn({ children }: { children: (account?: GatewayAccoun
     }
   }
 
-  if (status === "ready") return children(account)
+  if (status === "ready") return children(account, canManageIntegrations)
   if (status === "loading") return <main className="center" aria-busy="true"><MoyaiBrand /></main>
   return (
     <main className="center">

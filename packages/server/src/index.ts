@@ -129,6 +129,11 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   const staticDir = config.staticDir ?? resolve(__dirname, "../../web/dist")
   if (existsSync(staticDir)) {
     await app.register(fastifyStatic, { root: staticDir, prefix: "/" })
+    // The web bundle uses relative asset paths, including on a return from GitHub.
+    app.get("/admin/integrations", async (_request, reply) => {
+      const html = await readFile(resolve(staticDir, "index.html"), "utf8")
+      return reply.type("text/html").send(html.replace("<!--moyai-base-->", '<base href="/">'))
+    })
     app.setNotFoundHandler((req, reply) => {
       if (req.url.startsWith("/api/") || req.url.startsWith("/hooks/")) {
         return reply.status(404).send({ error: "Not found" })

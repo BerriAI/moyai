@@ -96,4 +96,4 @@ Moyai uses authorization code with S256 PKCE and signs hosted requests with a pe
 
 ## GitHub access
 
-In **Integrations → Configure GitHub**, administrators can choose per-user OAuth or a shared GitHub App installation. See [GitHub setup](docs/github-access.md) for registration, deployment overrides and verification.
+After deployment, open **Admin → Integrations → GitHub**. Create a GitHub App with the guided setup or enter an existing registration. Members use **Integrations → Connect GitHub** for their own accounts. See [GitHub setup](docs/github-access.md) for permissions, storage and deployment overrides.

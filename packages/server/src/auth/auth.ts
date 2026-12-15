@@ -30,6 +30,11 @@ export function usesVerifiedIdentity(config: AppConfig) {
   return config.authMode === "litellm" || config.authMode === "proxy"
 }
 
+export function canManageIntegrations(config: AppConfig, user: AuthUser) {
+  if (config.authMode === "litellm") return user.role === "admin"
+  return config.authMode === "proxy" && Boolean(config.githubAdminEmails?.split(",").some(email => email.trim().toLowerCase() === user.email))
+}
+
 export function registerProxyOriginProtection(app: FastifyInstance, config: AppConfig): void {
   if (!usesVerifiedIdentity(config)) return
   const allowedOrigin = applicationOrigin(config)

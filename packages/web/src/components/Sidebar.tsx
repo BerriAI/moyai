@@ -8,6 +8,7 @@ import {
   Plus,
   Moon,
   Plug,
+  Shield,
   Sun,
   Trash2,
 } from "lucide-react"
@@ -19,10 +20,11 @@ import type { GatewayAccount } from "./GatewaySignIn"
 import { currentAppearance, setAppearance } from "../appearance"
 import "./sidebar.css"
 
-export type NavTab = "sessions" | "bots" | "automations" | "integrations"
+export type NavTab = "sessions" | "bots" | "automations" | "integrations" | "admin"
 
 interface SidebarProps {
   account?: GatewayAccount
+  canManageIntegrations: boolean
   collapsed: boolean
   onToggle: () => void
   mobileOpen: boolean
@@ -58,6 +60,7 @@ const STATUS_LABEL: Record<Session["status"], string> = {
 
 export function Sidebar({
   account,
+  canManageIntegrations,
   collapsed,
   onToggle,
   mobileOpen,
@@ -134,6 +137,7 @@ export function Sidebar({
               ["bots", "Bots", BotIcon],
               ["automations", "Automations", Clock],
               ["integrations", "Integrations", Plug],
+              ...(canManageIntegrations ? [["admin", "Admin", Shield] as const] : []),
             ] as const
           ).map(([id, label, Icon]) => (
             <Button
