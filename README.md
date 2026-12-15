@@ -90,7 +90,9 @@ helm dependency build charts/moyai
 helm upgrade --install moyai charts/moyai --namespace moyai -f values.yaml --wait --wait-for-jobs
 ```
 
-`temporal.sql` supplies shared connection settings. Override individual fields under `temporal.server.config.persistence.datastores.{default,visibility}.sql`, including `databaseName`, `existingSecret` and `secretKey`. The defaults use `createDatabase: false` and `manageSchema: true`. Helm runs the namespace Job alongside the services. Moyai waits for `temporal.namespace` before starting its worker. `nodeSelector` and `podLabels` apply to Moyai, the bundled servers and both setup Jobs.
+`temporal.sql.maxConns` and `temporal.sql.maxIdleConns` both default to `10` per SQL pool. This limits connection spikes when Temporal starts. When sizing RDS, budget for pools across both stores, services and replicas, plus Moyai and the schema Job.
+
+`temporal.sql` supplies shared settings. Override individual fields under `temporal.server.config.persistence.datastores.{default,visibility}.sql`, including `maxConns`, `maxIdleConns`, `databaseName`, `existingSecret` and `secretKey`. The defaults use `createDatabase: false` and `manageSchema: true`. Helm runs the namespace Job alongside the services. Moyai waits for `temporal.namespace` before starting its worker. `nodeSelector` and `podLabels` apply to Moyai, the bundled servers and both setup Jobs.
 
 ### Kubernetes with an existing Temporal service
 

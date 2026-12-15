@@ -71,6 +71,9 @@ temporal:
     secretKey: password
     pluginName: postgres12
     connectProtocol: tcp
+    # Per SQL pool. Leave room for other Temporal services and replicas on RDS.
+    maxConns: 10
+    maxIdleConns: 10
     createDatabase: false
     manageSchema: true
 
