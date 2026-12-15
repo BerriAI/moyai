@@ -1,7 +1,7 @@
 {{- $temporal := .Values.temporal | default dict -}}
 {{- $address := $temporal.address | default "" | trim -}}
 {{- $namespace := $temporal.namespace | default "default" -}}
-{{- $image := printf "%s:%s" .Values.image.repository .Values.image.tag -}}
+{{- $image := printf "%s:%s" .Values.image.repository (.Values.image.tag | toString) -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:

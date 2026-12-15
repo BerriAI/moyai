@@ -34,6 +34,12 @@ describe("Moyai Helm chart image wiring", () => {
     assert.match(custom, /image: "ghcr\.io\/berriai\/moyai:/)
     assert.match(custom, /name: MOYAI_SANDBOX_IMAGE\n\s+value: "registry\.example\.test\/custom-sandbox:canary"/)
   })
+
+  it("uses a numeric image tag for both roles", () => {
+    const numericTag = renderDeployment(["image.tag=42"])
+    assert.match(numericTag, /image: "ghcr\.io\/berriai\/moyai:42"/)
+    assert.match(numericTag, /name: MOYAI_SANDBOX_IMAGE\n\s+value: "ghcr\.io\/berriai\/moyai:42"/)
+  })
 })
 
 describe("Moyai Helm chart gateway env wiring", () => {
