@@ -169,6 +169,23 @@ export class WorkspaceMessages {
     return claimed
   }
 
+  private async takePending(installation: string, runId: string): Promise<boolean> {
+    const key = this.pendingKey(installation)
+    const now = Date.now()
+    const cutoff = now - pendingReplyTtlMs
+    let taken = false
+    await this.store.updateGatewayGrant(key, async raw => {
+      const list = (this.box.open<PendingReply[]>(key, raw) ?? [])
+        .filter(item => item.createdAt > cutoff)
+      const entry = list.find(item => item.runId === runId)
+      if (!entry || (entry.claimedUntil && entry.claimedUntil > now)) return raw
+      taken = true
+      const rest = list.filter(item => item.runId !== runId)
+      return rest.length ? this.box.seal(key, rest) : null
+    })
+    return taken
+  }
+
   private async releasePending(installation: string, runId: string) {
     const key = this.pendingKey(installation)
     const cutoff = Date.now() - pendingReplyTtlMs
@@ -275,6 +292,7 @@ export class WorkspaceMessages {
         },
       })
       if (signal.aborted) return
+      if (await this.store.findRunByOperationKey(session.id, message.id)) return
       if (["archived", "checkpointing", "waiting_approval"].includes(session.status)) throw new SessionBusy()
       const { run, deduplicated } = await this.sessions.startTurn({
         userId, sessionId: session.id, teamId: session.teamId, prompt, operationKey: message.id,
@@ -301,11 +319,16 @@ export class WorkspaceMessages {
       if (signal.aborted) return
       const allowed = await this.canDeliver(installation, sender.id, userId, revision)
       if (allowed && answer) {
-        if (pendingSaved && !await this.claimPending(installation, run.id)) return
-        await this.clearPending(installation, run.id).catch(() => {})
+        if (pendingSaved) {
+          try {
+            if (!await this.takePending(installation, run.id)) return
+          } catch {
+            return
+          }
+        }
         return answer
       }
-      await this.clearPending(installation, run.id).catch(() => {})
+      if (pendingSaved) await this.clearPending(installation, run.id).catch(() => {})
     } catch (error) {
       if (error instanceof WatchError) return
       if (error instanceof SignInRequired) return instruction
