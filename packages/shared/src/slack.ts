@@ -1,6 +1,19 @@
 import { z } from "zod"
 
 export const slackBotScopes = ["app_mentions:read", "chat:write", "im:history"]
+export const slackPersonaBotScopes = [
+  ...slackBotScopes,
+  "chat:write.customize",
+  "channels:read",
+  "channels:history",
+  "channels:join",
+  "groups:read",
+  "groups:history",
+  "im:read",
+  "users:read",
+  "files:read",
+]
+export const slackPersonaBotEvents = ["app_mention", "message.im", "message.channels", "message.groups"]
 const botEvents = ["app_mention", "message.im"]
 const strings = z.array(z.string()).default([])
 

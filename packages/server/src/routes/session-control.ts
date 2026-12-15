@@ -64,6 +64,24 @@ export function formatTranscriptJsonl(events: SessionEvent[]): string {
   return lines.join("\n") + (lines.length ? "\n" : "")
 }
 
+export async function verifySessionControlRequest(
+  request: FastifyRequest,
+  config: AppConfig,
+  store: Store,
+): Promise<{ grant: SessionControlGrant; caller: Session } | null> {
+  if ((config.authMode === "proxy" || config.authMode === "litellm") && config.sessionSecret === DEFAULT_SESSION_SECRET) {
+    return null
+  }
+  const auth = request.headers.authorization
+  if (!auth?.startsWith("Bearer ")) return null
+  const box = new SecretBox(config.sessionSecret)
+  const grant = box.open<SessionControlGrant>(PURPOSE, auth.slice(7))
+  if (!grant || grant.expires <= Date.now()) return null
+  const caller = await store.getSession(grant.sessionId)
+  if (!caller || caller.userId !== grant.userId) return null
+  return { grant, caller }
+}
+
 export function registerSessionControlRoutes(
   app: FastifyInstance,
   config: AppConfig,
@@ -72,20 +90,7 @@ export function registerSessionControlRoutes(
   gateway: LiteLLMGateway,
   sandboxes: SandboxProvider,
 ): void {
-  const box = new SecretBox(config.sessionSecret)
-
-  const authenticate = async (request: FastifyRequest): Promise<{ grant: SessionControlGrant; caller: Session } | null> => {
-    if ((config.authMode === "proxy" || config.authMode === "litellm") && config.sessionSecret === DEFAULT_SESSION_SECRET) {
-      return null
-    }
-    const auth = request.headers.authorization
-    if (!auth?.startsWith("Bearer ")) return null
-    const grant = box.open<SessionControlGrant>(PURPOSE, auth.slice(7))
-    if (!grant || grant.expires <= Date.now()) return null
-    const caller = await store.getSession(grant.sessionId)
-    if (!caller || caller.userId !== grant.userId) return null
-    return { grant, caller }
-  }
+  const authenticate = (request: FastifyRequest) => verifySessionControlRequest(request, config, store)
 
   const listDescendants = async (rootId: string, userId: string): Promise<Session[]> => {
     const all = await store.listSessions(userId)

@@ -23,6 +23,14 @@ Managed jobs (persisted in .moyai/jobs.json and restarted after checkpoint resto
 Notifications & usage:
   moyai notify "<text>"
   moyai usage
+
+Slack bot (multi-persona Socket Mode, no Slack token in sandbox):
+  moyai slack start <name> [channel|#name|thread-link|dms ...]
+  moyai slack listen <target...> | unlisten <target...>
+  moyai slack status | who | stop
+  moyai slack say <channel> [--thread <ts>] <text | ->
+  moyai slack history <channel> [--thread <ts>] [--limit <n>]
+  moyai slack file <file-id> [--out <path>]
 \`
 
 const fail = (msg) => {
@@ -60,6 +68,47 @@ const serverCall = async (method, route, body) => {
   try { parsed = text ? JSON.parse(text) : {} } catch {}
   if (!res.ok) fail(parsed.error || \`HTTP \${res.status}\`)
   return parsed
+}
+
+const slackBase = () => {
+  const base = process.env.MOYAI_CONTROL_URL
+  const token = process.env.MOYAI_CONTROL_TOKEN
+  if (!base || !token) fail("session control API is not configured in this sandbox")
+  return { url: base.replace(/\/session-control\/?$/, "/slack"), token }
+}
+
+const slackCall = async (method, route, body) => {
+  const { url, token } = slackBase()
+  const res = await fetch(\`\${url}\${route}\`, {
+    method,
+    headers: {
+      authorization: \`Bearer \${token}\`,
+      "content-type": "application/json",
+    },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  }).catch((err) => fail(\`cannot reach Moyai Slack control plane: \${err.message}\`))
+  const text = await res.text()
+  let parsed = {}
+  try { parsed = text ? JSON.parse(text) : {} } catch {}
+  if (!res.ok) fail(parsed.error || \`HTTP \${res.status}\`)
+  return parsed
+}
+
+const parseSlackTargets = (items) => {
+  const channels = []
+  const threads = []
+  let dms = false
+  for (const item of items) {
+    if (item === "dms") dms = true
+    else if (/^https?:\/\//i.test(item) || /^[CGD][A-Z0-9]{8,}:\d+\.\d+$/i.test(item)) threads.push(item)
+    else channels.push(item)
+  }
+  return { channels, threads, dms }
+}
+
+const formatPersonaTargets = (p) => {
+  const parts = [...(p.channels || []), ...(p.threads || []), ...(p.dms ? ["dms"] : [])]
+  return parts.length ? parts.join(", ") : "nothing yet"
 }
 
 const runnerCall = async (method, route, body) => {
@@ -233,6 +282,109 @@ const main = async () => {
       return
     }
     fail("usage: moyai job <start|list|logs|stop|restart|rm>")
+  }
+
+  if (cmd === "slack") {
+    const sub = args.shift()
+    const stateDir = path.join(process.env.HOME || "/workspace", ".moyai", "slack-bot")
+    if (sub === "start") {
+      const botName = args.shift()
+      if (!botName) fail("usage: moyai slack start <name> [target...]")
+      const targets = parseSlackTargets(args)
+      const out = await slackCall("POST", "/start", { name: botName, ...targets })
+      fs.mkdirSync(stateDir, { recursive: true })
+      const ledgerPath = path.join(stateDir, "ledger.md")
+      if (!fs.existsSync(ledgerPath)) {
+        fs.writeFileSync(
+          ledgerPath,
+          \`# \${out.persona.name}: bot ledger\\n\\nOpen pull requests for people other than the developer: NO (the default; change only when the developer says so here in this session)\\nThe developer in Slack: unknown\\n\\n## Requests\\n<!-- one line per request: Slack channel and thread ts | who asked | what | child session id | state -->\\n\`,
+          "utf8",
+        )
+      }
+      console.log(\`\${out.persona.name} listens to: \${formatPersonaTargets(out.persona)}\`)
+      console.log("Slack events will wake this session automatically as [moyai slack] messages (no polling job needed).")
+      console.log("Now ask the developer whether people other than them may have this bot change code and open pull requests, then end your turn.")
+      return
+    }
+    if (sub === "listen") {
+      if (!args.length) fail("usage: moyai slack listen <target...>")
+      const out = await slackCall("POST", "/listen", parseSlackTargets(args))
+      console.log(\`\${out.persona.name} listens to: \${formatPersonaTargets(out.persona)}\`)
+      return
+    }
+    if (sub === "unlisten") {
+      if (!args.length) fail("usage: moyai slack unlisten <target...>")
+      const out = await slackCall("POST", "/unlisten", parseSlackTargets(args))
+      console.log(\`\${out.persona.name} listens to: \${formatPersonaTargets(out.persona)}\`)
+      return
+    }
+    if (sub === "status") {
+      const out = await slackCall("GET", "/status")
+      if (!out.persona) return console.log("This session is not a Slack bot.")
+      console.log(\`\${out.persona.name} listens to: \${formatPersonaTargets(out.persona)}\`)
+      return
+    }
+    if (sub === "who") {
+      const out = await slackCall("GET", "/who")
+      if (!out.personas || !out.personas.length) return console.log("No active Slack bots.")
+      for (const p of out.personas) {
+        console.log(\`\${p.name} (session \${p.sessionId}): \${formatPersonaTargets(p)}\`)
+      }
+      return
+    }
+    if (sub === "say") {
+      const threadTs = flag("--thread")
+      const channel = args.shift()
+      let text = args.join(" ")
+      if (text === "-") text = fs.readFileSync(0, "utf8")
+      if (!channel || !text.trim()) fail("usage: moyai slack say <channel> [--thread <ts>] <text | ->")
+      const out = await slackCall("POST", "/say", { channel, ...(threadTs ? { threadTs } : {}), text })
+      console.log(\`Posted to \${out.channel}\${out.ts ? \` (ts \${out.ts})\` : ""}\`)
+      return
+    }
+    if (sub === "history") {
+      const threadTs = flag("--thread")
+      const limit = Number(flag("--limit") || "30")
+      const channel = args.shift()
+      if (!channel) fail("usage: moyai slack history <channel> [--thread <ts>] [--limit <n>]")
+      const out = await slackCall("POST", "/history", { channel, ...(threadTs ? { threadTs } : {}), limit })
+      for (const m of out.messages || []) {
+        const files = (m.files || []).length
+          ? \` [Files: \${m.files.map((f) => \`\${f.id} \${f.name} (\${f.mimetype})\`).join(", ")}]\`
+          : ""
+        console.log(\`[\${m.ts}] \${m.userName} (\${m.user}): \${m.text}\${files}\`)
+      }
+      return
+    }
+    if (sub === "file") {
+      const outPath = flag("--out")
+      const fileId = args.shift()
+      if (!fileId) fail("usage: moyai slack file <file-id> [--out <path>]")
+      const { url, token } = slackBase()
+      const res = await fetch(\`\${url}/files/\${encodeURIComponent(fileId)}\`, {
+        headers: { authorization: \`Bearer \${token}\` },
+      }).catch((err) => fail(\`cannot download Slack file: \${err.message}\`))
+      if (!res.ok) {
+        const errBody = await res.json().catch(() => ({}))
+        fail(errBody.error || \`HTTP \${res.status}\`)
+      }
+      const headerName = res.headers.get("x-slack-file-name")
+      const decoded = headerName ? decodeURIComponent(headerName) : \`\${fileId}.bin\`
+      const safeName = decoded.replace(/[^a-zA-Z0-9._-]/g, "_")
+      const filesDir = path.join(stateDir, "files")
+      fs.mkdirSync(filesDir, { recursive: true })
+      const dest = outPath || path.join(filesDir, \`\${fileId}-\${safeName}\`)
+      fs.mkdirSync(path.dirname(dest), { recursive: true })
+      fs.writeFileSync(dest, Buffer.from(await res.arrayBuffer()))
+      console.log(dest)
+      return
+    }
+    if (sub === "stop") {
+      const out = await slackCall("POST", "/stop", {})
+      console.log(out.ok ? "Stopped Slack bot and freed persona name." : "This session was not registered as a Slack bot.")
+      return
+    }
+    fail("usage: moyai slack <start|listen|unlisten|status|who|say|history|file|stop>")
   }
 
   fail(\`unknown command '\${cmd}'. Run moyai --help.\`)

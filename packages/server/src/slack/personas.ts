@@ -28,6 +28,23 @@ function normalizeChannel(ch: string): string {
   return ch.trim().replace(/^#/, "").toLowerCase()
 }
 
+export function parseSlackThreadTarget(raw: string): string | null {
+  const trimmed = raw.trim()
+  const direct = trimmed.match(/^([CGD][A-Z0-9]{8,}):(\d+\.\d+)$/i)
+  if (direct) return `${direct[1].toUpperCase()}:${direct[2]}`
+  try {
+    const url = new URL(trimmed)
+    const match = url.pathname.match(/\/archives\/([CGD][A-Z0-9]{8,})\/p(\d{10})(\d{6})/i)
+    if (!match) return null
+    const channel = match[1].toUpperCase()
+    const threadParam = url.searchParams.get("thread_ts")
+    const ts = threadParam && /^\d+\.\d+$/.test(threadParam) ? threadParam : `${match[2]}.${match[3]}`
+    return `${channel}:${ts}`
+  } catch {
+    return null
+  }
+}
+
 export class SlackPersonaStore {
   constructor(private readonly store: Store) {}
 
@@ -40,6 +57,11 @@ export class SlackPersonaStore {
     } catch {
       return []
     }
+  }
+
+  async getBySession(sessionId: string): Promise<SlackPersona | null> {
+    const personas = await this.list()
+    return personas.find((p) => p.sessionId === sessionId) ?? null
   }
 
   private async save(personas: SlackPersona[]): Promise<void> {
@@ -64,12 +86,15 @@ export class SlackPersonaStore {
       throw new Error(`Persona '${name}' is already claimed by session ${conflict.sessionId}.`)
     }
     const existing = personas.find((p) => p.sessionId === input.sessionId)
+    const normalizedThreads = (input.threads ?? [])
+      .map((t) => parseSlackThreadTarget(t) ?? t.trim())
+      .filter(Boolean)
     const next: SlackPersona = {
       name,
       sessionId: input.sessionId,
       userId: input.userId,
       channels: [...new Set([...(existing?.channels ?? []), ...(input.channels ?? []).map(normalizeChannel)].filter(Boolean))],
-      threads: [...new Set([...(existing?.threads ?? []), ...(input.threads ?? [])].filter(Boolean))],
+      threads: [...new Set([...(existing?.threads ?? []), ...normalizedThreads])],
       dms: input.dms ?? existing?.dms ?? false,
       claimedAt: existing?.claimedAt ?? new Date().toISOString(),
     }
@@ -77,6 +102,41 @@ export class SlackPersonaStore {
     updated.push(next)
     await this.save(updated)
     return next
+  }
+
+  async unlisten(
+    sessionId: string,
+    input: { channels?: string[]; threads?: string[]; dms?: boolean },
+    userId?: string,
+  ): Promise<SlackPersona | null> {
+    const personas = await this.list()
+    const target = personas.find((p) => p.sessionId === sessionId)
+    if (!target) return null
+    if (userId && target.userId !== userId) return null
+    const dropChannels = new Set((input.channels ?? []).map(normalizeChannel))
+    const dropThreads = new Set((input.threads ?? []).map((t) => parseSlackThreadTarget(t) ?? t.trim()))
+    if (dropChannels.size > 0) {
+      target.channels = target.channels.filter((c) => !dropChannels.has(normalizeChannel(c)))
+    }
+    if (dropThreads.size > 0) {
+      target.threads = target.threads.filter((t) => !dropThreads.has(t))
+    }
+    if (input.dms) {
+      target.dms = false
+    }
+    await this.save(personas)
+    return target
+  }
+
+  async isFileAccessible(channels: string[], isDm = false): Promise<boolean> {
+    const personas = await this.list()
+    if (personas.length === 0) return false
+    const keys = new Set(channels.map(normalizeChannel))
+    return personas.some((p) => {
+      if (isDm && p.dms) return true
+      if (p.channels.some((c) => keys.has(normalizeChannel(c)))) return true
+      return p.threads.some((t) => keys.has(normalizeChannel(t.split(":")[0] ?? "")))
+    })
   }
 
   async recordThreadOwnership(sessionId: string, threadKey: string): Promise<void> {
