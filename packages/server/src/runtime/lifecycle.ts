@@ -24,9 +24,7 @@ export class SessionOrchestrator {
   private readonly harnesses = new Map<string, HarnessEntry>(
     DEFAULT_HARNESSES.map((h) => [h.id, h]),
   )
-  private readonly blueprints = new Map<string, Blueprint>(
-    DEFAULT_BLUEPRINTS.map((b) => [b.id, b]),
-  )
+  private readonly blueprints = new Map<string, Blueprint>()
   private reaperTimer: NodeJS.Timeout | null = null
 
   constructor(
@@ -37,6 +35,14 @@ export class SessionOrchestrator {
     private readonly gateway: LiteLLMGateway,
     private readonly github: GitHubAccess = new GitHubAccess(config),
   ) {
+    for (const blueprint of DEFAULT_BLUEPRINTS) {
+      const resources = config.blueprintResources?.[blueprint.id]
+      this.blueprints.set(blueprint.id, {
+        ...blueprint,
+        cpuLimit: resources?.cpu ?? blueprint.cpuLimit,
+        memoryLimit: resources?.memory ?? blueprint.memoryLimit,
+      })
+    }
     this.bus.setMaxListeners(500)
   }
 

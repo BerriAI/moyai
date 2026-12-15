@@ -29,6 +29,14 @@ opensandbox:
   apiKeyExistingSecret: ""
   # Sandbox image ref passed to OpenSandbox when creating/warming sandboxes
   sandboxImage: "ghcr.io/berriai/moyai-runner:2.0.0"
+  # Override CPU and/or memory for new OpenSandbox workspaces by blueprint ID.
+  # Omitted fields inherit the built-in defaults. Static runner Pods are sized separately.
+  blueprintResources: {}
+  #   portable-default:
+  #     cpu: "4"
+  #     memory: 32Gi
+  #   fast-sandbox-kvm:
+  #     memory: 16Gi
   # Optional comma-separated runner endpoints for static/local dev pools when OpenSandbox is not used
   staticEndpoints: ""
 
