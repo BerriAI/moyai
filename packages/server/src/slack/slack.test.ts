@@ -27,16 +27,22 @@ async function setup() {
     config, store, createSandboxProvider(config), createCheckpointStorage(config), new LiteLLMGateway(config, login),
   )
   const starts: Parameters<SessionOrchestrator["startTurn"]>[0][] = []
+  const runsByOp = new Map<string, ReturnType<typeof RunSchema.parse>>()
   const now = new Date().toISOString()
   const turns: WorkspaceSessions = {
     createSession: sessions.createSession.bind(sessions),
     watchEvents: sessions.watchEvents.bind(sessions),
     async startTurn(params) {
+      if (params.operationKey) {
+        const existing = runsByOp.get(`${params.sessionId}:${params.operationKey}`)
+        if (existing) return { run: existing, deduplicated: true }
+      }
       starts.push(params)
       const run = RunSchema.parse({
         ...params, id: randomUUID(), status: "completed", modelId: config.defaultModel,
         harnessId: "codex", writerEpoch: 1, startedAt: now,
       })
+      if (params.operationKey) runsByOp.set(`${params.sessionId}:${params.operationKey}`, run)
       // A fast result can arrive before the caller subscribes. Only return this run's text.
       await store.appendEvent(params.sessionId, "unrelated", "assistant_message", { text: "other" })
       await store.appendEvent(params.sessionId, run.id, "status", { message: "Working" })

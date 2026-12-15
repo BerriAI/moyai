@@ -186,7 +186,7 @@ export class PostgresStore implements Store {
               AND r.session_id = ${sessionId}
               AND r.finished_at IS NULL
               AND s.updated_at < now() - interval '2 minutes'
-            RETURNING r.session_id
+            RETURNING r.id, r.session_id
           `)
         : await tx.execute(sql`
             UPDATE runs r
@@ -197,14 +197,29 @@ export class PostgresStore implements Store {
             WHERE r.session_id = s.id
               AND r.finished_at IS NULL
               AND s.updated_at < now() - interval '2 minutes'
-            RETURNING r.session_id
+            RETURNING r.id, r.session_id
           `)
+      const payload = JSON.stringify({ message: "Interrupted by server restart", status: "failed" })
+      for (const row of abandoned.rows) {
+        const runId = String(row.id)
+        const sessId = String(row.session_id)
+        const evtId = `evt-${randomUUID()}`
+        await tx.execute(sql`
+          WITH next AS (
+            UPDATE sessions SET latest_event_seq = latest_event_seq + 1,
+              last_active_at = now(), updated_at = now() WHERE id = ${sessId}
+            RETURNING latest_event_seq
+          )
+          INSERT INTO session_events (id, session_id, run_id, seq, kind, payload)
+          SELECT ${evtId}, ${sessId}, ${runId}, latest_event_seq, 'error', ${payload}::jsonb FROM next
+        `)
+      }
       const sessionIds = [...new Set(abandoned.rows.map(row => String(row.session_id)))]
       for (const id of sessionIds) {
         await tx.execute(sql`
           UPDATE sessions
           SET status = 'failed', updated_at = now()
-          WHERE id = ${id} AND status IN ('queued', 'starting', 'running')
+          WHERE id = ${id} AND status IN ('queued', 'starting', 'running', 'waiting_approval')
         `)
       }
     })

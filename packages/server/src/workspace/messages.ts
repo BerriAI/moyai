@@ -10,6 +10,8 @@ export class WorkspaceError extends Error {
   constructor(message: string, readonly statusCode = 400) { super(message) }
 }
 
+class WatchError extends Error {}
+
 export function assertWorkspaceEncryptionSecret(secret: string) {
   if (!secret || secret === DEFAULT_SESSION_SECRET || secret.length < 32) {
     throw new WorkspaceError(
@@ -232,14 +234,16 @@ export class WorkspaceMessages {
   async handle(installation: string, context: WorkspaceContext, direct: boolean): Promise<string | undefined> {
     const { message, sender, signal } = context
     if (signal.aborted || !sender.id) return
-    if (!await this.store.recordWebhookDelivery(`${installation}:${message.id}`, this.channel.id)) return
+    const dedupe = () => this.store.recordWebhookDelivery(`${installation}:${message.id}`, this.channel.id)
     const key = `${this.channel.id}:sender:${installation}:${sender.id}`
     const prompt = message.text.trim()
     if (direct && prompt.toLowerCase() === "unlink") {
+      if (!await dedupe()) return
       await this.store.updateGatewayGrant(key, async () => null)
       return `Your ${this.channel.name} account is unlinked.`
     }
     if (direct && prompt.toLowerCase() === "link") {
+      if (!await dedupe()) return
       const code = `${sender.id}.${randomBytes(16).toString("hex")}`
       await this.store.updateGatewayGrant(key, async raw => {
         const current = this.box.open<SenderLink>(key, raw)
@@ -249,11 +253,20 @@ export class WorkspaceMessages {
     }
     const link = this.box.open<SenderLink>(key, await this.store.getGatewayGrant(key))
     const instruction = "Send me `link` in a direct message to connect your Moyai account."
-    if (!link?.account) return instruction
+    if (!link?.account) {
+      if (!await dedupe()) return
+      return instruction
+    }
     const { userId, teamId, revision } = link.account
-    if (this.login && !revision) return instruction
+    if (this.login && !revision) {
+      if (!await dedupe()) return
+      return instruction
+    }
     try {
-      if (!prompt) return "Send a text prompt to start a task."
+      if (!prompt) {
+        if (!await dedupe()) return
+        return "Send a text prompt to start a task."
+      }
       const session = await this.sessions.createSession({
         userId, teamId: teamId ?? undefined, title: `${this.channel.name} · ${prompt.slice(0, 48)}`, harnessId: preferredHarness(this.defaultModel),
         conversation: {
@@ -274,10 +287,10 @@ export class WorkspaceMessages {
       const threadTs = typeof message.metadata.thread_ts === "string"
         ? message.metadata.thread_ts
         : (typeof message.metadata.ts === "string" && !direct ? message.metadata.ts : undefined)
-      await this.savePending(installation, {
+      const pendingSaved = await this.savePending(installation, {
         runId: run.id, sessionId: session.id, cursor: session.latestEventSeq,
         channel, threadTs, senderId: sender.id, userId, revision, createdAt: Date.now(),
-      })
+      }).then(() => true, () => false)
       this.watching.add(run.id)
       let answer: string | undefined
       try {
@@ -288,12 +301,13 @@ export class WorkspaceMessages {
       if (signal.aborted) return
       const allowed = await this.canDeliver(installation, sender.id, userId, revision)
       if (allowed && answer) {
-        if (!await this.claimPending(installation, run.id)) return
-        await this.clearPending(installation, run.id)
+        if (pendingSaved && !await this.claimPending(installation, run.id)) return
+        await this.clearPending(installation, run.id).catch(() => {})
         return answer
       }
-      await this.clearPending(installation, run.id)
+      await this.clearPending(installation, run.id).catch(() => {})
     } catch (error) {
+      if (error instanceof WatchError) return
       if (error instanceof SignInRequired) return instruction
       if (error instanceof SessionBusy) return error.message
       if (!signal.aborted) return "I couldn’t finish this task. Check the session in Moyai."
@@ -309,7 +323,11 @@ export class WorkspaceMessages {
   ) {
     const signal = AbortSignal.any([context.signal, AbortSignal.timeout(60 * 60 * 1000)])
     let finish: (text: string | undefined) => void
-    const result = new Promise<string | undefined>(resolve => { finish = resolve })
+    let fail: (error: Error) => void
+    const result = new Promise<string | undefined>((resolve, reject) => {
+      finish = resolve
+      fail = reject
+    })
     const abort = () => finish(context.signal.aborted ? undefined : "This task is taking longer than expected. Check its progress in Moyai.")
     const receive = (event: SessionEvent) => {
       if (event.runId !== runId || signal.aborted) return
@@ -323,8 +341,8 @@ export class WorkspaceMessages {
         ).catch(() => {})
       }
     }
-    const unsubscribe = this.sessions.watchEvents(sessionId, cursor, receive, () => {
-      finish("I lost the connection to this task. Check its progress in Moyai.")
+    const unsubscribe = this.sessions.watchEvents(sessionId, cursor, receive, error => {
+      fail(new WatchError(error instanceof Error ? error.message : String(error)))
     })
     signal.addEventListener("abort", abort)
     try {
