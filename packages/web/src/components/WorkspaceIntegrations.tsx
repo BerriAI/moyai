@@ -14,9 +14,9 @@ export default function WorkspaceIntegrations() {
   const [loading, setLoading] = React.useState(true)
   const [installing, setInstalling] = React.useState(false)
 
-  async function refresh() {
+  async function refresh(preserveError = false) {
     setLoading(true)
-    setError("")
+    if (!preserveError) setError("")
     try { setStatus(await api.slackStatus()) }
     catch (err) { setError(errorMessage(err)) }
     finally { setLoading(false) }
@@ -31,7 +31,7 @@ export default function WorkspaceIntegrations() {
       const next = params.toString()
       window.history.replaceState({}, "", `${window.location.pathname}${next ? `?${next}` : ""}${window.location.hash}`)
     }
-    void refresh()
+    void refresh(Boolean(oauthError))
   }, [])
 
   async function installToSlack() {

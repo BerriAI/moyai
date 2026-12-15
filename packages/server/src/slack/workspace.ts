@@ -295,26 +295,26 @@ export class SlackWorkspace {
     return equalSecret(signature, expected) ? settings : null
   }
 
-  private async activeBotToken(expectedRevision: string): Promise<string | null> {
+  private async activeBotToken(expectedInstallation: string): Promise<string | null> {
     const settings = await this.current()
-    if (!settings?.botToken || settings.revision !== expectedRevision) return null
+    if (!settings?.botToken || settings.installation !== expectedInstallation) return null
     if (!settings.refreshToken || !settings.tokenExpiresAt || Date.now() < settings.tokenExpiresAt - refreshBufferMs) {
       return settings.botToken
     }
     if (!this.refreshing) {
-      this.refreshing = this.rotateBotToken(expectedRevision).finally(() => {
+      this.refreshing = this.rotateBotToken(expectedInstallation).finally(() => {
         this.refreshing = undefined
       })
     }
     return this.refreshing
   }
 
-  private async rotateBotToken(expectedRevision: string): Promise<string> {
+  private async rotateBotToken(expectedInstallation: string): Promise<string> {
     let resolved: string | undefined
     await this.store.updateGatewayGrant(settingsKey, async raw => {
       const latest = this.decode(raw)
-      if (!latest?.botToken || latest.revision !== expectedRevision) {
-        throw new WorkspaceError("Slack settings changed.", 409)
+      if (!latest?.botToken || latest.installation !== expectedInstallation) {
+        throw new WorkspaceError("Slack installation changed.", 409)
       }
       if (!latest.refreshToken || !latest.tokenExpiresAt || Date.now() < latest.tokenExpiresAt - refreshBufferMs) {
         resolved = latest.botToken
@@ -337,8 +337,8 @@ export class SlackWorkspace {
     return resolved!
   }
 
-  private async postMessage(expectedRevision: string, target: PendingReply, text: string) {
-    const botToken = await this.activeBotToken(expectedRevision)
+  private async postMessage(expectedInstallation: string, target: PendingReply, text: string) {
+    const botToken = await this.activeBotToken(expectedInstallation)
     if (!botToken) return
     await this.deliver(botToken, target, text)
   }
@@ -362,6 +362,7 @@ export class SlackWorkspace {
     if (!userId || userId === settings.botUserId || !channel || !ts) return
     const direct = channelType === "im"
     const threadTs = typeof event.thread_ts === "string" ? event.thread_ts : (!direct ? ts : undefined)
+    const conversationId = threadTs ? `${channel}:${threadTs}` : channel
     const text = isMention ? stripBotMention(rawText, settings.botUserId) : rawText
     const target: PendingReply = {
       runId: "",
@@ -386,13 +387,13 @@ export class SlackWorkspace {
         },
       },
       sender: { id: userId },
-      conversation: { id: channel },
+      conversation: { id: conversationId },
       signal: this.abort.signal,
-      reply: replyText => this.postMessage(settings.revision, target, replyText),
+      reply: replyText => this.postMessage(settings.installation, target, replyText),
     }
     const response = await this.messages.handle(settings.installation, context, direct)
     if (response) {
-      await this.postMessage(settings.revision, target, response)
+      await this.postMessage(settings.installation, target, response)
     }
   }
 
@@ -401,7 +402,7 @@ export class SlackWorkspace {
     if (!settings?.botToken || this.abort.signal.aborted) return
     await this.messages.resumePending(
       settings.installation,
-      (target, text) => this.postMessage(settings.revision, target, text),
+      (target, text) => this.postMessage(settings.installation, target, text),
       this.abort.signal,
     )
   }

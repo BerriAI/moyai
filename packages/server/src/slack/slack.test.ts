@@ -23,7 +23,12 @@ const config = loadConfig({
 const appCreds = { clientId: "client-id-1", clientSecret: "client-secret-value", signingSecret: "signing-secret-value" }
 const user = { id: "litellm-member", teamId: "team" }
 
-function slackEvent(text: string, channelType: "im" | "channel" = "im", sender = "U2", opts?: { ts?: string; teamId?: string; type?: string }) {
+function slackEvent(
+  text: string,
+  channelType: "im" | "channel" = "im",
+  sender = "U2",
+  opts?: { ts?: string; threadTs?: string; teamId?: string; type?: string },
+) {
   const ts = opts?.ts ?? `${Date.now()}.${randomUUID().slice(0, 6)}`
   const channel = channelType === "im" ? "D1" : "C1"
   return {
@@ -37,6 +42,7 @@ function slackEvent(text: string, channelType: "im" | "channel" = "im", sender =
       user: sender,
       text: channelType === "channel" ? `<@U1> ${text}` : text,
       ts,
+      ...(opts?.threadTs ? { thread_ts: opts.threadTs } : {}),
     },
   }
 }
@@ -433,5 +439,99 @@ test("resumes and delivers pending Slack replies after a server restart without 
     assert.equal(starts.length, 1)
   } finally {
     await restarted.close()
+  }
+})
+
+test("separate Slack threads get separate sessions while replies in one thread share a session", async () => {
+  const { send, link, starts, signIn, workspace } = await setup()
+  try {
+    await signIn("first")
+    const code = (await send(slackEvent("link")))!.split("`")[1]
+    await link(code, false)
+    assert.equal(await send(slackEvent("thread one start", "channel", "U2", { ts: "1700.100" })), "answer")
+    assert.equal(await send(slackEvent("thread one follow up", "channel", "U2", { ts: "1700.101", threadTs: "1700.100" })), "answer")
+    assert.equal(await send(slackEvent("thread two start", "channel", "U2", { ts: "1700.200" })), "answer")
+    assert.equal(await send(slackEvent("unthreaded dm 1", "im", "U2", { ts: "1700.300" })), "answer")
+    assert.equal(await send(slackEvent("unthreaded dm 2", "im", "U2", { ts: "1700.301" })), "answer")
+    assert.equal(await send(slackEvent("threaded dm", "im", "U2", { ts: "1700.302", threadTs: "1700.300" })), "answer")
+    assert.equal(starts[0].sessionId, starts[1].sessionId)
+    assert.notEqual(starts[0].sessionId, starts[2].sessionId)
+    assert.equal(starts[3].sessionId, starts[4].sessionId)
+    assert.notEqual(starts[3].sessionId, starts[5].sessionId)
+  } finally {
+    await workspace.close()
+  }
+})
+
+test("rotating Slack app credentials during an in-flight turn still delivers the reply", async () => {
+  const store = new MemoryStore()
+  const devConfig = loadConfig({
+    MOYAI_TEMPORAL_ENABLED: "false",
+    MOYAI_AUTH_MODE: "dev",
+    MOYAI_SESSION_SECRET: "test-only-session-secret-32-characters",
+    MOYAI_PUBLIC_URL: "https://moyai.example.test",
+  })
+  const sessions = new SessionOrchestrator(
+    devConfig, store, createSandboxProvider(devConfig), createCheckpointStorage(devConfig), new LiteLLMGateway(devConfig),
+  )
+  let activeRun: { sessionId: string; runId: string } | undefined
+  let notify: (() => void) | undefined
+  const turns: WorkspaceSessions = {
+    createSession: sessions.createSession.bind(sessions),
+    watchEvents(sessionId, afterSeq, receive, onError) {
+      let cursor = afterSeq
+      let closed = false
+      const flush = () => {
+        if (closed) return
+        void store.listEvents(sessionId, cursor).then(events => {
+          if (closed) return
+          for (const event of events) {
+            cursor = Math.max(cursor, event.seq)
+            receive(event)
+          }
+        }, onError)
+      }
+      notify = flush
+      flush()
+      return () => { closed = true; notify = undefined }
+    },
+    async startTurn(params) {
+      const run = RunSchema.parse({
+        ...params, id: randomUUID(), status: "running", modelId: devConfig.defaultModel,
+        harnessId: "codex", writerEpoch: 1, startedAt: new Date().toISOString(),
+      })
+      activeRun = { sessionId: params.sessionId, runId: run.id }
+      return { run, deduplicated: false }
+    },
+  }
+  const delivered: string[] = []
+  const workspace = new SlackWorkspace(
+    store,
+    devConfig,
+    turns,
+    undefined,
+    async () => ({ workspaceId: "T1", botUserId: "U1", workspace: "Workspace", bot: "Moyai" }),
+    async () => ({ botToken: "oauth-bot-token" }),
+    undefined,
+    async (_botToken, _target, text) => { delivered.push(text) },
+  )
+  try {
+    await workspace.saveApp(null, appCreds)
+    const connected = await installOAuth(workspace)
+    const { installation } = (await workspace.current())!
+    await workspace.handleEvent(slackEvent("link"))
+    const code = delivered.pop()!.split("`")[1]
+    await workspace.messages.link(installation, code, { id: "user-dev", teamId: "team-default" }, false)
+
+    const inFlight = workspace.handleEvent(slackEvent("slow task", "channel", "U2", { ts: "1700.500" }))
+    while (!activeRun || !notify) await new Promise(resolve => setTimeout(resolve, 5))
+    // Rotate signingSecret while the turn is still running (bumps settings.revision, keeps settings.installation).
+    await workspace.saveApp(connected.revision, { ...appCreds, signingSecret: "rotated-signing-secret" })
+    await store.appendEvent(activeRun.sessionId, activeRun.runId, "assistant_message", { text: "after-rotation" })
+    notify()
+    await inFlight
+    assert.deepEqual(delivered, ["after-rotation"])
+  } finally {
+    await workspace.close()
   }
 })
