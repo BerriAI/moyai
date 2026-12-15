@@ -1,5 +1,7 @@
+import { createHash } from "node:crypto"
 import { existsSync } from "node:fs"
 import { mkdir, readdir, rm, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
 import { dirname, join, resolve, sep } from "node:path"
 import Fastify, { type FastifyInstance } from "fastify"
 import fastifyRateLimit from "@fastify/rate-limit"
@@ -57,7 +59,10 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     return reply.status(500).send({ error: message })
   })
 
-  const restoreMarker = `${resolve(workspaceDir)}.moyai-restore-pending`
+  const restoreMarker = join(
+    tmpdir(),
+    `moyai-restore-pending-${createHash("sha256").update(resolve(workspaceDir)).digest("hex").slice(0, 16)}`,
+  )
   const isRestorePending = () => restorePending || existsSync(restoreMarker)
 
   const activityState = () => ({
