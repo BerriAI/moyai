@@ -24,7 +24,12 @@ import {
   webhookDeliveriesTable,
 } from "./schema.js"
 
+// Refresh tokens rotate. Serialize refresh, replacement and logout for the same account.
+type GrantUpdate = (encrypted: string | null) => Promise<string | null>
+
 export interface Store {
+  getGatewayGrant(userId: string): Promise<string | null>
+  updateGatewayGrant(userId: string, update: GrantUpdate): Promise<void>
   init(): Promise<void>
   close(): Promise<void>
 
@@ -107,6 +112,28 @@ export class PostgresStore implements Store {
 
   async close(): Promise<void> {
     await this.pool.end()
+  }
+
+  async getGatewayGrant(userId: string): Promise<string | null> {
+    const result = await this.pool.query("SELECT encrypted FROM gateway_grants WHERE user_id = $1", [userId])
+    return result.rows[0]?.encrypted ?? null
+  }
+
+  async updateGatewayGrant(userId: string, update: GrantUpdate): Promise<void> {
+    await this.db.transaction(async (tx) => {
+      // Lock even when a first login hasn't created the row yet.
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${userId}, 0))`)
+      const result = await tx.execute(sql`SELECT encrypted FROM gateway_grants WHERE user_id = ${userId}`)
+      const previous = (result.rows[0]?.encrypted as string | undefined) ?? null
+      const next = await update(previous)
+      if (next === previous) return
+      if (next === null) {
+        await tx.execute(sql`DELETE FROM gateway_grants WHERE user_id = ${userId}`)
+      } else {
+        await tx.execute(sql`INSERT INTO gateway_grants (user_id, encrypted) VALUES (${userId}, ${next})
+          ON CONFLICT (user_id) DO UPDATE SET encrypted = EXCLUDED.encrypted`)
+      }
+    })
   }
 
   async createSession(s: Session): Promise<Session> {
@@ -422,6 +449,28 @@ export class PostgresStore implements Store {
 }
 
 export class MemoryStore implements Store {
+  private grants = new Map<string, string>()
+  private grantUpdates = new Map<string, Promise<void>>()
+
+  async getGatewayGrant(userId: string): Promise<string | null> {
+    return this.grants.get(userId) ?? null
+  }
+
+  async updateGatewayGrant(userId: string, update: GrantUpdate): Promise<void> {
+    const previous = this.grantUpdates.get(userId) ?? Promise.resolve()
+    const pending = previous.catch(() => {}).then(async () => {
+      const next = await update(this.grants.get(userId) ?? null)
+      if (next === null) this.grants.delete(userId)
+      else this.grants.set(userId, next)
+    })
+    this.grantUpdates.set(userId, pending)
+    try {
+      await pending
+    } finally {
+      if (this.grantUpdates.get(userId) === pending) this.grantUpdates.delete(userId)
+    }
+  }
+
   private sessions = new Map<string, Session>()
   private runs = new Map<string, Run>()
   private events = new Map<string, SessionEvent[]>()

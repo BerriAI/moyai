@@ -163,7 +163,7 @@ export function IntegrationsPanel({ onCreateAutomation }: { onCreateAutomation: 
                 <div className="integration-card-footer"><span>{server.transport ? server.transport.toUpperCase() : "MCP"}</span><span>View details <ArrowUpRight size={13} /></span></div>
               </button>)}
             </div>
-          ) : !toolsError && <div className="integration-empty"><Plug size={25} /><h3>{search ? "No matching tool servers" : "Bring your tools to Moyai"}</h3><p>{search ? "Try another name or clear your search." : "Add an MCP server in LiteLLM, grant your gateway key access, then refresh this list."}</p><Button variant="outline" onClick={() => search ? setQuery("") : setGatewayGuideOpen(true)}>{search ? "Clear search" : "Set up a tool server"}</Button></div>}
+          ) : !toolsError && <div className="integration-empty"><Plug size={25} /><h3>{search ? "No matching tool servers" : "Bring your tools to Moyai"}</h3><p>{search ? "Try another name or clear your search." : "Add an MCP server in LiteLLM, grant access, then refresh this list."}</p><Button variant="outline" onClick={() => search ? setQuery("") : setGatewayGuideOpen(true)}>{search ? "Clear search" : "Set up a tool server"}</Button></div>}
         </section>}
 
         {category !== "tools" && <section className="integration-section" aria-labelledby="integration-triggers-heading">
@@ -186,8 +186,8 @@ export function IntegrationsPanel({ onCreateAutomation }: { onCreateAutomation: 
         <ManagementDialog open={gatewayGuideOpen} onOpenChange={setGatewayGuideOpen} title="Add a tool server" description="Manage MCP servers and access in your LiteLLM gateway." footer={<><Button variant="outline" asChild><a href={MCP_DOCS} target="_blank" rel="noreferrer">LiteLLM setup guide <ExternalLink size={13} /></a></Button><Button onClick={() => { setGatewayGuideOpen(false); void refreshTools() }}>Refresh servers</Button></>}>
           <ol className="integration-steps">
             <li><h3>Add the server in LiteLLM</h3><p>Open MCP Servers in your gateway dashboard, choose Add New MCP Server, and enter its URL, transport, and authentication settings.</p></li>
-            <li><h3>Grant access to Moyai</h3><p>Allow the API key used by this Moyai deployment to access the server. Complete any required provider authentication in the gateway.</p></li>
-            <li><h3>Refresh your collection</h3><p>The server will appear here when the gateway returns it. This list shows registered servers; it does not test individual tools or agent access.</p></li>
+            <li><h3>Grant access to Moyai</h3><p>Grant access to the user or team that runs your sessions. Complete any required provider authentication in the gateway.</p></li>
+            <li><h3>Refresh your collection</h3><p>The server will appear here when the gateway returns it. Test individual tools in LiteLLM.</p></li>
           </ol>
         </ManagementDialog>
 

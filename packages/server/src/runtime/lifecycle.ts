@@ -95,6 +95,7 @@ export class SessionOrchestrator {
     linkedFromSessionId?: string | null
     botId?: string | null
   }): Promise<Session> {
+    const account = await this.gateway.login?.account(params.userId)
     const harness = this.getHarness(params.harnessId ?? "claude-code")
     const blueprint = this.getBlueprint(params.blueprintId ?? "portable-default")
     const now = new Date().toISOString()
@@ -102,7 +103,7 @@ export class SessionOrchestrator {
       id: `sess-${randomUUID()}`,
       title: params.title?.trim() || "New session",
       userId: params.userId,
-      teamId: params.teamId ?? null,
+      teamId: account ? account.user.teamId : params.teamId ?? null,
       folderId: params.folderId ?? null,
       parentSessionId: params.parentSessionId ?? null,
       linkedFromSessionId: params.linkedFromSessionId ?? null,
@@ -197,11 +198,15 @@ export class SessionOrchestrator {
         const startedAt = Date.now()
         let firstTokenRecorded = false
         let repositoryToken = ""
+        let relayToken = ""
 
         try {
           let session = await this.store.getSession(sessionId)
           if (!session) throw new Error(`Session ${sessionId} not found`)
 
+          if (this.gateway.login && session.userId !== userId) throw new Error("Session owner mismatch")
+          const access = await this.gateway.runnerAccess(userId, run.id, traceparent)
+          if (this.gateway.login) relayToken = access.gatewayApiKey
           const harness = this.getHarness(session.harnessId)
           const blueprint = this.getBlueprint(session.blueprintId)
 
@@ -249,7 +254,7 @@ export class SessionOrchestrator {
 
           const attribution = this.gateway.buildAttributionHeaders({
             userId,
-            teamId,
+            teamId: this.gateway.login ? access.teamId : teamId,
             sessionId,
             runId: run.id,
             harnessId: harness.id,
@@ -282,15 +287,15 @@ export class SessionOrchestrator {
               harness,
               modelId: run.modelId,
               nativeSessionId: session.nativeSessionId,
-              gatewayBaseUrl: this.gateway.baseUrl,
-              gatewayApiKey: this.gateway.apiKey,
+              gatewayBaseUrl: access.gatewayBaseUrl,
+              gatewayApiKey: access.gatewayApiKey,
               attribution,
               restoreUrl,
               workspaceFiles: { ...handoff.workspaceFiles, ...repositories.workspaceFiles },
               env: {
                 ...blueprint.env,
                 ...repositories.env,
-                ...(this.config.anthropicApiKey
+                ...(!this.gateway.login && this.config.anthropicApiKey
                   ? { ANTHROPIC_API_KEY: this.config.anthropicApiKey }
                   : {}),
               },
@@ -315,7 +320,7 @@ export class SessionOrchestrator {
             for (const line of lines) {
               if (!line.trim()) continue
               // Redact accidental complete-token echoes before persisting events.
-              const ev = JSON.parse(redactRepositoryToken(line, repositoryToken)) as RunnerStreamEvent
+              const ev = JSON.parse(redactTokens(line, repositoryToken, relayToken)) as RunnerStreamEvent
               if (ev.type === "native_session") {
                 await this.store.updateSession(sessionId, {
                   nativeSessionId: ev.nativeSessionId,
@@ -380,7 +385,7 @@ export class SessionOrchestrator {
           })
           await this.store.updateSession(sessionId, { status: "idle" })
         } catch (err) {
-          const message = redactRepositoryToken(err instanceof Error ? err.message : String(err), repositoryToken)
+          const message = redactTokens(err instanceof Error ? err.message : String(err), repositoryToken, relayToken)
           moyaiMetrics.runFailures.add(1, { harness: run.harnessId })
           await this.store.updateRun(run.id, {
             status: "failed",
@@ -703,6 +708,7 @@ export class SessionOrchestrator {
   }
 }
 
-function redactRepositoryToken(value: string, token: string): string {
-  return token ? value.replaceAll(token, "[REDACTED]") : value
+function redactTokens(value: string, ...tokens: string[]): string {
+  for (const token of tokens) if (token) value = value.replaceAll(token, "[REDACTED]")
+  return value
 }

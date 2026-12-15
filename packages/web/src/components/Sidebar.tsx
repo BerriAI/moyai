@@ -3,6 +3,7 @@ import {
   Bot as BotIcon,
   Clock,
   Link2,
+  LogOut,
   Home,
   Plus,
   Moon,
@@ -13,12 +14,15 @@ import {
 import type { Session } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { MoyaiBrand, SidebarToggle } from "../brand"
+import { api } from "../v2-api"
+import type { GatewayAccount } from "./GatewaySignIn"
 import { currentAppearance, setAppearance } from "../appearance"
 import "./sidebar.css"
 
 export type NavTab = "sessions" | "bots" | "automations" | "integrations"
 
 interface SidebarProps {
+  account?: GatewayAccount
   collapsed: boolean
   onToggle: () => void
   mobileOpen: boolean
@@ -53,6 +57,7 @@ const STATUS_LABEL: Record<Session["status"], string> = {
 }
 
 export function Sidebar({
+  account,
   collapsed,
   onToggle,
   mobileOpen,
@@ -64,6 +69,7 @@ export function Sidebar({
   onSelectSession,
   onDeleteSession,
 }: SidebarProps) {
+  const [logoutFailed, setLogoutFailed] = React.useState(false)
   const [theme, setTheme] = React.useState(currentAppearance())
   const sidebarRef = React.useRef<HTMLElement>(null)
 
@@ -146,6 +152,15 @@ export function Sidebar({
         </nav>
 
         <div className="sidebar-rail-footer">
+          {account && <Button variant="ghost" size="icon" aria-label="Sign out" title="Sign out" onClick={async () => {
+            try {
+              await api.logout()
+              location.replace("/")
+            } catch {
+              setLogoutFailed(true)
+            }
+          }}><LogOut size={18} /></Button>}
+          {logoutFailed && <div className="action-toast" role="alert">Could not sign out. Please retry.</div>}
           <div className="rail-expand"><SidebarToggle collapsed onToggle={() => { onSelectTab("sessions"); if (collapsed) onToggle() }} /></div>
           <Button variant="ghost" size="icon" onClick={toggleTheme} aria-label="Toggle theme" title="Toggle theme">
             {theme === "dark" ? <Sun size={18} /> : <Moon size={18} />}
@@ -203,7 +218,12 @@ export function Sidebar({
             </div>
           )}
         </div>
-
+        {account && <div className="account">
+          <div className="min-w-0">
+            <div className="truncate" title={account.name}>{account.name}</div>
+            {account.teamId && <div className="truncate muted" title={account.teamId}>{account.teamId}</div>}
+          </div>
+        </div>}
         </div>
       </aside>
     </>

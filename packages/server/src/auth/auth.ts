@@ -1,5 +1,6 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto"
 import type { FastifyInstance, FastifyRequest, FastifyReply } from "fastify"
+import type { GatewayLogin } from "../gateway/login.js"
 import type { AppConfig } from "../config.js"
 import { z } from "zod"
 
@@ -11,6 +12,7 @@ export interface AuthUser {
   teamId: string | null
 }
 
+const gatewayUsers = new WeakMap<FastifyRequest, AuthUser>()
 const COOKIE_NAME = "moyai_session"
 const ProxyEmailSchema = z.string().trim().max(254).email()
 
@@ -25,7 +27,7 @@ export function applicationOrigin(config: AppConfig): string {
 }
 
 export function registerProxyOriginProtection(app: FastifyInstance, config: AppConfig): void {
-  if (config.authMode !== "proxy") return
+  if (config.authMode !== "proxy" && config.authMode !== "litellm") return
   const allowedOrigin = applicationOrigin(config)
   app.addHook("onRequest", async (request, reply) => {
     const origin = request.headers.origin
@@ -36,14 +38,21 @@ export function registerProxyOriginProtection(app: FastifyInstance, config: AppC
   })
 }
 
-export function registerProxyApiAuthentication(app: FastifyInstance, config: AppConfig): void {
-  if (config.authMode !== "proxy") return
+export function registerProxyApiAuthentication(app: FastifyInstance, config: AppConfig, login?: GatewayLogin): void {
+  if (config.authMode !== "proxy" && config.authMode !== "litellm") return
   app.addHook("onRequest", async (request, reply) => {
     const path = request.routeOptions.url ?? request.url.split("?")[0]
     if (!path.startsWith("/api/")) return
     if (["GET", "HEAD"].includes(request.method) && ["/api/health", "/api/auth/config"].includes(path)) return
     // These relay handlers authenticate a signature bound to the key, method, and expiry.
     if (path.startsWith("/api/internal/checkpoints/")) return
+    if (login) {
+      if (path === "/api/auth/litellm/start" || path === "/api/auth/logout") return
+      // Model relays authenticate a run capability separately from browser sessions.
+      if (path.startsWith("/api/internal/gateway/")) return
+      reply.header("cache-control", "no-store")
+      gatewayUsers.set(request, await login.identify(request.cookies[login.sessionCookie]))
+    }
     if (!getRequestUser(request, config)) return reply.status(401).send({ error: "Not authenticated" })
   })
 }
@@ -102,6 +111,7 @@ export function verifySessionToken(token: string, secret: string): AuthUser | nu
 
 export function getRequestUser(request: FastifyRequest, config: AppConfig): AuthUser | null {
   // Do not accept browser-supplied cookies, bearer sessions, or dev fallback in proxy mode.
+  if (config.authMode === "litellm") return gatewayUsers.get(request) ?? null
   if (config.authMode === "proxy") return getProxyUser(request, config)
   const cookie = (request.cookies as Record<string, string> | undefined)?.[COOKIE_NAME]
   if (cookie) {

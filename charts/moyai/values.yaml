@@ -78,7 +78,9 @@ storage:
 
 # Auth / SSO
 auth:
-  # GitHub access requires proxy mode, an organization-restricted access proxy,
+  # litellm uses the gateway's hosted sign-in, publicUrl, gateway.apiBase
+  # and sessionSecretExistingSecret. Connect publicUrl in the gateway dashboard.
+  # GitHub organization access requires proxy mode, an organization-restricted access proxy,
   # and publicUrl set to the external browser URL.
   mode: dev
   proxy:

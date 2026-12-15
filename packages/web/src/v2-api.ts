@@ -47,6 +47,7 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
       ...(init?.headers ?? {}),
     },
   })
+  if (res.status === 401) window.dispatchEvent(new Event("moyai-session-ended"))
   if (!res.ok) {
     const body = await res.json().catch(() => ({}))
     throw new Error((body as { error?: string }).error ?? `Request failed (${res.status})`)
@@ -55,6 +56,9 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  authConfig: () => req<{ mode: string }>("/api/auth/config"),
+  startGatewayLogin: () => req<{ url: string }>("/api/auth/litellm/start", { method: "POST" }),
+  logout: () => req("/api/auth/logout", { method: "POST" }),
   githubStatus: () => req<GitHubStatus>("/api/github/status"),
   githubRepositories: () => req<{ repositories: GitHubRepository[]; organization: string }>("/api/github/repositories"),
   health: () => req<{ status: string; version: string; runtimeProfile: string }>("/api/health"),

@@ -44,6 +44,7 @@ const ConfigSchema = z.object({
 
   // AI Gateway (LiteLLM default)
   litellmApiBase: z.string().default("http://litellm-gateway.litellm.svc.cluster.local:4000/v1"),
+  gatewayLoginRegistration: z.string().optional(),
   litellmApiKey: z.string().default(""),
   anthropicApiKey: z.string().optional(),
   defaultModel: z.string().default("gpt-6.2-sol"),
@@ -67,7 +68,7 @@ const ConfigSchema = z.object({
   localCheckpointDir: z.string().default("/tmp/moyai-checkpoints"),
 
   // Proxy mode verifies a shared secret from the deployment's identity-aware access proxy.
-  authMode: z.enum(["proxy", "oidc", "local", "dev"]).default("dev"),
+  authMode: z.enum(["litellm", "proxy", "oidc", "local", "dev"]).default("dev"),
   authProxySecret: z.string().min(32).optional(),
   oidcIssuer: z.string().optional(),
   oidcClientId: z.string().optional(),
@@ -85,6 +86,10 @@ const ConfigSchema = z.object({
 export type AppConfig = z.infer<typeof ConfigSchema>
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
+  const gatewayLogin = env.MOYAI_GATEWAY_LOGIN?.toLowerCase() === "true"
+  if (gatewayLogin && env.MOYAI_AUTH_MODE && !["dev", "litellm"].includes(env.MOYAI_AUTH_MODE)) {
+    throw new Error("MOYAI_GATEWAY_LOGIN conflicts with the configured MOYAI_AUTH_MODE.")
+  }
   return ConfigSchema.parse({
     port: env.PORT,
     host: env.HOST,
@@ -100,6 +105,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     sandboxRunnerPort: env.MOYAI_SANDBOX_RUNNER_PORT,
     sandboxIdleTimeoutSeconds: env.MOYAI_SANDBOX_IDLE_TIMEOUT_SECONDS,
     litellmApiBase: env.LITELLM_API_BASE,
+    gatewayLoginRegistration: env.MOYAI_GATEWAY_LOGIN_REGISTRATION || undefined,
     litellmApiKey: env.LITELLM_API_KEY,
     anthropicApiKey: env.ANTHROPIC_API_KEY,
     defaultModel: env.MOYAI_DEFAULT_MODEL,
@@ -115,7 +121,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     s3Region: env.AWS_REGION ?? env.MOYAI_S3_REGION,
     s3Endpoint: env.MOYAI_S3_ENDPOINT,
     localCheckpointDir: env.MOYAI_LOCAL_CHECKPOINT_DIR,
-    authMode: env.MOYAI_AUTH_MODE,
+    authMode: gatewayLogin ? "litellm" : env.MOYAI_AUTH_MODE,
     authProxySecret: env.MOYAI_AUTH_PROXY_SECRET,
     oidcIssuer: env.MOYAI_OIDC_ISSUER,
     oidcClientId: env.MOYAI_OIDC_CLIENT_ID,

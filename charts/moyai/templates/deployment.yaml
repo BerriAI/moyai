@@ -47,7 +47,7 @@ spec:
               value: {{ .Values.runtimeProfile | quote }}
             - name: LITELLM_API_BASE
               value: {{ .Values.gateway.apiBase | quote }}
-            - name: LITELLM_DEFAULT_MODEL
+            - name: MOYAI_DEFAULT_MODEL
               value: {{ .Values.gateway.defaultModel | quote }}
             - name: OTEL_EXPORTER_OTLP_ENDPOINT
               value: {{ .Values.otel.endpoint | quote }}
@@ -88,7 +88,7 @@ spec:
             - name: DATABASE_URL
               value: {{ .Values.database.url | quote }}
             {{- end }}
-            {{- if .Values.gateway.existingSecret }}
+            {{- if and (ne .Values.auth.mode "litellm") .Values.gateway.existingSecret }}
             - name: LITELLM_API_KEY
               valueFrom:
                 secretKeyRef:

@@ -5,6 +5,7 @@ import "@/theme.css"
 import "./style.css"
 import "./product-shell.css"
 import { initializeAppearance } from "./appearance"
+import { GatewaySignIn, type GatewayAccount } from "./components/GatewaySignIn"
 import { Sidebar, type NavTab } from "./components/Sidebar"
 import { SidebarToggle } from "./brand"
 import { SessionView } from "./components/SessionView"
@@ -17,7 +18,7 @@ import { api, subscribeSessionEvents, type ModelItem } from "./v2-api"
 
 initializeAppearance()
 
-function App() {
+function App({ account }: { account?: GatewayAccount }) {
   const [automationTrigger, setAutomationTrigger] = React.useState<"slack" | "webhook" | undefined>()
   const [collapsed, setCollapsed] = React.useState(false)
   const [mobileOpen, setMobileOpen] = React.useState(false)
@@ -31,7 +32,8 @@ function App() {
   const [models, setModels] = React.useState<ModelItem[]>([])
 
   const [selectedHarness, setSelectedHarnessState] = React.useState("claude-code")
-  const [selectedModel, setSelectedModel] = React.useState("claude-opus-4-6")
+  const [selectedModel, setSelectedModel] = React.useState(account ? "" : "claude-opus-4-6")
+  const [modelError, setModelError] = React.useState("")
   const setSelectedHarness = React.useCallback(
     (harnessId: string) => {
       setSelectedHarnessState(harnessId)
@@ -97,6 +99,7 @@ function App() {
           return b.id.localeCompare(a.id)
         })
         setModels(sorted)
+        if (account && !sorted.length) setModelError("Your team has no available models in LiteLLM Gateway.")
         const preferred = sorted[0]
         if (preferred) {
           setSelectedModel(preferred.id)
@@ -106,8 +109,8 @@ function App() {
         }
       }),
       refreshSessions(),
-    ])
-  }, [refreshSessions])
+    ]).catch((error) => setModelError(error.message))
+  }, [refreshSessions, account])
 
   React.useEffect(() => {
     if (!activeSessionId) {
@@ -151,6 +154,7 @@ function App() {
   }, [activeSessionId, refreshSessions])
 
   const handleSubmitPrompt = async (prompt: string) => {
+    if (account && !selectedModel) throw new Error(modelError || "Waiting for your LiteLLM models.")
     if (!activeSessionId) {
       const res = await api.createSession({
         prompt,
@@ -168,6 +172,7 @@ function App() {
   return (
     <div className={`app ${collapsed || activeTab !== "sessions" ? "sidebar-collapsed" : ""}`}>
       <Sidebar
+        account={account}
         collapsed={collapsed}
         onToggle={() => setCollapsed((c) => !c)}
         mobileOpen={mobileOpen}
@@ -187,6 +192,7 @@ function App() {
         <div className="mobile-menu">
           <SidebarToggle collapsed={!mobileOpen} onToggle={() => setMobileOpen((open) => !open)} />
         </div>
+        {modelError && <div className="action-toast" role="alert">{modelError}<button onClick={() => location.reload()}>Retry</button></div>}
         {activeTab === "sessions" && (
           <SessionView
             session={activeSession}
@@ -256,4 +262,6 @@ function App() {
   )
 }
 
-createRoot(document.getElementById("root")!).render(<App />)
+createRoot(document.getElementById("root")!).render(
+  <GatewaySignIn>{(account) => <App account={account} />}</GatewaySignIn>,
+)

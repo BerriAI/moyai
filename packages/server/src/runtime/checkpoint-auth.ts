@@ -1,4 +1,10 @@
 import { createHmac, timingSafeEqual } from "node:crypto"
+import type { AppConfig } from "../config.js"
+
+export function checkpointSecret(config: AppConfig): string | undefined {
+  if (config.authMode === "litellm") return config.sessionSecret
+  if (config.authMode === "proxy") return config.authProxySecret
+}
 
 const CHECKPOINT_URL_TTL_SECONDS = 15 * 60
 

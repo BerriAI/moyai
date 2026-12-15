@@ -1,8 +1,9 @@
 import type { FastifyInstance } from "fastify"
 import type { AppConfig } from "../config.js"
+import { SESSION_SECONDS, type GatewayLogin } from "../gateway/login.js"
 import { clearSessionCookie, getRequestUser, setSessionCookie } from "../auth/auth.js"
 
-export function registerAuthRoutes(app: FastifyInstance, config: AppConfig): void {
+export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, login?: GatewayLogin): void {
   app.get("/api/health", async () => ({
     status: "ok",
     version: "2.0.0",
@@ -38,8 +39,40 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig): voi
     return { user, csrf }
   })
 
-  app.post("/api/auth/logout", async (_request, reply) => {
-    clearSessionCookie(reply)
+  if (login) {
+    const options = { path: "/", httpOnly: true, sameSite: "lax" as const, secure: login.publicUrl.startsWith("https:") }
+    const cookie = options.secure ? "__Host-moyai_gateway_login" : "moyai_gateway_login"
+    app.post("/api/auth/litellm/start", { config: { rateLimit: { max: 20, timeWindow: "1 minute" } } }, async (_request, reply) => {
+      try {
+        const { url, flow, maxAge } = await login.begin()
+        reply.header("cache-control", "no-store").setCookie(cookie, flow, { ...options, maxAge })
+        return { url }
+      } catch {
+        return reply.status(503).send({ error: "LiteLLM Gateway sign-in is temporarily unavailable." })
+      }
+    })
+    app.get("/auth/litellm/callback", async (request, reply) => {
+      reply.header("cache-control", "no-store").header("referrer-policy", "no-referrer").clearCookie(cookie, options)
+      const { code, state, error } = request.query as Record<string, unknown>
+      if (error) return reply.redirect("/?signin=cancelled", 303)
+      try {
+        const session = await login.finish(request.cookies[cookie], state, code)
+        await login.logout(request.cookies[login.sessionCookie])
+        reply.setCookie(login.sessionCookie, session, { ...options, maxAge: SESSION_SECONDS })
+        return reply.redirect("/", 303)
+      } catch {
+        return reply.redirect("/?signin=failed", 303)
+      }
+    })
+  }
+
+  app.post("/api/auth/logout", async (request, reply) => {
+    if (login) {
+      await login.logout(request.cookies[login.sessionCookie])
+      reply.clearCookie(login.sessionCookie, { path: "/", secure: login.publicUrl.startsWith("https:") })
+    } else {
+      clearSessionCookie(reply)
+    }
     return { ok: true }
   })
 }

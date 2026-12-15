@@ -127,6 +127,10 @@ export const webhookDeliveriesTable = pgTable("webhook_deliveries", {
 })
 
 export const BOOTSTRAP_SQL = `
+CREATE TABLE IF NOT EXISTS gateway_grants (
+  user_id TEXT PRIMARY KEY,
+  encrypted TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS sessions (
   id TEXT PRIMARY KEY,
   title TEXT NOT NULL,

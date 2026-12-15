@@ -1,0 +1,192 @@
+import assert from "node:assert/strict"
+import { createHash, createPublicKey, verify } from "node:crypto"
+import { describe, it } from "node:test"
+import { loadConfig } from "../config.js"
+import { MemoryStore } from "../db/store.js"
+import { createServer } from "../index.js"
+import { LiteLLMGateway } from "./litellm.js"
+import { GatewayLogin, SignInRequired } from "./login.js"
+
+const issuer = "https://gateway.example.test"
+const publicUrl = "https://moyai.example.test"
+const callback = `${publicUrl}/auth/litellm/callback`
+const config = loadConfig({
+  MOYAI_GATEWAY_LOGIN: "true", MOYAI_PUBLIC_URL: publicUrl, LITELLM_API_BASE: `${issuer}/v1`,
+  MOYAI_SESSION_SECRET: "unit-test-only-secret-32-characters-long", LITELLM_API_KEY: "deployment-key",
+  MOYAI_GATEWAY_LOGIN_REGISTRATION: JSON.stringify({
+    issuer, gateway: issuer, callback, authorize: `${issuer}/authorize`, client_id: "test-client",
+  }),
+})
+const token = {
+  token_type: "DPoP", access_token: "access-one", refresh_token: "refresh-one", expires_in: 600,
+  user_id: "one", user_alias: "Test", user_role: "internal_user", team_id: "engineering",
+}
+const digest = (value: string) => createHash("sha256").update(value).digest("base64url")
+
+function checkProof(init: RequestInit, htu: string, access?: string) {
+  const headers = new Headers(init.headers)
+  const [header, claims, signature] = headers.get("dpop")!.split(".")
+  const { typ, alg, jwk } = JSON.parse(Buffer.from(header, "base64url").toString())
+  assert.equal(typ, "dpop+jwt")
+  assert.equal(alg, "ES256")
+  assert.equal(jwk.d, undefined)
+  const key = createPublicKey({ key: jwk, format: "jwk" })
+  assert.ok(verify("sha256", Buffer.from(`${header}.${claims}`), { key, dsaEncoding: "ieee-p1363" }, Buffer.from(signature, "base64url")))
+  const payload = JSON.parse(Buffer.from(claims, "base64url").toString())
+  assert.equal(payload.htu, htu)
+  assert.equal(payload.htm, init.method ?? "GET")
+  assert.equal(payload.ath, access && digest(access))
+  assert.equal(headers.get("authorization"), access ? `DPoP ${access}` : null)
+  return { jwk, jti: payload.jti }
+}
+
+describe("delegated LiteLLM sign-in", () => {
+  it("requires a protected deployment and binds the callback to the initiating browser", async () => {
+    const store = new MemoryStore()
+    assert.throws(() => new GatewayLogin({ ...config, sessionSecret: "short" }, store), /MOYAI_SESSION_SECRET/)
+    assert.throws(() => new GatewayLogin({ ...config, publicUrl: "http://moyai.example.test" }, store), /HTTPS/)
+    assert.throws(() => new GatewayLogin({ ...config, publicUrl: "https://another.example.test" }, store), /callback/)
+    const login = new GatewayLogin(config, store)
+    const first = await login.begin()
+    const second = await login.begin()
+    const params = new URL(first.url).searchParams
+    assert.equal(params.get("code_challenge_method"), "S256")
+    assert.equal(params.get("redirect_uri"), callback)
+    assert.equal(params.get("resource"), issuer)
+    assert.notEqual(params.get("state"), new URL(second.url).searchParams.get("state"))
+    await assert.rejects(login.finish(second.flow, params.get("state"), "code"), SignInRequired)
+    await assert.rejects(login.finish(first.flow, "bad-state", "code"), SignInRequired)
+    await assert.rejects(login.identify(first.flow), SignInRequired)
+  })
+
+  it("rotates once across concurrent callers, signs each request and refuses a changed team", async (t) => {
+    const store = new MemoryStore()
+    const login = new GatewayLogin(config, store)
+    const gateway = new LiteLLMGateway(config, login)
+    const { url, flow } = await login.begin()
+    const params = new URL(url).searchParams
+    const proofs: ReturnType<typeof checkProof>[] = []
+    let refreshes = 0
+    let now = Date.now()
+    t.mock.method(Date, "now", () => now)
+    t.mock.method(globalThis, "fetch", async (destination: string, init: RequestInit) => {
+      assert.equal(init.redirect, "error")
+      if (destination === `${issuer}/token`) {
+        proofs.push(checkProof(init, destination))
+        const data = init.body as URLSearchParams
+        if (data.get("grant_type") === "authorization_code") {
+          assert.equal(digest(data.get("code_verifier")!), params.get("code_challenge"))
+          return Response.json(token)
+        }
+        refreshes++
+        if (refreshes === 1) {
+          assert.equal(data.get("refresh_token"), "refresh-one")
+          return Response.json({ ...token, access_token: "access-two", refresh_token: "refresh-two" })
+        }
+        assert.equal(data.get("refresh_token"), "refresh-two")
+        return Response.json({ ...token, team_id: "different-team" })
+      }
+      assert.equal(destination, `${issuer}/v1/models`)
+      proofs.push(checkProof(init, destination, "access-two"))
+      return Response.json({ data: [] })
+    })
+    const session = await login.finish(flow, params.get("state"), "code")
+    const user = await login.identify(session)
+    assert.equal(user.role, "member")
+    assert.equal(user.teamId, "engineering")
+    const encrypted = await store.getGatewayGrant(user.id)
+    assert.doesNotMatch(`${session} ${encrypted}`, /access-one|refresh-one|PRIVATE KEY/)
+    const runner = await gateway.runnerAccess(user.id, "run-a", "trace")
+    assert.equal(runner.gatewayBaseUrl, `${publicUrl}/api/internal/gateway/v1`)
+    assert.doesNotMatch(JSON.stringify(runner), /deployment-key|access-one|refresh-one|PRIVATE KEY/)
+    await assert.rejects(login.identify(runner.gatewayApiKey), SignInRequired)
+    now += 550000
+    assert.deepEqual(await Promise.all([gateway.listModels(user.id), gateway.listModels(user.id)]), [[], []])
+    assert.equal(refreshes, 1)
+    assert.equal(proofs.length, 4)
+    assert.equal(new Set(proofs.map((p) => p.jti)).size, 4)
+    for (const p of proofs) assert.deepEqual(p.jwk, proofs[0].jwk)
+    now += 550000
+    await assert.rejects(login.identify(session), SignInRequired)
+    assert.equal(await store.getGatewayGrant(user.id), null)
+    await assert.rejects(gateway.runnerAccess(user.id, "run-b", "trace"), SignInRequired)
+  })
+
+  it("keeps team sessions separate and ends runner access at logout", async (t) => {
+    const server = await createServer({ config })
+    t.after(() => server.close())
+    const { app, store } = server
+    const login = new GatewayLogin(config, store)
+    const gateway = new LiteLLMGateway(config, login)
+    let team = "engineering"
+    let revocations = 0
+    let forwardedModel: string | undefined
+    t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+      if (url === `${issuer}/v1/responses`) {
+        checkProof(init, url, "access-one")
+        forwardedModel = JSON.parse(String(init.body)).model
+        return Response.json({})
+      }
+      if (url === `${issuer}/revoke`) {
+        revocations++
+        return new Response()
+      }
+      assert.equal(url, `${issuer}/token`)
+      return Response.json({ ...token, team_id: team })
+    })
+    async function signIn() {
+      const { url, flow } = await login.begin()
+      return login.finish(flow, new URL(url).searchParams.get("state"), "code")
+    }
+    const first = await signIn()
+    const user = await login.identify(first)
+    const session = await server.orchestrator.createSession({ userId: user.id })
+    assert.equal(session.teamId, team)
+    team = "finance"
+    const second = await signIn()
+    assert.notEqual((await login.identify(second)).id, user.id)
+    const url = `/api/sessions/${session.id}`
+    const cookies = { [login.sessionCookie]: second }
+    assert.equal((await app.inject({ url, cookies })).statusCode, 404)
+    assert.equal((await app.inject({ method: "POST", url: `${url}/messages`, cookies, payload: { content: "hello" } })).statusCode, 404)
+    assert.equal((await app.inject({ method: "DELETE", url, cookies })).statusCode, 404)
+    assert.equal((await app.inject({ url, cookies: { [login.sessionCookie]: first } })).statusCode, 200)
+    const run = await store.createRun({
+      id: "run-1", sessionId: session.id, operationKey: "op-1", status: "running", prompt: "hello",
+      harnessId: session.harnessId, modelId: session.modelId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+      traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
+    })
+    const access = await gateway.runnerAccess(user.id, run.id, "trace")
+    const relay = (model: string) => app.inject({
+      method: "POST", url: "/api/internal/gateway/v1/responses", payload: { model },
+      headers: { authorization: `Bearer ${access.gatewayApiKey}` },
+    })
+    assert.equal((await relay("other-model")).statusCode, 200)
+    assert.equal(forwardedModel, session.modelId)
+    await login.logout(first)
+    assert.equal(revocations, 1)
+    assert.equal((await relay(session.modelId)).statusCode, 401)
+    assert.equal((await app.inject({ url, cookies: { [login.sessionCookie]: first } })).statusCode, 401)
+    await store.updateRun(run.id, { status: "completed" })
+    assert.equal((await relay(session.modelId)).statusCode, 403)
+    assert.equal((await login.identify(second)).teamId, team)
+  })
+
+  it("rejects unauthenticated access, foreign origins, unbound hosted grants and expired run access", async (t) => {
+    const server = await createServer({ config })
+    t.after(() => server.close())
+    const { app, store } = server
+    for (const url of ["/api/me", "/api/models", "/api/sessions", "/api/internal/checkpoints/key"]) {
+      assert.equal((await app.inject({ url })).statusCode, 401)
+    }
+    const url = "/api/auth/litellm/start"
+    assert.equal((await app.inject({ method: "POST", url, headers: { origin: issuer } })).statusCode, 403)
+    const login = new GatewayLogin(config, store)
+    const flow = await login.begin()
+    t.mock.method(globalThis, "fetch", async () => Response.json({ ...token, token_type: "Bearer" }))
+    await assert.rejects(login.finish(flow.flow, new URL(flow.url).searchParams.get("state"), "code"), SignInRequired)
+    const expired = login.seal("run", { expires: Date.now() - 1 })
+    const relay = await app.inject({ method: "POST", url: "/api/internal/gateway/v1/messages", headers: { "x-api-key": expired }, payload: {} })
+    assert.equal(relay.statusCode, 401)
+  })
+})
