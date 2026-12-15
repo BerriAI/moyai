@@ -69,8 +69,8 @@ export class GitHubConnections {
   }
 
   get legacyApp(): AppKey | null {
-    const { githubAppId, githubAppSlug, githubAppPrivateKey } = this.config
-    return githubAppId?.trim() && githubAppSlug?.trim() && githubAppPrivateKey?.trim()
+    const { githubOrganization, githubAppId, githubAppSlug, githubAppPrivateKey } = this.config
+    return githubOrganization?.trim() && githubAppId?.trim() && githubAppSlug?.trim() && githubAppPrivateKey?.trim()
       ? { id: githubAppId.trim(), slug: githubAppSlug.trim(), pem: githubAppPrivateKey.trim() }
       : null
   }

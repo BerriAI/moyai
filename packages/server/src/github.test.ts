@@ -27,6 +27,22 @@ const repository = (id: number) => ({ id, name: `repo-${id}`, owner: { login: "E
 const json = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json" } })
 
 describe("self-service GitHub access", () => {
+  it("allows self-service setup when legacy App credentials have no configured organization", async () => {
+    const origin = "https://moyai.example.com"
+    const github = new GitHubAccess(loadConfig({
+      MOYAI_AUTH_MODE: "oidc", MOYAI_PUBLIC_URL: origin,
+      MOYAI_OIDC_ISSUER: "https://idp.example.com", MOYAI_OIDC_CLIENT_ID: "moyai",
+      MOYAI_SESSION_SECRET: randomBytes(32).toString("base64url"),
+      GITHUB_APP_ID: "42", GITHUB_APP_SLUG: "moyai-test", GITHUB_APP_PRIVATE_KEY: privateKey,
+    }))
+    const user = { id: "oidc-member", email: "member@example.com", name: "Member", role: "member" as const, teamId: null }
+    const status = await github.status(user.id)
+    assert.equal(status.configured, false)
+    assert.equal(status.canManage, true)
+    const manifest = await github.connections.manifest(user, origin)
+    assert.equal(new URL(manifest.action).pathname, "/settings/apps/new")
+  })
+
   it("allows an OIDC member to bootstrap GitHub and reserves later installations for the owner or an admin", async () => {
     const origin = "https://moyai.example.com"
     const oidcConfig = loadConfig({
@@ -95,6 +111,7 @@ describe("self-service GitHub access", () => {
     let apiCalls = 0
     let accessibleInstall = false
     let organization = "Example"
+    let installationPermissions: Record<string, string> = installation.permissions
     const stub: typeof fetch = async (input, init) => {
       apiCalls++
       const url = new URL(String(input))
@@ -124,10 +141,13 @@ describe("self-service GitHub access", () => {
       if (url.pathname === "/app/installations/17") {
         assert.equal(typeof auth, "string")
         assert.equal(JSON.parse(Buffer.from(auth!.split(".")[1]!, "base64url").toString()).iss, "42")
-        return json({ ...installation, account: { ...installation.account, login: organization } })
+        return json({ ...installation, account: { ...installation.account, login: organization }, permissions: installationPermissions })
       }
       if (url.pathname === "/user") return json({ login: "octocat" })
-      if (url.pathname === "/user/installations/17/repositories") return json({ repositories: [{ ...repository(1), owner: { login: organization }, permissions: { push: false } }] })
+      if (url.pathname === "/user/installations/17/repositories") {
+        assert.ok(installationPermissions.contents, "should not request repositories without Contents permission")
+        return json({ repositories: [{ ...repository(1), owner: { login: organization }, permissions: { push: false } }] })
+      }
       if (url.pathname === "/app/installations/17/access_tokens") {
         assert.equal(init?.method, "POST")
         assert.deepEqual(JSON.parse(String(init?.body)), { repository_ids: [1], permissions: { contents: "read", pull_requests: "read" } })
@@ -211,6 +231,16 @@ describe("self-service GitHub access", () => {
     assert.deepEqual((await app.inject({ url: "/api/github/status", headers: member })).json().organizations, ["Renamed"])
     assert.deepEqual((await restarted.github.connections.settings())?.installations, [{ id: 17, organization: "Renamed" }])
     assert.deepEqual(JSON.parse((await restarted.github.workspaceContext(memberId)).env.MOYAI_GITHUB_REPO_TOKENS!), { "renamed/repo-1": scopedToken })
+    installationPermissions = { pull_requests: "write" }
+    const statusWithoutContents = (await app.inject({ url: "/api/github/status", headers: member })).json()
+    assert.equal(statusWithoutContents.linkedAccount, "octocat")
+    assert.deepEqual(statusWithoutContents.permissions, { contents: "none", pullRequests: "write" })
+    const catalogWithoutContents = await restarted.app.inject({ url: "/api/github/repositories", headers: member })
+    assert.equal(catalogWithoutContents.statusCode, 200)
+    assert.deepEqual(catalogWithoutContents.json().repositories, [])
+    const turnWithoutContents = await restarted.github.workspaceContext(memberId)
+    assert.deepEqual(JSON.parse(turnWithoutContents.workspaceFiles[".moyai/repositories.json"]!).repositories, [])
+    assert.deepEqual(turnWithoutContents.env, { GH_TOKEN: "", GITHUB_TOKEN: "" })
     assert.equal((await restarted.app.inject({ method: "POST", url: "/api/github/disconnect", headers: member })).statusCode, 200)
     assert.equal((await app.inject({ url: "/api/github/status", headers: member })).json().linkedAccount, null)
   })

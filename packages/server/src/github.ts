@@ -61,7 +61,7 @@ export class GitHubAccess {
   }
 
   get appConfigured(): boolean {
-    return Boolean(this.connections.legacyApp && this.organization)
+    return Boolean(this.connections.legacyApp)
   }
 
   get organization(): string | null {
@@ -83,7 +83,7 @@ export class GitHubAccess {
         : []
       const active = installations.filter(item => !item.suspended_at)
       const organizations = [...new Set(active.map(item => item.account.login))]
-      const installation = active[0] ?? installations[0]
+      const installation = active.find(hasContentsAccess) ?? active[0] ?? installations[0]
       return {
         ...account, managedApp, organizations, configured: Boolean(app || client),
         organization: organizations[0] ?? null,
@@ -92,7 +92,7 @@ export class GitHubAccess {
         installUrl: canManage && managedApp ? "/api/github/install/start" : null,
         manageUrl: installation ? this.manageUrl(installation.account.login, installation.id) : null,
         repositorySelection: null,
-        permissions: null,
+        permissions: installation ? installationPermissions(installation) : null,
       }
     }
 
@@ -116,10 +116,7 @@ export class GitHubAccess {
       suspended: Boolean(installation.suspended_at),
       manageUrl: this.manageUrl(installation.account.login, installation.id),
       repositorySelection: installation.repository_selection,
-      permissions: {
-        contents: permission(installation.permissions.contents),
-        pullRequests: permission(installation.permissions.pull_requests),
-      },
+      permissions: installationPermissions(installation),
     }
   }
 
@@ -166,7 +163,7 @@ export class GitHubAccess {
     if (this.appConfigured) {
       const installation = await this.findInstallation()
       if (installation && !installation.suspended_at) {
-        if (requireContents && permission(installation.permissions.contents) === "none") {
+        if (requireContents && !hasContentsAccess(installation)) {
           throw new GitHubAccessError("The GitHub App needs repository Contents permission. Ask your organization administrator to approve code access.")
         }
         const token = await this.createInstallationToken(this.connections.legacyApp!, installation.id)
@@ -184,7 +181,7 @@ export class GitHubAccess {
     const app = this.connections.app(settings)!
     const installations = await Promise.all(settings.installations.filter(item => accessible.has(item.id)).map(async item => {
       const installation = await this.refreshInstallation(app, item)
-      if (!installation || installation.suspended_at || (requireContents && permission(installation.permissions.contents) === "none")) return null
+      if (!installation || installation.suspended_at || !hasContentsAccess(installation)) return null
       const writable = new Set<string>()
       const repositories = await this.repositoriesForToken(link.token, `/user/installations/${installation.id}/repositories`, installation.account.login, writable)
       return { installation, repositories, writable }
@@ -370,4 +367,15 @@ export class GitHubAccess {
 
 function permission(value: string | undefined): "none" | "read" | "write" {
   return value === "read" || value === "write" ? value : "none"
+}
+
+function hasContentsAccess(installation: Installation): boolean {
+  return permission(installation.permissions.contents) !== "none"
+}
+
+function installationPermissions(installation: Installation): NonNullable<GitHubStatus["permissions"]> {
+  return {
+    contents: permission(installation.permissions.contents),
+    pullRequests: permission(installation.permissions.pull_requests),
+  }
 }

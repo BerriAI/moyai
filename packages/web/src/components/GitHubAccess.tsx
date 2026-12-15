@@ -77,7 +77,7 @@ export function GitHubAccess({ result, returnError, onReturnHandled }: { result?
   const available = status?.installed && !status.suspended && !error && !needsCodeAccess
   const orgs = status?.organizations?.join(", ") || status?.organization
   const installLink = status?.installUrl
-  const legacy = status?.permissions !== null && status?.permissions !== undefined
+  const legacy = Boolean(status?.permissions && !status.managedApp)
   const filtered = repos.filter((repo) => `${repo.fullName} ${repo.description}`.toLowerCase().includes(search.toLowerCase()))
   const manageLink = status?.manageUrl
   return <section className="github-access" aria-label="GitHub repository access">
@@ -88,7 +88,7 @@ export function GitHubAccess({ result, returnError, onReturnHandled }: { result?
     </div><div className="github-access-actions">
       {error ? <Button variant="outline" disabled={loading} onClick={() => void refresh(true)}>Retry connection</Button>
         : available && (legacy || status.linkedAccount) ? <Button variant="outline" onClick={() => setOpen(true)}>View repositories <ArrowRight size={14} /></Button>
-        : !available && installLink ? <Button asChild><a href={status?.suspended && manageLink ? manageLink : installLink}>{status?.suspended ? "Manage access" : "Connect GitHub"} <ExternalLink size={13} /></a></Button>
+        : !available && installLink ? <Button asChild><a href={(status?.suspended || needsCodeAccess) && manageLink ? manageLink : installLink}>{status?.suspended || needsCodeAccess ? "Manage access" : "Connect GitHub"} <ExternalLink size={13} /></a></Button>
         : !status?.configured && status?.canManage ? <Button disabled={busy} onClick={() => setGuide(true)}>Connect GitHub</Button> : null}
       <Button variant="ghost" size="icon" aria-label="Refresh GitHub access" disabled={loading} onClick={() => void refresh(true)}><RefreshCw size={15} /></Button>
     </div></div>
@@ -105,7 +105,7 @@ export function GitHubAccess({ result, returnError, onReturnHandled }: { result?
 
     <ManagementDialog wide open={open} onOpenChange={setOpen} title="Repositories available to Moyai" description={legacy ? "Your organization administrator manages repository access in GitHub." : "Your sessions can discover the repositories your GitHub account can access."}
       footer={<><span className="github-footer-count">{repos.length} authorized repositories</span>{manageLink && <Button variant="outline" asChild><a href={manageLink} target="_blank" rel="noreferrer">Manage access in GitHub <ExternalLink size={13} /></a></Button>}<Button onClick={() => { setOpen(false); void refresh() }}>Done</Button></>}>
-      {status?.permissions && <p className="management-muted">Repository contents: {status.permissions.contents} · Pull requests: {status.permissions.pullRequests}</p>}
+      {legacy && status?.permissions && <p className="management-muted">Repository contents: {status.permissions.contents} · Pull requests: {status.permissions.pullRequests}</p>}
       <div className="github-repo-toolbar"><span><Building2 size={16} />{orgs ?? "GitHub"}</span><SearchField value={search} onChange={setSearch} placeholder="Search repositories" /></div>
       {error && <ErrorNotice>{error}</ErrorNotice>}
       <div className="github-repo-list">{filtered.map((repo) => <div className="github-repo" key={repo.id}><FolderGit2 size={19} /><div><a href={repo.htmlUrl} target="_blank" rel="noreferrer">{repo.fullName}<ExternalLink size={11} /></a><p>{repo.description || "No description provided."}</p><span><GitBranch size={12} />{repo.defaultBranch}{repo.archived && " · Archived"}</span></div><span className="github-repo-visibility">{repo.private && <LockKeyhole size={11} />}{repo.private ? "Private" : "Public"}</span></div>)}</div>
@@ -124,8 +124,8 @@ export function GitHubSessionAccess({ onManage }: { onManage: () => void }) {
     let mounted = true
     void api.githubStatus().then(async (status) => {
       if (!mounted) return
-      if (status.permissions?.contents === "none") { setLabel("GitHub code access needed"); return }
       if (!status.installed || status.suspended) { setLabel(status.suspended ? "GitHub access suspended" : "Connect GitHub"); return }
+      if (status.permissions?.contents === "none") { setLabel("GitHub code access needed"); return }
       if (status.managedApp && !status.linkedAccount) { setLabel("Connect your GitHub account"); return }
       const { repositories } = await api.githubRepositories()
       if (mounted) setLabel(`${repositories.length} ${repositories.length === 1 ? "repository" : "repositories"} available`)
