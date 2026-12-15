@@ -25,7 +25,7 @@ import {
 } from "./schema.js"
 
 // Refresh tokens rotate. Serialize refresh, replacement and logout for the same account.
-type GrantUpdate = (encrypted: string | null) => Promise<string | null>
+type GrantUpdate = (encrypted: string | null, sessions: Pick<Store, "getSession" | "createSession">) => Promise<string | null>
 
 type ApprovalDecision = Pick<Approval, "status" | "decidedBy" | "decidedAt">
 
@@ -171,9 +171,10 @@ export class PostgresStore implements Store {
     interactive = false,
     traceparent: string | null = null,
     tracestate: string | null = null,
+    loginRevision?: string,
   ) {
-    await this.db.execute(sql`INSERT INTO session_commands (id, session_id, run_id, kind, user_id, team_id, interactive, traceparent, tracestate)
-      VALUES (${command.id}, ${command.sessionId}, ${command.runId}, ${command.kind}, ${userId}, ${teamId}, ${interactive}, ${traceparent}, ${tracestate})
+    await this.db.execute(sql`INSERT INTO session_commands (id, session_id, run_id, kind, user_id, team_id, interactive, traceparent, tracestate, login_revision)
+      VALUES (${command.id}, ${command.sessionId}, ${command.runId}, ${command.kind}, ${userId}, ${teamId}, ${interactive}, ${traceparent}, ${tracestate}, ${loginRevision ?? null})
       ON CONFLICT (id) DO NOTHING`)
   }
 
@@ -208,14 +209,78 @@ export class PostgresStore implements Store {
     await this.db.execute(sql`UPDATE session_commands SET delivered = true WHERE id = ${id}`)
   }
 
+  async hasUnfinishedRun(sessionId: string) {
+    await this.recoverAbandonedRuns(sessionId)
+    const result = await this.db.execute(sql`SELECT 1 FROM runs WHERE session_id = ${sessionId} AND finished_at IS NULL LIMIT 1`)
+    return result.rows.length > 0
+  }
+
+  async touchSession(sessionId: string) {
+    await this.db.execute(sql`UPDATE sessions SET updated_at = now() WHERE id = ${sessionId}`)
+  }
+
+  async recoverAbandonedRuns(sessionId?: string) {
+    await this.db.transaction(async tx => {
+      const abandoned = sessionId
+        ? await tx.execute(sql`
+            UPDATE runs r
+            SET status = 'failed',
+                error = COALESCE(r.error, 'Interrupted by server restart'),
+                finished_at = now()
+            FROM sessions s
+            WHERE r.session_id = s.id
+              AND r.session_id = ${sessionId}
+              AND r.finished_at IS NULL
+              AND s.updated_at < now() - interval '2 minutes'
+            RETURNING r.id, r.session_id
+          `)
+        : await tx.execute(sql`
+            UPDATE runs r
+            SET status = 'failed',
+                error = COALESCE(r.error, 'Interrupted by server restart'),
+                finished_at = now()
+            FROM sessions s
+            WHERE r.session_id = s.id
+              AND r.finished_at IS NULL
+              AND s.updated_at < now() - interval '2 minutes'
+            RETURNING r.id, r.session_id
+          `)
+      const payload = JSON.stringify({ message: "Interrupted by server restart", status: "failed" })
+      for (const row of abandoned.rows) {
+        const runId = String(row.id)
+        const sessId = String(row.session_id)
+        const evtId = `evt-${randomUUID()}`
+        await tx.execute(sql`
+          WITH next AS (
+            UPDATE sessions SET latest_event_seq = latest_event_seq + 1,
+              last_active_at = now(), updated_at = now() WHERE id = ${sessId}
+            RETURNING latest_event_seq
+          )
+          INSERT INTO session_events (id, session_id, run_id, seq, kind, payload)
+          SELECT ${evtId}, ${sessId}, ${runId}, latest_event_seq, 'error', ${payload}::jsonb FROM next
+        `)
+      }
+      const sessionIds = [...new Set(abandoned.rows.map(row => String(row.session_id)))]
+      for (const id of sessionIds) {
+        await tx.execute(sql`
+          UPDATE sessions
+          SET status = 'failed', updated_at = now()
+          WHERE id = ${id} AND status IN ('queued', 'starting', 'running', 'waiting_approval')
+        `)
+      }
+    })
+  }
+
   async claimTurn(runId: string, workerId: string) {
     const result = await this.db.execute(sql`UPDATE session_commands SET worker_id = ${workerId}
       WHERE id = ${runId} AND kind = 'turn'
-      RETURNING user_id AS "userId", team_id AS "teamId", interactive, submitted, restore, runner_cursor AS cursor, traceparent, tracestate`)
+      RETURNING user_id AS "userId", team_id AS "teamId", interactive, login_revision AS "loginRevision",
+        submitted, restore, runner_cursor AS cursor, traceparent, tracestate`)
     return result.rows[0] as {
       userId: string
       teamId: string | null
       interactive: boolean
+      loginRevision: string | null
       submitted: boolean
       restore: boolean
       cursor: number
@@ -274,7 +339,7 @@ export class PostgresStore implements Store {
       await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${userId}, 0))`)
       const result = await tx.execute(sql`SELECT encrypted FROM gateway_grants WHERE user_id = ${userId}`)
       const previous = (result.rows[0]?.encrypted as string | undefined) ?? null
-      const next = await update(previous)
+      const next = await update(previous, new PostgresStore(this.pool, tx))
       if (next === previous) return
       if (next === null) {
         await tx.execute(sql`DELETE FROM gateway_grants WHERE user_id = ${userId}`)
@@ -651,7 +716,7 @@ export class MemoryStore implements Store {
   async updateGatewayGrant(userId: string, update: GrantUpdate): Promise<void> {
     const previous = this.grantUpdates.get(userId) ?? Promise.resolve()
     const pending = previous.catch(() => {}).then(async () => {
-      const next = await update(this.grants.get(userId) ?? null)
+      const next = await update(this.grants.get(userId) ?? null, this)
       if (next === null) this.grants.delete(userId)
       else this.grants.set(userId, next)
     })

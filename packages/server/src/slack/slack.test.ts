@@ -1,0 +1,624 @@
+import assert from "node:assert/strict"
+import { createHmac, randomUUID } from "node:crypto"
+import { test } from "node:test"
+import Fastify from "fastify"
+import fastifyCookie from "@fastify/cookie"
+import { RunSchema } from "@moyai/shared"
+import { loadConfig } from "../config.js"
+import { MemoryStore } from "../db/store.js"
+import { GatewayLogin, SignInRequired } from "../gateway/login.js"
+import { LiteLLMGateway } from "../gateway/litellm.js"
+import { registerSlackRoutes } from "../routes/slack.js"
+import { SessionOrchestrator } from "../runtime/lifecycle.js"
+import { createSandboxProvider } from "../runtime/opensandbox.js"
+import { createCheckpointStorage } from "../runtime/storage.js"
+import { SecretBox, WorkspaceError, type PendingReply, type WorkspaceSessions } from "../workspace/messages.js"
+import { SlackWorkspace, type SlackOAuthToken } from "./workspace.js"
+
+const config = loadConfig({
+  MOYAI_TEMPORAL_ENABLED: "false",
+  MOYAI_AUTH_MODE: "litellm", LITELLM_API_URL: "https://gateway.example.test",
+  MOYAI_SESSION_SECRET: "test-only-session-secret-32-characters", MOYAI_PUBLIC_URL: "https://moyai.example.test",
+})
+const appCreds = { clientId: "client-id-1", clientSecret: "client-secret-value", signingSecret: "signing-secret-value" }
+const user = { id: "litellm-member", teamId: "team" }
+
+function slackEvent(
+  text: string,
+  channelType: "im" | "channel" = "im",
+  sender = "U2",
+  opts?: { ts?: string; threadTs?: string; teamId?: string; type?: string },
+) {
+  const ts = opts?.ts ?? `${Date.now()}.${randomUUID().slice(0, 6)}`
+  const channel = channelType === "im" ? "D1" : "C1"
+  return {
+    type: "event_callback",
+    team_id: opts?.teamId ?? "T1",
+    event_id: `Ev-${randomUUID()}`,
+    event: {
+      type: opts?.type ?? (channelType === "im" ? "message" : "app_mention"),
+      channel_type: channelType,
+      channel,
+      user: sender,
+      text: channelType === "channel" ? `<@U1> ${text}` : text,
+      ts,
+      ...(opts?.threadTs ? { thread_ts: opts.threadTs } : {}),
+    },
+  }
+}
+
+function signSlackBody(secret: string, body: string, timestamp = Math.floor(Date.now() / 1000)) {
+  const signature = `v0=${createHmac("sha256", secret).update(`v0:${timestamp}:${body}`).digest("hex")}`
+  return {
+    "content-type": "application/json",
+    "x-slack-request-timestamp": String(timestamp),
+    "x-slack-signature": signature,
+  }
+}
+
+async function installOAuth(workspace: SlackWorkspace, adminId = "admin-1") {
+  const { url, stateCookie } = await workspace.startOAuth(adminId)
+  const state = new URL(url).searchParams.get("state")!
+  return workspace.completeOAuth(adminId, "oauth-code", state, stateCookie)
+}
+
+async function setup(oauthToken: SlackOAuthToken = { botToken: "bot-oauth-token" }) {
+  const store = new MemoryStore()
+  const login = new GatewayLogin(config, store)
+  const sessions = new SessionOrchestrator(
+    config, store, createSandboxProvider(config), createCheckpointStorage(config), new LiteLLMGateway(config, login),
+  )
+  const starts: Parameters<SessionOrchestrator["startTurn"]>[0][] = []
+  const runsByOp = new Map<string, ReturnType<typeof RunSchema.parse>>()
+  const now = new Date().toISOString()
+  const turns: WorkspaceSessions = {
+    createSession: sessions.createSession.bind(sessions),
+    watchEvents: sessions.watchEvents.bind(sessions),
+    async startTurn(params) {
+      if (params.operationKey) {
+        const existing = runsByOp.get(`${params.sessionId}:${params.operationKey}`)
+        if (existing) return { run: existing, deduplicated: true }
+      }
+      starts.push(params)
+      const run = RunSchema.parse({
+        ...params, id: randomUUID(), status: "completed", modelId: config.defaultModel,
+        harnessId: "codex", writerEpoch: 1, startedAt: now,
+      })
+      if (params.operationKey) runsByOp.set(`${params.sessionId}:${params.operationKey}`, run)
+      // A fast result can arrive before the caller subscribes. Only return this run's text.
+      await store.appendEvent(params.sessionId, "unrelated", "assistant_message", { text: "other" })
+      await store.appendEvent(params.sessionId, run.id, "status", { message: "Working" })
+      if (params.prompt === "interrupt") {
+        await store.appendEvent(params.sessionId, run.id, "status", { status: "interrupted" })
+      } else {
+        if (params.prompt === "expire-renewal") {
+          await store.updateGatewayGrant(user.id, async () => login.seal(`grant:${user.id}`, {
+            user, revision: params.loginRevision ?? "first", expires: Date.now() + 60_000, renewAt: Date.now() - 1000,
+          }))
+        }
+        await store.appendEvent(params.sessionId, run.id, "assistant_message", { text: "answer" })
+      }
+      return { run, deduplicated: false }
+    },
+  }
+  const signIn = (revision: string) => store.updateGatewayGrant(user.id, async () => login.seal(`grant:${user.id}`, {
+    user, revision, expires: Date.now() + 60_000, renewAt: Date.now() + 60_000,
+  }))
+  const delivered: Array<{ botToken: string; target: PendingReply; text: string }> = []
+  let refreshes = 0
+  const makeWorkspace = () => new SlackWorkspace(
+    store,
+    config,
+    turns,
+    login,
+    async botToken => {
+      if (botToken === "invalid") throw new WorkspaceError("invalid")
+      return { workspaceId: "T1", botUserId: "U1", workspace: "Workspace", bot: "Moyai" }
+    },
+    async () => oauthToken,
+    async ({ refreshToken }) => {
+      refreshes += 1
+      return { botToken: `rotated-${refreshes}`, refreshToken: `${refreshToken}-next`, expiresIn: 43_200 }
+    },
+    async (botToken, target, text) => {
+      delivered.push({ botToken, target, text })
+    },
+  )
+  const workspace = makeWorkspace()
+  await workspace.saveApp(null, appCreds)
+  const status = await installOAuth(workspace)
+  const { installation } = (await workspace.current())!
+  const send = async (payload: ReturnType<typeof slackEvent>): Promise<string | undefined> => {
+    const before = delivered.length
+    await workspace.handleEvent(payload)
+    return delivered.length > before ? delivered.at(-1)!.text : undefined
+  }
+  const link = (code: string, allowTools: boolean) => workspace.messages.link(installation, code, user, allowTools)
+  return { store, login, starts, signIn, send, link, workspace, makeWorkspace, delivered, status, getRefreshes: () => refreshes }
+}
+
+test("only a linked sender's opted-in DM can request interactive Gateway tools", async () => {
+  const { workspace, send, link, starts, signIn, login } = await setup()
+  await signIn("first")
+  assert.match((await send(slackEvent("link", "channel")))!, /direct message/)
+  const code = (await send(slackEvent("link")))!.split("`")[1]
+  await assert.rejects(workspace.messages.link("another-installation", code, user, true))
+  await link(code, true)
+  await assert.rejects(link(code, true))
+  const dm = slackEvent("hello")
+  assert.equal(await send(dm), "answer")
+  assert.equal(await send(dm), undefined)
+  assert.equal(await send(slackEvent("follow up")), "answer")
+  assert.equal(await send(slackEvent("mention", "channel")), "answer")
+  assert.match((await send(slackEvent("mention", "channel", "U3")))!, /direct message/)
+  assert.equal(await send(slackEvent("another", "im", "U2", { teamId: "other" })), undefined)
+  assert.deepEqual(starts.map(start => start.interactive), [true, true, false])
+  assert.equal(starts[0].userId, user.id)
+  assert.equal(starts[0].sessionId, starts[1].sessionId)
+  assert.notEqual(starts[0].sessionId, starts[2].sessionId)
+  await signIn("replacement")
+  const gateway = new LiteLLMGateway(config, login)
+  await assert.rejects(gateway.runnerAccess(user.id, "run", "trace", true, starts[0].loginRevision), SignInRequired)
+  assert.match((await send(slackEvent("stale")))!, /direct message/)
+  const nextCode = (await send(slackEvent("link")))!.split("`")[1]
+  await link(nextCode, false)
+  await send(slackEvent("no tools"))
+  assert.equal(starts.at(-1)?.interactive, false)
+  await send(slackEvent("unlink"))
+  assert.match((await send(slackEvent("after unlink")))!, /direct message/)
+  assert.equal(starts.length, 4)
+})
+
+test("concurrent first messages create one session and use distinct operation keys", async t => {
+  const { send, link, starts, signIn, store } = await setup()
+  const create = t.mock.method(store, "createSession")
+  await signIn("first")
+  const code = (await send(slackEvent("link")))!.split("`")[1]
+  await link(code, false)
+  assert.deepEqual(await Promise.all([send(slackEvent("first")), send(slackEvent("second"))]), ["answer", "answer"])
+  assert.equal(create.mock.callCount(), 1)
+  assert.equal(starts[0].sessionId, starts[1].sessionId)
+  assert.notEqual(starts[0].operationKey, starts[1].operationKey)
+  await store.deleteSession(starts[0].sessionId)
+  assert.equal(await send(slackEvent("after deletion")), "answer")
+  assert.notEqual(starts[2].sessionId, starts[0].sessionId)
+  assert.equal(create.mock.callCount(), 2)
+})
+
+test("a pending or abandoned relink keeps the current account and tool choice until redemption", async () => {
+  const { send, link, starts, signIn } = await setup()
+  await signIn("first")
+  const code = async () => (await send(slackEvent("link")))!.split("`")[1]
+  await link(await code(), true)
+  const replaced = await code()
+  const pending = await code()
+  await assert.rejects(link(replaced, false), WorkspaceError)
+  assert.equal(await send(slackEvent("hello")), "answer")
+  assert.equal(starts[0].interactive, true)
+  await link(pending, false)
+  await assert.rejects(link(pending, true), WorkspaceError)
+  assert.equal(await send(slackEvent("follow up")), "answer")
+  assert.equal(starts[1].interactive, false)
+  assert.equal(starts[1].sessionId, starts[0].sessionId)
+})
+
+test("replay of an interrupted run releases the Slack conversation for the next turn", { timeout: 2000 }, async () => {
+  const { send, link, signIn } = await setup()
+  await signIn("first")
+  const code = (await send(slackEvent("link")))!.split("`")[1]
+  await link(code, false)
+  assert.match((await send(slackEvent("interrupt")))!, /interrupted/)
+  assert.equal(await send(slackEvent("again")), "answer")
+})
+
+test("encrypted OAuth settings survive restart, validate state, and reject stale edits", async () => {
+  const { store, workspace, makeWorkspace, status } = await setup()
+  assert.equal(status.state, "running")
+  assert.equal(status.eventsUrl, "https://moyai.example.test/hooks/slack/events")
+  assert.equal(status.redirectUrl, "https://moyai.example.test/api/admin/integrations/slack/oauth/callback")
+  assert.doesNotMatch(JSON.stringify(status), /secret|Token/)
+  const saved = await store.getGatewayGrant("slack:workspace")
+  assert.ok(saved && !saved.includes(appCreds.clientSecret) && !saved.includes(appCreds.signingSecret) && !saved.includes("bot-oauth-token"))
+  assert.equal(new SecretBox(config.sessionSecret).open("other-purpose", saved), null)
+  await assert.rejects(workspace.saveApp(null, appCreds), /changed/)
+  await assert.rejects(workspace.saveApp(status.revision, { ...appCreds, clientId: "other-app" }), /Disconnect/)
+  const { url, stateCookie } = await workspace.startOAuth("admin-1")
+  const state = new URL(url).searchParams.get("state")!
+  await assert.rejects(workspace.completeOAuth("admin-2", "code", state, stateCookie), /state/)
+  await assert.rejects(workspace.completeOAuth("admin-1", "code", "wrong-state", stateCookie), /state/)
+  await workspace.close()
+  const restored = makeWorkspace()
+  try {
+    assert.deepEqual(await restored.status(), status)
+    const rotated = await restored.saveApp(status.revision, { ...appCreds, signingSecret: "new-signing-secret" })
+    assert.equal(rotated.state, "running")
+    await assert.rejects(restored.saveApp(status.revision, null), /changed/)
+    assert.equal((await restored.saveApp(rotated.revision, null)).state, "disconnected")
+    assert.equal(await store.getGatewayGrant("slack:workspace"), null)
+  } finally {
+    await restored.close()
+  }
+})
+
+test("automatically rotates expiring OAuth bot tokens using refresh_token", async () => {
+  const { send, link, signIn, delivered, getRefreshes, workspace } = await setup({
+    botToken: "expiring-bot-token",
+    refreshToken: "refresh-token-1",
+    expiresIn: 60, // Within the 5-minute refresh buffer
+  })
+  try {
+    await signIn("first")
+    const code = (await send(slackEvent("link")))!.split("`")[1]
+    assert.equal(getRefreshes(), 1)
+    assert.equal(delivered.at(-1)?.botToken, "rotated-1")
+    await link(code, false)
+    assert.equal(await send(slackEvent("hello")), "answer")
+    assert.equal(getRefreshes(), 1)
+    assert.equal(delivered.at(-1)?.botToken, "rotated-1")
+  } finally {
+    await workspace.close()
+  }
+})
+
+test("signed HTTP Events API verifies signatures, answers url_verification, and deduplicates dual DM events", async () => {
+  const devConfig = loadConfig({
+    MOYAI_TEMPORAL_ENABLED: "false",
+    MOYAI_AUTH_MODE: "dev",
+    MOYAI_SESSION_SECRET: "test-only-session-secret-32-characters",
+    MOYAI_PUBLIC_URL: "https://moyai.example.test",
+  })
+  const store = new MemoryStore()
+  const sessions = new SessionOrchestrator(
+    devConfig, store, createSandboxProvider(devConfig), createCheckpointStorage(devConfig), new LiteLLMGateway(devConfig),
+  )
+  const starts: Parameters<SessionOrchestrator["startTurn"]>[0][] = []
+  const delivered: Array<{ channel: string; text: string }> = []
+  const turns: WorkspaceSessions = {
+    createSession: sessions.createSession.bind(sessions),
+    watchEvents: sessions.watchEvents.bind(sessions),
+    async startTurn(params) {
+      starts.push(params)
+      const run = RunSchema.parse({
+        ...params, id: randomUUID(), status: "completed", modelId: devConfig.defaultModel,
+        harnessId: "codex", writerEpoch: 1, startedAt: new Date().toISOString(),
+      })
+      await store.appendEvent(params.sessionId, run.id, "assistant_message", { text: "events-api-answer" })
+      return { run, deduplicated: false }
+    },
+  }
+  const workspace = new SlackWorkspace(
+    store,
+    devConfig,
+    turns,
+    undefined,
+    async () => ({ workspaceId: "T1", botUserId: "U1", workspace: "Workspace", bot: "Moyai" }),
+    async () => ({ botToken: "oauth-bot-token" }),
+    undefined,
+    async (_botToken, target, text) => { delivered.push({ channel: target.channel, text }) },
+  )
+  const app = Fastify({ logger: false })
+  await app.register(fastifyCookie)
+  registerSlackRoutes(app, devConfig, workspace)
+  try {
+    // Save app credentials (pending OAuth): url_verification must already succeed.
+    const pending = await workspace.saveApp(null, appCreds)
+    assert.equal(pending.state, "pending")
+    const challengeBody = JSON.stringify({ type: "url_verification", challenge: "verify-123" })
+    const unsigned = await app.inject({ method: "POST", url: "/hooks/slack/events", headers: { "content-type": "application/json" }, payload: challengeBody })
+    assert.equal(unsigned.statusCode, 401)
+    const stale = await app.inject({ method: "POST", url: "/hooks/slack/events", headers: signSlackBody(appCreds.signingSecret, challengeBody, Math.floor(Date.now() / 1000) - 600), payload: challengeBody })
+    assert.equal(stale.statusCode, 401)
+    const verified = await app.inject({ method: "POST", url: "/hooks/slack/events", headers: signSlackBody(appCreds.signingSecret, challengeBody), payload: challengeBody })
+    assert.equal(verified.statusCode, 200)
+    assert.deepEqual(verified.json(), { challenge: "verify-123" })
+
+    // Complete OAuth and link user without LiteLLM sign-in.
+    const connected = await installOAuth(workspace)
+    assert.equal(connected.state, "running")
+    const { installation } = (await workspace.current())!
+    await workspace.handleEvent(slackEvent("link"))
+    const code = delivered.at(-1)!.text.split("`")[1]
+    await workspace.messages.link(installation, code, { id: "user-dev", teamId: "team-default" }, false)
+
+    // Send both app_mention and message.im for the same DM ts: must execute only once.
+    const sharedTs = "1700000000.000100"
+    const body1 = JSON.stringify(slackEvent("<@U1> hello", "im", "U2", { ts: sharedTs, type: "app_mention" }))
+    const body2 = JSON.stringify(slackEvent("<@U1> hello", "im", "U2", { ts: sharedTs, type: "message" }))
+    const res1 = await app.inject({ method: "POST", url: "/hooks/slack/events", headers: signSlackBody(appCreds.signingSecret, body1), payload: body1 })
+    const res2 = await app.inject({ method: "POST", url: "/hooks/slack/events", headers: signSlackBody(appCreds.signingSecret, body2), payload: body2 })
+    assert.equal(res1.statusCode, 200)
+    assert.equal(res2.statusCode, 200)
+    for (let i = 0; i < 40 && delivered.length < 2; i++) {
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    assert.equal(starts.length, 1)
+    assert.equal(starts[0].prompt, "hello")
+    assert.equal(delivered.at(-1)?.text, "events-api-answer")
+  } finally {
+    await workspace.close()
+    await app.close()
+  }
+})
+
+test("completed Slack replies are delivered even if LiteLLM token renewal is due during the run", async () => {
+  const { send, link, signIn, workspace } = await setup()
+  try {
+    await signIn("first")
+    const code = (await send(slackEvent("link")))!.split("`")[1]
+    await link(code, false)
+    assert.equal(await send(slackEvent("expire-renewal")), "answer")
+  } finally {
+    await workspace.close()
+  }
+})
+
+test("refuses to save Slack credentials when MOYAI_SESSION_SECRET uses the public default", async () => {
+  const store = new MemoryStore()
+  const weakConfig = loadConfig({
+    MOYAI_TEMPORAL_ENABLED: "false",
+    MOYAI_AUTH_MODE: "proxy",
+    MOYAI_AUTH_PROXY_SECRET: "proxy-secret-that-is-at-least-32-characters",
+    MOYAI_PUBLIC_URL: "https://moyai.example.test",
+  })
+  const sessions = new SessionOrchestrator(
+    weakConfig, store, createSandboxProvider(weakConfig), createCheckpointStorage(weakConfig), new LiteLLMGateway(weakConfig),
+  )
+  const workspace = new SlackWorkspace(store, weakConfig, sessions)
+  await assert.rejects(
+    workspace.saveApp(null, appCreds),
+    err => err instanceof WorkspaceError && err.statusCode === 503 && /MOYAI_SESSION_SECRET/.test(err.message),
+  )
+  assert.equal(await workspace.current(), null)
+})
+
+test("resumes and delivers pending Slack replies after a server restart without starting the task twice", async () => {
+  const store = new MemoryStore()
+  const devConfig = loadConfig({
+    MOYAI_TEMPORAL_ENABLED: "false",
+    MOYAI_AUTH_MODE: "dev",
+    MOYAI_SESSION_SECRET: "test-only-session-secret-32-characters",
+    MOYAI_PUBLIC_URL: "https://moyai.example.test",
+  })
+  const sessions = new SessionOrchestrator(
+    devConfig, store, createSandboxProvider(devConfig), createCheckpointStorage(devConfig), new LiteLLMGateway(devConfig),
+  )
+  const starts: Parameters<SessionOrchestrator["startTurn"]>[0][] = []
+  let activeRun: { sessionId: string; runId: string } | undefined
+  const turns: WorkspaceSessions = {
+    createSession: sessions.createSession.bind(sessions),
+    watchEvents: sessions.watchEvents.bind(sessions),
+    async startTurn(params) {
+      starts.push(params)
+      const run = RunSchema.parse({
+        ...params, id: randomUUID(), status: "running", modelId: devConfig.defaultModel,
+        harnessId: "codex", writerEpoch: 1, startedAt: new Date().toISOString(),
+      })
+      activeRun = { sessionId: params.sessionId, runId: run.id }
+      return { run, deduplicated: false }
+    },
+  }
+  const delivered: Array<{ channel: string; threadTs?: string; text: string }> = []
+  const makeWorkspace = () => new SlackWorkspace(
+    store,
+    devConfig,
+    turns,
+    undefined,
+    async () => ({ workspaceId: "T1", botUserId: "U1", workspace: "Workspace", bot: "Moyai" }),
+    async () => ({ botToken: "oauth-bot-token" }),
+    undefined,
+    async (_botToken, target, text) => {
+      delivered.push({ channel: target.channel, threadTs: target.threadTs, text })
+    },
+  )
+  const first = makeWorkspace()
+  try {
+    await first.saveApp(null, appCreds)
+    await installOAuth(first)
+    const { installation } = (await first.current())!
+    await first.handleEvent(slackEvent("link"))
+    const code = delivered.pop()!.text.split("`")[1]
+    await first.messages.link(installation, code, { id: "user-dev", teamId: "team-default" }, false)
+    const inFlight = first.handleEvent(slackEvent("run durable task", "channel", "U2", { ts: "1700.001" }))
+    while (!activeRun) await new Promise(resolve => setTimeout(resolve, 5))
+    await first.close()
+    await inFlight
+  } finally {
+    await first.close()
+  }
+
+  // Worker finishes the turn while the server is down.
+  await store.appendEvent(activeRun!.sessionId, activeRun!.runId, "assistant_message", { text: "recovered-answer" })
+
+  const restarted = makeWorkspace()
+  try {
+    restarted.start()
+    for (let i = 0; i < 40 && delivered.length === 0; i++) {
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    assert.deepEqual(delivered, [{ channel: "C1", threadTs: "1700.001", text: "recovered-answer" }])
+    assert.equal(starts.length, 1)
+  } finally {
+    await restarted.close()
+  }
+})
+
+test("separate Slack threads get separate sessions while replies in one thread share a session", async () => {
+  const { send, link, starts, signIn, workspace } = await setup()
+  try {
+    await signIn("first")
+    const code = (await send(slackEvent("link")))!.split("`")[1]
+    await link(code, false)
+    assert.equal(await send(slackEvent("thread one start", "channel", "U2", { ts: "1700.100" })), "answer")
+    assert.equal(await send(slackEvent("thread one follow up", "channel", "U2", { ts: "1700.101", threadTs: "1700.100" })), "answer")
+    assert.equal(await send(slackEvent("thread two start", "channel", "U2", { ts: "1700.200" })), "answer")
+    assert.equal(await send(slackEvent("unthreaded dm 1", "im", "U2", { ts: "1700.300" })), "answer")
+    assert.equal(await send(slackEvent("unthreaded dm 2", "im", "U2", { ts: "1700.301" })), "answer")
+    assert.equal(await send(slackEvent("threaded dm", "im", "U2", { ts: "1700.302", threadTs: "1700.300" })), "answer")
+    assert.equal(starts[0].sessionId, starts[1].sessionId)
+    assert.notEqual(starts[0].sessionId, starts[2].sessionId)
+    assert.equal(starts[3].sessionId, starts[4].sessionId)
+    assert.notEqual(starts[3].sessionId, starts[5].sessionId)
+  } finally {
+    await workspace.close()
+  }
+})
+
+test("rotating Slack app credentials during an in-flight turn still delivers the reply", async () => {
+  const store = new MemoryStore()
+  const devConfig = loadConfig({
+    MOYAI_TEMPORAL_ENABLED: "false",
+    MOYAI_AUTH_MODE: "dev",
+    MOYAI_SESSION_SECRET: "test-only-session-secret-32-characters",
+    MOYAI_PUBLIC_URL: "https://moyai.example.test",
+  })
+  const sessions = new SessionOrchestrator(
+    devConfig, store, createSandboxProvider(devConfig), createCheckpointStorage(devConfig), new LiteLLMGateway(devConfig),
+  )
+  let activeRun: { sessionId: string; runId: string } | undefined
+  let notify: (() => void) | undefined
+  const turns: WorkspaceSessions = {
+    createSession: sessions.createSession.bind(sessions),
+    watchEvents(sessionId, afterSeq, receive, onError) {
+      let cursor = afterSeq
+      let closed = false
+      const flush = () => {
+        if (closed) return
+        void store.listEvents(sessionId, cursor).then(events => {
+          if (closed) return
+          for (const event of events) {
+            cursor = Math.max(cursor, event.seq)
+            receive(event)
+          }
+        }, onError)
+      }
+      notify = flush
+      flush()
+      return () => { closed = true; notify = undefined }
+    },
+    async startTurn(params) {
+      const run = RunSchema.parse({
+        ...params, id: randomUUID(), status: "running", modelId: devConfig.defaultModel,
+        harnessId: "codex", writerEpoch: 1, startedAt: new Date().toISOString(),
+      })
+      activeRun = { sessionId: params.sessionId, runId: run.id }
+      return { run, deduplicated: false }
+    },
+  }
+  const delivered: string[] = []
+  const workspace = new SlackWorkspace(
+    store,
+    devConfig,
+    turns,
+    undefined,
+    async () => ({ workspaceId: "T1", botUserId: "U1", workspace: "Workspace", bot: "Moyai" }),
+    async () => ({ botToken: "oauth-bot-token" }),
+    undefined,
+    async (_botToken, _target, text) => { delivered.push(text) },
+  )
+  try {
+    await workspace.saveApp(null, appCreds)
+    const connected = await installOAuth(workspace)
+    const { installation } = (await workspace.current())!
+    await workspace.handleEvent(slackEvent("link"))
+    const code = delivered.pop()!.split("`")[1]
+    await workspace.messages.link(installation, code, { id: "user-dev", teamId: "team-default" }, false)
+
+    const inFlight = workspace.handleEvent(slackEvent("slow task", "channel", "U2", { ts: "1700.500" }))
+    while (!activeRun || !notify) await new Promise(resolve => setTimeout(resolve, 5))
+    // Rotate signingSecret while the turn is still running (bumps settings.revision, keeps settings.installation).
+    await workspace.saveApp(connected.revision, { ...appCreds, signingSecret: "rotated-signing-secret" })
+    await store.appendEvent(activeRun.sessionId, activeRun.runId, "assistant_message", { text: "after-rotation" })
+    notify()
+    await inFlight
+    assert.deepEqual(delivered, ["after-rotation"])
+  } finally {
+    await workspace.close()
+  }
+})
+
+test("failed reply delivery keeps the pending entry so recovery retries it", async () => {
+  const store = new MemoryStore()
+  await store.init()
+  const devConfig = loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_SESSION_SECRET: "a".repeat(32) })
+  const sessions = new SessionOrchestrator(
+    devConfig, store, {} as never, {} as never, { login: undefined } as never, {} as never,
+  )
+  const delivered: string[] = []
+  let failedOnce = false
+  const turns: WorkspaceSessions = {
+    createSession: sessions.createSession.bind(sessions),
+    watchEvents(sessionId, afterSeq, receive, onError) {
+      let closed = false
+      void store.listEvents(sessionId, afterSeq).then(events => {
+        if (closed) return
+        for (const event of events) receive(event)
+      }, onError)
+      return () => { closed = true }
+    },
+    async startTurn(params) {
+      const run = RunSchema.parse({
+        ...params, id: randomUUID(), status: "running", modelId: devConfig.defaultModel,
+        harnessId: "codex", writerEpoch: 1, startedAt: new Date().toISOString(),
+      })
+      await store.appendEvent(params.sessionId, run.id, "assistant_message", { text: "retried-answer" })
+      return { run, deduplicated: false }
+    },
+  }
+  const workspace = new SlackWorkspace(
+    store,
+    devConfig,
+    turns,
+    undefined,
+    async () => ({ workspaceId: "T1", botUserId: "U1", workspace: "Workspace", bot: "Moyai" }),
+    async () => ({ botToken: "oauth-bot-token" }),
+    undefined,
+    async (_botToken, _target, text) => {
+      if (!failedOnce && text === "retried-answer") {
+        failedOnce = true
+        throw new Error("slack 500")
+      }
+      delivered.push(text)
+    },
+  )
+  try {
+    await workspace.saveApp(null, appCreds)
+    await installOAuth(workspace)
+    const { installation } = (await workspace.current())!
+    await workspace.handleEvent(slackEvent("link"))
+    const code = delivered.pop()!.split("`")[1]
+    await workspace.messages.link(installation, code, { id: "user-dev", teamId: "team-default" }, false)
+
+    await workspace.handleEvent(slackEvent("retry me"))
+    assert.equal(delivered.length, 0)
+    // Recovery retries and delivers the pending reply once Slack recovers.
+    await workspace.messages.resumePending(installation, async (_target, text) => { delivered.push(text) }, new AbortController().signal)
+    await new Promise(resolve => setTimeout(resolve, 25))
+    assert.deepEqual(delivered, ["retried-answer"])
+  } finally {
+    await workspace.close()
+  }
+})
+
+test("switching teams creates a fresh session for an existing Slack conversation", async () => {
+  const store = new MemoryStore()
+  await store.init()
+  const config = loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_SESSION_SECRET: "a".repeat(32) })
+  const orchestrator = new SessionOrchestrator(
+    config, store, {} as never, {} as never, { login: undefined } as never, {} as never,
+  )
+  const first = await orchestrator.createSession({
+    userId: "user-1", teamId: "team-a", title: "Slack",
+    conversation: { key: "slack:conversation:inst:U2:user-1:D1" },
+  })
+  const same = await orchestrator.createSession({
+    userId: "user-1", teamId: "team-a", title: "Slack",
+    conversation: { key: "slack:conversation:inst:U2:user-1:D1" },
+  })
+  const switched = await orchestrator.createSession({
+    userId: "user-1", teamId: "team-b", title: "Slack",
+    conversation: { key: "slack:conversation:inst:U2:user-1:D1" },
+  })
+  assert.equal(same.id, first.id)
+  assert.notEqual(switched.id, first.id)
+  assert.equal(switched.teamId, "team-b")
+})

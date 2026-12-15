@@ -8,6 +8,7 @@ import {
   Plus,
   Moon,
   Plug,
+  Settings,
   Sun,
   Trash2,
 } from "lucide-react"
@@ -19,7 +20,7 @@ import type { GatewayAccount } from "./GatewaySignIn"
 import { currentAppearance, setAppearance } from "../appearance"
 import "./sidebar.css"
 
-export type NavTab = "sessions" | "bots" | "automations" | "integrations"
+export type NavTab = "sessions" | "bots" | "automations" | "integrations" | "admin"
 
 interface SidebarProps {
   account?: GatewayAccount
@@ -134,6 +135,7 @@ export function Sidebar({
               ["bots", "Bots", BotIcon],
               ["automations", "Automations", Clock],
               ["integrations", "Integrations", Plug],
+              ...(account?.role === "admin" ? [["admin", "Admin", Settings] as const] : []),
             ] as const
           ).map(([id, label, Icon]) => (
             <Button
@@ -152,7 +154,7 @@ export function Sidebar({
         </nav>
 
         <div className="sidebar-rail-footer">
-          {account && <Button variant="ghost" size="icon" aria-label="Sign out" title="Sign out" onClick={async () => {
+          {account?.canSignOut && <Button variant="ghost" size="icon" aria-label="Sign out" title="Sign out" onClick={async () => {
             try {
               await api.logout()
               location.replace("/?signin=signed_out")

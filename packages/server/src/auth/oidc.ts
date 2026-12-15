@@ -621,8 +621,8 @@ export class OidcLogin implements DelegatedGatewayLogin {
     return (await this.grant(ref.userId, ref.revision)).user
   }
 
-  async account(userId: string) {
-    const { user, revision } = await this.grant(userId)
+  async account(userId: string, expectedRevision?: string) {
+    const { user, revision } = await this.grant(userId, expectedRevision)
     return { user, revision }
   }
 

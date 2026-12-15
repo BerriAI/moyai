@@ -6,6 +6,7 @@ import { api, type TriggerStatus } from "../v2-api"
 import { ErrorNotice, ManagementDialog, PanelHeader, SearchField } from "./ManagementUI"
 import "./integrations.css"
 import { GitHubAccess } from "./GitHubAccess"
+import { SlackAccount } from "./SlackAccount"
 
 const MCP_DOCS = "https://docs.litellm.ai/docs/mcp"
 const SLACK_DOCS = "https://docs.slack.dev/apis/events-api/using-http-request-urls/"
@@ -30,7 +31,7 @@ function endpointHost(value?: string): string {
   }
 }
 
-function CopyValue({ value, label, multiline = false }: { value: string; label: string; multiline?: boolean }) {
+export function CopyValue({ value, label, multiline = false }: { value: string; label: string; multiline?: boolean }) {
   const [copied, setCopied] = React.useState(false)
   const [error, setError] = React.useState("")
   React.useEffect(() => {
@@ -61,8 +62,9 @@ function CopyValue({ value, label, multiline = false }: { value: string; label: 
   )
 }
 
-export function IntegrationsPanel({ onCreateAutomation }: { onCreateAutomation: (provider: IntegrationProvider) => void }) {
+export function IntegrationsPanel({ gatewaySignIn = false, onCreateAutomation }: { gatewaySignIn?: boolean; onCreateAutomation: (provider: IntegrationProvider) => void }) {
   const [mcps, setMcps] = React.useState<GatewayMcpServer[]>([])
+  const [slack, setSlack] = React.useState<Awaited<ReturnType<typeof api.slackBot>> | "error">()
   const [gatewayBaseUrl, setGatewayBaseUrl] = React.useState("")
   const [automations, setAutomations] = React.useState<Automation[]>([])
   const [triggerStatus, setTriggerStatus] = React.useState<TriggerStatus | null>(null)
@@ -82,15 +84,15 @@ export function IntegrationsPanel({ onCreateAutomation }: { onCreateAutomation: 
     const request = ++toolsRequest.current
     setToolsLoading(true)
     setToolsError("")
-    try {
-      const result = await api.listGatewayMcps()
-      if (request !== toolsRequest.current) return
-      setMcps(result.mcps)
-      setGatewayBaseUrl(result.gatewayBaseUrl)
-    } catch (error) {
-      if (request === toolsRequest.current) setToolsError(errorMessage(error))
-    } finally {
-      if (request === toolsRequest.current) setToolsLoading(false)
+    const [gateway, bot] = await Promise.allSettled([api.listGatewayMcps(), api.slackBot()])
+    if (request !== toolsRequest.current) return
+    setToolsLoading(false)
+    setSlack(bot.status === "fulfilled" ? bot.value : "error")
+    if (gateway.status === "fulfilled") {
+      setMcps(gateway.value.mcps)
+      setGatewayBaseUrl(gateway.value.gatewayBaseUrl)
+    } else {
+      setToolsError(errorMessage(gateway.reason))
     }
   }, [])
 
@@ -138,6 +140,9 @@ export function IntegrationsPanel({ onCreateAutomation }: { onCreateAutomation: 
         </PanelHeader>
 
         <GitHubAccess />
+        {category !== "triggers" && (slack === "error"
+          ? <ErrorNotice>Could not load the Slack workspace. Use Refresh to try again.</ErrorNotice>
+          : slack?.bot && slack.workspace && <SlackAccount key={`${slack.workspace}:${slack.bot}`} bot={slack.bot} workspace={slack.workspace} allowToolChoice={gatewaySignIn} />)}
 
         <div className="integration-toolbar">
           <div className="integration-filters" aria-label="Integration category">

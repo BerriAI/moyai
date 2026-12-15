@@ -46,7 +46,6 @@ npm run dev:web   # Vite dev server with /api proxy on http://127.0.0.1:5173
 
 For single-process development, `MOYAI_TEMPORAL_ENABLED=false npm run dev` runs turns in process and uses memory when `DATABASE_URL` is unset. In this mode a server restart can strand a turn.
 
-<<<<<<< HEAD
 ### Bot chats and automations
 
 Open **Bots → Chat** to resume your private conversation with a bot. Moyai keeps one chat per user and bot. The ACP harness owns the conversation and resumes its native session. Bot instructions apply on each turn.
@@ -152,6 +151,14 @@ Set `MOYAI_PUBLIC_URL` to Moyai's HTTPS origin, reachable from browsers and runn
 In Helm, set `auth.mode` to `litellm` and `gateway.apiBase` to the gateway URL. Use `publicUrl`, `auth.sessionSecretExistingSecret` (key `MOYAI_SESSION_SECRET`) and `database.existingSecret` for the deployment settings. Choose a `gateway.defaultModel` available to the teams running automations.
 
 Moyai uses authorization code with S256 PKCE and signs hosted requests with a per-login DPoP key. Runners receive a credential for the active run and selected model, valid for up to one hour. Each team has separate Moyai sessions and automations. Signing out ends the grant immediately in Moyai and requests revocation in LiteLLM. Sign in again after seven days or when LiteLLM rejects renewal. HTTP loopback callbacks are for local development and can receive LiteLLM's CLI bearer grant.
+
+## Slack workspace bot
+
+Use Moyai with PostgreSQL and a public HTTPS `MOYAI_PUBLIC_URL`. An admin can open **Admin → Workspace Integrations → Connect Slack** to create a prefilled Slack app or validate an existing app manifest for OAuth v2 and the signed HTTP Events API (in proxy mode, set `MOYAI_ADMIN_EMAILS` to a comma-separated list of admin email addresses).
+
+Save the app's **Client ID**, **Client Secret**, and **Signing Secret** in Moyai (which enables `POST /hooks/slack/events` to answer Slack's `url_verification` challenge), then click **Add to Slack** to install the bot via Slack OAuth v2. Moyai stores the encrypted credentials and bot token in PostgreSQL, automatically refreshes rotated OAuth tokens when `refresh_token` is issued, and verifies `X-Slack-Signature` on every incoming event. **Disconnect** removes the encrypted credentials and stops delivery.
+
+Send `link` in a DM to the bot, then paste the five-minute code into **Integrations → Link Slack**. Mentions and DMs run as your linked Moyai user and team. Mention the bot again in the same thread to continue. When LiteLLM sign-in is enabled, you can also opt in to personal Gateway MCP tools for DMs and review approvals in Moyai (link again after signing in with a new Gateway session). Send `unlink` in a DM to remove the link.
 
 ## Sign in with OIDC
 

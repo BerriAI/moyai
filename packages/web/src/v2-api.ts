@@ -11,6 +11,7 @@ import type {
   Run,
   Session,
   SessionEvent,
+  SlackStatus,
 } from "@moyai/shared"
 
 export type { GitHubRepository, GitHubStatus } from "@moyai/shared"
@@ -134,6 +135,16 @@ export const api = {
   runAutomation: (id: string) =>
     req<{ ok: boolean; sessionId: string | null }>(`/api/automations/${id}/run`, { method: "POST" }),
 
+  slackStatus: () => req<SlackStatus>("/api/admin/integrations/slack"),
+  saveSlackApp: (revision: string | null, credentials: { clientId: string; clientSecret: string; signingSecret: string }) =>
+    req<SlackStatus>("/api/admin/integrations/slack", { method: "PUT", body: JSON.stringify({ revision, ...credentials }) }),
+  startSlackOAuth: () =>
+    req<{ url: string }>("/api/admin/integrations/slack/oauth/start", { method: "POST" }),
+  disconnectSlack: (revision: string) =>
+    req<SlackStatus>("/api/admin/integrations/slack", { method: "DELETE", body: JSON.stringify({ revision }) }),
+  slackBot: () => req<{ bot: string | null; workspace: string | null }>("/api/integrations/slack"),
+  linkSlack: (code: string, allowTools: boolean) =>
+    req("/api/integrations/slack/link", { method: "POST", body: JSON.stringify({ code, allowTools }) }),
   listGatewayMcps: () => req<{ mcps: GatewayMcpServer[]; gatewayBaseUrl: string }>("/api/integrations/mcps"),
   triggerStatus: () => req<TriggerStatus>("/api/integrations/triggers/status"),
   listConnections: () => req<{ connections: Connection[] }>("/api/connections"),

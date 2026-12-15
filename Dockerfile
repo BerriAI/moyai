@@ -1,4 +1,5 @@
-FROM mirror.gcr.io/library/node:22-slim AS builder
+FROM mirror.gcr.io/library/node:22-slim AS node
+FROM node AS builder
 WORKDIR /app
 COPY package.json package-lock.json tsconfig.base.json tsconfig.json ./
 COPY packages/shared/package.json packages/shared/tsconfig.json ./packages/shared/

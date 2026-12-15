@@ -31,6 +31,8 @@ function parseJsonSetting(raw: string | undefined, setting: string): unknown {
   }
 }
 
+export const DEFAULT_SESSION_SECRET = "moyai-dev-session-secret"
+
 const ConfigSchema = z.object({
   port: z.coerce.number().int().default(8787),
   host: z.string().default("0.0.0.0"),
@@ -83,13 +85,14 @@ const ConfigSchema = z.object({
   // Proxy mode verifies a shared secret from the deployment's identity-aware access proxy.
   authMode: z.enum(["litellm", "proxy", "oidc", "local", "dev"]).default("dev"),
   authProxySecret: z.string().min(32).optional(),
+  adminEmails: z.array(z.string()).default([]),
   oidcIssuer: z.string().optional(),
   oidcClientId: z.string().optional(),
   oidcClientSecret: z.string().optional(),
   oidcScopes: z.string().default("openid profile email offline_access"),
   oidcTeamClaim: z.string().default("groups"),
   oidcAudience: z.string().optional(),
-  sessionSecret: z.string().default("moyai-dev-session-secret"),
+  sessionSecret: z.string().default(DEFAULT_SESSION_SECRET),
 
   // OpenTelemetry
   otelEndpoint: z.string().optional(),
@@ -165,6 +168,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     localCheckpointDir: env.MOYAI_LOCAL_CHECKPOINT_DIR,
     authMode: env.MOYAI_AUTH_MODE,
     authProxySecret: env.MOYAI_AUTH_PROXY_SECRET,
+    adminEmails: env.MOYAI_ADMIN_EMAILS
+      ? env.MOYAI_ADMIN_EMAILS.split(",").map(email => email.trim().toLowerCase()).filter(Boolean)
+      : undefined,
     oidcIssuer,
     oidcClientId,
     oidcClientSecret: env.MOYAI_OIDC_CLIENT_SECRET || undefined,

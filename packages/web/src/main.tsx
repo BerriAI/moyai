@@ -1,6 +1,6 @@
 import React from "react"
 import { createRoot } from "react-dom/client"
-import type { Approval, HarnessEntry, Session, SessionEvent } from "@moyai/shared"
+import { preferredHarness, type Approval, type HarnessEntry, type Session, type SessionEvent } from "@moyai/shared"
 import "@/theme.css"
 import "./style.css"
 import "./product-shell.css"
@@ -16,13 +16,21 @@ import {
 } from "./components/Panels"
 import { api, subscribeSessionEvents, type ModelItem } from "./v2-api"
 
+const WorkspaceIntegrations = React.lazy(() => import("./components/WorkspaceIntegrations"))
+
 initializeAppearance()
 
 function App({ account }: { account?: GatewayAccount }) {
   const [automationTrigger, setAutomationTrigger] = React.useState<"slack" | "webhook" | undefined>()
   const [collapsed, setCollapsed] = React.useState(false)
   const [mobileOpen, setMobileOpen] = React.useState(false)
-  const [activeTab, setActiveTab] = React.useState<NavTab>("sessions")
+  const [activeTab, setActiveTab] = React.useState<NavTab>(() => {
+    if (account?.role === "admin") {
+      const params = new URLSearchParams(window.location.search)
+      if (params.has("slack") || params.has("slack_error")) return "admin"
+    }
+    return "sessions"
+  })
   const [sessions, setSessions] = React.useState<Session[]>([])
   const [activeSessionId, setActiveSessionId] = React.useState<string | null>(null)
   const [activeSession, setActiveSession] = React.useState<Session | null>(null)
@@ -104,9 +112,7 @@ function App({ account }: { account?: GatewayAccount }) {
         const preferred = sorted[0]
         if (preferred) {
           setSelectedModel(preferred.id)
-          if (!/claude|fable|opus|sonnet/i.test(preferred.id)) {
-            setSelectedHarnessState("codex")
-          }
+          setSelectedHarnessState(preferredHarness(preferred.id))
         }
       }),
       refreshSessions(),
@@ -272,7 +278,12 @@ function App({ account }: { account?: GatewayAccount }) {
             }}
           />
         )}
-        {activeTab === "integrations" && <IntegrationsPanel onCreateAutomation={(provider) => { setAutomationTrigger(provider); setActiveTab("automations") }} />}
+        {activeTab === "integrations" && <IntegrationsPanel gatewaySignIn={Boolean(account?.gatewaySignIn)} onCreateAutomation={(provider) => { setAutomationTrigger(provider); setActiveTab("automations") }} />}
+        {activeTab === "admin" && account?.role === "admin" && (
+          <React.Suspense fallback={<p role="status">Loading workspace integrations…</p>}>
+            <WorkspaceIntegrations />
+          </React.Suspense>
+        )}
       </main>
     </div>
   )
