@@ -406,6 +406,10 @@ export class SlackWorkspace {
       signal: this.abort.signal,
       followUpOnly: isChannelReply,
       reportProgress: !direct,
+      isCurrentInstallation: async () => {
+        const current = await this.current()
+        return Boolean(current?.botToken && current.installation === settings.installation)
+      },
       reply: replyText => this.postMessage(settings.installation, target, replyText),
     }
     const response = await this.messages.handle(settings.installation, context, direct)

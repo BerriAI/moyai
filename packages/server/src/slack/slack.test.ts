@@ -9,7 +9,7 @@ import { MemoryStore } from "../db/store.js"
 import { GatewayLogin, SignInRequired } from "../gateway/login.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
 import { registerSlackRoutes } from "../routes/slack.js"
-import { SessionOrchestrator } from "../runtime/lifecycle.js"
+import { SessionBusy, SessionOrchestrator } from "../runtime/lifecycle.js"
 import { createSandboxProvider } from "../runtime/opensandbox.js"
 import { createCheckpointStorage } from "../runtime/storage.js"
 import { SecretBox, WorkspaceError, type PendingReply, type WorkspaceSessions } from "../workspace/messages.js"
@@ -64,7 +64,10 @@ async function installOAuth(workspace: SlackWorkspace, adminId = "admin-1") {
   return workspace.completeOAuth(adminId, "oauth-code", state, stateCookie)
 }
 
-async function setup(oauthToken: SlackOAuthToken = { botToken: "bot-oauth-token" }) {
+async function setup(
+  oauthToken: SlackOAuthToken = { botToken: "bot-oauth-token" },
+  beforeStartTurn?: (prompt: string) => Promise<void>,
+) {
   const store = new MemoryStore()
   const login = new GatewayLogin(config, store)
   const sessions = new SessionOrchestrator(
@@ -77,6 +80,7 @@ async function setup(oauthToken: SlackOAuthToken = { botToken: "bot-oauth-token"
     createSession: sessions.createSession.bind(sessions),
     watchEvents: sessions.watchEvents.bind(sessions),
     async startTurn(params) {
+      if (beforeStartTurn) await beforeStartTurn(params.prompt)
       if (params.operationKey) {
         const existing = runsByOp.get(`${params.sessionId}:${params.operationKey}`)
         if (existing) return { run: existing, deduplicated: true }
@@ -612,6 +616,57 @@ test("a different Slack replica waits for the starting mention before routing a 
   } finally {
     resumeStart()
     await Promise.all([workspace.close(), replica.close()])
+  }
+})
+
+test("a Slack follow-up that arrives during startup waits for the unfinished first turn", async t => {
+  let enteredStart!: () => void
+  let admit!: () => void
+  let sawClaim!: () => void
+  let sawBusy!: () => void
+  const starting = new Promise<void>(resolve => { enteredStart = resolve })
+  const admitted = new Promise<void>(resolve => { admit = resolve })
+  const waiting = new Promise<void>(resolve => { sawClaim = resolve })
+  const busy = new Promise<void>(resolve => { sawBusy = resolve })
+  let firstTurnUnfinished = true
+  const { store, send, link, starts, delivered, signIn, workspace } = await setup(undefined, async prompt => {
+    if (prompt === "start") {
+      enteredStart()
+      await admitted
+    }
+    if (prompt === "continue" && firstTurnUnfinished) {
+      sawBusy()
+      throw new SessionBusy()
+    }
+  })
+  try {
+    await signIn("first")
+    const code = (await send(slackEvent("link")))!.split("`")[1]
+    await link(code, false)
+    const readGrant = store.getGatewayGrant.bind(store)
+    t.mock.method(store, "getGatewayGrant", async (key: string) => {
+      const grant = await readGrant(key)
+      if (key.startsWith("slack:starting:") && grant) sawClaim()
+      return grant
+    })
+    const root = "1700.100"
+    const mention = workspace.handleEvent(slackEvent("start", "channel", "U2", { ts: root }))
+    await starting
+    const followUp = workspace.handleEvent(slackEvent("continue", "channel", "U2", {
+      type: "message", threadTs: root, ts: "1700.101",
+    }))
+    await waiting
+    admit()
+    await Promise.race([busy, followUp.then(() => assert.fail("The follow-up did not wait for turn admission"))])
+    assert.deepEqual(starts.map(turn => turn.prompt), ["start"])
+    firstTurnUnfinished = false
+    await Promise.all([mention, followUp])
+    assert.deepEqual(starts.map(turn => turn.prompt), ["start", "continue"])
+    assert.equal(starts[0].sessionId, starts[1].sessionId)
+    assert.deepEqual(delivered.slice(-2).map(({ target, text }) => [target.threadTs, text]), [[root, "answer"], [root, "answer"]])
+  } finally {
+    admit()
+    await workspace.close()
   }
 })
 

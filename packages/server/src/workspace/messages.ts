@@ -60,6 +60,7 @@ export interface WorkspaceContext {
   signal: AbortSignal
   followUpOnly?: boolean
   reportProgress?: boolean
+  isCurrentInstallation?(): Promise<boolean>
   reply(text: string): Promise<unknown>
 }
 
@@ -92,6 +93,7 @@ export interface PendingReply {
 const pendingReplyTtlMs = 2 * 60 * 60 * 1000
 const pendingClaimLeaseMs = 60_000
 const threadStartLeaseMs = 30_000
+const turnWaitMs = 60 * 60_000
 
 export class WorkspaceMessages {
   private readonly box: SecretBox
@@ -336,21 +338,38 @@ export class WorkspaceMessages {
       }
       if (await this.hasSeen(installation, message.id)) return
       if (existing && this.login && (await this.login.account(userId, revision)).user.teamId !== existing.teamId) return
-      const session = existing ?? await this.sessions.createSession({
+      let session = existing ?? await this.sessions.createSession({
         userId, teamId: teamId ?? undefined, title: `${this.channel.name} · ${prompt.slice(0, 48)}`, harnessId: preferredHarness(this.defaultModel),
         conversation: {
           key: conversationKey,
           loginRevision: revision,
         },
       })
-      if (signal.aborted) return
-      if (await this.store.findRunByOperationKey(session.id, message.id)) return
-      if (["archived", "checkpointing", "waiting_approval"].includes(session.status)) throw new SessionBusy()
-      const { run, deduplicated } = await this.sessions.startTurn({
-        userId, sessionId: session.id, teamId: session.teamId, prompt, operationKey: message.id,
-        interactive: Boolean(this.login && direct && link.allowTools === true), loginRevision: revision,
-      })
+      const deadline = Date.now() + turnWaitMs
+      let started: Awaited<ReturnType<WorkspaceSessions["startTurn"]>>
+      for (;;) {
+        if (signal.aborted) return
+        if (await this.store.findRunByOperationKey(session.id, message.id)) return
+        if (["archived", "checkpointing", "waiting_approval"].includes(session.status)) throw new SessionBusy()
+        try {
+          started = await this.sessions.startTurn({
+            userId, sessionId: session.id, teamId: session.teamId, prompt, operationKey: message.id,
+            interactive: Boolean(this.login && direct && link.allowTools === true), loginRevision: revision,
+          })
+          break
+        } catch (error) {
+          if (!context.followUpOnly || !(error instanceof SessionBusy) || Date.now() >= deadline) throw error
+          await delay(1000, undefined, { signal }).catch(() => {})
+          if (signal.aborted || await context.isCurrentInstallation?.() === false
+            || !await this.canDeliver(installation, sender.id, userId, revision)) return
+          const current = await this.store.getSession(session.id)
+          if (!current || current.userId !== userId || current.teamId !== teamId) return
+          if (this.login && (await this.login.account(userId, revision)).user.teamId !== current.teamId) return
+          session = current
+        }
+      }
       await release()
+      const { run, deduplicated } = started
       if (deduplicated) return
       await this.markSeen(installation, message.id).catch(() => {})
       const channel = typeof message.metadata.channel === "string"
@@ -414,7 +433,7 @@ export class WorkspaceMessages {
     runId: string,
     cursor: number,
   ) {
-    const signal = AbortSignal.any([context.signal, AbortSignal.timeout(60 * 60 * 1000)])
+    const signal = AbortSignal.any([context.signal, AbortSignal.timeout(turnWaitMs)])
     let finish: (text: string | undefined) => void
     let fail: (error: Error) => void
     const result = new Promise<string | undefined>((resolve, reject) => {
