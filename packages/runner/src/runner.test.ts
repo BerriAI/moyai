@@ -1,6 +1,6 @@
 import { describe, it } from "node:test"
 import assert from "node:assert/strict"
-import { mkdtemp, writeFile, readFile, rm, access } from "node:fs/promises"
+import { mkdir, mkdtemp, writeFile, readFile, rm, access } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { DEFAULT_HARNESSES } from "@moyai/shared"
@@ -74,11 +74,17 @@ describe("@moyai/runner", () => {
       await writeFile(join(srcDir, ".env"), "SECRET_VALUE=should_not_persist\n")
       await writeFile(join(srcDir, "private.key"), "not-persisted\n")
 
-      const bundle = await createWorkspaceBundle(srcDir)
+      await mkdir(join(srcDir, ".codex/.tmp"), { recursive: true })
+      await writeFile(join(srcDir, ".codex/.tmp/cache"), "rebuildable")
+      await writeFile(join(srcDir, ".codex/history"), "session")
+
+      const bundle = await createWorkspaceBundle(srcDir, [".codex"])
       await extractWorkspaceBundle(dstDir, bundle)
 
       const content = await readFile(join(dstDir, "index.ts"), "utf8")
       assert.equal(content, "export const ok = true\n")
+      assert.equal(await readFile(join(dstDir, ".codex/history"), "utf8"), "session")
+      await assert.rejects(() => access(join(dstDir, ".codex/.tmp")))
       await assert.rejects(() => access(join(dstDir, ".env")))
       await assert.rejects(() => access(join(dstDir, "private.key")))
     } finally {

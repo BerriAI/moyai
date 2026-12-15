@@ -14,9 +14,12 @@ import {
 } from "@moyai/shared"
 import { ActivityTracker, StaleWriterError } from "./activity.js"
 import { TurnStream } from "./turn-stream.js"
+import { computerEvents } from "./computer/events.js"
+import { registerComputer } from "./computer/routes.js"
 import { AcpBridge } from "./acp-bridge.js"
 import {
   initRunnerTelemetry,
+  redactRunnerError,
   redactRunnerText,
   registerRunnerHttpTelemetry,
   shutdownRunnerTelemetry,
@@ -48,6 +51,7 @@ export interface RunnerOptions {
   workspaceDir?: string
   port?: number
   host?: string
+  computer?: boolean
 }
 
 const SECRET_ENV_KEY_RE = /(?:TOKEN|KEY|SECRET|PASSWORD|CREDENTIAL|AUTH)/i
@@ -55,6 +59,7 @@ const SECRET_ENV_KEY_RE = /(?:TOKEN|KEY|SECRET|PASSWORD|CREDENTIAL|AUTH)/i
 function collectTurnSecrets(req: {
   gatewayApiKey?: string
   gatewayMcpToken?: string
+  computerKey?: string
   delegation?: { token?: string }
   hindsight?: { token?: string }
   env?: Record<string, string>
@@ -62,6 +67,7 @@ function collectTurnSecrets(req: {
   const secrets: string[] = []
   if (req.gatewayApiKey) secrets.push(req.gatewayApiKey)
   if (req.gatewayMcpToken) secrets.push(req.gatewayMcpToken)
+  if (req.computerKey) secrets.push(req.computerKey)
   if (req.delegation?.token) secrets.push(req.delegation.token)
   if (req.hindsight?.token) secrets.push(req.hindsight.token)
   if (req.env) {
@@ -88,6 +94,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   void app.register(fastifyRateLimit, { max: 300, timeWindow: "1 minute" })
   const activity = new ActivityTracker()
   const bridge = new AcpBridge()
+  const computer = (options.computer ?? process.env.MOYAI_COMPUTER_ENABLED === "true") ? registerComputer(app) : undefined
   let turn: TurnStream | undefined
   let restorePending = false
   const started = new Set<string>()
@@ -96,6 +103,9 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   app.setErrorHandler((err, _req, reply) => {
     if (err instanceof StaleWriterError) {
       return reply.status(409).send({ error: err.message, code: "STALE_WRITER" })
+    }
+    if ((err as { statusCode?: number }).statusCode === 409) {
+      return reply.status(409).send({ error: "The desktop is in use or has changed." })
     }
     const message = err instanceof Error ? err.message : String(err)
     return reply.status(500).send({ error: message })
@@ -107,10 +117,15 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   )
   const isRestorePending = () => restorePending || existsSync(restoreMarker)
 
-  const activityState = () => ({
-    ...activity.getActivity(),
-    ...(isRestorePending() ? { needsRestore: true } : {}),
-  })
+  const activityState = () => {
+    const state = activity.getActivity()
+    return {
+      ...state,
+      ...(isRestorePending() ? { needsRestore: true } : {}),
+      // A viewer keeps this sandbox alive without blocking the next chat turn.
+      ...(computer?.busy && state.canRelease ? { canRelease: false, canStartTurn: true, reason: "The desktop is in use" } : {}),
+    }
+  }
 
   app.get("/health", async () => ({
     status: "ok",
@@ -128,9 +143,11 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     if (resetting || (bind && owner && owner !== bind) || (release && owner !== release)) {
       throw new StaleWriterError("Workspace already reserved or ownership changed")
     }
+    if (!release && computer?.busy) throw new StaleWriterError("The desktop is in use")
     activity.reset()
     resetting = true
     try {
+      await computer?.reset()
       turn = undefined
       restorePending = false
       await rm(restoreMarker, { force: true })
@@ -174,6 +191,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
 
   app.post("/checkpoint", async (request, reply) => {
     const parsed = RunnerCheckpointRequestSchema.parse(request.body)
+    if (computer?.busy) throw new StaleWriterError("The desktop is in use")
     if (isRestorePending()) {
       throw new StaleWriterError("Workspace restore did not complete")
     }
@@ -316,7 +334,13 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
             )
           }
           controller.signal.throwIfAborted()
-          await bridge.runTurn(parsed, workspaceDir, controller.signal, emit)
+          const local = computer?.begin(parsed, controller.signal)
+          if (!local) return bridge.runTurn(parsed, workspaceDir, controller.signal, emit)
+          secrets.push(local.token)
+          await withRedactedSecrets([local.token], () =>
+            bridge.runTurn({ ...parsed, computer: local }, workspaceDir, controller.signal, computerEvents(emit))
+              .catch(error => { throw redactRunnerError(error) }),
+          )
         },
       ),
     )
@@ -326,7 +350,10 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           message: redactRunnerText(err instanceof Error ? err.message : String(err), secrets),
         }
       })
-      .finally(() => {
+      .finally(async () => {
+        await computer?.end().catch(() => {
+          stream.emit({ type: "status", message: "Could not finish the screen recording." }, secrets)
+        })
         activity.finishRun(parsed.runId)
         if (controller.signal.aborted) terminal = { type: "interrupted" }
         stream.emit(terminal ?? { type: "error", message: "Adapter exited without a result" }, secrets)
