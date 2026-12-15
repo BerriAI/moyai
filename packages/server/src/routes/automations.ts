@@ -7,6 +7,7 @@ import type { Store } from "../db/store.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { SignInRequired } from "../gateway/login.js"
 import { getRequestUser } from "../auth/auth.js"
+import { withSpan } from "../telemetry.js"
 
 const EditableAutomationSchema = AutomationSchema.pick({
   name: true, botId: true, triggerType: true, cronExpression: true, webhookProvider: true,
@@ -68,35 +69,47 @@ export class AutomationScheduler {
     if (active >= auto.maxConcurrency) return null
     this.running.set(auto.id, active + 1)
     try {
-      const bot = auto.botId ? await this.store.getBot(auto.botId) : null
-      if (auto.botId && (!bot || !bot.enabled)) {
-        throw new Error("The selected bot is unavailable. Edit this automation to choose another bot.")
-      }
-      const session = await this.orchestrator.createSession({
-        userId: auto.ownerId,
-        title: `[Auto] ${auto.name}`,
-        harnessId: bot?.harnessId ?? auto.harnessId,
-        blueprintId: bot?.blueprintId ?? auto.blueprintId,
-        ...(bot ? { modelId: bot.modelId } : {}),
-        botId: auto.botId,
-      })
-      const instructions = bot?.systemPrompt ? `${bot.systemPrompt}\n\n${auto.prompt}` : auto.prompt
-      const prompt = extraContext ? `${instructions}\n\nEvent:\n${extraContext}` : instructions
-      await this.orchestrator.startTurn({
-        sessionId: session.id,
-        prompt,
-        userId: auto.ownerId,
-      })
-      // A run may finish starting after the user edits, pauses, or deletes its schedule.
-      const current = await this.store.getAutomation(auto.id)
-      if (current) {
-        await this.store.upsertAutomation({
-          ...current,
-          lastRunAt: new Date().toISOString(),
-          updatedAt: new Date().toISOString(),
-        })
-      }
-      return session.id
+      return await withSpan(
+        "moyai.automation.trigger",
+        {
+          "moyai.automation_id": auto.id,
+          "moyai.automation.name": auto.name,
+          "moyai.automation.trigger_type": auto.triggerType,
+          "moyai.user_id": auto.ownerId,
+        },
+        async (span) => {
+          const bot = auto.botId ? await this.store.getBot(auto.botId) : null
+          if (auto.botId && (!bot || !bot.enabled)) {
+            throw new Error("The selected bot is unavailable. Edit this automation to choose another bot.")
+          }
+          const session = await this.orchestrator.createSession({
+            userId: auto.ownerId,
+            title: `[Auto] ${auto.name}`,
+            harnessId: bot?.harnessId ?? auto.harnessId,
+            blueprintId: bot?.blueprintId ?? auto.blueprintId,
+            ...(bot ? { modelId: bot.modelId } : {}),
+            botId: auto.botId,
+          })
+          span.setAttribute("moyai.session_id", session.id)
+          const instructions = bot?.systemPrompt ? `${bot.systemPrompt}\n\n${auto.prompt}` : auto.prompt
+          const prompt = extraContext ? `${instructions}\n\nEvent:\n${extraContext}` : instructions
+          await this.orchestrator.startTurn({
+            sessionId: session.id,
+            prompt,
+            userId: auto.ownerId,
+          })
+          // A run may finish starting after the user edits, pauses, or deletes its schedule.
+          const current = await this.store.getAutomation(auto.id)
+          if (current) {
+            await this.store.upsertAutomation({
+              ...current,
+              lastRunAt: new Date().toISOString(),
+              updatedAt: new Date().toISOString(),
+            })
+          }
+          return session.id
+        },
+      )
     } catch (error) {
       // A signed-out owner cannot run. Continue processing the other owners on this trigger.
       if (error instanceof SignInRequired) return null

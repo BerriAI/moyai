@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto"
 import { EventEmitter } from "node:events"
+import { context, isSpanContextValid, SpanKind } from "@opentelemetry/api"
 import {
   DEFAULT_BLUEPRINTS,
   DEFAULT_HARNESSES,
@@ -14,7 +15,7 @@ import {
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
-import { moyaiMetrics, withSpan } from "../telemetry.js"
+import { currentTracestate, injectTraceHeaders, moyaiMetrics, withSpan } from "../telemetry.js"
 import type { SandboxProvider } from "./opensandbox.js"
 import type { CheckpointStorage } from "./storage.js"
 import { GitHubAccess } from "../github.js"
@@ -95,35 +96,46 @@ export class SessionOrchestrator {
     linkedFromSessionId?: string | null
     botId?: string | null
   }): Promise<Session> {
-    const account = await this.gateway.login?.account(params.userId)
-    const harness = this.getHarness(params.harnessId ?? "claude-code")
-    const blueprint = this.getBlueprint(params.blueprintId ?? "portable-default")
-    const now = new Date().toISOString()
-    const session: Session = {
-      id: `sess-${randomUUID()}`,
-      title: params.title?.trim() || "New session",
-      userId: params.userId,
-      teamId: account ? account.user.teamId : params.teamId ?? null,
-      folderId: params.folderId ?? null,
-      parentSessionId: params.parentSessionId ?? null,
-      linkedFromSessionId: params.linkedFromSessionId ?? null,
-      botId: params.botId ?? null,
-      harnessId: harness.id,
-      blueprintId: blueprint.id,
-      modelId: params.modelId ?? this.config.defaultModel,
-      runtimeProfile: blueprint.runtimeProfile,
-      status: "idle",
-      nativeSessionId: null,
-      sandboxId: null,
-      sandboxEndpoint: null,
-      writerEpoch: 0,
-      latestCheckpointKey: null,
-      latestEventSeq: 0,
-      lastActiveAt: now,
-      createdAt: now,
-      updatedAt: now,
-    }
-    return this.store.createSession(session)
+    return withSpan(
+      "moyai.session.create",
+      {
+        "moyai.user_id": params.userId,
+        "moyai.harness_id": params.harnessId ?? "claude-code",
+        "moyai.blueprint_id": params.blueprintId ?? "portable-default",
+      },
+      async (span) => {
+        const account = await this.gateway.login?.account(params.userId)
+        const harness = this.getHarness(params.harnessId ?? "claude-code")
+        const blueprint = this.getBlueprint(params.blueprintId ?? "portable-default")
+        const now = new Date().toISOString()
+        const session: Session = {
+          id: `sess-${randomUUID()}`,
+          title: params.title?.trim() || "New session",
+          userId: params.userId,
+          teamId: account ? account.user.teamId : params.teamId ?? null,
+          folderId: params.folderId ?? null,
+          parentSessionId: params.parentSessionId ?? null,
+          linkedFromSessionId: params.linkedFromSessionId ?? null,
+          botId: params.botId ?? null,
+          harnessId: harness.id,
+          blueprintId: blueprint.id,
+          modelId: params.modelId ?? this.config.defaultModel,
+          runtimeProfile: blueprint.runtimeProfile,
+          status: "idle",
+          nativeSessionId: null,
+          sandboxId: null,
+          sandboxEndpoint: null,
+          writerEpoch: 0,
+          latestCheckpointKey: null,
+          latestEventSeq: 0,
+          lastActiveAt: now,
+          createdAt: now,
+          updatedAt: now,
+        }
+        span.setAttribute("moyai.session_id", session.id)
+        return this.store.createSession(session)
+      },
+    )
   }
 
   /**
@@ -174,8 +186,12 @@ export class SessionOrchestrator {
       userId: params.userId,
     })
 
-    // Fire-and-forget: execution is independent of client connection
-    void this.executeRun(session.id, run, params.userId, params.teamId ?? session.teamId, params.interactive === true)
+    // Fire-and-forget: execution is independent of client connection, while
+    // preserving the originating OTel trace context so the entire turn is one trace.
+    const parentContext = context.active()
+    void context.with(parentContext, () =>
+      this.executeRun(session.id, run, params.userId, params.teamId ?? session.teamId, params.interactive === true),
+    )
     return { run, deduplicated: false }
   }
 
@@ -186,23 +202,27 @@ export class SessionOrchestrator {
     teamId: string | null,
     interactive: boolean,
   ): Promise<void> {
-    await withSpan(
-      "moyai.session.run",
-      {
-        "moyai.session_id": sessionId,
-        "moyai.run_id": run.id,
-        "moyai.harness_id": run.harnessId,
-        "moyai.model_id": run.modelId,
-      },
-      async (span, traceparent) => {
-        const traceId = span.spanContext().traceId
-        await this.store.updateRun(run.id, { traceId, status: "running" })
-        const startedAt = Date.now()
-        let firstTokenRecorded = false
-        let repositoryToken = ""
-        const relayTokens: string[] = []
+    let repositoryToken = ""
+    const relayTokens: string[] = []
 
-        try {
+    try {
+      await withSpan(
+        "moyai.session.run",
+        {
+          "moyai.session_id": sessionId,
+          "moyai.run_id": run.id,
+          "moyai.user_id": userId,
+          "moyai.harness_id": run.harnessId,
+          "moyai.model_id": run.modelId,
+          "moyai.interactive": interactive,
+        },
+        async (span, traceparent) => {
+          const spanCtx = span.spanContext()
+          const traceId = isSpanContextValid(spanCtx) ? spanCtx.traceId : null
+          await this.store.updateRun(run.id, { traceId, status: "running" })
+          const startedAt = Date.now()
+          let firstTokenRecorded = false
+
           let session = await this.store.getSession(sessionId)
           if (!session) throw new Error(`Session ${sessionId} not found`)
 
@@ -256,14 +276,9 @@ export class SessionOrchestrator {
             })
           }
 
-          const attribution = this.gateway.buildAttributionHeaders({
-            userId,
-            teamId: this.gateway.login ? access.teamId : teamId,
-            sessionId,
-            runId: run.id,
-            harnessId: harness.id,
-            traceparent,
-          })
+          if (session.sandboxId) {
+            span.setAttribute("moyai.sandbox_id", session.sandboxId)
+          }
 
           const handoff = await this.buildHarnessHandoff(session, run)
           const repositories = await this.github.workspaceContext(session.userId)
@@ -279,107 +294,141 @@ export class SessionOrchestrator {
             }
           }
 
-          const res = await fetch(`${session.sandboxEndpoint}/turns`, {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({
-              sessionId,
-              runId: run.id,
-              writerEpoch: session.writerEpoch,
-              prompt: [repositories.promptPrefix, handoff.prompt].filter(Boolean).join("\n\n"),
-              history,
-              harness,
-              modelId: run.modelId,
-              nativeSessionId: session.nativeSessionId,
-              gatewayBaseUrl: access.gatewayBaseUrl,
-              gatewayApiKey: access.gatewayApiKey,
-              gatewayMcpToken: access.gatewayMcpToken,
-              attribution,
-              restoreUrl,
-              workspaceFiles: { ...handoff.workspaceFiles, ...repositories.workspaceFiles },
-              env: {
-                ...blueprint.env,
-                ...repositories.env,
-                ...(!this.gateway.login && this.config.anthropicApiKey
-                  ? { ANTHROPIC_API_KEY: this.config.anthropicApiKey }
-                  : {}),
-              },
-            }),
-          })
-
-          if (!res.ok || !res.body) {
-            throw new Error(`Runner error (${res.status}): ${await res.text().catch(() => "")}`)
-          }
-
-          const reader = res.body.getReader()
-          const decoder = new TextDecoder()
-          let buffer = ""
           let finalText = ""
 
-          while (true) {
-            const { value, done } = await reader.read()
-            if (done) break
-            buffer += decoder.decode(value, { stream: true })
-            const lines = buffer.split("\n")
-            buffer = lines.pop() ?? ""
-            for (const line of lines) {
-              if (!line.trim()) continue
-              // Redact accidental complete-token echoes before persisting events.
-              const ev = JSON.parse(redactTokens(line, repositoryToken, ...relayTokens)) as RunnerStreamEvent
-              if (ev.type === "native_session") {
-                await this.store.updateSession(sessionId, {
-                  nativeSessionId: ev.nativeSessionId,
-                })
-              } else if (ev.type === "delta") {
-                if (!firstTokenRecorded) {
-                  firstTokenRecorded = true
-                  moyaiMetrics.timeToFirstOutputMs.record(Date.now() - startedAt, {
-                    harness: harness.id,
-                    profile: session.runtimeProfile,
-                  })
-                }
-                finalText += ev.text
-                await this.emitEvent(sessionId, run.id, "assistant_delta", { text: ev.text })
-              } else if (ev.type === "tool_call") {
-                await this.emitEvent(sessionId, run.id, "tool_call", {
-                  callId: ev.callId,
-                  name: ev.name,
-                  input: ev.input,
-                })
-              } else if (ev.type === "tool_result") {
-                await this.emitEvent(sessionId, run.id, "tool_result", {
-                  callId: ev.callId,
-                  output: ev.output,
-                  isError: ev.isError,
-                })
-              } else if (ev.type === "approval_request") {
-                await this.store.createApproval({
-                  id: ev.approvalId,
+          await withSpan(
+            "moyai.sandbox.turn",
+            {
+              "moyai.session_id": sessionId,
+              "moyai.run_id": run.id,
+              "moyai.sandbox_id": session.sandboxId ?? "",
+              "moyai.harness_id": harness.id,
+              "moyai.model_id": run.modelId,
+            },
+            async (turnSpan, turnTraceparent) => {
+              const attribution = this.gateway.buildAttributionHeaders({
+                userId,
+                teamId: this.gateway.login ? access.teamId : teamId,
+                sessionId,
+                runId: run.id,
+                harnessId: harness.id,
+                traceparent: turnTraceparent || traceparent || undefined,
+                tracestate: currentTracestate(),
+              })
+
+              const res = await fetch(`${session.sandboxEndpoint}/turns`, {
+                method: "POST",
+                headers: injectTraceHeaders({ "content-type": "application/json" }),
+                body: JSON.stringify({
                   sessionId,
                   runId: run.id,
-                  toolName: ev.toolName,
-                  summary: ev.summary,
-                  input: ev.input,
-                  status: "pending",
-                  decidedBy: null,
-                  decidedAt: null,
-                  createdAt: new Date().toISOString(),
-                })
-                await this.emitEvent(sessionId, run.id, "approval_request", {
-                  approvalId: ev.approvalId,
-                  toolName: ev.toolName,
-                  summary: ev.summary,
-                  input: ev.input,
-                })
-              } else if (ev.type === "status") {
-                await this.emitEvent(sessionId, run.id, "status", { message: ev.message })
-              } else if (ev.type === "complete") {
-                finalText = ev.text || finalText
-              } else if (ev.type === "error") {
-                throw new Error(ev.message)
+                  writerEpoch: session.writerEpoch,
+                  prompt: [repositories.promptPrefix, handoff.prompt].filter(Boolean).join("\n\n"),
+                  history,
+                  harness,
+                  modelId: run.modelId,
+                  nativeSessionId: session.nativeSessionId,
+                  gatewayBaseUrl: access.gatewayBaseUrl,
+                  gatewayApiKey: access.gatewayApiKey,
+                  gatewayMcpToken: access.gatewayMcpToken,
+                  attribution,
+                  restoreUrl,
+                  workspaceFiles: { ...handoff.workspaceFiles, ...repositories.workspaceFiles },
+                  env: {
+                    ...blueprint.env,
+                    ...repositories.env,
+                    ...(!this.gateway.login && this.config.anthropicApiKey
+                      ? { ANTHROPIC_API_KEY: this.config.anthropicApiKey }
+                      : {}),
+                  },
+                }),
+              })
+
+              turnSpan.setAttribute("http.response.status_code", res.status)
+              if (!res.ok || !res.body) {
+                throw new Error(`Runner error (${res.status}): ${await res.text().catch(() => "")}`)
               }
-            }
-          }
+
+              const reader = res.body.getReader()
+              const decoder = new TextDecoder()
+              let buffer = ""
+
+              while (true) {
+                const { value, done } = await reader.read()
+                if (done) break
+                buffer += decoder.decode(value, { stream: true })
+                const lines = buffer.split("\n")
+                buffer = lines.pop() ?? ""
+                for (const line of lines) {
+                  if (!line.trim()) continue
+                  // Redact accidental complete-token echoes before persisting events.
+                  const ev = JSON.parse(redactTokens(line, repositoryToken, ...relayTokens)) as RunnerStreamEvent
+                  if (ev.type === "native_session") {
+                    span.addEvent("native_session", { "moyai.native_session_id": ev.nativeSessionId })
+                    await this.store.updateSession(sessionId, {
+                      nativeSessionId: ev.nativeSessionId,
+                    })
+                  } else if (ev.type === "delta") {
+                    if (!firstTokenRecorded) {
+                      firstTokenRecorded = true
+                      const ttfoMs = Date.now() - startedAt
+                      span.addEvent("first_token", { "moyai.time_to_first_output_ms": ttfoMs })
+                      moyaiMetrics.timeToFirstOutputMs.record(ttfoMs, {
+                        harness: harness.id,
+                        profile: session.runtimeProfile,
+                      })
+                    }
+                    finalText += ev.text
+                    await this.emitEvent(sessionId, run.id, "assistant_delta", { text: ev.text })
+                  } else if (ev.type === "tool_call") {
+                    span.addEvent("tool_call", { "moyai.tool.call_id": ev.callId, "moyai.tool.name": ev.name })
+                    await this.emitEvent(sessionId, run.id, "tool_call", {
+                      callId: ev.callId,
+                      name: ev.name,
+                      input: ev.input,
+                    })
+                  } else if (ev.type === "tool_result") {
+                    span.addEvent("tool_result", { "moyai.tool.call_id": ev.callId, "moyai.tool.is_error": ev.isError })
+                    await this.emitEvent(sessionId, run.id, "tool_result", {
+                      callId: ev.callId,
+                      output: ev.output,
+                      isError: ev.isError,
+                    })
+                  } else if (ev.type === "approval_request") {
+                    span.addEvent("approval_request", {
+                      "moyai.approval_id": ev.approvalId,
+                      "moyai.tool.name": ev.toolName,
+                    })
+                    await this.store.createApproval({
+                      id: ev.approvalId,
+                      sessionId,
+                      runId: run.id,
+                      toolName: ev.toolName,
+                      summary: ev.summary,
+                      input: ev.input,
+                      status: "pending",
+                      decidedBy: null,
+                      decidedAt: null,
+                      createdAt: new Date().toISOString(),
+                    })
+                    await this.emitEvent(sessionId, run.id, "approval_request", {
+                      approvalId: ev.approvalId,
+                      toolName: ev.toolName,
+                      summary: ev.summary,
+                      input: ev.input,
+                    })
+                  } else if (ev.type === "status") {
+                    await this.emitEvent(sessionId, run.id, "status", { message: ev.message })
+                  } else if (ev.type === "complete") {
+                    finalText = ev.text || finalText
+                  } else if (ev.type === "error") {
+                    throw new Error(ev.message)
+                  }
+                }
+              }
+            },
+            { kind: SpanKind.CLIENT },
+          )
 
           await this.emitEvent(sessionId, run.id, "assistant_message", { text: finalText })
           await this.store.updateRun(run.id, {
@@ -387,77 +436,89 @@ export class SessionOrchestrator {
             finishedAt: new Date().toISOString(),
           })
           await this.store.updateSession(sessionId, { status: "idle" })
-        } catch (err) {
-          const message = redactTokens(err instanceof Error ? err.message : String(err), repositoryToken, ...relayTokens)
-          moyaiMetrics.runFailures.add(1, { harness: run.harnessId })
-          await this.store.updateRun(run.id, {
-            status: "failed",
-            error: message,
-            finishedAt: new Date().toISOString(),
-          })
-          await this.store.updateSession(sessionId, { status: "failed" })
-          await this.emitEvent(sessionId, run.id, "error", { message })
-        }
-      },
-    )
+        },
+      )
+    } catch (err) {
+      const message = redactTokens(err instanceof Error ? err.message : String(err), repositoryToken, ...relayTokens)
+      moyaiMetrics.runFailures.add(1, { harness: run.harnessId })
+      await this.store.updateRun(run.id, {
+        status: "failed",
+        error: message,
+        finishedAt: new Date().toISOString(),
+      })
+      await this.store.updateSession(sessionId, { status: "failed" })
+      await this.emitEvent(sessionId, run.id, "error", { message })
+    }
   }
 
   async interruptSession(sessionId: string): Promise<boolean> {
-    const session = await this.store.getSession(sessionId)
-    if (!session?.sandboxEndpoint) return false
-    const runs = await this.store.listRuns(sessionId)
-    const active = runs.find((r) => r.status === "running" || r.status === "waiting_approval")
-    if (!active) return false
-    const res = await fetch(`${session.sandboxEndpoint}/turns/${active.id}/interrupt`, {
-      method: "POST",
-    })
-    if (res.ok) {
-      await this.store.updateRun(active.id, {
-        status: "interrupted",
-        finishedAt: new Date().toISOString(),
+    return withSpan("moyai.session.interrupt", { "moyai.session_id": sessionId }, async (span) => {
+      const session = await this.store.getSession(sessionId)
+      if (!session?.sandboxEndpoint) return false
+      const runs = await this.store.listRuns(sessionId)
+      const active = runs.find((r) => r.status === "running" || r.status === "waiting_approval")
+      if (!active) return false
+      span.setAttribute("moyai.run_id", active.id)
+      const res = await fetch(`${session.sandboxEndpoint}/turns/${active.id}/interrupt`, {
+        method: "POST",
+        headers: injectTraceHeaders(),
       })
-      await this.store.updateSession(sessionId, { status: "idle" })
-      await this.emitEvent(sessionId, active.id, "status", { message: "Run interrupted by user" })
-      return true
-    }
-    return false
+      if (res.ok) {
+        await this.store.updateRun(active.id, {
+          status: "interrupted",
+          finishedAt: new Date().toISOString(),
+        })
+        await this.store.updateSession(sessionId, { status: "idle" })
+        await this.emitEvent(sessionId, active.id, "status", { message: "Run interrupted by user" })
+        return true
+      }
+      return false
+    })
   }
 
   async decideApproval(approvalId: string, approved: boolean, userId: string, reason?: string) {
-    const approval = await this.store.getApproval(approvalId)
-    if (!approval) throw new Error(`Approval ${approvalId} not found`)
-    if (approval.status !== "pending") throw new Error("Approval already decided")
-    const session = await this.store.getSession(approval.sessionId)
-    if (!session?.sandboxEndpoint) throw new Error("Session sandbox is not active")
+    return withSpan(
+      "moyai.approval.decide",
+      { "moyai.approval_id": approvalId, "moyai.approval.approved": approved, "moyai.user_id": userId },
+      async (span) => {
+        const approval = await this.store.getApproval(approvalId)
+        if (!approval) throw new Error(`Approval ${approvalId} not found`)
+        if (approval.status !== "pending") throw new Error("Approval already decided")
+        span.setAttribute("moyai.session_id", approval.sessionId)
+        span.setAttribute("moyai.run_id", approval.runId)
+        const session = await this.store.getSession(approval.sessionId)
+        if (!session?.sandboxEndpoint) throw new Error("Session sandbox is not active")
 
-    const endpoint = new URL(session.sandboxEndpoint)
-    const approveUrl = new URL(`/approvals/${encodeURIComponent(approvalId)}/decide`, endpoint)
-    // ACP can call the relay as soon as it receives either decision, before
-    // the runner's HTTP response reaches us. Commit the transition first.
-    const updated = await this.store.changeApproval(approval, session, {
-      status: approved ? "approved" : "denied",
-      decidedBy: userId,
-      decidedAt: new Date().toISOString(),
-    })
-    if (!updated) throw new Error("Approval is no longer active")
-    try {
-      const res = await fetch(approveUrl, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ approvalId, approved, reason }),
-      })
-      if (!res.ok) throw new Error(`Runner rejected approval decision (${res.status})`)
-    } catch (error) {
-      await this.store.changeApproval(updated, session, { status: "pending", decidedBy: null, decidedAt: null })
-      throw error
-    }
-    await this.emitEvent(session.id, approval.runId, "approval_decision", {
-      approvalId,
-      approved,
-      decidedBy: userId,
-      reason,
-    })
-    return updated
+        const endpoint = new URL(session.sandboxEndpoint)
+        const approveUrl = new URL(`/approvals/${encodeURIComponent(approvalId)}/decide`, endpoint)
+        // ACP can call the relay as soon as it receives either decision, before
+        // the runner's HTTP response reaches us. Commit the transition first.
+        const updated = await this.store.changeApproval(approval, session, {
+          status: approved ? "approved" : "denied",
+          decidedBy: userId,
+          decidedAt: new Date().toISOString(),
+        })
+        if (!updated) throw new Error("Approval is no longer active")
+        try {
+          const res = await fetch(approveUrl, {
+            method: "POST",
+            headers: injectTraceHeaders({ "content-type": "application/json" }),
+            body: JSON.stringify({ approvalId, approved, reason }),
+          })
+          if (!res.ok) throw new Error(`Runner rejected approval decision (${res.status})`)
+        } catch (error) {
+          await this.store.changeApproval(updated, session, { status: "pending", decidedBy: null, decidedAt: null })
+          throw error
+        }
+        await this.emitEvent(session.id, approval.runId, "approval_decision", {
+          approvalId,
+          approved,
+          decidedBy: userId,
+          reason,
+        })
+        return updated
+      },
+    )
   }
 
   /**
@@ -485,7 +546,7 @@ export class SessionOrchestrator {
       try {
         const res = await fetch(`${session.sandboxEndpoint}/checkpoint`, {
           method: "POST",
-          headers: { "content-type": "application/json" },
+          headers: injectTraceHeaders({ "content-type": "application/json" }),
           body: JSON.stringify({
             sessionId: session.id,
             writerEpoch: session.writerEpoch,
@@ -533,66 +594,77 @@ export class SessionOrchestrator {
     blueprintId?: string
     userId: string
   }): Promise<Session> {
-    const source = await this.store.getSession(params.sessionId)
-    if (!source) throw new Error(`Session ${params.sessionId} not found`)
+    return withSpan(
+      "moyai.session.switch_harness",
+      {
+        "moyai.session_id": params.sessionId,
+        "moyai.target_harness_id": params.harnessId,
+        "moyai.user_id": params.userId,
+      },
+      async (span) => {
+        const source = await this.store.getSession(params.sessionId)
+        if (!source) throw new Error(`Session ${params.sessionId} not found`)
 
-    // Checkpoint source workspace if active so linked session inherits files
-    let checkpointKey = source.latestCheckpointKey
-    if (source.sandboxId && source.sandboxEndpoint && source.status === "idle") {
-      try {
-        const result = await this.checkpointAndRelease(source.id)
-        checkpointKey = result.checkpointKey
-      } catch {
-        // continue with previous checkpoint if active
-      }
-    }
+        // Checkpoint source workspace if active so linked session inherits files
+        let checkpointKey = source.latestCheckpointKey
+        if (source.sandboxId && source.sandboxEndpoint && source.status === "idle") {
+          try {
+            const result = await this.checkpointAndRelease(source.id)
+            checkpointKey = result.checkpointKey
+          } catch {
+            // continue with previous checkpoint if active
+          }
+        }
 
-    const linked = await this.createSession({
-      userId: params.userId,
-      teamId: source.teamId,
-      title: `${source.title} (${params.harnessId})`,
-      harnessId: params.harnessId,
-      blueprintId: params.blueprintId ?? source.blueprintId,
-      modelId: params.modelId ?? source.modelId,
-      folderId: source.folderId,
-      linkedFromSessionId: source.id,
-    })
+        const linked = await this.createSession({
+          userId: params.userId,
+          teamId: source.teamId,
+          title: `${source.title} (${params.harnessId})`,
+          harnessId: params.harnessId,
+          blueprintId: params.blueprintId ?? source.blueprintId,
+          modelId: params.modelId ?? source.modelId,
+          folderId: source.folderId,
+          linkedFromSessionId: source.id,
+        })
+        span.setAttribute("moyai.linked_session_id", linked.id)
 
-    if (checkpointKey) {
-      await this.store.updateSession(linked.id, { latestCheckpointKey: checkpointKey })
-    }
+        if (checkpointKey) {
+          await this.store.updateSession(linked.id, { latestCheckpointKey: checkpointKey })
+        }
 
-    const sourceHarnessName = this.harnesses.get(source.harnessId)?.name ?? source.harnessId
-    const targetHarnessName = this.harnesses.get(params.harnessId)?.name ?? params.harnessId
-    const priorEvents = await this.store.listEvents(source.id)
-    for (const ev of priorEvents) {
-      if (
-        ev.kind === "user_message" ||
-        ev.kind === "assistant_message" ||
-        ev.kind === "tool_call" ||
-        ev.kind === "tool_result" ||
-        ev.kind === "error"
-      ) {
-        const payload =
-          ev.kind === "assistant_message"
-            ? {
-                ...ev.payload,
-                harnessId: ev.payload.harnessId ?? source.harnessId,
-                harnessName: ev.payload.harnessName ?? sourceHarnessName,
-              }
-            : ev.payload
-        await this.emitEvent(linked.id, null, ev.kind, payload)
-      }
-    }
-    await this.emitEvent(linked.id, null, "status", {
-      message: `Switched agent from ${sourceHarnessName} to ${targetHarnessName}`,
-    })
+        const sourceHarnessName = this.harnesses.get(source.harnessId)?.name ?? source.harnessId
+        const targetHarnessName = this.harnesses.get(params.harnessId)?.name ?? params.harnessId
+        const priorEvents = await this.store.listEvents(source.id)
+        for (const ev of priorEvents) {
+          if (
+            ev.kind === "user_message" ||
+            ev.kind === "assistant_message" ||
+            ev.kind === "tool_call" ||
+            ev.kind === "tool_result" ||
+            ev.kind === "error"
+          ) {
+            const payload =
+              ev.kind === "assistant_message"
+                ? {
+                    ...ev.payload,
+                    harnessId: ev.payload.harnessId ?? source.harnessId,
+                    harnessName: ev.payload.harnessName ?? sourceHarnessName,
+                  }
+                : ev.payload
+            await this.emitEvent(linked.id, null, ev.kind, payload)
+          }
+        }
+        await this.emitEvent(linked.id, null, "status", {
+          message: `Switched agent from ${sourceHarnessName} to ${targetHarnessName}`,
+        })
 
-    await this.emitEvent(source.id, null, "harness_switched", {
-      linkedSessionId: linked.id,
-      targetHarnessId: params.harnessId,
-    })
-    return (await this.store.getSession(linked.id))!
+        await this.emitEvent(source.id, null, "harness_switched", {
+          linkedSessionId: linked.id,
+          targetHarnessId: params.harnessId,
+        })
+        return (await this.store.getSession(linked.id))!
+      },
+    )
   }
 
   /**

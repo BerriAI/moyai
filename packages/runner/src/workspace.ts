@@ -4,6 +4,7 @@ import { mkdir, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { randomUUID } from "node:crypto"
+import { injectRunnerTraceHeaders } from "./telemetry.js"
 
 const execFileAsync = promisify(execFile)
 
@@ -99,7 +100,7 @@ export async function uploadBundle(url: string, data: Buffer): Promise<void> {
   const res = await fetch(parsed, {
     method: "PUT",
     redirect: "error",
-    headers: { "content-type": "application/gzip" },
+    headers: injectRunnerTraceHeaders({ "content-type": "application/gzip" }),
     body: new Uint8Array(data),
   })
   if (!res.ok) {
@@ -112,7 +113,10 @@ export async function downloadBundle(url: string): Promise<Buffer> {
   if (parsed.protocol === "file:") {
     return await readFile(parsed.pathname)
   }
-  const res = await fetch(parsed, { redirect: "error" })
+  const res = await fetch(parsed, {
+    redirect: "error",
+    headers: injectRunnerTraceHeaders(),
+  })
   if (!res.ok) {
     throw new Error(`Checkpoint download failed (${res.status}): ${await res.text()}`)
   }

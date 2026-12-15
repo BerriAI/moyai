@@ -8,6 +8,7 @@ export const AttributionHeadersSchema = z.object({
   "x-moyai-run-id": z.string(),
   "x-moyai-harness-id": z.string(),
   traceparent: z.string().optional(),
+  tracestate: z.string().optional(),
 })
 export type AttributionHeaders = z.infer<typeof AttributionHeadersSchema>
 

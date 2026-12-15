@@ -1,0 +1,196 @@
+import assert from "node:assert/strict"
+import { mkdtemp, rm } from "node:fs/promises"
+import { createServer } from "node:http"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { describe, it, before, after, beforeEach } from "node:test"
+import { trace } from "@opentelemetry/api"
+import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
+import { createRunnerApp } from "./index.js"
+
+describe("@moyai/runner OTel trace propagation", () => {
+  const exporter = new InMemorySpanExporter()
+  const provider = new NodeTracerProvider({
+    spanProcessors: [new SimpleSpanProcessor(exporter)],
+  })
+
+  before(() => {
+    provider.register()
+  })
+
+  after(async () => {
+    await provider.shutdown()
+    trace.disable()
+  })
+
+  beforeEach(() => {
+    exporter.reset()
+  })
+
+  it("propagates W3C traceparent and tracestate from HTTP /turns through runner spans to LiteLLM", async () => {
+    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-runner-otel-"))
+    const receivedHeaders: Array<Record<string, string | string[] | undefined>> = []
+
+    const fakeGateway = createServer((req, res) => {
+      receivedHeaders.push({ ...req.headers })
+      res.writeHead(200, { "content-type": "text/event-stream" })
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "hello trace" } }] })}\n\n`)
+      res.write("data: [DONE]\n\n")
+      res.end()
+    })
+    await new Promise<void>((resolve) => fakeGateway.listen(0, "127.0.0.1", resolve))
+    const gwAddr = fakeGateway.address()
+    const gatewayPort = typeof gwAddr === "object" && gwAddr ? gwAddr.port : 0
+
+    const runner = createRunnerApp({ workspaceDir })
+    const runnerUrl = await runner.listen({ host: "127.0.0.1", port: 0 })
+
+    const incomingTraceId = "4bf92f3577b34da6a3ce929d0e0e4736"
+    const incomingParentId = "00f067aa0ba902b7"
+    const incomingTraceparent = `00-${incomingTraceId}-${incomingParentId}-01`
+
+    try {
+      const res = await fetch(`${runnerUrl}/turns`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          traceparent: incomingTraceparent,
+          tracestate: "moyai=runner-test",
+        },
+        body: JSON.stringify({
+          sessionId: "sess-otel-1",
+          runId: "run-otel-1",
+          writerEpoch: 1,
+          prompt: "say hi",
+          history: [],
+          harness: {
+            id: "direct-test",
+            slug: "direct-test",
+            name: "Direct Test",
+            version: "1.0.0",
+            adapterType: "native",
+            command: "false",
+            args: [],
+            nativeStatePaths: [],
+            capabilities: {},
+          },
+          modelId: "gpt-4o",
+          gatewayBaseUrl: `http://127.0.0.1:${gatewayPort}`,
+          gatewayApiKey: "test-local-key",
+          attribution: {
+            "x-moyai-user-id": "user-1",
+            "x-moyai-session-id": "sess-otel-1",
+            "x-moyai-run-id": "run-otel-1",
+            "x-moyai-harness-id": "direct-test",
+            traceparent: incomingTraceparent,
+            tracestate: "moyai=runner-test",
+          },
+        }),
+      })
+      assert.equal(res.status, 200)
+      const body = await res.text()
+      assert.match(body, /hello trace/)
+
+      const spans = exporter.getFinishedSpans()
+      const httpSpan = spans.find((s) => s.name === "POST /turns")
+      const turnSpan = spans.find((s) => s.name === "moyai.runner.turn")
+      const gwSpan = spans.find((s) => s.name === "moyai.runner.gateway_direct")
+
+      assert.ok(httpSpan, "expected POST /turns span")
+      assert.ok(turnSpan, "expected moyai.runner.turn span")
+      assert.ok(gwSpan, "expected moyai.runner.gateway_direct span")
+
+      assert.equal(httpSpan.spanContext().traceId, incomingTraceId)
+      assert.equal(httpSpan.parentSpanId, incomingParentId)
+      assert.equal(turnSpan.spanContext().traceId, incomingTraceId)
+      assert.equal(turnSpan.parentSpanId, httpSpan.spanContext().spanId)
+      assert.equal(gwSpan.spanContext().traceId, incomingTraceId)
+      assert.equal(gwSpan.parentSpanId, turnSpan.spanContext().spanId)
+
+      assert.equal(receivedHeaders.length, 1)
+      const upstreamTraceparent = String(receivedHeaders[0].traceparent ?? "")
+      assert.equal(
+        upstreamTraceparent,
+        `00-${incomingTraceId}-${gwSpan.spanContext().spanId}-01`,
+      )
+      assert.equal(receivedHeaders[0].tracestate, "moyai=runner-test")
+    } finally {
+      await runner.close()
+      await new Promise<void>((resolve) => fakeGateway.close(() => resolve()))
+      await rm(workspaceDir, { recursive: true, force: true })
+    }
+  })
+
+  it("falls back to attribution.traceparent when HTTP traceparent header is absent", async () => {
+    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-runner-otel-fallback-"))
+    const receivedHeaders: Array<Record<string, string | string[] | undefined>> = []
+
+    const fakeGateway = createServer((req, res) => {
+      receivedHeaders.push({ ...req.headers })
+      res.writeHead(200, { "content-type": "text/event-stream" })
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "fallback ok" } }] })}\n\n`)
+      res.write("data: [DONE]\n\n")
+      res.end()
+    })
+    await new Promise<void>((resolve) => fakeGateway.listen(0, "127.0.0.1", resolve))
+    const gwAddr = fakeGateway.address()
+    const gatewayPort = typeof gwAddr === "object" && gwAddr ? gwAddr.port : 0
+
+    const runner = createRunnerApp({ workspaceDir })
+    const runnerUrl = await runner.listen({ host: "127.0.0.1", port: 0 })
+
+    const fallbackTraceId = "11112222333344445555666677778888"
+    const fallbackParentId = "aabbccddeeff0011"
+    const fallbackTraceparent = `00-${fallbackTraceId}-${fallbackParentId}-01`
+
+    try {
+      const res = await fetch(`${runnerUrl}/turns`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          sessionId: "sess-otel-2",
+          runId: "run-otel-2",
+          writerEpoch: 1,
+          prompt: "say hi",
+          history: [],
+          harness: {
+            id: "direct-test",
+            slug: "direct-test",
+            name: "Direct Test",
+            version: "1.0.0",
+            adapterType: "native",
+            command: "false",
+            args: [],
+            nativeStatePaths: [],
+            capabilities: {},
+          },
+          modelId: "gpt-4o",
+          gatewayBaseUrl: `http://127.0.0.1:${gatewayPort}`,
+          gatewayApiKey: "test-local-key",
+          attribution: {
+            "x-moyai-user-id": "user-1",
+            "x-moyai-session-id": "sess-otel-2",
+            "x-moyai-run-id": "run-otel-2",
+            "x-moyai-harness-id": "direct-test",
+            traceparent: fallbackTraceparent,
+          },
+        }),
+      })
+      assert.equal(res.status, 200)
+      await res.text()
+
+      const spans = exporter.getFinishedSpans()
+      const turnSpan = spans.find((s) => s.name === "moyai.runner.turn")
+      const gwSpan = spans.find((s) => s.name === "moyai.runner.gateway_direct")
+      assert.ok(turnSpan)
+      assert.ok(gwSpan)
+      assert.equal(turnSpan.spanContext().traceId, fallbackTraceId)
+      assert.equal(gwSpan.spanContext().traceId, fallbackTraceId)
+      assert.match(String(receivedHeaders[0]?.traceparent ?? ""), new RegExp(`^00-${fallbackTraceId}-`))
+    } finally {
+      await runner.close()
+      await new Promise<void>((resolve) => fakeGateway.close(() => resolve()))
+      await rm(workspaceDir, { recursive: true, force: true })
+    }
+  })
+})

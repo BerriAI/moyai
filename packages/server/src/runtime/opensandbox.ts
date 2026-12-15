@@ -5,9 +5,10 @@ import {
   Sandbox,
   SandboxPool,
 } from "@alibaba-group/opensandbox"
+import { SpanKind } from "@opentelemetry/api"
 import type { Blueprint, RunnerActivity, RuntimeProfile } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
-import { moyaiMetrics } from "../telemetry.js"
+import { injectTraceHeaders, moyaiMetrics, withSpan } from "../telemetry.js"
 
 export interface AllocatedSandbox {
   sandboxId: string
@@ -87,6 +88,12 @@ export class OpenSandboxProvider implements SandboxProvider {
         },
         env: {
           PORT: String(this.config.sandboxRunnerPort),
+          ...(this.config.otelEndpoint
+            ? {
+                OTEL_EXPORTER_OTLP_ENDPOINT: this.config.otelEndpoint,
+                OTEL_SERVICE_NAME: "moyai-runner",
+              }
+            : {}),
           ...blueprint.env,
         },
       },
@@ -97,45 +104,67 @@ export class OpenSandboxProvider implements SandboxProvider {
   }
 
   async allocate(sessionId: string, blueprint: Blueprint): Promise<AllocatedSandbox> {
-    const pool = await this.getOrStartPool(blueprint)
-    const sandbox = await pool.acquire({
-      sandboxTimeoutSeconds: blueprint.idleTimeoutSeconds,
-      policy: AcquirePolicy.RETRY_NEXT_IDLE_THEN_CREATE,
-    })
-    this.activeSandboxes.set(sandbox.id, sandbox)
+    return withSpan(
+      "moyai.sandbox.allocate",
+      {
+        "moyai.session_id": sessionId,
+        "moyai.blueprint_id": blueprint.id,
+        "moyai.runtime_profile": blueprint.runtimeProfile,
+        "moyai.sandbox.provider": "opensandbox",
+      },
+      async (span) => {
+        const pool = await this.getOrStartPool(blueprint)
+        const sandbox = await pool.acquire({
+          sandboxTimeoutSeconds: blueprint.idleTimeoutSeconds,
+          policy: AcquirePolicy.RETRY_NEXT_IDLE_THEN_CREATE,
+        })
+        this.activeSandboxes.set(sandbox.id, sandbox)
 
-    const ep = await sandbox.getEndpoint(this.config.sandboxRunnerPort)
-    const endpoint = ep.endpoint.startsWith("http")
-      ? ep.endpoint
-      : `${this.config.openSandboxProtocol}://${ep.endpoint}`
+        const ep = await sandbox.getEndpoint(this.config.sandboxRunnerPort)
+        const endpoint = ep.endpoint.startsWith("http")
+          ? ep.endpoint
+          : `${this.config.openSandboxProtocol}://${ep.endpoint}`
 
-    await this.waitForRunnerReady(endpoint)
+        await this.waitForRunnerReady(endpoint)
 
-    const fromWarmPool = true
-    moyaiMetrics.warmPoolHits.add(1, { blueprint: blueprint.id, profile: blueprint.runtimeProfile })
+        const fromWarmPool = true
+        span.setAttribute("moyai.sandbox_id", sandbox.id)
+        span.setAttribute("moyai.sandbox.from_warm_pool", fromWarmPool)
+        moyaiMetrics.warmPoolHits.add(1, { blueprint: blueprint.id, profile: blueprint.runtimeProfile })
 
-    return {
-      sandboxId: sandbox.id,
-      endpoint,
-      fromWarmPool,
-      profile: blueprint.runtimeProfile,
-    }
+        return {
+          sandboxId: sandbox.id,
+          endpoint,
+          fromWarmPool,
+          profile: blueprint.runtimeProfile,
+        }
+      },
+    )
   }
 
   async release(sandboxId: string): Promise<void> {
-    const sandbox = this.activeSandboxes.get(sandboxId)
-    if (!sandbox) return
-    this.activeSandboxes.delete(sandboxId)
-    try {
-      await sandbox.kill()
-      await sandbox.close()
-    } catch {
-      // best-effort teardown
-    }
+    return withSpan(
+      "moyai.sandbox.release",
+      { "moyai.sandbox_id": sandboxId, "moyai.sandbox.provider": "opensandbox" },
+      async () => {
+        const sandbox = this.activeSandboxes.get(sandboxId)
+        if (!sandbox) return
+        this.activeSandboxes.delete(sandboxId)
+        try {
+          await sandbox.kill()
+          await sandbox.close()
+        } catch {
+          // best-effort teardown
+        }
+      },
+    )
   }
 
   async checkActivity(endpoint: string): Promise<RunnerActivity> {
-    const res = await fetch(`${endpoint}/activity`, { signal: AbortSignal.timeout(3000) })
+    const res = await fetch(`${endpoint}/activity`, {
+      headers: injectTraceHeaders(),
+      signal: AbortSignal.timeout(3000),
+    })
     if (!res.ok) throw new Error(`Activity probe failed (${res.status})`)
     return (await res.json()) as RunnerActivity
   }
@@ -183,48 +212,78 @@ export class WarmEndpointPoolProvider implements SandboxProvider {
   }
 
   async allocate(sessionId: string, blueprint: Blueprint): Promise<AllocatedSandbox> {
-    const free = this.allEndpoints.find((ep) => !this.endpointToSandbox.has(ep))
-    const endpoint = free ?? this.allEndpoints[0]
-    if (!endpoint) {
-      moyaiMetrics.warmPoolMisses.add(1, { blueprint: blueprint.id, profile: this.profile })
-      throw new Error(
-        "No warm sandbox endpoints configured. Set OPENSANDBOX_DOMAIN or MOYAI_SANDBOX_ENDPOINTS.",
-      )
-    }
-    // Ensure recycled or post-restart warm runner pods start unbound and clean
-    if (free) {
-      await fetch(`${endpoint}/reset`, {
-        method: "POST",
-        signal: AbortSignal.timeout(5000),
-      }).catch(() => {})
-    }
-    const sandboxId = `sbx-${sessionId.slice(0, 8)}-${Date.now().toString(36)}`
-    this.bound.set(sandboxId, endpoint)
-    this.endpointToSandbox.set(endpoint, sandboxId)
-    moyaiMetrics.warmPoolHits.add(1, { blueprint: blueprint.id, profile: this.profile })
-    return {
-      sandboxId,
-      endpoint,
-      fromWarmPool: Boolean(free),
-      profile: this.profile,
-    }
+    return withSpan(
+      "moyai.sandbox.allocate",
+      {
+        "moyai.session_id": sessionId,
+        "moyai.blueprint_id": blueprint.id,
+        "moyai.runtime_profile": this.profile,
+        "moyai.sandbox.provider": "warm-endpoints",
+      },
+      async (span) => {
+        const free = this.allEndpoints.find((ep) => !this.endpointToSandbox.has(ep))
+        const endpoint = free ?? this.allEndpoints[0]
+        if (!endpoint) {
+          moyaiMetrics.warmPoolMisses.add(1, { blueprint: blueprint.id, profile: this.profile })
+          throw new Error(
+            "No warm sandbox endpoints configured. Set OPENSANDBOX_DOMAIN or MOYAI_SANDBOX_ENDPOINTS.",
+          )
+        }
+        // Ensure recycled or post-restart warm runner pods start unbound and clean
+        if (free) {
+          await withSpan(
+            "moyai.sandbox.reset",
+            { "moyai.session_id": sessionId },
+            () =>
+              fetch(`${endpoint}/reset`, {
+                method: "POST",
+                headers: injectTraceHeaders(),
+                signal: AbortSignal.timeout(5000),
+              }).catch(() => {}),
+            { kind: SpanKind.CLIENT },
+          )
+        }
+        const sandboxId = `sbx-${sessionId.slice(0, 8)}-${Date.now().toString(36)}`
+        this.bound.set(sandboxId, endpoint)
+        this.endpointToSandbox.set(endpoint, sandboxId)
+        span.setAttribute("moyai.sandbox_id", sandboxId)
+        span.setAttribute("moyai.sandbox.from_warm_pool", Boolean(free))
+        moyaiMetrics.warmPoolHits.add(1, { blueprint: blueprint.id, profile: this.profile })
+        return {
+          sandboxId,
+          endpoint,
+          fromWarmPool: Boolean(free),
+          profile: this.profile,
+        }
+      },
+    )
   }
 
   async release(sandboxId: string): Promise<void> {
-    const endpoint = this.bound.get(sandboxId)
-    if (!endpoint) return
-    await fetch(`${endpoint}/reset`, {
-      method: "POST",
-      signal: AbortSignal.timeout(5000),
-    }).catch(() => {})
-    this.bound.delete(sandboxId)
-    if (this.endpointToSandbox.get(endpoint) === sandboxId) {
-      this.endpointToSandbox.delete(endpoint)
-    }
+    return withSpan(
+      "moyai.sandbox.release",
+      { "moyai.sandbox_id": sandboxId, "moyai.sandbox.provider": "warm-endpoints" },
+      async () => {
+        const endpoint = this.bound.get(sandboxId)
+        if (!endpoint) return
+        await fetch(`${endpoint}/reset`, {
+          method: "POST",
+          headers: injectTraceHeaders(),
+          signal: AbortSignal.timeout(5000),
+        }).catch(() => {})
+        this.bound.delete(sandboxId)
+        if (this.endpointToSandbox.get(endpoint) === sandboxId) {
+          this.endpointToSandbox.delete(endpoint)
+        }
+      },
+    )
   }
 
   async checkActivity(endpoint: string): Promise<RunnerActivity> {
-    const res = await fetch(`${endpoint}/activity`, { signal: AbortSignal.timeout(3000) })
+    const res = await fetch(`${endpoint}/activity`, {
+      headers: injectTraceHeaders(),
+      signal: AbortSignal.timeout(3000),
+    })
     if (!res.ok) throw new Error(`Activity probe failed (${res.status})`)
     return (await res.json()) as RunnerActivity
   }
