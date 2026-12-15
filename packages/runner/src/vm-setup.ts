@@ -233,7 +233,7 @@ export async function prepareVmWorkspace(
     FACTORY_MODEL: req.modelId,
     FACTORY_USER_EMAIL: req.userEmail ?? "",
     FACTORY_INSTRUCTIONS: join(moyaiDir, "instructions.md"),
-    ...(req.sessionControl
+    ...(req.sessionControl?.url && req.sessionControl?.token
       ? {
           MOYAI_CONTROL_URL: req.sessionControl.url,
           MOYAI_CONTROL_TOKEN: req.sessionControl.token,

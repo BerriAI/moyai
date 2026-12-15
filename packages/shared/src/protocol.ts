@@ -26,8 +26,8 @@ export const SetupScriptsPayloadSchema = z.object({
 export type SetupScriptsPayload = z.infer<typeof SetupScriptsPayloadSchema>
 
 export const SessionControlAccessSchema = z.object({
-  url: z.string().url(),
-  token: z.string().trim().min(1),
+  url: z.string().url().optional(),
+  token: z.string().trim().min(1).optional(),
   turnSource: z.enum(["developer", "delegated"]).default("developer"),
 })
 export type SessionControlAccess = z.infer<typeof SessionControlAccessSchema>

@@ -193,10 +193,17 @@ export class SlackWorkspace {
                 if (done) return
                 done = true
                 clearTimeout(timeout)
+                clearTimeout(hardCap)
                 stopWatch()
               }
-              const timeout = setTimeout(cleanup, 15 * 60_000)
+              const timeout = setTimeout(() => {
+                void this.store.getRun(runId).then((r) => {
+                  if (!r || r.finishedAt) cleanup()
+                }).catch(cleanup)
+              }, 15 * 60_000)
               timeout.unref()
+              const hardCap = setTimeout(cleanup, 2 * 60 * 60_000)
+              hardCap.unref()
               stopWatch = this.sessions.watchEvents(
                 session.id,
                 afterSeq,
