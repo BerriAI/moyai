@@ -66,6 +66,7 @@ interface OidcTokenState {
 interface OidcGrant {
   user: AuthUser
   sub: string
+  accessSub?: string | null
   revision: string
   expires: number
   tokens: OidcTokenState | null
@@ -455,10 +456,16 @@ export class OidcLogin implements DelegatedGatewayLogin {
       teamId: verified.teamId,
     }
     const revision = random()
+    let accessSub: string | null = null
+    if (this.hasGatewayExchange && tokenRes.access_token && isJwtShape(tokenRes.access_token)) {
+      const accessClaims = await this.verifyJwtClaims(tokenRes.access_token, metadata.jwksUri)
+      accessSub = (accessClaims.sub as string).trim()
+    }
     const tokens = this.hasGatewayExchange ? this.buildTokenState(tokenRes, verified.exp) : null
     const grant: OidcGrant = {
       user,
       sub: verified.sub,
+      accessSub,
       revision,
       expires: Date.now() + SESSION_SECONDS * 1000,
       tokens,
@@ -511,7 +518,8 @@ export class OidcLogin implements DelegatedGatewayLogin {
         }
         if (tokenRes.access_token && isJwtShape(tokenRes.access_token)) {
           const accessClaims = await this.verifyJwtClaims(tokenRes.access_token, metadata.jwksUri)
-          if ((accessClaims.sub as string).trim() !== saved.sub) {
+          const expectedAccessSub = saved.accessSub ?? saved.sub
+          if ((accessClaims.sub as string).trim() !== expectedAccessSub) {
             return null
           }
           if (!tokenRes.id_token || this.teamClaim in accessClaims) {
