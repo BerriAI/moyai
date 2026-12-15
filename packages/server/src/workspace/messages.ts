@@ -75,7 +75,7 @@ export class WorkspaceMessages {
     private readonly login?: GatewayLogin,
   ) {
     this.box = new SecretBox(config.sessionSecret)
-    this.publicUrl = config.publicUrl.replace(/\/+$/, "")
+    this.publicUrl = stripTrailingSlashes(config.publicUrl)
     this.defaultModel = config.defaultModel
   }
 
@@ -174,4 +174,10 @@ export class WorkspaceMessages {
       signal.removeEventListener("abort", abort)
     }
   }
+}
+
+function stripTrailingSlashes(url: string): string {
+  let end = url.length
+  while (end > 0 && url.charCodeAt(end - 1) === 47) end -= 1
+  return end === url.length ? url : url.slice(0, end)
 }
