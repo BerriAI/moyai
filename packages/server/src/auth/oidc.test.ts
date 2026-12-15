@@ -796,4 +796,66 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     await restartedLogin.logout(session)
     assert.deepEqual(revokedTokens, ["post-refresh-2"])
   })
+
+  it("extracts teamId from access-token-only groups and preserves login across refresh until groups change", async (t) => {
+    const key = makeKeyPair("RS256", "at-groups-1")
+    let now = Date.now()
+    let expectedNonce = ""
+    let nextGroups: string[] | undefined = ["team-at-only"]
+    let refreshCount = 0
+    t.mock.method(Date, "now", () => now)
+
+    t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+      if (url === `${idpIssuer}/.well-known/openid-configuration`) return Response.json(discoveryDoc())
+      if (url === `${idpIssuer}/oauth2/jwks`) return Response.json({ keys: [key.jwk] })
+      if (url === `${idpIssuer}/oauth2/token`) {
+        const body = init?.body as URLSearchParams
+        const nowSec = Math.floor(now / 1000)
+        const isRefresh = body.get("grant_type") === "refresh_token"
+        if (isRefresh) refreshCount++
+        const idClaims: Record<string, unknown> = { ...baseClaims(isRefresh ? "unused" : expectedNonce, nowSec) }
+        delete idClaims.groups
+        if (isRefresh) delete idClaims.nonce
+        const accessClaims: Record<string, unknown> = {
+          iss: idpIssuer,
+          sub: "user-123",
+          aud: "litellm-gateway",
+          iat: nowSec,
+          exp: nowSec + 600,
+          ...(nextGroups ? { groups: nextGroups } : {}),
+        }
+        return Response.json({
+          id_token: signJwt(key, idClaims),
+          access_token: signJwt(key, accessClaims),
+          refresh_token: `rt-at-${refreshCount + 1}`,
+        })
+      }
+      if (new URL(url).origin === gatewayUrl) {
+        return Response.json({ data: [{ id: "claude-opus-4-6", owned_by: "anthropic" }] })
+      }
+      throw new Error(`Unexpected fetch: ${url}`)
+    })
+
+    const store = new MemoryStore()
+    const login = new OidcLogin(oidcWithGatewayConfig, store)
+    const gateway = new LiteLLMGateway(oidcWithGatewayConfig, login)
+
+    const flow = await login.begin()
+    expectedNonce = new URL(flow.url).searchParams.get("nonce")!
+    const session = await login.finish(flow.flow, new URL(flow.url).searchParams.get("state"), "code-at-groups")
+    const user = await login.identify(session)
+    assert.equal(user.teamId, "team-at-only")
+
+    // Refresh with unchanged access-token groups and ID token without groups succeeds.
+    now += 550_000
+    const models = await gateway.listModels(user.id)
+    assert.deepEqual(models.map((m) => m.id), ["claude-opus-4-6"])
+    assert.equal(refreshCount, 1)
+
+    // Refresh with changed access-token groups ends the login.
+    nextGroups = ["team-other"]
+    now += 550_000
+    await assert.rejects(gateway.listModels(user.id), SignInRequired)
+    assert.equal(await store.getGatewayGrant(user.id), null)
+  })
 })

@@ -83,6 +83,7 @@ interface VerifiedIdToken {
   email: string | null
   name: string | null
   teamId: string | null
+  hasTeamClaim: boolean
   exp: number
 }
 
@@ -363,9 +364,10 @@ export class OidcLogin implements DelegatedGatewayLogin {
       : typeof claims.preferred_username === "string" && claims.preferred_username.trim()
         ? claims.preferred_username.trim()
         : null
+    const hasTeamClaim = this.teamClaim in claims
     const teamId = extractTeamClaim(claims, this.teamClaim)
 
-    return { sub: (claims.sub as string).trim(), email, name, teamId, exp: claims.exp as number }
+    return { sub: (claims.sub as string).trim(), email, name, teamId, hasTeamClaim, exp: claims.exp as number }
   }
 
   private buildTokenState(
@@ -505,22 +507,25 @@ export class OidcLogin implements DelegatedGatewayLogin {
     if (!tokenRes.id_token) throw new SignInRequired("OIDC provider did not return an ID token.")
     const verified = await this.verifyIdToken(tokenRes.id_token, flow.nonce, metadata.jwksUri)
 
-    const user: AuthUser = {
-      id: `oidc-${digest(JSON.stringify([this.issuer, verified.sub, verified.teamId]))}`,
-      email: verified.email ?? "",
-      name: (verified.name ?? verified.email ?? verified.sub).slice(0, 160),
-      role: "member",
-      teamId: verified.teamId,
-    }
     const revision = random()
     let accessSub: string | null = null
     let accessIss: string | null = null
     let accessHasTeamClaim = false
+    let accessTeamId: string | null = null
     if (this.hasGatewayExchange && tokenRes.access_token && isJwtShape(tokenRes.access_token)) {
       const accessClaims = await this.verifyJwtClaims(tokenRes.access_token, metadata.jwksUri, null)
       accessSub = (accessClaims.sub as string).trim()
       accessIss = stripTrailingSlashes(accessClaims.iss as string)
       accessHasTeamClaim = this.teamClaim in accessClaims
+      if (accessHasTeamClaim) accessTeamId = extractTeamClaim(accessClaims, this.teamClaim)
+    }
+    const teamId = accessHasTeamClaim ? accessTeamId : verified.teamId
+    const user: AuthUser = {
+      id: `oidc-${digest(JSON.stringify([this.issuer, verified.sub, teamId]))}`,
+      email: verified.email ?? "",
+      name: (verified.name ?? verified.email ?? verified.sub).slice(0, 160),
+      role: "member",
+      teamId,
     }
     const tokens = this.hasGatewayExchange ? this.buildTokenState(tokenRes, verified.exp) : null
     const grant: OidcGrant = {
@@ -572,13 +577,19 @@ export class OidcLogin implements DelegatedGatewayLogin {
           refresh_token: saved.tokens.refreshToken,
         })
         let idExp: number | null = null
+        let refreshedIdTeam: string | null | undefined
+        let refreshedIdHasTeam = false
         if (tokenRes.id_token) {
           const verified = await this.verifyIdToken(tokenRes.id_token, null, metadata.jwksUri)
-          if (verified.sub !== saved.sub || verified.teamId !== saved.user.teamId) {
+          if (verified.sub !== saved.sub) {
             return null
           }
+          refreshedIdTeam = verified.teamId
+          refreshedIdHasTeam = verified.hasTeamClaim
           idExp = verified.exp
         }
+        let refreshedAccessHasTeam = false
+        let refreshedAccessTeam: string | null = null
         if (tokenRes.access_token && isJwtShape(tokenRes.access_token)) {
           const expectedAccessIss = saved.accessIss ?? this.issuer
           const accessClaims = await this.verifyJwtClaims(tokenRes.access_token, metadata.jwksUri, expectedAccessIss)
@@ -586,11 +597,16 @@ export class OidcLogin implements DelegatedGatewayLogin {
           if ((accessClaims.sub as string).trim() !== expectedAccessSub) {
             return null
           }
-          if (this.teamClaim in accessClaims || saved.accessHasTeamClaim) {
-            if (extractTeamClaim(accessClaims, this.teamClaim) !== saved.user.teamId) {
-              return null
-            }
+          refreshedAccessHasTeam = this.teamClaim in accessClaims
+          if (refreshedAccessHasTeam) refreshedAccessTeam = extractTeamClaim(accessClaims, this.teamClaim)
+        }
+        if (refreshedAccessHasTeam || saved.accessHasTeamClaim) {
+          if (refreshedAccessTeam !== saved.user.teamId) {
+            return null
           }
+        }
+        if ((refreshedIdHasTeam || !saved.accessHasTeamClaim) && refreshedIdTeam !== undefined && refreshedIdTeam !== saved.user.teamId) {
+          return null
         }
         const nextTokens = this.buildTokenState(tokenRes, idExp, saved.tokens)
         refreshed = { ...saved, tokens: nextTokens }
