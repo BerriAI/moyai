@@ -6,6 +6,7 @@ import Fastify, { type FastifyInstance } from "fastify"
 import fastifyCookie from "@fastify/cookie"
 import fastifyCors from "@fastify/cors"
 import fastifyRateLimit from "@fastify/rate-limit"
+import websocket from "@fastify/websocket"
 import fastifyStatic from "@fastify/static"
 import { ZodError } from "zod"
 import { loadConfig, type AppConfig } from "./config.js"
@@ -20,6 +21,7 @@ import { OidcLogin } from "./auth/oidc.js"
 import { extractGatewayRelayTraceparent, registerGatewayRelay } from "./routes/gateway-relay.js"
 import { LiteLLMGateway } from "./gateway/litellm.js"
 import { registerAuthRoutes } from "./routes/auth.js"
+import { registerComputerRoutes } from "./routes/computer.js"
 import { registerSessionRoutes } from "./routes/sessions.js"
 import { registerCatalogRoutes } from "./routes/catalog.js"
 import { registerDelegation } from "./routes/delegation.js"
@@ -97,6 +99,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   })
   await app.register(fastifyRateLimit, { max: 600, timeWindow: "1 minute" })
   await app.register(fastifyCookie)
+  await app.register(websocket, { options: { maxPayload: 1024 * 1024 } })
   await app.register(fastifyCors, { origin: config.authMode === "proxy" || sessionLogin ? applicationOrigin(config) : true, credentials: true })
   registerProxyOriginProtection(app, config)
   registerProxyApiAuthentication(app, config, sessionLogin)
@@ -113,6 +116,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerAuthRoutes(app, config, sessionLogin)
   if (gatewayLogin) registerGatewayRelay(app, gatewayLogin, store, gateway)
   registerSessionRoutes(app, config, store, orchestrator)
+  registerComputerRoutes(app, config, store, orchestrator, sessionLogin)
   registerCatalogRoutes(app, orchestrator, sandboxes, gateway, config)
   registerBotRoutes(app, config, store, orchestrator)
   registerDelegation(app, config, store, orchestrator)

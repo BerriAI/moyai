@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto"
+import { createHmac, randomBytes, randomUUID } from "node:crypto"
 import { EventEmitter } from "node:events"
 import { SpanKind, SpanStatusCode } from "@opentelemetry/api"
 import {
@@ -439,6 +439,25 @@ export class SessionOrchestrator {
     }
   }
 
+  // Derive access from the current sandbox binding without storing the key.
+  private readonly developmentKey = randomBytes(32)
+
+  private computerKey(session: Session) {
+    const secret = this.config.authMode === "dev" && !this.durable ? this.developmentKey :
+      this.config.authMode === "proxy" ? this.config.authProxySecret : this.config.sessionSecret
+    if (!secret || secret.length < 32) return undefined
+    return createHmac("sha256", secret).update(JSON.stringify([
+      "computer", session.id, session.sandboxId, session.writerEpoch,
+    ])).digest("base64url")
+  }
+
+  async computerTarget(session: Session) {
+    const key = this.computerKey(session)
+    if (!key || !session.sandboxId || !session.sandboxEndpoint || session.status === "checkpointing") return
+    const { endpoint, headers } = await this.runner(session)
+    return { endpoint, headers: { ...headers, "x-moyai-computer": key } }
+  }
+
   private async runner(session: Session): Promise<RunnerEndpoint> {
     if (!session.sandboxId || !session.sandboxEndpoint) throw new Error("Session sandbox is not active")
     return this.sandboxes.connect?.(session.sandboxId) ?? { endpoint: session.sandboxEndpoint }
@@ -532,6 +551,7 @@ export class SessionOrchestrator {
     return JSON.stringify({
       sessionId, runId: run.id, writerEpoch: session.writerEpoch,
       delegation, hindsight,
+      computerKey: interactive && !session.botId && harness.capabilities.supportsComputerUse ? this.computerKey(session) : undefined,
       prompt: [repositories.promptPrefix, bot?.systemPrompt, handoff.prompt].filter(Boolean).join("\n\n"),
       history, harness, modelId: run.modelId, nativeSessionId: session.nativeSessionId,
       gatewayBaseUrl: access.gatewayBaseUrl, gatewayApiKey: access.gatewayApiKey,
@@ -628,7 +648,7 @@ export class SessionOrchestrator {
             const activity = await this.sandboxes.checkActivity(endpoint, headers).catch(err => {
               throw new RunnerBusy(err instanceof Error ? err.message : String(err))
             })
-            if (!activity.canRelease) throw new RunnerBusy(activity.reason ?? "Runner is still busy")
+            if (!(activity.canStartTurn ?? activity.canRelease)) throw new RunnerBusy(activity.reason ?? "Runner is still busy")
             if (activity.needsRestore && !effectiveRestoreUrl && session.latestCheckpointKey) {
               effectiveRestoreUrl = await this.storage.getDownloadUrl(session.latestCheckpointKey)
             }
@@ -763,6 +783,16 @@ export class SessionOrchestrator {
       if (event.kind === "assistant_message") history.push({ role: "assistant", content: event.payload.text })
     }
     return history
+  }
+
+  async deleteSession(sessionId: string) {
+    const session = await this.store.getSession(sessionId)
+    if (!session) return false
+    if (["allocating", "running", "waiting_approval", "checkpointing"].includes(session.status)) {
+      throw Object.assign(new Error("Stop the active task before deleting this session."), { statusCode: 409 })
+    }
+    if (session.sandboxId) await this.sandboxes.release(session.sandboxId, session.sandboxEndpoint ?? undefined, sessionId)
+    return this.store.deleteSession(sessionId)
   }
 
   async interruptSession(sessionId: string): Promise<boolean> {
@@ -929,7 +959,7 @@ export class SessionOrchestrator {
       const { endpoint, headers } = await this.runner(session)
       const activity = await this.sandboxes.checkActivity(endpoint, headers)
       if (!activity.canRelease) {
-        throw new Error(activity.reason ?? "Cannot release sandbox while work is active")
+        throw Object.assign(new Error(activity.reason ?? "Cannot release sandbox while work is active"), { statusCode: 409 })
       }
       if (activity.needsRestore) {
         if (this.durable) {
