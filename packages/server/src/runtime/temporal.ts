@@ -1,10 +1,10 @@
 import { fileURLToPath } from "node:url"
-import { Context } from "@temporalio/activity"
+import { ApplicationFailure, Context } from "@temporalio/activity"
 import { Client } from "@temporalio/client"
 import { NativeConnection, Worker } from "@temporalio/worker"
 import type { AppConfig } from "../config.js"
 import type { PostgresStore, SessionCommand } from "../db/store.js"
-import type { SessionOrchestrator } from "./lifecycle.js"
+import { RunnerDisconnected, type SessionOrchestrator } from "./lifecycle.js"
 import { sessionCommand, sessionWorkflow } from "./session-workflow.js"
 
 export async function startSessionWorker(config: AppConfig, store: PostgresStore, sessions: SessionOrchestrator) {
@@ -20,12 +20,22 @@ export async function startSessionWorker(config: AppConfig, store: PostgresStore
         const context = Context.current()
         const timer = setInterval(() => context.heartbeat(), 3000)
         try {
-          await sessions.recoverTurn(command, context.info.attempt, context.cancellationSignal)
-        } catch {
+          await sessions.recoverTurn(command, context.cancellationSignal)
+        } catch (error) {
           // Activity failures become workflow history. Keep provider errors in Moyai.
-          throw new Error("Session activity interrupted. Reconnecting to the existing turn.")
+          if (error instanceof RunnerDisconnected) {
+            throw ApplicationFailure.retryable(error.message, "RunnerDisconnected", error.workerId)
+          }
+          throw ApplicationFailure.retryable("Session activity interrupted", "SessionActivityInterrupted")
         } finally {
           clearInterval(timer)
+        }
+      },
+      async failDisconnectedTurn(command: SessionCommand, workerId: string) {
+        try {
+          await sessions.failDisconnectedTurn(command, workerId)
+        } catch {
+          throw new Error("Could not record runner disconnection")
         }
       },
       async deliverControl(command: SessionCommand) {
