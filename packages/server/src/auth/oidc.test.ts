@@ -718,4 +718,63 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     now += 40_000 // Past actual 600s expiry.
     await assert.rejects(gateway.listModels(user2.id), SignInRequired)
   })
+
+  it("falls back from client_secret_basic to client_secret_post on invalid_client and caches the working method", async (t) => {
+    const key = makeKeyPair("ES256", "ec-auth-fallback")
+    let now = Date.now()
+    t.mock.method(Date, "now", () => now)
+
+    let expectedNonce = ""
+    let basicAttempts = 0
+    let postAttempts = 0
+    t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+      if (url === `${idpIssuer}/.well-known/openid-configuration`) {
+        return Response.json({
+          ...discoveryDoc(),
+          token_endpoint_auth_methods_supported: ["client_secret_basic", "client_secret_post"],
+        })
+      }
+      if (url === `${idpIssuer}/oauth2/jwks`) return Response.json({ keys: [key.jwk] })
+      if (url === `${idpIssuer}/oauth2/token`) {
+        const headers = new Headers(init?.headers)
+        const body = init?.body as URLSearchParams
+        if (headers.get("authorization")?.startsWith("Basic ")) {
+          basicAttempts++
+          return Response.json({ error: "invalid_client" }, { status: 401 })
+        }
+        assert.equal(body.get("client_secret"), "test-client-value")
+        postAttempts++
+        const nowSec = Math.floor(now / 1000)
+        return Response.json({
+          id_token: signJwt(key, baseClaims(expectedNonce, nowSec, { sub: "post-only-user", groups: ["team-post"] })),
+          access_token: signJwt(key, {
+            iss: idpIssuer, sub: "post-only-user", aud: "litellm-gateway",
+            iat: nowSec, exp: nowSec + 600, groups: ["team-post"],
+          }),
+          refresh_token: `post-refresh-${postAttempts}`,
+        })
+      }
+      if (new URL(url).origin === gatewayUrl) {
+        return Response.json({ data: [{ id: "claude-opus-4-6", owned_by: "anthropic" }] })
+      }
+      throw new Error(`Unexpected fetch: ${url}`)
+    })
+
+    const login = new OidcLogin(oidcWithGatewayConfig, new MemoryStore())
+    const gateway = new LiteLLMGateway(oidcWithGatewayConfig, login)
+
+    const flow = await login.begin()
+    expectedNonce = new URL(flow.url).searchParams.get("nonce")!
+    const session = await login.finish(flow.flow, new URL(flow.url).searchParams.get("state"), "code-post-fallback")
+    const user = await login.identify(session)
+    assert.equal(basicAttempts, 1)
+    assert.equal(postAttempts, 1)
+
+    // Refresh reuses cached client_secret_post directly without another rejected Basic attempt.
+    now += 550_000
+    const models = await gateway.listModels(user.id)
+    assert.deepEqual(models.map((m) => m.id), ["claude-opus-4-6"])
+    assert.equal(basicAttempts, 1)
+    assert.equal(postAttempts, 2)
+  })
 })
