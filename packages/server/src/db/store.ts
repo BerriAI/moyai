@@ -107,13 +107,6 @@ function toIso(d: Date | string | null | undefined): string {
   return d instanceof Date ? d.toISOString() : d
 }
 
-export interface TurnOwner {
-  userId: string
-  teamId: string | null
-  interactive?: boolean
-  loginRevision?: string
-}
-
 export type SessionCommand = {
   id: string
   sessionId: string
@@ -140,10 +133,9 @@ export class PostgresStore implements Store {
     })
   }
 
-  async enqueue(command: SessionCommand, owner: TurnOwner) {
+  async enqueue(command: SessionCommand, userId: string, teamId: string | null, interactive = false, loginRevision?: string) {
     await this.db.execute(sql`INSERT INTO session_commands (id, session_id, run_id, kind, user_id, team_id, interactive, login_revision)
-      VALUES (${command.id}, ${command.sessionId}, ${command.runId}, ${command.kind}, ${owner.userId}, ${owner.teamId},
-        ${owner.interactive === true}, ${owner.loginRevision ?? null})
+      VALUES (${command.id}, ${command.sessionId}, ${command.runId}, ${command.kind}, ${userId}, ${teamId}, ${interactive}, ${loginRevision ?? null})
       ON CONFLICT (id) DO NOTHING`)
   }
 
@@ -181,11 +173,10 @@ export class PostgresStore implements Store {
       WHERE id = ${runId} AND kind = 'turn'
       RETURNING user_id AS "userId", team_id AS "teamId", interactive, login_revision AS "loginRevision",
         submitted, restore, runner_cursor AS cursor`)
-    const row = result.rows[0] as {
+    return result.rows[0] as {
       userId: string; teamId: string | null; interactive: boolean; loginRevision: string | null
       submitted: boolean; restore: boolean; cursor: number
     } | undefined
-    if (row) return { ...row, loginRevision: row.loginRevision ?? undefined }
   }
 
   async ownsTurn(runId: string, workerId: string) {

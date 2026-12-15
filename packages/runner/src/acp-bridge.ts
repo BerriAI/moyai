@@ -3,7 +3,10 @@ import { access, constants } from "node:fs/promises"
 import { delimiter, join } from "node:path"
 import { Readable, Writable } from "node:stream"
 import { randomUUID } from "node:crypto"
-import { client, methods, ndJsonStream, PROTOCOL_VERSION, type AgentCapabilities, type McpServer, type SessionConfigOption, type NewSessionResponse, type PromptResponse } from "@agentclientprotocol/sdk/unstable"
+import {
+  client, methods, ndJsonStream, PROTOCOL_VERSION,
+  type AgentCapabilities, type McpServer, type SessionConfigOption, type NewSessionResponse, type PromptResponse,
+} from "@agentclientprotocol/sdk/unstable"
 import type { RunnerStreamEvent, RunnerTurnRequest } from "@moyai/shared"
 import { withGitHubCredentials } from "./github-credentials.js"
 
@@ -45,20 +48,17 @@ function assertHttpUrl(raw: string): URL {
 }
 
 export function gatewayMcpServers(
-  req: Pick<RunnerTurnRequest, "gatewayMcpToken" | "gatewayBaseUrl" | "gatewayMcp" | "gatewayApiKey">,
+  req: Pick<RunnerTurnRequest, "gatewayMcpToken" | "gatewayBaseUrl">,
   capabilities?: AgentCapabilities,
 ): McpServer[] {
-  if (!capabilities?.mcpCapabilities?.http || (!req.gatewayMcpToken && !req.gatewayMcp)) return []
+  if (!req.gatewayMcpToken || !capabilities?.mcpCapabilities?.http) return []
   const base = assertHttpUrl(stripTrailingSlashes(req.gatewayBaseUrl))
-  const delegated = base.pathname.endsWith("/api/internal/gateway/v1")
-  if (delegated && !req.gatewayMcpToken) return []
-  if (!delegated && !req.gatewayMcp) return []
-  base.pathname = base.pathname.replace(/\/v1$/, "") + "/mcp"
+  if (!base.pathname.endsWith("/api/internal/gateway/v1")) return []
   return [{
     type: "http",
     name: "litellm",
-    url: base.href,
-    headers: [{ name: "Authorization", value: `Bearer ${delegated ? req.gatewayMcpToken : req.gatewayApiKey}` }],
+    url: new URL("mcp", base).href,
+    headers: [{ name: "Authorization", value: `Bearer ${req.gatewayMcpToken}` }],
   }]
 }
 

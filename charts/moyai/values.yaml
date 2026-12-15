@@ -96,8 +96,6 @@ temporal:
 
 # LiteLLM AI Gateway
 gateway:
-  # Allow HTTP MCP through the configured LiteLLM gateway for compatible harnesses.
-  mcp: false
   # Required for auth.mode=litellm, e.g. https://gateway.example.com.
   # Other modes use the in-cluster gateway when this is empty.
   apiBase: ""

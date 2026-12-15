@@ -3,8 +3,8 @@ import assert from "node:assert/strict"
 import { mkdtemp, writeFile, readFile, rm, access } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { gatewayMcpServers } from "./acp-bridge.js"
 import { DEFAULT_HARNESSES } from "@moyai/shared"
+import { gatewayMcpServers } from "./acp-bridge.js"
 import { ActivityTracker, StaleWriterError } from "./activity.js"
 import { createWorkspaceBundle, downloadBundle, extractWorkspaceBundle, uploadBundle } from "./workspace.js"
 import { createRunnerApp } from "./index.js"
@@ -12,15 +12,9 @@ import { createRunnerApp } from "./index.js"
 describe("@moyai/runner", () => {
   it("offers the delegated relay only to HTTP-capable ACP adapters", () => {
     const gatewayBaseUrl = "https://moyai.example.test/prefix/api/internal/gateway/v1/"
-    const gatewayApiKey = "inference-credential"
-    const request = { gatewayBaseUrl, gatewayApiKey, gatewayMcpToken: "mcp-credential" }
+    const request = { gatewayBaseUrl, gatewayMcpToken: "mcp-credential" }
     const http = { mcpCapabilities: { http: true } }
-    assert.deepEqual(gatewayMcpServers({ gatewayBaseUrl, gatewayApiKey, gatewayMcp: true }, http), [])
-    const direct = { gatewayBaseUrl: "https://gateway.example.test/v1", gatewayApiKey, gatewayMcp: true }
-    assert.deepEqual(gatewayMcpServers(direct, http), [{
-      type: "http", name: "litellm", url: "https://gateway.example.test/mcp",
-      headers: [{ name: "Authorization", value: "Bearer inference-credential" }],
-    }])
+    assert.deepEqual(gatewayMcpServers({ gatewayBaseUrl }, http), [])
     assert.deepEqual(gatewayMcpServers(request), [])
     assert.deepEqual(gatewayMcpServers(request, { mcpCapabilities: { sse: true } }), [])
     assert.deepEqual(gatewayMcpServers({ ...request, gatewayBaseUrl: "https://gateway.example.test/v1" }, http), [])
@@ -86,12 +80,15 @@ describe("@moyai/runner", () => {
     const payload = {
       sessionId: "session", runId: "run", writerEpoch: 1, prompt: "test", modelId: "model",
       harness: DEFAULT_HARNESSES[0], gatewayBaseUrl: "https://gateway.example", gatewayApiKey: "",
-      // Fail during workspace preparation, before an adapter can be launched.
-      restoreUrl: "unsupported://restore",
+      // Trigger a runner error that echoes the credential before replay.
+      gatewayMcpToken: "test-mcp-token",
+      restoreUrl: "test-mcp-token://restore",
       attribution: { "x-moyai-user-id": "user", "x-moyai-session-id": "session", "x-moyai-run-id": "run", "x-moyai-harness-id": "claude-code" },
     }
     const first = await app.inject({ method: "POST", url: "/turns", payload })
     assert.equal(first.json().type, "error")
+    assert.match(first.json().message, /\[REDACTED\]/)
+    assert.ok(!first.body.includes(payload.gatewayMcpToken))
     const replay = "/turns/run/events?sessionId=session&epoch=1&after="
     assert.equal((await app.inject(replay + "0")).body, first.body)
     assert.equal((await app.inject(replay + "1")).body, "")

@@ -146,7 +146,7 @@ After a worker exits, a replacement reconnects to the same sandbox and reads fro
 
 OpenSandbox renews active leases every minute, including during permission waits. The idle reaper uses the blueprint timeout after activity stops. Warm pool counts reflect the local SDK pool on the responding replica. Each replica manages its own warm pool.
 
-For deployments using a shared Gateway API key, set `gateway.mcp: true` (`MOYAI_GATEWAY_MCP=true`) to offer LiteLLM's `/mcp` endpoint to harnesses that advertise HTTP MCP. With LiteLLM sign-in, Moyai grants MCP access per turn as described below. Moyai's approval button selects an offered one-time permission. The runner cancels requests that offer only persistent access.
+Moyai's approval button selects an offered one-time permission. The runner cancels requests that offer only persistent access.
 
 ## Sign in with LiteLLM Gateway
 
