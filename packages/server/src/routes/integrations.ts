@@ -1,4 +1,5 @@
 import { createHmac, randomUUID, timingSafeEqual } from "node:crypto"
+import { trace } from "@opentelemetry/api"
 import type { FastifyInstance, FastifyRequest } from "fastify"
 import { ConnectionSchema, IntegrationProviderSchema } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
@@ -170,6 +171,12 @@ export function registerIntegrationRoutes(
       )
 
       const isNew = await store.recordWebhookDelivery(deliveryId, parsedProvider.data)
+      const activeSpan = trace.getActiveSpan()
+      activeSpan?.setAttributes({
+        "moyai.hook.provider": parsedProvider.data,
+        "moyai.hook.delivery_id": deliveryId,
+        "moyai.hook.deduplicated": !isNew,
+      })
       if (!isNew) {
         return reply.status(200).send({ ok: true, deduplicated: true, deliveryId })
       }
@@ -186,6 +193,7 @@ export function registerIntegrationRoutes(
           if (sessionId) triggered.push(sessionId)
         }
       }
+      activeSpan?.setAttribute("moyai.hook.triggered_count", triggered.length)
       return { ok: true, deduplicated: false, deliveryId, triggeredSessions: triggered }
     })
   })

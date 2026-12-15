@@ -12,7 +12,7 @@ import fastifyRateLimit from "@fastify/rate-limit"
 import fastifyStatic from "@fastify/static"
 import { ZodError } from "zod"
 import { loadConfig, type AppConfig } from "./config.js"
-import { initTelemetry, shutdownTelemetry } from "./telemetry.js"
+import { initTelemetry, registerHttpTelemetry, shutdownTelemetry } from "./telemetry.js"
 import { MemoryStore, PostgresStore, type Store } from "./db/store.js"
 import { createCheckpointStorage, type CheckpointStorage } from "./runtime/storage.js"
 import { checkpointSecret, verifyCheckpointSignature } from "./runtime/checkpoint-auth.js"
@@ -20,7 +20,7 @@ import { createSandboxProvider, type SandboxProvider } from "./runtime/opensandb
 import { SessionOrchestrator } from "./runtime/lifecycle.js"
 import { GatewayLogin, type DelegatedGatewayLogin, type SessionLogin } from "./gateway/login.js"
 import { OidcLogin } from "./auth/oidc.js"
-import { registerGatewayRelay } from "./routes/gateway-relay.js"
+import { extractGatewayRelayTraceparent, registerGatewayRelay } from "./routes/gateway-relay.js"
 import { LiteLLMGateway } from "./gateway/litellm.js"
 import { registerAuthRoutes } from "./routes/auth.js"
 import { registerSessionRoutes } from "./routes/sessions.js"
@@ -92,6 +92,11 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     : undefined
 
   const app = Fastify({ logger: false })
+  registerHttpTelemetry(app, {
+    resolveFallbackTraceparent: gatewayLogin
+      ? (request) => extractGatewayRelayTraceparent(request, gatewayLogin)
+      : undefined,
+  })
   await app.register(fastifyRateLimit, { max: 600, timeWindow: "1 minute" })
   await app.register(fastifyCookie)
   await app.register(fastifyCors, { origin: config.authMode === "proxy" || sessionLogin ? applicationOrigin(config) : true, credentials: true })

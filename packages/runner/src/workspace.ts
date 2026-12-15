@@ -8,6 +8,7 @@ import { randomUUID } from "node:crypto"
 import { Readable } from "node:stream"
 import { pipeline } from "node:stream/promises"
 import type { ReadableStream as WebReadableStream } from "node:stream/web"
+import { injectRunnerTraceHeaders } from "./telemetry.js"
 
 const execFileAsync = promisify(execFile)
 
@@ -163,10 +164,10 @@ export async function uploadBundle(url: string, data: Buffer): Promise<void> {
   const res = await fetch(parsed, {
     method: "PUT",
     redirect: "error",
-    headers: {
+    headers: injectRunnerTraceHeaders({
       "content-type": "application/gzip",
       "content-length": String(data.length),
-    },
+    }),
     body: new Uint8Array(data),
   })
   if (!res.ok) {

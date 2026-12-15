@@ -7,6 +7,7 @@ import { PostgresStore, type Store } from "../db/store.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { SignInRequired } from "../gateway/login.js"
 import { getRequestUser } from "../auth/auth.js"
+import { withSpan } from "../telemetry.js"
 
 const EditableAutomationSchema = AutomationSchema.pick({
   name: true, botId: true, triggerType: true, cronExpression: true, webhookProvider: true,
@@ -88,11 +89,25 @@ export class AutomationScheduler {
       throw new Error("The selected bot is unavailable. Edit this automation to choose another bot.")
     }
     try {
-      const task = await this.orchestrator.startTask({
-        userId: auto.ownerId, automation: auto, bot: bot ?? undefined, operationKey, scheduled,
-        prompt: extraContext ? `${auto.prompt}\n\nEvent:\n${extraContext}` : auto.prompt,
-      })
-      return task?.session.id ?? null
+      return await withSpan(
+        "moyai.automation.trigger",
+        {
+          "moyai.automation_id": auto.id,
+          "moyai.automation.name": auto.name,
+          "moyai.automation.trigger_type": auto.triggerType,
+          "moyai.user_id": auto.ownerId,
+        },
+        async (span) => {
+          const task = await this.orchestrator.startTask({
+            userId: auto.ownerId, automation: auto, bot: bot ?? undefined, operationKey, scheduled,
+            prompt: extraContext ? `${auto.prompt}\n\nEvent:\n${extraContext}` : auto.prompt,
+          })
+          if (task?.session.id) {
+            span.setAttribute("moyai.session_id", task.session.id)
+          }
+          return task?.session.id ?? null
+        },
+      )
     } catch (error) {
       if (error instanceof SignInRequired) return null
       throw error

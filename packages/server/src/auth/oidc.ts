@@ -83,7 +83,6 @@ interface VerifiedIdToken {
   email: string | null
   name: string | null
   teamId: string | null
-  hasTeamClaim: boolean
   exp: number
 }
 
@@ -364,10 +363,9 @@ export class OidcLogin implements DelegatedGatewayLogin {
       : typeof claims.preferred_username === "string" && claims.preferred_username.trim()
         ? claims.preferred_username.trim()
         : null
-    const hasTeamClaim = this.teamClaim in claims
     const teamId = extractTeamClaim(claims, this.teamClaim)
 
-    return { sub: (claims.sub as string).trim(), email, name, teamId, hasTeamClaim, exp: claims.exp as number }
+    return { sub: (claims.sub as string).trim(), email, name, teamId, exp: claims.exp as number }
   }
 
   private buildTokenState(
@@ -578,14 +576,12 @@ export class OidcLogin implements DelegatedGatewayLogin {
         })
         let idExp: number | null = null
         let refreshedIdTeam: string | null | undefined
-        let refreshedIdHasTeam = false
         if (tokenRes.id_token) {
           const verified = await this.verifyIdToken(tokenRes.id_token, null, metadata.jwksUri)
           if (verified.sub !== saved.sub) {
             return null
           }
           refreshedIdTeam = verified.teamId
-          refreshedIdHasTeam = verified.hasTeamClaim
           idExp = verified.exp
         }
         let refreshedAccessHasTeam = false
@@ -604,8 +600,7 @@ export class OidcLogin implements DelegatedGatewayLogin {
           if (refreshedAccessTeam !== saved.user.teamId) {
             return null
           }
-        }
-        if ((refreshedIdHasTeam || !saved.accessHasTeamClaim) && refreshedIdTeam !== undefined && refreshedIdTeam !== saved.user.teamId) {
+        } else if (refreshedIdTeam !== undefined && refreshedIdTeam !== saved.user.teamId) {
           return null
         }
         const nextTokens = this.buildTokenState(tokenRes, idExp, saved.tokens)
