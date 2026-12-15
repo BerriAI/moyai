@@ -16,6 +16,7 @@ import {
 import type { Approval, HarnessEntry, Session, SessionEvent } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { ComputerButton, ComputerPanel } from "./ComputerPanel"
+import { captureLinks } from "./computerMedia"
 import { useComputer } from "./useComputer"
 import { SpaceBackdrop } from "../space-backdrop"
 import "../home.css"
@@ -324,7 +325,9 @@ export function SessionView({
                   <article key={item.id} className="message assistant">
                     <div className="message-author">{msgHarnessLabel}</div>
                     <div className="message-content">
-                      <ReactMarkdown remarkPlugins={[remarkGfm]}>{item.text ?? ""}</ReactMarkdown>
+                      <ReactMarkdown remarkPlugins={[remarkGfm]} urlTransform={captureLinks(session.id, computer.state?.media)}>
+                        {item.text ?? ""}
+                      </ReactMarkdown>
                     </div>
                   </article>
                 )
