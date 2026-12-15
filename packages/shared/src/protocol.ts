@@ -17,6 +17,8 @@ export const ConversationMessageSchema = z.object({
 })
 export type ConversationMessage = z.infer<typeof ConversationMessageSchema>
 
+export const McpEndpointSchema = z.object({ url: z.string().url(), token: z.string().trim().min(1) })
+
 export const RunnerTurnRequestSchema = z.object({
   sessionId: z.string(),
   runId: z.string(),
@@ -29,6 +31,8 @@ export const RunnerTurnRequestSchema = z.object({
   gatewayBaseUrl: z.string(),
   gatewayApiKey: z.string(),
   gatewayMcpToken: z.string().optional(),
+  delegation: McpEndpointSchema.optional(),
+  hindsight: McpEndpointSchema.optional(),
   attribution: AttributionHeadersSchema,
   restoreUrl: z.string().nullable().default(null),
   workspaceFiles: z.record(z.string()).default({}),

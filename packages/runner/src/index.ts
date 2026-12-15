@@ -115,9 +115,16 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       connection: "keep-alive",
     })
 
+    const tokens = [parsed.gatewayMcpToken, parsed.delegation?.token, parsed.hindsight?.token]
+      .filter((value): value is string => Boolean(value))
     const emit = (event: RunnerStreamEvent) => {
       if (!reply.raw.writableEnded) {
-        reply.raw.write(JSON.stringify(event) + "\n")
+        const line = JSON.stringify(event, (_key, value) => {
+          if (typeof value !== "string") return value
+          for (const token of tokens) value = value.replaceAll(token, "[REDACTED]")
+          return value
+        })
+        reply.raw.write(line + "\n")
       }
     }
 
