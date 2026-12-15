@@ -11,6 +11,10 @@ export class WorkspaceError extends Error {
   constructor(message: string, readonly statusCode = 400) { super(message) }
 }
 
+export function invalidProfileLink() {
+  return new WorkspaceError("This Slack link is invalid or expired. Mention Moyai again for a new one.")
+}
+
 class WatchError extends Error {}
 
 export function assertWorkspaceEncryptionSecret(secret: string) {
@@ -161,7 +165,7 @@ export class WorkspaceMessages {
     const check = (raw: string | null) => {
       const pending = this.box.open<SenderLink>(key, raw)?.profileLink
       if (!pending || pending.nonce !== nonce || pending.expiresAt <= Date.now()) {
-        throw new WorkspaceError("This link is invalid, expired, or already used. Mention the bot for a new link.")
+        throw invalidProfileLink()
       }
     }
     if (!user) {

@@ -453,15 +453,23 @@ test("an unlinked Slack mention offers a private, signed link that only one conf
     await workspace.saveApp(null, appCreds)
     await installOAuth(workspace)
     const token = await offer("U2")
+    const invalidLink = { error: "This Slack link is invalid or expired. Mention Moyai again for a new one." }
     assert.equal(calls.mock.callCount(), 1)
     assert.equal((await post(unauthenticated, preview, token)).statusCode, 401)
     assert.equal((await post(unauthenticated, redeem, token)).statusCode, 401)
+    for (const route of [preview, redeem]) {
+      const malformed = await post(app, route, "not-a-token")
+      assert.equal(malformed.statusCode, 400)
+      assert.deepEqual(malformed.json(), invalidLink)
+    }
     assert.equal((await post(app, preview, token + "a")).statusCode, 400)
     assert.deepEqual((await post(app, preview, token)).json(), { slackUserId: "U2", workspace: "Workspace" })
     assert.equal(starts.length, 0)
     const redemption = await Promise.all([post(app, redeem, token), post(app, redeem, token)])
     assert.deepEqual(redemption.map(result => result.statusCode).sort(), [200, 400])
-    assert.equal((await post(app, preview, token)).statusCode, 400)
+    const used = await post(app, preview, token)
+    assert.equal(used.statusCode, 400)
+    assert.deepEqual(used.json(), invalidLink)
     await workspace.handleEvent(slackEvent("mention again", "channel"))
     assert.equal(starts.length, 1)
     assert.equal(starts[0].userId, "user-dev")
@@ -472,7 +480,9 @@ test("an unlinked Slack mention offers a private, signed link that only one conf
     const clock = t.mock.method(Date, "now", () => now + 300_001)
     try {
       assert.equal((await post(app, preview, next)).statusCode, 400)
-      assert.equal((await post(app, redeem, next)).statusCode, 400)
+      const expired = await post(app, redeem, next)
+      assert.equal(expired.statusCode, 400)
+      assert.deepEqual(expired.json(), invalidLink)
     } finally {
       clock.mock.restore()
     }

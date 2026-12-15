@@ -5,7 +5,7 @@ import type { AuthUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import type { GatewayLogin } from "../gateway/login.js"
-import { assertWorkspaceEncryptionSecret, SecretBox, WorkspaceError, WorkspaceMessages, type PendingReply, type WorkspaceContext, type WorkspaceSessions } from "../workspace/messages.js"
+import { assertWorkspaceEncryptionSecret, invalidProfileLink, SecretBox, WorkspaceError, WorkspaceMessages, type PendingReply, type WorkspaceContext, type WorkspaceSessions } from "../workspace/messages.js"
 
 const settingsKey = "slack:workspace"
 const oauthStateKey = "slack:oauth-state"
@@ -392,12 +392,11 @@ export class SlackWorkspace {
 
   async confirmProfileLink(token: string, user?: Pick<AuthUser, "id" | "teamId">) {
     const [payload, signature, extra] = token.split(".")
-    const invalid = () => new WorkspaceError("This link is invalid or expired. Mention the bot for a new link.")
-    if (!payload || !signature || extra !== undefined || !equalSecret(signature, this.profileLinkSignature(payload))) throw invalid()
+    if (!payload || !signature || extra !== undefined || !equalSecret(signature, this.profileLinkSignature(payload))) throw invalidProfileLink()
     const data = JSON.parse(Buffer.from(payload, "base64url").toString()) as SlackProfileLink
     const settings = await this.current()
     if (!settings?.botToken || data.installation !== settings.installation
-      || data.workspaceId !== settings.workspaceId || data.expiresAt <= Date.now()) throw invalid()
+      || data.workspaceId !== settings.workspaceId || data.expiresAt <= Date.now()) throw invalidProfileLink()
     await this.messages.confirmProfileLink(data.installation, data.slackUserId, data.nonce, user)
     return { slackUserId: data.slackUserId, workspace: settings.workspace || data.workspaceId }
   }
