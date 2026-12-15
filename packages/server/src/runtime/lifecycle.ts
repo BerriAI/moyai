@@ -47,8 +47,10 @@ export class SessionOrchestrator {
     private readonly gateway: LiteLLMGateway,
     private readonly github: GitHubAccess = new GitHubAccess(config),
   ) {
-    if (config.temporalAddress) {
-      if (!(store instanceof PostgresStore)) throw new Error("MOYAI_TEMPORAL_ADDRESS requires DATABASE_URL")
+    if (config.temporalEnabled) {
+      if (!(store instanceof PostgresStore)) {
+        throw new Error("Temporal session execution requires DATABASE_URL. For single-process development, set MOYAI_TEMPORAL_ENABLED=false.")
+      }
       this.durable = store
     }
     for (const blueprint of DEFAULT_BLUEPRINTS) {

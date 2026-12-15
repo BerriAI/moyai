@@ -189,7 +189,7 @@ export function registerSessionRoutes(
       }
     }
     // With Temporal, a different replica can commit a batch of runner events.
-    const poll = config.temporalAddress ? setInterval(catchUp, 500) : undefined
+    const poll = config.temporalEnabled ? setInterval(catchUp, 500) : undefined
     const unsubscribe = orchestrator.subscribe(id, catchUp)
     void catchUp()
 

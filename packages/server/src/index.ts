@@ -65,7 +65,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   const github = deps.github ?? new GitHubAccess(config)
   const orchestrator = new SessionOrchestrator(config, store, sandboxes, storage, gateway, github)
   const scheduler = new AutomationScheduler(store, orchestrator)
-  const stopWorker = config.temporalAddress && store instanceof PostgresStore
+  const stopWorker = config.temporalEnabled && store instanceof PostgresStore
     ? await (await import("./runtime/temporal.js")).startSessionWorker(config, store, orchestrator)
     : undefined
 

@@ -57,16 +57,18 @@ spec:
             - name: LITELLM_API_BASE
               value: {{ .Values.gateway.apiBase | quote }}
             {{- end }}
-            {{- if .Values.temporal.address }}
-            {{- if not (or .Values.database.existingSecret .Values.database.url) }}
-            {{- fail "temporal.address requires database.existingSecret or database.url" }}
+            {{- if not (kindIs "bool" .Values.temporal.enabled) }}
+            {{- fail "temporal.enabled must be a boolean" }}
             {{- end }}
+            - name: MOYAI_TEMPORAL_ENABLED
+              value: {{ .Values.temporal.enabled | quote }}
+            {{- if .Values.temporal.enabled }}
             - name: MOYAI_TEMPORAL_ADDRESS
-              value: {{ .Values.temporal.address | quote }}
+              value: {{ required "temporal.address is required when Temporal is enabled" (.Values.temporal.address | default "" | trim) | quote }}
             - name: MOYAI_TEMPORAL_NAMESPACE
               value: {{ .Values.temporal.namespace | quote }}
             - name: MOYAI_TEMPORAL_TASK_QUEUE
-              value: {{ .Values.temporal.taskQueue | quote }}
+              value: {{ .Values.temporal.taskQueue | default (printf "%s-%s-sessions" .Release.Namespace (include "moyai.fullname" .)) | quote }}
             {{- end }}
             {{- if .Values.gateway.mcp }}
             - name: MOYAI_GATEWAY_MCP
@@ -103,11 +105,11 @@ spec:
                   name: {{ .Values.opensandbox.apiKeyExistingSecret }}
                   key: OPENSANDBOX_API_KEY
             {{- end }}
-            {{- if .Values.database.existingSecret }}
+            {{- if or .Values.database.existingSecret (and .Values.temporal.enabled (not .Values.database.url)) }}
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:
-                  name: {{ .Values.database.existingSecret }}
+                  name: {{ .Values.database.existingSecret | default (printf "%s-db" (include "moyai.fullname" .)) | quote }}
                   key: {{ .Values.database.secretKey }}
             {{- else if .Values.database.url }}
             - name: DATABASE_URL

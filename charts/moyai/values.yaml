@@ -1,6 +1,6 @@
 replicaCount: 1
 
-# Shared by the API and the optional session worker in each Moyai Pod.
+# Shared by the API and the Temporal session worker in each Moyai Pod.
 nodeSelector: {}
 podLabels: {}
 
@@ -46,17 +46,19 @@ opensandbox:
 
 # External PostgreSQL / Aurora database (users bring their own DB)
 database:
-  # Existing Kubernetes Secret with key DATABASE_URL (recommended for production / Aurora)
+  # With Temporal enabled and no URL, defaults to <moyai fullname>-db (e.g. moyai-db).
   existingSecret: ""
   secretKey: "DATABASE_URL"
   # Non-secret URL override for local/dev only (leave empty when using existingSecret)
   url: ""
 
-# Optional existing Temporal service. Workers share the Moyai server Deployment.
+# Connect to an existing Temporal service. Disable only for single-process development.
 temporal:
-  address: ""
+  enabled: true
+  address: temporal-frontend.temporal.svc.cluster.local:7233
   namespace: default
-  taskQueue: moyai-sessions
+  # Defaults to <release namespace>-<moyai fullname>-sessions. Replicas share this queue.
+  taskQueue: ""
 
 # LiteLLM AI Gateway
 gateway:

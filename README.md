@@ -8,7 +8,7 @@ Self-hosted orchestration layer for coding agents (Claude Code, Codex, Hermes, a
 packages/
   shared/   # Zod schemas, ACP/runner protocol, harness & blueprint catalogs
   runner/   # In-sandbox TypeScript ACP v1 runner, activity probe, workspace checkpointing
-  server/   # Fastify + Drizzle/Postgres control plane, OpenSandbox SDK, LiteLLM attribution, OTel
+  server/   # Fastify API, Temporal session worker, Drizzle/Postgres, OpenSandbox SDK, LiteLLM, OTel
   web/      # Preserved Moyai React 19 / Vite / Tailwind / shadcn UI
 charts/
   moyai/    # Portable Kubernetes (default) and Fast Sandbox (Firecracker KVM) Helm chart
@@ -36,17 +36,20 @@ npm test
 npm run build
 ```
 
-Run locally (in-memory store if `DATABASE_URL` is unset):
+Moyai runs turns through Temporal by default. For local development, start a Temporal dev server in a separate terminal with `temporal server start-dev`. Point `DATABASE_URL` at a local PostgreSQL database the server can create tables in.
 
 ```bash
+export DATABASE_URL=postgresql://localhost:5432/moyai
 npm run dev       # Control plane + built UI on http://127.0.0.1:8787
 npm run dev:web   # Vite dev server with /api proxy on http://127.0.0.1:5173
 ```
 
-Deploy to Kubernetes with Helm:
+For single-process development, `MOYAI_TEMPORAL_ENABLED=false npm run dev` runs turns in process and uses memory when `DATABASE_URL` is unset. In this mode a server restart can strand a turn.
+
+For Kubernetes, provision PostgreSQL and a Temporal namespace before installing or upgrading. The command below expects a `moyai-db` Secret containing `DATABASE_URL` in the `moyai` namespace and a Temporal frontend at `temporal-frontend.temporal.svc.cluster.local:7233`. See [session configuration](#recover-turns-after-a-worker-restart) for overrides.
 
 ```bash
-helm upgrade --install moyai charts/moyai --namespace moyai --create-namespace
+helm upgrade --install moyai charts/moyai --namespace moyai
 ```
 
 ### Size OpenSandbox workspaces
@@ -75,18 +78,24 @@ The chart's top-level `resources` sets the Moyai server size. If you use
 
 ### Recover turns after a worker restart
 
-By default the API runs turns in process. For durable execution, deploy the matching runner image and point Moyai at PostgreSQL and an existing Temporal namespace on a trusted network. Use a dedicated task queue for each Moyai deployment.
+Deploy matching server and runner images. Each Moyai Pod runs the API and a Temporal worker together, sharing `nodeSelector` and `podLabels`. The worker uses plaintext gRPC, so use a trusted network. On upgrade, drain any turns started in process before switching all replicas together. Startup requires PostgreSQL and a reachable Temporal service.
+
+Use Helm values to point Moyai at your database Secret, Temporal frontend and namespace.
 
 ```yaml
 database:
-  existingSecret: moyai-db # DATABASE_URL
+  existingSecret: team-moyai-db # DATABASE_URL
 temporal:
-  address: temporal-frontend.temporal.svc.cluster.local:7233
-  namespace: default
-  taskQueue: moyai-sessions
+  address: temporal-frontend.platform.svc.cluster.local:7233
+  namespace: team
+  taskQueue: team-moyai-sessions
 ```
 
-The corresponding variables are `DATABASE_URL`, `MOYAI_TEMPORAL_ADDRESS`, `MOYAI_TEMPORAL_NAMESPACE` and `MOYAI_TEMPORAL_TASK_QUEUE`. The client uses plaintext gRPC. Each Moyai Pod runs a worker alongside the API, sharing `nodeSelector` and `podLabels`. Moyai creates `session_commands` in its application database on startup. The operator of the external Temporal service manages its storage, schema and scheduling.
+Helm defaults `temporal.enabled` to `true`, the database Secret to `<moyai fullname>-db`, and the queue to `<release namespace>-<moyai fullname>-sessions`. Use a dedicated queue for each deployment and share it across replicas. For a single-process development install, set `temporal.enabled=false` to skip the worker and the default Secret reference.
+
+Outside Helm, `MOYAI_TEMPORAL_ADDRESS` defaults to `127.0.0.1:7233` and `MOYAI_TEMPORAL_TASK_QUEUE` to `moyai-sessions`. Both setups default `MOYAI_TEMPORAL_NAMESPACE` to `default`.
+
+Moyai creates its application tables, including `session_commands`, in the database at `DATABASE_URL`. If you also host Temporal on RDS, configure its default and visibility stores, schema jobs and Pod placement in the [Temporal Helm chart](https://github.com/temporalio/helm-charts). Check that the schema jobs complete before starting Moyai.
 
 Moyai commits each run, user message and pending command together. The relay signals one workflow per session. Turns execute in order and approval and interrupt signals can reach the current turn. Temporal receives command identifiers and the action kind. The worker loads credentials at dispatch and reads output from the runner. API replicas serve the committed Postgres event log over SSE. Use shared checkpoint storage and the same session secret across replicas.
 
