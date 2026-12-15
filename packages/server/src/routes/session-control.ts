@@ -1,6 +1,6 @@
 import type { FastifyInstance, FastifyRequest } from "fastify"
 import type { Session, SessionEvent } from "@moyai/shared"
-import type { AppConfig } from "../config.js"
+import { DEFAULT_SESSION_SECRET, type AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
@@ -75,6 +75,9 @@ export function registerSessionControlRoutes(
   const box = new SecretBox(config.sessionSecret)
 
   const authenticate = async (request: FastifyRequest): Promise<{ grant: SessionControlGrant; caller: Session } | null> => {
+    if ((config.authMode === "proxy" || config.authMode === "litellm") && config.sessionSecret === DEFAULT_SESSION_SECRET) {
+      return null
+    }
     const auth = request.headers.authorization
     if (!auth?.startsWith("Bearer ")) return null
     const grant = box.open<SessionControlGrant>(PURPOSE, auth.slice(7))
@@ -212,7 +215,15 @@ export function registerSessionControlRoutes(
     while (true) {
       const descendants = await listDescendants(ctx.caller.id, ctx.caller.userId)
       const watched = requestedIds ? descendants.filter((s) => requestedIds.has(s.id)) : descendants
-      const stillBusy = watched.filter((s) => ACTIVE_STATUSES.has(s.status))
+      const stillBusy: Session[] = []
+      for (const s of watched) {
+        if (ACTIVE_STATUSES.has(s.status)) {
+          stillBusy.push(s)
+          continue
+        }
+        const runs = await store.listRuns(s.id)
+        if (runs.some((r) => !r.finishedAt)) stillBusy.push(s)
+      }
       if (stillBusy.length === 0 || Date.now() >= deadline) {
         return {
           timedOut: stillBusy.length > 0,
@@ -278,10 +289,12 @@ export function registerSessionControlRoutes(
     const { id } = request.params as { id: string }
     const target = await findDescendant(ctx.caller, id)
     if (!target) return reply.status(404).send({ error: "No such child session beneath this one." })
-    if (target.sandboxId && target.sandboxEndpoint) {
-      await orchestrator.checkpointAndRelease(target.id)
+    const interrupted = await orchestrator.interruptSession(target.id)
+    const refreshed = await store.getSession(target.id)
+    if (refreshed?.sandboxId && refreshed.sandboxEndpoint && !ACTIVE_STATUSES.has(refreshed.status)) {
+      await orchestrator.checkpointAndRelease(refreshed.id).catch(() => {})
     }
-    return { ok: true }
+    return { ok: true, interrupted }
   })
 
   app.delete("/api/internal/session-control/sessions/:id", async (request, reply) => {

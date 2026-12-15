@@ -26,6 +26,8 @@ export const SECRET_EXCLUDE_PATTERNS = [
   ".git/credentials",
   ".netrc",
   ".npmrc",
+  ".moyai/setup/*.log",
+  ".moyai/harness/*/*.log",
   "node_modules",
 ]
 

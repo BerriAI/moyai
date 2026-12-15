@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process"
 import { existsSync, lstatSync, openSync, closeSync, appendFileSync, readFileSync, readdirSync } from "node:fs"
 import { mkdir, writeFile } from "node:fs/promises"
-import { join } from "node:path"
+import { join, resolve, sep } from "node:path"
 import type { ManagedJob } from "@moyai/shared"
 import type { ActivityTracker } from "./activity.js"
 
@@ -117,7 +117,19 @@ export class JobManager {
   }
 
   private logPath(name: string): string {
-    return join(this.jobsDir, `${name}.log`)
+    if (!NAME_RE.test(name)) throw new Error(`Invalid job name: ${name}`)
+    const root = resolve(this.jobsDir)
+    const full = resolve(root, `${name}.log`)
+    if (!full.startsWith(root + sep)) throw new Error(`Invalid job log path: ${name}`)
+    return full
+  }
+
+  private safeCwd(requested?: string): string {
+    const root = resolve(this.workspaceDir)
+    if (!requested) return root
+    const candidate = resolve(root, requested)
+    if (candidate !== root && !candidate.startsWith(root + sep)) return root
+    return existsSync(candidate) && lstatSync(candidate).isDirectory() ? candidate : root
   }
 
   private view(job: RuntimeJob): ManagedJob {
@@ -152,7 +164,7 @@ export class JobManager {
     try {
       appendFileSync(logFile, `\n[moyai] ${new Date().toISOString()} starting: ${job.command}\n`)
     } catch {}
-    const cwd = existsSync(job.cwd) && lstatSync(job.cwd).isDirectory() ? job.cwd : this.workspaceDir
+    const cwd = this.safeCwd(job.cwd)
     const child = spawn("bash", ["-lc", job.command], {
       cwd,
       env: {

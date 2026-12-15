@@ -487,7 +487,8 @@ export class SessionOrchestrator {
     const harness = await this.resolveHarness(session.userId, run.harnessId)
     const setupScripts = await resolveSetupScripts(this.store, session.userId)
     const controlToken = issueSessionControlToken(this.config.sessionSecret, session)
-    const controlBase = this.config.publicUrl.replace(/\/+$/, "")
+    let controlBase = this.config.publicUrl.trim()
+    while (controlBase.endsWith("/")) controlBase = controlBase.slice(0, -1)
     const sessionControl = {
       url: `${controlBase}/api/internal/session-control`,
       token: controlToken,
@@ -544,15 +545,31 @@ export class SessionOrchestrator {
       if (finishedSession?.parentSessionId && finishedSession.createdBy === "agent") {
         const parent = await store.getSession(finishedSession.parentSessionId)
         if (parent) {
+          const event = await store.appendEvent(parent.id, null, "task_result", {
+            taskId: finishedSession.id,
+            title: finishedSession.title,
+            status,
+            summary: text.slice(0, 500),
+          })
+          if (!this.durable) this.bus.emit(`session:${parent.id}`, event)
           const summary = `[moyai child-done] Child session ${finishedSession.id} ("${finishedSession.title}") finished with status=${status}. Run \`moyai snapshot ${finishedSession.id}\` to inspect its transcript.`
-          void this.startTurn({
-            sessionId: parent.id,
-            prompt: summary,
-            userId: parent.userId,
-            teamId: parent.teamId,
-            interactive: false,
-            operationKey: `child-done-${run.id}`,
-          }).catch(() => {})
+          const wake = async (attempt = 0): Promise<void> => {
+            try {
+              await this.startTurn({
+                sessionId: parent.id,
+                prompt: summary,
+                userId: parent.userId,
+                teamId: parent.teamId,
+                interactive: false,
+                operationKey: `child-done-${run.id}`,
+              })
+            } catch (err) {
+              if (err instanceof SessionBusy && attempt < 5) {
+                setTimeout(() => void wake(attempt + 1), 1500).unref()
+              }
+            }
+          }
+          void wake()
         }
       }
     }
@@ -620,7 +637,7 @@ export class SessionOrchestrator {
             const activity = await this.sandboxes.checkActivity(endpoint, headers).catch(err => {
               throw new RunnerBusy(err instanceof Error ? err.message : String(err))
             })
-            if (!activity.canRelease) throw new RunnerBusy(activity.reason ?? "Runner is still busy")
+            if (activity.activeTurns > 0) throw new RunnerBusy(activity.reason ?? "Runner is still busy")
             if (activity.needsRestore && !effectiveRestoreUrl && session.latestCheckpointKey) {
               effectiveRestoreUrl = await this.storage.getDownloadUrl(session.latestCheckpointKey)
             }
@@ -841,7 +858,7 @@ export class SessionOrchestrator {
         return { checkpointKey: session.latestCheckpointKey ?? "" }
       }
 
-      const harness = this.getHarness(session.harnessId)
+      const harness = await this.resolveHarness(session.userId, session.harnessId)
       const checkpointKey = `checkpoints/${session.id}/epoch-${session.writerEpoch}-${Date.now()}.tar.gz`
       const uploadUrl = await this.storage.getUploadUrl(checkpointKey)
       const started = Date.now()

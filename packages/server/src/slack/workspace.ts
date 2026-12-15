@@ -158,30 +158,59 @@ export class SlackWorkspace {
       const threadTs = typeof context.message.metadata.thread_ts === "string"
         ? context.message.metadata.thread_ts
         : undefined
-      const decision = await this.personas.route({
-        channel,
-        threadTs,
-        isDm: channel_type === "im",
-        text,
-      })
-      if (decision.targets.length > 0) {
-        for (const target of decision.targets) {
-          const session = await this.store.getSession(target.persona.sessionId)
-          if (!session) continue
-          const hint = target.reason === "multi_bot_hint"
-            ? ` (Multiple bots listen here: ${[target.persona.name, ...target.otherPersonas].join(", ")}. If this asks for work, post one short line naming the bots; otherwise stay silent.)`
-            : ""
-          const prompt = `[slack:${channel}${threadTs ? `:${threadTs}` : ""}] (${target.reason}${hint})\n${text}`
-          await this.sessions.startTurn({
-            sessionId: session.id,
-            prompt,
-            userId: session.userId,
-            teamId: session.teamId,
-            interactive: false,
-            operationKey: `slack-persona-${target.persona.sessionId}-${context.message.id}`,
-          }).catch(() => {})
+      // DMs always go through linked-account authorization in WorkspaceMessages.handle.
+      if (channel_type !== "im") {
+        const decision = await this.personas.route({
+          channel,
+          threadTs,
+          isDm: false,
+          text,
+        })
+        if (decision.targets.length > 0) {
+          for (const target of decision.targets) {
+            const session = await this.store.getSession(target.persona.sessionId)
+            if (!session) continue
+            const hint = target.reason === "multi_bot_hint"
+              ? ` (Multiple bots listen here: ${[target.persona.name, ...target.otherPersonas].join(", ")}. If this asks for work, post one short line naming the bots; otherwise stay silent.)`
+              : ""
+            const prompt = `[slack:${channel}${threadTs ? `:${threadTs}` : ""}] (${target.reason}${hint})\n${text}`
+            const afterSeq = session.latestEventSeq
+            const started = await this.sessions.startTurn({
+              sessionId: session.id,
+              prompt,
+              userId: session.userId,
+              teamId: session.teamId,
+              interactive: false,
+              operationKey: `slack-persona-${target.persona.sessionId}-${context.message.id}`,
+            }).catch(() => null)
+            if (started) {
+              const runId = started.run.id
+              const stopWatch = this.sessions.watchEvents(
+                session.id,
+                afterSeq,
+                (ev) => {
+                  if (ev.runId !== runId) return
+                  if (ev.kind === "assistant_message" && typeof ev.payload.text === "string" && ev.payload.text.trim()) {
+                    stopWatch()
+                    void new WebClient(settings.botToken, { timeout: 10_000 }).chat.postMessage({
+                      channel,
+                      ...(threadTs ? { thread_ts: threadTs } : {}),
+                      username: target.persona.name,
+                      text: ev.payload.text,
+                    }).then((posted) => {
+                      const replyThread = threadTs ?? (typeof posted.ts === "string" ? posted.ts : undefined)
+                      if (replyThread) void this.personas.recordThreadOwnership(session.id, `${channel}:${replyThread}`)
+                    }).catch(() => {})
+                  } else if (ev.kind === "error") {
+                    stopWatch()
+                  }
+                },
+                () => stopWatch(),
+              )
+            }
+          }
+          return
         }
-        return
       }
       const response = await this.messages.handle(settings.installation, context, channel_type === "im")
       if (this.active === active && (await this.current())?.revision === active.revision) return response

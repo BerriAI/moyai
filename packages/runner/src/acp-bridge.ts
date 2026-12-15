@@ -10,10 +10,10 @@ import {
 import type { RunnerStreamEvent, RunnerTurnRequest } from "@moyai/shared"
 import { withGitHubCredentials } from "./github-credentials.js"
 
-const SAFE_COMMAND_RE = /^[a-zA-Z0-9._/@+-]+$/
+const SAFE_COMMAND_RE = /^[a-zA-Z0-9._@+-]+$/
 
 function isValidHarnessCommand(cmd: string): boolean {
-  return Boolean(cmd) && SAFE_COMMAND_RE.test(cmd) && !cmd.includes("..")
+  return Boolean(cmd) && SAFE_COMMAND_RE.test(cmd) && !cmd.includes("..") && !cmd.includes("/")
 }
 
 function stripTrailingSlashes(value: string): string {
@@ -405,14 +405,6 @@ export class AcpBridge {
 
 async function isCommandAvailable(cmd: string, pathEnv = process.env.PATH ?? ""): Promise<boolean> {
   if (!isValidHarnessCommand(cmd)) return false
-  if (cmd.includes("/")) {
-    try {
-      await access(cmd, constants.X_OK)
-      return true
-    } catch {
-      return false
-    }
-  }
   const pathDirs = pathEnv.split(delimiter).filter(Boolean)
   for (const dir of pathDirs) {
     try {

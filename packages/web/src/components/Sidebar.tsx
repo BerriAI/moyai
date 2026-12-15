@@ -104,14 +104,28 @@ export function Sidebar({
           className={`sidebar-session ${
             activeTab === "sessions" && activeSessionId === s.id ? "selected" : ""
           }`}
-          style={{ paddingLeft: depth > 0 ? `${depth * 14}px` : undefined }}
+          style={{ paddingLeft: depth > 0 ? `${depth * 20 + 18}px` : undefined }}
         >
           {kids.length > 0 && (
             <button
               type="button"
               aria-label={isCollapsed ? `Expand children of ${s.title}` : `Collapse children of ${s.title}`}
-              onClick={() => setCollapsedNodes((prev) => ({ ...prev, [s.id]: !prev[s.id] }))}
-              style={{ background: "none", border: "none", padding: "2px", cursor: "pointer", color: "inherit", display: "inline-flex", alignItems: "center" }}
+              onClick={(e) => {
+                e.stopPropagation()
+                setCollapsedNodes((prev) => ({ ...prev, [s.id]: !prev[s.id] }))
+              }}
+              style={{
+                position: "relative",
+                zIndex: 2,
+                flexShrink: 0,
+                background: "none",
+                border: "none",
+                padding: "2px",
+                cursor: "pointer",
+                color: "inherit",
+                display: "inline-flex",
+                alignItems: "center",
+              }}
             >
               {isCollapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
             </button>

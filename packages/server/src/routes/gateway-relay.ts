@@ -75,7 +75,8 @@ export function registerGatewayRelay(app: FastifyInstance, login: GatewayLogin, 
           headers.set("mcp-session-id", id)
         }
         let body: string | undefined
-        if (!closing) {
+        const expectsBody = !closing && request.method !== "GET"
+        if (expectsBody) {
           if (!request.body || typeof request.body !== "object" || Array.isArray(request.body)) {
             return reply.code(400).send({ error: mcp ? "Expected an MCP request." : "Expected a model request." })
           }
@@ -87,7 +88,9 @@ export function registerGatewayRelay(app: FastifyInstance, login: GatewayLogin, 
         // gateway a bounded chance to release that session even on disconnect.
         const abort = new AbortController()
         if (!closing) reply.raw.once("close", () => abort.abort())
-        const response = await login.request(access.userId, path, {
+        const queryIdx = request.url.indexOf("?")
+        const upstreamPath = queryIdx >= 0 ? `${path}${request.url.slice(queryIdx)}` : path
+        const response = await login.request(access.userId, upstreamPath, {
           method: request.method, headers, body, signal: closing ? AbortSignal.timeout(4000) : abort.signal,
         }, access.revision)
         if (!response.ok || (!mcp && !response.body)) {

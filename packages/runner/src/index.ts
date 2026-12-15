@@ -172,9 +172,26 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     reply.hijack()
   })
 
-  app.get("/jobs", async () => ({ jobs: jobs.list() }))
+  const assertLocalJobCaller = (ip: string | undefined): string | null => {
+    const normalized = ip ?? ""
+    if (normalized !== "127.0.0.1" && normalized !== "::1" && normalized !== "::ffff:127.0.0.1") {
+      return "Job endpoints are restricted to local sandbox callers"
+    }
+    if (!activity.getActivity().sessionId) {
+      return "No active session is bound to this workspace"
+    }
+    return null
+  }
+
+  app.get("/jobs", async (request, reply) => {
+    const denied = assertLocalJobCaller(request.ip)
+    if (denied) return reply.status(403).send({ error: denied })
+    return { jobs: jobs.list() }
+  })
 
   app.post("/jobs", async (request, reply) => {
+    const denied = assertLocalJobCaller(request.ip)
+    if (denied) return reply.status(403).send({ error: denied })
     const body = (request.body ?? {}) as { name?: string; command?: string; cwd?: string; keepAwake?: boolean }
     try {
       const result = await jobs.start(
@@ -193,6 +210,8 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   })
 
   app.get("/jobs/:name/logs", async (request, reply) => {
+    const denied = assertLocalJobCaller(request.ip)
+    if (denied) return reply.status(403).send({ error: denied })
     const { name } = request.params as { name: string }
     const { lines } = request.query as { lines?: string }
     try {
@@ -203,6 +222,8 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   })
 
   app.post("/jobs/:name/stop", async (request, reply) => {
+    const denied = assertLocalJobCaller(request.ip)
+    if (denied) return reply.status(403).send({ error: denied })
     const { name } = request.params as { name: string }
     try {
       return reply.send({ job: await jobs.stop(name) })
@@ -212,6 +233,8 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   })
 
   app.post("/jobs/:name/restart", async (request, reply) => {
+    const denied = assertLocalJobCaller(request.ip)
+    if (denied) return reply.status(403).send({ error: denied })
     const { name } = request.params as { name: string }
     try {
       return reply.send({ job: await jobs.restart(name, lastJobEnv) })
@@ -221,6 +244,8 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   })
 
   app.delete("/jobs/:name", async (request, reply) => {
+    const denied = assertLocalJobCaller(request.ip)
+    if (denied) return reply.status(403).send({ error: denied })
     const { name } = request.params as { name: string }
     try {
       await jobs.remove(name)

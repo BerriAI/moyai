@@ -2,7 +2,7 @@ import { createHash } from "node:crypto"
 import { spawn } from "node:child_process"
 import { existsSync, lstatSync } from "node:fs"
 import { chmod, mkdir, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises"
-import { dirname, join } from "node:path"
+import { dirname, join, resolve, sep } from "node:path"
 import type { HarnessFlavor, RunnerStreamEvent, RunnerTurnRequest } from "@moyai/shared"
 import { MOYAI_CLI_SCRIPT } from "./moyai-cli.js"
 
@@ -170,12 +170,17 @@ export async function prepareVmWorkspace(
   signal: AbortSignal,
   emit: (event: RunnerStreamEvent) => void,
 ): Promise<PreparedWorkspace> {
-  const moyaiDir = join(workspaceDir, ".moyai")
+  const moyaiDir = resolve(workspaceDir, ".moyai")
   const binDir = join(moyaiDir, "bin")
   const skillsDir = join(moyaiDir, "skills")
   const instructionsDir = join(moyaiDir, "instructions.d")
   const setupDir = join(moyaiDir, "setup")
-  const harnessDir = join(moyaiDir, "harness", req.harness.id)
+  const harnessRoot = join(moyaiDir, "harness")
+  const safeHarnessId = req.harness.id.replace(/[^a-zA-Z0-9._-]/g, "_")
+  const harnessDir = resolve(harnessRoot, safeHarnessId)
+  if (!harnessDir.startsWith(harnessRoot + sep)) {
+    throw new Error("Invalid harness ID")
+  }
 
   for (const dir of [binDir, skillsDir, instructionsDir, setupDir, harnessDir, join(moyaiDir, "jobs")]) {
     await mkdir(dir, { recursive: true })
@@ -236,6 +241,22 @@ export async function prepareVmWorkspace(
       : {}),
   }
 
+  const redactSecrets = (text: string): string => {
+    const secrets = [
+      req.gatewayApiKey,
+      req.gatewayMcpToken,
+      req.sessionControl?.token,
+      req.delegation?.token,
+      req.hindsight?.token,
+      req.env.GH_TOKEN,
+      req.env.GITHUB_TOKEN,
+      req.env.ANTHROPIC_API_KEY,
+    ].filter((s): s is string => Boolean(s && s.length >= 6))
+    let clean = text
+    for (const secret of secrets) clean = clean.split(secret).join("[REDACTED]")
+    return clean
+  }
+
   // 1. Harness installScript (once per workspace, re-run on hash change or forceInstall).
   const installScript = req.harness.installScript?.trim() ?? ""
   if (installScript) {
@@ -248,9 +269,10 @@ export async function prepareVmWorkspace(
       await writeFile(scriptPath, installScript, "utf8")
       emit({ type: "status", message: `Running install script for harness '${req.harness.name}'` })
       const res = await runFailFastScript(scriptPath, workspaceDir, vmEnv, signal)
-      await writeFile(join(harnessDir, "install.log"), res.output, "utf8")
+      const safeOut = redactSecrets(res.output)
+      await writeFile(join(harnessDir, "install.log"), safeOut, "utf8")
       if (res.code !== 0) {
-        throw new Error(`Harness install script failed (exit ${res.code}): ${res.output.slice(-600).trim()}`)
+        throw new Error(`Harness install script failed (exit ${res.code}): ${safeOut.slice(-600).trim()}`)
       }
       await writeFile(markerPath, installHash, "utf8")
     }
@@ -278,9 +300,10 @@ export async function prepareVmWorkspace(
         { ...vmEnv, MOYAI_SETUP_SCOPE: scope, FACTORY_SETUP_SCOPE: scope },
         signal,
       )
-      await writeFile(join(setupDir, `${scope}.log`), res.output, "utf8")
+      const safeOut = redactSecrets(res.output)
+      await writeFile(join(setupDir, `${scope}.log`), safeOut, "utf8")
       if (res.code !== 0) {
-        throw new Error(`${scope} setup script failed (exit ${res.code}): ${res.output.slice(-600).trim()}`)
+        throw new Error(`${scope} setup script failed (exit ${res.code}): ${safeOut.slice(-600).trim()}`)
       }
     }
     await writeFile(setupMarker, setupHash, "utf8")
