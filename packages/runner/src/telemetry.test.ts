@@ -288,4 +288,77 @@ describe("@moyai/runner OTel trace propagation", () => {
     assert.ok(!serialized.includes(fakeGatewaySecret))
     assert.ok(serialized.includes("[REDACTED]"))
   })
+
+  it("emits exactly one HTTP span for hijacked streams and for headerless POSTs rejected before preHandler", async () => {
+    const { default: Fastify } = await import("fastify")
+    const { registerRunnerHttpTelemetry } = await import("./telemetry.js")
+
+    const app = Fastify()
+    registerRunnerHttpTelemetry(app, {
+      resolveBodyTraceContext: (request) => {
+        const body = request.body as { attribution?: { traceparent?: string } } | null | undefined
+        return body?.attribution?.traceparent ? { traceparent: body.attribution.traceparent } : undefined
+      },
+    })
+    app.post("/stream", async (_request, reply) => {
+      reply.hijack()
+      reply.raw.writeHead(200, { "content-type": "text/plain" })
+      reply.raw.end("ok")
+      await new Promise<void>((resolve) => {
+        if (reply.raw.closed) resolve()
+        else reply.raw.once("close", resolve)
+      })
+    })
+    // Also simulate a non-hijacked route where reply.raw closes before onResponse runs
+    app.post("/early-close", async (_request, reply) => {
+      reply.raw.emit("close")
+      return { ok: true }
+    })
+
+    await app.listen({ port: 0, host: "127.0.0.1" })
+    const addr = app.server.address() as { port: number }
+    const baseUrl = `http://127.0.0.1:${addr.port}`
+
+    try {
+      const traceId = "44444444444444444444444444444444"
+      const parentId = "5555555555555555"
+
+      const res1 = await fetch(`${baseUrl}/stream`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ attribution: { traceparent: `00-${traceId}-${parentId}-01` } }),
+      })
+      assert.equal(res1.status, 200)
+      assert.equal(await res1.text(), "ok")
+
+      const res2 = await fetch(`${baseUrl}/early-close`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ attribution: { traceparent: `00-${traceId}-${parentId}-01` } }),
+      })
+      assert.equal(res2.status, 200)
+      await res2.text()
+
+      const res3 = await fetch(`${baseUrl}/stream`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{bad json",
+      })
+      assert.equal(res3.status, 400)
+      await res3.text()
+
+      await new Promise((r) => setTimeout(r, 50))
+      const spans = exporter.getFinishedSpans()
+      const streamSpans = spans.filter((s) => s.name === "POST /stream")
+      const earlyCloseSpans = spans.filter((s) => s.name === "POST /early-close")
+
+      assert.equal(streamSpans.length, 2, `expected 1 hijacked + 1 rejected POST /stream span, got ${streamSpans.length}`)
+      assert.equal(earlyCloseSpans.length, 1, `expected exactly 1 POST /early-close span, got ${earlyCloseSpans.length}`)
+      assert.equal(earlyCloseSpans[0].spanContext().traceId, traceId)
+      const rejectedSpan = streamSpans.find((s) => s.attributes["http.response.status_code"] === 400)
+      assert.ok(rejectedSpan, "expected HTTP 400 span for pre-preHandler parse failure")
+    } finally {
+      await app.close()
+    }
+  })
 })
