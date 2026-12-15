@@ -1,6 +1,6 @@
 # Take control of the sandbox desktop
 
-Start a chat with **Codex** or **Claude Code** using the runner image from this branch. The agent and the **Computer** panel share one Linux desktop inside the sandbox. They cannot control your local desktop through this feature.
+Start a chat with **Codex** or **Claude Code** using the Moyai image for the sandbox runner. The agent and the **Computer** panel share one Linux desktop inside the sandbox. They cannot control your local desktop through this feature.
 
 ## Record a demo
 
@@ -46,7 +46,7 @@ The build downloads the image dependencies and a pinned [Playwright Docker secco
 
 ## Run with Moyai
 
-- Deploy the matching server, web and runner builds. The runner image sets `MOYAI_COMPUTER_ENABLED=true`. Set it to `false` to disable Computer. Ordinary chat and tool discovery start no display.
+- The Moyai image sets `MOYAI_COMPUTER_ENABLED=true` for the runner. Set it to `false` to disable Computer. Ordinary chat and tool discovery start no display.
 - Run the runner as its non-root image user. Allow Chromium’s user namespace sandbox. The Docker test shows the required profile. Keep the runner private and allow WebSocket upgrades on the existing Moyai API route. No VNC or browser debugging port is needed.
 - Use the same session signing secret across replicas. Use `MOYAI_AUTH_PROXY_SECRET` in proxy mode or `MOYAI_SESSION_SECRET` for gateway login, OIDC and Temporal development. The key must be at least 32 characters. Single-process development uses an ephemeral key.
 - Computer is available on interactive turns for enabled harnesses whose ACP adapters support HTTP MCP. Bot chats and unattended runs do not receive it. If the button is missing, check the selected agent, active sandbox, runner image and signing configuration.

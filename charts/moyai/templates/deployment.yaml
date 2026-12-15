@@ -1,6 +1,7 @@
 {{- $temporal := .Values.temporal | default dict -}}
 {{- $address := $temporal.address | default "" | trim -}}
 {{- $namespace := $temporal.namespace | default "default" -}}
+{{- $image := printf "%s:%s" .Values.image.repository (.Values.image.tag | toString) -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -33,7 +34,8 @@ spec:
           type: RuntimeDefault
       containers:
         - name: moyai
-          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          image: {{ $image | quote }}
+          command: ["node", "/app/packages/server/dist/index.js"]
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           securityContext:
             allowPrivilegeEscalation: false
@@ -88,10 +90,8 @@ spec:
             - name: OPENSANDBOX_PROTOCOL
               value: {{ .Values.opensandbox.protocol | quote }}
             {{- end }}
-            {{- if .Values.opensandbox.sandboxImage }}
             - name: MOYAI_SANDBOX_IMAGE
-              value: {{ .Values.opensandbox.sandboxImage | quote }}
-            {{- end }}
+              value: {{ .Values.opensandbox.sandboxImage | default $image | quote }}
             {{- with .Values.opensandbox.blueprintResources }}
             - name: MOYAI_BLUEPRINT_RESOURCES
               value: {{ . | mustToJson | quote }}

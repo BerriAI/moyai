@@ -95,6 +95,8 @@ helm upgrade --install moyai charts/moyai --namespace moyai --create-namespace -
 
 When `temporal.address` is set, Moyai starts its Temporal worker alongside the API against that service and pre-existing namespace. Leave `temporal.address` empty for single-process development installs without Temporal.
 
+The chart uses one Moyai image for the server and for OpenSandbox runners. The Deployment starts `node /app/packages/server/dist/index.js`; OpenSandbox starts `node /app/packages/runner/dist/index.js`. By default, the runner follows the server's `image.repository` and `image.tag`. Set `opensandbox.sandboxImage` only if you need a custom sandbox image. If you manage static runner Pods yourself, use the same image with the runner command and set `HOME=/workspace`.
+
 ### Size OpenSandbox workspaces
 
 Set `opensandbox.blueprintResources` in your Helm values to size new sandboxes by blueprint ID.
@@ -121,7 +123,7 @@ The chart's top-level `resources` sets the Moyai server size. If you use
 
 ### Recover turns after a worker restart
 
-Deploy matching server and runner images. Each Moyai Pod runs the API and a Temporal worker together, sharing `nodeSelector` and `podLabels`. The worker uses plaintext gRPC, so use a trusted network. On upgrade, drain any turns started in process before switching all replicas together. Startup requires PostgreSQL and a reachable Temporal service.
+Each Moyai server Pod runs the API and a Temporal worker together, sharing `nodeSelector` and `podLabels`. The worker uses plaintext gRPC, so use a trusted network. On upgrade, drain any turns started in process before switching all replicas together. Startup requires PostgreSQL and a reachable Temporal service.
 
 When `temporal.address` is set in Helm, the task queue defaults to `<release namespace>-<moyai fullname>-sessions`. Use a dedicated queue for each deployment and share it across replicas. Leaving `temporal.address` empty disables the Temporal worker for single-process development installs.
 
