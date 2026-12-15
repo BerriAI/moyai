@@ -1,0 +1,560 @@
+import {
+  constants, createCipheriv, createDecipheriv, createHash, createPublicKey,
+  hkdfSync, randomBytes, verify, type JsonWebKey,
+} from "node:crypto"
+import { z } from "zod"
+import type { AuthUser } from "./auth.js"
+import type { AppConfig } from "../config.js"
+import type { Store } from "../db/store.js"
+import {
+  SESSION_SECONDS, SignInRequired,
+  type DelegatedGatewayLogin, type LoginRef,
+} from "../gateway/login.js"
+import { signInEndpoint, stripTrailingSlashes } from "../gateway/url.js"
+
+const FLOW_SECONDS = 600
+const CLOCK_SKEW_SECONDS = 60
+const DISCOVERY_TTL_MS = 300_000
+const JWKS_TTL_MS = 300_000
+const JWKS_MIN_REFRESH_MS = 10_000
+
+const random = () => randomBytes(32).toString("base64url")
+const digest = (value: string) => createHash("sha256").update(value).digest("base64url")
+
+const OidcDiscoverySchema = z.object({
+  issuer: z.string(),
+  authorization_endpoint: z.string(),
+  token_endpoint: z.string(),
+  jwks_uri: z.string(),
+  revocation_endpoint: z.string().optional(),
+  code_challenge_methods_supported: z.array(z.string()).optional(),
+})
+
+const OidcTokenResponseSchema = z.object({
+  id_token: z.string().min(1).optional(),
+  access_token: z.string().min(1).optional(),
+  refresh_token: z.string().min(1).optional(),
+  expires_in: z.number().int().positive().optional(),
+  token_type: z.string().optional(),
+})
+
+const JwksSchema = z.object({
+  keys: z.array(z.record(z.unknown())),
+})
+
+interface OidcDiscovery {
+  issuer: string
+  authorizationEndpoint: string
+  tokenEndpoint: string
+  jwksUri: string
+  revocationEndpoint?: string
+}
+
+interface OidcFlow {
+  state: string
+  nonce: string
+  verifier: string
+  expires: number
+}
+
+interface OidcTokenState {
+  bearerToken: string
+  refreshToken: string | null
+  renewAt: number
+}
+
+interface OidcGrant {
+  user: AuthUser
+  sub: string
+  revision: string
+  expires: number
+  tokens: OidcTokenState | null
+}
+
+interface VerifiedIdToken {
+  sub: string
+  email: string | null
+  name: string | null
+  teamId: string | null
+  exp: number
+}
+
+const ALG_SPECS: Record<string, {
+  kty: "RSA" | "EC" | "OKP"
+  hash: string | null
+  padding?: number
+  saltLength?: number
+  dsaEncoding?: "ieee-p1363"
+}> = {
+  RS256: { kty: "RSA", hash: "sha256" },
+  RS384: { kty: "RSA", hash: "sha384" },
+  RS512: { kty: "RSA", hash: "sha512" },
+  PS256: { kty: "RSA", hash: "sha256", padding: constants.RSA_PKCS1_PSS_PADDING, saltLength: 32 },
+  PS384: { kty: "RSA", hash: "sha384", padding: constants.RSA_PKCS1_PSS_PADDING, saltLength: 48 },
+  PS512: { kty: "RSA", hash: "sha512", padding: constants.RSA_PKCS1_PSS_PADDING, saltLength: 64 },
+  ES256: { kty: "EC", hash: "sha256", dsaEncoding: "ieee-p1363" },
+  ES384: { kty: "EC", hash: "sha384", dsaEncoding: "ieee-p1363" },
+  ES512: { kty: "EC", hash: "sha512", dsaEncoding: "ieee-p1363" },
+  EdDSA: { kty: "OKP", hash: null },
+}
+
+function isJwtShape(value: string): boolean {
+  const parts = value.split(".")
+  return parts.length === 3 && parts.every((part) => part.length > 0)
+}
+
+function decodeJwtPart<T>(segment: string): T {
+  const json = Buffer.from(segment, "base64url").toString("utf8")
+  const parsed = JSON.parse(json) as unknown
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new SignInRequired("Sign in with your organization identity provider again.")
+  }
+  return parsed as T
+}
+
+function readJwtExp(token: string): number | null {
+  if (!isJwtShape(token)) return null
+  try {
+    const claims = decodeJwtPart<Record<string, unknown>>(token.split(".")[1])
+    return typeof claims.exp === "number" && Number.isFinite(claims.exp) ? claims.exp : null
+  } catch {
+    return null
+  }
+}
+
+function normalizeScopes(raw: string): string {
+  const parts = raw.trim().split(/\s+/).filter(Boolean)
+  if (!parts.includes("openid")) parts.unshift("openid")
+  return parts.join(" ")
+}
+
+function extractTeamClaim(claims: Record<string, unknown>, claimName: string): string | null {
+  const value = claims[claimName]
+  if (typeof value === "string" && value.trim()) return value.trim()
+  if (Array.isArray(value)) {
+    for (const entry of value) {
+      if (typeof entry === "string" && entry.trim()) return entry.trim()
+    }
+  }
+  return null
+}
+
+function computeRenewAt(nowMs: number, expiresAtMs: number): number {
+  const ttlMs = Math.max(0, expiresAtMs - nowMs)
+  return nowMs + Math.max(0, ttlMs - Math.min(60_000, ttlMs / 2))
+}
+
+/** OIDC authorization-code client that forwards IdP-issued JWTs directly to LiteLLM. */
+export class OidcLogin implements DelegatedGatewayLogin {
+  readonly publicUrl: string
+  readonly sessionCookie: string
+  readonly startPath = "/api/auth/oidc/start"
+  readonly callbackPath = "/auth/oidc/callback"
+  readonly hasGatewayExchange: boolean
+  private readonly callback: string
+  private readonly issuer: string
+  private readonly clientId: string
+  private readonly clientSecret?: string
+  private readonly scopes: string
+  private readonly teamClaim: string
+  private readonly audience?: string
+  private readonly gatewayRoot?: string
+  private readonly key: Buffer
+  private cachedDiscovery?: { metadata: OidcDiscovery; until: number }
+  private cachedJwks?: { keys: Record<string, unknown>[]; fetchedAt: number; until: number }
+
+  constructor(config: AppConfig, private readonly store: Store) {
+    if (config.sessionSecret.trim().length < 32) {
+      throw new Error("OIDC sign-in requires MOYAI_SESSION_SECRET with at least 32 characters.")
+    }
+    if (!config.oidcIssuer?.trim()) {
+      throw new Error("MOYAI_AUTH_MODE=oidc requires MOYAI_OIDC_ISSUER.")
+    }
+    if (!config.oidcClientId?.trim()) {
+      throw new Error("MOYAI_AUTH_MODE=oidc requires MOYAI_OIDC_CLIENT_ID.")
+    }
+    this.publicUrl = signInEndpoint(config.publicUrl, "MOYAI_PUBLIC_URL")
+    this.sessionCookie = this.publicUrl.startsWith("https:") ? "__Host-moyai_session" : "moyai_session"
+    this.callback = `${this.publicUrl}${this.callbackPath}`
+    this.issuer = signInEndpoint(config.oidcIssuer.trim(), "MOYAI_OIDC_ISSUER")
+    this.clientId = config.oidcClientId.trim()
+    this.clientSecret = config.oidcClientSecret?.trim() || undefined
+    this.scopes = normalizeScopes(config.oidcScopes)
+    this.teamClaim = config.oidcTeamClaim.trim() || "groups"
+    this.audience = config.oidcAudience?.trim() || undefined
+
+    if (config.litellmApiUrl?.trim()) {
+      this.gatewayRoot = signInEndpoint(config.litellmApiUrl.trim(), "LITELLM_API_URL").replace(/\/v1$/, "")
+      this.hasGatewayExchange = true
+    } else {
+      this.hasGatewayExchange = false
+    }
+
+    this.key = Buffer.from(hkdfSync(
+      "sha256",
+      config.sessionSecret,
+      "moyai-oidc-v2",
+      JSON.stringify([this.issuer, this.clientId, this.callback, this.gatewayRoot ?? ""]),
+      32,
+    ))
+  }
+
+  seal(purpose: string, value: object): string {
+    const iv = randomBytes(12)
+    const cipher = createCipheriv("aes-256-gcm", this.key, iv)
+    cipher.setAAD(Buffer.from(purpose))
+    const ciphertext = Buffer.concat([cipher.update(JSON.stringify(value)), cipher.final()])
+    return Buffer.concat([iv, cipher.getAuthTag(), ciphertext]).toString("base64url")
+  }
+
+  open<T>(purpose: string, sealed?: string | null): T | null {
+    if (!sealed) return null
+    try {
+      const data = Buffer.from(sealed, "base64url")
+      const decipher = createDecipheriv("aes-256-gcm", this.key, data.subarray(0, 12))
+      decipher.setAAD(Buffer.from(purpose))
+      decipher.setAuthTag(data.subarray(12, 28))
+      return JSON.parse(Buffer.concat([decipher.update(data.subarray(28)), decipher.final()]).toString()) as T
+    } catch {
+      return null
+    }
+  }
+
+  private async discovery(): Promise<OidcDiscovery> {
+    if (this.cachedDiscovery && this.cachedDiscovery.until > Date.now()) return this.cachedDiscovery.metadata
+    const response = await fetch(`${this.issuer}/.well-known/openid-configuration`, {
+      redirect: "error", signal: AbortSignal.timeout(10000),
+    })
+    if (!response.ok) throw new Error("OIDC discovery failed")
+    const parsed = OidcDiscoverySchema.parse(await response.json())
+    if (stripTrailingSlashes(parsed.issuer) !== this.issuer) {
+      throw new Error("OIDC discovery issuer mismatch")
+    }
+    if (parsed.code_challenge_methods_supported && !parsed.code_challenge_methods_supported.includes("S256")) {
+      throw new Error("OIDC provider does not advertise S256 PKCE")
+    }
+    const metadata: OidcDiscovery = {
+      issuer: this.issuer,
+      authorizationEndpoint: signInEndpoint(parsed.authorization_endpoint, "OIDC authorization_endpoint"),
+      tokenEndpoint: signInEndpoint(parsed.token_endpoint, "OIDC token_endpoint"),
+      jwksUri: signInEndpoint(parsed.jwks_uri, "OIDC jwks_uri"),
+      revocationEndpoint: parsed.revocation_endpoint
+        ? signInEndpoint(parsed.revocation_endpoint, "OIDC revocation_endpoint")
+        : undefined,
+    }
+    this.cachedDiscovery = { metadata, until: Date.now() + DISCOVERY_TTL_MS }
+    return metadata
+  }
+
+  private async jwks(jwksUri: string, forceRefresh = false): Promise<Record<string, unknown>[]> {
+    const now = Date.now()
+    if (!forceRefresh && this.cachedJwks && this.cachedJwks.until > now) {
+      return this.cachedJwks.keys
+    }
+    if (forceRefresh && this.cachedJwks && now - this.cachedJwks.fetchedAt < JWKS_MIN_REFRESH_MS) {
+      return this.cachedJwks.keys
+    }
+    const response = await fetch(jwksUri, {
+      redirect: "error", signal: AbortSignal.timeout(10000),
+    })
+    if (!response.ok) throw new Error("OIDC JWKS fetch failed")
+    const parsed = JwksSchema.parse(await response.json())
+    this.cachedJwks = { keys: parsed.keys, fetchedAt: now, until: now + JWKS_TTL_MS }
+    return parsed.keys
+  }
+
+  private async verifyIdToken(idToken: string, expectedNonce: string | null, jwksUri: string): Promise<VerifiedIdToken> {
+    if (!isJwtShape(idToken)) {
+      throw new SignInRequired("Invalid OIDC ID token.")
+    }
+    const [rawHeader, rawPayload, rawSignature] = idToken.split(".")
+    const header = decodeJwtPart<{ alg?: unknown; kid?: unknown }>(rawHeader)
+    const alg = typeof header.alg === "string" ? header.alg : ""
+    const spec = ALG_SPECS[alg]
+    if (!spec) throw new SignInRequired("Unsupported OIDC ID token algorithm.")
+    const kid = typeof header.kid === "string" ? header.kid : undefined
+
+    const signingInput = Buffer.from(`${rawHeader}.${rawPayload}`)
+    const signature = Buffer.from(rawSignature, "base64url")
+
+    const tryKeys = (keys: Record<string, unknown>[]): boolean => {
+      const candidates = keys.filter((jwk) => {
+        if (jwk.kty !== spec.kty) return false
+        if (jwk.use && jwk.use !== "sig") return false
+        if (typeof jwk.alg === "string" && jwk.alg !== alg) return false
+        if (kid && jwk.kid !== kid) return false
+        return true
+      })
+      for (const jwk of candidates) {
+        try {
+          const publicKey = createPublicKey({ key: jwk as JsonWebKey, format: "jwk" })
+          const keyInput = spec.padding !== undefined
+            ? { key: publicKey, padding: spec.padding, saltLength: spec.saltLength }
+            : spec.dsaEncoding !== undefined
+              ? { key: publicKey, dsaEncoding: spec.dsaEncoding }
+              : publicKey
+          if (verify(spec.hash, signingInput, keyInput, signature)) return true
+        } catch {
+          // Try next candidate key.
+        }
+      }
+      return false
+    }
+
+    let verified = tryKeys(await this.jwks(jwksUri, false))
+    if (!verified) {
+      verified = tryKeys(await this.jwks(jwksUri, true))
+    }
+    if (!verified) throw new SignInRequired("OIDC ID token signature verification failed.")
+
+    const claims = decodeJwtPart<Record<string, unknown>>(rawPayload)
+    if (typeof claims.iss !== "string" || stripTrailingSlashes(claims.iss) !== this.issuer) {
+      throw new SignInRequired("OIDC ID token issuer mismatch.")
+    }
+    if (typeof claims.sub !== "string" || !claims.sub.trim() || claims.sub.length > 255) {
+      throw new SignInRequired("OIDC ID token missing subject.")
+    }
+    const aud = claims.aud
+    const validAud = aud === this.clientId || (Array.isArray(aud) && aud.includes(this.clientId))
+    if (!validAud) throw new SignInRequired("OIDC ID token audience mismatch.")
+    if (Array.isArray(aud) && aud.length > 1 && claims.azp !== this.clientId) {
+      throw new SignInRequired("OIDC ID token authorized party mismatch.")
+    }
+    const nowSec = Math.floor(Date.now() / 1000)
+    if (typeof claims.exp !== "number" || !Number.isFinite(claims.exp) || claims.exp + CLOCK_SKEW_SECONDS <= nowSec) {
+      throw new SignInRequired("OIDC ID token expired.")
+    }
+    if (claims.nbf !== undefined && (typeof claims.nbf !== "number" || !Number.isFinite(claims.nbf) || claims.nbf - CLOCK_SKEW_SECONDS > nowSec)) {
+      throw new SignInRequired("OIDC ID token not yet valid.")
+    }
+    if (claims.iat !== undefined && (typeof claims.iat !== "number" || !Number.isFinite(claims.iat) || claims.iat - CLOCK_SKEW_SECONDS > nowSec)) {
+      throw new SignInRequired("OIDC ID token issued in the future.")
+    }
+    if (expectedNonce !== null && claims.nonce !== expectedNonce) {
+      throw new SignInRequired("OIDC ID token nonce mismatch.")
+    }
+
+    const email = typeof claims.email === "string" && claims.email.trim() ? claims.email.trim() : null
+    const name = typeof claims.name === "string" && claims.name.trim()
+      ? claims.name.trim()
+      : typeof claims.preferred_username === "string" && claims.preferred_username.trim()
+        ? claims.preferred_username.trim()
+        : null
+    const teamId = extractTeamClaim(claims, this.teamClaim)
+
+    return { sub: claims.sub.trim(), email, name, teamId, exp: claims.exp }
+  }
+
+  private buildTokenState(
+    tokenRes: z.infer<typeof OidcTokenResponseSchema>,
+    fallbackIdTokenExpSec: number | null,
+    existingRefreshToken: string | null = null,
+  ): OidcTokenState {
+    const useAccessJwt = Boolean(tokenRes.access_token && isJwtShape(tokenRes.access_token))
+    const bearerToken = useAccessJwt ? tokenRes.access_token! : tokenRes.id_token
+    if (!bearerToken) {
+      throw new SignInRequired("OIDC provider did not return a JWT for LiteLLM authentication.")
+    }
+    const now = Date.now()
+    const jwtExpSec = readJwtExp(bearerToken)
+    const expiresAtMs = jwtExpSec !== null
+      ? jwtExpSec * 1000
+      : tokenRes.expires_in !== undefined
+        ? now + tokenRes.expires_in * 1000
+        : fallbackIdTokenExpSec !== null
+          ? fallbackIdTokenExpSec * 1000
+          : now + 300_000
+    return {
+      bearerToken,
+      refreshToken: tokenRes.refresh_token ?? existingRefreshToken,
+      renewAt: computeRenewAt(now, expiresAtMs),
+    }
+  }
+
+  private async requestIdpToken(tokenEndpoint: string, params: Record<string, string>) {
+    const body = new URLSearchParams({ ...params, client_id: this.clientId })
+    if (this.clientSecret) body.set("client_secret", this.clientSecret)
+    const response = await fetch(tokenEndpoint, {
+      method: "POST",
+      redirect: "error",
+      signal: AbortSignal.timeout(15000),
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body,
+    })
+    if (!response.ok) {
+      if (response.status === 400 || response.status === 401) {
+        const parsed = z.object({ error: z.string() }).safeParse(await response.json().catch(() => null))
+        if (parsed.success && (parsed.data.error === "invalid_grant" || parsed.data.error === "invalid_token")) {
+          throw new SignInRequired("Sign in with your organization identity provider again.")
+        }
+      }
+      throw new Error("OIDC token request failed")
+    }
+    return OidcTokenResponseSchema.parse(await response.json())
+  }
+
+  async begin() {
+    const metadata = await this.discovery()
+    const state = random()
+    const nonce = random()
+    const verifier = random()
+    const flow = this.seal("oidc-flow", {
+      state,
+      nonce,
+      verifier,
+      expires: Date.now() + FLOW_SECONDS * 1000,
+    } satisfies OidcFlow)
+    const params = new URLSearchParams({
+      response_type: "code",
+      client_id: this.clientId,
+      redirect_uri: this.callback,
+      scope: this.scopes,
+      state,
+      nonce,
+      code_challenge: digest(verifier),
+      code_challenge_method: "S256",
+    })
+    if (this.audience) params.set("audience", this.audience)
+    return { url: `${metadata.authorizationEndpoint}?${params}`, flow, maxAge: FLOW_SECONDS }
+  }
+
+  async finish(cookie: string | undefined, state: unknown, code: unknown): Promise<string> {
+    const flow = this.open<OidcFlow>("oidc-flow", cookie)
+    if (!flow || flow.expires <= Date.now() || state !== flow.state || typeof code !== "string" || !code || code.length > 4096) {
+      throw new SignInRequired("Sign in with your organization identity provider again.")
+    }
+    const metadata = await this.discovery()
+    const tokenRes = await this.requestIdpToken(metadata.tokenEndpoint, {
+      grant_type: "authorization_code",
+      code,
+      redirect_uri: this.callback,
+      code_verifier: flow.verifier,
+    })
+    if (!tokenRes.id_token) throw new SignInRequired("OIDC provider did not return an ID token.")
+    const verified = await this.verifyIdToken(tokenRes.id_token, flow.nonce, metadata.jwksUri)
+
+    const user: AuthUser = {
+      id: `oidc-${digest(JSON.stringify([this.issuer, verified.sub, verified.teamId]))}`,
+      email: verified.email ?? "",
+      name: (verified.name ?? verified.email ?? verified.sub).slice(0, 160),
+      role: "member",
+      teamId: verified.teamId,
+    }
+    const revision = random()
+    const tokens = this.hasGatewayExchange ? this.buildTokenState(tokenRes, verified.exp) : null
+    const grant: OidcGrant = {
+      user,
+      sub: verified.sub,
+      revision,
+      expires: Date.now() + SESSION_SECONDS * 1000,
+      tokens,
+    }
+
+    let previous: OidcGrant | null = null
+    await this.store.updateGatewayGrant(user.id, async (current) => {
+      previous = this.open<OidcGrant>(`oidc-grant:${user.id}`, current)
+      return this.seal(`oidc-grant:${user.id}`, grant)
+    })
+    if (previous) await this.revoke(previous)
+    return this.seal("session", { userId: user.id, revision } satisfies LoginRef)
+  }
+
+  private async grant(userId: string, revision?: string): Promise<OidcGrant> {
+    const purpose = `oidc-grant:${userId}`
+    const current = this.open<OidcGrant>(purpose, await this.store.getGatewayGrant(userId))
+    if (!current || current.expires <= Date.now() || (revision && current.revision !== revision)) {
+      throw new SignInRequired("Sign in with your organization identity provider again.")
+    }
+    if (!current.tokens || current.tokens.renewAt > Date.now()) return current
+
+    let refreshed: OidcGrant | null = null
+    await this.store.updateGatewayGrant(userId, async (encrypted) => {
+      const saved = this.open<OidcGrant>(purpose, encrypted)
+      if (!saved || !saved.tokens || saved.revision !== current.revision || saved.expires <= Date.now()) {
+        return encrypted
+      }
+      if (saved.tokens.renewAt > Date.now()) {
+        refreshed = saved
+        return encrypted
+      }
+      if (!saved.tokens.refreshToken) return null
+      try {
+        const metadata = await this.discovery()
+        const tokenRes = await this.requestIdpToken(metadata.tokenEndpoint, {
+          grant_type: "refresh_token",
+          refresh_token: saved.tokens.refreshToken,
+        })
+        let idExp: number | null = null
+        if (tokenRes.id_token) {
+          const verified = await this.verifyIdToken(tokenRes.id_token, null, metadata.jwksUri)
+          if (verified.sub !== saved.sub || verified.teamId !== saved.user.teamId) {
+            return null
+          }
+          idExp = verified.exp
+        }
+        const nextTokens = this.buildTokenState(tokenRes, idExp, saved.tokens.refreshToken)
+        refreshed = { ...saved, tokens: nextTokens }
+        return this.seal(purpose, refreshed)
+      } catch (error) {
+        if (error instanceof SignInRequired) return null
+        throw new Error("OIDC token renewal is temporarily unavailable.")
+      }
+    })
+    if (!refreshed) throw new SignInRequired("Sign in with your organization identity provider again.")
+    return refreshed
+  }
+
+  async identify(cookie?: string): Promise<AuthUser> {
+    const ref = this.open<LoginRef>("session", cookie)
+    if (!ref) throw new SignInRequired("Sign in with your organization identity provider again.")
+    return (await this.grant(ref.userId, ref.revision)).user
+  }
+
+  async account(userId: string) {
+    const { user, revision } = await this.grant(userId)
+    return { user, revision }
+  }
+
+  async request(userId: string, path: string, init: RequestInit = {}, revision?: string) {
+    if (!this.gatewayRoot) {
+      throw new Error("LiteLLM gateway forwarding is not configured")
+    }
+    const grant = await this.grant(userId, revision)
+    if (!grant.tokens) throw new SignInRequired("Sign in with your organization identity provider again.")
+    const headers = new Headers(init.headers)
+    headers.set("authorization", `Bearer ${grant.tokens.bearerToken}`)
+    return fetch(this.gatewayRoot + path, { ...init, headers, redirect: "error" })
+  }
+
+  private async revoke(grant: OidcGrant) {
+    if (!grant.tokens?.refreshToken) return
+    try {
+      const metadata = await this.discovery()
+      if (!metadata.revocationEndpoint) return
+      const body = new URLSearchParams({ token: grant.tokens.refreshToken, client_id: this.clientId })
+      if (this.clientSecret) body.set("client_secret", this.clientSecret)
+      await fetch(metadata.revocationEndpoint, {
+        method: "POST",
+        redirect: "error",
+        signal: AbortSignal.timeout(4000),
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body,
+      }).catch(() => {})
+    } catch {
+      // Best-effort revocation on logout.
+    }
+  }
+
+  async logout(cookie?: string) {
+    const ref = this.open<LoginRef>("session", cookie)
+    if (!ref) return
+    let removed: OidcGrant | null = null
+    await this.store.updateGatewayGrant(ref.userId, async (encrypted) => {
+      const saved = this.open<OidcGrant>(`oidc-grant:${ref.userId}`, encrypted)
+      if (saved?.revision !== ref.revision) return encrypted
+      removed = saved
+      return null
+    })
+    if (removed) await this.revoke(removed)
+  }
+}
