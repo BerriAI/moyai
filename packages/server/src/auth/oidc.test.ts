@@ -68,6 +68,7 @@ function discoveryDoc() {
 
 const oidcWithGatewayConfig = loadConfig({
   MOYAI_AUTH_MODE: "oidc",
+  MOYAI_TEMPORAL_ENABLED: "false",
   MOYAI_PUBLIC_URL: publicUrl,
   MOYAI_OIDC_ISSUER: idpIssuer,
   MOYAI_OIDC_CLIENT_ID: clientId,
@@ -445,6 +446,7 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
 
     const standaloneConfig = loadConfig({
       MOYAI_AUTH_MODE: "oidc",
+      MOYAI_TEMPORAL_ENABLED: "false",
       MOYAI_PUBLIC_URL: publicUrl,
       MOYAI_OIDC_ISSUER: idpIssuer,
       MOYAI_OIDC_CLIENT_ID: clientId,

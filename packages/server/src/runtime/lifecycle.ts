@@ -276,15 +276,27 @@ export class SessionOrchestrator {
         parentSessionId = chat.id
       }
       const summary = input.prompt.length > 48 ? `${input.prompt.slice(0, 48)}…` : input.prompt
-      const session = await store.createSession({
-        ...this.newSession({
-          userId, teamId, parentSessionId, botId: bot?.id,
-          title: automation ? `[Auto] ${automation.name}` : `${bot?.name}: ${summary}`,
-          harnessId: bot?.harnessId ?? automation?.harnessId,
-          blueprintId: bot?.blueprintId ?? automation?.blueprintId, modelId: bot?.modelId,
-        }),
-        taskKey: key, automationId: automation?.id ?? null,
-      })
+      const session = await withSpan(
+        "moyai.session.create",
+        {
+          "moyai.user_id": userId,
+          "moyai.harness_id": bot?.harnessId ?? automation?.harnessId ?? "claude-code",
+          "moyai.blueprint_id": bot?.blueprintId ?? automation?.blueprintId ?? "portable-default",
+        },
+        async (span) => {
+          const created = await store.createSession({
+            ...this.newSession({
+              userId, teamId, parentSessionId, botId: bot?.id,
+              title: automation ? `[Auto] ${automation.name}` : `${bot?.name}: ${summary}`,
+              harnessId: bot?.harnessId ?? automation?.harnessId,
+              blueprintId: bot?.blueprintId ?? automation?.blueprintId, modelId: bot?.modelId,
+            }),
+            taskKey: key, automationId: automation?.id ?? null,
+          })
+          span.setAttribute("moyai.session_id", created.id)
+          return created
+        },
+      )
       const { run } = await this.enqueueTurn(store, session, {
         sessionId: session.id, prompt: input.prompt, operationKey: key, userId, teamId,
       })

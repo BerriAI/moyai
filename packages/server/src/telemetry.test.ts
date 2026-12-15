@@ -66,6 +66,7 @@ describe("@moyai/server end-to-end OTel traces", () => {
     const config = loadConfig({
       PORT: "0",
       MOYAI_AUTH_MODE: "dev",
+      MOYAI_TEMPORAL_ENABLED: "false",
       MOYAI_SANDBOX_ENDPOINTS: runnerUrl,
       LITELLM_API_BASE: `http://127.0.0.1:${gwPort}/v1`,
       LITELLM_API_KEY: "test-local-key",
@@ -240,6 +241,7 @@ describe("@moyai/server end-to-end OTel traces", () => {
     const config = loadConfig({
       PORT: "0",
       MOYAI_AUTH_MODE: "dev",
+      MOYAI_TEMPORAL_ENABLED: "false",
       MOYAI_SANDBOX_ENDPOINTS: runnerUrl,
       LITELLM_API_BASE: `http://127.0.0.1:${gwPort}/v1`,
       LITELLM_API_KEY: "test-local-key",
@@ -269,12 +271,12 @@ describe("@moyai/server end-to-end OTel traces", () => {
 
     try {
       const now = new Date().toISOString()
-      const sessionId = await scheduler.trigger({
+      const auto = {
         id: "auto-otel-1",
         name: "OTel test automation",
         ownerId: "dev-user",
         botId: null,
-        triggerType: "cron",
+        triggerType: "cron" as const,
         cronExpression: "0 * * * *",
         webhookProvider: null,
         prompt: "run automated check",
@@ -285,7 +287,9 @@ describe("@moyai/server end-to-end OTel traces", () => {
         lastRunAt: null,
         createdAt: now,
         updatedAt: now,
-      })
+      }
+      await store.upsertAutomation(auto)
+      const sessionId = await scheduler.trigger(auto)
       assert.ok(sessionId)
 
       const deadline = Date.now() + 5_000
