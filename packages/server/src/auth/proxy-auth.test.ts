@@ -86,7 +86,10 @@ describe("verified proxy authentication", () => {
     for (const mode of ["proxy", "oidc", "local"]) {
       const app = Fastify()
       await app.register(fastifyCookie)
-      registerAuthRoutes(app, loadConfig({ MOYAI_AUTH_MODE: mode, MOYAI_AUTH_PROXY_SECRET: proxySecret }))
+      const env = mode === "oidc"
+        ? { MOYAI_AUTH_MODE: mode, MOYAI_OIDC_ISSUER: "https://idp.example.com", MOYAI_OIDC_CLIENT_ID: "moyai" }
+        : { MOYAI_AUTH_MODE: mode, MOYAI_AUTH_PROXY_SECRET: proxySecret }
+      registerAuthRoutes(app, loadConfig(env))
       try {
         const response = await app.inject({ method: "POST", url: "/api/auth/login", payload: { email: "admin@example.com", name: "Admin" } })
         assert.equal(response.statusCode, 403)
@@ -122,7 +125,10 @@ describe("verified proxy authentication", () => {
   it("rejects GitHub credentials without verified proxy authentication before startup", async () => {
     const github = { GITHUB_ORGANIZATION: "example-org", GITHUB_APP_ID: "123", GITHUB_APP_SLUG: "example-app", GITHUB_APP_PRIVATE_KEY: "test-key" }
     for (const mode of ["dev", "local", "oidc"]) {
-      await assert.rejects(createServer({ config: loadConfig({ ...github, MOYAI_AUTH_MODE: mode }) }), /requires MOYAI_AUTH_MODE=proxy/)
+      const env = mode === "oidc"
+        ? { ...github, MOYAI_AUTH_MODE: mode, MOYAI_OIDC_ISSUER: "https://idp.example.com", MOYAI_OIDC_CLIENT_ID: "moyai" }
+        : { ...github, MOYAI_AUTH_MODE: mode }
+      await assert.rejects(createServer({ config: loadConfig(env) }), /requires MOYAI_AUTH_MODE=proxy/)
     }
     await assert.rejects(createServer({ config: loadConfig({ ...github, MOYAI_AUTH_MODE: "proxy" }) }), /MOYAI_AUTH_PROXY_SECRET/)
     assert.throws(() => loadConfig({ MOYAI_AUTH_MODE: "proxy", MOYAI_AUTH_PROXY_SECRET: "too-short" }))

@@ -1,0 +1,478 @@
+import assert from "node:assert/strict"
+import { createHash, generateKeyPairSync, sign, type KeyObject } from "node:crypto"
+import { describe, it } from "node:test"
+import { loadConfig } from "../config.js"
+import { MemoryStore } from "../db/store.js"
+import { createServer } from "../index.js"
+import { LiteLLMGateway } from "../gateway/litellm.js"
+import { SignInRequired } from "../gateway/login.js"
+import { OidcLogin } from "./oidc.js"
+
+const idpIssuer = "https://idp.example.test"
+const gatewayUrl = "https://gateway.example.test"
+const publicUrl = "https://moyai.example.test"
+const callback = `${publicUrl}/auth/oidc/callback`
+const clientId = "moyai-web-client"
+const testSecret = ["unit", "test", "oidc", "session", "secret", "32chars"].join("-")
+
+const digest = (value: string) => createHash("sha256").update(value).digest("base64url")
+
+function makeKeyPair(kind: "RS256" | "ES256", kid: string) {
+  const pair = kind === "RS256"
+    ? generateKeyPairSync("rsa", { modulusLength: 2048 })
+    : generateKeyPairSync("ec", { namedCurve: "P-256" })
+  const jwk = { ...pair.publicKey.export({ format: "jwk" }), kid, use: "sig", alg: kind }
+  return { privateKey: pair.privateKey, jwk, alg: kind, kid }
+}
+
+function signJwt(
+  key: { privateKey: KeyObject; alg: "RS256" | "ES256"; kid: string },
+  claims: Record<string, unknown>,
+  headerOverrides: Record<string, unknown> = {},
+): string {
+  const encode = (v: object) => Buffer.from(JSON.stringify(v)).toString("base64url")
+  const header = encode({ typ: "JWT", alg: key.alg, kid: key.kid, ...headerOverrides })
+  const payload = encode(claims)
+  const input = `${header}.${payload}`
+  const sig = key.alg === "ES256"
+    ? sign("sha256", Buffer.from(input), { key: key.privateKey, dsaEncoding: "ieee-p1363" })
+    : sign("sha256", Buffer.from(input), key.privateKey)
+  return `${input}.${sig.toString("base64url")}`
+}
+
+function baseClaims(nonce: string, nowSec: number, overrides: Record<string, unknown> = {}) {
+  return {
+    iss: idpIssuer,
+    sub: "oidc-user-1",
+    aud: clientId,
+    iat: nowSec - 5,
+    exp: nowSec + 600,
+    nonce,
+    email: "alice@example.test",
+    name: "Alice Example",
+    groups: ["eng-platform", "all-staff"],
+    ...overrides,
+  }
+}
+
+function discoveryDoc() {
+  return {
+    issuer: idpIssuer,
+    authorization_endpoint: `${idpIssuer}/oauth2/authorize`,
+    token_endpoint: `${idpIssuer}/oauth2/token`,
+    jwks_uri: `${idpIssuer}/oauth2/jwks`,
+    revocation_endpoint: `${idpIssuer}/oauth2/revoke`,
+    code_challenge_methods_supported: ["S256"],
+  }
+}
+
+const oidcWithGatewayConfig = loadConfig({
+  MOYAI_AUTH_MODE: "oidc",
+  MOYAI_PUBLIC_URL: publicUrl,
+  MOYAI_OIDC_ISSUER: idpIssuer,
+  MOYAI_OIDC_CLIENT_ID: clientId,
+  MOYAI_OIDC_CLIENT_SECRET: "test-client-value",
+  MOYAI_OIDC_AUDIENCE: "litellm-gateway",
+  LITELLM_API_URL: gatewayUrl,
+  MOYAI_SESSION_SECRET: testSecret,
+})
+
+describe("OIDC login and direct LiteLLM JWT forwarding", () => {
+  it("validates required OIDC settings and optional gateway URL", () => {
+    assert.throws(
+      () => loadConfig({ MOYAI_AUTH_MODE: "oidc", MOYAI_OIDC_CLIENT_ID: clientId }),
+      /MOYAI_OIDC_ISSUER/,
+    )
+    assert.throws(
+      () => loadConfig({ MOYAI_AUTH_MODE: "oidc", MOYAI_OIDC_ISSUER: "http://idp.example.test", MOYAI_OIDC_CLIENT_ID: clientId }),
+      /MOYAI_OIDC_ISSUER/,
+    )
+    assert.throws(
+      () => loadConfig({ MOYAI_AUTH_MODE: "oidc", MOYAI_OIDC_ISSUER: idpIssuer }),
+      /MOYAI_OIDC_CLIENT_ID/,
+    )
+    assert.throws(
+      () => loadConfig({
+        MOYAI_AUTH_MODE: "oidc",
+        MOYAI_OIDC_ISSUER: idpIssuer,
+        MOYAI_OIDC_CLIENT_ID: clientId,
+        LITELLM_API_URL: "http://gateway.example.test",
+      }),
+      /LITELLM_API_URL/,
+    )
+    const standalone = loadConfig({
+      MOYAI_AUTH_MODE: "oidc",
+      MOYAI_OIDC_ISSUER: `${idpIssuer}/`,
+      MOYAI_OIDC_CLIENT_ID: clientId,
+      MOYAI_SESSION_SECRET: testSecret,
+    })
+    assert.equal(standalone.oidcIssuer, idpIssuer)
+    assert.equal(standalone.litellmApiUrl, undefined)
+    assert.equal(standalone.oidcTeamClaim, "groups")
+
+    assert.throws(
+      () => new OidcLogin({ ...oidcWithGatewayConfig, sessionSecret: "short" }, new MemoryStore()),
+      /MOYAI_SESSION_SECRET/,
+    )
+  })
+
+  it("verifies RS256 and ES256 ID tokens, handles JWKS key rotation, and rejects bad claims", async (t) => {
+    const rsaKey = makeKeyPair("RS256", "rsa-1")
+    const ecKey = makeKeyPair("ES256", "ec-2")
+    let jwksKeys: Record<string, unknown>[] = [rsaKey.jwk]
+    let jwksFetches = 0
+    let issuedIdToken = ""
+    let now = Date.now()
+    t.mock.method(Date, "now", () => now)
+
+    t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+      assert.equal(init?.redirect, "error")
+      if (url === `${idpIssuer}/.well-known/openid-configuration`) return Response.json(discoveryDoc())
+      if (url === `${idpIssuer}/oauth2/jwks`) {
+        jwksFetches++
+        return Response.json({ keys: jwksKeys })
+      }
+      if (url === `${idpIssuer}/oauth2/token`) {
+        return Response.json({ id_token: issuedIdToken, access_token: "opaque-token" })
+      }
+      throw new Error(`Unexpected fetch: ${url}`)
+    })
+
+    const store = new MemoryStore()
+    const login = new OidcLogin(oidcWithGatewayConfig, store)
+
+    const flow1 = await login.begin()
+    const params1 = new URL(flow1.url).searchParams
+    assert.equal(params1.get("code_challenge_method"), "S256")
+    assert.equal(params1.get("redirect_uri"), callback)
+    assert.equal(params1.get("audience"), "litellm-gateway")
+    assert.ok(params1.get("scope")?.includes("openid"))
+
+    const nowSec = Math.floor(now / 1000)
+    const nonce1 = params1.get("nonce")!
+    const state1 = params1.get("state")!
+
+    // Reject wrong state or mismatched flow cookie.
+    await assert.rejects(login.finish(flow1.flow, "wrong-state", "code-1"), SignInRequired)
+    await assert.rejects(login.finish(undefined, state1, "code-1"), SignInRequired)
+
+    // Reject alg=none, wrong issuer, wrong audience, multi-aud without matching azp, expired exp, wrong nonce.
+    const badTokens = [
+      signJwt(rsaKey, baseClaims(nonce1, nowSec), { alg: "none" }),
+      signJwt(rsaKey, baseClaims(nonce1, nowSec, { iss: "https://evil.example.test" })),
+      signJwt(rsaKey, baseClaims(nonce1, nowSec, { aud: "other-client" })),
+      signJwt(rsaKey, baseClaims(nonce1, nowSec, { aud: [clientId, "other"], azp: "other" })),
+      signJwt(rsaKey, baseClaims(nonce1, nowSec, { exp: nowSec - 120 })),
+      signJwt(rsaKey, baseClaims("wrong-nonce", nowSec)),
+    ]
+    for (const bad of badTokens) {
+      issuedIdToken = bad
+      await assert.rejects(login.finish(flow1.flow, state1, "code-1"), SignInRequired)
+    }
+
+    // Valid RS256 ID token succeeds and extracts teamId from groups claim.
+    issuedIdToken = signJwt(rsaKey, baseClaims(nonce1, nowSec))
+    const session1 = await login.finish(flow1.flow, state1, "code-1")
+    const user1 = await login.identify(session1)
+    assert.equal(user1.email, "alice@example.test")
+    assert.equal(user1.name, "Alice Example")
+    assert.equal(user1.teamId, "eng-platform")
+
+    // Simulate IdP rotating to ES256 key after JWKS cooldown -> forces JWKS refresh and succeeds.
+    now += 15_000
+    jwksKeys = [ecKey.jwk]
+    const flow2 = await login.begin()
+    const params2 = new URL(flow2.url).searchParams
+    issuedIdToken = signJwt(ecKey, baseClaims(params2.get("nonce")!, Math.floor(now / 1000)))
+    const fetchesBefore = jwksFetches
+    const session2 = await login.finish(flow2.flow, params2.get("state"), "code-2")
+    assert.equal(jwksFetches, fetchesBefore + 1)
+    const user2 = await login.identify(session2)
+    assert.equal(user2.id, user1.id)
+  })
+
+  it("forwards IdP JWT directly to LiteLLM without /token exchange or x-litellm-team-id, and refreshes once concurrently", async (t) => {
+    const key = makeKeyPair("ES256", "ec-1")
+    let now = Date.now()
+    t.mock.method(Date, "now", () => now)
+
+    let idpRefreshCount = 0
+    const gatewayRequests: Array<{ url: string; auth: string | null; teamHeader: string | null }> = []
+
+    const store = new MemoryStore()
+    const login = new OidcLogin(oidcWithGatewayConfig, store)
+    const gateway = new LiteLLMGateway(oidcWithGatewayConfig, login)
+
+    let expectedNonce = ""
+    let accessJwt1 = ""
+    let accessJwt2 = ""
+
+    t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+      assert.equal(init?.redirect, "error")
+      if (url === `${idpIssuer}/.well-known/openid-configuration`) return Response.json(discoveryDoc())
+      if (url === `${idpIssuer}/oauth2/jwks`) return Response.json({ keys: [key.jwk] })
+      if (url === `${idpIssuer}/oauth2/token`) {
+        const body = init?.body as URLSearchParams
+        const nowSec = Math.floor(now / 1000)
+        if (body.get("grant_type") === "authorization_code") {
+          assert.equal(body.get("client_secret"), "test-client-value")
+          accessJwt1 = signJwt(key, {
+            iss: idpIssuer, sub: "oidc-user-1", aud: "litellm-gateway",
+            iat: nowSec, exp: nowSec + 600, groups: ["eng-platform"],
+          })
+          return Response.json({
+            id_token: signJwt(key, baseClaims(expectedNonce, nowSec)),
+            access_token: accessJwt1,
+            refresh_token: "oidc-refresh-1",
+            expires_in: 600,
+          })
+        }
+        assert.equal(body.get("grant_type"), "refresh_token")
+        idpRefreshCount++
+        if (idpRefreshCount === 1) {
+          assert.equal(body.get("refresh_token"), "oidc-refresh-1")
+          accessJwt2 = signJwt(key, {
+            iss: idpIssuer, sub: "oidc-user-1", aud: "litellm-gateway",
+            iat: nowSec, exp: nowSec + 600, groups: ["eng-platform"],
+          })
+          return Response.json({
+            id_token: signJwt(key, baseClaims("ignored-on-refresh", nowSec)),
+            access_token: accessJwt2,
+            refresh_token: "oidc-refresh-2",
+            expires_in: 600,
+          })
+        }
+        // Second refresh attempts a team change -> must be refused.
+        return Response.json({
+          id_token: signJwt(key, baseClaims("ignored", nowSec, { groups: ["other-team"] })),
+          access_token: accessJwt2,
+          refresh_token: "oidc-refresh-3",
+        })
+      }
+      if (new URL(url).origin === gatewayUrl) {
+        assert.notEqual(url, `${gatewayUrl}/token`)
+        assert.notEqual(url, `${gatewayUrl}/register`)
+        const headers = new Headers(init?.headers)
+        gatewayRequests.push({
+          url,
+          auth: headers.get("authorization"),
+          teamHeader: headers.get("x-litellm-team-id"),
+        })
+        return Response.json({ data: [{ id: "claude-opus-4-6", owned_by: "anthropic" }] })
+      }
+      throw new Error(`Unexpected fetch: ${url}`)
+    })
+
+    const flow = await login.begin()
+    const params = new URL(flow.url).searchParams
+    expectedNonce = params.get("nonce")!
+    const session = await login.finish(flow.flow, params.get("state"), "auth-code-1")
+    const user = await login.identify(session)
+
+    // Initial request uses accessJwt1 with Bearer auth and no x-litellm-team-id header.
+    const models = await gateway.listModels(user.id)
+    assert.deepEqual(models.map((m) => m.id), ["claude-opus-4-6"])
+    assert.equal(gatewayRequests[0]?.auth, `Bearer ${accessJwt1}`)
+    assert.equal(gatewayRequests[0]?.teamHeader, null)
+
+    // Advance past renewAt -> concurrent callers share a single OIDC refresh_token call.
+    now += 550_000
+    await Promise.all([gateway.listModels(user.id), gateway.listModels(user.id)])
+    assert.equal(idpRefreshCount, 1)
+    assert.equal(gatewayRequests[1]?.auth, `Bearer ${accessJwt2}`)
+    assert.equal(gatewayRequests[2]?.auth, `Bearer ${accessJwt2}`)
+
+    // Advance again -> changed team claim in refreshed ID token invalidates the grant.
+    now += 550_000
+    await assert.rejects(gateway.listModels(user.id), SignInRequired)
+  })
+
+  it("wires OIDC start, callback, session isolation, relay, and logout revocation in createServer()", async (t) => {
+    const key = makeKeyPair("RS256", "rsa-e2e")
+    const revokedTokens: string[] = []
+    let nextNonce = ""
+    let nextSub = "alice-sub"
+    let nextGroup = "team-alpha"
+
+    t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+      if (url === `${idpIssuer}/.well-known/openid-configuration`) return Response.json(discoveryDoc())
+      if (url === `${idpIssuer}/oauth2/jwks`) return Response.json({ keys: [key.jwk] })
+      if (url === `${idpIssuer}/oauth2/token`) {
+        const nowSec = Math.floor(Date.now() / 1000)
+        return Response.json({
+          id_token: signJwt(key, baseClaims(nextNonce, nowSec, { sub: nextSub, groups: [nextGroup] })),
+          access_token: "opaque-access",
+          refresh_token: `refresh-${nextSub}`,
+        })
+      }
+      if (url === `${idpIssuer}/oauth2/revoke`) {
+        const body = init?.body as URLSearchParams
+        revokedTokens.push(body.get("token") ?? "")
+        return new Response(null, { status: 200 })
+      }
+      if (url === `${gatewayUrl}/v1/models`) {
+        const headers = new Headers(init?.headers)
+        assert.ok(headers.get("authorization")?.startsWith("Bearer "))
+        assert.equal(headers.get("x-litellm-team-id"), null)
+        return Response.json({ data: [{ id: "claude-opus-4-6", owned_by: "anthropic" }] })
+      }
+      throw new Error(`Unexpected fetch: ${url}`)
+    })
+
+    const server = await createServer({ config: oidcWithGatewayConfig })
+    try {
+      // Unauthenticated requests are rejected, discovery stays public, dev login is disabled.
+      const unauth = await server.app.inject({ method: "GET", url: "/api/me" })
+      assert.equal(unauth.statusCode, 401)
+      const cfg = await server.app.inject({ method: "GET", url: "/api/auth/config" })
+      assert.equal(cfg.statusCode, 200)
+      assert.equal(cfg.json().mode, "oidc")
+      assert.equal(cfg.json().oidcEnabled, true)
+      const devLoginUnauth = await server.app.inject({ method: "POST", url: "/api/auth/login", payload: { email: "x@y.test" } })
+      assert.equal(devLoginUnauth.statusCode, 401)
+
+      // Foreign origin mutation is rejected.
+      const csrf = await server.app.inject({
+        method: "POST",
+        url: "/api/auth/oidc/start",
+        headers: { origin: "https://evil.example.test" },
+      })
+      assert.equal(csrf.statusCode, 403)
+
+      // Sign in as Alice.
+      const start1 = await server.app.inject({ method: "POST", url: "/api/auth/oidc/start" })
+      assert.equal(start1.statusCode, 200)
+      const authUrl1 = new URL(start1.json().url)
+      nextNonce = authUrl1.searchParams.get("nonce")!
+      const flowCookie1 = start1.cookies.find((c) => c.name === "__Host-moyai_oidc_login")!
+      assert.ok(flowCookie1)
+
+      const cb1 = await server.app.inject({
+        method: "GET",
+        url: `/auth/oidc/callback?code=code-alice&state=${encodeURIComponent(authUrl1.searchParams.get("state")!)}`,
+        cookies: { [flowCookie1.name]: flowCookie1.value },
+      })
+      assert.equal(cb1.statusCode, 303)
+      assert.equal(cb1.headers.location, "/")
+      const sessionCookie1 = cb1.cookies.find((c) => c.name === "__Host-moyai_session")!
+      assert.ok(sessionCookie1)
+
+      const me1 = await server.app.inject({
+        method: "GET",
+        url: "/api/me",
+        cookies: { [sessionCookie1.name]: sessionCookie1.value },
+      })
+      assert.equal(me1.statusCode, 200)
+      assert.equal(me1.json().user.teamId, "team-alpha")
+
+      const devLoginAuth = await server.app.inject({
+        method: "POST",
+        url: "/api/auth/login",
+        cookies: { [sessionCookie1.name]: sessionCookie1.value },
+        payload: { email: "x@y.test" },
+      })
+      assert.equal(devLoginAuth.statusCode, 403)
+
+      // Models endpoint forwards the ID token (since access_token was opaque) to LiteLLM.
+      const modelsRes = await server.app.inject({
+        method: "GET",
+        url: "/api/models",
+        cookies: { [sessionCookie1.name]: sessionCookie1.value },
+      })
+      assert.equal(modelsRes.statusCode, 200)
+      assert.deepEqual(modelsRes.json().models.map((m: { id: string }) => m.id), ["claude-opus-4-6"])
+
+      // Create a session as Alice, then sign in as Bob and verify Bob cannot access Alice's session.
+      const created = await server.app.inject({
+        method: "POST",
+        url: "/api/sessions",
+        cookies: { [sessionCookie1.name]: sessionCookie1.value },
+        payload: { harnessId: "claude-code", modelId: "claude-opus-4-6", title: "Alice private" },
+      })
+      assert.equal(created.statusCode, 201)
+      const aliceSessionId = created.json().session.id
+
+      nextSub = "bob-sub"
+      nextGroup = "team-beta"
+      const start2 = await server.app.inject({ method: "POST", url: "/api/auth/oidc/start" })
+      const authUrl2 = new URL(start2.json().url)
+      nextNonce = authUrl2.searchParams.get("nonce")!
+      const flowCookie2 = start2.cookies.find((c) => c.name === "__Host-moyai_oidc_login")!
+      const cb2 = await server.app.inject({
+        method: "GET",
+        url: `/auth/oidc/callback?code=code-bob&state=${encodeURIComponent(authUrl2.searchParams.get("state")!)}`,
+        cookies: { [flowCookie2.name]: flowCookie2.value },
+      })
+      const sessionCookie2 = cb2.cookies.find((c) => c.name === "__Host-moyai_session")!
+      const forbidden = await server.app.inject({
+        method: "GET",
+        url: `/api/sessions/${aliceSessionId}`,
+        cookies: { [sessionCookie2.name]: sessionCookie2.value },
+      })
+      assert.equal(forbidden.statusCode, 404)
+
+      // Logout revokes Alice's refresh token at the IdP and invalidates her Moyai session immediately.
+      const logout = await server.app.inject({
+        method: "POST",
+        url: "/api/auth/logout",
+        cookies: { [sessionCookie1.name]: sessionCookie1.value },
+      })
+      assert.equal(logout.statusCode, 200)
+      assert.deepEqual(revokedTokens, ["refresh-alice-sub"])
+
+      const afterLogout = await server.app.inject({
+        method: "GET",
+        url: "/api/me",
+        cookies: { [sessionCookie1.name]: sessionCookie1.value },
+      })
+      assert.equal(afterLogout.statusCode, 401)
+    } finally {
+      await server.close()
+    }
+  })
+
+  it("supports standalone OIDC mode without LITELLM_API_URL", async (t) => {
+    const key = makeKeyPair("ES256", "ec-standalone")
+    let expectedNonce = ""
+    t.mock.method(globalThis, "fetch", async (url: string) => {
+      if (url === `${idpIssuer}/.well-known/openid-configuration`) return Response.json(discoveryDoc())
+      if (url === `${idpIssuer}/oauth2/jwks`) return Response.json({ keys: [key.jwk] })
+      if (url === `${idpIssuer}/oauth2/token`) {
+        return Response.json({ id_token: signJwt(key, baseClaims(expectedNonce, Math.floor(Date.now() / 1000))) })
+      }
+      throw new Error(`Unexpected fetch: ${url}`)
+    })
+
+    const standaloneConfig = loadConfig({
+      MOYAI_AUTH_MODE: "oidc",
+      MOYAI_PUBLIC_URL: publicUrl,
+      MOYAI_OIDC_ISSUER: idpIssuer,
+      MOYAI_OIDC_CLIENT_ID: clientId,
+      MOYAI_SESSION_SECRET: testSecret,
+    })
+    const server = await createServer({ config: standaloneConfig })
+    try {
+      const start = await server.app.inject({ method: "POST", url: "/api/auth/oidc/start" })
+      const authUrl = new URL(start.json().url)
+      expectedNonce = authUrl.searchParams.get("nonce")!
+      const flowCookie = start.cookies.find((c) => c.name === "__Host-moyai_oidc_login")!
+      const cb = await server.app.inject({
+        method: "GET",
+        url: `/auth/oidc/callback?code=code-1&state=${encodeURIComponent(authUrl.searchParams.get("state")!)}`,
+        cookies: { [flowCookie.name]: flowCookie.value },
+      })
+      assert.equal(cb.statusCode, 303)
+      const sessionCookie = cb.cookies.find((c) => c.name === "__Host-moyai_session")!
+      const me = await server.app.inject({
+        method: "GET",
+        url: "/api/me",
+        cookies: { [sessionCookie.name]: sessionCookie.value },
+      })
+      assert.equal(me.statusCode, 200)
+      assert.equal(me.json().user.email, "alice@example.test")
+      assert.equal(me.json().user.teamId, "eng-platform")
+    } finally {
+      await server.close()
+    }
+  })
+})

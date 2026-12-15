@@ -7,7 +7,7 @@ import {
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
-import { getRequestUser } from "../auth/auth.js"
+import { getRequestUser, isUserScopedAuth } from "../auth/auth.js"
 
 export function registerSessionRoutes(
   app: FastifyInstance,

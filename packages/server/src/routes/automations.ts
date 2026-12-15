@@ -6,7 +6,7 @@ import type { AppConfig } from "../config.js"
 import { PostgresStore, type Store } from "../db/store.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { SignInRequired } from "../gateway/login.js"
-import { getRequestUser } from "../auth/auth.js"
+import { getRequestUser, isUserScopedAuth } from "../auth/auth.js"
 
 const EditableAutomationSchema = AutomationSchema.pick({
   name: true, botId: true, triggerType: true, cronExpression: true, webhookProvider: true,
