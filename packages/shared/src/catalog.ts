@@ -165,3 +165,7 @@ export const DEFAULT_BLUEPRINTS: Blueprint[] = [
     env: {},
   },
 ]
+
+export function preferredHarness(modelId: string) {
+  return /claude|fable|opus|sonnet/i.test(modelId) ? "claude-code" : "codex"
+}

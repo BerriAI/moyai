@@ -6,6 +6,7 @@ import { api } from "../v2-api"
 export interface GatewayAccount {
   name: string
   teamId: string | null
+  role: "member" | "admin"
 }
 
 export function GatewaySignIn({ children }: { children: (account?: GatewayAccount) => React.ReactNode }) {

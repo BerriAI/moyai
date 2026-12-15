@@ -24,6 +24,9 @@ import { registerCatalogRoutes } from "./routes/catalog.js"
 import { registerBotRoutes } from "./routes/bots.js"
 import { AutomationScheduler, registerAutomationRoutes } from "./routes/automations.js"
 import { registerIntegrationRoutes } from "./routes/integrations.js"
+import { registerSlackRoutes } from "./routes/slack.js"
+import { SlackMessages } from "./slack/messages.js"
+import { SlackWorkspace } from "./slack/workspace.js"
 import { GitHubAccess } from "./github.js"
 import { registerGitHubRoutes } from "./routes/github.js"
 import { applicationOrigin, registerProxyApiAuthentication, registerProxyOriginProtection, validateDeploymentAuth } from "./auth/auth.js"
@@ -86,6 +89,16 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerBotRoutes(app, config, store, orchestrator)
   registerAutomationRoutes(app, config, store, scheduler)
   registerIntegrationRoutes(app, config, store, scheduler, gateway)
+  if (login) {
+    const slack = config.databaseUrl
+      ? new SlackWorkspace(store, login, new SlackMessages(store, login, orchestrator, config.defaultModel))
+      : undefined
+    registerSlackRoutes(app, config, slack)
+    if (slack) {
+      app.addHook("onReady", async () => slack.start())
+      app.addHook("onClose", async () => slack.close())
+    }
+  }
   registerGitHubRoutes(app, config, github)
 
   // Internal checkpoint blob relay for remote sandbox Pods when S3 is not configured

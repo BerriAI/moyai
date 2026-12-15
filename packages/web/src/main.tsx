@@ -1,6 +1,6 @@
 import React from "react"
 import { createRoot } from "react-dom/client"
-import type { Approval, HarnessEntry, Session, SessionEvent } from "@moyai/shared"
+import { preferredHarness, type Approval, type HarnessEntry, type Session, type SessionEvent } from "@moyai/shared"
 import "@/theme.css"
 import "./style.css"
 import "./product-shell.css"
@@ -15,6 +15,8 @@ import {
   IntegrationsPanel,
 } from "./components/Panels"
 import { api, subscribeSessionEvents, type ModelItem } from "./v2-api"
+
+const WorkspaceIntegrations = React.lazy(() => import("./components/WorkspaceIntegrations"))
 
 initializeAppearance()
 
@@ -103,9 +105,7 @@ function App({ account }: { account?: GatewayAccount }) {
         const preferred = sorted[0]
         if (preferred) {
           setSelectedModel(preferred.id)
-          if (!/claude|fable|opus|sonnet/i.test(preferred.id)) {
-            setSelectedHarnessState("codex")
-          }
+          setSelectedHarnessState(preferredHarness(preferred.id))
         }
       }),
       refreshSessions(),
@@ -256,7 +256,12 @@ function App({ account }: { account?: GatewayAccount }) {
             }}
           />
         )}
-        {activeTab === "integrations" && <IntegrationsPanel onCreateAutomation={(provider) => { setAutomationTrigger(provider); setActiveTab("automations") }} />}
+        {activeTab === "integrations" && <IntegrationsPanel signedIn={Boolean(account)} onCreateAutomation={(provider) => { setAutomationTrigger(provider); setActiveTab("automations") }} />}
+        {activeTab === "admin" && account?.role === "admin" && (
+          <React.Suspense fallback={<p role="status">Loading workspace integrations…</p>}>
+            <WorkspaceIntegrations />
+          </React.Suspense>
+        )}
       </main>
     </div>
   )

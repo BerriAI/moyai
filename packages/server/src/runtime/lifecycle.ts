@@ -133,6 +133,7 @@ export class SessionOrchestrator {
   async startTurn(params: {
     sessionId: string
     interactive?: boolean
+    loginRevision?: string
     prompt: string
     modelId?: string
     operationKey?: string
@@ -175,7 +176,7 @@ export class SessionOrchestrator {
     })
 
     // Fire-and-forget: execution is independent of client connection
-    void this.executeRun(session.id, run, params.userId, params.teamId ?? session.teamId, params.interactive === true)
+    void this.executeRun(session.id, run, params.userId, params.teamId ?? session.teamId, params.interactive === true, params.loginRevision)
     return { run, deduplicated: false }
   }
 
@@ -185,6 +186,7 @@ export class SessionOrchestrator {
     userId: string,
     teamId: string | null,
     interactive: boolean,
+    loginRevision?: string,
   ): Promise<void> {
     await withSpan(
       "moyai.session.run",
@@ -208,7 +210,7 @@ export class SessionOrchestrator {
 
           if (this.gateway.login && session.userId !== userId) throw new Error("Session owner mismatch")
           // Only user-initiated chat turns can use their delegated MCP tools.
-          const access = await this.gateway.runnerAccess(userId, run.id, traceparent, interactive && !session.botId)
+          const access = await this.gateway.runnerAccess(userId, run.id, traceparent, interactive && !session.botId, loginRevision)
           if (this.gateway.login) relayTokens.push(access.gatewayApiKey)
           if (access.gatewayMcpToken) relayTokens.push(access.gatewayMcpToken)
           const harness = this.getHarness(session.harnessId)

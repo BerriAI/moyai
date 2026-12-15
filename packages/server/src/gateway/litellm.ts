@@ -18,9 +18,9 @@ export class LiteLLMGateway {
     return this.config.litellmApiBase
   }
 
-  async runnerAccess(userId: string, runId: string, traceparent: string, allowMcp = false) {
+  async runnerAccess(userId: string, runId: string, traceparent: string, allowMcp = false, loginRevision?: string) {
     if (!this.login) return { gatewayBaseUrl: this.baseUrl, gatewayApiKey: this.config.litellmApiKey }
-    const { revision, user } = await this.login.account(userId)
+    const { revision, user } = await this.login.account(userId, loginRevision)
     const access = { userId, revision, runId, traceparent, expires: Date.now() + 3600000 }
     return {
       gatewayBaseUrl: `${this.login.publicUrl}/api/internal/gateway/v1`,

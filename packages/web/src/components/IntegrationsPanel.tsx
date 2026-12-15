@@ -6,6 +6,7 @@ import { api, type TriggerStatus } from "../v2-api"
 import { ErrorNotice, ManagementDialog, PanelHeader, SearchField } from "./ManagementUI"
 import "./integrations.css"
 import { GitHubAccess } from "./GitHubAccess"
+import { SlackAccount } from "./SlackAccount"
 
 const MCP_DOCS = "https://docs.litellm.ai/docs/mcp"
 const SLACK_DOCS = "https://docs.slack.dev/apis/events-api/using-http-request-urls/"
@@ -30,7 +31,7 @@ function endpointHost(value?: string): string {
   }
 }
 
-function CopyValue({ value, label, multiline = false }: { value: string; label: string; multiline?: boolean }) {
+export function CopyValue({ value, label, multiline = false }: { value: string; label: string; multiline?: boolean }) {
   const [copied, setCopied] = React.useState(false)
   const [error, setError] = React.useState("")
   React.useEffect(() => {
@@ -61,7 +62,7 @@ function CopyValue({ value, label, multiline = false }: { value: string; label: 
   )
 }
 
-export function IntegrationsPanel({ onCreateAutomation }: { onCreateAutomation: (provider: IntegrationProvider) => void }) {
+export function IntegrationsPanel({ signedIn, onCreateAutomation }: { signedIn: boolean; onCreateAutomation: (provider: IntegrationProvider) => void }) {
   const [mcps, setMcps] = React.useState<GatewayMcpServer[]>([])
   const [gatewayBaseUrl, setGatewayBaseUrl] = React.useState("")
   const [automations, setAutomations] = React.useState<Automation[]>([])
@@ -138,6 +139,7 @@ export function IntegrationsPanel({ onCreateAutomation }: { onCreateAutomation: 
         </PanelHeader>
 
         <GitHubAccess />
+        {signedIn && category !== "triggers" && <SlackAccount />}
 
         <div className="integration-toolbar">
           <div className="integration-filters" aria-label="Integration category">
