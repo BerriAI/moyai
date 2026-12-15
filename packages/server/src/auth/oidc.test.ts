@@ -577,4 +577,60 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
       await assert.rejects(gateway.listModels(user.id), SignInRequired)
     }
   })
+
+  it("allows distinct access_token sub from id_token sub across refresh when consistent", async (t) => {
+    const key = makeKeyPair("ES256", "ec-pairwise")
+    let now = Date.now()
+    t.mock.method(Date, "now", () => now)
+
+    let expectedNonce = ""
+    let refreshAccessSub = "alice@example.test"
+    t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+      if (url === `${idpIssuer}/.well-known/openid-configuration`) return Response.json(discoveryDoc())
+      if (url === `${idpIssuer}/oauth2/jwks`) return Response.json({ keys: [key.jwk] })
+      if (url === `${idpIssuer}/oauth2/token`) {
+        const body = init?.body as URLSearchParams
+        const nowSec = Math.floor(now / 1000)
+        if (body.get("grant_type") === "authorization_code") {
+          return Response.json({
+            id_token: signJwt(key, baseClaims(expectedNonce, nowSec, { sub: "00u-alice", groups: ["team-a"] })),
+            access_token: signJwt(key, {
+              iss: idpIssuer, sub: "alice@example.test", aud: "litellm-gateway",
+              iat: nowSec, exp: nowSec + 600, groups: ["team-a"],
+            }),
+            refresh_token: "pairwise-refresh-1",
+          })
+        }
+        return Response.json({
+          access_token: signJwt(key, {
+            iss: idpIssuer, sub: refreshAccessSub, aud: "litellm-gateway",
+            iat: nowSec, exp: nowSec + 600, groups: ["team-a"],
+          }),
+          refresh_token: "pairwise-refresh-2",
+        })
+      }
+      if (new URL(url).origin === gatewayUrl) {
+        return Response.json({ data: [{ id: "claude-opus-4-6", owned_by: "anthropic" }] })
+      }
+      throw new Error(`Unexpected fetch: ${url}`)
+    })
+
+    const login = new OidcLogin(oidcWithGatewayConfig, new MemoryStore())
+    const gateway = new LiteLLMGateway(oidcWithGatewayConfig, login)
+
+    const flow = await login.begin()
+    expectedNonce = new URL(flow.url).searchParams.get("nonce")!
+    const session = await login.finish(flow.flow, new URL(flow.url).searchParams.get("state"), "code-pairwise")
+    const user = await login.identify(session)
+
+    // Refresh with matching access_token sub ("alice@example.test" != id_token sub "00u-alice") succeeds.
+    now += 550_000
+    const models = await gateway.listModels(user.id)
+    assert.deepEqual(models.map((m) => m.id), ["claude-opus-4-6"])
+
+    // Refresh that changes access_token sub to another user is rejected.
+    refreshAccessSub = "bob@example.test"
+    now += 550_000
+    await assert.rejects(gateway.listModels(user.id), SignInRequired)
+  })
 })
