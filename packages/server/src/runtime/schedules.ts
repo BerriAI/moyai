@@ -74,13 +74,13 @@ export function startScheduleRelay(client: Client, taskQueue: string, store: Pos
       if (stopping) break
       try {
         await client.connection.withDeadline(Date.now() + 5000, () => sync(id))
-      } catch {
-        console.warn(`Moyai will retry syncing schedule ${id}`)
+      } catch (error) {
+        console.warn(`Moyai will retry syncing schedule ${id}: ${error instanceof Error ? error.message : String(error)}`)
       }
     }
   }
   const timer = setInterval(() => {
-    if (!pending) pending = relay().catch(() => console.warn("Could not load pending schedules"))
+    if (!pending) pending = relay().catch(error => console.warn(`Could not load pending schedules: ${error instanceof Error ? error.message : String(error)}`))
       .finally(() => { pending = undefined })
   }, 1000)
   return async () => {
