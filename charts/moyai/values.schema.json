@@ -4,37 +4,11 @@
   "properties": {
     "temporal": {
       "type": "object",
-      "required": ["enabled"],
+      "additionalProperties": false,
       "properties": {
-        "enabled": { "type": "boolean" },
-        "bundled": { "type": "boolean" },
         "address": { "type": "string" },
-        "namespace": { "type": "string" },
-        "taskQueue": { "type": "string" },
-        "server": {
-          "properties": {
-            "config": {
-              "properties": {
-                "namespaces": {
-                  "properties": {
-                    "create": { "type": "boolean" },
-                    "useHelmHooks": { "type": "boolean" },
-                    "namespace": {
-                      "type": "array",
-                      "items": {
-                        "type": "object",
-                        "required": ["name"],
-                        "properties": {
-                          "name": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$" }
-                        }
-                      }
-                    }
-                  }
-                }
-              }
-            }
-          }
-        }
+        "namespace": { "type": "string", "pattern": "^([A-Za-z0-9][A-Za-z0-9._-]*)?$" },
+        "taskQueue": { "type": "string" }
       }
     }
   }
