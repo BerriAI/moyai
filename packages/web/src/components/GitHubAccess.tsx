@@ -92,7 +92,7 @@ export function GitHubAccess({ result, returnError }: { result?: string | null; 
     {!guide && actionError && <ErrorNotice>{actionError}</ErrorNotice>}
     {(notice || (result === "installed" && available)) && <div className="github-access-footnote" role="status">{notice || "GitHub organization connected."}</div>}
     <div className="github-access-footnote"><FolderGit2 size={14} /><span>No repository selection needed when starting a session. Your agent discovers the relevant code from your request.</span>{available && manageLink && <a href={manageLink} target="_blank" rel="noreferrer">Manage access <ExternalLink size={12} /></a>}</div>
-    {status?.accountLinkAvailable && (available || !status.managedApp) && <div className="github-access-footnote">
+    {status && (status.linkedAccount || (status.accountLinkAvailable && (available || !status.managedApp))) && <div className="github-access-footnote">
       <Github size={14} /><span role="status">{status.linkedAccount ? `Connected as ${status.linkedAccount}` : "Link your personal account to GitHub."}</span>
       {status.linkedAccount ? <Button variant="outline" disabled={busy} onClick={() => void disconnect()}>Disconnect</Button>
         : <Button variant="outline" asChild><a href="/api/github/oauth/start">Connect your GitHub account</a></Button>}

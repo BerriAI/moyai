@@ -78,7 +78,8 @@ export class GitHubAccess {
     const settings = await this.connections.settings()
     const client = this.connections.client(settings)
     const link = await this.connections.token(userId, client)
-    const account = { canManage: admin, accountLinkAvailable: Boolean(client), linkedAccount: link?.login ?? null }
+    const canManage = this.connections.canManage(userId, admin, settings)
+    const account = { canManage, accountLinkAvailable: Boolean(client), linkedAccount: link?.login ?? null }
 
     if (!this.appConfigured) {
       const app = this.connections.app(settings)
@@ -94,7 +95,7 @@ export class GitHubAccess {
         organization: organizations[0] ?? null,
         installed: managedApp ? installations.length > 0 : Boolean(link),
         suspended: installations.length > 0 && active.length === 0,
-        installUrl: admin && managedApp ? "/api/github/install/start" : null,
+        installUrl: canManage && managedApp ? "/api/github/install/start" : null,
         manageUrl: installation ? this.manageUrl(installation.account.login, installation.id) : null,
         repositorySelection: null,
         permissions: null,

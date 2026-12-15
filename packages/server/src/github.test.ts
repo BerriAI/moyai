@@ -27,6 +27,55 @@ const repository = (id: number) => ({ id, name: `repo-${id}`, owner: { login: "E
 const json = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json" } })
 
 describe("self-service GitHub access", () => {
+  it("allows an OIDC member to bootstrap GitHub and reserves later installations for the owner or an admin", async () => {
+    const origin = "https://moyai.example.com"
+    const oidcConfig = loadConfig({
+      MOYAI_AUTH_MODE: "oidc", MOYAI_PUBLIC_URL: origin,
+      MOYAI_OIDC_ISSUER: "https://idp.example.com", MOYAI_OIDC_CLIENT_ID: "moyai",
+      MOYAI_SESSION_SECRET: randomBytes(32).toString("base64url"),
+    })
+    const store = new MemoryStore()
+    const identity = { id: "oidc-owner", email: "owner@example.com", name: "Owner", role: "member" as const, teamId: null }
+    const other = { ...identity, id: "oidc-other" }
+    const admin = { ...other, role: "admin" as const }
+    let conversions = 0
+    const stub: typeof fetch = async input => {
+      switch (new URL(String(input)).pathname) {
+        case "/app-manifests/manifest-code/conversions":
+          conversions++
+          return json({ id: 42, slug: "moyai-test", client_id: "client-id", client_secret: randomBytes(32).toString("base64url"), pem: privateKey, webhook_secret: null })
+        case "/login/oauth/access_token": return json({ access_token: randomBytes(32).toString("base64url") })
+        case "/user/installations": return json({ installations: [installation] })
+        case "/app/installations/17": return json(installation)
+        default: throw new Error("Unexpected GitHub path")
+      }
+    }
+    const github = new GitHubAccess(oidcConfig, stub, () => now, store)
+    const { connections } = github
+    assert.equal((await github.status()).canManage, false)
+    assert.equal((await github.status(identity.id)).canManage, true)
+    const stateFrom = (url: string) => new URL(url).searchParams.get("state") ?? undefined
+    const ownerState = stateFrom((await connections.manifest(identity, origin)).action)
+    const otherState = stateFrom((await connections.manifest(other, origin)).action)
+    const install = await connections.convertManifest("manifest-code", ownerState, identity, origin)
+    await assert.rejects(connections.convertManifest("manifest-code", otherState, other, origin), /connection owner/)
+    assert.equal(conversions, 1)
+    connections.state(stateFrom(install), identity, origin, ["install"])
+    await assert.rejects(connections.installUrl(other, origin), /connection owner/)
+    await assert.rejects(connections.authorizeUrl(other, origin, installation.id), /connection owner/)
+    assert.match(await connections.installUrl(admin, origin), /installations\/new/)
+    const oauth = await connections.authorizeUrl(identity, origin, installation.id)
+    assert.equal(await github.completeOAuth("install-code", stateFrom(oauth), identity, origin), true)
+    const replica = new GitHubAccess(oidcConfig, stub, () => now, store)
+    const ownerStatus = await replica.status(identity.id)
+    assert.equal(ownerStatus.canManage, true)
+    assert.deepEqual(ownerStatus.organizations, ["Example"])
+    assert.equal(ownerStatus.installUrl, "/api/github/install/start")
+    const memberStatus = await replica.status(other.id)
+    assert.equal(memberStatus.canManage, false)
+    assert.equal(memberStatus.installUrl, null)
+  })
+
   it("registers the app, verifies installation ownership, and persists private account links across instances", async t => {
     const origin = "https://moyai.example.com"
     const proxySecret = randomBytes(32).toString("base64url")

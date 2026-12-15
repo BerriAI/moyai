@@ -102,7 +102,7 @@ storage:
 auth:
   # For litellm, set gateway.apiBase, publicUrl and sessionSecretExistingSecret.
   # Connect publicUrl in the gateway dashboard.
-  # GitHub organization access requires proxy mode, an organization-restricted access proxy,
+  # Legacy shared GitHub installation overrides require proxy mode, an organization-restricted access proxy,
   # and publicUrl set to the external browser URL.
   mode: dev
   proxy:

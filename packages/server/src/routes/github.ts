@@ -72,7 +72,6 @@ export function registerGitHubRoutes(app: FastifyInstance, config: AppConfig, gi
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     try {
-      service.assertAdmin(user)
       const query = querySchema.parse(request.query)
       const origin = requestOrigin(request, config)
       service.state(query.state, user, origin, ["install"])

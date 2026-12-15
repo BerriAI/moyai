@@ -35,7 +35,7 @@ type GitHubApp = z.infer<typeof AppSchema>
 export type AppKey = { id: string; slug: string; pem: string }
 type OAuthClient = { id: string; secret: string }
 export type Install = { id: number; organization: string }
-type AppSettings = { app: GitHubApp; installations: Install[] }
+type AppSettings = { app: GitHubApp; installations: Install[]; ownerId?: string }
 type Link = { clientId: string; login: string; token: string; expires?: number; refreshToken?: string; refreshExpires?: number }
 
 const appKey = "workspace:github:app"
@@ -92,8 +92,16 @@ export class GitHubConnections {
     }
   }
 
-  assertAdmin(user: AuthUser): void {
-    if (user.role !== "admin") throw new GitHubAccessError("A Moyai administrator must connect GitHub.", 403)
+  canManage(userId: string | undefined, admin: boolean, settings: AppSettings | null): boolean {
+    return Boolean(userId && (admin || (settings
+      ? settings.ownerId === userId
+      : this.config.authMode === "oidc" && !this.overrideConfigured)))
+  }
+
+  private assertCanManage(user: AuthUser, settings: AppSettings | null): void {
+    if (!this.canManage(user.id, user.role === "admin", settings)) {
+      throw new GitHubAccessError("Only the connection owner or a Moyai administrator can manage GitHub.", 403)
+    }
   }
 
   private decode<T>(key: string, raw: string | null): T | null {
@@ -150,8 +158,9 @@ export class GitHubConnections {
   }
 
   async manifest(user: AuthUser, origin: string, organization?: string): Promise<{ action: string; manifest: string }> {
-    this.assertAdmin(user)
-    if (this.overrideConfigured || await this.settings()) throw new GitHubAccessError("A GitHub App is already configured.", 409)
+    const settings = await this.settings()
+    this.assertCanManage(user, settings)
+    if (this.overrideConfigured || settings) throw new GitHubAccessError("A GitHub App is already configured.", 409)
     if (organization && !slug.safeParse(organization).success) throw new GitHubAccessError("Enter a valid GitHub organization name.", 400)
     const action = new URL(organization ? `/organizations/${encodeURIComponent(organization)}/settings/apps/new` : "/settings/apps/new", "https://github.com")
     action.searchParams.set("state", this.signState(user, origin, "manifest"))
@@ -170,22 +179,23 @@ export class GitHubConnections {
   }
 
   async convertManifest(code: string, state: string | undefined, user: AuthUser, origin: string): Promise<string> {
-    this.assertAdmin(user)
     this.state(state, user, origin, ["manifest"])
     if (this.overrideConfigured) throw new GitHubAccessError("A GitHub App is already configured.", 409)
     await this.store.updateGatewayGrant(appKey, async raw => {
-      if (this.decode<AppSettings>(appKey, raw)) throw new GitHubAccessError("A GitHub App is already configured.", 409)
+      const settings = this.decode<AppSettings>(appKey, raw)
+      this.assertCanManage(user, settings)
+      if (settings) throw new GitHubAccessError("A GitHub App is already configured.", 409)
       const app = await this.request(`${api}/app-manifests/${encodeURIComponent(code)}/conversions`, AppSchema, {
         method: "POST", body: "{}",
       })
-      return this.box.seal(appKey, { app, installations: [] } satisfies AppSettings)
+      return this.box.seal(appKey, { app, installations: [], ownerId: user.id } satisfies AppSettings)
     })
     return this.installUrl(user, origin)
   }
 
   async installUrl(user: AuthUser, origin: string): Promise<string> {
-    this.assertAdmin(user)
     const settings = await this.settings()
+    this.assertCanManage(user, settings)
     const app = this.app(settings)
     if (!app || !this.client(settings, true)) throw new GitHubAccessError("GitHub App installation is not configured.", 400)
     const url = new URL(`/apps/${encodeURIComponent(app.slug)}/installations/new`, "https://github.com")
@@ -194,7 +204,9 @@ export class GitHubConnections {
   }
 
   async authorizeUrl(user: AuthUser, origin: string, installationId?: number): Promise<string> {
-    const client = this.client(await this.settings(), installationId !== undefined)
+    const settings = await this.settings()
+    if (installationId !== undefined) this.assertCanManage(user, settings)
+    const client = this.client(settings, installationId !== undefined)
     if (!client) throw new GitHubAccessError("GitHub account linking is not configured.", 400)
     const state = this.signState(user, origin, installationId === undefined ? "link" : "verify-install", installationId)
     const url = new URL(`${oauth}/authorize`)
@@ -204,8 +216,9 @@ export class GitHubConnections {
 
   async completeOAuth(code: string, state: State, user: AuthUser, installations: (token: string) => Promise<Install[]>): Promise<boolean> {
     const verifying = state.kind === "verify-install"
-    if (verifying) this.assertAdmin(user)
-    const client = this.client(await this.settings(), verifying)
+    const settings = await this.settings()
+    if (verifying) this.assertCanManage(user, settings)
+    const client = this.client(settings, verifying)
     if (!client) throw new GitHubAccessError("GitHub account linking is not configured.", 400)
     const response = await this.exchange(client, { code, redirect_uri: new URL(callbackPath, state.origin).href })
     if (verifying) {
@@ -213,6 +226,7 @@ export class GitHubConnections {
       if (!install) throw new GitHubAccessError("This GitHub account cannot access that app installation.", 403)
       await this.store.updateGatewayGrant(appKey, async raw => {
         const settings = this.decode<AppSettings>(appKey, raw)
+        this.assertCanManage(user, settings)
         if (!settings || this.legacyApp || this.client(settings, true)?.id !== client.id) {
           throw new GitHubAccessError("The GitHub App configuration changed. Please try again.", 409)
         }
