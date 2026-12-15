@@ -60,6 +60,7 @@ interface Recovery {
 }
 
 class LostOwnership extends Error {}
+class RunnerBusy extends Error {}
 export class RunnerDisconnected extends Error {
   constructor(readonly workerId: string) {
     super("Runner stream disconnected")
@@ -294,10 +295,16 @@ export class SessionOrchestrator {
       if (!await tx.ownsTurn(command.runId, workerId)) return
       const run = await tx.getRun(command.runId)
       if (!run || run.finishedAt || run.sessionId !== command.sessionId) return
-      await this.finishRun(tx, run, "failed", unavailable)
       return current
     })
-    if (session) await this.interruptRunner(session, command.runId)
+    if (!session) return
+    await this.interruptRunner(session, command.runId)
+    await this.durable.withSession(command.sessionId, async tx => {
+      if (!await tx.ownsTurn(command.runId, workerId)) return
+      const run = await tx.getRun(command.runId)
+      if (!run || run.finishedAt || run.sessionId !== command.sessionId) return
+      await this.finishRun(tx, run, "failed", unavailable)
+    })
   }
 
   private async interruptRunner(session: Session, runId: string): Promise<void> {
@@ -417,14 +424,17 @@ export class SessionOrchestrator {
     })
   }
 
-  private async finishRun(store: Store, run: Run, status: "completed" | "interrupted" | "failed", text: string) {
+  private async finishRun(
+    store: Store, run: Run, status: "completed" | "interrupted" | "failed", text: string,
+    preserveSessionStatus = false,
+  ) {
     const { sessionId } = run
     const failed = status === "failed"
     if (failed) moyaiMetrics.runFailures.add(1, { harness: run.harnessId })
     if (status === "completed") await this.record(store, sessionId, run.id, "assistant_message", { text })
     else await this.record(store, sessionId, run.id, failed ? "error" : "status", { message: text })
     await store.updateRun(run.id, { status, error: failed ? text : null, finishedAt: new Date().toISOString() })
-    await store.updateSession(sessionId, { status: failed ? "failed" : "idle" })
+    if (!preserveSessionStatus) await store.updateSession(sessionId, { status: failed ? "failed" : "idle" })
     const report = await reportTask(store, run, status, text)
     if (report && !this.durable) this.bus.emit(`session:${report.sessionId}`, report)
     if (this.durable && store instanceof PostgresStore) await store.finishTurn(run.id)
@@ -443,11 +453,12 @@ export class SessionOrchestrator {
       let submitted = recovery?.submitted ?? false
       let boundSession: Session | undefined
       let response: Response | undefined
-      const finish = async (status: "completed" | "interrupted" | "failed", text: string) => {
-        await this.writeRun(run, recovery, async store => {
+      const finish = async (status: "completed" | "interrupted" | "failed", text: string): Promise<boolean> => {
+        return this.writeRun(run, recovery, async store => {
           const current = await store.getRun(run.id)
-          if (!current || current.finishedAt) return
+          if (!current || current.finishedAt) return false
           await this.finishRun(store, current, status, text)
+          return true
         })
       }
 
@@ -478,11 +489,26 @@ export class SessionOrchestrator {
           response = await fetch(`${endpoint}/turns/${run.id}/events?${query}`, { headers, redirect: "error", signal })
           // The runner has discarded the requested cursor. Retrying cannot recover it.
           if (response.status === 409) {
-            await this.interruptRunner(session, run.id)
-            return await finish("failed", unavailable)
+            if (await finish("failed", unavailable)) await this.interruptRunner(session, run.id)
+            return
           }
         } else {
-          const body = await this.runnerRequest(session, run, blueprint, actor, traceparent, restoreUrl, secrets)
+          let effectiveRestoreUrl = restoreUrl
+          if (recovery) {
+            const activity = await this.sandboxes.checkActivity(endpoint, headers).catch(err => {
+              throw new RunnerBusy(err instanceof Error ? err.message : String(err))
+            })
+            if (!activity.canRelease) throw new RunnerBusy(activity.reason ?? "Runner is still busy")
+            if (activity.needsRestore && !effectiveRestoreUrl && session.latestCheckpointKey) {
+              effectiveRestoreUrl = await this.storage.getDownloadUrl(session.latestCheckpointKey)
+            }
+          } else if (!effectiveRestoreUrl && session.latestCheckpointKey) {
+            const activity = await this.sandboxes.checkActivity(endpoint, headers)
+            if (activity.needsRestore) {
+              effectiveRestoreUrl = await this.storage.getDownloadUrl(session.latestCheckpointKey)
+            }
+          }
+          const body = await this.runnerRequest(session, run, blueprint, actor, traceparent, effectiveRestoreUrl, secrets)
           if (recovery) {
             await this.writeRun(run, recovery, async store => {
               if (store instanceof PostgresStore) await store.markSubmitted(run.id)
@@ -530,10 +556,12 @@ export class SessionOrchestrator {
         throw new Error("Runner stream ended without a terminal result")
       } catch (error) {
         if (error instanceof LostOwnership) return
+        if (error instanceof RunnerBusy) throw error
         if (recovery?.signal.aborted) throw error
         if (recovery && submitted) throw new RunnerDisconnected(recovery.workerId)
-        if (submitted && boundSession) await this.interruptRunner(boundSession, run.id)
-        await finish("failed", redactTokens(error instanceof Error ? error.message : String(error), ...secrets))
+        if (await finish("failed", redactTokens(error instanceof Error ? error.message : String(error), ...secrets)) && submitted && boundSession) {
+          await this.interruptRunner(boundSession, run.id)
+        }
       } finally {
         clearInterval(renewal)
         await response?.body?.cancel().catch(() => {})
@@ -569,7 +597,7 @@ export class SessionOrchestrator {
         const run = await tx.getRun(active.id)
         if (!run || run.finishedAt) return false
         if (run.status === "queued") {
-          await this.finishRun(tx, run, "interrupted", "Run interrupted by user")
+          await this.finishRun(tx, run, "interrupted", "Run interrupted by user", true)
           return true
         }
         await tx.enqueue({ id: `interrupt-${run.id}`, kind: "interrupt", sessionId, runId: run.id }, session.userId, session.teamId)
@@ -672,6 +700,22 @@ export class SessionOrchestrator {
       const activity = await this.sandboxes.checkActivity(endpoint, headers)
       if (!activity.canRelease) {
         throw new Error(activity.reason ?? "Cannot release sandbox while work is active")
+      }
+      if (activity.needsRestore) {
+        if (this.durable) {
+          await this.durable.withSession(sessionId, async (tx, current) => {
+            if (!["idle", "failed"].includes(current.status) || current.writerEpoch !== session.writerEpoch ||
+                current.sandboxId !== session.sandboxId || current.latestEventSeq !== session.latestEventSeq) {
+              throw new Error("Session changed during checkpoint probe")
+            }
+            await tx.updateSession(sessionId, { sandboxId: null, sandboxEndpoint: null, status: "paused" })
+          })
+        } else {
+          await this.store.updateSession(sessionId, { sandboxId: null, sandboxEndpoint: null, status: "paused" })
+        }
+        await this.sandboxes.release(session.sandboxId, session.sandboxEndpoint, sessionId)
+        await this.emitEvent(sessionId, null, "sandbox_released", { sandboxId: session.sandboxId })
+        return { checkpointKey: session.latestCheckpointKey ?? "" }
       }
 
       const harness = this.getHarness(session.harnessId)

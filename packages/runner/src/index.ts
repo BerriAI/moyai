@@ -1,4 +1,7 @@
+import { createHash } from "node:crypto"
+import { existsSync } from "node:fs"
 import { mkdir, readdir, rm, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
 import { dirname, join, resolve, sep } from "node:path"
 import Fastify, { type FastifyInstance } from "fastify"
 import fastifyRateLimit from "@fastify/rate-limit"
@@ -19,6 +22,18 @@ import {
   uploadBundle,
 } from "./workspace.js"
 
+function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(signal.reason)
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason)
+    signal.addEventListener("abort", onAbort, { once: true })
+    promise.then(
+      (value) => { signal.removeEventListener("abort", onAbort); resolve(value) },
+      (error) => { signal.removeEventListener("abort", onAbort); reject(error) },
+    )
+  })
+}
+
 export interface RunnerOptions {
   workspaceDir?: string
   port?: number
@@ -32,6 +47,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   const activity = new ActivityTracker()
   const bridge = new AcpBridge()
   let turn: TurnStream | undefined
+  let restorePending = false
   const started = new Set<string>()
   const decisions = new Map<string, boolean>()
 
@@ -43,14 +59,25 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     return reply.status(500).send({ error: message })
   })
 
+  const restoreMarker = join(
+    tmpdir(),
+    `moyai-restore-pending-${createHash("sha256").update(resolve(workspaceDir)).digest("hex").slice(0, 16)}`,
+  )
+  const isRestorePending = () => restorePending || existsSync(restoreMarker)
+
+  const activityState = () => ({
+    ...activity.getActivity(),
+    ...(isRestorePending() ? { needsRestore: true } : {}),
+  })
+
   app.get("/health", async () => ({
     status: "ok",
     role: "moyai-runner",
     workspaceDir,
-    activity: activity.getActivity(),
+    activity: activityState(),
   }))
 
-  app.get("/activity", async () => activity.getActivity())
+  app.get("/activity", async () => activityState())
 
   let resetting = false
   app.post("/reset", async (request, reply) => {
@@ -63,6 +90,8 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     resetting = true
     try {
       turn = undefined
+      restorePending = false
+      await rm(restoreMarker, { force: true })
       started.clear()
       decisions.clear()
       await mkdir(workspaceDir, { recursive: true })
@@ -87,6 +116,9 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
 
   app.post("/checkpoint", async (request, reply) => {
     const parsed = RunnerCheckpointRequestSchema.parse(request.body)
+    if (isRestorePending()) {
+      throw new StaleWriterError("Workspace restore did not complete")
+    }
     activity.assertEpoch(parsed.sessionId, parsed.writerEpoch)
     const bundle = await createWorkspaceBundle(workspaceDir, parsed.nativeStatePaths)
     await uploadBundle(parsed.uploadUrl, bundle)
@@ -129,6 +161,9 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     if (resetting || started.has(parsed.runId) || !activity.getActivity().canRelease) {
       throw new StaleWriterError("Turn already started or workspace busy")
     }
+    if (isRestorePending() && !parsed.restoreUrl) {
+      throw new StaleWriterError("Workspace restore did not complete")
+    }
     activity.assertEpoch(parsed.sessionId, parsed.writerEpoch)
     const wsRoot = resolve(workspaceDir)
     const files = Object.entries(parsed.workspaceFiles)
@@ -157,9 +192,27 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     }
     try {
       if (parsed.restoreUrl) {
-        const bundle = await downloadBundle(parsed.restoreUrl)
+        await mkdir(workspaceDir, { recursive: true })
+        const existing = await readdir(workspaceDir)
+        if (existing.length === 0) {
+          restorePending = true
+          await writeFile(restoreMarker, "1", "utf8")
+        }
+        const bundle = await abortable(downloadBundle(parsed.restoreUrl), controller.signal)
+        controller.signal.throwIfAborted()
+        if (!restorePending) {
+          restorePending = true
+          await writeFile(restoreMarker, "1", "utf8")
+        }
+        const entries = await readdir(workspaceDir)
+        await Promise.all(
+          entries.map((entry) => rm(join(workspaceDir, entry), { recursive: true, force: true })),
+        )
         await extractWorkspaceBundle(workspaceDir, bundle)
+        await rm(restoreMarker, { force: true })
+        restorePending = false
       }
+      controller.signal.throwIfAborted()
       for (const [relPath, content] of files) {
         const fullPath = resolve(wsRoot, relPath)
         await mkdir(dirname(fullPath), { recursive: true })
