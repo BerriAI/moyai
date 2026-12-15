@@ -139,12 +139,7 @@ async function deliverSlackReply(botToken: string, target: PendingReply, text: s
 }
 
 function stripBotMention(text: string, botUserId: string): string {
-  const mention = `<@${botUserId}>`
-  let result = text.trim()
-  while (result.startsWith(mention)) {
-    result = result.slice(mention.length).trimStart()
-  }
-  return result
+  return text.replaceAll(`<@${botUserId}>`, "").trim()
 }
 
 export class SlackWorkspace {
@@ -153,13 +148,14 @@ export class SlackWorkspace {
   readonly redirectUrl: string
   private readonly box: SecretBox
   private readonly sessionSecret: string
+  private readonly providedApp?: SlackAppCredentials
   private readonly abort = new AbortController()
   private timer?: NodeJS.Timeout
   private refreshing?: Promise<string>
 
   constructor(
     private readonly store: Store,
-    config: Pick<AppConfig, "sessionSecret" | "publicUrl" | "defaultModel">,
+    config: Pick<AppConfig, "sessionSecret" | "publicUrl" | "defaultModel" | "slackApp">,
     sessions: WorkspaceSessions,
     login?: GatewayLogin,
     private readonly verify = testSlackToken,
@@ -168,6 +164,7 @@ export class SlackWorkspace {
     private readonly deliver = deliverSlackReply,
   ) {
     this.sessionSecret = config.sessionSecret
+    this.providedApp = config.slackApp
     this.box = new SecretBox(config.sessionSecret)
     const baseUrl = trimTrailingSlashes(config.publicUrl)
     this.eventsUrl = `${baseUrl}/hooks/slack/events`
@@ -188,7 +185,9 @@ export class SlackWorkspace {
   async status(): Promise<SlackStatus> {
     const settings = await this.current()
     const base = { eventsUrl: this.eventsUrl, redirectUrl: this.redirectUrl }
-    if (!settings) return { revision: null, ...base, state: "disconnected" }
+    if (!settings) return this.providedApp
+      ? { revision: null, ...base, state: "pending" }
+      : { revision: null, ...base, state: "disconnected" }
     if (!settings.botToken) {
       return { revision: settings.revision, clientId: settings.clientId, ...base, state: "pending" }
     }
@@ -225,7 +224,15 @@ export class SlackWorkspace {
   }
 
   async startOAuth(userId: string): Promise<{ url: string; stateCookie: string }> {
-    const settings = await this.current()
+    let settings = await this.current()
+    if (!settings && this.providedApp) {
+      const credentials = this.providedApp
+      assertWorkspaceEncryptionSecret(this.sessionSecret)
+      await this.store.updateGatewayGrant(settingsKey, async raw => raw ?? this.box.seal(settingsKey, {
+        ...credentials, installation: randomUUID(), revision: randomUUID(),
+      }))
+      settings = await this.current()
+    }
     if (!settings) throw new WorkspaceError("Save your Slack app credentials before installing to Slack.", 400)
     const nonce = randomBytes(24).toString("hex")
     const statePayload: OAuthStatePayload = {
@@ -281,9 +288,8 @@ export class SlackWorkspace {
     return this.status()
   }
 
-  async verifySignature(headers: Record<string, string | string[] | undefined>, rawBody: Buffer | undefined): Promise<SlackSettings | null> {
-    const settings = await this.current()
-    if (!settings?.signingSecret || !rawBody) return null
+  async verifySignature(headers: Record<string, string | string[] | undefined>, rawBody: Buffer | undefined) {
+    if (!rawBody) return null
     const timestamp = headers["x-slack-request-timestamp"]
     const signature = headers["x-slack-signature"]
     if (typeof timestamp !== "string" || !/^\d+$/.test(timestamp) || typeof signature !== "string" || !/^v0=[a-f0-9]{64}$/.test(signature)) {
@@ -291,8 +297,11 @@ export class SlackWorkspace {
     }
     const seconds = Number(timestamp)
     if (!Number.isSafeInteger(seconds) || Math.abs(Date.now() / 1000 - seconds) > 300) return null
-    const expected = `v0=${createHmac("sha256", settings.signingSecret).update(`v0:${timestamp}:`).update(rawBody).digest("hex")}`
-    return equalSecret(signature, expected) ? settings : null
+    const settings = await this.current()
+    const signingSecret = settings?.signingSecret ?? this.providedApp?.signingSecret
+    if (!signingSecret) return null
+    const expected = `v0=${createHmac("sha256", signingSecret).update(`v0:${timestamp}:`).update(rawBody).digest("hex")}`
+    return equalSecret(signature, expected) ? { settings } : null
   }
 
   private async activeBotToken(expectedInstallation: string): Promise<string | null> {
@@ -343,23 +352,27 @@ export class SlackWorkspace {
     await this.deliver(botToken, target, text)
   }
 
-  async handleEvent(payload: unknown): Promise<void> {
+  async handleEvent(payload: unknown, verified?: SlackSettings): Promise<void> {
     if (!isRecord(payload) || payload.type !== "event_callback" || !isRecord(payload.event)) return
     const settings = await this.current()
     if (!settings?.botToken || !settings.workspaceId || !settings.botUserId) return
+    if (verified && (verified.installation !== settings.installation || verified.signingSecret !== settings.signingSecret)) return
     if (payload.team_id !== settings.workspaceId) return
     const event = payload.event
     const eventType = event.type
     const channelType = typeof event.channel_type === "string" ? event.channel_type : undefined
     const isMention = eventType === "app_mention"
     const isDirectMessage = eventType === "message" && channelType === "im"
-    if (!isMention && !isDirectMessage) return
+    const isChannelReply = eventType === "message" && (channelType === "channel" || channelType === "group")
+      && typeof event.thread_ts === "string" && event.thread_ts !== event.ts
+    if (!isMention && !isDirectMessage && !isChannelReply) return
     if (event.subtype || event.bot_id) return
     const userId = typeof event.user === "string" ? event.user : ""
     const channel = typeof event.channel === "string" ? event.channel : ""
     const ts = typeof event.ts === "string" ? event.ts : ""
     const rawText = typeof event.text === "string" ? event.text : ""
     if (!userId || userId === settings.botUserId || !channel || !ts) return
+    if (isChannelReply && rawText.includes(`<@${settings.botUserId}>`)) return
     const direct = channelType === "im"
     const threadTs = typeof event.thread_ts === "string" ? event.thread_ts : (!direct ? ts : undefined)
     const conversationId = threadTs ? `${channel}:${threadTs}` : channel
@@ -389,6 +402,8 @@ export class SlackWorkspace {
       sender: { id: userId },
       conversation: { id: conversationId },
       signal: this.abort.signal,
+      followUpOnly: isChannelReply,
+      reportProgress: !direct,
       reply: replyText => this.postMessage(settings.installation, target, replyText),
     }
     const response = await this.messages.handle(settings.installation, context, direct)

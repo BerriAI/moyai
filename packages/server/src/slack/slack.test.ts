@@ -25,7 +25,7 @@ const user = { id: "litellm-member", teamId: "team" }
 
 function slackEvent(
   text: string,
-  channelType: "im" | "channel" = "im",
+    channelType: "im" | "channel" | "group" = "im",
   sender = "U2",
   opts?: { ts?: string; threadTs?: string; teamId?: string; type?: string },
 ) {
@@ -40,7 +40,7 @@ function slackEvent(
       channel_type: channelType,
       channel,
       user: sender,
-      text: channelType === "channel" ? `<@U1> ${text}` : text,
+      text: channelType !== "im" && opts?.type !== "message" ? `<@U1> ${text}` : text,
       ts,
       ...(opts?.threadTs ? { thread_ts: opts.threadTs } : {}),
     },
@@ -237,6 +237,63 @@ test("encrypted OAuth settings survive restart, validate state, and reject stale
     assert.equal(await store.getGatewayGrant("slack:workspace"), null)
   } finally {
     await restored.close()
+  }
+})
+
+test("operator-provided credentials start Slack OAuth directly and the callback stores the installation", async () => {
+  const devConfig = loadConfig({
+    MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false",
+    MOYAI_PUBLIC_URL: config.publicUrl, MOYAI_SESSION_SECRET: config.sessionSecret,
+    SLACK_CLIENT_ID: appCreds.clientId, SLACK_CLIENT_SECRET: appCreds.clientSecret, SLACK_SIGNING_SECRET: appCreds.signingSecret,
+  })
+  const store = new MemoryStore()
+  const sessions = new SessionOrchestrator(
+    devConfig, store, createSandboxProvider(devConfig), createCheckpointStorage(devConfig), new LiteLLMGateway(devConfig),
+  )
+  const workspace = new SlackWorkspace(
+    store, devConfig, sessions, undefined,
+    async () => ({ workspaceId: "T1", botUserId: "U1", workspace: "Workspace", bot: "Moyai" }),
+    async ({ clientId, clientSecret, code, redirectUri }) => {
+      assert.equal(clientId, appCreds.clientId)
+      assert.equal(clientSecret, appCreds.clientSecret)
+      assert.equal(code, "install-code")
+      assert.equal(redirectUri, workspace.redirectUrl)
+      return { botToken: "bot-token-from-oauth" }
+    },
+  )
+  const app = Fastify({ logger: false })
+  await app.register(fastifyCookie)
+  registerSlackRoutes(app, devConfig, workspace)
+  try {
+    const status = await app.inject({ url: "/api/admin/integrations/slack" })
+    assert.equal(status.json().state, "pending")
+    assert.equal(status.json().revision, null)
+    assert.equal(await store.getGatewayGrant("slack:workspace"), null)
+    const challenge = JSON.stringify({ type: "url_verification", challenge: "challenge" })
+    const challengeResponse = await app.inject({
+      method: "POST", url: "/hooks/slack/events", headers: signSlackBody(appCreds.signingSecret, challenge), payload: challenge,
+    })
+    assert.deepEqual(challengeResponse.json(), { challenge: "challenge" })
+
+    const start = await app.inject({ method: "POST", url: "/api/admin/integrations/slack/oauth/start" })
+    const authorize = new URL(start.json().url)
+    assert.equal(authorize.origin + authorize.pathname, "https://slack.com/oauth/v2/authorize")
+    assert.equal(authorize.searchParams.get("client_id"), appCreds.clientId)
+    assert.ok(authorize.searchParams.get("scope")!.split(",").includes("channels:history"))
+    const state = authorize.searchParams.get("state")!
+    const cookie = String(start.headers["set-cookie"]).split(";")[0]
+    const callback = new URL(workspace.redirectUrl).pathname
+    const rejected = await app.inject({ url: `${callback}?code=install-code&state=wrong`, headers: { cookie } })
+    assert.match(String(rejected.headers.location), /slack_error=.*state/)
+    const installed = await app.inject({ url: `${callback}?code=install-code&state=${state}`, headers: { cookie } })
+    assert.equal(installed.statusCode, 302)
+    assert.equal(installed.headers.location, `${config.publicUrl}/?slack=connected`)
+    assert.deepEqual((await app.inject({ url: "/api/integrations/slack" })).json(), { bot: "Moyai", workspace: "Workspace" })
+    assert.equal((await workspace.current())?.workspaceId, "T1")
+    assert.ok(!(await store.getGatewayGrant("slack:workspace"))!.includes("bot-token-from-oauth"))
+  } finally {
+    await app.close()
+    await workspace.close()
   }
 })
 
@@ -458,6 +515,33 @@ test("separate Slack threads get separate sessions while replies in one thread s
     assert.notEqual(starts[0].sessionId, starts[2].sessionId)
     assert.equal(starts[3].sessionId, starts[4].sessionId)
     assert.notEqual(starts[3].sessionId, starts[5].sessionId)
+  } finally {
+    await workspace.close()
+  }
+})
+
+test("plain channel replies continue only the sender's existing Slack session", async () => {
+  const { send, link, starts, delivered, signIn, workspace } = await setup()
+  try {
+    await signIn("first")
+    for (const sender of ["U2", "U3"]) {
+      const code = (await send(slackEvent("link", "im", sender)))!.split("`")[1]
+      await link(code, false)
+    }
+    const root = "1700.100"
+    const reply = (text: string, sender = "U2", threadTs = root, ts?: string) =>
+      slackEvent(text, "group", sender, { type: "message", threadTs, ts })
+    assert.equal(await send(slackEvent("unrelated top-level message", "group", "U2", { type: "message" })), undefined)
+    assert.equal(await send(reply("before the mention")), undefined)
+    assert.equal(await send(slackEvent("start here", "group", "U2", { ts: root })), "answer")
+    assert.equal(await send(reply("unrelated thread", "U2", "1700.200")), undefined)
+    assert.equal(await send(reply("different linked sender", "U3")), undefined)
+    assert.equal(await send(reply("please continue")), "answer")
+    assert.equal(await send(reply("also <@U1> continue", "U2", root, "1700.102")), undefined)
+    assert.equal(await send(slackEvent("also continue", "group", "U2", { ts: "1700.102", threadTs: root })), "answer")
+    assert.deepEqual(starts.map(turn => turn.prompt), ["start here", "please continue", "also continue"])
+    assert.equal(new Set(starts.map(turn => turn.sessionId)).size, 1)
+    assert.deepEqual(delivered.slice(-3).map(({ target }) => target.threadTs), [root, root, root])
   } finally {
     await workspace.close()
   }

@@ -131,7 +131,7 @@ Runner endpoints belong on the private service network. Internal checkpoint tran
 
 Event providers do not have a browser identity. Expose only the required `/hooks/*` route outside the identity proxy's interactive login, and let Moyai verify that provider's credentials:
 
-- For Slack, set `SLACK_SIGNING_SECRET` to the Slack app's signing secret. Moyai verifies the signature against the original JSON body and rejects timestamps outside a five-minute window. The URL-verification challenge is also signature-checked.
+- The [Slack workspace bot](../README.md#slack-workspace-bot) uses `/hooks/slack/events` and verifies Slack's signature with the signing secret saved in **Admin → Workspace Integrations**. The separate `/hooks/slack` automation trigger uses `SLACK_SIGNING_SECRET` if you enable it. Both check the original body, the request timestamp, and signed URL-verification challenges.
 - For generic webhooks, set `MOYAI_WEBHOOK_SECRET` to a strong random secret, such as 32 random bytes. Send it as `Authorization: Bearer <secret>` with each request. Keep it out of query strings and browser code.
 
 Configured hook secrets are always enforced. When using proxy authentication or any GitHub configuration, a hook with no configured secret is unavailable (`503`); a request with missing or incorrect credentials is rejected (`401`). Unsigned hooks are supported only in development mode with no GitHub configuration. Do not forward proxy identity headers onto these event routes or disable their signature checks to make a provider connect.
