@@ -4,6 +4,7 @@ import { test } from "node:test"
 import Fastify from "fastify"
 import fastifyCookie from "@fastify/cookie"
 import { RunSchema } from "@moyai/shared"
+import { WebClient } from "@slack/web-api"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
 import { GatewayLogin, SignInRequired } from "../gateway/login.js"
@@ -13,7 +14,7 @@ import { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { createSandboxProvider } from "../runtime/opensandbox.js"
 import { createCheckpointStorage } from "../runtime/storage.js"
 import { SecretBox, WorkspaceError, type PendingReply, type WorkspaceSessions } from "../workspace/messages.js"
-import { SlackWorkspace, type SlackOAuthToken } from "./workspace.js"
+import { deliverSlackReply, SlackWorkspace, type SlackOAuthToken } from "./workspace.js"
 
 const config = loadConfig({
   MOYAI_TEMPORAL_ENABLED: "false",
@@ -138,6 +139,55 @@ async function setup(oauthToken: SlackOAuthToken = { botToken: "bot-oauth-token"
   const link = (code: string, allowTools: boolean) => workspace.messages.link(installation, code, user, allowTools)
   return { store, login, starts, signIn, send, link, workspace, makeWorkspace, delivered, status, getRefreshes: () => refreshes }
 }
+
+test("outbound Slack messages render agent Markdown as mrkdwn", async t => {
+  const calls = t.mock.method(WebClient.prototype, "apiCall", async () => ({ ok: true }))
+  const target: PendingReply = {
+    runId: "run", sessionId: "session", cursor: 0, channel: "C1", threadTs: "1700.100",
+    senderId: "U2", userId: user.id, createdAt: Date.now(),
+  }
+  await deliverSlackReply("bot-oauth-token", target, [
+    "# Report",
+    "",
+    "**133** and *italic* with [a link](https://example.com).",
+    "",
+    "- One",
+    "- Two",
+    "",
+    "1. First",
+    "2. Second",
+    "",
+    "```ts",
+    'const literal = "**133**";',
+    "```",
+  ].join("\n"))
+  assert.equal(calls.mock.callCount(), 1)
+  const [method, payload] = calls.mock.calls[0].arguments as unknown[]
+  assert.equal(method, "chat.postMessage")
+  assert.deepEqual(payload, {
+    channel: "C1",
+    thread_ts: "1700.100",
+    text: [
+      "*Report*",
+      "",
+      "\u200b*133*\u200b and \u200b_italic_\u200b with <https://example.com|a link>.",
+      "",
+      "•   One",
+      "•   Two",
+      "",
+      "1.  First",
+      "2.  Second",
+      "",
+      "```",
+      'const literal = "**133**";',
+      "```",
+    ].join("\n"),
+  })
+  const malformedLink = "[example](https://example.com/%zz)"
+  await deliverSlackReply("bot-oauth-token", target, malformedLink)
+  const fallback = (calls.mock.calls[1].arguments as unknown[])[1]
+  assert.deepEqual(fallback, { channel: "C1", thread_ts: "1700.100", text: malformedLink })
+})
 
 test("only a linked sender's opted-in DM can request interactive Gateway tools", async () => {
   const { workspace, send, link, starts, signIn, login } = await setup()

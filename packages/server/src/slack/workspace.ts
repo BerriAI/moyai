@@ -1,6 +1,7 @@
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto"
 import { WebClient } from "@slack/web-api"
 import { slackBotScopes, type SlackStatus } from "@moyai/shared"
+import { slackifyMarkdown } from "slackify-markdown"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import type { GatewayLogin } from "../gateway/login.js"
@@ -130,11 +131,17 @@ async function testSlackToken(botToken: string): Promise<SlackBotIdentity> {
   }
 }
 
-async function deliverSlackReply(botToken: string, target: PendingReply, text: string) {
+export async function deliverSlackReply(botToken: string, target: PendingReply, text: string) {
+  let formatted = text
+  try {
+    formatted = slackifyMarkdown(text).trimEnd() || text
+  } catch {
+    // An unparseable link must not prevent delivery of the reply.
+  }
   await new WebClient(botToken, { timeout: 10_000, retryConfig: { retries: 0 } }).chat.postMessage({
     channel: target.channel,
     ...(target.threadTs ? { thread_ts: target.threadTs } : {}),
-    text,
+    text: formatted,
   })
 }
 
