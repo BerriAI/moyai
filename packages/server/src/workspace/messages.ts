@@ -318,9 +318,9 @@ export class WorkspaceMessages {
       if (event.kind === "status" && event.payload.status === "interrupted") finish("The task was interrupted in Moyai.")
       if (event.kind === "approval_request") {
         const approvalId = typeof event.payload.approvalId === "string" ? event.payload.approvalId : String(event.seq)
-        void this.store.recordWebhookDelivery(`${installation}:approval:${runId}:${approvalId}`, this.channel.id)
-          .then(first => first ? context.reply(`Review the pending approval in your session at ${this.publicUrl}.`) : undefined)
-          .catch(() => {})
+        void this.notifyApproval(installation, runId, approvalId, () =>
+          context.reply(`Review the pending approval in your session at ${this.publicUrl}.`),
+        ).catch(() => {})
       }
     }
     const unsubscribe = this.sessions.watchEvents(sessionId, cursor, receive, () => {
@@ -333,6 +333,29 @@ export class WorkspaceMessages {
     } finally {
       unsubscribe()
       signal.removeEventListener("abort", abort)
+    }
+  }
+
+  private async notifyApproval(installation: string, runId: string, approvalId: string, send: () => Promise<unknown>) {
+    const key = `${this.channel.id}:approval:${installation}:${runId}:${approvalId}`
+    const now = Date.now()
+    let claimed = false
+    await this.store.updateGatewayGrant(key, async raw => {
+      const state = this.box.open<{ sent?: boolean; claimedUntil?: number }>(key, raw)
+      if (state?.sent || (state?.claimedUntil && state.claimedUntil > now)) return raw
+      claimed = true
+      return this.box.seal(key, { claimedUntil: now + pendingClaimLeaseMs })
+    })
+    if (!claimed) return
+    try {
+      await send()
+      await this.store.updateGatewayGrant(key, async () => this.box.seal(key, { sent: true }))
+    } catch (error) {
+      await this.store.updateGatewayGrant(key, async raw => {
+        const state = this.box.open<{ sent?: boolean }>(key, raw)
+        return state?.sent ? raw : null
+      }).catch(() => {})
+      throw error
     }
   }
 }
