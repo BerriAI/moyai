@@ -535,3 +535,90 @@ test("rotating Slack app credentials during an in-flight turn still delivers the
     await workspace.close()
   }
 })
+
+test("failed reply delivery keeps the pending entry so recovery retries it", async () => {
+  const store = new MemoryStore()
+  await store.init()
+  const devConfig = loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_SESSION_SECRET: "a".repeat(32) })
+  const sessions = new SessionOrchestrator(
+    devConfig, store, {} as never, {} as never, { login: undefined } as never, {} as never,
+  )
+  const delivered: string[] = []
+  let failedOnce = false
+  const turns: WorkspaceSessions = {
+    createSession: sessions.createSession.bind(sessions),
+    watchEvents(sessionId, afterSeq, receive, onError) {
+      let closed = false
+      void store.listEvents(sessionId, afterSeq).then(events => {
+        if (closed) return
+        for (const event of events) receive(event)
+      }, onError)
+      return () => { closed = true }
+    },
+    async startTurn(params) {
+      const run = RunSchema.parse({
+        ...params, id: randomUUID(), status: "running", modelId: devConfig.defaultModel,
+        harnessId: "codex", writerEpoch: 1, startedAt: new Date().toISOString(),
+      })
+      await store.appendEvent(params.sessionId, run.id, "assistant_message", { text: "retried-answer" })
+      return { run, deduplicated: false }
+    },
+  }
+  const workspace = new SlackWorkspace(
+    store,
+    devConfig,
+    turns,
+    undefined,
+    async () => ({ workspaceId: "T1", botUserId: "U1", workspace: "Workspace", bot: "Moyai" }),
+    async () => ({ botToken: "oauth-bot-token" }),
+    undefined,
+    async (_botToken, _target, text) => {
+      if (!failedOnce && text === "retried-answer") {
+        failedOnce = true
+        throw new Error("slack 500")
+      }
+      delivered.push(text)
+    },
+  )
+  try {
+    await workspace.saveApp(null, appCreds)
+    await installOAuth(workspace)
+    const { installation } = (await workspace.current())!
+    await workspace.handleEvent(slackEvent("link"))
+    const code = delivered.pop()!.split("`")[1]
+    await workspace.messages.link(installation, code, { id: "user-dev", teamId: "team-default" }, false)
+
+    await workspace.handleEvent(slackEvent("retry me"))
+    assert.equal(delivered.length, 0)
+    // Recovery retries and delivers the pending reply once Slack recovers.
+    await workspace.messages.resumePending(installation, async (_target, text) => { delivered.push(text) }, new AbortController().signal)
+    await new Promise(resolve => setTimeout(resolve, 25))
+    assert.deepEqual(delivered, ["retried-answer"])
+  } finally {
+    await workspace.close()
+  }
+})
+
+test("switching teams creates a fresh session for an existing Slack conversation", async () => {
+  const store = new MemoryStore()
+  await store.init()
+  const config = loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_SESSION_SECRET: "a".repeat(32) })
+  const orchestrator = new SessionOrchestrator(
+    config, store, {} as never, {} as never, { login: undefined } as never, {} as never,
+  )
+  const first = await orchestrator.createSession({
+    userId: "user-1", teamId: "team-a", title: "Slack",
+    conversation: { key: "slack:conversation:inst:U2:user-1:D1" },
+  })
+  const same = await orchestrator.createSession({
+    userId: "user-1", teamId: "team-a", title: "Slack",
+    conversation: { key: "slack:conversation:inst:U2:user-1:D1" },
+  })
+  const switched = await orchestrator.createSession({
+    userId: "user-1", teamId: "team-b", title: "Slack",
+    conversation: { key: "slack:conversation:inst:U2:user-1:D1" },
+  })
+  assert.equal(same.id, first.id)
+  assert.notEqual(switched.id, first.id)
+  assert.equal(switched.teamId, "team-b")
+})

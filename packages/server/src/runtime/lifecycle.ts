@@ -198,8 +198,7 @@ export class SessionOrchestrator {
     await this.store.updateGatewayGrant(key, async (raw, tx) => {
       const saved = this.box.open<{ id: string }>(key, raw)
       const existing = saved && await tx.getSession(saved.id)
-      if (existing) {
-        if (existing.userId !== session.userId || existing.teamId !== session.teamId) throw new SignInRequired()
+      if (existing && existing.userId === session.userId && existing.teamId === session.teamId) {
         session = existing
         return raw
       }

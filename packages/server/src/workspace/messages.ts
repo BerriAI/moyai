@@ -195,23 +195,6 @@ export class WorkspaceMessages {
     return claimed
   }
 
-  private async takePending(installation: string, runId: string): Promise<boolean> {
-    const key = this.pendingKey(installation)
-    const now = Date.now()
-    const cutoff = now - pendingReplyTtlMs
-    let taken = false
-    await this.store.updateGatewayGrant(key, async raw => {
-      const list = (this.box.open<PendingReply[]>(key, raw) ?? [])
-        .filter(item => item.createdAt > cutoff)
-      const entry = list.find(item => item.runId === runId)
-      if (!entry || (entry.claimedUntil && entry.claimedUntil > now)) return raw
-      taken = true
-      const rest = list.filter(item => item.runId !== runId)
-      return rest.length ? this.box.seal(key, rest) : null
-    })
-    return taken
-  }
-
   private async releasePending(installation: string, runId: string) {
     const key = this.pendingKey(installation)
     const cutoff = Date.now() - pendingReplyTtlMs
@@ -349,10 +332,18 @@ export class WorkspaceMessages {
       if (allowed && answer) {
         if (pendingSaved) {
           try {
-            if (!await this.takePending(installation, run.id)) return
+            if (!await this.claimPending(installation, run.id)) return
           } catch {
             return
           }
+          try {
+            await context.reply(answer)
+          } catch {
+            await this.releasePending(installation, run.id).catch(() => {})
+            return
+          }
+          await this.clearPending(installation, run.id).catch(() => {})
+          return
         }
         return answer
       }

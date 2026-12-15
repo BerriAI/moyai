@@ -277,7 +277,7 @@ export class SlackWorkspace {
       }
       return this.box.seal(settingsKey, next)
     })
-    void this.resumePending()
+    void this.resumePending().catch(() => {})
     return this.status()
   }
 
