@@ -20,8 +20,6 @@ export const SECRET_EXCLUDE_PATTERNS = [
   "*credentials*",
   "*secret*",
   ".git/credentials",
-  ".codex/auth.json",
-  ".codex/.tmp",
   ".netrc",
   ".npmrc",
   "node_modules",
@@ -109,13 +107,12 @@ export async function uploadBundle(url: string, data: Buffer): Promise<void> {
   }
 }
 
-export async function downloadBundle(url: string, signal?: AbortSignal): Promise<Buffer> {
+export async function downloadBundle(url: string): Promise<Buffer> {
   const parsed = parseBundleUrl(url)
   if (parsed.protocol === "file:") {
-    return await readFile(parsed.pathname, { signal })
+    return await readFile(parsed.pathname)
   }
-  const timeout = AbortSignal.timeout(90_000)
-  const res = await fetch(parsed, { redirect: "error", signal: signal ? AbortSignal.any([timeout, signal]) : timeout })
+  const res = await fetch(parsed, { redirect: "error" })
   if (!res.ok) {
     throw new Error(`Checkpoint download failed (${res.status}): ${await res.text()}`)
   }

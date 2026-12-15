@@ -422,7 +422,9 @@ export class SessionOrchestrator {
           }
         } else {
           if (recovery) {
-            const activity = await this.sandboxes.checkActivity(endpoint, headers)
+            const activity = await this.sandboxes.checkActivity(endpoint, headers).catch(err => {
+              throw new RunnerBusy(err instanceof Error ? err.message : String(err))
+            })
             if (!activity.canRelease) throw new RunnerBusy(activity.reason ?? "Runner is still busy")
           }
           const body = await this.runnerRequest(session, run, blueprint, actor, traceparent, restoreUrl, secrets)
