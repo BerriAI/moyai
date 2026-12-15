@@ -111,7 +111,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerAutomationRoutes(app, config, store, scheduler)
   registerIntegrationRoutes(app, config, store, scheduler, gateway)
   const slack = config.databaseUrl
-    ? new SlackWorkspace(store, config, orchestrator, login)
+    ? new SlackWorkspace(store, config, orchestrator, gatewayLogin instanceof GatewayLogin ? gatewayLogin : undefined)
     : undefined
   registerSlackRoutes(app, config, slack)
   if (slack) {

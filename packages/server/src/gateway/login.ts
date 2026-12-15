@@ -57,7 +57,7 @@ export interface SessionLogin {
 export interface DelegatedGatewayLogin extends SessionLogin {
   seal(purpose: string, value: object): string
   open<T>(purpose: string, sealed?: string | null): T | null
-  account(userId: string): Promise<{ user: AuthUser; revision: string }>
+  account(userId: string, expectedRevision?: string): Promise<{ user: AuthUser; revision: string }>
   request(userId: string, path: string, init?: RequestInit, revision?: string): Promise<Response>
 }
 
