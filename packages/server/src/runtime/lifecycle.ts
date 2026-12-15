@@ -20,6 +20,34 @@ import { leaseSeconds, type RunnerEndpoint, type SandboxProvider } from "./opens
 import type { CheckpointStorage } from "./storage.js"
 import { GitHubAccess } from "../github.js"
 import { SecretBox } from "../workspace/messages.js"
+import { admitTask, chatSettings, reportTask, taskError, taskKey, type TaskRequest } from "./tasks.js"
+import { delegationAccess } from "./delegation-access.js"
+
+interface NewSession {
+  userId: string
+  teamId?: string | null
+  title?: string
+  harnessId?: string
+  blueprintId?: string
+  modelId?: string
+  folderId?: string | null
+  parentSessionId?: string | null
+  linkedFromSessionId?: string | null
+  botId?: string | null
+  isBotChat?: boolean
+  conversation?: { key: string; loginRevision?: string }
+}
+
+interface TurnInput {
+  interactive?: boolean
+  loginRevision?: string
+  sessionId: string
+  prompt: string
+  modelId?: string
+  operationKey?: string
+  userId: string
+  teamId?: string | null
+}
 
 interface TurnActor {
   userId: string
@@ -159,49 +187,10 @@ export class SessionOrchestrator {
     return evt
   }
 
-  async createSession(params: {
-    userId: string
-    teamId?: string | null
-    title?: string
-    harnessId?: string
-    blueprintId?: string
-    modelId?: string
-    folderId?: string | null
-    parentSessionId?: string | null
-    linkedFromSessionId?: string | null
-    botId?: string | null
-    conversation?: { key: string; loginRevision?: string }
-  }): Promise<Session> {
+  async createSession(params: NewSession): Promise<Session> {
     const { conversation } = params
-    const login = this.gateway.login
-    const account = await login?.account(params.userId, conversation?.loginRevision)
-    const harness = this.getHarness(params.harnessId ?? "claude-code")
-    const blueprint = this.getBlueprint(params.blueprintId ?? "portable-default")
-    const now = new Date().toISOString()
-    let session: Session = {
-      id: `sess-${randomUUID()}`,
-      title: params.title?.trim() || "New session",
-      userId: params.userId,
-      teamId: account ? account.user.teamId : params.teamId ?? null,
-      folderId: params.folderId ?? null,
-      parentSessionId: params.parentSessionId ?? null,
-      linkedFromSessionId: params.linkedFromSessionId ?? null,
-      botId: params.botId ?? null,
-      harnessId: harness.id,
-      blueprintId: blueprint.id,
-      modelId: params.modelId ?? this.config.defaultModel,
-      runtimeProfile: blueprint.runtimeProfile,
-      status: "idle",
-      nativeSessionId: null,
-      sandboxId: null,
-      sandboxEndpoint: null,
-      writerEpoch: 0,
-      latestCheckpointKey: null,
-      latestEventSeq: 0,
-      lastActiveAt: now,
-      createdAt: now,
-      updatedAt: now,
-    }
+    const account = await this.gateway.login?.account(params.userId, conversation?.loginRevision)
+    let session = this.newSession({ ...params, teamId: account ? account.user.teamId : params.teamId })
     if (!conversation) return this.store.createSession(session)
 
     // Commit the session and its encrypted conversation mapping under one lock.
@@ -221,57 +210,133 @@ export class SessionOrchestrator {
     return session
   }
 
-  /**
-   * Starts a turn in the background, independent of client HTTP/SSE connection.
-   * Deduplicates on operationKey so retries never duplicate runs.
-   */
-  async startTurn(params: {
-    sessionId: string
-    interactive?: boolean
-    loginRevision?: string
-    prompt: string
-    modelId?: string
-    operationKey?: string
-    userId: string
-    teamId?: string | null
-  }): Promise<{ run: Run; deduplicated: boolean }> {
+  private newSession(params: NewSession): Session {
+    const harness = this.getHarness(params.harnessId ?? "claude-code")
+    const blueprint = this.getBlueprint(params.blueprintId ?? "portable-default")
+    const now = new Date().toISOString()
+    return {
+      id: `sess-${randomUUID()}`,
+      title: params.title?.trim() || "New session",
+      userId: params.userId,
+      teamId: params.teamId ?? null,
+      isBotChat: params.isBotChat ?? false,
+      folderId: params.folderId ?? null,
+      parentSessionId: params.parentSessionId ?? null,
+      linkedFromSessionId: params.linkedFromSessionId ?? null,
+      botId: params.botId ?? null,
+      harnessId: harness.id,
+      blueprintId: blueprint.id,
+      modelId: params.modelId ?? this.config.defaultModel,
+      runtimeProfile: blueprint.runtimeProfile,
+      status: "idle",
+      nativeSessionId: null,
+      sandboxId: null,
+      sandboxEndpoint: null,
+      writerEpoch: 0,
+      latestCheckpointKey: null,
+      latestEventSeq: 0,
+      lastActiveAt: now,
+      createdAt: now,
+      updatedAt: now,
+    }
+  }
+
+  // A task and its parent notification are committed with the turn command.
+  // No sandbox, model or Temporal RPC runs inside the admission transaction.
+  async startTask(input: TaskRequest) {
+    const { bot, automation, userId } = input
+    const account = await this.gateway.login?.account(userId)
+    const teamId = account ? account.user.teamId : input.teamId ?? null
+    const key = taskKey(input)
+    let notification: SessionEvent | undefined
+    const task = await this.store.withTaskLock(bot?.id ?? null, automation?.id ?? null, async store => {
+      const previous = await store.findTask(key)
+      if (previous) {
+        const run = await store.findRunByOperationKey(previous.id, key)
+        if (!run || run.prompt !== input.prompt) throw taskError(409, "Task key already used for a different request.")
+        return { session: previous, run, deduplicated: true }
+      }
+      if (!await admitTask(store, input)) return null
+      let parentSessionId = input.parentSessionId
+      if (!parentSessionId && bot) {
+        const chat = await store.createSession(this.newSession({ ...chatSettings(bot), userId, teamId }))
+        parentSessionId = chat.id
+      }
+      const summary = input.prompt.length > 48 ? `${input.prompt.slice(0, 48)}…` : input.prompt
+      const session = await store.createSession({
+        ...this.newSession({
+          userId, teamId, parentSessionId, botId: bot?.id,
+          title: automation ? `[Auto] ${automation.name}` : `${bot?.name}: ${summary}`,
+          harnessId: bot?.harnessId ?? automation?.harnessId,
+          blueprintId: bot?.blueprintId ?? automation?.blueprintId, modelId: bot?.modelId,
+        }),
+        taskKey: key, automationId: automation?.id ?? null,
+      })
+      const { run, event } = await this.enqueueTurn(store, session, {
+        sessionId: session.id, prompt: input.prompt, operationKey: key, userId, teamId,
+      })
+      if (parentSessionId) {
+        notification = await store.appendEvent(parentSessionId, null, "task_started", { taskId: session.id, title: session.title })
+      }
+      if (automation) await store.noteAutomationRun(automation.id)
+      return { session, run, event, deduplicated: false }
+    })
+    if (task && !task.deduplicated && !this.durable) {
+      if ("event" in task && task.event) this.bus.emit(`session:${task.run.sessionId}`, task.event)
+      if (notification) this.bus.emit(`session:${notification.sessionId}`, notification)
+      void this.executeRun(task.run, { userId, teamId, interactive: false })
+    }
+    return task ? { session: task.session, run: task.run, deduplicated: task.deduplicated } : null
+  }
+
+  private async enqueueTurn(store: Store, session: Session, params: TurnInput) {
     const operationKey = params.operationKey ?? `op-${randomUUID()}`
+    const existing = await store.findRunByOperationKey(session.id, operationKey)
+    if (existing) return { run: existing, event: undefined, actor: undefined, deduplicated: true }
+    // With Temporal disabled there is no workflow to serialize these runs.
+    // Check under the same session row lock that commits the queued run.
+    if (!this.durable && store instanceof PostgresStore && await store.hasUnfinishedRun(session.id)) {
+      throw new SessionBusy()
+    }
+    let modelId = params.modelId ?? session.modelId
+    if (session.isBotChat && session.botId) {
+      const bot = await store.getBot(session.botId)
+      if (!bot?.enabled) throw taskError(409, "This bot is unavailable.")
+      // A resumed native conversation stays with the harness that created it.
+      modelId = bot.harnessId === session.harnessId ? bot.modelId : session.modelId
+    }
+    if (modelId !== session.modelId) await store.updateSession(session.id, { modelId })
+    const run = await store.createRun({
+      id: `run-${randomUUID()}`, sessionId: session.id, operationKey, status: "queued",
+      prompt: params.prompt, harnessId: session.harnessId, modelId,
+      sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+      traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
+    })
+    const event = await store.appendEvent(session.id, run.id, "user_message", { text: params.prompt, userId: params.userId })
+    const actor: TurnActor = {
+      userId: params.userId, teamId: params.teamId ?? session.teamId,
+      interactive: params.interactive === true, loginRevision: params.loginRevision,
+    }
+    if (this.durable && store instanceof PostgresStore) {
+      await store.enqueue(
+        { id: run.id, kind: "turn", sessionId: session.id, runId: run.id },
+        actor.userId, actor.teamId, actor.interactive, actor.loginRevision,
+      )
+    }
+    return { run, event, actor, deduplicated: false }
+  }
+
+  async startTurn(params: TurnInput): Promise<{ run: Run; deduplicated: boolean }> {
     const enqueue = async (store: Store, session: Session | null) => {
       if (!session) throw new Error(`Session ${params.sessionId} not found`)
-      const existing = await store.findRunByOperationKey(session.id, operationKey)
-      if (existing) return { run: existing }
-      // With Temporal disabled there is no workflow to serialize these runs.
-      // Check under the same session row lock that commits the queued run.
-      if (!this.durable && store instanceof PostgresStore && await store.hasUnfinishedRun(session.id)) {
-        throw new SessionBusy()
-      }
-      const modelId = params.modelId ?? session.modelId
-      if (modelId !== session.modelId) await store.updateSession(session.id, { modelId })
-      const run = await store.createRun({
-        id: `run-${randomUUID()}`, sessionId: session.id, operationKey, status: "queued",
-        prompt: params.prompt, harnessId: session.harnessId, modelId,
-        sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
-        traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
-      })
-      const event = await store.appendEvent(session.id, run.id, "user_message", { text: params.prompt, userId: params.userId })
-      const actor = {
-        userId: params.userId, teamId: params.teamId ?? session.teamId,
-        interactive: params.interactive === true, loginRevision: params.loginRevision,
-      }
-      if (this.durable && store instanceof PostgresStore) {
-        await store.enqueue(
-          { id: run.id, kind: "turn", sessionId: session.id, runId: run.id },
-          actor.userId, actor.teamId, actor.interactive, actor.loginRevision,
-        )
-      }
-      return { run, event, actor }
+      return this.enqueueTurn(store, session, params)
     }
-    const { run, event, actor } = this.store instanceof PostgresStore
+    const { run, event, actor, deduplicated } = this.store instanceof PostgresStore
       ? await this.store.withSession(params.sessionId, enqueue)
       : await enqueue(this.store, await this.store.getSession(params.sessionId))
-    if (!event) return { run, deduplicated: true }
-    if (!this.durable) {
-      this.bus.emit(`session:${run.sessionId}`, event)
+    if (deduplicated) return { run, deduplicated: true }
+    if (!this.durable && actor) {
+      if (event) this.bus.emit(`session:${run.sessionId}`, event)
       void this.executeRun(run, actor)
     }
     return { run, deduplicated: false }
@@ -417,9 +482,17 @@ export class SessionOrchestrator {
     secrets.push(repositories.env.GH_TOKEN ?? "", access.gatewayApiKey)
     if (access.gatewayMcpToken) secrets.push(access.gatewayMcpToken)
     const history = await this.history(run)
+    const botId = session.isBotChat || session.taskKey ? session.botId : null
+    const bot = botId ? await this.store.getBot(botId) : null
+    if (botId && !bot?.enabled) throw new Error("Bot is unavailable")
+    const delegation = session.isBotChat && bot?.maxChildSessions ? delegationAccess(this.config, run.id) : undefined
+    if (delegation) secrets.push(delegation.token)
+    const hindsight = botId ? this.config.hindsightMcp?.[session.userId]?.[botId] : undefined
+    if (hindsight) secrets.push(hindsight.token)
     return JSON.stringify({
       sessionId, runId: run.id, writerEpoch: session.writerEpoch,
-      prompt: [repositories.promptPrefix, handoff.prompt].filter(Boolean).join("\n\n"),
+      delegation, hindsight,
+      prompt: [repositories.promptPrefix, bot?.systemPrompt, handoff.prompt].filter(Boolean).join("\n\n"),
       history, harness, modelId: run.modelId, nativeSessionId: session.nativeSessionId,
       gatewayBaseUrl: access.gatewayBaseUrl, gatewayApiKey: access.gatewayApiKey,
       gatewayMcpToken: access.gatewayMcpToken, attribution, restoreUrl,
@@ -442,6 +515,8 @@ export class SessionOrchestrator {
     else await this.record(store, sessionId, run.id, failed ? "error" : "status", { message: text, status })
     await store.updateRun(run.id, { status, error: failed ? text : null, finishedAt: new Date().toISOString() })
     if (!preserveSessionStatus) await store.updateSession(sessionId, { status: failed ? "failed" : "idle" })
+    const report = await reportTask(store, run, status, text)
+    if (report && !this.durable) this.bus.emit(`session:${report.sessionId}`, report)
     if (this.durable && store instanceof PostgresStore) await store.finishTurn(run.id)
   }
 
@@ -617,16 +692,9 @@ export class SessionOrchestrator {
     if (!session.sandboxEndpoint) return false
     const { endpoint, headers } = await this.runner(session)
     const res = await fetch(`${endpoint}/turns/${active.id}/interrupt`, { method: "POST", headers, redirect: "error" })
-    if (res.ok && (await res.json() as { ok: boolean }).ok) {
-      await this.store.updateRun(active.id, {
-        status: "interrupted",
-        finishedAt: new Date().toISOString(),
-      })
-      await this.store.updateSession(sessionId, { status: "idle" })
-      await this.emitEvent(sessionId, active.id, "status", { message: "Run interrupted by user", status: "interrupted" })
-      return true
-    }
-    return false
+    // The runner sends a terminal event on the active stream. Let finish()
+    // commit the interruption and report it to the parent exactly once.
+    return res.ok && (await res.json() as { ok: boolean }).ok
   }
 
   async decideApproval(approvalId: string, approved: boolean, userId: string, reason?: string) {

@@ -46,6 +46,8 @@ export function registerProxyApiAuthentication(app: FastifyInstance, config: App
     if (["GET", "HEAD"].includes(request.method) && ["/api/health", "/api/auth/config"].includes(path)) return
     // These relay handlers authenticate a signature bound to the key, method, and expiry.
     if (path.startsWith("/api/internal/checkpoints/")) return
+    // The delegation MCP server authenticates a single active bot turn.
+    if (path === "/api/internal/delegation/:runId") return
     if (login) {
       if (path === "/api/auth/litellm/start" || path === "/api/auth/logout") return
       // Model and MCP relays authenticate a run capability separately from browser sessions.
