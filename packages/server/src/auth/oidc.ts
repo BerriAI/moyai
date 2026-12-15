@@ -631,17 +631,31 @@ export class OidcLogin implements DelegatedGatewayLogin {
     try {
       const metadata = await this.discovery()
       if (!metadata.revocationEndpoint) return
-      const method = this.preferredClientAuthMethods(
+      const methods = this.preferredClientAuthMethods(
         metadata.revocationEndpointAuthMethods ?? metadata.tokenEndpointAuthMethods,
-      )[0]
-      const { headers, body } = this.clientAuth({ token: grant.tokens.refreshToken }, method)
-      await fetch(metadata.revocationEndpoint, {
-        method: "POST",
-        redirect: "error",
-        signal: AbortSignal.timeout(4000),
-        headers,
-        body,
-      }).catch(() => {})
+      )
+      for (let i = 0; i < methods.length; i++) {
+        const method = methods[i]
+        const { headers, body } = this.clientAuth({ token: grant.tokens.refreshToken }, method)
+        const response = await fetch(metadata.revocationEndpoint, {
+          method: "POST",
+          redirect: "error",
+          signal: AbortSignal.timeout(4000),
+          headers,
+          body,
+        })
+        if (response.ok) {
+          if (this.clientSecret) this.resolvedClientAuthMethod = method
+          return
+        }
+        if ((response.status === 400 || response.status === 401) && i + 1 < methods.length) {
+          const parsed = z.object({ error: z.string() }).safeParse(await response.json().catch(() => null))
+          if (response.status === 401 || (parsed.success && parsed.data.error === "invalid_client")) {
+            continue
+          }
+        }
+        return
+      }
     } catch {
       // Best-effort revocation on logout.
     }
