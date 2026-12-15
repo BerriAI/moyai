@@ -5,6 +5,7 @@ import { AutomationSchema, BotSchema, type Automation } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
+import { scheduleExpressions } from "../runtime/schedules.js"
 import { AutomationScheduler, registerAutomationRoutes } from "./automations.js"
 
 const timestamp = "2026-01-01T00:00:00.000Z"
@@ -13,10 +14,14 @@ function automation(patch: Partial<Automation> = {}) {
 }
 function setup(onStart?: () => Promise<void>) {
   const store = new MemoryStore()
-  const calls: { session?: Record<string, unknown>; turn?: Record<string, unknown> } = {}
+  const calls: Parameters<SessionOrchestrator["startTask"]>[0][] = []
   const orchestrator = {
-    createSession: async (body: Record<string, unknown>) => { calls.session = body; return { id: "session-test" } },
-    startTurn: async (body: Record<string, unknown>) => { calls.turn = body; await onStart?.(); return { run: { id: "run-test" } } },
+    async startTask(input: Parameters<SessionOrchestrator["startTask"]>[0]) {
+      calls.push(input)
+      await onStart?.()
+      await store.noteAutomationRun(input.automation!.id)
+      return { session: { id: "session-test" } }
+    },
   } as unknown as SessionOrchestrator
   const scheduler = new AutomationScheduler(store, orchestrator)
   const app = Fastify()
@@ -25,6 +30,31 @@ function setup(onStart?: () => Promise<void>) {
 }
 
 describe("automation management", () => {
+  it("keeps Croner second and day-of-week semantics for Temporal", () => {
+    assert.deepEqual(scheduleExpressions("10 * * * * *"), ["10 * * * * * *"])
+    assert.deepEqual(scheduleExpressions("5/20 * * * * *"), ["5,25,45 * * * * * *"])
+    assert.deepEqual(scheduleExpressions("0 9 * * 7"), ["0 0 9 * * 0 *"])
+    assert.deepEqual(scheduleExpressions("0 9 * * FRI#2"), ["0 0 9 * * 5 *"])
+    assert.deepEqual(scheduleExpressions("0 9 1 * 1"), ["0 0 9 * * 1 *", "0 0 9 1 * * *"])
+  })
+
+  it("rejects stale schedule deliveries after edits, pauses or deletion", async t => {
+    const context = setup()
+    t.after(context.close)
+    const auto = automation({ cronExpression: "* * * * *" })
+    await context.store.upsertAutomation(auto)
+    const fire = () => context.scheduler.fire(auto.id, timestamp, "tick", new Date(timestamp))
+    await fire()
+    await context.store.upsertAutomation({ ...auto, updatedAt: new Date().toISOString() })
+    await fire()
+    await context.store.upsertAutomation({ ...auto, enabled: false })
+    await fire()
+    await context.store.deleteAutomation(auto.id)
+    await fire()
+    assert.equal(context.calls.length, 1)
+    assert.equal(context.calls[0].operationKey, "tick")
+  })
+
   it("rejects an invalid schedule before storing it", async () => {
     const context = setup()
     try {
@@ -84,10 +114,11 @@ describe("automation management", () => {
     await context.store.upsertBot(BotSchema.parse({ id: "bot-test", name: "CI Doctor", ownerId: "user-dev", harnessId: "codex", modelId: "selected-model", blueprintId: "custom-environment", systemPrompt: "Investigate before changing code.", createdAt: timestamp, updatedAt: timestamp }))
     try {
       assert.equal(await context.scheduler.trigger(auto, "build failed"), "session-test")
-      assert.equal(context.calls.session?.harnessId, "codex")
-      assert.equal(context.calls.session?.modelId, "selected-model")
-      assert.equal(context.calls.session?.blueprintId, "custom-environment")
-      assert.equal(context.calls.turn?.prompt, "Investigate before changing code.\n\nReview CI\n\nEvent:\nbuild failed")
+      assert.equal(context.calls[0].bot?.harnessId, "codex")
+      assert.equal(context.calls[0].bot?.modelId, "selected-model")
+      assert.equal(context.calls[0].bot?.blueprintId, "custom-environment")
+      assert.equal(context.calls[0].bot?.systemPrompt, "Investigate before changing code.")
+      assert.equal(context.calls[0].prompt, "Review CI\n\nEvent:\nbuild failed")
     } finally { await context.close() }
   })
 

@@ -1,35 +1,21 @@
 import { describe, it } from "node:test"
 import assert from "node:assert/strict"
-import Fastify from "fastify"
-import { RunSchema, SessionSchema } from "@moyai/shared"
 import { loadConfig } from "../config.js"
-import { MemoryStore } from "../db/store.js"
-import type { SessionOrchestrator } from "../runtime/lifecycle.js"
-import { registerBotRoutes } from "./bots.js"
+import { delegationAccess } from "../runtime/delegation-access.js"
+import { createServer } from "../index.js"
+import { WarmEndpointPoolProvider } from "../runtime/opensandbox.js"
 
 function fixture() {
-  const app = Fastify()
-  const store = new MemoryStore()
-  const sessions: Parameters<SessionOrchestrator["createSession"]>[0][] = []
-  const turns: Parameters<SessionOrchestrator["startTurn"]>[0][] = []
-  const now = new Date().toISOString()
-  registerBotRoutes(app, loadConfig({ MOYAI_AUTH_MODE: "dev" }), store, {
-    async createSession(input) {
-      sessions.push(input)
-      return SessionSchema.parse({ ...input, id: "session-test", title: input.title, harnessId: input.harnessId, blueprintId: input.blueprintId, modelId: input.modelId, lastActiveAt: now, createdAt: now, updatedAt: now })
-    },
-    async startTurn(input) {
-      turns.push(input)
-      return { deduplicated: false, run: RunSchema.parse({ id: "run-test", ...input, operationKey: "op-test", status: "queued", harnessId: "claude-code", modelId: "gpt-6.2-sol", writerEpoch: 0, startedAt: now }) }
-    },
+  return createServer({
+    config: loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" }),
+    sandboxes: new WarmEndpointPoolProvider([]),
   })
-  return { app, store, sessions, turns }
 }
 
 describe("bot customization and delegation", () => {
   it("defaults existing clients and persists custom avatars through updates", async t => {
-    const { app, store } = fixture()
-    t.after(() => app.close())
+    const { app, store, close } = await fixture()
+    t.after(close)
     const created = await app.inject({ method: "POST", url: "/api/bots", payload: { name: "  Reviewer  ", description: "Review code", systemPrompt: "Find concrete bugs." } })
     assert.equal(created.statusCode, 201)
     const original = created.json().bot
@@ -54,8 +40,8 @@ describe("bot customization and delegation", () => {
   })
 
   it("rejects invalid settings and immutable field updates without changing the bot", async t => {
-    const { app, store } = fixture()
-    t.after(() => app.close())
+    const { app, store, close } = await fixture()
+    t.after(close)
     for (const payload of [{ name: " " }, { name: "Reviewer", avatarIcon: "unknown" }, { name: "Reviewer", avatarColor: "unknown" }, { name: "Reviewer", maxChildSessions: -1 }]) {
       const response = await app.inject({ method: "POST", url: "/api/bots", payload })
       assert.equal(response.statusCode, 400)
@@ -72,8 +58,8 @@ describe("bot customization and delegation", () => {
   })
 
   it("generates a new identity for repeated template input instead of overwriting an existing bot", async t => {
-    const { app, store } = fixture()
-    t.after(() => app.close())
+    const { app, store, close } = await fixture()
+    t.after(close)
     const first = (await app.inject({ method: "POST", url: "/api/bots", payload: { id: "template-reviewer", name: "Reviewer", systemPrompt: "Original instructions." } })).json().bot
     const second = (await app.inject({ method: "POST", url: "/api/bots", payload: { id: first.id, name: "Different reviewer", systemPrompt: "New instructions." } })).json().bot
     assert.notEqual(first.id, "template-reviewer")
@@ -82,24 +68,67 @@ describe("bot customization and delegation", () => {
     assert.equal((await store.listBots()).length, 2)
   })
 
+  it("keeps a shared bot's chats and its delegation capability private to their owners", async t => {
+    const secret = "test-proxy-secret-32-characters-long"
+    const config = loadConfig({ MOYAI_AUTH_MODE: "proxy", MOYAI_AUTH_PROXY_SECRET: secret, MOYAI_TEMPORAL_ENABLED: "false" })
+    const { app, store, close } = await createServer({ config, sandboxes: new WarmEndpointPoolProvider([]) })
+    t.after(close)
+    const headers = (name: string) => ({ "x-moyai-auth-secret": secret, "x-moyai-user-email": `${name}@example.org` })
+    const created = await app.inject({ method: "POST", url: "/api/bots", headers: headers("alex"), payload: { name: "Reviewer" } })
+    const path = `/api/bots/${created.json().bot.id}`
+    const open = async (name: string) => (await app.inject({ method: "POST", url: `${path}/chat`, headers: headers(name) })).json().session
+    const [alex, sam] = await Promise.all([open("alex"), open("sam")])
+    assert.notEqual(alex.id, sam.id)
+    assert.equal((await open("alex")).id, alex.id)
+    const read = await app.inject({ method: "GET", url: `/api/sessions/${alex.id}`, headers: headers("sam") })
+    assert.equal(read.statusCode, 404)
+    const delegate = await app.inject({
+      method: "POST", url: `${path}/delegate`, headers: headers("sam"), payload: { parentSessionId: alex.id, prompt: "Review" },
+    })
+    assert.equal(delegate.statusCode, 404)
+    assert.equal((await store.listSessions()).length, 2)
+
+    const result = await app.inject({ method: "POST", url: `/api/sessions/${alex.id}/messages`, headers: headers("alex"), payload: { content: "Review" } })
+    const runId = result.json().run.id
+    await new Promise(resolve => setImmediate(resolve))
+    assert.ok((await store.getRun(runId))?.finishedAt)
+    const tool = (token: string) => app.inject({ method: "POST", url: `/api/internal/delegation/${runId}`, headers: { authorization: `Bearer ${token}` } })
+    assert.equal((await tool(delegationAccess(config, "another-run").token)).statusCode, 401)
+    assert.equal((await tool(delegationAccess(config, runId).token)).statusCode, 403)
+  })
+
   it("requires a meaningful task and refuses disabled bots before creating a session", async t => {
-    const { app, sessions, turns } = fixture()
-    t.after(() => app.close())
+    const { app, store, close } = await fixture()
+    t.after(close)
     const bot = (await app.inject({ method: "POST", url: "/api/bots", payload: { name: "Reviewer", systemPrompt: "Find concrete bugs.", harnessId: "codex" } })).json().bot
     for (const payload of [{}, { prompt: "" }, { prompt: "  " }, { prompt: 12 }]) {
       assert.equal((await app.inject({ method: "POST", url: `/api/bots/${bot.id}/delegate`, payload })).statusCode, 400)
     }
-    assert.equal(sessions.length, 0)
-    const delegated = await app.inject({ method: "POST", url: `/api/bots/${bot.id}/delegate`, payload: { prompt: "  Review PR 941  ", parentSessionId: "parent" } })
-    assert.equal(delegated.statusCode, 201)
-    assert.equal(sessions[0]?.botId, bot.id)
-    assert.equal(sessions[0]?.harnessId, "codex")
-    assert.equal(sessions[0]?.parentSessionId, "parent")
-    assert.equal(turns[0]?.prompt, "Find concrete bugs.\n\nReview PR 941")
+    assert.equal((await store.listSessions()).length, 0)
+    const chat = async () => (await app.inject({ method: "POST", url: `/api/bots/${bot.id}/chat` })).json().session
+    const parent = await chat()
+    assert.equal(parent.id, (await chat()).id)
+    const delegate = (parentSessionId: string) => app.inject({ method: "POST", url: `/api/bots/${bot.id}/delegate`,
+      payload: { prompt: "  Review PR 941  ", parentSessionId, operationKey: "review-once" } })
+    assert.equal((await delegate("missing")).statusCode, 404)
+    const [first, second] = await Promise.all([delegate(parent.id), delegate(parent.id)])
+    assert.deepEqual([first.statusCode, second.statusCode].sort(), [200, 201])
+    const { session, run } = first.json()
+    assert.equal(second.json().run.id, run.id)
+    assert.equal(session.botId, bot.id)
+    assert.equal(session.harnessId, "codex")
+    assert.equal(session.parentSessionId, parent.id)
+    assert.equal(run.prompt, "Review PR 941")
+    // The intentionally empty pool fails the child. Failures must return to chat too.
+    await new Promise(resolve => setImmediate(resolve))
+    const events = await store.listEvents(parent.id)
+    assert.deepEqual(events.map(e => e.kind), ["task_started", "task_result"])
+    assert.equal(events[1].payload.status, "failed")
+    assert.equal(events[1].payload.taskId, session.id)
     await app.inject({ method: "PATCH", url: `/api/bots/${bot.id}`, payload: { enabled: false } })
-    const disabled = await app.inject({ method: "POST", url: `/api/bots/${bot.id}/delegate`, payload: { prompt: "Review another PR" } })
+    const disabled = await delegate(parent.id)
     assert.equal(disabled.statusCode, 400)
     assert.match(disabled.json().error, /disabled/)
-    assert.equal(sessions.length, 1)
+    assert.equal((await store.listSessions()).length, 2)
   })
 })

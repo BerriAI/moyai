@@ -55,11 +55,17 @@ export interface Store {
 
   // Sessions
   createSession(session: Session): Promise<Session>
-  getSession(id: string): Promise<Session | null>
+  getSession(id: string, lock?: "update"): Promise<Session | null>
   listSessions(userId?: string): Promise<Session[]>
   updateSession(id: string, patch: Partial<Session>): Promise<Session | null>
   deleteSession(id: string): Promise<boolean>
   incrementWriterEpoch(id: string): Promise<number>
+
+  // Serialize admission across replicas until the session, first turn and command commit.
+  withTaskLock<T>(botId: string | null, automationId: string | null, fn: (store: Store) => Promise<T>): Promise<T>
+  findTask(key: string): Promise<Session | null>
+  countTasks(scope: { botId: string } | { automationId: string }): Promise<number>
+  noteAutomationRun(id: string): Promise<void>
 
   // Runs (with operationKey deduplication)
   createRun(run: Run): Promise<Run>
@@ -90,7 +96,7 @@ export interface Store {
   deleteBot(id: string): Promise<boolean>
 
   // Automations
-  upsertAutomation(auto: Automation): Promise<Automation>
+  upsertAutomation(auto: Automation, expectedRevision?: string): Promise<Automation | null>
   listAutomations(): Promise<Automation[]>
   getAutomation(id: string): Promise<Automation | null>
   deleteAutomation(id: string): Promise<boolean>
@@ -131,6 +137,31 @@ export class PostgresStore implements Store {
       if (!row) throw new Error(`Session ${id} not found`)
       return fn(new PostgresStore(this.pool, tx), mapSession(row))
     })
+  }
+
+  async withTaskLock<T>(botId: string | null, automationId: string | null, fn: (store: Store) => Promise<T>): Promise<T> {
+    return this.db.transaction(async tx => {
+      if (automationId) await tx.execute(sql`SELECT id FROM automations WHERE id = ${automationId} FOR UPDATE`)
+      if (botId) await tx.execute(sql`SELECT id FROM bots WHERE id = ${botId} FOR UPDATE`)
+      return fn(new PostgresStore(this.pool, tx))
+    })
+  }
+
+  async findTask(key: string): Promise<Session | null> {
+    const [row] = await this.db.select().from(sessionsTable).where(eq(sessionsTable.taskKey, key))
+    return row ? mapSession(row) : null
+  }
+
+  async countTasks(scope: { botId: string } | { automationId: string }) {
+    const filter = "botId" in scope ? sql`s.bot_id = ${scope.botId}` : sql`s.automation_id = ${scope.automationId}`
+    const result = await this.db.execute(sql`SELECT count(*) FROM sessions s
+      JOIN runs r ON r.session_id = s.id AND r.operation_key = s.task_key
+      WHERE s.task_key IS NOT NULL AND r.finished_at IS NULL AND ${filter}`)
+    return Number(result.rows[0].count)
+  }
+
+  async noteAutomationRun(id: string) {
+    await this.db.update(automationsTable).set({ lastRunAt: new Date() }).where(eq(automationsTable.id, id))
   }
 
   async enqueue(command: SessionCommand, userId: string, teamId: string | null) {
@@ -232,17 +263,27 @@ export class PostgresStore implements Store {
   }
 
   async createSession(s: Session): Promise<Session> {
-    await this.db.insert(sessionsTable).values({
+    const insert = this.db.insert(sessionsTable).values({
       ...s,
       lastActiveAt: new Date(s.lastActiveAt),
       createdAt: new Date(s.createdAt),
       updatedAt: new Date(s.updatedAt),
     })
+    if (s.isBotChat && s.botId) {
+      const [chat] = await insert.onConflictDoUpdate({
+        target: [sessionsTable.userId, sessionsTable.botId],
+        targetWhere: sql`is_bot_chat`,
+        set: { title: s.title },
+      }).returning()
+      return mapSession(chat)
+    }
+    await insert
     return s
   }
 
-  async getSession(id: string): Promise<Session | null> {
-    const [row] = await this.db.select().from(sessionsTable).where(eq(sessionsTable.id, id))
+  async getSession(id: string, lock?: "update"): Promise<Session | null> {
+    const query = this.db.select().from(sessionsTable).where(eq(sessionsTable.id, id))
+    const [row] = await (lock ? query.for(lock) : query)
     return row ? mapSession(row) : null
   }
 
@@ -462,33 +503,24 @@ export class PostgresStore implements Store {
     return res.length > 0
   }
 
-  async upsertAutomation(a: Automation): Promise<Automation> {
-    await this.db
-      .insert(automationsTable)
-      .values({
-        ...a,
-        lastRunAt: a.lastRunAt ? new Date(a.lastRunAt) : null,
-        createdAt: new Date(a.createdAt),
-        updatedAt: new Date(a.updatedAt),
-      })
-      .onConflictDoUpdate({
-        target: automationsTable.id,
-        set: {
-          name: a.name,
-          botId: a.botId,
-          triggerType: a.triggerType,
-          cronExpression: a.cronExpression,
-          webhookProvider: a.webhookProvider,
-          prompt: a.prompt,
-          harnessId: a.harnessId,
-          blueprintId: a.blueprintId,
-          maxConcurrency: a.maxConcurrency,
-          enabled: a.enabled,
-          lastRunAt: a.lastRunAt ? new Date(a.lastRunAt) : null,
-          updatedAt: new Date(),
-        },
-      })
-    return a
+  async upsertAutomation(a: Automation, expectedRevision?: string): Promise<Automation | null> {
+    return this.db.transaction(async tx => {
+      const { id, ownerId, createdAt, lastRunAt, ...settings } = a
+      const values = { ...settings, updatedAt: new Date(a.updatedAt) }
+      // A stale edit must not undo a concurrent pause or recreate a deleted schedule.
+      const [saved] = expectedRevision
+        ? await tx.update(automationsTable).set(values).where(and(
+          eq(automationsTable.id, id),
+          sql`date_trunc('milliseconds', updated_at) = ${expectedRevision}::timestamptz`,
+        )).returning()
+        : await tx.insert(automationsTable).values({
+          ...values, id, ownerId, createdAt: new Date(createdAt), lastRunAt: lastRunAt ? new Date(lastRunAt) : null,
+        }).onConflictDoUpdate({ target: automationsTable.id, set: values }).returning()
+      if (!saved) return null
+      await tx.execute(sql`INSERT INTO schedule_changes (automation_id) VALUES (${id})
+        ON CONFLICT (automation_id) DO UPDATE SET changed_at = now()`)
+      return mapAutomation(saved)
+    })
   }
 
   async listAutomations(): Promise<Automation[]> {
@@ -502,8 +534,42 @@ export class PostgresStore implements Store {
   }
 
   async deleteAutomation(id: string): Promise<boolean> {
-    const res = await this.db.delete(automationsTable).where(eq(automationsTable.id, id)).returning()
-    return res.length > 0
+    return this.db.transaction(async tx => {
+      const deleted = await tx.delete(automationsTable).where(eq(automationsTable.id, id)).returning()
+      if (!deleted.length) return false
+      await tx.execute(sql`INSERT INTO schedule_changes (automation_id) VALUES (${id})
+        ON CONFLICT (automation_id) DO UPDATE SET changed_at = now()`)
+      return true
+    })
+  }
+
+  async requestScheduleSync() {
+    await this.db.execute(sql`INSERT INTO schedule_changes (automation_id)
+      SELECT id FROM automations WHERE trigger_type = 'cron' ON CONFLICT DO NOTHING`)
+  }
+
+  async pendingSchedules() {
+    const rows = await this.db.execute(sql`SELECT automation_id FROM schedule_changes WHERE changed_at <= now() ORDER BY changed_at LIMIT 25`)
+    return rows.rows.map(row => String(row.automation_id))
+  }
+
+  async applySchedule(id: string, apply: (auto: Automation | null) => Promise<void>) {
+    // Competing workers skip this change. A crash rolls back the acknowledgement,
+    // so the next worker retries the same deterministic Temporal schedule ID.
+    await this.db.transaction(async tx => {
+      const change = await tx.execute(sql`SELECT 1 FROM schedule_changes WHERE automation_id = ${id} FOR UPDATE SKIP LOCKED`)
+      if (!change.rows.length) return
+      const [row] = await tx.select().from(automationsTable).where(eq(automationsTable.id, id))
+      try {
+        await apply(row ? mapAutomation(row) : null)
+      } catch {
+        // Give other schedules a chance to sync even when a batch keeps failing.
+        await tx.execute(sql`UPDATE schedule_changes SET changed_at = now() + interval '10 seconds' WHERE automation_id = ${id}`)
+        console.warn(`Moyai will retry syncing schedule ${id}`)
+        return
+      }
+      await tx.execute(sql`DELETE FROM schedule_changes WHERE automation_id = ${id}`)
+    })
   }
 
   async upsertConnection(c: Connection): Promise<Connection> {
@@ -574,6 +640,31 @@ export class MemoryStore implements Store {
     }
   }
 
+  private admissions: Promise<void> = Promise.resolve()
+
+  withTaskLock<T>(_botId: string | null, _automationId: string | null, fn: (store: Store) => Promise<T>): Promise<T> {
+    const result = this.admissions.then(() => fn(this))
+    this.admissions = result.then(() => {}, () => {})
+    return result
+  }
+
+  async findTask(key: string) {
+    return [...this.sessions.values()].find(s => s.taskKey === key) ?? null
+  }
+
+  async countTasks(scope: { botId: string } | { automationId: string }) {
+    return [...this.runs.values()].filter(run => {
+      const session = this.sessions.get(run.sessionId)
+      if (!session || run.finishedAt || run.operationKey !== session.taskKey) return false
+      return "botId" in scope ? session.botId === scope.botId : session.automationId === scope.automationId
+    }).length
+  }
+
+  async noteAutomationRun(id: string) {
+    const auto = this.automations.get(id)
+    if (auto) auto.lastRunAt = new Date().toISOString()
+  }
+
   private sessions = new Map<string, Session>()
   private runs = new Map<string, Run>()
   private events = new Map<string, SessionEvent[]>()
@@ -587,6 +678,13 @@ export class MemoryStore implements Store {
   async close(): Promise<void> {}
 
   async createSession(s: Session): Promise<Session> {
+    if (s.isBotChat) {
+      const chat = [...this.sessions.values()].find(row => row.isBotChat && row.userId === s.userId && row.botId === s.botId)
+      if (chat) {
+        chat.title = s.title
+        return { ...chat }
+      }
+    }
     this.sessions.set(s.id, { ...s })
     this.events.set(s.id, [])
     return { ...s }
@@ -720,9 +818,12 @@ export class MemoryStore implements Store {
     return this.bots.delete(id)
   }
 
-  async upsertAutomation(a: Automation): Promise<Automation> {
-    this.automations.set(a.id, { ...a })
-    return { ...a }
+  async upsertAutomation(a: Automation, expectedRevision?: string): Promise<Automation | null> {
+    const current = this.automations.get(a.id)
+    if (expectedRevision && current?.updatedAt !== expectedRevision) return null
+    const saved = { ...a, lastRunAt: current?.lastRunAt ?? a.lastRunAt }
+    this.automations.set(a.id, saved)
+    return { ...saved }
   }
   async listAutomations(): Promise<Automation[]> {
     return [...this.automations.values()]

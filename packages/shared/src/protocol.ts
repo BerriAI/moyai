@@ -29,6 +29,7 @@ export const RunnerTurnRequestSchema = z.object({
   gatewayBaseUrl: z.string(),
   gatewayApiKey: z.string(),
   gatewayMcp: z.boolean().optional(),
+  delegation: z.object({ url: z.string().url(), token: z.string().min(1) }).optional(),
   attribution: AttributionHeadersSchema,
   restoreUrl: z.string().nullable().default(null),
   workspaceFiles: z.record(z.string()).default({}),

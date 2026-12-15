@@ -220,6 +220,12 @@ export class AcpBridge {
             mcpServers.push({ name: "litellm", type: "http", url: gateway.toString(),
               headers: [{ name: "Authorization", value: `Bearer ${req.gatewayApiKey}` }] })
           }
+          if (req.delegation && caps?.mcpCapabilities?.http) {
+            mcpServers.push({
+              name: "moyai", type: "http", url: assertHttpUrl(req.delegation.url).toString(),
+              headers: [{ name: "Authorization", value: `Bearer ${req.delegation.token}` }],
+            })
+          }
           const setup = { cwd: workspaceDir, mcpServers }
           let options: SessionConfigOption[] | null | undefined
           if (sessionId) {

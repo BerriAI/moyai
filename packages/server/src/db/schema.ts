@@ -10,6 +10,9 @@ export const sessionsTable = pgTable("sessions", {
   parentSessionId: text("parent_session_id"),
   linkedFromSessionId: text("linked_from_session_id"),
   botId: text("bot_id"),
+  isBotChat: boolean("is_bot_chat").notNull().default(false),
+  automationId: text("automation_id"),
+  taskKey: text("task_key"),
   harnessId: text("harness_id").notNull(),
   blueprintId: text("blueprint_id").notNull(),
   modelId: text("model_id").notNull(),
@@ -155,6 +158,13 @@ CREATE TABLE IF NOT EXISTS sessions (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS is_bot_chat BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS automation_id TEXT;
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS task_key TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS sessions_bot_chat ON sessions(user_id, bot_id) WHERE is_bot_chat;
+CREATE UNIQUE INDEX IF NOT EXISTS sessions_task_key ON sessions(task_key) WHERE task_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS sessions_bot_tasks ON sessions(bot_id) WHERE task_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS sessions_automation ON sessions(automation_id) WHERE automation_id IS NOT NULL;
 CREATE TABLE IF NOT EXISTS runs (
   id TEXT PRIMARY KEY,
   session_id TEXT NOT NULL,
@@ -244,6 +254,11 @@ CREATE TABLE IF NOT EXISTS automations (
   last_run_at TIMESTAMPTZ,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+-- Deletion also needs a durable signal to remove the schedule in Temporal.
+CREATE TABLE IF NOT EXISTS schedule_changes (
+  automation_id TEXT PRIMARY KEY,
+  changed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE TABLE IF NOT EXISTS connections (
   id TEXT PRIMARY KEY,

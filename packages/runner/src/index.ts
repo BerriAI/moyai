@@ -146,7 +146,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     turn = stream
     reply.hijack()
     stream.attach(reply.raw, 0)
-    const secrets = [parsed.gatewayApiKey, parsed.env.GH_TOKEN, parsed.env.GITHUB_TOKEN, parsed.env.ANTHROPIC_API_KEY].filter(Boolean)
+    const secrets = [parsed.gatewayApiKey, parsed.delegation?.token ?? "", parsed.env.GH_TOKEN, parsed.env.GITHUB_TOKEN, parsed.env.ANTHROPIC_API_KEY].filter(Boolean)
     let terminal: RunnerStreamEvent | undefined
     const emit = (event: RunnerStreamEvent) => {
       if (event.type === "complete" || event.type === "error") terminal = event

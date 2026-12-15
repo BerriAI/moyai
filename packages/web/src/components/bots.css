@@ -79,3 +79,20 @@ html[data-theme="light"] .bot-color-slate { --bot-color: #637083; }
   .home-bots-heading > button { min-height: 44px; }
   .bot-step { font-size: 11px; }
 }
+
+.bot-task-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--ui-foreground);
+  font: 500 13px/1.6 var(--ui-font);
+  cursor: pointer;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+.bot-task-link:hover { text-decoration: underline; }
+.bot-task-link svg { flex-shrink: 0; }

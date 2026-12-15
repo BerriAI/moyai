@@ -5,9 +5,11 @@ import { NativeConnection, Worker } from "@temporalio/worker"
 import type { AppConfig } from "../config.js"
 import type { PostgresStore, SessionCommand } from "../db/store.js"
 import type { SessionOrchestrator } from "./lifecycle.js"
+import type { AutomationScheduler } from "../routes/automations.js"
+import { startScheduleRelay } from "./schedules.js"
 import { sessionCommand, sessionWorkflow } from "./session-workflow.js"
 
-export async function startSessionWorker(config: AppConfig, store: PostgresStore, sessions: SessionOrchestrator) {
+export async function startSessionWorker(config: AppConfig, store: PostgresStore, sessions: SessionOrchestrator, scheduler: AutomationScheduler) {
   const connection = await NativeConnection.connect({ address: config.temporalAddress })
   const namespace = config.temporalNamespace
   const taskQueue = config.temporalTaskQueue
@@ -16,6 +18,13 @@ export async function startSessionWorker(config: AppConfig, store: PostgresStore
     connection, namespace, taskQueue,
     workflowsPath: fileURLToPath(new URL(`./session-workflow.${import.meta.url.endsWith(".ts") ? "ts" : "js"}`, import.meta.url)),
     activities: {
+      async triggerAutomation(id: string, revision: string, occurrence: string, scheduledAt: string) {
+        try {
+          await scheduler.fire(id, revision, occurrence, new Date(scheduledAt))
+        } catch {
+          throw new Error("Automation admission interrupted")
+        }
+      },
       async executeTurn(command: SessionCommand) {
         const context = Context.current()
         const timer = setInterval(() => context.heartbeat(), 3000)
@@ -38,6 +47,7 @@ export async function startSessionWorker(config: AppConfig, store: PostgresStore
     },
   })
   const running = worker.run()
+  const stopSchedules = startScheduleRelay(client, taskQueue, store)
   // Let the pod supervisor replace a dead poller instead of accepting stranded turns.
   running.catch(() => {
     console.error("Temporal session worker stopped unexpectedly")
@@ -66,7 +76,7 @@ export async function startSessionWorker(config: AppConfig, store: PostgresStore
   return async () => {
     clearInterval(timer)
     if (worker.getState() === "RUNNING") worker.shutdown()
-    await Promise.allSettled([pending, running])
+    await Promise.allSettled([pending, running, stopSchedules()])
     await connection.close()
   }
 }

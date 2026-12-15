@@ -21,6 +21,7 @@ import { LiteLLMGateway } from "./gateway/litellm.js"
 import { registerAuthRoutes } from "./routes/auth.js"
 import { registerSessionRoutes } from "./routes/sessions.js"
 import { registerCatalogRoutes } from "./routes/catalog.js"
+import { registerDelegation } from "./routes/delegation.js"
 import { registerBotRoutes } from "./routes/bots.js"
 import { AutomationScheduler, registerAutomationRoutes } from "./routes/automations.js"
 import { registerIntegrationRoutes } from "./routes/integrations.js"
@@ -64,9 +65,9 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   const gateway = new LiteLLMGateway(config, login)
   const github = deps.github ?? new GitHubAccess(config)
   const orchestrator = new SessionOrchestrator(config, store, sandboxes, storage, gateway, github)
-  const scheduler = new AutomationScheduler(store, orchestrator)
+  const scheduler = new AutomationScheduler(store, orchestrator, config.temporalEnabled)
   const stopWorker = config.temporalEnabled && store instanceof PostgresStore
-    ? await (await import("./runtime/temporal.js")).startSessionWorker(config, store, orchestrator)
+    ? await (await import("./runtime/temporal.js")).startSessionWorker(config, store, orchestrator, scheduler)
     : undefined
 
   const app = Fastify({ logger: false })
@@ -90,6 +91,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerSessionRoutes(app, config, store, orchestrator)
   registerCatalogRoutes(app, orchestrator, sandboxes, gateway, config)
   registerBotRoutes(app, config, store, orchestrator)
+  registerDelegation(app, config, store, orchestrator)
   registerAutomationRoutes(app, config, store, scheduler)
   registerIntegrationRoutes(app, config, store, scheduler, gateway)
   registerGitHubRoutes(app, config, github)
