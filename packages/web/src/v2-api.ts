@@ -4,6 +4,8 @@ import type {
   Blueprint,
   Bot,
   Connection,
+  ComputerAction,
+  ComputerState,
   GatewayMcpServer,
   GitHubRepository,
   GitHubStatus,
@@ -96,6 +98,8 @@ export const api = {
     modelId: string
     operationKey?: string
   }) => req<{ session: Session; run: Run | null }>("/api/sessions", { method: "POST", body: JSON.stringify(body) }),
+  computer: (id: string, command?: ComputerAction) =>
+    req<ComputerState>(`/api/sessions/${id}/computer`, command && { method: "POST", body: JSON.stringify(command) }),
   deleteSession: (id: string) => req<{ ok: boolean }>(`/api/sessions/${id}`, { method: "DELETE" }),
   sendMessage: (sessionId: string, content: string, modelId?: string) =>
     req<{ run: Run; deduplicated: boolean }>(`/api/sessions/${sessionId}/messages`, {

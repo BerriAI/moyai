@@ -39,6 +39,7 @@ export const RunnerTurnRequestSchema = z.object({
   workspaceFiles: z.record(z.string()).default({}),
   env: z.record(z.string()).default({}),
   callbackUrl: z.string().optional(),
+  computerKey: z.string().optional(),
 })
 export type RunnerTurnRequest = z.infer<typeof RunnerTurnRequestSchema>
 
@@ -65,6 +66,7 @@ export const RunnerActivitySchema = z.object({
   sessionId: z.string().nullable(),
   reason: z.string().optional(),
   needsRestore: z.boolean().optional(),
+  canStartTurn: z.boolean().optional(),
 })
 export type RunnerActivity = z.infer<typeof RunnerActivitySchema>
 

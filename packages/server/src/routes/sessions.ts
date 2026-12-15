@@ -39,7 +39,7 @@ export function registerSessionRoutes(
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const sessions = await store.listSessions(user.id)
-    return { sessions }
+    return { sessions: sessions.map(session => ({ ...session, sandboxEndpoint: null })) }
   })
 
   app.post("/api/sessions", async (request, reply) => {
@@ -86,14 +86,14 @@ export function registerSessionRoutes(
       store.listRuns(id),
       store.listApprovals(id),
     ])
-    return { session, events, runs, approvals }
+    return { session: { ...session, sandboxEndpoint: null }, events, runs, approvals }
   })
 
   app.delete("/api/sessions/:id", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const { id } = request.params as { id: string }
-    const deleted = await store.deleteSession(id)
+    const deleted = await orchestrator.deleteSession(id)
     return reply.status(deleted ? 200 : 404).send({ ok: deleted })
   })
 

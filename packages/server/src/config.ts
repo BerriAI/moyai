@@ -74,6 +74,11 @@ const ConfigSchema = z.object({
 
   // Inbound automation verification (required outside isolated dev deployments).
   slackSigningSecret: z.string().min(1).optional(),
+  slackApp: z.object({
+    clientId: z.string().min(1),
+    clientSecret: z.string().min(1),
+    signingSecret: z.string().min(1),
+  }).optional(),
   webhookSecret: z.string().min(1).optional(),
 
   // Durable object storage (S3-compatible)
@@ -161,6 +166,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     githubUserAppClientId: env.GITHUB_USER_APP_CLIENT_ID,
     githubUserAppClientSecret: env.GITHUB_USER_APP_CLIENT_SECRET,
     slackSigningSecret: env.SLACK_SIGNING_SECRET || undefined,
+    slackApp: env.SLACK_CLIENT_ID && env.SLACK_CLIENT_SECRET && env.SLACK_SIGNING_SECRET
+      ? { clientId: env.SLACK_CLIENT_ID, clientSecret: env.SLACK_CLIENT_SECRET, signingSecret: env.SLACK_SIGNING_SECRET }
+      : undefined,
     webhookSecret: env.MOYAI_WEBHOOK_SECRET || undefined,
     s3Bucket: env.MOYAI_S3_BUCKET,
     s3Region: env.AWS_REGION ?? env.MOYAI_S3_REGION,

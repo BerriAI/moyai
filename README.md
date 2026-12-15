@@ -46,6 +46,10 @@ npm run dev:web   # Vite dev server with /api proxy on http://127.0.0.1:5173
 
 For single-process development, `MOYAI_TEMPORAL_ENABLED=false npm run dev` runs turns in process and uses memory when `DATABASE_URL` is unset. In this mode a server restart can strand a turn.
 
+### Computer
+
+In a Codex or Claude Code chat, use **Computer** to watch the sandbox desktop, take control, and return it to the agent. [Try a handoff or test the runner image](docs/computer.md).
+
 ### Bot chats and automations
 
 Open **Bots → Chat** to resume your private conversation with a bot. Moyai keeps one chat per user and bot. The ACP harness owns the conversation and resumes its native session. Bot instructions apply on each turn.
@@ -154,11 +158,13 @@ Moyai uses authorization code with S256 PKCE and signs hosted requests with a pe
 
 ## Slack workspace bot
 
-Use Moyai with PostgreSQL and a public HTTPS `MOYAI_PUBLIC_URL`. An admin can open **Admin → Workspace Integrations → Connect Slack** to create a prefilled Slack app or validate an existing app manifest for OAuth v2 and the signed HTTP Events API (in proxy mode, set `MOYAI_ADMIN_EMAILS` to a comma-separated list of admin email addresses).
+Open **Admin → Workspace Integrations → Connect Slack**. If your deployment already has a Slack app, approve the install in Slack and return to Moyai. Otherwise, click **Create Slack app** to open Slack with the app settings prefilled for your deployment. Copy the **Client ID**, **Client Secret**, and **Signing Secret** from the app's **Basic Information** page into Moyai, then click **Save and connect** and approve the install.
 
-Save the app's **Client ID**, **Client Secret**, and **Signing Secret** in Moyai (which enables `POST /hooks/slack/events` to answer Slack's `url_verification` challenge), then click **Add to Slack** to install the bot via Slack OAuth v2. Moyai stores the encrypted credentials and bot token in PostgreSQL, automatically refreshes rotated OAuth tokens when `refresh_token` is issued, and verifies `X-Slack-Signature` on every incoming event. **Disconnect** removes the encrypted credentials and stops delivery.
+Moyai verifies incoming Slack events and stores the app credentials and OAuth tokens encrypted in PostgreSQL. If Slack asks you to verify the request URL, retry under **Event Subscriptions** after saving the credentials in Moyai. **Disconnect** removes the stored installation and stops delivery.
 
-Send `link` in a DM to the bot, then paste the five-minute code into **Integrations → Link Slack**. Mentions and DMs run as your linked Moyai user and team. Mention the bot again in the same thread to continue. When LiteLLM sign-in is enabled, you can also opt in to personal Gateway MCP tools for DMs and review approvals in Moyai (link again after signing in with a new Gateway session). Send `unlink` in a DM to remove the link.
+Link your account once: send `link` in a DM to the bot, then paste the five-minute code into **Integrations → Link Slack**. Invite the bot to a channel and @mention it to start a session. Moyai replies in the same thread, and the linked account that started the session can continue by replying without another mention. Existing apps need `message.channels` and `message.groups` events and the corresponding `channels:history` and `groups:history` bot scopes; see **Manage** for the app settings, then reinstall in Slack. When LiteLLM sign-in is enabled, you can also opt in to personal Gateway MCP tools for DMs and review approvals in Moyai. Send `unlink` in a DM to remove the link.
+
+For deployment operators: the Slack callback needs Moyai's public HTTPS URL, and Slack must be able to POST to `/hooks/slack/events` without interactive proxy authentication. PostgreSQL and a persistent `MOYAI_SESSION_SECRET` are required for encrypted storage. To supply an app ahead of time, optionally set `SLACK_CLIENT_ID`, `SLACK_CLIENT_SECRET`, and `SLACK_SIGNING_SECRET` on the server. No Slack environment variables are needed when setting up an app in Moyai.
 
 ## Sign in with OIDC
 

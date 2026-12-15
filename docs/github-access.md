@@ -29,3 +29,10 @@ Leave the Helm `github` values empty for the click-through flow. Existing deploy
 | `GITHUB_USER_APP_CLIENT_ID`, `GITHUB_USER_APP_CLIENT_SECRET` | `github.userAppExistingSecret` | Use an existing OAuth client for per-user links. Register `/api/github/oauth/callback` at the deployment's public URL with that client. The Secret holds both keys. |
 
 Legacy shared organization access still requires `MOYAI_AUTH_MODE=proxy` and an organization-restricted identity proxy because every admitted session can use the installation's permissions, regardless of the user's personal GitHub access. The new click-through flow uses per-user repository permissions and does not require proxy mode.
+
+## Inbound triggers behind an identity proxy
+
+Event providers do not have a browser identity. Expose only the hook paths you use outside interactive proxy authentication, and leave Moyai's request verification enabled.
+
+- The [Slack workspace bot](../README.md#slack-workspace-bot) uses `/hooks/slack/events` and verifies Slack's signature with the signing secret saved in **Admin → Workspace Integrations**. The separate `/hooks/slack` automation trigger uses `SLACK_SIGNING_SECRET` if enabled. Both check the original body, request timestamp, and signed URL-verification challenges.
+- The generic `/hooks/webhook` automation trigger uses `MOYAI_WEBHOOK_SECRET`. Pass the secret as a bearer credential, not in a URL or browser code.

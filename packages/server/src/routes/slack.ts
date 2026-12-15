@@ -41,14 +41,14 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
     })
     events.post("/hooks/slack/events", { bodyLimit: 131_072 }, async (request, reply) => {
       if (!slack) return reply.code(401).send({ error: "Slack integration is not configured." })
-      const settings = await slack.verifySignature(request.headers, rawBodies.get(request))
-      if (!settings) return reply.code(401).send({ error: "Invalid Slack signature." })
+      const verified = await slack.verifySignature(request.headers, rawBodies.get(request))
+      if (!verified) return reply.code(401).send({ error: "Invalid Slack signature." })
       const body = request.body
       if (isRecord(body) && body.type === "url_verification" && typeof body.challenge === "string") {
         return { challenge: body.challenge }
       }
-      if (isRecord(body) && body.type === "event_callback") {
-        void slack.handleEvent(body).catch(() => {})
+      if (verified.settings?.botToken && isRecord(body) && body.type === "event_callback") {
+        void slack.handleEvent(body, verified.settings).catch(() => {})
       }
       return { ok: true }
     })

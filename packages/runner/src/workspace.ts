@@ -32,7 +32,8 @@ export async function createWorkspaceBundle(
 ): Promise<Buffer> {
   await mkdir(workspaceDir, { recursive: true })
   const outPath = join(tmpdir(), `moyai-checkpoint-${randomUUID()}.tar.gz`)
-  const excludeArgs = SECRET_EXCLUDE_PATTERNS.flatMap((p) => ["--exclude", p])
+  // Codex refreshes its plugin cache in the background, even between turns.
+  const excludeArgs = [...SECRET_EXCLUDE_PATTERNS, ".codex/.tmp"].flatMap((p) => ["--exclude", p])
   const targets = [".", ...extraPaths.filter((p) => p && !p.startsWith("/") && !p.includes(".."))]
   try {
     await execFileAsync("tar", [

@@ -48,20 +48,15 @@ function App({ account }: { account?: GatewayAccount }) {
   const [selectedModel, setSelectedModel] = React.useState(account ? "" : "claude-opus-4-6")
   const [sessionError, setSessionError] = React.useState("")
   const [modelError, setModelError] = React.useState("")
-  const setSelectedHarness = React.useCallback(
-    (harnessId: string) => {
-      setSelectedHarnessState(harnessId)
-      if (models.length === 0) return
-      if (harnessId === "claude-code") {
-        const anthropic = models.find((m) => /claude|fable|opus|sonnet/i.test(m.id))
-        if (anthropic) setSelectedModel(anthropic.id)
-      } else if (harnessId === "codex") {
-        const openai = models.find((m) => /sol|astra|gpt-|codex/i.test(m.id))
-        if (openai) setSelectedModel(openai.id)
-      }
-    },
-    [models],
-  )
+  const modelFor = (harness: string) => {
+    if (harness === "claude-code") return models.find(m => /claude|fable|opus|sonnet/i.test(m.id))?.id
+    if (harness === "codex") return models.find(m => /sol|astra|gpt-|codex/i.test(m.id))?.id
+  }
+  const setSelectedHarness = (harness: string) => {
+    setSelectedHarnessState(harness)
+    const model = modelFor(harness)
+    if (model) setSelectedModel(model)
+  }
   const closeMobileSidebar = React.useCallback(() => setMobileOpen(false), [])
 
   React.useEffect(() => {
@@ -138,12 +133,26 @@ function App({ account }: { account?: GatewayAccount }) {
     void api.getSession(activeSessionId).then((detail) => {
       if (cancelled) return
       setActiveSession(detail.session)
+      if (!detail.session.isBotChat) {
+        setSelectedHarnessState(detail.session.harnessId)
+        setSelectedModel(detail.session.modelId)
+      }
       setEvents(detail.events)
       setApprovals(detail.approvals)
+      let lastToolRun: string | null = null
+      let refresh = 0
       const cursor = detail.events.at(-1)?.seq ?? 0
       unsub = subscribeSessionEvents(activeSessionId, cursor, (evt) => {
         setEvents((prev) => (prev.some((p) => p.seq === evt.seq) ? prev : [...prev, evt]))
+        // A queued turn can still look idle when the user message arrives.
+        // Refresh once the worker actually starts using tools.
+        const firstTool = evt.kind === "tool_call" && evt.runId !== lastToolRun
+        if (firstTool) lastToolRun = evt.runId
         if (
+          firstTool ||
+          evt.kind === "user_message" ||
+          evt.kind === "status" ||
+          evt.kind === "sandbox_resumed" ||
           evt.kind === "assistant_message" ||
           evt.kind === "task_started" ||
           evt.kind === "task_result" ||
@@ -153,8 +162,9 @@ function App({ account }: { account?: GatewayAccount }) {
           evt.kind === "approval_request" ||
           evt.kind === "error"
         ) {
+          const revision = ++refresh
           void api.getSession(activeSessionId).then((fresh) => {
-            if (cancelled) return
+            if (cancelled || revision !== refresh) return
             setActiveSession(fresh.session)
             setApprovals(fresh.approvals)
           })
@@ -241,15 +251,19 @@ function App({ account }: { account?: GatewayAccount }) {
             }}
             onCheckpoint={async () => {
               if (!activeSessionId) return
-              await api.checkpointSession(activeSessionId)
+              try {
+                await api.checkpointSession(activeSessionId)
+              } catch {
+                setSessionError("Could not pause this session. Stop any active work and close Computer in other tabs.")
+                return
+              }
               const fresh = await api.getSession(activeSessionId)
               setActiveSession(fresh.session)
               await refreshSessions()
             }}
             onSwitchHarness={async (harnessId) => {
               if (!activeSessionId) return
-              setSelectedHarness(harnessId)
-              const res = await api.switchHarness(activeSessionId, harnessId)
+              const res = await api.switchHarness(activeSessionId, harnessId, modelFor(harnessId))
               await refreshSessions()
               setActiveSessionId(res.session.id)
             }}

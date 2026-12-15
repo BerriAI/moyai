@@ -31,6 +31,7 @@ function assertHttpUrl(raw: string, options?: { allowlist?: boolean }): URL {
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new Error(`Unsupported URL protocol: ${parsed.protocol}`)
   }
+  if (parsed.username || parsed.password) throw new Error("Use a separate credential for the endpoint")
   const host = parsed.hostname.toLowerCase()
   if (
     host === "169.254.169.254" ||
@@ -75,8 +76,11 @@ export function gatewayMcpServers(
   }]
 }
 
+// Local endpoints are supplied by the runner after parsing the wire request.
+type AcpTurn = RunnerTurnRequest & { computer?: { url: string; token: string } }
+
 export function turnMcpServers(
-  req: Pick<RunnerTurnRequest, "gatewayMcpToken" | "gatewayBaseUrl" | "delegation" | "hindsight">,
+  req: Pick<AcpTurn, "gatewayMcpToken" | "gatewayBaseUrl" | "delegation" | "hindsight" | "computer">,
   capabilities?: AgentCapabilities,
   traceHeaders: Record<string, string> = injectRunnerTraceHeaders(),
 ): McpServer[] {
@@ -88,10 +92,16 @@ export function turnMcpServers(
       extraTraceHeaders.push({ name, value })
     }
   }
+  if (req.computer) {
+    mcpServers.push({
+      name: "computer", type: "http", url: req.computer.url,
+      headers: [{ name: "Authorization", value: `Bearer ${req.computer.token}` }, ...extraTraceHeaders],
+    })
+  }
   if (req.delegation) {
     const parsed = assertHttpUrl(req.delegation.url, { allowlist: false })
-    if (!parsed.pathname.includes("/api/internal/delegation/")) {
-      throw new Error(`Invalid delegation MCP path: ${parsed.pathname}`)
+    if (!/^\/api\/internal\/delegation\/[^/]+$/.test(parsed.pathname) || parsed.search || parsed.hash) {
+      throw new Error("Invalid delegation MCP path")
     }
     mcpServers.push({
       name: "moyai", type: "http", url: parsed.href,
@@ -129,7 +139,7 @@ export class AcpBridge {
   }
 
   async runTurn(
-    req: RunnerTurnRequest,
+    req: AcpTurn,
     workspaceDir: string,
     signal: AbortSignal,
     emit: (event: RunnerStreamEvent) => void,
@@ -161,7 +171,7 @@ export class AcpBridge {
   }
 
   private async runAcpStdio(
-    req: RunnerTurnRequest,
+    req: AcpTurn,
     workspaceDir: string,
     signal: AbortSignal,
     emit: (event: RunnerStreamEvent) => void,
@@ -205,6 +215,9 @@ export class AcpBridge {
           ANTHROPIC_BASE_URL: anthropicBaseUrl,
           ANTHROPIC_API_KEY: anthropicApiKey,
           ANTHROPIC_MODEL: req.modelId,
+          // A user sign-in can outlive Claude Code's default one-minute tool timeout.
+          ...(req.computer && req.harness.id === "claude-code" && !req.env.MCP_TOOL_TIMEOUT && !process.env.MCP_TOOL_TIMEOUT
+            ? { MCP_TOOL_TIMEOUT: "900000" } : {}),
           MOYAI_SESSION_ID: req.sessionId,
           MOYAI_RUN_ID: req.runId,
           MOYAI_MODEL_ID: req.modelId,
