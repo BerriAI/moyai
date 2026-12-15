@@ -9,6 +9,23 @@ import { loadConfig } from "./config.js"
 import { createServer } from "./index.js"
 
 describe("@moyai/server end-to-end lifecycle", () => {
+  it("applies per-blueprint resource overrides and inherits omitted limits", async t => {
+    const config = loadConfig({
+      MOYAI_BLUEPRINT_RESOURCES: JSON.stringify({
+        "portable-default": { cpu: 4, memory: "32Gi" },
+        "fast-sandbox-kvm": { memory: "16Gi" },
+      }),
+    })
+    const server = await createServer({ config })
+    t.after(() => server.close())
+    const portable = server.orchestrator.getBlueprint("portable-default")
+    const kvm = server.orchestrator.getBlueprint("fast-sandbox-kvm")
+    assert.equal(portable.cpuLimit, "4")
+    assert.equal(portable.memoryLimit, "32Gi")
+    assert.equal(kvm.cpuLimit, "2")
+    assert.equal(kvm.memoryLimit, "16Gi")
+  })
+
   it("runs a turn on a warm sandbox, deduplicates by operationKey, checkpoints/releases, resumes, and switches harness", async () => {
     const tmpDir = await mkdtemp(join(tmpdir(), "moyai-e2e-"))
     const wsDir = join(tmpDir, "workspace")
