@@ -1,5 +1,28 @@
 import { z } from "zod"
-import { RuntimeProfileSchema } from "@moyai/shared"
+import { DEFAULT_BLUEPRINTS, RuntimeProfileSchema } from "@moyai/shared"
+
+const CpuLimit = z.union([z.number(), z.string()])
+  .transform(String)
+  .pipe(z.string().regex(/^\d+(?:m|\.\d{1,3})?$/, "Use CPU cores or millicores, e.g. 4 or 500m"))
+  .refine(value => parseFloat(value) > 0, "CPU must be positive")
+
+const MemoryLimit = z.string()
+  .regex(/^\d+(?:\.\d+)?(?:[KMGTPE]i|[kMGTPE])$/, "Include a memory unit, e.g. 512Mi or 32Gi")
+  .refine(value => parseFloat(value) > 0, "Memory must be positive")
+
+const BlueprintResourcesSchema = z.record(
+  z.string().refine(id => DEFAULT_BLUEPRINTS.some(b => b.id === id), "Unknown blueprint ID"),
+  z.object({ cpu: CpuLimit.optional(), memory: MemoryLimit.optional() }).strict(),
+)
+
+function parseBlueprintResources(raw: string | undefined): unknown {
+  if (raw === undefined) return undefined
+  try {
+    return JSON.parse(raw)
+  } catch {
+    throw new Error("MOYAI_BLUEPRINT_RESOURCES must be a JSON object keyed by blueprint ID")
+  }
+}
 
 const ConfigSchema = z.object({
   port: z.coerce.number().int().default(8787),
@@ -13,6 +36,7 @@ const ConfigSchema = z.object({
   openSandboxApiKey: z.string().optional(),
   openSandboxProtocol: z.enum(["http", "https"]).default("http"),
   sandboxImage: z.string().optional(),
+  blueprintResources: BlueprintResourcesSchema.optional(),
   // Optional comma-separated runner endpoints for warm K8s Pod pool without CRDs
   sandboxEndpoints: z.string().optional(),
   sandboxRunnerPort: z.coerce.number().int().default(8788),
@@ -71,6 +95,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     openSandboxApiKey: env.OPENSANDBOX_API_KEY,
     openSandboxProtocol: env.OPENSANDBOX_PROTOCOL,
     sandboxImage: env.MOYAI_SANDBOX_IMAGE,
+    blueprintResources: parseBlueprintResources(env.MOYAI_BLUEPRINT_RESOURCES),
     sandboxEndpoints: env.MOYAI_SANDBOX_ENDPOINTS,
     sandboxRunnerPort: env.MOYAI_SANDBOX_RUNNER_PORT,
     sandboxIdleTimeoutSeconds: env.MOYAI_SANDBOX_IDLE_TIMEOUT_SECONDS,

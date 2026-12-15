@@ -49,6 +49,30 @@ Deploy to Kubernetes with Helm:
 helm upgrade --install moyai charts/moyai --namespace moyai --create-namespace
 ```
 
+### Size OpenSandbox workspaces
+
+Set `opensandbox.blueprintResources` in your Helm values to size new sandboxes by blueprint ID.
+For a Java workload with a 16 GiB heap, this example gives the default workspace 4 CPUs
+and 32 GiB for the JVM, build tools and runner. It also increases the KVM workspace's memory.
+
+```yaml
+opensandbox:
+  blueprintResources:
+    portable-default:
+      cpu: "4"
+      memory: 32Gi
+    fast-sandbox-kvm:
+      memory: 16Gi
+```
+
+Specify CPU in cores or millicores (`500m`) and memory with a unit (`512Mi`, `16Gi`).
+Omitted fields inherit the blueprint defaults of `500m` and `1Gi` for `portable-default`,
+or `2` and `4Gi` for `fast-sandbox-kvm`. After the rollout, check `cpuLimit` and `memoryLimit`
+with `GET /api/blueprints`. Existing sandboxes pick up the new size on their next allocation.
+
+The chart's top-level `resources` sets the Moyai server size. If you use
+`opensandbox.staticEndpoints`, set resources on the runner Pods directly.
+
 ## GitHub organization access
 
 An organization owner can grant Moyai access to selected GitHub repositories through a GitHub App. Agents discover the approved repositories automatically. See [GitHub organization setup](docs/github-access.md) for permissions, deployment configuration, and verification.
