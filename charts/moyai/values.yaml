@@ -71,6 +71,10 @@ gateway:
   # Existing Kubernetes Secret with key LITELLM_API_KEY
   existingSecret: ""
 
+# Existing Kubernetes Secret with MOYAI_HINDSIGHT_MCP, keyed by user and bot ID.
+hindsight:
+  existingSecret: ""
+
 # One organization authorizes repositories through this GitHub App.
 github:
   organization: ""

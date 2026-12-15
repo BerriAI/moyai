@@ -1,5 +1,5 @@
 import { z } from "zod"
-import { DEFAULT_BLUEPRINTS, RuntimeProfileSchema } from "@moyai/shared"
+import { DEFAULT_BLUEPRINTS, McpEndpointSchema, RuntimeProfileSchema } from "@moyai/shared"
 import { signInEndpoint } from "./gateway/url.js"
 
 const CpuLimit = z.union([z.number(), z.string()])
@@ -16,12 +16,18 @@ const BlueprintResourcesSchema = z.record(
   z.object({ cpu: CpuLimit.optional(), memory: MemoryLimit.optional() }).strict(),
 )
 
-function parseBlueprintResources(raw: string | undefined): unknown {
+const HindsightEndpoint = McpEndpointSchema.extend({
+  url: z.string().transform(value => signInEndpoint(value, "MOYAI_HINDSIGHT_MCP"))
+    .refine(url => /\/mcp\/[a-zA-Z0-9_.:-]+$/.test(new URL(url).pathname), "Expected a single Hindsight bank endpoint")
+    .transform(url => `${url}/`),
+})
+
+function parseJsonSetting(raw: string | undefined, setting: string): unknown {
   if (raw === undefined) return undefined
   try {
     return JSON.parse(raw)
   } catch {
-    throw new Error("MOYAI_BLUEPRINT_RESOURCES must be a JSON object keyed by blueprint ID")
+    throw new Error(`${setting} must be a JSON object`)
   }
 }
 
@@ -42,6 +48,7 @@ const ConfigSchema = z.object({
   openSandboxProtocol: z.enum(["http", "https"]).default("http"),
   sandboxImage: z.string().optional(),
   blueprintResources: BlueprintResourcesSchema.optional(),
+  hindsightMcp: z.record(z.record(HindsightEndpoint)).optional(),
   // Optional comma-separated runner endpoints for warm K8s Pod pool without CRDs
   sandboxEndpoints: z.string().optional(),
   sandboxRunnerPort: z.coerce.number().int().default(8788),
@@ -115,7 +122,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     openSandboxApiKey: env.OPENSANDBOX_API_KEY,
     openSandboxProtocol: env.OPENSANDBOX_PROTOCOL,
     sandboxImage: env.MOYAI_SANDBOX_IMAGE,
-    blueprintResources: parseBlueprintResources(env.MOYAI_BLUEPRINT_RESOURCES),
+    blueprintResources: parseJsonSetting(env.MOYAI_BLUEPRINT_RESOURCES, "MOYAI_BLUEPRINT_RESOURCES"),
+    hindsightMcp: parseJsonSetting(env.MOYAI_HINDSIGHT_MCP, "MOYAI_HINDSIGHT_MCP"),
     sandboxEndpoints: env.MOYAI_SANDBOX_ENDPOINTS,
     sandboxRunnerPort: env.MOYAI_SANDBOX_RUNNER_PORT,
     sandboxIdleTimeoutSeconds: env.MOYAI_SANDBOX_IDLE_TIMEOUT_SECONDS,

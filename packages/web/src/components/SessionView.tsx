@@ -6,6 +6,7 @@ import {
   Check,
   ChevronDown,
   Clock3,
+  Layers,
   PauseCircle,
   Send,
   ShieldAlert,
@@ -17,7 +18,7 @@ import { Button } from "@/components/ui/button"
 import { SpaceBackdrop } from "../space-backdrop"
 import "../home.css"
 import type { ModelItem } from "../v2-api"
-import { HomeBots } from "./BotsPanel"
+import { HomeBots, useDelegateTask } from "./BotsPanel"
 import { GitHubSessionAccess } from "./GitHubAccess"
 
 function SessionSelect({ className = "", children, ...props }: React.ComponentProps<"select">) {
@@ -91,14 +92,19 @@ export function SessionView({
     input.style.height = `${Math.min(input.scrollHeight, 240)}px`
   }, [prompt, session?.id])
 
-  const submit = async (e?: React.FormEvent) => {
+  const delegate = useDelegateTask()
+  const submit = async (e?: React.FormEvent, background = false) => {
     e?.preventDefault()
     const trimmed = prompt.trim()
     if (!trimmed || submitting) return
     setSubmitting(true)
     setSubmissionError("")
     try {
-      await onSubmitPrompt(trimmed)
+      if (background && session?.isBotChat && session.botId) {
+        await delegate(session.botId, trimmed, session.id)
+      } else {
+        await onSubmitPrompt(trimmed)
+      }
       setPrompt((current) => current.trim() === trimmed ? "" : current)
     } catch (error) {
       setSubmissionError(error instanceof Error ? error.message : "Could not send your message. Please try again.")
@@ -119,7 +125,17 @@ export function SessionView({
         streamingId = ""
       }
     }
+    const finished = new Set(events.filter(evt => evt.kind === "task_result").map(evt => evt.payload.taskId))
+    const completedTurns = new Set(events.filter(evt => evt.kind === "assistant_message").map(evt => evt.runId))
     for (const evt of events) {
+      // The final message includes text streamed on both sides of a tool call.
+      if (evt.kind === "assistant_delta" && completedTurns.has(evt.runId)) continue
+      if (evt.kind === "task_started" && finished.has(evt.payload.taskId)) continue
+      if (evt.kind === "task_started" || evt.kind === "task_result") {
+        // A child can finish in the middle of a streamed answer.
+        items.push({ id: evt.id, kind: evt.kind, text: String(evt.payload.text ?? ""), payload: evt.payload })
+        continue
+      }
       if (evt.kind === "assistant_delta") {
         if (!streamingId) streamingId = evt.id
         streamingBuf += String(evt.payload.text ?? "")
@@ -225,6 +241,8 @@ export function SessionView({
   }
 
   const isRunning = session.status === "running" || session.status === "allocating"
+  const sessionIds = new Set(sessions.map(s => s.id))
+  const parent = sessions.find(item => item.id === session.parentSessionId)
   const pendingApprovals = approvals.filter((a) => a.status === "pending")
   const harnessLabel = harnesses.find((h) => h.id === session.harnessId)?.name ?? session.harnessId
 
@@ -247,6 +265,9 @@ export function SessionView({
         </div>
 
         <div className="header-controls">
+          {parent && session.taskKey && (
+            <Button variant="ghost" size="sm" onClick={() => onSelectSession(parent.id)}>Back to chat</Button>
+          )}
           {session.sandboxId && session.status === "idle" && (
             <Button variant="outline" size="sm" onClick={() => void onCheckpoint()}>
               <PauseCircle size={14} className="mr-1.5" /> Pause
@@ -260,6 +281,20 @@ export function SessionView({
           <SpaceBackdrop variant="chat" />
           <div className="transcript">
             {timeline.map((item) => {
+              if (item.kind === "task_started" || item.kind === "task_result") {
+                const taskId = String(item.payload.taskId)
+                return (
+                  <article key={item.id} className="message assistant">
+                    <div className="message-author">Background task · {String(item.payload.status ?? "Started")}</div>
+                    {sessionIds.has(taskId) ? (
+                      <button type="button" className="bot-task-link" onClick={() => onSelectSession(taskId)}>
+                        {String(item.payload.title)} <ArrowUpRight size={14} />
+                      </button>
+                    ) : <span>{String(item.payload.title)}</span>}
+                    {item.text && <div className="message-content"><ReactMarkdown remarkPlugins={[remarkGfm]}>{item.text}</ReactMarkdown></div>}
+                  </article>
+                )
+              }
               if (item.kind === "user_message") {
                 return (
                   <article key={item.id} className="message user">
@@ -354,7 +389,7 @@ export function SessionView({
                       void submit()
                     }
                   }}
-                  placeholder="Send a follow-up message…"
+                  placeholder={session.isBotChat ? `Message ${session.title}…` : "Send a follow-up message…"}
                   rows={1}
                 />
                 <div className="send-actions">
@@ -370,37 +405,44 @@ export function SessionView({
                 </div>
               </div>
               <div className="composer-actions">
-                {harnesses.length > 0 && (
+                {session.isBotChat ? (
+                  <Button type="button" variant="ghost" size="sm" disabled={submitting || !prompt.trim()}
+                    onClick={() => void submit(undefined, true)}>
+                    <Layers size={14} /> Run in background
+                  </Button>
+                ) : <>
+                  {harnesses.length > 0 && (
+                    <SessionSelect
+                      aria-label="Agent"
+                      value={session.harnessId}
+                      onChange={(e) => {
+                        const next = e.target.value
+                        if (next && next !== session.harnessId) {
+                          void onSwitchHarness(next)
+                        }
+                      }}
+                      className="session-select-agent"
+                    >
+                      {harnesses.map((h) => (
+                        <option key={h.id} value={h.id} className="bg-background text-foreground">
+                          {h.name}
+                        </option>
+                      ))}
+                    </SessionSelect>
+                  )}
                   <SessionSelect
-                    aria-label="Agent"
-                    value={session.harnessId}
-                    onChange={(e) => {
-                      const next = e.target.value
-                      if (next && next !== session.harnessId) {
-                        void onSwitchHarness(next)
-                      }
-                    }}
-                    className="session-select-agent"
+                    aria-label="Model"
+                    value={selectedModel}
+                    onChange={(e) => onChangeModel(e.target.value)}
+                    className="session-select-model"
                   >
-                    {harnesses.map((h) => (
-                      <option key={h.id} value={h.id} className="bg-background text-foreground">
-                        {h.name}
+                    {models.map((m) => (
+                      <option key={m.id} value={m.id} className="bg-background text-foreground">
+                        {m.id}
                       </option>
                     ))}
                   </SessionSelect>
-                )}
-                <SessionSelect
-                  aria-label="Model"
-                  value={selectedModel}
-                  onChange={(e) => onChangeModel(e.target.value)}
-                  className="session-select-model"
-                >
-                  {models.map((m) => (
-                    <option key={m.id} value={m.id} className="bg-background text-foreground">
-                      {m.id}
-                    </option>
-                  ))}
-                </SessionSelect>
+                </>}
               </div>
             </form>
             <div className="composer-hint">Enter to send · Shift+Enter for new line</div>
