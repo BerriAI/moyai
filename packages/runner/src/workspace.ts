@@ -9,7 +9,7 @@ const execFileAsync = promisify(execFile)
 
 /**
  * Patterns excluded from durable workspace bundles so short-lived credentials
- * and secrets are never persisted to object storage (per Moyai v2 spec).
+ * and secrets are never persisted to object storage.
  */
 export const SECRET_EXCLUDE_PATTERNS = [
   ".env",
