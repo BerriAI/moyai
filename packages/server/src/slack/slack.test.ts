@@ -619,7 +619,7 @@ test("a different Slack replica waits for the starting mention before routing a 
   }
 })
 
-test("a Slack follow-up that waits for the unfinished first turn is admitted before a newer reply", async t => {
+test("an earlier Slack follow-up waiting for the first turn is admitted before a newer reply on another replica", async t => {
   let enteredStart!: () => void
   let admit!: () => void
   let sawClaim!: () => void
@@ -629,7 +629,7 @@ test("a Slack follow-up that waits for the unfinished first turn is admitted bef
   const waiting = new Promise<void>(resolve => { sawClaim = resolve })
   const busy = new Promise<void>(resolve => { sawBusy = resolve })
   let firstTurnUnfinished = true
-  const { store, send, link, starts, delivered, signIn, workspace } = await setup(undefined, async prompt => {
+  const { store, send, link, starts, delivered, signIn, workspace, makeWorkspace } = await setup(undefined, async prompt => {
     if (prompt === "start") {
       enteredStart()
       await admitted
@@ -639,6 +639,7 @@ test("a Slack follow-up that waits for the unfinished first turn is admitted bef
       throw new SessionBusy()
     }
   })
+  const replica = makeWorkspace()
   try {
     await signIn("first")
     const code = (await send(slackEvent("link")))!.split("`")[1]
@@ -660,7 +661,7 @@ test("a Slack follow-up that waits for the unfinished first turn is admitted bef
     await Promise.race([busy, followUp.then(() => assert.fail("The follow-up did not wait for turn admission"))])
     assert.deepEqual(starts.map(turn => turn.prompt), ["start"])
     firstTurnUnfinished = false
-    const newerReply = workspace.handleEvent(slackEvent("newer", "channel", "U2", {
+    const newerReply = replica.handleEvent(slackEvent("newer", "channel", "U2", {
       type: "message", threadTs: root, ts: "1700.102",
     }))
     await Promise.all([mention, followUp, newerReply])
@@ -670,7 +671,48 @@ test("a Slack follow-up that waits for the unfinished first turn is admitted bef
       [[root, "answer"], [root, "answer"], [root, "answer"]])
   } finally {
     admit()
-    await workspace.close()
+    await Promise.all([workspace.close(), replica.close()])
+  }
+})
+
+test("Slack replicas admit registered replies in timestamp order and discard expired waiters", async () => {
+  let sawBusy!: () => void
+  const busy = new Promise<void>(resolve => { sawBusy = resolve })
+  let firstTurnUnfinished = true
+  const { store, send, link, starts, signIn, workspace, makeWorkspace } = await setup(undefined, async prompt => {
+    if (prompt === "newer" && firstTurnUnfinished) {
+      sawBusy()
+      throw new SessionBusy()
+    }
+  })
+  const replica = makeWorkspace()
+  try {
+    await signIn("first")
+    const code = (await send(slackEvent("link")))!.split("`")[1]
+    await link(code, false)
+    const root = "1700.100"
+    await send(slackEvent("start", "channel", "U2", { ts: root }))
+    const { installation } = (await workspace.current())!
+    const queueKey = `slack:follow-ups:${installation}:U2:C1:${root}`
+    const box = new SecretBox(config.sessionSecret)
+    await store.updateGatewayGrant(queueKey, async () => box.seal(queueKey, {
+      admitting: "crashed",
+      waiters: { crashed: { timestamp: "0000000000001700.100500", expiresAt: Date.now() - 1 } },
+    }))
+    const newerReply = replica.handleEvent(slackEvent("newer", "channel", "U2", {
+      type: "message", threadTs: root, ts: "1700.102",
+    }))
+    await Promise.race([busy, newerReply.then(() => assert.fail("The newer reply never tried admission"))])
+    firstTurnUnfinished = false
+    const earlierReply = workspace.handleEvent(slackEvent("earlier", "channel", "U2", {
+      type: "message", threadTs: root, ts: "1700.101",
+    }))
+    await Promise.all([earlierReply, newerReply])
+    assert.deepEqual(starts.map(turn => turn.prompt), ["start", "earlier", "newer"])
+    assert.ok(starts.every(turn => turn.sessionId === starts[0].sessionId))
+    assert.equal(await store.getGatewayGrant(queueKey), null)
+  } finally {
+    await Promise.all([workspace.close(), replica.close()])
   }
 })
 

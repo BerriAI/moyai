@@ -77,6 +77,11 @@ interface SenderLink {
   allowTools?: boolean
 }
 
+interface FollowUpQueue {
+  waiters: Record<string, { timestamp: string; expiresAt: number }>
+  admitting?: string
+}
+
 export interface PendingReply {
   runId: string
   sessionId: string
@@ -93,6 +98,7 @@ export interface PendingReply {
 const pendingReplyTtlMs = 2 * 60 * 60 * 1000
 const pendingClaimLeaseMs = 60_000
 const threadStartLeaseMs = 30_000
+const followUpLeaseMs = 60_000
 const turnWaitMs = 60 * 60_000
 
 export class WorkspaceMessages {
@@ -101,7 +107,6 @@ export class WorkspaceMessages {
   private readonly publicUrl: string
   private readonly defaultModel: string
   private readonly watching = new Set<string>()
-  private readonly followUpAdmissions = new Map<string, Promise<void>>()
 
   constructor(
     private readonly channel: { id: string; name: string },
@@ -177,6 +182,42 @@ export class WorkspaceMessages {
       if (!starts || Object.values(starts).every(expires => expires <= Date.now())) return
       await delay(100, undefined, { signal }).catch(() => {})
     }
+  }
+
+  private async updateFollowUp(
+    key: string, id: string, action: { timestamp: string } | "claim" | "pause" | "remove",
+  ) {
+    let admission: "waiting" | "admitted" | "expired" = "expired"
+    await this.store.updateGatewayGrant(key, async raw => {
+      const previous = this.box.open<FollowUpQueue>(key, raw)
+      const now = Date.now()
+      const waiters = Object.fromEntries(Object.entries(previous?.waiters ?? {})
+        .filter(([, waiter]) => waiter.expiresAt > now))
+      let admitting = previous?.admitting && waiters[previous.admitting] ? previous.admitting : undefined
+      if (typeof action !== "string") {
+        const [seconds, fraction = ""] = action.timestamp.split(".")
+        waiters[id] = { timestamp: `${seconds.padStart(16, "0")}.${fraction.padEnd(6, "0")}`, expiresAt: now + followUpLeaseMs }
+      } else if (action === "remove") {
+        delete waiters[id]
+        if (admitting === id) admitting = undefined
+      } else if (waiters[id]) {
+        waiters[id].expiresAt = now + followUpLeaseMs
+        if (action === "pause" && admitting === id) admitting = undefined
+        if (action === "claim") {
+          const timestamp = waiters[id].timestamp
+          const earlier = Object.entries(waiters).some(([other, waiter]) =>
+            waiter.timestamp < timestamp || (waiter.timestamp === timestamp && other < id))
+          if (admitting === id || (!admitting && !earlier)) {
+            admitting = id
+            admission = "admitted"
+          } else {
+            admission = "waiting"
+          }
+        }
+      }
+      return Object.keys(waiters).length ? this.box.seal(key, { waiters, admitting }) : null
+    })
+    return admission
   }
 
   private pendingKey(installation: string) {
@@ -305,8 +346,15 @@ export class WorkspaceMessages {
     }
     const instruction = "Send me `link` in a direct message to connect your Moyai account."
     const threadStartKey = `${this.channel.id}:starting:${installation}:${sender.id}:${context.conversation.id}`
+    const queueKey = `${this.channel.id}:follow-ups:${installation}:${sender.id}:${context.conversation.id}`
     let claim: string | undefined
-    let releaseAdmission: (() => void) | undefined
+    let waiter: string | undefined
+    const releaseAdmission = async () => {
+      if (!waiter) return
+      const id = waiter
+      waiter = undefined
+      await this.updateFollowUp(queueKey, id, "remove").catch(() => {})
+    }
     const release = async () => {
       if (!claim) return
       const id = claim
@@ -315,23 +363,12 @@ export class WorkspaceMessages {
     }
     try {
       if (context.followUpOnly) {
-        const preceding = this.followUpAdmissions.get(threadStartKey)
-        let resolveAdmission!: () => void
-        const admission = new Promise<void>(resolve => {
-          resolveAdmission = resolve
-        })
-        this.followUpAdmissions.set(threadStartKey, admission)
-        releaseAdmission = () => {
-          resolveAdmission()
-          if (this.followUpAdmissions.get(threadStartKey) === admission) {
-            this.followUpAdmissions.delete(threadStartKey)
-          }
-          releaseAdmission = undefined
-        }
-        await preceding
-        if (preceding && (signal.aborted || await context.isCurrentInstallation?.() === false)) return
+        const timestamp = message.metadata.ts
+        if (!prompt || typeof timestamp !== "string") return
+        waiter = randomBytes(16).toString("hex")
+        await this.updateFollowUp(queueKey, waiter, { timestamp })
         await this.waitForThreadStart(threadStartKey, signal)
-        if (signal.aborted) return
+        if (signal.aborted || await context.isCurrentInstallation?.() === false) return
       } else if (!direct && prompt) {
         // Publish before reading the sender link so a reply on another replica can wait for admission.
         claim = randomBytes(16).toString("hex")
@@ -368,25 +405,31 @@ export class WorkspaceMessages {
         if (signal.aborted) return
         if (await this.store.findRunByOperationKey(session.id, message.id)) return
         if (session.status === "archived") throw new SessionBusy()
-        try {
-          if (session.status === "checkpointing" || session.status === "waiting_approval") throw new SessionBusy()
-          started = await this.sessions.startTurn({
-            userId, sessionId: session.id, teamId: session.teamId, prompt, operationKey: message.id,
-            interactive: Boolean(this.login && direct && link.allowTools === true), loginRevision: revision,
-          })
-          break
-        } catch (error) {
-          if (!context.followUpOnly || !(error instanceof SessionBusy) || Date.now() >= deadline) throw error
-          await delay(1000, undefined, { signal }).catch(() => {})
-          if (signal.aborted || await context.isCurrentInstallation?.() === false
-            || !await this.canDeliver(installation, sender.id, userId, revision)) return
-          const current = await this.store.getSession(session.id)
-          if (!current || current.userId !== userId || current.teamId !== teamId) return
-          if (this.login && (await this.login.account(userId, revision)).user.teamId !== current.teamId) return
-          session = current
+        const admission = waiter ? await this.updateFollowUp(queueKey, waiter, "claim") : "admitted"
+        if (signal.aborted || admission === "expired") return
+        if (admission === "admitted") {
+          try {
+            if (session.status === "checkpointing" || session.status === "waiting_approval") throw new SessionBusy()
+            started = await this.sessions.startTurn({
+              userId, sessionId: session.id, teamId: session.teamId, prompt, operationKey: message.id,
+              interactive: Boolean(this.login && direct && link.allowTools === true), loginRevision: revision,
+            })
+            break
+          } catch (error) {
+            if (!waiter || !(error instanceof SessionBusy)) throw error
+            await this.updateFollowUp(queueKey, waiter, "pause")
+          }
         }
+        if (Date.now() >= deadline) throw new SessionBusy()
+        await delay(1000, undefined, { signal }).catch(() => {})
+        if (signal.aborted || await context.isCurrentInstallation?.() === false
+          || !await this.canDeliver(installation, sender.id, userId, revision)) return
+        const current = await this.store.getSession(session.id)
+        if (!current || current.userId !== userId || current.teamId !== teamId) return
+        if (this.login && (await this.login.account(userId, revision)).user.teamId !== current.teamId) return
+        session = current
       }
-      releaseAdmission?.()
+      await releaseAdmission()
       await release()
       const { run, deduplicated } = started
       if (deduplicated) return
@@ -441,7 +484,7 @@ export class WorkspaceMessages {
       if (error instanceof SessionBusy) return error.message
       if (!signal.aborted) return "I couldn’t finish this task. Check the session in Moyai."
     } finally {
-      releaseAdmission?.()
+      await releaseAdmission()
       await release()
     }
   }
