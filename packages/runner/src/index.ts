@@ -19,6 +19,18 @@ import {
   uploadBundle,
 } from "./workspace.js"
 
+function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(signal.reason)
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason)
+    signal.addEventListener("abort", onAbort, { once: true })
+    promise.then(
+      (value) => { signal.removeEventListener("abort", onAbort); resolve(value) },
+      (error) => { signal.removeEventListener("abort", onAbort); reject(error) },
+    )
+  })
+}
+
 export interface RunnerOptions {
   workspaceDir?: string
   port?: number
@@ -156,13 +168,15 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     }
     try {
       if (parsed.restoreUrl) {
-        const bundle = await downloadBundle(parsed.restoreUrl)
-        await extractWorkspaceBundle(workspaceDir, bundle)
+        const bundle = await abortable(downloadBundle(parsed.restoreUrl), controller.signal)
+        controller.signal.throwIfAborted()
+        await extractWorkspaceBundle(workspaceDir, bundle, controller.signal)
       }
       for (const [relPath, content] of files) {
+        controller.signal.throwIfAborted()
         const fullPath = resolve(wsRoot, relPath)
         await mkdir(dirname(fullPath), { recursive: true })
-        await writeFile(fullPath, content, "utf8")
+        await writeFile(fullPath, content, { encoding: "utf8", signal: controller.signal })
       }
       controller.signal.throwIfAborted()
       await bridge.runTurn(parsed, workspaceDir, controller.signal, emit)

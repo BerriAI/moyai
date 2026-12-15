@@ -52,12 +52,13 @@ export async function createWorkspaceBundle(
 export async function extractWorkspaceBundle(
   workspaceDir: string,
   bundle: Buffer,
+  signal?: AbortSignal,
 ): Promise<void> {
   await mkdir(workspaceDir, { recursive: true })
   const inPath = join(tmpdir(), `moyai-restore-${randomUUID()}.tar.gz`)
   try {
-    await writeFile(inPath, bundle)
-    await execFileAsync("tar", ["-xzf", inPath, "-C", workspaceDir])
+    await writeFile(inPath, bundle, { signal })
+    await execFileAsync("tar", ["-xzf", inPath, "-C", workspaceDir], { signal })
   } finally {
     await rm(inPath, { force: true })
   }
