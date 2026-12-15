@@ -10,6 +10,7 @@ import Fastify from "fastify"
 import { WebSocket } from "ws"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
+import { Capture } from "../dist/computer/capture.js"
 import { registerComputer } from "../dist/computer/routes.js"
 
 async function eventually(read, condition) {
@@ -139,6 +140,21 @@ it("operates a shared browser and editor, pauses for handoff and discards a recy
     await browser("snapshot")
   })
 
+  await t.test("taking control early still requires an explicit handoff answer", async t => {
+    const url = base.replace(/^http/, "ws") + "/computer/stream?mode=control&epoch=1&clientId=" + clientId
+    const owner = new WebSocket(url, { headers })
+    t.after(() => owner.terminate())
+    await once(owner, "message")
+    const handoff = call("request_handoff", { reason: "Check the screen" })
+    const { request } = await eventually(state, s => s.request)
+    assert.equal((await command({ action: "release", clientId })).statusCode, 200)
+    assert.equal((await state()).request.id, request.id)
+    assert.equal((await call("browser", { action: "snapshot" })).isError, true)
+    await command({ action: "confirm", requestId: request.id, clientId })
+    assert.match((await handoff).content[0].text, /explicitly confirmed/)
+    await browser("snapshot")
+  })
+
   await t.test("OCU sees real editor input on the same desktop", async () => {
     await desktop("open_editor")
     await eventually(() => desktop("list_apps"), list => /mousepad/i.test(list))
@@ -184,6 +200,42 @@ it("operates a shared browser and editor, pauses for handoff and discards a recy
     await command({ action: "stop" })
     assert.equal((await state()).media.length, before + 2)
     client = await startTurn()
+  })
+
+  await t.test("a failed restart saves the earlier clip before returning control", async t => {
+    const before = (await state()).media.length
+    await tool("capture", "start_recording")
+    const pending = call("request_handoff", { reason: "Check the screen" })
+    const { request } = await eventually(state, s => s.request)
+    let duringRestart
+    t.mock.method(Capture.prototype, "resume", async () => {
+      duringRestart = (await state()).request
+      throw new Error("Encoder unavailable")
+    })
+    const response = await command({ action: "confirm", requestId: request.id, clientId })
+    assert.deepEqual(duringRestart, request)
+    assert.equal(response.statusCode, 200)
+    assert.match((await pending).content[0].text, /explicitly confirmed/)
+    const after = await state()
+    assert.equal(after.request, null)
+    assert.equal(after.recording, false)
+    assert.equal(after.media.length, before + 1)
+    assert.match(after.recordingError, /resume/)
+    await browser("snapshot")
+  })
+
+  await t.test("cancelling an empty clip unblocks the user and the agent", async t => {
+    await tool("capture", "start_recording")
+    const pending = call("request_handoff", { reason: "Check the screen" })
+    const { request } = await eventually(state, s => s.request)
+    t.mock.method(Capture.prototype, "stop", async () => { throw new Error("No frames") })
+    const response = await command({ action: "cancel", requestId: request.id, clientId })
+    assert.equal(response.statusCode, 200)
+    assert.match((await pending).content[0].text, /cancelled/)
+    const after = await state()
+    assert.equal(after.request, null)
+    assert.equal(after.recording, false)
+    assert.match(after.recordingError, /save/)
   })
 
   await t.test("an interrupted request and a warm reset leave no pending control or media", async () => {

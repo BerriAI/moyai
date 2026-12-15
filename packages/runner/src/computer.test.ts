@@ -5,7 +5,10 @@ import Fastify from "fastify"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
 import { DEFAULT_HARNESSES, RunnerTurnRequestSchema, type RunnerStreamEvent } from "@moyai/shared"
-import { turnMcpServers } from "./acp-bridge.js"
+import { AcpBridge, turnMcpServers } from "./acp-bridge.js"
+import { Computer } from "./computer/computer.js"
+import { Display } from "./computer/display.js"
+import { createRunnerApp } from "./index.js"
 import { registerComputer } from "./computer/routes.js"
 import { computerEvents } from "./computer/events.js"
 
@@ -48,6 +51,41 @@ it("allows MCP discovery only inside the current turn and never starts a desktop
   assert.throws(() => computer.begin({ ...req, computerKey: randomUUID() }, first.signal), /binding changed/)
   await computer.reset()
   assert.equal((await app.inject({ method: "GET", url: "/computer", headers: owner })).statusCode, 403)
+})
+
+it("finishes an unrelated turn while the desktop is still starting", async t => {
+  const computer = new Computer()
+  let release!: () => void
+  const pending = new Promise<void>(resolve => { release = resolve })
+  t.mock.method(Display, "start", async () => {
+    await pending
+    throw new Error("Display unavailable")
+  })
+  const opening = assert.rejects(computer.action({ action: "open" }), /Display unavailable/)
+  const done = computer.finishTurn().then(() => true)
+  const immediate = await Promise.race([done, new Promise(resolve => setImmediate(resolve, false))])
+  release()
+  await opening
+  assert.equal(immediate, true)
+  assert.equal(computer.busy, false)
+})
+
+it("reports a recording failure without replacing the adapter result", async t => {
+  const app = createRunnerApp({ computer: true })
+  await app.listen({ port: 0, host: "localhost" })
+  t.after(() => app.close())
+  t.mock.method(Computer.prototype, "finishTurn", async () => { throw new Error("encoder failed") })
+  const results: RunnerStreamEvent[] = [{ type: "complete", text: "Done" }, { type: "error", message: "Agent error" }]
+  t.mock.method(AcpBridge.prototype, "runTurn", async (...[turn, , , emit]: Parameters<AcpBridge["runTurn"]>) => {
+    emit(results.find(result => result.type === turn.runId)!)
+  })
+  for (const result of results) {
+    const response = await app.inject({ method: "POST", url: "/turns", payload: { ...req, runId: result.type } })
+    const events = response.body.trim().split("\n").map(line => JSON.parse(line))
+    assert.deepEqual(events.at(-1), result)
+    assert.equal(events[0].type, "status")
+    assert.match(events[0].message, /recording/)
+  }
 })
 
 it("removes raw screen data and keyboard input from ACP events but preserves other tools", () => {

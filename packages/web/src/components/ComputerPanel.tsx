@@ -28,6 +28,7 @@ export function ComputerPanel({ computer, session }: { computer: Computer; sessi
   const [fullscreen, setFullscreen] = React.useState(false)
   const panel = React.useRef<HTMLElement>(null)
   const request = state?.request
+  const message = error || state?.recordingError
   const taken = state?.controlled && !control
   const paused = !!(control || taken || request)
 
@@ -82,7 +83,7 @@ export function ComputerPanel({ computer, session }: { computer: Computer; sessi
           </div>
         </section>
       )}
-      {error && <p className="computer-error" role="alert">{error}</p>}
+      {message && <p className="computer-error" role="alert">{message}</p>}
 
       {taken || !state?.running ? (
         <div className="desktop-stage">

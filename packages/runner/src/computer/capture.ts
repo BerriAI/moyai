@@ -15,6 +15,7 @@ const format = ["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency
 
 export class Capture {
   readonly media: ComputerMedia[] = []
+  recordingError?: string
   private recorder?: { stop: () => Promise<void> }
   private clip?: { source: "agent" | "user"; parts: string[]; remaining: number }
 
@@ -55,6 +56,7 @@ export class Capture {
 
   async start(source: "agent" | "user") {
     if (this.recording) throw new Error("Already recording")
+    this.recordingError = undefined
     this.clip = { source, parts: [], remaining: maxBytes }
     await this.resume()
   }
@@ -67,7 +69,27 @@ export class Capture {
     await active?.stop()
   }
 
-  async resume() {
+  // Settle the handoff even if the encoder fails. Keep any usable footage.
+  async endPause(action: "resume" | "stop") {
+    if (!this.clip) return
+    if (action === "resume") {
+      try {
+        await this.resume()
+        return
+      } catch {
+        // Finalize the parts recorded before the handoff.
+      }
+    }
+    try {
+      await this.stop()
+      if (action === "resume") this.recordingError = "Recording could not resume. Only the earlier part was saved."
+    } catch {
+      this.clip = undefined
+      this.recordingError = "Could not save the recording."
+    }
+  }
+
+  private async resume() {
     const clip = this.clip
     if (!clip || this.recorder) return
     if (clip.remaining <= 0) {

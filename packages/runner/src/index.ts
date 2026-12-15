@@ -19,6 +19,7 @@ import { registerComputer } from "./computer/routes.js"
 import { AcpBridge } from "./acp-bridge.js"
 import {
   initRunnerTelemetry,
+  redactRunnerError,
   redactRunnerText,
   registerRunnerHttpTelemetry,
   shutdownRunnerTelemetry,
@@ -337,7 +338,8 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           if (!local) return bridge.runTurn(parsed, workspaceDir, controller.signal, emit)
           secrets.push(local.token)
           await withRedactedSecrets([local.token], () =>
-            bridge.runTurn({ ...parsed, computer: local }, workspaceDir, controller.signal, computerEvents(emit)),
+            bridge.runTurn({ ...parsed, computer: local }, workspaceDir, controller.signal, computerEvents(emit))
+              .catch(error => { throw redactRunnerError(error) }),
           )
         },
       ),
@@ -350,7 +352,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       })
       .finally(async () => {
         await computer?.end().catch(() => {
-          terminal = { type: "error", message: "Could not finish the screen recording." }
+          stream.emit({ type: "status", message: "Could not finish the screen recording." }, secrets)
         })
         activity.finishRun(parsed.runId)
         if (controller.signal.aborted) terminal = { type: "interrupted" }

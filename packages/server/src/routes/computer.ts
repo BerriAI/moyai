@@ -31,7 +31,7 @@ export function registerComputerRoutes(
     reply.header("cache-control", "private, no-store")
   })
 
-  const forward = async (request: FastifyRequest, media?: string) => {
+  const forward = async (request: FastifyRequest, media?: string, signal = AbortSignal.timeout(30000)) => {
     const runner = await target(request)
     if (!runner) return
     const command = request.method === "POST" ? ComputerActionSchema.parse(request.body) : undefined
@@ -39,7 +39,7 @@ export function registerComputerRoutes(
       method: request.method, redirect: "error", headers: {
         ...runner.headers, ...(command ? { "content-type": "application/json" } : {}),
       },
-      body: command && JSON.stringify(command), signal: AbortSignal.timeout(30000),
+      body: command && JSON.stringify(command), signal,
     }).catch(() => undefined)
   }
 
@@ -59,7 +59,11 @@ export function registerComputerRoutes(
   app.get<{ Params: { media: string } }>(path + "/media/:media", async (request, reply) => {
     const { media } = request.params
     if (!/^[a-f0-9-]{36}$/.test(media)) return reply.code(404).send()
-    const response = await forward(request, media)
+    // Bound the wait for headers, then let the client finish or cancel the download.
+    const download = new AbortController()
+    reply.raw.once("close", () => download.abort())
+    const timeout = setTimeout(() => download.abort(), 30000)
+    const response = await forward(request, media, download.signal).finally(() => clearTimeout(timeout))
     const type = response?.headers.get("content-type")
     if (!response?.ok || !response.body || (type !== "image/png" && type !== "video/mp4")) {
       await response?.body?.cancel()

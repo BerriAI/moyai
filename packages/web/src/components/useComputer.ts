@@ -27,6 +27,7 @@ export function useComputer(session: Session | null) {
     try {
       const next = await api.computer(id, action)
       if (current === generation.current) setState(next)
+      return true
     } catch (e) {
       if (action && current === generation.current) {
         setError(e instanceof Error ? e.message : "Could not reach the computer.")
@@ -51,20 +52,27 @@ export function useComputer(session: Session | null) {
     if (!id || busy) return
     let disposed = false
     let timer: number
+    let delay = 1500
     const read = async () => {
-      await sync()
-      if (!disposed && watch) timer = window.setTimeout(read, 1500)
+      const ok = await sync()
+      if (disposed || (!watch && ok)) return
+      timer = window.setTimeout(read, delay)
+      if (!watch) delay = Math.min(delay * 2, 30000)
     }
     void read()
     return () => {
       disposed = true
       window.clearTimeout(timer)
     }
-  }, [sync, id, busy, watch])
+  }, [sync, id, session?.writerEpoch, busy, watch])
 
   useEffect(() => {
-    if (state?.request || (state?.running && active && window.innerWidth > 1000)) setOpen(true)
-  }, [state?.request?.id, state?.running])
+    if (state?.running && active && window.innerWidth > 1000) setOpen(true)
+  }, [state?.running])
+
+  useEffect(() => {
+    if (state?.request) setOpen(true)
+  }, [state?.request?.id])
 
   function show(value: boolean) {
     setOpen(value)

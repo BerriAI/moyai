@@ -41,7 +41,8 @@ export class Computer {
   state(): ComputerState {
     return {
       available: true, running: !!this.display, controlled: !!this.owner,
-      recording: !!this.capture?.recording, request: this.handoff?.request ?? null,
+      recording: !!this.capture?.recording, recordingError: this.capture?.recordingError,
+      request: this.handoff?.request ?? null,
       media: this.capture?.media ?? [],
     }
   }
@@ -83,11 +84,11 @@ export class Computer {
     // Never hold the queue while waiting for a human.
     const { result } = await this.serial(async () => {
       signal.throwIfAborted()
-      if (this.handoff || this.owner) busy("A handoff is already in progress.")
+      if (this.handoff) busy("A handoff is already in progress.")
       const { capture } = await this.open()
       await capture.pause()
       if (signal.aborted) {
-        await capture.resume()
+        if (!this.owner) await capture.endPause("resume")
         signal.throwIfAborted()
       }
       const request = { id: randomUUID(), reason, signIn }
@@ -107,12 +108,13 @@ export class Computer {
   private async answer(id: string, confirmed: boolean) {
     if (this.handoff?.request.id !== id) busy("That request has already been answered.")
     const { answer } = this.handoff
+    // Keep the request pending until recording has resumed or stopped. Never
+    // resume a cancelled handoff while the private form might still be visible.
+    if (!confirmed) await this.capture?.endPause("stop")
+    else if (!this.owner) await this.capture?.endPause("resume")
     this.handoff = undefined
     this.observeFirst = true
     answer(confirmed)
-    // A cancelled or timed-out handoff may still show the private form.
-    if (!confirmed && this.capture?.recording) await this.capture.stop()
-    else if (!this.owner) await this.capture?.resume()
   }
 
   private async disconnect(view: Viewer) {
@@ -125,7 +127,7 @@ export class Computer {
     if (this.closed) return
     await this.display?.run("xdotool", "mouseup", "1", "mouseup", "2", "mouseup", "3",
       "keyup", "Control_L", "keyup", "Shift_L", "keyup", "Alt_L", "keyup", "Super_L").catch(() => {})
-    if (!this.handoff) await this.capture?.resume()
+    if (!this.handoff) await this.capture?.endPause("resume")
   }
 
   connect(socket: WebSocket, clientId: string, control: boolean) {
@@ -138,7 +140,7 @@ export class Computer {
         await Promise.all([...this.viewers].map(v => this.disconnect(v)))
       }
       const stop = await streamDesktop(display, socket, control).catch(async error => {
-        if (control && !this.handoff) await capture.resume()
+        if (control && !this.handoff) await capture.endPause("resume")
         throw error
       })
       const view = { clientId, socket, stop }
@@ -170,9 +172,11 @@ export class Computer {
     })
   }
 
-  // Finish after any in-flight tool. A manual recording may span several turns.
-  finishTurn() {
-    return this.serial(async () => {
+  // A normal chat must not wait for desktop startup or a viewer reconnect.
+  // Manual recordings belong to the user and can span several turns.
+  async finishTurn() {
+    if (!this.capture?.startedByAgent) return
+    await this.serial(async () => {
       if (this.capture?.startedByAgent) await this.capture.stop()
     })
   }

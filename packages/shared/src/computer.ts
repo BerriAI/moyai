@@ -23,6 +23,7 @@ export interface ComputerState {
   running: boolean
   controlled: boolean
   recording: boolean
+  recordingError?: string
   request: { id: string; reason: string; signIn: boolean } | null
   media: ComputerMedia[]
 }
