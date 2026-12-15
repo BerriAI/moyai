@@ -242,9 +242,16 @@ export class SessionOrchestrator {
     if (!session.sandboxId || !session.sandboxEndpoint) return
     try {
       const { endpoint, headers } = await this.runner(session)
-      await fetch(`${endpoint}/turns/${runId}/interrupt`, {
+      const res = await fetch(`${endpoint}/turns/${runId}/interrupt`, {
         method: "POST", headers, redirect: "error", signal: AbortSignal.timeout(5_000),
       })
+      if (!res.ok || !(await res.json() as { ok: boolean }).ok) return
+      const deadline = Date.now() + 5_000
+      while (Date.now() < deadline) {
+        const activity = await this.sandboxes.checkActivity(endpoint, headers)
+        if (activity.canRelease) return
+        await new Promise(resolve => setTimeout(resolve, 100))
+      }
     } catch {
       // Best-effort cleanup when abandoning a turn; runner may be unreachable.
     }
@@ -347,14 +354,17 @@ export class SessionOrchestrator {
     })
   }
 
-  private async finishRun(store: Store, run: Run, status: "completed" | "interrupted" | "failed", text: string) {
+  private async finishRun(
+    store: Store, run: Run, status: "completed" | "interrupted" | "failed", text: string,
+    preserveSessionStatus = false,
+  ) {
     const { sessionId } = run
     const failed = status === "failed"
     if (failed) moyaiMetrics.runFailures.add(1, { harness: run.harnessId })
     if (status === "completed") await this.record(store, sessionId, run.id, "assistant_message", { text })
     else await this.record(store, sessionId, run.id, failed ? "error" : "status", { message: text })
     await store.updateRun(run.id, { status, error: failed ? text : null, finishedAt: new Date().toISOString() })
-    await store.updateSession(sessionId, { status: failed ? "failed" : "idle" })
+    if (!preserveSessionStatus) await store.updateSession(sessionId, { status: failed ? "failed" : "idle" })
     if (this.durable && store instanceof PostgresStore) await store.finishTurn(run.id)
   }
 
@@ -371,11 +381,12 @@ export class SessionOrchestrator {
       let submitted = recovery?.submitted ?? false
       let boundSession: Session | undefined
       let response: Response | undefined
-      const finish = async (status: "completed" | "interrupted" | "failed", text: string) => {
-        await this.writeRun(run, recovery, async store => {
+      const finish = async (status: "completed" | "interrupted" | "failed", text: string): Promise<boolean> => {
+        return this.writeRun(run, recovery, async store => {
           const current = await store.getRun(run.id)
-          if (!current || current.finishedAt) return
+          if (!current || current.finishedAt) return false
           await this.finishRun(store, current, status, text)
+          return true
         })
       }
 
@@ -406,8 +417,8 @@ export class SessionOrchestrator {
           response = await fetch(`${endpoint}/turns/${run.id}/events?${query}`, { headers, redirect: "error", signal })
           // The runner has discarded the requested cursor. Retrying cannot recover it.
           if (response.status === 409) {
-            await this.interruptRunner(session, run.id)
-            return await finish("failed", unavailable)
+            if (await finish("failed", unavailable)) await this.interruptRunner(session, run.id)
+            return
           }
         } else {
           const body = await this.runnerRequest(session, run, blueprint, actor, traceparent, restoreUrl, secrets)
@@ -460,8 +471,9 @@ export class SessionOrchestrator {
         if (error instanceof LostOwnership) return
         if (recovery?.signal.aborted) throw error
         if (recovery && submitted) throw new RunnerDisconnected(recovery.workerId)
-        if (submitted && boundSession) await this.interruptRunner(boundSession, run.id)
-        await finish("failed", redactTokens(error instanceof Error ? error.message : String(error), ...secrets))
+        if (await finish("failed", redactTokens(error instanceof Error ? error.message : String(error), ...secrets)) && submitted && boundSession) {
+          await this.interruptRunner(boundSession, run.id)
+        }
       } finally {
         clearInterval(renewal)
         await response?.body?.cancel().catch(() => {})
@@ -497,7 +509,7 @@ export class SessionOrchestrator {
         const run = await tx.getRun(active.id)
         if (!run || run.finishedAt) return false
         if (run.status === "queued") {
-          await this.finishRun(tx, run, "interrupted", "Run interrupted by user")
+          await this.finishRun(tx, run, "interrupted", "Run interrupted by user", true)
           return true
         }
         await tx.enqueue({ id: `interrupt-${run.id}`, kind: "interrupt", sessionId, runId: run.id }, session.userId, session.teamId)
