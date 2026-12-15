@@ -1,5 +1,6 @@
 import { describe, it } from "node:test"
 import assert from "node:assert/strict"
+import type { RunnerTurnRequest } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { delegationAccess } from "../runtime/delegation-access.js"
 import { createServer } from "../index.js"
@@ -95,6 +96,42 @@ describe("bot customization and delegation", () => {
     const tool = (token: string) => app.inject({ method: "POST", url: `/api/internal/delegation/${runId}`, headers: { authorization: `Bearer ${token}` } })
     assert.equal((await tool(delegationAccess(config, "another-run").token)).statusCode, 401)
     assert.equal((await tool(delegationAccess(config, runId).token)).statusCode, 403)
+  })
+
+  it("scopes Hindsight to the configured user and bot and keeps task reports out of prompts", async t => {
+    const endpoint = { url: "https://memory.example.org/mcp/reviewer/", token: "test-memory-token" }
+    const config = loadConfig({
+      MOYAI_TEMPORAL_ENABLED: "false",
+      MOYAI_HINDSIGHT_MCP: JSON.stringify({ alex: { reviewer: endpoint } }),
+    })
+    const { app, store, orchestrator, close } = await createServer({ config })
+    t.after(close)
+    const created = await app.inject({ method: "POST", url: "/api/bots", payload: { name: "Reviewer" } })
+    const bot = created.json().bot
+    await store.upsertBot({ ...bot, id: "reviewer" })
+    const turns: RunnerTurnRequest[] = []
+    t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+      assert.equal(url, "https://runner.example.test/turns")
+      const turn = JSON.parse(String(init.body)) as RunnerTurnRequest
+      turns.push(turn)
+      return new Response(JSON.stringify({ type: "complete", text: turn.hindsight?.token ?? "done" }) + "\n")
+    })
+    for (const options of [
+      { userId: "alex", botId: "reviewer", isBotChat: true },
+      { userId: "sam", botId: "reviewer", isBotChat: true },
+      { userId: "alex", botId: bot.id, isBotChat: true },
+      { userId: "alex", botId: "reviewer", isBotChat: false },
+    ]) {
+      const session = await orchestrator.createSession(options)
+      await store.updateSession(session.id, { sandboxId: "sandbox", sandboxEndpoint: "https://runner.example.test" })
+      await store.appendEvent(session.id, null, "task_result", { text: "prior report" })
+      await orchestrator.startTurn({ userId: session.userId, sessionId: session.id, prompt: "Review" })
+      await new Promise(resolve => setImmediate(resolve))
+      const events = await store.listEvents(session.id)
+      assert.equal(events.at(-1)?.payload.text, turns.at(-1)?.hindsight ? "[REDACTED]" : "done")
+    }
+    assert.deepEqual(turns.map(turn => turn.hindsight), [endpoint, undefined, undefined, undefined])
+    for (const turn of turns) assert.doesNotMatch(JSON.stringify([turn.prompt, turn.history]), /prior report/)
   })
 
   it("requires a meaningful task and refuses disabled bots before creating a session", async t => {

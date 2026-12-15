@@ -232,11 +232,14 @@ export class AcpBridge {
             }
           }
           const mcpServers = gatewayMcpServers(req, caps)
-          if (req.delegation && caps?.mcpCapabilities?.http) {
-            mcpServers.push({
-              name: "moyai", type: "http", url: assertHttpUrl(req.delegation.url).toString(),
-              headers: [{ name: "Authorization", value: `Bearer ${req.delegation.token}` }],
-            })
+          if (caps?.mcpCapabilities?.http) {
+            for (const [name, endpoint] of Object.entries({ moyai: req.delegation, hindsight: req.hindsight })) {
+              if (!endpoint) continue
+              mcpServers.push({
+                name, type: "http", url: assertHttpUrl(endpoint.url).href,
+                headers: [{ name: "Authorization", value: `Bearer ${endpoint.token}` }],
+              })
+            }
           }
           const setup = { cwd: workspaceDir, mcpServers }
           let options: SessionConfigOption[] | null | undefined

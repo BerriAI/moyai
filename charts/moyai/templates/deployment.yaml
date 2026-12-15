@@ -147,6 +147,13 @@ spec:
                   name: {{ .Values.gateway.existingSecret }}
                   key: LITELLM_API_KEY
             {{- end }}
+            {{- if .Values.hindsight.existingSecret }}
+            - name: MOYAI_HINDSIGHT_MCP
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.hindsight.existingSecret | quote }}
+                  key: MOYAI_HINDSIGHT_MCP
+            {{- end }}
             {{- if .Values.github.organization }}
             - name: GITHUB_ORGANIZATION
               value: {{ .Values.github.organization | quote }}
