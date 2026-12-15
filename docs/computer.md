@@ -1,0 +1,40 @@
+# Take control of the sandbox desktop
+
+Start a chat with **Codex** or **Claude Code** using the runner image from this branch. The agent and the **Computer** panel share one Linux desktop inside the sandbox. They cannot control your local desktop through this feature.
+
+## Try a handoff
+
+Send this message in a new chat.
+
+> Use Computer to open the native editor and type “Atlas 37”. Hand control to me so I can change the number. Wait for my confirmation. Then read the editor again, tell me the new number and save a screenshot.
+
+1. When the request appears, choose **Take control**. Wait for **You have control**, click the editor and change the number.
+2. Choose **Release control** or press **Ctrl+Shift+Esc**. The request stays open and the agent keeps waiting.
+3. Choose **Done, continue**. Check that the reply and screenshot show the number you chose.
+
+Use **Cancel request** to end the request without confirming it. If the browser tab disconnects, reopen the session and take control again. Only one tab can control the desktop at a time. Other viewers disconnect during control.
+
+## Sign in and save results
+
+When the agent asks you to sign in, take control and enter the details in the sandbox browser. Close any password prompts before choosing **I’m signed in**. Keep credentials out of chat.
+
+Computer blocks agent desktop actions and pauses screen capture during a handoff or while you have control. A confirmed handoff resumes recording. Cancelling finishes the existing clip. Anything still visible after you return control can appear in the next observation or recording. The browser and the agent share a sandbox, including its operating system account. Use a trusted workspace and a test account with limited permissions.
+
+Use **Screenshot** or **Record** in view-only mode. Choose **Stop recording** to finish the video, then open a capture to preview or download it. The active sandbox keeps the 20 most recent captures. Download them before closing Computer and choosing **Pause**. Checkpointing preserves workspace files and native conversation state. A released sandbox loses its browser profile, open programs and captures.
+
+## Test the runner without a model
+
+From the repository root, with Docker, Git, curl and npm installed, run the following command.
+
+```sh
+npm run test:computer
+```
+
+The build downloads the image dependencies and a pinned [Playwright Docker seccomp profile](https://playwright.dev/docs/docker). The test runs without network access in a disposable runner. It uses real Chromium, Mousepad, MCP and desktop streaming to check editing, exclusive control, cancellation, capture and reset. Look for zero failures and zero skipped tests.
+
+## Run with Moyai
+
+- Deploy the matching server, web and runner builds. The runner image sets `MOYAI_COMPUTER_ENABLED=true`. Set it to `false` to disable Computer. Ordinary chat and tool discovery start no display.
+- Run the runner as its non-root image user. Allow Chromium’s user namespace sandbox. The Docker test shows the required profile. Keep the runner private and allow WebSocket upgrades on the existing Moyai API route. No VNC or browser debugging port is needed.
+- Use the same session signing secret across replicas. Use `MOYAI_AUTH_PROXY_SECRET` in proxy mode or `MOYAI_SESSION_SECRET` for gateway login, OIDC and Temporal development. The key must be at least 32 characters. Single-process development uses an ephemeral key.
+- Computer is available on interactive turns for enabled harnesses whose ACP adapters support HTTP MCP. Bot chats and unattended runs do not receive it. If the button is missing, check the selected agent, active sandbox, runner image and signing configuration.

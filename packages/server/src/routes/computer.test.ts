@@ -1,0 +1,100 @@
+import assert from "node:assert/strict"
+import { randomUUID } from "node:crypto"
+import { once } from "node:events"
+import { mkdtemp, rm } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { it } from "node:test"
+import websocket from "@fastify/websocket"
+import Fastify from "fastify"
+import { WebSocket } from "ws"
+import { createRunnerApp } from "@moyai/runner"
+import { DEFAULT_BLUEPRINTS } from "@moyai/shared"
+import { createServer } from "../index.js"
+import { loadConfig } from "../config.js"
+import { WarmEndpointPoolProvider } from "../runtime/opensandbox.js"
+
+it("isolates concurrent desktops, rejects pool exhaustion and releases only the owner", async t => {
+  const endpoints = await Promise.all([1, 2].map(async () => {
+    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-warm-"))
+    const runner = createRunnerApp({ workspaceDir, computer: true })
+    t.after(async () => {
+      await runner.close()
+      await rm(workspaceDir, { recursive: true, force: true })
+    })
+    return runner.listen({ host: "localhost", port: 0 })
+  }))
+  const pool = new WarmEndpointPoolProvider(endpoints)
+  const allocate = (id: string) => pool.allocate(id, DEFAULT_BLUEPRINTS[0])
+  const [a, b] = await Promise.all([allocate("first"), allocate("second")])
+  assert.notEqual(a.endpoint, b.endpoint)
+  assert.equal((await pool.checkActivity(a.endpoint)).sessionId, "first")
+  await assert.rejects(allocate("third"), /No free warm/)
+  const stale = await fetch(a.endpoint + "/reset", {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ release: "second" }),
+  })
+  assert.equal(stale.status, 409)
+  await pool.release(a.sandboxId)
+  assert.equal((await allocate("third")).endpoint, a.endpoint)
+  assert.equal((await pool.checkActivity(b.endpoint)).sessionId, "second")
+})
+
+it("authorizes the owner and origin on HTTP, media and live streams and fences stale epochs", async t => {
+  const runner = Fastify()
+  await runner.register(websocket)
+  let key: string | undefined
+  runner.addHook("preHandler", async (req, reply) => {
+    if (!key || req.headers["x-moyai-computer"] !== key) return reply.status(403).send()
+  })
+  runner.get("/computer", async () => ({ running: true }))
+  runner.post("/computer", async () => ({ running: true }))
+  runner.get("/computer/media/:id", async (_req, reply) => reply.type("image/png").send(Buffer.from("example")))
+  runner.get("/computer/stream", { websocket: true }, socket => { socket.send("live") })
+  const endpoint = await runner.listen({ host: "localhost", port: 0 })
+  const origin = "https://moyai.example.test"
+  const secret = randomUUID()
+  t.after(() => runner.close())
+  const config = loadConfig({
+    MOYAI_TEMPORAL_ENABLED: "false", MOYAI_AUTH_MODE: "proxy",
+    MOYAI_AUTH_PROXY_SECRET: secret, MOYAI_PUBLIC_URL: origin,
+  })
+  const server = await createServer({ config })
+  const { app, store, orchestrator } = server
+  t.after(() => server.close())
+  const owner = { origin, "x-moyai-auth-secret": secret, "x-moyai-user-email": "owner@example.test" }
+  const other = { ...owner, "x-moyai-user-email": "other@example.test" }
+  const created = await app.inject({ method: "POST", url: "/api/sessions", headers: owner, payload: { title: "Test" } })
+  const id = created.json().session.id
+  const session = await store.updateSession(id, { sandboxId: "test", sandboxEndpoint: endpoint, writerEpoch: 1 })
+  const target = await orchestrator.computerTarget(session!)
+  key = target?.headers["x-moyai-computer"]
+  const path = `/api/sessions/${id}/computer`
+  const media = path + "/media/" + randomUUID()
+  const address = await app.listen({ port: 0, host: "localhost" })
+  for (const url of [path, media]) {
+    assert.equal((await app.inject({ url })).statusCode, 401)
+    assert.equal((await app.inject({ url, headers: other })).statusCode, 404)
+    const response = await app.inject({ url, headers: owner })
+    assert.equal(response.statusCode, 200)
+    assert.match(String(response.headers["cache-control"]), /no-store/)
+    assert.ok(!response.body.includes(key!))
+  }
+  const command = { method: "POST" as const, url: path, payload: { action: "open" } }
+  assert.equal((await app.inject({ ...command, headers: other })).statusCode, 404)
+  assert.equal((await app.inject({ ...command, headers: { ...owner, origin: "https://other.example.test" } })).statusCode, 403)
+  assert.equal((await app.inject({ ...command, headers: owner })).statusCode, 200)
+  const url = `${address.replace(/^http/, "ws")}${path}/stream?clientId=${randomUUID()}&mode=view&epoch=1`
+  const live = new WebSocket(url, { headers: owner })
+  const [frame] = await once(live, "message")
+  assert.equal(frame.toString(), "live")
+  live.close()
+  await once(live, "close")
+  for (const headers of [other, { ...owner, origin: "https://other.example.test" }]) {
+    const unauthorized = new WebSocket(url, { headers })
+    await assert.rejects(once(unauthorized, "open"), /403|404/)
+  }
+  await store.updateSession(id, { writerEpoch: 2 })
+  const stale = new WebSocket(url, { headers: owner })
+  assert.equal((await once(stale, "close"))[0], 1008)
+  assert.equal((await app.inject({ url: path, headers: owner })).statusCode, 503)
+})

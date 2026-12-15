@@ -84,7 +84,7 @@ export const DEFAULT_HARNESSES: HarnessEntry[] = [
       supportsInterrupt: true,
       supportsPermissions: true,
       supportsStreaming: true,
-      supportsComputerUse: false,
+      supportsComputerUse: true,
     },
     certified: true,
     description: "OpenAI Codex via ACP v1 stdio adapter",

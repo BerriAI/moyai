@@ -1,0 +1,68 @@
+import assert from "node:assert/strict"
+import { randomUUID } from "node:crypto"
+import { it } from "node:test"
+import Fastify from "fastify"
+import { Client } from "@modelcontextprotocol/sdk/client/index.js"
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
+import { DEFAULT_HARNESSES, RunnerTurnRequestSchema, type RunnerStreamEvent } from "@moyai/shared"
+import { turnMcpServers } from "./acp-bridge.js"
+import { registerComputer } from "./computer/routes.js"
+import { computerEvents } from "./computer/events.js"
+
+const req = RunnerTurnRequestSchema.parse({
+  sessionId: "session", runId: "first", writerEpoch: 1, prompt: "Test desktop",
+  harness: DEFAULT_HARNESSES[0], modelId: "test", computerKey: randomUUID(),
+  gatewayBaseUrl: "https://gateway.example.test/v1", gatewayApiKey: "example",
+  attribution: { "x-moyai-user-id": "sample", "x-moyai-session-id": "session", "x-moyai-run-id": "first", "x-moyai-harness-id": "claude-code" },
+})
+
+it("allows MCP discovery only inside the current turn and never starts a desktop for discovery", async t => {
+  const app = Fastify()
+  const computer = registerComputer(app)
+  await app.listen({ port: 0, host: "localhost" })
+  t.after(() => app.close())
+  const first = new AbortController()
+  const local = computer.begin(req, first.signal)!
+  const turn = { ...req, computer: local }
+  assert.deepEqual(turnMcpServers(turn), [])
+  assert.deepEqual(turnMcpServers(turn, { mcpCapabilities: { http: true } }).map(s => s.name), ["computer"])
+  assert.ok(!("computer" in RunnerTurnRequestSchema.parse(turn)), "a wire request cannot supply a local endpoint")
+  const headers = { authorization: "Bearer " + local.token }
+  const client = new Client({ name: "test-client", version: "1" })
+  await client.connect(new StreamableHTTPClientTransport(new URL(local.url), { requestInit: { headers } }))
+  assert.deepEqual((await client.listTools()).tools.map(t => t.name), ["browser", "desktop", "capture", "request_handoff"])
+  await client.close()
+  assert.equal((await app.inject({ method: "GET", url: "/computer", headers })).statusCode, 403)
+  const owner = { "x-moyai-computer": req.computerKey! }
+  const state = await app.inject({ method: "GET", url: "/computer", headers: owner })
+  assert.equal(state.json().running, false)
+  const probe = () => app.inject({ method: "POST", url: "/computer/mcp", headers, payload: {} })
+  first.abort()
+  assert.equal((await probe()).statusCode, 403)
+  computer.end()
+  const next = computer.begin({ ...req, runId: "second" }, new AbortController().signal)!
+  assert.ok(next.token !== local.token)
+  assert.equal((await probe()).statusCode, 403)
+  computer.end()
+  assert.throws(() => computer.begin({ ...req, computerKey: randomUUID() }, first.signal), /binding changed/)
+  await computer.reset()
+  assert.equal((await app.inject({ method: "GET", url: "/computer", headers: owner })).statusCode, 403)
+})
+
+it("removes raw screen data and keyboard input from ACP events but preserves other tools", () => {
+  const events: RunnerStreamEvent[] = []
+  const emit = computerEvents(e => events.push(e))
+  const input = { action: "fill", value: "private example" }
+  emit({ type: "tool_call", callId: "1", name: "computer: browser", input })
+  emit({ type: "tool_call", callId: "2", name: "Guardian Review", input: { action: { server: "computer", input } } })
+  emit({ type: "tool_result", callId: "2", output: "private review", isError: false })
+  emit({ type: "tool_result", callId: "1", output: "private screen", isError: false })
+  emit({ type: "approval_request", approvalId: "3", toolName: "mcp__computer__desktop", input, summary: "edit" })
+  emit({ type: "tool_call", callId: "5", name: "computer_browser", input })
+  emit({ type: "tool_result", callId: "5", output: "private browser content", isError: false })
+  const other = { type: "tool_result", callId: "4", output: "lint passed", isError: false } as const
+  emit(other)
+  assert.equal(events.length, 8)
+  assert.ok(!JSON.stringify(events).includes("private"))
+  assert.deepEqual(events.at(-1), other)
+})

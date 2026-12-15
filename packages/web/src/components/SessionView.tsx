@@ -15,6 +15,8 @@ import {
 } from "lucide-react"
 import type { Approval, HarnessEntry, Session, SessionEvent } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
+import { ComputerButton, ComputerPanel } from "./ComputerPanel"
+import { useComputer } from "./useComputer"
 import { SpaceBackdrop } from "../space-backdrop"
 import "../home.css"
 import type { ModelItem } from "../v2-api"
@@ -71,6 +73,8 @@ export function SessionView({
   onSwitchHarness,
   onDecideApproval,
 }: SessionViewProps) {
+  const harness = harnesses.find(h => h.id === session?.harnessId)
+  const computer = useComputer(harness?.capabilities.supportsComputerUse && !session?.botId ? session : null)
   const [prompt, setPrompt] = React.useState("")
   const [submitting, setSubmitting] = React.useState(false)
   const [submissionError, setSubmissionError] = React.useState("")
@@ -241,10 +245,11 @@ export function SessionView({
   }
 
   const isRunning = session.status === "running" || session.status === "allocating"
+  const desktopBusy = computer.open || computer.state?.recording || computer.state?.controlled
   const sessionIds = new Set(sessions.map(s => s.id))
   const parent = sessions.find(item => item.id === session.parentSessionId)
   const pendingApprovals = approvals.filter((a) => a.status === "pending")
-  const harnessLabel = harnesses.find((h) => h.id === session.harnessId)?.name ?? session.harnessId
+  const harnessLabel = harness?.name ?? session.harnessId
 
   return (
     <div className="conversation">
@@ -268,15 +273,18 @@ export function SessionView({
           {parent && session.taskKey && (
             <Button variant="ghost" size="sm" onClick={() => onSelectSession(parent.id)}>Back to chat</Button>
           )}
+          <ComputerButton computer={computer} />
           {session.sandboxId && session.status === "idle" && (
-            <Button variant="outline" size="sm" onClick={() => void onCheckpoint()}>
+            <Button variant="outline" size="sm" disabled={desktopBusy}
+              title={computer.open ? "Close Computer before pausing" : undefined}
+              onClick={() => void onCheckpoint()}>
               <PauseCircle size={14} className="mr-1.5" /> Pause
             </Button>
           )}
         </div>
       </header>
 
-      <div className="workspace panel-closed">
+      <div className={`workspace ${!computer.open ? "panel-closed" : computer.expanded ? "computer-expanded" : ""}`}>
         <div className="chat">
           <SpaceBackdrop variant="chat" />
           <div className="transcript">
@@ -415,6 +423,8 @@ export function SessionView({
                     <SessionSelect
                       aria-label="Agent"
                       value={session.harnessId}
+                      disabled={desktopBusy || isRunning}
+                      title={desktopBusy ? "Close Computer before switching agents" : undefined}
                       onChange={(e) => {
                         const next = e.target.value
                         if (next && next !== session.harnessId) {
@@ -448,6 +458,7 @@ export function SessionView({
             <div className="composer-hint">Enter to send · Shift+Enter for new line</div>
           </div>
         </div>
+        {computer.open && <ComputerPanel key={session.writerEpoch} computer={computer} session={session} />}
       </div>
     </div>
   )

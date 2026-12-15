@@ -1,0 +1,161 @@
+// Run inside a disposable runner image. This exercises real Linux apps and
+// MCP over HTTP without model calls or any external accounts.
+import assert from "node:assert/strict"
+import { randomUUID } from "node:crypto"
+import { once } from "node:events"
+import { createServer } from "node:http"
+import { it } from "node:test"
+import { setTimeout as delay } from "node:timers/promises"
+import Fastify from "fastify"
+import { WebSocket } from "ws"
+import { Client } from "@modelcontextprotocol/sdk/client/index.js"
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
+import { registerComputer } from "../dist/computer/routes.js"
+
+async function eventually(read, condition) {
+  const deadline = Date.now() + 10_000
+  do {
+    const value = await read()
+    if (condition(value)) return value
+    await delay(100)
+  } while (Date.now() < deadline)
+  assert.fail("Desktop state did not converge")
+}
+
+it("operates a shared browser and editor, pauses for handoff and discards a recycled desktop", async t => {
+  let submissions = 0
+  const page = createServer((req, res) => {
+    res.setHeader("content-type", "text/html; charset=utf-8")
+    if (req.url.split("?")[0] === "/submit") {
+      submissions++
+      return res.end("<h1>Received</h1>")
+    }
+    res.end(`<title>Demo</title><form action="/submit"><label>Order<input></label>
+      <button>Submit</button></form><p style="margin-top:150vh">Footer</p>`)
+  }).listen(0, "localhost")
+  await once(page, "listening")
+  t.after(() => page.close())
+  const url = `http://localhost:${page.address().port}/`
+  const app = Fastify()
+  const computer = registerComputer(app)
+  const base = await app.listen({ port: 0, host: "localhost" })
+  const computerKey = randomUUID()
+  const headers = { "x-moyai-computer": computerKey }
+  const local = computer.begin({ computerKey, writerEpoch: 1 }, new AbortController().signal)
+  const client = new Client({ name: "smoke", version: "1" })
+  t.after(async () => {
+    computer.end()
+    await client.close()
+    await app.close()
+  })
+  await client.connect(new StreamableHTTPClientTransport(new URL(local.url), {
+    requestInit: { headers: { authorization: "Bearer " + local.token } },
+  }))
+  const call = (name, args) => client.callTool({ name, arguments: args })
+  const tool = async (name, action, args) => {
+    const result = await call(name, { action, ...args })
+    assert.ok(!result.isError, `${name}.${action} failed`)
+    return result.content[0].text
+  }
+  const browser = (action, args) => tool("browser", action, args)
+  const desktop = (action, args) => tool("desktop", action, { app: "mousepad", ...args })
+  const state = async () => (await app.inject({ url: "/computer", headers })).json()
+  const command = payload => app.inject({ method: "POST", url: "/computer", headers, payload })
+  const clientId = randomUUID()
+
+  await t.test("lazy launch, stable refs, Unicode, tabs, history and scroll", async () => {
+    assert.equal((await state()).running, false)
+    const tree = await browser("navigate", { url })
+    const ref = tree.match(/textbox .*?\[ref=((?:f\d+)?e\d+)\]/)?.[1]
+    assert.ok(ref)
+    assert.match(await browser("fill", { ref, value: "Atlas café 東京" }), /Atlas café 東京/)
+    await browser("scroll", { value: "down" })
+    await browser("new_tab", { url: url + "second" })
+    assert.match(await browser("switch_tab", { tab: 1 }), /Atlas café 東京/)
+    await browser("switch_tab", { tab: 2 })
+    await browser("close_tab")
+    await browser("navigate", { url: url + "third" })
+    assert.match(await browser("back"), /Demo/)
+    assert.equal(submissions, 0)
+  })
+
+  await t.test("exclusive control, pause, answer exactly once and require a fresh observation", async () => {
+    await tool("capture", "start_recording")
+    await delay(1000)
+    const handoff = call("request_handoff", { reason: "Check the order", signIn: true })
+    const { request } = await eventually(state, s => s.request)
+    assert.ok(computer.busy)
+    assert.equal((await command({ action: "screenshot" })).statusCode, 409)
+    assert.equal((await call("capture", { action: "inspect" })).isError, true)
+    const stream = `${base.replace(/^http/, "ws")}/computer/stream?mode=control&epoch=1&clientId=`
+    const owner = new WebSocket(stream + clientId, { headers })
+    const [hello] = await once(owner, "message")
+    assert.match(hello.toString(), /^RFB /)
+    const other = new WebSocket(stream + randomUUID(), { headers })
+    assert.equal((await once(other, "close"))[0], 1008)
+    assert.equal((await command({ action: "release", clientId: randomUUID() })).statusCode, 409)
+    assert.equal((await command({ action: "paste", clientId: randomUUID(), text: "example" })).statusCode, 409)
+    assert.equal((await command({ action: "release", clientId })).statusCode, 200)
+    assert.equal((await state()).request.id, request.id)
+    const answer = { action: "confirm", requestId: request.id, clientId }
+    assert.equal((await command(answer)).statusCode, 200)
+    assert.equal((await command(answer)).statusCode, 409)
+    assert.match((await handoff).content[0].text, /Control returned/)
+    assert.equal((await call("browser", { action: "press", value: "Enter" })).isError, true)
+    assert.equal(submissions, 0)
+    const snapshot = await browser("snapshot")
+    const ref = snapshot.match(/button .*?\[ref=((?:f\d+)?e\d+)\]/)?.[1]
+    assert.ok(ref)
+    await browser("click", { ref })
+    assert.equal(submissions, 1)
+    await delay(900)
+    await tool("capture", "stop_recording")
+    await tool("capture", "screenshot")
+    const { media } = await state()
+    assert.deepEqual(media.map(item => item.kind), ["recording", "screenshot"])
+    for (const item of media) {
+      const result = await app.inject({ url: "/computer/media/" + item.id, headers })
+      assert.equal(result.statusCode, 200)
+      assert.ok(result.rawPayload.length > 1000)
+      assert.equal(result.headers["content-type"], item.kind === "recording" ? "video/mp4" : "image/png")
+    }
+  })
+
+  await t.test("OCU sees real editor input on the same desktop", async () => {
+    await desktop("open_editor")
+    await eventually(() => desktop("list_apps"), list => /mousepad/i.test(list))
+    await desktop("get_app_state")
+    await desktop("type_text", { text: "Atlas 37" })
+    await eventually(() => desktop("get_app_state"), tree => tree.includes("Atlas 37"))
+  })
+
+  await t.test("immediate stop saves a clip and cancellation never restarts private capture", async () => {
+    const before = (await state()).media.length
+    await tool("capture", "start_recording")
+    await tool("capture", "stop_recording")
+    assert.equal((await state()).media.length, before + 1)
+    await tool("capture", "start_recording")
+    const pending = call("request_handoff", { reason: "Review the screen", signIn: true })
+    const { request } = await eventually(state, s => s.request)
+    const cancelled = await command({ action: "cancel", requestId: request.id, clientId })
+    assert.equal(cancelled.statusCode, 200)
+    assert.match((await pending).content[0].text, /cancelled/)
+    const after = await state()
+    assert.equal(after.recording, false)
+    assert.equal(after.media.length, before + 2)
+    assert.equal(after.request, null)
+  })
+
+  await t.test("an interrupted request and a warm reset leave no pending control or media", async () => {
+    const pending = call("request_handoff", { reason: "Wait for the user" })
+    await eventually(state, s => s.request)
+    computer.end()
+    await pending
+    await eventually(state, s => !s.request)
+    assert.equal(computer.busy, false)
+    await computer.reset()
+    assert.equal((await app.inject({ url: "/computer", headers })).statusCode, 403)
+    computer.begin({ computerKey: randomUUID(), writerEpoch: 1 }, new AbortController().signal)
+    assert.equal((await app.inject({ url: "/computer", headers })).statusCode, 403)
+  })
+})
