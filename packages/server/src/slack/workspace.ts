@@ -131,7 +131,7 @@ async function testSlackToken(botToken: string): Promise<SlackBotIdentity> {
 }
 
 async function deliverSlackReply(botToken: string, target: PendingReply, text: string) {
-  await new WebClient(botToken, { timeout: 10_000 }).chat.postMessage({
+  await new WebClient(botToken, { timeout: 10_000, retryConfig: { retries: 0 } }).chat.postMessage({
     channel: target.channel,
     ...(target.threadTs ? { thread_ts: target.threadTs } : {}),
     text,
@@ -363,7 +363,7 @@ export class SlackWorkspace {
     const direct = channelType === "im"
     const threadTs = typeof event.thread_ts === "string" ? event.thread_ts : (!direct ? ts : undefined)
     const conversationId = threadTs ? `${channel}:${threadTs}` : channel
-    const text = isMention ? stripBotMention(rawText, settings.botUserId) : rawText
+    const text = stripBotMention(rawText, settings.botUserId)
     const target: PendingReply = {
       runId: "",
       sessionId: "",

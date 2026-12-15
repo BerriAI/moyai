@@ -24,7 +24,13 @@ function App({ account }: { account?: GatewayAccount }) {
   const [automationTrigger, setAutomationTrigger] = React.useState<"slack" | "webhook" | undefined>()
   const [collapsed, setCollapsed] = React.useState(false)
   const [mobileOpen, setMobileOpen] = React.useState(false)
-  const [activeTab, setActiveTab] = React.useState<NavTab>("sessions")
+  const [activeTab, setActiveTab] = React.useState<NavTab>(() => {
+    if (account?.role === "admin") {
+      const params = new URLSearchParams(window.location.search)
+      if (params.has("slack") || params.has("slack_error")) return "admin"
+    }
+    return "sessions"
+  })
   const [sessions, setSessions] = React.useState<Session[]>([])
   const [activeSessionId, setActiveSessionId] = React.useState<string | null>(null)
   const [activeSession, setActiveSession] = React.useState<Session | null>(null)

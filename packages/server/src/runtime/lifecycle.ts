@@ -166,7 +166,7 @@ export class SessionOrchestrator {
         reading = false
       }
     }
-    const poll = this.durable ? setInterval(catchUp, 500) : undefined
+    const poll = this.durable || this.store instanceof PostgresStore ? setInterval(catchUp, 500) : undefined
     this.bus.on(channel, catchUp)
     void catchUp()
     return () => {

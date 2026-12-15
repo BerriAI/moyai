@@ -8,6 +8,7 @@ export interface GatewayAccount {
   teamId: string | null
   role: "member" | "admin"
   gatewaySignIn?: boolean
+  canSignOut?: boolean
 }
 
 export function GatewaySignIn({ children }: { children: (account?: GatewayAccount) => React.ReactNode }) {
@@ -62,12 +63,12 @@ export function GatewaySignIn({ children }: { children: (account?: GatewayAccoun
         if (!response.ok) throw new Error()
         const { user } = await response.json()
         if (cancelled) return
-        setAccount({ ...user, gatewaySignIn: mode === "litellm" })
+        setAccount({ ...user, gatewaySignIn: mode === "litellm", canSignOut: true })
       } else {
         const response = await fetch("/api/me").catch(() => null)
         if (cancelled) return
         if (response?.ok) {
-          setAccount({ ...(await response.json()).user, gatewaySignIn: false })
+          setAccount({ ...(await response.json()).user, gatewaySignIn: false, canSignOut: false })
         }
       }
       setStatus("ready")
