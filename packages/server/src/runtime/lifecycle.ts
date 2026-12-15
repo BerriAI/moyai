@@ -431,8 +431,8 @@ export class SessionOrchestrator {
               effectiveRestoreUrl = await this.storage.getDownloadUrl(session.latestCheckpointKey)
             }
           } else if (!effectiveRestoreUrl && session.latestCheckpointKey) {
-            const activity = await this.sandboxes.checkActivity(endpoint, headers).catch(() => null)
-            if (activity?.needsRestore) {
+            const activity = await this.sandboxes.checkActivity(endpoint, headers)
+            if (activity.needsRestore) {
               effectiveRestoreUrl = await this.storage.getDownloadUrl(session.latestCheckpointKey)
             }
           }
@@ -635,6 +635,22 @@ export class SessionOrchestrator {
       const activity = await this.sandboxes.checkActivity(endpoint, headers)
       if (!activity.canRelease) {
         throw new Error(activity.reason ?? "Cannot release sandbox while work is active")
+      }
+      if (activity.needsRestore) {
+        if (this.durable) {
+          await this.durable.withSession(sessionId, async (tx, current) => {
+            if (!["idle", "failed"].includes(current.status) || current.writerEpoch !== session.writerEpoch ||
+                current.sandboxId !== session.sandboxId || current.latestEventSeq !== session.latestEventSeq) {
+              throw new Error("Session changed during checkpoint probe")
+            }
+            await tx.updateSession(sessionId, { sandboxId: null, sandboxEndpoint: null, status: "paused" })
+          })
+        } else {
+          await this.store.updateSession(sessionId, { sandboxId: null, sandboxEndpoint: null, status: "paused" })
+        }
+        await this.sandboxes.release(session.sandboxId, session.sandboxEndpoint, sessionId)
+        await this.emitEvent(sessionId, null, "sandbox_released", { sandboxId: session.sandboxId })
+        return { checkpointKey: session.latestCheckpointKey ?? "" }
       }
 
       const harness = this.getHarness(session.harnessId)
