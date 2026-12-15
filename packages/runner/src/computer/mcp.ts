@@ -120,7 +120,10 @@ export function computerMcp(computer: Computer, signal: AbortSignal) {
 
   server.registerTool("request_handoff", {
     description: "Pause and let the user take control. Waits for explicit confirmation or cancellation. Inspect the screen again before continuing.",
-    inputSchema: { reason: z.string().min(1).max(300).describe("Short instructions, no sensitive data"), signIn: z.boolean().default(false) },
+    inputSchema: {
+      reason: z.string().min(1).max(300).default("Review the desktop before continuing.").describe("Short instructions, no sensitive data"),
+      signIn: z.boolean().default(false),
+    },
   }, async ({ reason, signIn }) => {
     if (!await computer.request(reason, signIn, signal)) {
       return text("The user cancelled. Do not assume success or repeat the action.")
