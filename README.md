@@ -55,34 +55,9 @@ Helm installs Temporal by default. Before installing or upgrading, create the `m
 | Moyai application database | `moyai-db` with `DATABASE_URL` | Moyai creates its application tables on startup. |
 | `moyai_temporal` and `moyai_temporal_visibility` | `moyai-temporal-db` with `password` | The official Temporal chart initializes and updates both schemas before install and upgrade. |
 
-The bundled services use `postgresql:5432` and the `temporal` role by default. For RDS, save the following as `values.yaml` with your endpoint and role. This example mounts an RDS CA bundle from the `db-ca` ConfigMap, key `ca.crt`, for both the schema Job and the servers.
+The bundled services use `postgresql:5432` and the `temporal` role by default. For RDS, copy [values-rds.yaml](charts/moyai/values-rds.yaml) to `values.yaml`. Replace both occurrences of `db.example.com` with your RDS hostname, set the role, and edit the placement fields for your cluster. Mount the RDS CA bundle by creating a `db-ca` ConfigMap with key `ca.crt` in the release namespace.
 
-```yaml
-nodeSelector:
-  pool: agents
-podLabels:
-  team: platform
-temporal:
-  sql:
-    connectAddr: db.example.com:5432
-    user: temporal
-    tls:
-      enabled: true
-      enableHostVerification: true
-      serverName: db.example.com
-      caFile: /etc/postgres/ca.crt
-  server:
-    additionalVolumes: &volumes
-      - name: db-ca
-        configMap: {name: db-ca}
-    additionalVolumeMounts: &mounts
-      - name: db-ca
-        mountPath: /etc/postgres
-        readOnly: true
-  admintools:
-    additionalVolumes: *volumes
-    additionalVolumeMounts: *mounts
-```
+The example uses YAML aliases to share `nodeSelector` and `podLabels` across Moyai, the Temporal services, setup Jobs and Helm test. Edit the anchors in that file to change placement everywhere. Helm resolves aliases before applying overrides, so a later top-level `--set nodeSelector.pool=...` affects only Moyai. For separate placement, use `temporal.server` for the services, `temporal.admintools.nodeSelector` and `temporal.schema.podLabels` for the Jobs, and `temporal.test` for the health test.
 
 ```bash
 helm repo add temporal https://go.temporal.io/helm-charts
@@ -90,9 +65,11 @@ helm dependency build charts/moyai
 helm upgrade --install moyai charts/moyai --namespace moyai -f values.yaml --wait --wait-for-jobs
 ```
 
-`temporal.sql.maxConns` and `temporal.sql.maxIdleConns` both default to `10` per SQL pool. This limits connection spikes when Temporal starts. When sizing RDS, budget for pools across both stores, services and replicas, plus Moyai and the schema Job.
+Helm passes `temporal.server.config.persistence.datastores.{default,visibility}.sql` directly to the [official Temporal chart](https://github.com/temporalio/helm-charts). Both stores default to `createDatabase: false` and `manageSchema: true`. Set shared connection options under `&rds` in the example, or configure each store separately. Keep their database names distinct.
 
-`temporal.sql` supplies shared settings. Override individual fields under `temporal.server.config.persistence.datastores.{default,visibility}.sql`, including `maxConns`, `maxIdleConns`, `databaseName`, `existingSecret` and `secretKey`. The defaults use `createDatabase: false` and `manageSchema: true`. Helm runs the namespace Job alongside the services. Moyai waits for `temporal.namespace` before starting its worker. `nodeSelector` and `podLabels` apply to Moyai, the bundled servers and both setup Jobs.
+`maxConns` and `maxIdleConns` both default to `10` per SQL pool. This limits connection spikes when Temporal starts. When sizing RDS, budget for pools across both stores, services and replicas, plus Moyai and the schema Job.
+
+Moyai uses the first namespace in `temporal.server.config.namespaces.namespace` (default `default`). The namespace Job runs alongside the services with `useHelmHooks: false` so Moyai can wait for the namespace during `helm --wait`. If you provision the namespace yourself, set `temporal.server.config.namespaces.create=false` and `temporal.namespace` to its name.
 
 ### Kubernetes with an existing Temporal service
 

@@ -27,13 +27,17 @@ jobs:
       - run: helm lint charts/moyai
       - name: Check Temporal migrations, placement and external mode
         run: |
-          helm template demo charts/moyai --set nodeSelector.pool=agents,podLabels.team=dev,temporal.namespace=team \
+          helm template demo charts/moyai -f charts/moyai/values-rds.yaml \
+            --set 'temporal.server.config.namespaces.namespace[0].name=team' \
             | yq -o=json | jq -se '
               [ .[] | select(.kind == "Deployment" or .kind == "Job") | .spec.template ] as $pods
-              | all($pods[]; .spec.nodeSelector.pool == "agents" and .metadata.labels.team == "dev")
+              | ($pods + [.[] | select(.kind == "Pod")]) as $all
+              | all($all[]; .spec.nodeSelector.pool == "agents" and .metadata.labels.team == "platform")
                 and any($pods[]; .metadata.labels["app.kubernetes.io/component"] == "frontend")
-                and any($pods[]; [.spec.initContainers[]?.name] == ["manage-schema-default-store", "manage-schema-visibility-store"])
+                and any($pods[]; [.spec.initContainers[]?.name] == ["manage-schema-default-store", "manage-schema-visibility-store"]
+                  and all(.spec.initContainers[]; any(.env[]; .name == "SQL_HOST" and .value == "db.example.com")))
                 and any($pods[]; .spec.initContainers[]?.args[]? | contains("namespace create -n team"))
+                and any($pods[] | .spec.containers[]?.env[]?; .name == "MOYAI_TEMPORAL_NAMESPACE" and .value == "team")
             '
           helm template demo charts/moyai --set temporal.bundled=false,temporal.address=remote:7233 \
             | yq -o=json | jq -se '

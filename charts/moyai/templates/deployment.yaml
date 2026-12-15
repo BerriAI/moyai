@@ -1,6 +1,24 @@
-{{- $address := .Values.temporal.address | default "" | trim -}}
+{{- $temporal := .Values.temporal -}}
+{{- $address := $temporal.address | default "" | trim -}}
+{{- $namespace := $temporal.namespace | default "default" -}}
 {{- if .Subcharts.temporal -}}
+  {{- if or (not $temporal.enabled) $address -}}
+    {{- fail "Set temporal.bundled=false when disabling Temporal or supplying temporal.address" -}}
+  {{- end -}}
+  {{- if hasKey $temporal "sql" -}}
+    {{- fail "Move temporal.sql into temporal.server.config.persistence.datastores as shown in values-rds.yaml" -}}
+  {{- end -}}
   {{- $address = include "temporal.frontendAddress" .Subcharts.temporal -}}
+  {{- $namespaces := $temporal.server.config.namespaces -}}
+  {{- if $namespaces.create -}}
+    {{- if $namespaces.useHelmHooks -}}
+      {{- fail "Set temporal.server.config.namespaces.useHelmHooks=false so the namespace exists before Moyai becomes ready" -}}
+    {{- end -}}
+    {{- $namespace = required "Set temporal.server.config.namespaces.namespace[0].name" (first $namespaces.namespace).name -}}
+    {{- if and $temporal.namespace (ne $temporal.namespace $namespace) -}}
+      {{- fail "Set the bundled namespace only at temporal.server.config.namespaces.namespace[0].name" -}}
+    {{- end -}}
+  {{- end -}}
 {{- end -}}
 apiVersion: apps/v1
 kind: Deployment
@@ -37,14 +55,10 @@ spec:
         - name: wait-for-temporal
           image: "{{ .Values.admintools.image.repository }}:{{ .Values.admintools.image.tag }}"
           imagePullPolicy: {{ .Values.admintools.image.pullPolicy }}
-          command: ["sh", "-c"]
-          args:
-            - until temporal operator namespace describe -n "$TEMPORAL_NAMESPACE" >/dev/null; do sleep 3; done
+          command: ["temporal", "operator", "namespace", "describe", "-n", {{ $namespace | quote }}]
           env:
             - name: TEMPORAL_ADDRESS
               value: {{ $address | quote }}
-            - name: TEMPORAL_NAMESPACE
-              value: {{ $.Values.temporal.namespace | quote }}
       {{- end }}
       containers:
         - name: moyai
@@ -76,14 +90,14 @@ spec:
               value: {{ .Values.gateway.apiBase | quote }}
             {{- end }}
             - name: MOYAI_TEMPORAL_ENABLED
-              value: {{ .Values.temporal.enabled | quote }}
-            {{- if .Values.temporal.enabled }}
+              value: {{ $temporal.enabled | quote }}
+            {{- if $temporal.enabled }}
             - name: MOYAI_TEMPORAL_ADDRESS
               value: {{ required "temporal.address is required when temporal.bundled=false" $address | quote }}
             - name: MOYAI_TEMPORAL_NAMESPACE
-              value: {{ .Values.temporal.namespace | quote }}
+              value: {{ $namespace | quote }}
             - name: MOYAI_TEMPORAL_TASK_QUEUE
-              value: {{ .Values.temporal.taskQueue | default (printf "%s-%s-sessions" .Release.Namespace (include "moyai.fullname" .)) | quote }}
+              value: {{ $temporal.taskQueue | default (printf "%s-%s-sessions" .Release.Namespace (include "moyai.fullname" .)) | quote }}
             {{- end }}
             - name: MOYAI_DEFAULT_MODEL
               value: {{ .Values.gateway.defaultModel | quote }}
@@ -116,7 +130,7 @@ spec:
                   name: {{ .Values.opensandbox.apiKeyExistingSecret }}
                   key: OPENSANDBOX_API_KEY
             {{- end }}
-            {{- if or .Values.database.existingSecret (and .Values.temporal.enabled (not .Values.database.url)) }}
+            {{- if or .Values.database.existingSecret (and $temporal.enabled (not .Values.database.url)) }}
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:
