@@ -14,7 +14,7 @@ interface RunAccess extends LoginRef {
 
 export function extractGatewayRelayTraceparent(
   request: FastifyRequest,
-  login: GatewayLogin,
+  login: DelegatedGatewayLogin,
 ): string | undefined {
   const path = request.url.split("?")[0]
   if (!path.startsWith("/api/internal/gateway/")) return undefined

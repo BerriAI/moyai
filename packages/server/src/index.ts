@@ -89,7 +89,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
 
   const app = Fastify({ logger: false })
   registerHttpTelemetry(app, {
-    resolveFallbackTraceparent: login ? (request) => extractGatewayRelayTraceparent(request, login) : undefined,
+    resolveFallbackTraceparent: gatewayLogin ? (request) => extractGatewayRelayTraceparent(request, gatewayLogin) : undefined,
   })
   await app.register(fastifyRateLimit, { max: 600, timeWindow: "1 minute" })
   await app.register(fastifyCookie)

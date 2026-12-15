@@ -239,7 +239,9 @@ describe("@moyai/runner OTel trace propagation", () => {
           },
         }),
       })
-      assert.equal(res.status, 500)
+      assert.equal(res.status, 200)
+      const errBody = await res.text()
+      assert.match(errBody, /"type":"error"/)
 
       const spans = exporter.getFinishedSpans()
       const restoreSpan = spans.find((s) => s.name === "moyai.runner.restore")
