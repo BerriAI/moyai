@@ -1,6 +1,6 @@
 replicaCount: 1
 
-# Moyai pod placement. See values-rds.yaml to share it with Temporal in one file.
+# Helmfile shares these keys with bundled Temporal. For plain Helm, see values-rds.yaml.
 nodeSelector: {}
 podLabels: {}
 

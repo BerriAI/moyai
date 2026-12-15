@@ -57,7 +57,20 @@ Helm installs Temporal by default. Before installing or upgrading, create the `m
 
 The bundled services use `postgresql:5432` and the `temporal` role by default. For RDS, copy [values-rds.yaml](charts/moyai/values-rds.yaml) to `values.yaml`. Replace both occurrences of `db.example.com` with your RDS hostname, set the role, and edit the placement fields for your cluster. Mount the RDS CA bundle by creating a `db-ca` ConfigMap with key `ca.crt` in the release namespace.
 
-The example uses YAML aliases to share `nodeSelector` and `podLabels` across Moyai, the Temporal services, setup Jobs and Helm test. Edit the anchors in that file to change placement everywhere. Helm resolves aliases before applying overrides, so a later top-level `--set nodeSelector.pool=...` affects only Moyai. For separate placement, use `temporal.server` for the services, `temporal.admintools.nodeSelector` and `temporal.schema.podLabels` for the Jobs, and `temporal.test` for the health test.
+For shared placement, run Helmfile from the repository root. Set `nodeSelector` and `podLabels` once at the top level of `values.yaml`. Helmfile builds the pinned dependency and applies those settings to Moyai, all bundled Temporal services, both setup Jobs and the health test in one Helm release. [Helmfile installation](https://helmfile.readthedocs.io/)
+
+```bash
+helmfile -n moyai --state-values-file values.yaml sync
+```
+
+Use `--state-values-set` for command-line overrides. Helmfile applies shared keys over the Temporal chart's server, admin tools, web and test defaults. Explicit service settings such as `temporal.server.history.nodeSelector` still take precedence for that service. The release name defaults to `moyai` and can be set with `--state-values-set releaseName=...`.
+
+```bash
+helmfile -n moyai --state-values-file values.yaml \
+  --state-values-set nodeSelector.pool=agents,podLabels.team=platform sync
+```
+
+For plain Helm, the RDS example shares placement through YAML aliases. Edit the anchors in that file to change placement everywhere. A later top-level `helm --set` affects only Moyai. To configure Temporal separately, use `temporal.server` for the services, `temporal.admintools.nodeSelector` and `temporal.schema.podLabels` for the Jobs, and `temporal.test` for the health test.
 
 ```bash
 helm repo add temporal https://go.temporal.io/helm-charts
